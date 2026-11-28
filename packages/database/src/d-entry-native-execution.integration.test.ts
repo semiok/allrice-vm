@@ -30,6 +30,10 @@ import {
   revokeSession,
 } from './identity.ts';
 import { ensureGeneralEmployeeInstance } from './employees/employee-instances.ts';
+import {
+  claimReferenceProcessing,
+  finishReferenceProcessing,
+} from './reference-processing.ts';
 import { createRunAuthorityFixture } from './run-authority.fixture.ts';
 import { readWorkbenchDeliverables } from './workbench-files.ts';
 import {
@@ -1156,13 +1160,26 @@ suite('4.0 native Run audit projection with real PostgreSQL', () => {
     const { revisionId, sourceId } = publication;
     const list = () => materials.listCurrent(peer, { workspaceId }, signal);
     expect((await list()).references).toMatchObject([{ revisionId, sourceId }]);
+    const claim = await claimReferenceProcessing();
+    if (claim?.revisionId !== revisionId)
+      throw Error('Expected the published file to enter reference processing');
+    const retainedText = await new Response(
+      await storage.get(claim.object),
+    ).text();
+    expect(retainedText).toBe(bytes);
+    await finishReferenceProcessing(claim, [
+      { content: retainedText, start: 0, end: retainedText.length },
+    ]);
     expect(
       await materials.captureSelection(
         peer,
         { workspaceId, revisionId },
         signal,
       ),
-    ).toMatchObject({ revisionId, sourceId, fileName: 'native-present.md' });
+    ).toMatchObject({
+      canReference: true,
+      selection: { revisionId, sourceId, fileName: 'native-present.md' },
+    });
     const open = () =>
       materials.authorizedRevisionResource(
         peer,
