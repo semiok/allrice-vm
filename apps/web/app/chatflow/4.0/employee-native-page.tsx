@@ -620,7 +620,11 @@ function EmployeeNativePane({
             : undefined,
       });
     };
-    function navigate(selection: DEntrySelectionInput, reopen = false) {
+    function navigate(
+      selection: DEntrySelectionInput,
+      reopen = false,
+      archivedThread?: string,
+    ) {
       const params = new URLSearchParams(
         Object.entries(selection).filter(
           (entry): entry is [string, string] => typeof entry[1] === 'string',
@@ -658,7 +662,14 @@ function EmployeeNativePane({
         const warmup = nextWarmup;
         nextWarmup = undefined;
         if (closed) {
-          if (superseded || nextQuery.current !== displayedQuery.current) {
+          // Back/Forward can return to the old URL while both closes join.
+          const pointsToArchived =
+            archivedThread !== undefined &&
+            restoredSelection(nextQuery.current)?.threadId === archivedThread;
+          if (
+            !pointsToArchived &&
+            (superseded || nextQuery.current !== displayedQuery.current)
+          ) {
             warmup?.lifetime.abort();
             activateSelection(nextQuery.current);
           } else if (prepare && location.pathname === '/chatflow/4.0') {
@@ -779,13 +790,18 @@ function EmployeeNativePane({
                 next &&
                 (!confirmed || next.selection.threadId !== archivedThread)
               )
-                navigate(next.selection, next.reopen);
+                navigate(
+                  next.selection,
+                  next.reopen,
+                  confirmed ? archivedThread : undefined,
+                );
               else if (confirmed)
                 navigate(
                   selectedEmployee?.threadId === archivedThread
                     ? employee
                     : (selectedEmployee ?? employee),
                   true,
+                  archivedThread,
                 );
             }
           } catch (error) {

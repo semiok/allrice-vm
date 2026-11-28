@@ -79,6 +79,7 @@ suite('4.0 archive while viewing a session', () => {
       const withdrawal = deferred<() => Promise<void>>();
       const finishRemoteClose = deferred<() => Promise<void>>();
       const identityRechecked = deferred<void>();
+      const replacementPrewarm = deferred<void>();
       const require = createRequire(
         new URL(
           '../../../../../packages/dsh-web-composition/package.json',
@@ -255,9 +256,11 @@ suite('4.0 archive while viewing a session', () => {
             body: file.text,
           });
         });
-        await page.route('**/api/v1/d-entry/native-prewarm', (route) =>
-          route.fulfill({ status: 204 }),
-        );
+        await page.route('**/api/v1/d-entry/native-prewarm', (route) => {
+          const { selection } = route.request().postDataJSON();
+          if (!selection.threadId && archived) replacementPrewarm.resolve();
+          return route.fulfill({ status: 204 });
+        });
         await page.route('**/api/v1/d-entry/identity?**', (route) => {
           const query = new URL(route.request().url()).searchParams;
           if (query.get('access') === 'execute') {
@@ -431,6 +434,14 @@ suite('4.0 archive while viewing a session', () => {
           expect(documents).toEqual(initialDocuments);
           expect(closedThreads).toEqual([]);
         }
+        if (replacement === 'existing')
+          await page.evaluate((other) => {
+            const beforeArchive = location.href;
+            const previous = new URL(beforeArchive);
+            previous.searchParams.set('threadId', other);
+            history.replaceState(history.state, '', previous);
+            history.pushState(history.state, '', beforeArchive);
+          }, next);
         const row = frame.locator(`[data-row-key="session:${current}"]`);
         await row.hover();
         await row.locator('button[aria-label]').last().click();
@@ -517,6 +528,18 @@ suite('4.0 archive while viewing a session', () => {
         expect(patchFailures).toEqual([]);
         expect(documents).toEqual(initialDocuments);
         expect(employeeEntryRequests).toEqual([]);
+        if (replacement === 'existing') {
+          await replacementPrewarm.promise;
+          await page.goBack();
+          await page.waitForURL(
+            (url) => url.searchParams.get('threadId') === next,
+          );
+          await page.goForward();
+          await page.waitForURL(
+            (url) => url.searchParams.get('threadId') === current,
+          );
+          expect(documents).toEqual(initialDocuments);
+        }
         await frame
           .locator('#app')
           .evaluate(() => Reflect.get(window, 'finishFixtureClose')());
