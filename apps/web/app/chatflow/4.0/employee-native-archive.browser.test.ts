@@ -16,6 +16,7 @@ import {
   pageEditorMounted,
   pageNavigate,
   pageNativeThreadSelected,
+  type ActiveSessionArchiveHost,
 } from '../../../lib/d-entry/page-messages';
 
 const suite =
@@ -24,7 +25,14 @@ const suite =
     : describe.skip;
 
 suite('4.0 archive while viewing a session', () => {
-  it.each(['existing', 'new', 'rejected', 'signed-out', 'unconfirmed'])(
+  it.each([
+    'existing',
+    'new',
+    'receipt-first',
+    'rejected',
+    'signed-out',
+    'unconfirmed',
+  ])(
     'handles the archive handoff (%s)',
     { timeout: 60_000 },
     async (replacement) => {
@@ -36,6 +44,8 @@ suite('4.0 archive while viewing a session', () => {
       };
       const current = randomUUID();
       const next = randomUUID();
+      const receiptFirst = replacement === 'receipt-first';
+      const existing = replacement === 'existing' || receiptFirst;
       const remaining = replacement !== 'new';
       const stamp = '2026-11-28T00:00:00.000Z';
       const session = (id: string, title: string) => ({
@@ -52,13 +62,10 @@ suite('4.0 archive while viewing a session', () => {
         archivedAt: null,
       });
       const original = session(current, '当前对话');
-      const successor = session(
-        next,
-        replacement === 'existing' ? '已有对话' : '新建对话',
-      );
+      const successor = session(next, existing ? '已有对话' : '新建对话');
       const archive = { ...original, archivedAt: stamp };
       const colleagues =
-        replacement === 'existing' || replacement === 'new'
+        existing || replacement === 'new'
           ? ['审稿助手', '资料助手'].map((name) => ({
               name,
               employeeInstanceId: randomUUID(),
@@ -163,8 +170,7 @@ suite('4.0 archive while viewing a session', () => {
         { name: 'allrice_session', value: sessionToken, url: f.origin },
       ]);
       try {
-        // The browser runs the real carrier client. Delay the archive HTTP
-        // receipt so the execute withdrawal and close can reach it first.
+        // Exercise the real carrier client with each receipt ordering.
         await context.routeWebSocket(
           /\/api\/v1\/d-entry\/native-mux\?/,
           (socket) => {
@@ -197,7 +203,11 @@ suite('4.0 archive while viewing a session', () => {
                     if (replacement === 'new') finishRemoteClose.resolve(close);
                     else await close();
                   });
-              } else if (packet.type === 'end') void close();
+              } else if (
+                packet.type === 'end' &&
+                !(receiptFirst && threadId === current)
+              )
+                void close();
             });
           },
         );
@@ -327,11 +337,7 @@ suite('4.0 archive while viewing a session', () => {
               json: { error: { message: '未取得归档回执' } },
             });
           archived = true;
-          // Same ordering as a committed projection: invalidate the execute
-          // carrier while the independent history mutation is still replying.
-          await (
-            await withdrawal.promise
-          )();
+          if (!receiptFirst) await (await withdrawal.promise)();
           await allowPatchReply.promise;
           await route.fulfill({ json: { session: archive } });
         });
@@ -442,6 +448,23 @@ suite('4.0 archive while viewing a session', () => {
             history.replaceState(history.state, '', previous);
             history.pushState(history.state, '', beforeArchive);
           }, next);
+        if (receiptFirst)
+          await page.evaluate(
+            (scope) => {
+              const archives = (window as ActiveSessionArchiveHost)
+                .__ALLRICE_ARCHIVE_ACTIVE_SESSIONS__;
+              const archive = scope && archives?.get(scope);
+              if (!scope || !archives || !archive)
+                throw Error('Missing active archive binding');
+              archives.set(scope, (...args) =>
+                archive(...args).finally(() => {
+                  document.documentElement.dataset.fixtureArchiveSettled =
+                    'yes';
+                }),
+              );
+            },
+            await frame.locator('#app').getAttribute('data-scope-id'),
+          );
         const row = frame.locator(`[data-row-key="session:${current}"]`);
         await row.hover();
         await row.locator('button[aria-label]').last().click();
@@ -509,13 +532,15 @@ suite('4.0 archive while viewing a session', () => {
           expect(employeeEntryRequests).toEqual([]);
           return;
         }
-        await frame
-          .locator('body[data-authority-revoked=yes]')
-          .waitFor({ state: 'attached' });
-        if (replacement !== 'new')
+        if (!receiptFirst) {
           await frame
-            .locator('body[data-remote-closed=yes]')
+            .locator('body[data-authority-revoked=yes]')
             .waitFor({ state: 'attached' });
+          if (replacement !== 'new')
+            await frame
+              .locator('body[data-remote-closed=yes]')
+              .waitFor({ state: 'attached' });
+        }
         expect(
           await page
             .locator('html')
@@ -528,6 +553,14 @@ suite('4.0 archive while viewing a session', () => {
         expect(patchFailures).toEqual([]);
         expect(documents).toEqual(initialDocuments);
         expect(employeeEntryRequests).toEqual([]);
+        if (receiptFirst) {
+          await page
+            .locator('html[data-fixture-archive-settled=yes]')
+            .waitFor({ state: 'attached' });
+          await (
+            await withdrawal.promise
+          )();
+        }
         if (replacement === 'existing') {
           await replacementPrewarm.promise;
           await page.goBack();
