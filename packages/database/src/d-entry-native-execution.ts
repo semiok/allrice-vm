@@ -259,6 +259,30 @@ function matchesRunScope(
   );
 }
 
+function isDeliveryAttempt(
+  run: DEntryNativeRunCandidate['prompt'],
+  execution: DEntryNativeRunCandidate['attempt'],
+) {
+  return (
+    execution.kind === 'assistant' &&
+    execution.turn !== null &&
+    execution.turn > 0 &&
+    matchesRunScope(run, execution)
+  );
+}
+
+/** Recheck the original stored capture evidence without requiring a live VM. */
+export function isDEntryNativeDeliveryAttempt(
+  run: unknown,
+  execution: unknown,
+) {
+  const source = prompt.safeParse(run);
+  const step = attempt.safeParse(execution);
+  return (
+    source.success && step.success && isDeliveryAttempt(source.data, step.data)
+  );
+}
+
 function belongsToRetainedDisk(
   execution: DEntryNativeRunCandidate['attempt'],
   owner: DEntryNativeRunJournalOwner,
@@ -564,10 +588,9 @@ export async function assertDEntryNativeDeliveryRun(
     attempt,
   } = candidate;
   if (
-    attempt.kind !== 'assistant' ||
+    !isDeliveryAttempt(prompt, attempt) ||
     attempt.leaseEpoch !== owner.leaseEpoch ||
-    attempt.vmInstanceId !== owner.vmInstanceId ||
-    !matchesRunScope(prompt, attempt)
+    attempt.vmInstanceId !== owner.vmInstanceId
   )
     throw new DataAccessError('not_found');
 
