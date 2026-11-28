@@ -190,8 +190,16 @@ suite('4.0 archive while viewing a session', () => {
         page.setDefaultTimeout(10_000);
         const browserErrors: string[] = [];
         page.on('pageerror', (error) => browserErrors.push(error.message));
-        await page.addInitScript(() => {
+        await page.addInitScript((completion) => {
           if (window !== window.top) return;
+          addEventListener('message', ({ data, origin }) => {
+            if (
+              origin === location.origin &&
+              data?.type === completion &&
+              data.state === 'closed'
+            )
+              document.documentElement.dataset.fixtureLocalClosed = 'yes';
+          });
           new MutationObserver(() => {
             if (document.body?.textContent?.includes('暂时打不开工作台'))
               document.documentElement.dataset.fixtureWorkbenchFailed = 'yes';
@@ -200,7 +208,7 @@ suite('4.0 archive while viewing a session', () => {
             childList: true,
             characterData: true,
           });
-        });
+        }, pageCompletion);
         const patchFailures: string[] = [];
         const archivePath = '/api/v1/sessions/' + current;
         page.on('requestfailed', (request) => {
@@ -455,7 +463,9 @@ suite('4.0 archive while viewing a session', () => {
         if (replacement === 'new') {
           // Let the shell receive the local close first. It still cannot
           // ask for a replacement until the carrier's close is confirmed.
-          await page.evaluate(() => new Promise(requestAnimationFrame));
+          await page
+            .locator('html[data-fixture-local-closed=yes]')
+            .waitFor({ state: 'attached' });
           expect(documents).toEqual([current]);
           expect(employeeEntryRequests).toEqual([]);
           await (
