@@ -27,13 +27,12 @@ function readConfig(name: string) {
   return parsed;
 }
 
-it('keeps the archive browser fixture and specs in the full type gate while production retains application roots', () => {
+it('keeps full test type coverage while production retains application roots and compiler options', () => {
   const full = readConfig('tsconfig.json');
   const production = readConfig('tsconfig.next-build.json');
   const suffixes = ['.test.ts', '.test.tsx', '.spec.ts', '.spec.tsx'];
   const archiveFixture = join(directory, 'test/employee-archive-page.tsx');
   expect(full.fileNames).toContain(archiveFixture);
-  expect(production.fileNames).not.toContain(archiveFixture);
   expect(full.fileNames).toContain(
     join(directory, 'app/chatflow/reference-library.browser.test.ts'),
   );

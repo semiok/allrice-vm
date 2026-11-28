@@ -1,4 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { setImmediate } from 'node:timers/promises';
+import postgres, { type TransactionSql } from 'postgres';
 import type { StoragePort } from '@allrice/contracts';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as database from './core/client.ts';
@@ -35,6 +37,12 @@ import { LocalStorageAdapter } from '../../storage/src/local.ts';
 
 const suite =
   process.env.ALLRICE_RUN_DB_INTEGRATION === '1' ? describe : describe.skip;
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => (resolve = done));
+  return { promise, resolve };
+}
 
 suite('4.0 native Run audit projection with real PostgreSQL', () => {
   let fixture: Awaited<ReturnType<typeof createRuntimeFixtureDatabase>>;
@@ -95,6 +103,145 @@ suite('4.0 native Run audit projection with real PostgreSQL', () => {
       }
     } finally {
       await feed.close();
+    }
+  });
+
+  it.each(['closed socket', 'reconnected pool'] as const)(
+    'refuses an old transaction after backend termination with a %s',
+    async (mode) => {
+      const { db } = fixture;
+      const table = db(
+        `disconnect_${mode === 'closed socket' ? 'closed' : 'reused'}`,
+      );
+      await db`create table ${table} (id integer primary key)`;
+      const pool = database.createDedicatedDatabase(db, {
+        max: 1,
+        lockTimeoutMs: 5000,
+        statementTimeoutMs: 5000,
+      });
+      const entered = deferred<number>();
+      const resume = deferred<void>();
+      const operation = vi.fn(async (tx: TransactionSql) => {
+        await tx`insert into ${table} (id) values (1)`;
+        const [backend] = await tx<
+          { pid: number }[]
+        >`select pg_backend_pid() as pid`;
+        entered.resolve(backend!.pid);
+        await resume.promise;
+        const staleWrite = tx`insert into ${table} (id) values (2)`.execute();
+        // Keep the same deferred execution contract as a live transaction.
+        await setImmediate();
+        await staleWrite;
+      });
+      const transaction = pool.begin(operation);
+      const settled = transaction.then(
+        () => ({ status: 'fulfilled' }) as const,
+        (reason: unknown) => ({ status: 'rejected', reason }) as const,
+      );
+      try {
+        const pid = await Promise.race([
+          entered.promise,
+          settled.then((result) => {
+            if (result.status === 'rejected') throw result.reason;
+            throw Error('Transaction settled before the disconnect test');
+          }),
+        ]);
+        const [stopped] = await db<{ stopped: boolean }[]>`
+          select pg_terminate_backend(${pid}::int, 5000) as stopped`;
+        expect(stopped?.stopped).toBe(true);
+        expect(await settled).toMatchObject({
+          status: 'rejected',
+          reason: { code: 'CONNECTION_CLOSED' },
+        });
+        if (mode === 'reconnected pool') {
+          const [replacement] = await pool<{ pid: number }[]>`
+            select pg_backend_pid() as pid`;
+          expect(replacement?.pid).toEqual(expect.any(Number));
+          expect(replacement?.pid).not.toBe(pid);
+        }
+        resume.resolve();
+        await expect(operation.mock.results[0]!.value).rejects.toMatchObject({
+          code: 'CONNECTION_CLOSED',
+        });
+        await pool.begin(async (tx) => {
+          await tx`insert into ${table} (id) values (3)`;
+        });
+        expect(await db`select id from ${table} order by id`).toEqual([
+          { id: 3 },
+        ]);
+      } finally {
+        resume.resolve();
+        await Promise.allSettled([
+          transaction,
+          operation.mock.results[0]?.value,
+        ]);
+        await pool.end({ timeout: 5 });
+      }
+    },
+  );
+
+  it('settles running, pipelined and queued transaction SQL when the backend dies', async () => {
+    const { db } = fixture;
+    const pool = postgres(process.env.ALLRICE_TEST_DATABASE_URL!, {
+      max: 1,
+      connection: { statement_timeout: 5000 },
+    });
+    const entered = deferred<number>();
+    const operation = vi.fn(async (tx: TransactionSql) => {
+      const [backend] = await tx<
+        { pid: number }[]
+      >`select pg_backend_pid() as pid`;
+      const settled = Promise.allSettled([
+        tx`select pg_sleep(10)`.execute(),
+        // The fresh parameterized statement fills the driver pipeline until described.
+        tx`select ${2}::integer`.execute(),
+        tx`select 3`.execute(),
+      ]);
+      entered.resolve(backend!.pid);
+      return settled;
+    });
+    const transaction = pool.begin(operation);
+    const settled = transaction.then(
+      () => ({ status: 'fulfilled' }) as const,
+      (reason: unknown) => ({ status: 'rejected', reason }) as const,
+    );
+    try {
+      const pid = await Promise.race([
+        entered.promise,
+        settled.then((result) => {
+          if (result.status === 'rejected') throw result.reason;
+          throw Error('Transaction settled before the disconnect test');
+        }),
+      ]);
+      await expect
+        .poll(
+          async () => {
+            const [active] = await db<{ sleeping: boolean }[]>`
+            select wait_event = 'PgSleep' as sleeping from pg_stat_activity where pid=${pid}`;
+            return active?.sleeping;
+          },
+          { timeout: 3000 },
+        )
+        .toBe(true);
+      const [stopped] = await db<{ stopped: boolean }[]>`
+        select pg_terminate_backend(${pid}::int, 5000) as stopped`;
+      expect(stopped?.stopped).toBe(true);
+      expect(await settled).toMatchObject({
+        status: 'rejected',
+        reason: { code: 'CONNECTION_CLOSED' },
+      });
+      const results: readonly PromiseSettledResult<unknown>[] =
+        await operation.mock.results[0]!.value;
+      expect(results.map((result) => result.status)).toEqual([
+        'rejected',
+        'rejected',
+        'rejected',
+      ]);
+      const [after] = await pool<{ answer: number }[]>`select 42 as answer`;
+      expect(after?.answer).toBe(42);
+    } finally {
+      await Promise.allSettled([transaction, operation.mock.results[0]?.value]);
+      await pool.end({ timeout: 5 });
     }
   });
 
@@ -276,12 +423,14 @@ suite('4.0 native Run audit projection with real PostgreSQL', () => {
             const [connection] = await tx<
               { pid: number }[]
             >`select pg_backend_pid() as pid`;
-            await db`select pg_terminate_backend(${connection!.pid})`;
+            const [stopped] = await db<{ stopped: boolean }[]>`
+              select pg_terminate_backend(${connection!.pid}::int, 5000) as stopped`;
+            expect(stopped?.stopped).toBe(true);
           }
         },
         signal,
       ),
-    ).rejects.toThrow();
+    ).rejects.toMatchObject({ code: 'CONNECTION_CLOSED' });
     expect(boundaries).toBe(2);
     expect(stored.size).toBe(1);
     const [pendingObject] =
