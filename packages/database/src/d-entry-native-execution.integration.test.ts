@@ -184,7 +184,6 @@ suite('4.0 native Run audit projection with real PostgreSQL', () => {
     const { db } = fixture;
     const pool = postgres(process.env.ALLRICE_TEST_DATABASE_URL!, {
       max: 1,
-      max_pipeline: 1,
       connection: { statement_timeout: 5000 },
     });
     const entered = deferred<number>();
@@ -194,7 +193,8 @@ suite('4.0 native Run audit projection with real PostgreSQL', () => {
       >`select pg_backend_pid() as pid`;
       const settled = Promise.allSettled([
         tx`select pg_sleep(10)`.execute(),
-        tx`select 2`.execute(),
+        // The fresh parameterized statement fills the driver pipeline until described.
+        tx`select ${2}::integer`.execute(),
         tx`select 3`.execute(),
       ]);
       entered.resolve(backend!.pid);
