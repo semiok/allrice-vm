@@ -230,7 +230,8 @@ suite('4.0 native Run audit projection with real PostgreSQL', () => {
         status: 'rejected',
         reason: { code: 'CONNECTION_CLOSED' },
       });
-      const results = await operation.mock.results[0]!.value;
+      const results: readonly PromiseSettledResult<unknown>[] =
+        await operation.mock.results[0]!.value;
       expect(results.map((result) => result.status)).toEqual([
         'rejected',
         'rejected',
