@@ -1073,7 +1073,7 @@ suite('4.0 native Run audit projection with real PostgreSQL', () => {
       (await createSession(outsider.context.actor.id)).token,
       {
         organizationId: outsider.context.organizationId,
-        workspaceId: outsider.context.workspaceId,
+        workspaceId: outsider.workspace,
       },
     ))!;
     await expect(publish(foreign)).rejects.toMatchObject({
