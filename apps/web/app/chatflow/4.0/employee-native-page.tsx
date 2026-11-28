@@ -679,6 +679,7 @@ export function EmployeeNativePage({
           }
         }
       }
+      const previouslyUnconfirmed = unconfirmedArchives.has(archivedThread);
       unconfirmedArchives.add(archivedThread);
       async function writeArchive() {
         // The archive can revoke the iframe before the Worker returns its
@@ -701,7 +702,19 @@ export function EmployeeNativePage({
             }),
           },
         );
-        if (!response.ok) return response;
+        if (!response.ok) {
+          if (response.status === 409 && !previouslyUnconfirmed) {
+            const problem = await response
+              .clone()
+              .json()
+              .catch(() => null);
+            // The Worker returns this before a write when it needs explicit
+            // permission to stop work. It is not an ambiguous archive.
+            if (problem?.error?.code === 'SESSION_ACTIVE')
+              unconfirmedArchives.delete(archivedThread);
+          }
+          return response;
+        }
         const session = ChatSessionSchema.parse(
           (await response.clone().json()).session,
         );

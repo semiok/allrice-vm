@@ -64,6 +64,7 @@ suite('4.0 archive while viewing a session', () => {
       const allowPatchReply = deferred<void>();
       const patchStarted = deferred<void>();
       const withdrawal = deferred<() => Promise<void>>();
+      const finishRemoteClose = deferred<() => Promise<void>>();
       const identityRechecked = deferred<void>();
       const require = createRequire(
         new URL(
@@ -178,7 +179,8 @@ suite('4.0 archive while viewing a session', () => {
                 if (threadId === current)
                   withdrawal.resolve(async () => {
                     send({ type: 'item', value: { type: 'revoked', scopeId } });
-                    await close();
+                    if (replacement === 'new') finishRemoteClose.resolve(close);
+                    else await close();
                   });
               } else if (packet.type === 'end') void close();
             });
@@ -431,9 +433,10 @@ suite('4.0 archive while viewing a session', () => {
         await frame
           .locator('body[data-authority-revoked=yes]')
           .waitFor({ state: 'attached' });
-        await frame
-          .locator('body[data-remote-closed=yes]')
-          .waitFor({ state: 'attached' });
+        if (replacement !== 'new')
+          await frame
+            .locator('body[data-remote-closed=yes]')
+            .waitFor({ state: 'attached' });
         expect(
           await page
             .locator('html')
@@ -449,6 +452,16 @@ suite('4.0 archive while viewing a session', () => {
         await frame
           .locator('#app')
           .evaluate(() => Reflect.get(window, 'finishFixtureClose')());
+        if (replacement === 'new') {
+          // Let the shell receive the local close first. It still cannot
+          // ask for a replacement until the carrier's close is confirmed.
+          await page.evaluate(() => new Promise(requestAnimationFrame));
+          expect(documents).toEqual([current]);
+          expect(employeeEntryRequests).toEqual([]);
+          await (
+            await finishRemoteClose.promise
+          )();
+        }
         if (replacement === 'signed-out') {
           await page.waitForURL(f.origin + '/chatflow/4.0');
           expect(documents).toEqual([current]);
