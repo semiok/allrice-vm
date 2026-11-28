@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
-import type { TransactionSql } from 'postgres';
+import { setImmediate } from 'node:timers/promises';
+import postgres, { type TransactionSql } from 'postgres';
 import type { StoragePort } from '@allrice/contracts';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as database from './core/client.ts';
@@ -127,7 +128,10 @@ suite('4.0 native Run audit projection with real PostgreSQL', () => {
         >`select pg_backend_pid() as pid`;
         entered.resolve(backend!.pid);
         await resume.promise;
-        await tx`insert into ${table} (id) values (2)`;
+        const staleWrite = tx`insert into ${table} (id) values (2)`.execute();
+        // Keep the same deferred execution contract as a live transaction.
+        await setImmediate();
+        await staleWrite;
       });
       const transaction = pool.begin(operation);
       const settled = transaction.then(
@@ -175,6 +179,70 @@ suite('4.0 native Run audit projection with real PostgreSQL', () => {
       }
     },
   );
+
+  it('settles running, pipelined and queued transaction SQL when the backend dies', async () => {
+    const { db } = fixture;
+    const pool = postgres(process.env.ALLRICE_TEST_DATABASE_URL!, {
+      max: 1,
+      max_pipeline: 1,
+      connection: { statement_timeout: 5000 },
+    });
+    const entered = deferred<number>();
+    const operation = vi.fn(async (tx: TransactionSql) => {
+      const [backend] = await tx<
+        { pid: number }[]
+      >`select pg_backend_pid() as pid`;
+      const settled = Promise.allSettled([
+        tx`select pg_sleep(10)`.execute(),
+        tx`select 2`.execute(),
+        tx`select 3`.execute(),
+      ]);
+      entered.resolve(backend!.pid);
+      return settled;
+    });
+    const transaction = pool.begin(operation);
+    const settled = transaction.then(
+      () => ({ status: 'fulfilled' }) as const,
+      (reason: unknown) => ({ status: 'rejected', reason }) as const,
+    );
+    try {
+      const pid = await Promise.race([
+        entered.promise,
+        settled.then((result) => {
+          if (result.status === 'rejected') throw result.reason;
+          throw Error('Transaction settled before the disconnect test');
+        }),
+      ]);
+      await expect
+        .poll(
+          async () => {
+            const [active] = await db<{ sleeping: boolean }[]>`
+            select wait_event = 'PgSleep' as sleeping from pg_stat_activity where pid=${pid}`;
+            return active?.sleeping;
+          },
+          { timeout: 3000 },
+        )
+        .toBe(true);
+      const [stopped] = await db<{ stopped: boolean }[]>`
+        select pg_terminate_backend(${pid}::int, 5000) as stopped`;
+      expect(stopped?.stopped).toBe(true);
+      expect(await settled).toMatchObject({
+        status: 'rejected',
+        reason: { code: 'CONNECTION_CLOSED' },
+      });
+      const results = await operation.mock.results[0]!.value;
+      expect(results.map((result) => result.status)).toEqual([
+        'rejected',
+        'rejected',
+        'rejected',
+      ]);
+      const [after] = await pool<{ answer: number }[]>`select 42 as answer`;
+      expect(after?.answer).toBe(42);
+    } finally {
+      await Promise.allSettled([transaction, operation.mock.results[0]?.value]);
+      await pool.end({ timeout: 5 });
+    }
+  });
 
   it('recovers an atomic failure through a new owner of the original retained VM and root', async () => {
     const { db } = fixture;
