@@ -1058,7 +1058,8 @@ async function requireReferenceArtifact(
     lock ? 'share' : false,
   );
   // A 4.0 delivery is backed by the original native Run and capture step.
-  // That evidence is retained after the Run finishes or its VM stops.
+  // The root's birth release and the Run's release can differ after an
+  // employee upgrade. Match the persistent root and employee instance.
   const [valid] = await tx`select dv.id from allrice_deliverable_versions dv
     join allrice_storage_objects o on o.id=dv.object_id and o.organization_id=dv.organization_id and o.workspace_id=dv.workspace_id and o.owner_id=dv.owner_id
     join allrice_chat_sessions s on s.id=dv.session_id and s.organization_id=dv.organization_id and s.workspace_id=dv.workspace_id and s.owner_id=dv.owner_id
@@ -1086,7 +1087,7 @@ async function requireReferenceArtifact(
               and r.execution_spec->>'threadId'=s.id::text
               and r.execution_spec->>'personId'=s.owner_id::text
               and r.execution_spec->>'employeeInstanceId'=coalesce(s.employee_instance_id,s.employee_assignment_id)::text
-              and r.execution_spec->>'employeeRelease'=s.d_entry_native_root#>>'{identity,employeeVersionId}'
+              and nullif(r.execution_spec->>'employeeRelease','') is not null
               and r.execution_spec->>'vmId'=s.d_entry_native_root#>>'{host,binding,vmId}'
               and r.execution_spec->>'rootSessionId'=s.d_entry_native_root->>'nativeSessionId'
               and (r.execution_spec->>'forkedFromNativeSessionId') is not distinct from (s.d_entry_native_root->>'forkedFromNativeSessionId')

@@ -248,7 +248,7 @@ suite('4.0 native Run audit projection with real PostgreSQL', () => {
     }
   });
 
-  async function prepareNativeDelivery() {
+  async function prepareNativeDelivery(upgradeEmployee = false) {
     const { db } = fixture;
     const f = await createRunAuthorityFixture(db, {
       configure: false,
@@ -352,6 +352,19 @@ suite('4.0 native Run audit projection with real PostgreSQL', () => {
       await tx`update allrice_chat_sessions
         set d_entry_native_root=${tx.json({ ...originalCreation, nativeSessionId: rootSessionId })}
         where id=${f.session}`;
+      if (upgradeEmployee) {
+        // Persistent root keeps its birth release while later runs use the new one.
+        const release = randomUUID();
+        await tx`insert into allrice_employee_versions
+          (id,organization_id,workspace_id,employee_id,version,name,model,system_prompt,
+            capabilities,config_checksum,manifest,provider_snapshot,skill_version_ids)
+          select ${release},organization_id,workspace_id,employee_id,version+1,name,model,system_prompt,
+            capabilities,config_checksum,manifest,provider_snapshot,skill_version_ids
+          from allrice_employee_versions where id=${f.version}`;
+        await tx`update allrice_employee_assignments set employee_version_id=${release} where id=${f.assignment}`;
+        prompt.employeeRelease = release;
+        owner.employeeRelease = release;
+      }
       await tx`insert into person_virtual_machines
         (person_id,vm_id,organization_id,phase,disk_tier,native_created,instance_id,lease_epoch,egress_receipt)
         values (${personId},${owner.vmId},${organizationId},'running','warm',true,
@@ -953,7 +966,7 @@ suite('4.0 native Run audit projection with real PostgreSQL', () => {
   it('offers and publishes captured native files through the employee panels, with live audience and revoke checks', async () => {
     const { db } = fixture;
     const { f, context, owner, prompt, attempt, runId, executionId, readPin } =
-      await prepareNativeDelivery();
+      await prepareNativeDelivery(true);
     const { organizationId, workspaceId, personId } = owner;
     const peerId = randomUUID();
     await db`insert into allrice_users(id,email,display_name,password_hash)
@@ -1026,11 +1039,17 @@ suite('4.0 native Run audit projection with real PostgreSQL', () => {
       purpose: 'Native present',
       audience: { scope: 'company' as const, departmentIds: [] },
     };
-    const publish = (actor = context) =>
+    const publish = (actor = context, target = objectId) =>
       materials.publishFile(
         actor,
-        { ...input, requestId: randomUUID() },
-        (reading) => deliverables.download(actor, { objectId }, reading),
+        {
+          ...input,
+          workspaceId: actor.workspaceId!,
+          objectId: target,
+          requestId: randomUUID(),
+        },
+        (reading) =>
+          deliverables.download(actor, { objectId: target }, reading),
         signal,
       );
     await expect(publish(peer)).rejects.toMatchObject({
@@ -1042,18 +1061,9 @@ suite('4.0 native Run audit projection with real PostgreSQL', () => {
     await db`insert into allrice_memberships(organization_id,workspace_id,user_id,role)
       values (${organizationId},${otherWorkspace},${personId},'admin')`;
     const elsewhere = { ...context, workspaceId: otherWorkspace };
-    await expect(
-      materials.publishFile(
-        elsewhere,
-        {
-          ...input,
-          workspaceId: otherWorkspace,
-          requestId: randomUUID(),
-        },
-        (reading) => deliverables.download(elsewhere, { objectId }, reading),
-        signal,
-      ),
-    ).rejects.toMatchObject({ code: 'source_unavailable' });
+    await expect(publish(elsewhere)).rejects.toMatchObject({
+      code: 'source_unavailable',
+    });
     const outsider = await createRunAuthorityFixture(db, { configure: false });
     const foreign = (await authenticateSession(
       (await createSession(outsider.context.actor.id)).token,
@@ -1062,23 +1072,15 @@ suite('4.0 native Run audit projection with real PostgreSQL', () => {
         workspaceId: outsider.context.workspaceId,
       },
     ))!;
-    await expect(
-      materials.publishFile(
-        foreign,
-        {
-          ...input,
-          workspaceId: foreign.workspaceId!,
-          requestId: randomUUID(),
-        },
-        (reading) => deliverables.download(foreign, { objectId }, reading),
-        signal,
-      ),
-    ).rejects.toMatchObject({ code: 'source_unavailable' });
+    await expect(publish(foreign)).rejects.toMatchObject({
+      code: 'source_unavailable',
+    });
 
     for (const mismatched of [
       { ...prompt, generation: '3.x' },
       { ...prompt, rootSessionId: 'other-native-root' },
       { ...prompt, threadId: randomUUID() },
+      { ...prompt, employeeInstanceId: randomUUID() },
     ]) {
       await db`update allrice_runs set execution_spec=${db.json(mismatched)} where id=${runId}`;
       expect(
@@ -1106,50 +1108,45 @@ suite('4.0 native Run audit projection with real PostgreSQL', () => {
     });
     await db`update allrice_memberships set role='admin' where user_id=${personId}`;
 
-    await db`update allrice_storage_objects set state='pending' where id=${objectId}`;
-    await expect(publish()).rejects.toMatchObject({
-      code: 'source_unavailable',
-    });
-    await db`update allrice_storage_objects set state='ready',retention_until=clock_timestamp()-interval '1 hour' where id=${objectId}`;
-    await expect(publish()).rejects.toMatchObject({
-      code: 'source_unavailable',
-    });
-    await db`update allrice_storage_objects set state='deleted',retention_until=null,deleted_at=clock_timestamp() where id=${objectId}`;
-    await expect(publish()).rejects.toMatchObject({
-      code: 'source_unavailable',
-    });
-    await db`update allrice_storage_objects set state='ready',deleted_at=null where id=${objectId}`;
-
     const platformTestId = randomUUID();
-    const platformObjectId = randomUUID();
     await db`insert into allrice_platform_employee_test_runs
       (id,employee_id,revision_id,requested_by_label,status,input,purpose,completed_at)
       select ${platformTestId},employee_id,id,'fixture','succeeded','{}','platform_preview',clock_timestamp()
       from allrice_platform_employee_revisions order by id limit 1`;
-    await db`insert into allrice_storage_objects
-      (id,organization_id,workspace_id,owner_id,object_key,category,media_type,size_bytes,checksum,visibility,immutable,state)
-      select ${platformObjectId},organization_id,workspace_id,owner_id,replace(object_key,id::text,${platformObjectId}),
-        category,media_type,size_bytes,checksum,visibility,immutable,state
-      from allrice_storage_objects where id=${objectId}`;
-    await db`insert into allrice_deliverable_versions
-      (organization_id,workspace_id,owner_id,object_id,series_id,version,platform_test_run_id,file_name,format)
-      values (${organizationId},${workspaceId},${personId},${platformObjectId},${randomUUID()},1,${platformTestId},'platform-test.md','markdown')`;
-    await expect(
-      materials.publishFile(
-        context,
-        {
-          ...input,
-          objectId: platformObjectId,
-        },
-        (reading) =>
-          deliverables.download(
-            context,
-            { objectId: platformObjectId },
-            reading,
-          ),
-        signal,
-      ),
-    ).rejects.toMatchObject({ code: 'source_unavailable' });
+    for (const boundary of [
+      'pending',
+      'expired',
+      'deleted',
+      'platform',
+      'legacy-run',
+    ] as const) {
+      // Seed independent rows; a real ready object is immutable.
+      const target = randomUUID(),
+        version = randomUUID();
+      const state =
+        boundary === 'pending' || boundary === 'deleted' ? boundary : 'ready';
+      const platform = boundary === 'platform';
+      const sourceRun = boundary === 'legacy-run' ? f.task.runId : runId;
+      await db`insert into allrice_storage_objects
+        (id,organization_id,workspace_id,owner_id,object_key,category,media_type,size_bytes,checksum,visibility,immutable,state,retention_until,deleted_at)
+        select ${target},organization_id,workspace_id,owner_id,replace(object_key,id::text,${target}),
+          category,media_type,size_bytes,checksum,visibility,immutable,${state},
+          case when ${boundary === 'expired'} then clock_timestamp()-interval '1 hour' end,
+          case when ${state === 'deleted'} then clock_timestamp() end
+        from allrice_storage_objects where id=${objectId}`;
+      await db`insert into allrice_deliverable_versions
+        (id,organization_id,workspace_id,owner_id,object_id,series_id,version,session_id,platform_test_run_id,file_name,format)
+        values (${version},${organizationId},${workspaceId},${personId},${target},${randomUUID()},1,
+          ${platform ? null : f.session},${platform ? platformTestId : null},${boundary + '.md'},'markdown')`;
+      await db`insert into allrice_workbench_artifacts
+        (version_id,organization_id,workspace_id,owner_id,run_id,kind,provenance,request_id,request_digest)
+        values (${version},${organizationId},${workspaceId},${personId},${sourceRun},'file',
+          ${db.json({ kind: 'tool_result', runId: sourceRun, operationId: null, stepId: executionId })},
+          ${'dsh-delivery:' + randomUUID()},${'sha256:' + '0'.repeat(64)})`;
+      await expect(publish(context, target), boundary).rejects.toMatchObject({
+        code: 'source_unavailable',
+      });
+    }
     expect(
       (await materials.listCurrent(peer, { workspaceId }, signal)).references,
     ).toEqual([]);
