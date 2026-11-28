@@ -282,6 +282,8 @@ suite('4.0 archive while viewing a session', () => {
               return route.fulfill({ status: 404 });
             }
             if (replacement !== 'unconfirmed') identityRechecked.resolve();
+            if (archived && query.get('threadId') === current)
+              return route.fulfill({ status: 404 });
           }
           if (archived && replacement === 'signed-out')
             return route.fulfill({ status: 401 });
@@ -456,6 +458,7 @@ suite('4.0 archive while viewing a session', () => {
               const archive = scope && archives?.get(scope);
               if (!scope || !archives || !archive)
                 throw Error('Missing active archive binding');
+              history.pushState(history.state, '', location.href);
               archives.set(scope, (...args) =>
                 archive(...args).finally(() => {
                   document.documentElement.dataset.fixtureArchiveSettled =
@@ -618,8 +621,38 @@ suite('4.0 archive while viewing a session', () => {
         expect(closedThreads).toEqual([current]);
         expect(await page.locator('iframe').count()).toBe(3);
         await frame.getByRole('button', { name: '关闭归档' }).click();
+        const waitForStaleSelection = () =>
+          page.waitForResponse((response) => {
+            const url = new URL(response.url());
+            return (
+              url.pathname === '/api/v1/d-entry/identity' &&
+              url.searchParams.get('access') === 'execute' &&
+              url.searchParams.get('threadId') === current
+            );
+          });
+        if (receiptFirst) {
+          const check = waitForStaleSelection();
+          await page.goBack();
+          expect((await check).status()).toBe(404);
+          await page.waitForURL(
+            (url) => url.searchParams.get('threadId') === next,
+          );
+          await frame.locator(`#app[data-thread-id="${next}"]`).waitFor();
+        }
         for (const colleague of colleagues)
           await switchEmployee(colleague.name, colleague.employeeInstanceId);
+        if (receiptFirst) {
+          const check = waitForStaleSelection();
+          await row.press('Enter');
+          expect((await check).status()).toBe(404);
+          const colleague = colleagues.at(-1)!;
+          expect(new URL(page.url()).searchParams.get('threadId')).toBe(
+            colleague.threadId,
+          );
+          await frame
+            .locator(`#app[data-thread-id="${colleague.threadId}"]`)
+            .waitFor();
+        }
         await switchEmployee('文案助手', employee.employeeInstanceId);
         expect(new URL(page.url()).searchParams.get('threadId')).toBe(next);
         expect(documents).toEqual([...initialDocuments, next]);
