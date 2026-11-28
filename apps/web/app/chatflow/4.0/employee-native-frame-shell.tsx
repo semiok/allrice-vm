@@ -49,6 +49,7 @@ export type EmployeeFrameOwner = {
   wasThreadArchived(threadId: string): boolean;
   archived(path: string): void;
   resetLogin(): void;
+  confirmLogin(): Promise<boolean>;
   revoked(recover?: RecoverSelection, preserveSlot?: boolean): void;
   bindMemoryWrites: ReturnType<typeof createEmployeeMemoryPageWrites>;
 };
@@ -154,6 +155,32 @@ export function EmployeeNativeFrameShell({
     update({ type: 'reset' });
   }, [update]);
 
+  const confirmLogin = useCallback(async () => {
+    const signal = lifetime.current?.signal;
+    if (!signal || signal.aborted || replacingLogin.current) return false;
+    const check = ++loginCheckSequence.current;
+    const response = await fetch('/api/v1/auth/session', {
+      cache: 'no-store',
+      credentials: 'same-origin',
+      signal,
+    });
+    const value = response.ok ? await response.json() : undefined;
+    if (signal.aborted || replacingLogin.current) return false;
+    const expected = loginSessionId.current;
+    if (
+      response.status === 401 ||
+      (expected &&
+        typeof value?.context?.sessionId === 'string' &&
+        value.context.sessionId !== expected)
+    ) {
+      if (check === loginCheckSequence.current) resetLogin();
+      return false;
+    }
+    if (!response.ok || (expected && !value?.context?.sessionId))
+      throw new EmployeeEntryError(response.status);
+    return true;
+  }, [resetLogin]);
+
   const request = useCallback(
     (intent: Intent) => {
       if (replacingLogin.current || leavingWorkspace.current) return;
@@ -167,6 +194,19 @@ export function EmployeeNativeFrameShell({
       };
       const threadId = intent.selection.threadId;
       if (!threadId || !archivedThreads.current.has(threadId)) return select();
+      if (intent.resumeEmployee) {
+        const { workspaceId, employeeInstanceId } = intent.selection;
+        const selection = { workspaceId, employeeInstanceId };
+        // An employee heading resumes the employee, even if its sidebar
+        // snapshot still lists a now-archived first session.
+        intent = {
+          ...intent,
+          selection,
+          query: new URLSearchParams(selection).toString(),
+          reopen: true,
+        };
+        return select();
+      }
       const signal = lifetime.current?.signal;
       if (!signal) return;
       const stillCurrent = () =>
@@ -323,24 +363,10 @@ export function EmployeeNativeFrameShell({
         const intent = lastIntent.current;
         if (!preserveSlot) update({ type: 'invalidate', id });
         if (!lifetime.current) return;
-        const check = ++loginCheckSequence.current;
         const signal = lifetime.current.signal;
-        void fetch('/api/v1/auth/session', {
-          cache: 'no-store',
-          credentials: 'same-origin',
-          signal,
-        })
-          .then(async (response) => {
-            const value = response.ok ? await response.json() : undefined;
-            if (signal.aborted) return;
-            if (
-              response.status === 401 ||
-              (loginSessionId.current &&
-                typeof value?.context?.sessionId === 'string' &&
-                value.context.sessionId !== loginSessionId.current)
-            ) {
-              if (check === loginCheckSequence.current) resetLogin();
-            } else if (response.ok && recoverVisible && recover) {
+        void confirmLogin()
+          .then(async (confirmed) => {
+            if (confirmed && recoverVisible && recover) {
               const path = await recover(signal);
               if (
                 path &&
@@ -380,9 +406,17 @@ export function EmployeeNativeFrameShell({
         update({ type: 'joined', id, confirmed });
       },
       resetLogin,
+      confirmLogin,
       bindMemoryWrites,
     }),
-    [bindMemoryWrites, leaveWorkspace, request, resetLogin, update],
+    [
+      bindMemoryWrites,
+      confirmLogin,
+      leaveWorkspace,
+      request,
+      resetLogin,
+      update,
+    ],
   );
 
   const opening = pool.frames.find((frame) => frame.phase === 'opening');
@@ -525,6 +559,7 @@ type Driver = {
   wasThreadArchived(threadId: string): boolean;
   archived(id: number, path: string): void;
   resetLogin(): void;
+  confirmLogin(): Promise<boolean>;
   revoked(id: number, recover?: RecoverSelection, preserveSlot?: boolean): void;
   navigate(
     selection: DEntrySelectionInput,
@@ -574,6 +609,7 @@ function FrameSlot({
       wasThreadArchived: driver.wasThreadArchived,
       archived: (path) => driver.archived(frame.id, path),
       resetLogin: driver.resetLogin,
+      confirmLogin: driver.confirmLogin,
       revoked: (recover, preserveSlot) =>
         driver.revoked(frame.id, recover, preserveSlot),
       bindMemoryWrites: driver.bindMemoryWrites,

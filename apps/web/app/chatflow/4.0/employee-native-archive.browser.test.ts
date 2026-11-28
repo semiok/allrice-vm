@@ -29,6 +29,7 @@ suite('4.0 archive while viewing a session', () => {
     'existing',
     'new',
     'receipt-first',
+    'history-new',
     'rejected',
     'signed-out',
     'unconfirmed',
@@ -45,8 +46,9 @@ suite('4.0 archive while viewing a session', () => {
       const current = randomUUID();
       const next = randomUUID();
       const receiptFirst = replacement === 'receipt-first';
+      const historyNew = replacement === 'history-new';
       const existing = replacement === 'existing' || receiptFirst;
-      const remaining = replacement !== 'new';
+      const remaining = replacement !== 'new' && !historyNew;
       const stamp = '2026-11-28T00:00:00.000Z';
       const session = (id: string, title: string) => ({
         ...employee,
@@ -65,7 +67,7 @@ suite('4.0 archive while viewing a session', () => {
       const successor = session(next, existing ? '已有对话' : '新建对话');
       const archive = { ...original, archivedAt: stamp };
       const colleagues =
-        existing || replacement === 'new'
+        existing || historyNew || replacement === 'new'
           ? ['审稿助手', '资料助手'].map((name) => ({
               name,
               employeeInstanceId: randomUUID(),
@@ -87,6 +89,9 @@ suite('4.0 archive while viewing a session', () => {
       const finishRemoteClose = deferred<() => Promise<void>>();
       const identityRechecked = deferred<void>();
       const replacementPrewarm = deferred<void>();
+      const finalLoginRequested = deferred<void>();
+      const allowFinalLogin = deferred<void>();
+      let localCloseReleased = false;
       const require = createRequire(
         new URL(
           '../../../../../packages/dsh-web-composition/package.json',
@@ -297,13 +302,17 @@ suite('4.0 archive while viewing a session', () => {
             },
           });
         });
-        await page.route('**/api/v1/auth/session', (route) =>
-          route.fulfill({ json: { user: { id: personId } } }),
-        );
+        await page.route('**/api/v1/auth/session', async (route) => {
+          if (receiptFirst && localCloseReleased) {
+            finalLoginRequested.resolve();
+            await allowFinalLogin.promise;
+          }
+          return route.fulfill({ json: { user: { id: personId } } });
+        });
         await page.route('**/api/v1/sessions?**', async (route) => {
           if (route.request().method() === 'POST') {
             employeeEntryRequests.push(route.request().postDataJSON());
-            if (replacement === 'new') created = true;
+            if (replacement === 'new' || historyNew) created = true;
             return route.fulfill({ json: { ...employee, threadId: next } });
           }
           const query = new URL(route.request().url()).searchParams;
@@ -450,6 +459,15 @@ suite('4.0 archive while viewing a session', () => {
             history.replaceState(history.state, '', previous);
             history.pushState(history.state, '', beforeArchive);
           }, next);
+        if (historyNew)
+          await page.evaluate((operationId) => {
+            const original = location.href;
+            const previous = new URL(original);
+            previous.searchParams.delete('threadId');
+            previous.searchParams.set('new', operationId);
+            history.replaceState(history.state, '', previous);
+            history.pushState(history.state, '', original);
+          }, next);
         if (receiptFirst)
           await page.evaluate(
             (scope) => {
@@ -550,6 +568,10 @@ suite('4.0 archive while viewing a session', () => {
             .getAttribute('data-fixture-workbench-failed'),
         ).toBeNull();
         expect(documents).toEqual(initialDocuments);
+        if (historyNew) {
+          await page.goBack();
+          await page.waitForURL((url) => url.searchParams.get('new') === next);
+        }
         allowPatchReply.resolve();
         expect((await reply).status()).toBe(200);
         await identityRechecked.promise;
@@ -576,9 +598,16 @@ suite('4.0 archive while viewing a session', () => {
           );
           expect(documents).toEqual(initialDocuments);
         }
+        localCloseReleased = true;
         await frame
           .locator('#app')
           .evaluate(() => Reflect.get(window, 'finishFixtureClose')());
+        if (receiptFirst) {
+          await finalLoginRequested.promise;
+          expect(documents).toEqual(initialDocuments);
+          expect(employeeEntryRequests).toEqual([]);
+          allowFinalLogin.resolve();
+        }
         if (replacement === 'new') {
           // Let the shell receive the local close first. It still cannot
           // ask for a replacement until the carrier's close is confirmed.
@@ -616,7 +645,16 @@ suite('4.0 archive while viewing a session', () => {
             .getAttribute('data-fixture-workbench-failed'),
         ).toBeNull();
         expect(documents).toEqual([...initialDocuments, next]);
-        expect(employeeEntryRequests).toEqual([{ selection: employee }]);
+        expect(employeeEntryRequests).toEqual(
+          replacement === 'existing'
+            ? []
+            : [
+                {
+                  selection: employee,
+                  ...(historyNew && { operationId: next }),
+                },
+              ],
+        );
         expect(patchFailures).toEqual([]);
         expect(closedThreads).toEqual([current]);
         expect(await page.locator('iframe').count()).toBe(3);
@@ -663,6 +701,7 @@ suite('4.0 archive while viewing a session', () => {
           .evaluate(() => Reflect.get(window, 'finishFixtureClose')());
       } finally {
         allowPatchReply.resolve();
+        allowFinalLogin.resolve();
         await context.close();
       }
     },

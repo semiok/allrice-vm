@@ -89,7 +89,11 @@ type ThreadHandoff = {
 };
 
 type ActiveArchive = {
-  navigation?: { selection: DEntrySelectionInput; reopen: boolean };
+  navigation?: {
+    selection: DEntrySelectionInput;
+    reopen: boolean;
+    operationId?: string;
+  };
   withdrawn?: () => void;
   joined: Promise<void>;
 };
@@ -545,7 +549,11 @@ function EmployeeNativePane({
       }
     };
     loaded.current = documentLoaded;
-    function activateSelection(query: string, warmup?: EntryWarmup) {
+    function activateSelection(
+      query: string,
+      warmup?: EntryWarmup,
+      reuseFrame = true,
+    ) {
       const params = new URLSearchParams(query);
       const same = (key: 'workspaceId' | 'employeeInstanceId') =>
         params.getAll(key).length === 1 &&
@@ -556,7 +564,10 @@ function EmployeeNativePane({
         // Old local/remote resources have already joined. Keep the DOM frame
         // while the new thread obtains its own page scope and document.
         retainFrame:
-          !!frame.current && same('workspaceId') && same('employeeInstanceId'),
+          reuseFrame &&
+          !!frame.current &&
+          same('workspaceId') &&
+          same('employeeInstanceId'),
       });
     }
     const applyQuery = () => {
@@ -625,6 +636,7 @@ function EmployeeNativePane({
       selection: DEntrySelectionInput,
       reopen = false,
       archivedThread?: string,
+      operationId?: string,
     ) {
       const params = new URLSearchParams(
         Object.entries(selection).filter(
@@ -632,9 +644,10 @@ function EmployeeNativePane({
         ),
       );
       const newThread = prepare && !selection.threadId && !reopen;
-      const target = params.toString() + (newThread ? '&new' : '');
+      const target =
+        params.toString() + (newThread ? '&new=' + (operationId ?? '') : '');
       if (pendingNavigation?.target === target) return;
-      if (newThread) params.set('new', crypto.randomUUID());
+      if (newThread) params.set('new', operationId ?? crypto.randomUUID());
       const joining = !!pendingNavigation;
       pendingNavigation = {
         target,
@@ -661,8 +674,22 @@ function EmployeeNativePane({
           assetUrls.current,
         );
       }
-      void retire().then((closed) => {
+      void retire().then(async (closed) => {
         if (replace.current !== applyQuery || detached) return;
+        if (closed && archivedThread && owner) {
+          const login = await owner.confirmLogin().catch(() => undefined);
+          if (replace.current !== applyQuery || detached || login === false)
+            return;
+          if (login === undefined) {
+            nextWarmup?.lifetime.abort();
+            nextWarmup = undefined;
+            nextQuery.current = pendingNavigation!.query;
+            pendingNavigation = undefined;
+            setStatus('failed');
+            setSettled(true);
+            return;
+          }
+        }
         const query = pendingNavigation!.query;
         pendingNavigation = undefined;
         const warmup = nextWarmup;
@@ -677,13 +704,15 @@ function EmployeeNativePane({
             (superseded || nextQuery.current !== displayedQuery.current)
           ) {
             warmup?.lifetime.abort();
-            activateSelection(nextQuery.current);
+            activateSelection(nextQuery.current, undefined, !archivedThread);
           } else if (prepare && location.pathname === '/chatflow/4.0') {
             nextQuery.current = query;
             pendingWarmup.current = warmup;
             if (location.search !== '?' + query || owner)
               commitRoute(query, archivedThread === undefined);
-            activateSelection(query, warmup);
+            // Remove the archived iframe's joint browser history after it has
+            // joined, so Back cannot restore an abandoned native document.
+            activateSelection(query, warmup, !archivedThread);
           } else location.assign('/chatflow/4.0?' + query);
         } else {
           warmup?.lifetime.abort();
@@ -794,12 +823,15 @@ function EmployeeNativePane({
                 leaveEmployeePage();
               else if (
                 next &&
-                (!confirmed || next.selection.threadId !== archivedThread)
+                (confirmed
+                  ? next.selection.threadId !== archivedThread
+                  : !!next.operationId || !stillSelected(next.selection))
               )
                 navigate(
                   next.selection,
                   next.reopen,
                   confirmed ? archivedThread : undefined,
+                  next.operationId,
                 );
               else if (confirmed)
                 navigate(
@@ -1221,8 +1253,16 @@ function EmployeeNativePane({
     const restore = (query: string) => {
       restoredQuery = query;
       if (activeArchive) {
-        const selection = restoredSelection(query);
-        if (selection) activeArchive.navigation = { selection, reopen: true };
+        try {
+          const { selection, operationId } = employeeEntryQuery(query, prepare);
+          activeArchive.navigation = {
+            selection,
+            reopen: operationId === undefined,
+            operationId,
+          };
+        } catch {
+          // An invalid history address cannot replace a pending entry.
+        }
         return;
       }
       if (switching && !navigating) {
