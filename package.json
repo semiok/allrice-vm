@@ -52,7 +52,7 @@
     "met62:auth-smoke": "pnpm acceptance:platform-governance",
     "preflight": "node scripts/preflight.mjs",
     "build:d-entry-sources": "pnpm --filter @allrice/contracts build && pnpm --filter @allrice/d-entry-principal build && pnpm --filter @allrice/dsh-native-history-source build",
-    "build:test-sources": "pnpm build:d-entry-sources && pnpm --filter @allrice/dsh-web-composition build",
+    "build:test-sources": "pnpm --filter @allrice/worker... --filter @allrice/dsh-web-composition build",
     "test": "pnpm build:test-sources && node --test --test-concurrency=1 scripts/ci-integration-tests.node.test.mjs && vitest run",
     "test:compose": "bash scripts/compose-smoke.sh",
     "typecheck": "pnpm build:d-entry-sources && pnpm -r --if-present run typecheck && pnpm typecheck:integration",

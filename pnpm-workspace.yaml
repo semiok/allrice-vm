@@ -134,3 +134,4 @@ overrides:
   'zustand@4.4.7>use-sync-external-store': 1.6.0
 patchedDependencies:
   'next@16.2.1': patches/next@16.2.1.patch
+  'postgres@3.4.9': patches/postgres@3.4.9.patch

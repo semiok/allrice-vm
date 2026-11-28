@@ -14,6 +14,9 @@ patchedDependencies:
   next@16.2.1:
     hash: 5c271ca6e6c099a69a31bf99c1e046ed5523623a0102fff23f6ed2b45122ce49
     path: patches/next@16.2.1.patch
+  postgres@3.4.9:
+    hash: f9bca71933311f0af8f94caa67a9dbe4cf22aec0944ab8a2643c2331ddd5179c
+    path: patches/postgres@3.4.9.patch
 
 importers:
 
@@ -723,7 +726,7 @@ importers:
         version: 1.30.0(zod@4.4.3)
       postgres:
         specifier: ^3.4.7
-        version: 3.4.9
+        version: 3.4.9(patch_hash=f9bca71933311f0af8f94caa67a9dbe4cf22aec0944ab8a2643c2331ddd5179c)
       zod:
         specifier: ^4.4.3
         version: 4.4.3
@@ -751,6 +754,9 @@ importers:
       '@deepseek-ai/cordis':
         specifier: 4.0.5
         version: 4.0.5(@deepseek-ai/cordis-plugin-include@1.0.10)(@deepseek-ai/cordis-plugin-loader@1.0.6)
+      '@deepseek-ai/dsh-agent':
+        specifier: 0.2.1-rc.2
+        version: 0.2.1-rc.2(ba922ad4037e40def714bb7e19d35103)
       '@deepseek-ai/dsh-api-gateway':
         specifier: 0.2.1-rc.2
         version: 0.2.1-rc.2(@deepseek-ai/cordis@4.0.5)
@@ -772,6 +778,12 @@ importers:
       '@deepseek-ai/dsh-session':
         specifier: 0.2.1-rc.2
         version: 0.2.1-rc.2(@deepseek-ai/cordis@4.0.5)(@deepseek-ai/dsh-scope@0.2.1-rc.2(@deepseek-ai/cordis@4.0.5))
+      '@deepseek-ai/dsh-skill':
+        specifier: 0.2.1-rc.2
+        version: 0.2.1-rc.2(@deepseek-ai/cordis@4.0.5)(@deepseek-ai/dsh-llm@0.2.1-rc.2(@deepseek-ai/cordis@4.0.5))(@deepseek-ai/dsh-scope@0.2.1-rc.2(@deepseek-ai/cordis@4.0.5))
+      '@deepseek-ai/dsh-tools':
+        specifier: 0.2.1-rc.2
+        version: 0.2.1-rc.2(f4f5dafa2004c02f6afbbbc8518bca23)
       '@deepseek-ai/dsh-typert-protocol':
         specifier: 0.2.1-rc.2
         version: 0.2.1-rc.2(@deepseek-ai/cordis@4.0.5)
@@ -823,7 +835,7 @@ importers:
         version: 8.23.1
       postgres:
         specifier: ^3.4.7
-        version: 3.4.9
+        version: 3.4.9(patch_hash=f9bca71933311f0af8f94caa67a9dbe4cf22aec0944ab8a2643c2331ddd5179c)
       zod:
         specifier: ^4.4.3
         version: 4.4.3
@@ -905,6 +917,9 @@ importers:
       '@deepseek-ai/dsh':
         specifier: 0.2.1-rc.2
         version: 0.2.1-rc.2(e4510004199143f731a07f1bacc5d1c2)
+      '@deepseek-ai/dsh-api-remotes':
+        specifier: 0.2.1-rc.2
+        version: 0.2.1-rc.2(@deepseek-ai/cordis@4.0.5)(@deepseek-ai/dsh-scope@0.2.1-rc.2(@deepseek-ai/cordis@4.0.5))
       '@deepseek-ai/dsh-api-session-controller':
         specifier: 0.2.1-rc.2
         version: 0.2.1-rc.2(e7a0c1420fa7e4ca9fdc0707ab0ded72)
@@ -914,9 +929,15 @@ importers:
       '@deepseek-ai/dsh-client-connection':
         specifier: 0.2.1-rc.2
         version: 0.2.1-rc.2(@deepseek-ai/cordis@4.0.5)(@deepseek-ai/dsh-scope@0.2.1-rc.2(@deepseek-ai/cordis@4.0.5))
+      '@deepseek-ai/dsh-client-locale':
+        specifier: 0.2.1-rc.2
+        version: 0.2.1-rc.2(@deepseek-ai/cordis@4.0.5)
       '@deepseek-ai/dsh-client-modules':
         specifier: 0.2.1-rc.2
         version: 0.2.1-rc.2(@deepseek-ai/cordis@4.0.5)
+      '@deepseek-ai/dsh-client-ui-chat':
+        specifier: 0.2.1-rc.2
+        version: 0.2.1-rc.2(@deepseek-ai/cordis@4.0.5)(@types/react@19.2.18)
       '@deepseek-ai/dsh-client-ui-conversation':
         specifier: 0.2.1-rc.2
         version: 0.2.1-rc.2(@deepseek-ai/cordis@4.0.5)(@types/react@19.2.18)
@@ -944,6 +965,9 @@ importers:
       '@deepseek-ai/dsh-client-ui-sidebar':
         specifier: 0.2.1-rc.2
         version: 0.2.1-rc.2(@deepseek-ai/cordis@4.0.5)
+      '@deepseek-ai/dsh-client-ui-deliverables':
+        specifier: 0.2.1-rc.2
+        version: 0.2.1-rc.2(@deepseek-ai/cordis@4.0.5)
       '@deepseek-ai/dsh-client-ui-sidebar-right':
         specifier: 0.2.1-rc.2
         version: 0.2.1-rc.2(@deepseek-ai/cordis@4.0.5)
@@ -962,9 +986,15 @@ importers:
       '@deepseek-ai/dsh-client-web':
         specifier: 0.2.1-rc.2
         version: 0.2.1-rc.2(@deepseek-ai/cordis@4.0.5)(@types/react@19.2.18)(node-addon-require-builtin@0.1.9)
+      '@deepseek-ai/dsh-session-reference':
+        specifier: 0.2.1-rc.2
+        version: 0.2.1-rc.2(a2f1efffe5952430d76fddc46856f267)
       '@deepseek-ai/dsh-subagent':
         specifier: 0.2.1-rc.2
         version: 0.2.1-rc.2(35798409003075a790d2e345ef752118)
+      '@deepseek-ai/dsh-util-workspace-path':
+        specifier: 0.2.1-rc.2
+        version: 0.2.1-rc.2(@deepseek-ai/cordis@4.0.5)
       '@types/react':
         specifier: 19.2.18
         version: 19.2.18
@@ -1004,7 +1034,7 @@ importers:
         version: link:../model-gateway
       postgres:
         specifier: 3.4.9
-        version: 3.4.9
+        version: 3.4.9(patch_hash=f9bca71933311f0af8f94caa67a9dbe4cf22aec0944ab8a2643c2331ddd5179c)
 
   packages/file-archives:
     dependencies:
@@ -1035,7 +1065,7 @@ importers:
         version: 0.2.1-rc.2(@deepseek-ai/cordis@4.0.5)
       postgres:
         specifier: ^3.4.7
-        version: 3.4.9
+        version: 3.4.9(patch_hash=f9bca71933311f0af8f94caa67a9dbe4cf22aec0944ab8a2643c2331ddd5179c)
       undici:
         specifier: 7.29.0
         version: 7.29.0
@@ -1084,7 +1114,7 @@ importers:
         version: link:../contracts
       postgres:
         specifier: 3.4.9
-        version: 3.4.9
+        version: 3.4.9(patch_hash=f9bca71933311f0af8f94caa67a9dbe4cf22aec0944ab8a2643c2331ddd5179c)
 
   packages/project-runtime:
     dependencies:
@@ -14631,7 +14661,7 @@ snapshots:
     dependencies:
       xtend: 4.0.2
 
-  postgres@3.4.9: {}
+  postgres@3.4.9(patch_hash=f9bca71933311f0af8f94caa67a9dbe4cf22aec0944ab8a2643c2331ddd5179c): {}
 
   powershell-utils@0.2.1: {}
 

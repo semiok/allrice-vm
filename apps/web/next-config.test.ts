@@ -27,17 +27,21 @@ function readConfig(name: string) {
   return parsed;
 }
 
-it('keeps full test type coverage while production retains every non-test root and compiler option', () => {
+it('keeps full test type coverage while production retains application roots and compiler options', () => {
   const full = readConfig('tsconfig.json');
   const production = readConfig('tsconfig.next-build.json');
   const suffixes = ['.test.ts', '.test.tsx', '.spec.ts', '.spec.tsx'];
+  const archiveFixture = join(directory, 'test/employee-archive-page.tsx');
+  expect(full.fileNames).toContain(archiveFixture);
   expect(full.fileNames).toContain(
     join(directory, 'app/chatflow/reference-library.browser.test.ts'),
   );
   expect(new Set(production.fileNames)).toEqual(
     new Set(
       full.fileNames.filter(
-        (file) => !suffixes.some((suffix) => file.endsWith(suffix)),
+        (file) =>
+          file !== archiveFixture &&
+          !suffixes.some((suffix) => file.endsWith(suffix)),
       ),
     ),
   );
