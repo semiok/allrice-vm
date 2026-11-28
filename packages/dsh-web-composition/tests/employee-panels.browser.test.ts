@@ -653,6 +653,7 @@ suite('installed native employee panels with synthetic business owner', () => {
     state = 'list';
     context = await browser.newContext({
       viewport: { width: 1440, height: 1000 },
+      locale: 'zh-CN',
       deviceScaleFactor: 1,
       reducedMotion: 'reduce',
       timezoneId: 'UTC',

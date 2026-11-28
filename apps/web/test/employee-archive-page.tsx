@@ -1,6 +1,7 @@
 // Isolated real tenant/owner/shared detail entry; synthetic HTTP, no auth bypass.
 import { useState, type ComponentProps } from 'react';
 import { createRoot } from 'react-dom/client';
+import type { EmployeeInstance } from '@allrice/contracts';
 import { EmployeeSidebar } from '../../../packages/dsh-web-composition/src/employee-sidebar';
 import { EmployeeFirstStart } from '../app/chatflow/4.0/employee-first-start';
 import type { Workspace } from '../app/chatflow/chatflow-types';
@@ -95,7 +96,7 @@ function NativeSidebarFixture() {
       management: {
         scopeId: id(90),
         headers: archiveHeaders,
-        onEmployeeChanged: (instance) =>
+        onEmployeeChanged: (instance: EmployeeInstance) =>
           setWorkspace((current) => ({
             ...current,
             employees: current.employees.map((employee) => ({
