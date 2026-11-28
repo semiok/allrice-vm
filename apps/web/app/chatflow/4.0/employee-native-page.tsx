@@ -81,6 +81,11 @@ type ThreadHandoff = {
   scopeId?: string;
 };
 
+type ActiveArchive = {
+  navigation?: { selection: DEntrySelectionInput; reopen: boolean };
+  withdrawn?: () => void;
+};
+
 type EntryWarmup = {
   selection: DEntrySelectionInput;
   lifetime: AbortController;
@@ -252,12 +257,7 @@ export function EmployeeNativePage({
     let documentStarted = false;
     let discardingPendingDocument = false;
     let remoteRevoked = false;
-    let activeArchive:
-      | {
-          navigation?: { selection: DEntrySelectionInput; reopen: boolean };
-          withdrawn?: () => void;
-        }
-      | undefined;
+    let activeArchive: ActiveArchive | undefined;
     const unconfirmedArchives = new Set<string>();
     const archiveLifetime = new AbortController();
     const archiveHost: ActiveSessionArchiveHost = window;
@@ -626,7 +626,7 @@ export function EmployeeNativePage({
         activeArchive
       )
         throw new DOMException('Employee page is closed', 'AbortError');
-      const archive: NonNullable<typeof activeArchive> = {};
+      const archive: ActiveArchive = {};
       activeArchive = archive;
       const stillCurrent = () =>
         !detached &&
