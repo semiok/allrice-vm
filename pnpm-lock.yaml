@@ -14,6 +14,9 @@ patchedDependencies:
   next@16.2.1:
     hash: 5c271ca6e6c099a69a31bf99c1e046ed5523623a0102fff23f6ed2b45122ce49
     path: patches/next@16.2.1.patch
+  postgres@3.4.9:
+    hash: d94de05854d02008303764ccc5f96128041ac572574f8656fb0661217df4764d
+    path: patches/postgres@3.4.9.patch
 
 importers:
 
@@ -723,7 +726,7 @@ importers:
         version: 1.30.0(zod@4.4.3)
       postgres:
         specifier: ^3.4.7
-        version: 3.4.9
+        version: 3.4.9(patch_hash=d94de05854d02008303764ccc5f96128041ac572574f8656fb0661217df4764d)
       zod:
         specifier: ^4.4.3
         version: 4.4.3
@@ -832,7 +835,7 @@ importers:
         version: 8.23.1
       postgres:
         specifier: ^3.4.7
-        version: 3.4.9
+        version: 3.4.9(patch_hash=d94de05854d02008303764ccc5f96128041ac572574f8656fb0661217df4764d)
       zod:
         specifier: ^4.4.3
         version: 4.4.3
@@ -1031,7 +1034,7 @@ importers:
         version: link:../model-gateway
       postgres:
         specifier: 3.4.9
-        version: 3.4.9
+        version: 3.4.9(patch_hash=d94de05854d02008303764ccc5f96128041ac572574f8656fb0661217df4764d)
 
   packages/file-archives:
     dependencies:
@@ -1062,7 +1065,7 @@ importers:
         version: 0.2.1-rc.2(@deepseek-ai/cordis@4.0.5)
       postgres:
         specifier: ^3.4.7
-        version: 3.4.9
+        version: 3.4.9(patch_hash=d94de05854d02008303764ccc5f96128041ac572574f8656fb0661217df4764d)
       undici:
         specifier: 7.29.0
         version: 7.29.0
@@ -1111,7 +1114,7 @@ importers:
         version: link:../contracts
       postgres:
         specifier: 3.4.9
-        version: 3.4.9
+        version: 3.4.9(patch_hash=d94de05854d02008303764ccc5f96128041ac572574f8656fb0661217df4764d)
 
   packages/project-runtime:
     dependencies:
@@ -14658,7 +14661,7 @@ snapshots:
     dependencies:
       xtend: 4.0.2
 
-  postgres@3.4.9: {}
+  postgres@3.4.9(patch_hash=d94de05854d02008303764ccc5f96128041ac572574f8656fb0661217df4764d): {}
 
   powershell-utils@0.2.1: {}
 
