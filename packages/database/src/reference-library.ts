@@ -1057,13 +1057,45 @@ async function requireReferenceArtifact(
     false,
     lock ? 'share' : false,
   );
+  // A 4.0 delivery is backed by the original native Run and capture step.
+  // That evidence is retained after the Run finishes or its VM stops.
   const [valid] = await tx`select dv.id from allrice_deliverable_versions dv
     join allrice_storage_objects o on o.id=dv.object_id and o.organization_id=dv.organization_id and o.workspace_id=dv.workspace_id and o.owner_id=dv.owner_id
+    join allrice_chat_sessions s on s.id=dv.session_id and s.organization_id=dv.organization_id and s.workspace_id=dv.workspace_id and s.owner_id=dv.owner_id
     left join allrice_workbench_artifacts a on a.version_id=dv.id and a.organization_id=dv.organization_id and a.workspace_id=dv.workspace_id and a.owner_id=dv.owner_id
     where dv.id=${versionId} and dv.organization_id=${context.organizationId} and dv.workspace_id=${context.workspaceId} and dv.owner_id=${context.actor.id}
       and dv.platform_test_run_id is null and o.state='ready' and o.deleted_at is null and (o.retention_until is null or o.retention_until>clock_timestamp())
       and ${businessDeliverablePredicate(tx)}
-      and exists(select 1 from allrice_employee_runs er where er.organization_id=dv.organization_id and er.workspace_id=dv.workspace_id and er.owner_id=dv.owner_id and er.session_id=dv.session_id and (a.run_id is null or a.run_id=er.run_id))
+      and (
+        (s.execution_generation='3.x' and exists(
+          select 1 from allrice_employee_runs er where er.organization_id=dv.organization_id
+            and er.workspace_id=dv.workspace_id and er.owner_id=dv.owner_id
+            and er.session_id=dv.session_id and (a.run_id is null or a.run_id=er.run_id)
+        ))
+        or (s.execution_generation='4.0' and s.d_entry_native_root is not null
+          and a.kind='file' and a.request_id like 'dsh-delivery:%'
+          and a.provenance->>'kind'='tool_result' and exists(
+            select 1 from allrice_runs r
+            join allrice_run_events e on e.run_id=r.id and e.organization_id=r.organization_id
+              and e.workspace_id=r.workspace_id and e.id::text=a.provenance->>'stepId'
+            where r.id=a.run_id and r.organization_id=dv.organization_id
+              and r.workspace_id=dv.workspace_id and r.owner_id=dv.owner_id and r.visibility='private'
+              and a.provenance->>'runId'=r.id::text
+              and r.execution_spec->>'generation'='4.0'
+              and r.execution_spec->>'source' in ('dsh-native-prompt','dsh-native-delegation')
+              and r.execution_spec->>'threadId'=s.id::text
+              and r.execution_spec->>'personId'=s.owner_id::text
+              and r.execution_spec->>'employeeInstanceId'=coalesce(s.employee_instance_id,s.employee_assignment_id)::text
+              and r.execution_spec->>'employeeRelease'=s.d_entry_native_root#>>'{identity,employeeVersionId}'
+              and r.execution_spec->>'vmId'=s.d_entry_native_root#>>'{host,binding,vmId}'
+              and r.execution_spec->>'rootSessionId'=s.d_entry_native_root->>'nativeSessionId'
+              and (r.execution_spec->>'forkedFromNativeSessionId') is not distinct from (s.d_entry_native_root->>'forkedFromNativeSessionId')
+              and e.event_type='step.started'
+              and e.payload->>'source'='dsh-native-attempt' and e.payload->>'kind'='assistant'
+              and e.payload->>'profile'=r.execution_spec->>'adapterId'
+              and e.payload->'contributingRequestIds' ? (r.execution_spec->>'nativeRequestId')
+          ))
+      )
     ${lock ? tx`for share of dv,o` : tx``}`;
   if (!valid) throw new ReferenceLibraryError('source_unavailable');
   return readArtifact(tx, context, candidate.session_id, versionId);
