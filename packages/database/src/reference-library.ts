@@ -1095,6 +1095,13 @@ async function requireReferenceArtifact(
               and e.payload->>'source'='dsh-native-attempt' and e.payload->>'kind'='assistant'
               and e.payload->>'profile'=r.execution_spec->>'adapterId'
               and e.payload->'contributingRequestIds' ? (r.execution_spec->>'nativeRequestId')
+              and (
+                (e.payload->>'sessionId'=r.execution_spec->>'rootSessionId'
+                  and e.payload->'parentSessionId'='null'::jsonb)
+                or (r.execution_spec->>'source'='dsh-native-delegation'
+                  and nullif(e.payload->>'sessionId','')<>r.execution_spec->>'rootSessionId'
+                  and nullif(e.payload->>'parentSessionId','')<>e.payload->>'sessionId')
+              )
           ))
       )
     ${lock ? tx`for share of dv,o` : tx``}`;

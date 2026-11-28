@@ -8,6 +8,7 @@ import { lockWorkspaceStorageQuota } from './core/storage-quota.ts';
 import { DataAccessError } from './data.ts';
 import { createDeliverablesPort } from './deliverables-port.ts';
 import { createEnterpriseMaterialsPort } from './enterprise-materials-port.ts';
+import { requireEmployeePanelsAccess } from './employee-panels-access.ts';
 import { createDEntryAuthorityFeed } from './d-entry-authority.ts';
 import * as rootPin from './d-entry-native-root.ts';
 import { dEntryReleasePolicyKey } from './d-entry-release-policy.ts';
@@ -265,12 +266,20 @@ suite('4.0 native Run audit projection with real PostgreSQL', () => {
       organizationId,
       workspaceId,
     }))!;
-    const publishRollout = (enabled: boolean) =>
+    const publishRollout = (
+      enabled: boolean,
+      additionalPeople: string[] = [],
+    ) =>
       db`insert into allrice_settings(scope_type,key,value)
         values ('system',${dEntryReleasePolicyKey},${db.json({
           revision: randomUUID(),
           defaultGeneration: '3.x',
-          selections: enabled ? [{ organizationId, personId }] : [],
+          selections: enabled
+            ? [personId, ...additionalPeople].map((id) => ({
+                organizationId,
+                personId: id,
+              }))
+            : [],
         })})
         on conflict(scope_type,scope_id,key) do update set value=excluded.value`;
     await publishRollout(true);
@@ -969,14 +978,32 @@ suite('4.0 native Run audit projection with real PostgreSQL', () => {
 
   it('offers and publishes captured native files through the employee panels, with live audience and revoke checks', async () => {
     const { db } = fixture;
-    const { f, context, owner, prompt, attempt, runId, executionId, readPin } =
-      await prepareNativeDelivery(true);
+    const {
+      f,
+      context,
+      owner,
+      prompt,
+      attempt,
+      runId,
+      executionId,
+      readPin,
+      publishRollout,
+    } = await prepareNativeDelivery(true);
     const { organizationId, workspaceId, personId } = owner;
     const peerId = randomUUID();
     await db`insert into allrice_users(id,email,display_name,password_hash)
       values (${peerId},${peerId + '@example.test'},'Material reader','not-login')`;
     await db`insert into allrice_memberships(organization_id,workspace_id,user_id,role)
       values (${organizationId},${workspaceId},${peerId},'member')`;
+    const peerEmployee = randomUUID();
+    await db.begin(async (tx) => {
+      await tx`insert into allrice_employee_assignments
+        (id,organization_id,workspace_id,employee_id,employee_version_id,user_id,is_default)
+        select ${peerEmployee},organization_id,workspace_id,employee_id,employee_version_id,${peerId},false
+        from allrice_employee_assignments where id=${f.assignment}`;
+      await ensureGeneralEmployeeInstance(tx, peerEmployee);
+    });
+    await publishRollout(true, [peerId]);
     const peer = (await authenticateSession(
       (await createSession(peerId)).token,
       {
@@ -1096,6 +1123,19 @@ suite('4.0 native Run audit projection with real PostgreSQL', () => {
       });
     }
     await db`update allrice_runs set execution_spec=${db.json(prompt)} where id=${runId}`;
+    for (const wrongStep of [
+      { ...attempt, sessionId: 'another-native-session' },
+      { ...attempt, parentSessionId: 'another-native-parent' },
+    ]) {
+      await db`update allrice_run_events set payload=${db.json(wrongStep)} where id=${executionId}`;
+      expect(
+        (await readWorkbenchDeliverables(context, { workspaceId, objectId }))
+          .files,
+      ).toMatchObject([{ objectId, canPublishReference: false }]);
+      await expect(publish()).rejects.toMatchObject({
+        code: 'source_unavailable',
+      });
+    }
     await db`delete from allrice_run_events where id=${executionId}`;
     await expect(publish()).rejects.toMatchObject({
       code: 'source_unavailable',
@@ -1156,9 +1196,30 @@ suite('4.0 native Run audit projection with real PostgreSQL', () => {
       (await materials.listCurrent(peer, { workspaceId }, signal)).references,
     ).toEqual([]);
 
-    const publication = await publish();
+    const panels = createEnterpriseMaterialsPort({
+      storage,
+      async requireCurrentAccess(actor, active, tx) {
+        active.throwIfAborted();
+        await requireEmployeePanelsAccess(
+          actor,
+          {
+            workspaceId,
+            employeeInstanceId:
+              actor.actor.id === peerId ? peerEmployee : f.assignment,
+          },
+          tx,
+        );
+      },
+    });
+    const publication = await panels.publishFile(
+      context,
+      input,
+      (reading) => deliverables.download(context, { objectId }, reading),
+      signal,
+    );
     const { revisionId, sourceId } = publication;
-    const list = () => materials.listCurrent(peer, { workspaceId }, signal);
+    const list = (actor = peer) =>
+      panels.query(actor, { category: 'all', query: 'native-present' }, signal);
     expect((await list()).references).toMatchObject([{ revisionId, sourceId }]);
     const claim = await claimReferenceProcessing();
     if (claim?.revisionId !== revisionId)
@@ -1171,17 +1232,13 @@ suite('4.0 native Run audit projection with real PostgreSQL', () => {
       { content: retainedText, start: 0, end: retainedText.length },
     ]);
     expect(
-      await materials.captureSelection(
-        peer,
-        { workspaceId, revisionId },
-        signal,
-      ),
+      await panels.captureSelection(peer, { workspaceId, revisionId }, signal),
     ).toMatchObject({
       canReference: true,
       selection: { revisionId, sourceId, fileName: 'native-present.md' },
     });
     const open = () =>
-      materials.authorizedRevisionResource(
+      panels.authorizedRevisionResource(
         peer,
         { workspaceId, revisionId },
         signal,
@@ -1199,7 +1256,7 @@ suite('4.0 native Run audit projection with real PostgreSQL', () => {
         | { action: 'revoke' },
       expectedRevision: number,
     ) =>
-      materials.changePublication(
+      panels.changePublication(
         actor,
         {
           target: { sourceId },
@@ -1222,15 +1279,14 @@ suite('4.0 native Run audit projection with real PostgreSQL', () => {
     await change(context, personal, 1);
     expect((await list()).references).toEqual([]);
     await expect(open()).rejects.toMatchObject({ code: 'not_found' });
-    expect(
-      (await materials.listCurrent(context, { workspaceId }, signal))
-        .references,
-    ).toMatchObject([{ revisionId, sourceId }]);
+    expect((await list(context)).references).toMatchObject([
+      { revisionId, sourceId },
+    ]);
     await change(context, { action: 'revoke' }, 2);
-    expect(
-      (await materials.listCurrent(context, { workspaceId }, signal))
-        .references,
-    ).toEqual([]);
+    expect((await list(context)).references).toEqual([]);
+    await expect(
+      panels.captureSelection(context, { workspaceId, revisionId }, signal),
+    ).rejects.toMatchObject({ code: 'REFERENCE_SELECTION_UNAVAILABLE' });
     expect(
       (await readWorkbenchDeliverables(context, { workspaceId, objectId }))
         .files,
