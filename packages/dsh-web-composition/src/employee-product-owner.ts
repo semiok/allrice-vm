@@ -15,6 +15,7 @@ import { unreadKeys } from '../../../apps/web/app/chatflow/workbench-modules';
 import { createEmployeePanelsHttpClient } from '../../../apps/web/lib/chatflow/employee-panel-data-http';
 import {
   pageNavigate,
+  type ActiveSessionArchiveHost,
   pageEmployeeArchived,
   pageNativeThreadRegistered,
   pageNativeThreadSelected,
@@ -584,6 +585,19 @@ export function installEmployeeProductOwner(ctx: Context) {
           scopeId: ownerKey,
           headers: requestHeaders,
           lifetime: signal,
+          archiveActiveSession(id, stopActivity) {
+            if (id !== activeThreadId) return;
+            signal.throwIfAborted();
+            return (
+              parent as ActiveSessionArchiveHost
+            ).__ALLRICE_ARCHIVE_ACTIVE_SESSIONS__?.get(scopeId)?.(
+              window,
+              scopeId,
+              resourceScopeId,
+              id,
+              stopActivity,
+            );
+          },
           onSessionChanged(session) {
             const current = sidebar.getSnapshot();
             if (!current || signal.aborted || session.ownerId !== viewerId)

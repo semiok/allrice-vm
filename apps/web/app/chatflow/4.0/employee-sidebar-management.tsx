@@ -20,6 +20,10 @@ export interface EmployeeSidebarManagement {
   scopeId: string;
   headers: Record<string, string>;
   lifetime?: AbortSignal;
+  archiveActiveSession?: (
+    id: string,
+    stopActivity: boolean,
+  ) => Promise<Response> | undefined;
   onEmployeeChanged(instance: EmployeeInstance): void;
   onSessionChanged(session: Session): void;
 }
@@ -68,6 +72,7 @@ export function useEmployeeSidebarManagement(
     headers,
     entry: '4.0',
     lifetime: management?.lifetime,
+    archiveActiveSession: management?.archiveActiveSession,
     onUpdated: management?.onSessionChanged ?? noop,
     onActivities: noop,
     onShowArchived: () => setShowArchive(true),

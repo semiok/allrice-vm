@@ -41,6 +41,7 @@ export type EmployeeFrameOwner = {
   ): void;
   route(query: string, push?: boolean): void;
   archived(path: string): void;
+  resetLogin(): void;
   revoked(recover?: RecoverSelection): void;
   bindMemoryWrites: ReturnType<typeof createEmployeeMemoryPageWrites>;
 };
@@ -318,6 +319,7 @@ export function EmployeeNativeFrameShell({
         if (!confirmed) setUnavailable('unknown');
         update({ type: 'joined', id, confirmed });
       },
+      resetLogin,
       bindMemoryWrites,
     }),
     [bindMemoryWrites, leaveWorkspace, request, resetLogin, update],
@@ -459,6 +461,7 @@ type Driver = {
   register(id: number, query: string, controller: Controller): () => void;
   route(id: number, query: string, push?: boolean): void;
   archived(id: number, path: string): void;
+  resetLogin(): void;
   revoked(id: number, recover?: RecoverSelection): void;
   navigate(
     selection: DEntrySelectionInput,
@@ -504,6 +507,7 @@ function FrameSlot({
       navigate: driver.navigate,
       route: (query, push) => driver.route(frame.id, query, push),
       archived: (path) => driver.archived(frame.id, path),
+      resetLogin: driver.resetLogin,
       revoked: (recover) => driver.revoked(frame.id, recover),
       bindMemoryWrites: driver.bindMemoryWrites,
     }),
