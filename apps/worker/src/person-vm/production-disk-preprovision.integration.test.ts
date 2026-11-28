@@ -39,7 +39,7 @@ async function relay(dbUrl: URL, hold: Hold = null) {
   const sockets = new Set<Socket>();
   const peers: {
     upstream: Socket;
-    port?: number;
+    backendPid?: number;
     held: boolean;
     upstreamEnded: boolean;
     clientClosed: boolean;
@@ -70,9 +70,7 @@ async function relay(dbUrl: URL, hold: Hold = null) {
     peers.push(peer);
     sockets.add(clientSocket);
     sockets.add(upstream);
-    upstream.once('connect', () => {
-      peer.port = upstream.localPort;
-    });
+    let startupFrames: Buffer = Buffer.alloc(0);
     clientSocket.on('data', (chunk: Buffer) => {
       if (markers.length) {
         const frame = Buffer.concat([tail, chunk]);
@@ -85,6 +83,21 @@ async function relay(dbUrl: URL, hold: Hold = null) {
       if (!upstream.destroyed) upstream.write(chunk);
     });
     upstream.on('data', (chunk: Buffer) => {
+      // Read only the PID from PostgreSQL's BackendKeyData. A forwarded
+      // PostgreSQL service can see a different TCP address and port.
+      if (peer.backendPid === undefined) {
+        startupFrames = Buffer.concat([startupFrames, chunk]);
+        while (startupFrames.length >= 5) {
+          const frameLength = startupFrames.readUInt32BE(1) + 1;
+          if (frameLength < 5 || startupFrames.length < frameLength) break;
+          if (startupFrames[0] === 0x4b && frameLength >= 9) {
+            peer.backendPid = startupFrames.readInt32BE(5);
+            startupFrames = Buffer.alloc(0);
+            break;
+          }
+          startupFrames = startupFrames.subarray(frameLength);
+        }
+      }
       if (holding) peer.held = true;
       else if (!clientSocket.destroyed) clientSocket.write(chunk);
     });
@@ -191,7 +204,7 @@ suite('disk-preprovision scanner with actual PostgreSQL sockets', () => {
   }, 30_000);
 
   async function backends(peer: Peer) {
-    if (!peer.port) throw Error('Relay never connected to PostgreSQL');
+    if (peer.backendPid === undefined) return [];
     return fixture.db<
       {
         pid: number;
@@ -201,21 +214,21 @@ suite('disk-preprovision scanner with actual PostgreSQL sockets', () => {
       }[]
     >`select pid,state,query,wait_event_type from pg_stat_activity
       where datname=current_database() and usename=current_user
-        and client_addr='127.0.0.1'::inet and client_port=${peer.port}`;
+        and pid=${peer.backendPid}`;
   }
   async function closed(peer: Peer) {
     await expect
       .poll(() => [peer.clientClosed, peer.upstreamClosed], poll)
       .toEqual([true, true]);
-    if (peer.port) await expect.poll(() => backends(peer), poll).toEqual([]);
+    if (peer.backendPid !== undefined)
+      await expect.poll(() => backends(peer), poll).toEqual([]);
   }
 
   async function terminate(peer: Peer, pid: number) {
-    expect(peer.port).toBeTypeOf('number');
+    expect(pid).toBe(peer.backendPid);
     const stopped = await fixture.db`select pg_terminate_backend(pid) as stopped
       from pg_stat_activity where pid=${pid}
-        and datname=current_database() and usename=current_user
-        and client_addr='127.0.0.1'::inet and client_port=${peer.port!}`;
+        and datname=current_database() and usename=current_user`;
     expect(stopped).toEqual([{ stopped: true }]);
   }
 
