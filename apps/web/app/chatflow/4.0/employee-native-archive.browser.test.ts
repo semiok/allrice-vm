@@ -174,6 +174,20 @@ suite('4.0 archive while viewing a session', () => {
       await context.addCookies([
         { name: 'allrice_session', value: sessionToken, url: f.origin },
       ]);
+      if (receiptFirst)
+        await context.addInitScript(
+          ({ key, employeeInstanceId }) => {
+            if (location.pathname === '/chatflow/4.0/document')
+              localStorage.setItem(
+                key,
+                JSON.stringify({ [employeeInstanceId]: true }),
+              );
+          },
+          {
+            key: `allrice.employee-tree.v1:${organizationId}:${employee.workspaceId}:${personId}`,
+            employeeInstanceId: employee.employeeInstanceId,
+          },
+        );
       try {
         // Exercise the real carrier client with each receipt ordering.
         await context.routeWebSocket(
@@ -669,9 +683,11 @@ suite('4.0 archive while viewing a session', () => {
             );
           });
         if (receiptFirst) {
-          const check = waitForStaleSelection();
-          await page.goBack();
-          expect((await check).status()).toBe(404);
+          const [check] = await Promise.all([
+            waitForStaleSelection(),
+            page.goBack(),
+          ]);
+          expect(check.status()).toBe(404);
           await page.waitForURL(
             (url) => url.searchParams.get('threadId') === next,
           );
@@ -680,10 +696,13 @@ suite('4.0 archive while viewing a session', () => {
         for (const colleague of colleagues)
           await switchEmployee(colleague.name, colleague.employeeInstanceId);
         if (receiptFirst) {
-          const check = waitForStaleSelection();
-          await row.press('Enter');
-          expect((await check).status()).toBe(404);
-          const colleague = colleagues.at(-1)!;
+          const colleague = colleagues[0]!;
+          await switchEmployee(colleague.name, colleague.employeeInstanceId);
+          const [check] = await Promise.all([
+            waitForStaleSelection(),
+            row.press('Enter'),
+          ]);
+          expect(check.status()).toBe(404);
           expect(new URL(page.url()).searchParams.get('threadId')).toBe(
             colleague.threadId,
           );
