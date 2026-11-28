@@ -639,9 +639,48 @@ export function EmployeeNativePage({
         archiveLifetime.signal,
         AbortSignal.timeout(entryWaitMs),
       ]);
-      let confirmed = false;
+      async function continueSelection(confirmed: boolean) {
+        if (stillCurrent() && (confirmed || archive.navigation)) {
+          // Recheck the login before replaying a queued choice or choosing
+          // a replacement. A valid archive receipt may predate logout.
+          try {
+            const current = await readEmployeeEntryIdentity(
+              employee,
+              signal,
+              'execute',
+            );
+            if (stillCurrent()) {
+              const next = archive.navigation;
+              if (
+                current.organizationId !== identity.organizationId ||
+                current.personId !== identity.personId
+              )
+                leaveEmployeePage();
+              else if (next) navigate(next.selection, next.reopen);
+              else if (confirmed)
+                navigate(
+                  selectedEmployee?.threadId === archivedThread
+                    ? employee
+                    : (selectedEmployee ?? employee),
+                  true,
+                );
+            }
+          } catch (error) {
+            if (
+              !(error instanceof EmployeeEntryError) ||
+              error.reason ||
+              ![401, 403, 404, 409].includes(error.status)
+            )
+              throw error;
+            if (stillCurrent())
+              leaveEmployeePage(
+                error.status === 401 ? undefined : employee.workspaceId,
+              );
+          }
+        }
+      }
       unconfirmedArchives.add(archivedThread);
-      try {
+      async function writeArchive() {
         // The archive can revoke the iframe before the Worker returns its
         // native readback and PG projection. Keep this receipt on the shell.
         const response = await fetch(
@@ -676,57 +715,27 @@ export function EmployeeNativePage({
           !session.archivedAt
         )
           throw Error('Invalid archived session receipt');
-        confirmed = true;
         unconfirmedArchives.delete(archivedThread);
         return response;
-      } finally {
-        try {
-          if (stillCurrent() && (confirmed || archive.navigation)) {
-            // Recheck the login before replaying a queued choice or choosing
-            // a replacement. A valid archive receipt may predate logout.
-            try {
-              const current = await readEmployeeEntryIdentity(
-                employee,
-                signal,
-                'execute',
-              );
-              if (stillCurrent()) {
-                const next = archive.navigation;
-                if (
-                  current.organizationId !== identity.organizationId ||
-                  current.personId !== identity.personId
-                )
-                  leaveEmployeePage();
-                else if (next) navigate(next.selection, next.reopen);
-                else if (confirmed)
-                  navigate(
-                    selectedEmployee?.threadId === archivedThread
-                      ? employee
-                      : (selectedEmployee ?? employee),
-                    true,
-                  );
-              }
-            } catch (error) {
-              if (
-                !(error instanceof EmployeeEntryError) ||
-                error.reason ||
-                ![401, 403, 404, 409].includes(error.status)
-              )
-                throw error;
-              if (stillCurrent())
-                leaveEmployeePage(
-                  error.status === 401 ? undefined : employee.workspaceId,
-                );
-            }
-          }
-        } finally {
+      }
+      return writeArchive()
+        .then(
+          async (response) => {
+            await continueSelection(response.ok);
+            return response;
+          },
+          async (error: unknown) => {
+            await continueSelection(false);
+            throw error;
+          },
+        )
+        .finally(() => {
           activeArchive = undefined;
           if (stillCurrent()) {
             if (archive.withdrawn) archive.withdrawn();
             else if (navigationClosed) finish('failed');
           }
-        }
-      }
+        });
     }
 
     function cancelSwitch(target: ThreadHandoff) {
