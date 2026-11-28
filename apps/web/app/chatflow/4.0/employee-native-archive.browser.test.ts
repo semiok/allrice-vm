@@ -389,7 +389,9 @@ suite('4.0 archive while viewing a session', () => {
             '/chatflow/4.0?' +
             new URLSearchParams({ ...employee, threadId: current }),
         );
-        const frame = page.frameLocator('iframe:visible');
+        const frame = page.frameLocator(
+          colleagues.length ? 'iframe:visible' : 'iframe',
+        );
         await frame
           .getByRole('textbox', { name: '消息' })
           .waitFor()
