@@ -19,6 +19,7 @@ import {
   DEntryPageUnarySchema,
   DEntryPageSwitchSchema,
   DEntryPageSkillRefreshSchema,
+  sameDEntryIdentity,
   type DEntrySelectionInput,
 } from '@allrice/contracts';
 import type { JsonValue } from '@deepseek-ai/dsh-util-values';
@@ -26,8 +27,8 @@ import {
   D_ENTRY_PAGE_UPLINK_BYTES,
   type DEntryPageInput,
 } from '@allrice/d-entry-principal/types';
-import { DataAccessError, EmployeeInstanceError } from '@allrice/database';
-import { PersonVmError } from '@allrice/person-vm';
+import { DataAccessError } from '@allrice/database';
+import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
 import { dEntryBearer, dEntryHttpProblem } from './http.js';
 import { controlTitleTargets, snapshotTitleTarget } from './native-title.js';
 import {
@@ -36,16 +37,42 @@ import {
 } from './native-owner.js';
 import {
   DEntryPageSwitchUnavailable,
+  DEntryPageAuthorityDenied,
+  isDEntryPageAuthorityWithdrawal,
+  readDEntryPageAuthority,
   type DEntryPageHandle,
   type createDEntryPageRequests,
 } from './principal-requests.js';
 
 const emptyPayload = z.object({ args: z.strictObject({}) }).strict();
+const pageOpenPayload = z.strictObject({
+  args: z.strictObject({ reuseEmployee: z.literal(true).optional() }),
+});
 const denied = () => new DataAccessError('authorization_denied');
 type Frame = ReturnType<typeof parseRemoteStreamClientMessage>;
 type Send = (value: RemoteStreamServerMessage) => Promise<void>;
 
+function followedSessionId(frame: Frame) {
+  if (frame.type !== 'open' || frame.endpoint !== 'session/follow') return;
+  try {
+    const { request } = TYPERT_REMOTE.methods['session/follow']
+      .input({ strict: true })
+      .create()
+      .parse(
+        DEntryPageRpcRequestSchema.shape.payload.parse(frame.payload).args,
+      );
+    const { address } = request;
+    return address.kind === 'session'
+      ? address.sessionId
+      : address.childSessionId;
+  } catch {
+    // Malformed opens follow the normal per-stream error path.
+  }
+}
+
 export function pageRemoteFailure(error: unknown) {
+  if (error instanceof DEntryPageAuthorityDenied)
+    return pageRemoteFailure(error.reason);
   if (error instanceof DEntryNativeRootRejected)
     return {
       code: 'gateway/unavailable',
@@ -115,8 +142,18 @@ type OwnedPage = {
   resources?: ReturnType<typeof pageStreams>;
   stopSkillChanges?: () => void;
   skillsChanged?: boolean;
+  withdrawal?: { reason: unknown };
   operation: Promise<void>;
 };
+
+// These are employee-wide read streams in the existing rc.2 page profile.
+// Session follow and every other stream stay with the currently issued page.
+const employeeStreams = new Set([
+  '$events',
+  'remoteAccess/follow',
+  'session/control',
+  'workspace/follow',
+]);
 
 async function runOwner(
   pages: ReturnType<typeof createDEntryPageRequests>,
@@ -130,14 +167,19 @@ async function runOwner(
 ) {
   const send = sendTo(peer);
   let streamId: string | undefined;
+  let publishedScopeId: string | undefined;
   let current: OwnedPage | undefined;
   let staged: OwnedPage | undefined;
+  let transport: OwnedPage | undefined;
+  let shared: ReturnType<typeof pageStreams> | undefined;
   let handoff: Promise<void> | undefined;
+  let restarting: Map<string, Frame> | undefined;
+  let followHandoff:
+    { previousScopeId: string; targetRoot: string } | undefined;
   let terminal: Promise<void> | undefined;
   let requestedClose = false;
   const withdrawal = new AbortController();
-  let revokedPage:
-    { generation: OwnedPage; scopeId: string; reason: unknown } | undefined;
+  let revokedScopeId: string | undefined;
   const notify = (error: unknown) => {
     if (!streamId || terminal || connected.aborted) return;
     terminal = send({
@@ -148,15 +190,37 @@ async function runOwner(
     return terminal;
   };
   const fail = (error: unknown) => {
+    if (revokedScopeId) return;
     void notify(error)
       ?.finally(() => peer.close())
       .catch(() => peer.terminate());
   };
 
+  function withdraw(generation: OwnedPage, reason: unknown) {
+    const scopeId = publishedScopeId;
+    if (
+      !scopeId ||
+      terminal ||
+      (generation !== current &&
+        generation !== staged &&
+        generation !== transport) ||
+      !isDEntryPageAuthorityWithdrawal(reason)
+    )
+      return false;
+    generation.withdrawal = { reason };
+    if (!revokedScopeId) {
+      revokedScopeId = scopeId;
+      stopPages(reason);
+      if (!requestedClose) withdrawal.abort();
+    }
+    return true;
+  }
+
   function begin(
     selection: DEntrySelectionInput,
     publish: (generation: OwnedPage, page: DEntryPageHandle) => Promise<void>,
     previous?: DEntryPageHandle,
+    borrowable = true,
   ) {
     const setup = new AbortController();
     const stop = new AbortController();
@@ -176,25 +240,23 @@ async function runOwner(
           await publish(generation, page);
         },
         (error) => {
-          if (stop.signal.aborted || revokedPage) return;
-          const scopeId = generation.page?.scope.opened.scopeId;
-          const { status } = dEntryHttpProblem(error);
-          if (
-            scopeId &&
-            current === generation &&
-            !staged &&
-            !terminal &&
-            (status === 401 ||
-              status === 404 ||
-              (error instanceof EmployeeInstanceError &&
-                error.code === 'instance_archived') ||
-              (error instanceof PersonVmError && error.code === 'LEASE_LOST'))
-          ) {
-            revokedPage = { generation, scopeId, reason: error };
-            if (!requestedClose) withdrawal.abort();
-          } else if (!requestedClose) fail(error);
+          if (stop.signal.aborted) return;
+          if (!withdraw(generation, error) && !requestedClose) fail(error);
         },
         previous,
+        (requestId, threadId) => {
+          if (current !== generation || !streamId || requestedClose) return;
+          void Promise.resolve()
+            .then(() =>
+              switchThread(
+                { type: 'switch', requestId, threadId },
+                streamId!,
+                true,
+              ),
+            )
+            .catch(fail);
+        },
+        borrowable,
       ),
     };
     return generation;
@@ -204,6 +266,12 @@ async function runOwner(
     generation?.stopSkillChanges?.();
     generation?.stop.abort(reason);
     if (!generation?.page) generation?.setup.abort(reason);
+  }
+
+  function stopPages(reason: unknown) {
+    endPage(current, reason);
+    endPage(staged, reason);
+    endPage(transport, reason);
   }
 
   async function join(generation: OwnedPage | undefined) {
@@ -220,8 +288,10 @@ async function runOwner(
         (generation.stop.signal.aborted &&
           scope.reason === generation.stop.signal.reason);
       const revoked =
-        revokedPage?.generation === generation &&
-        scope.reason === revokedPage.reason;
+        (generation.withdrawal &&
+          scope.reason === generation.withdrawal.reason) ||
+        (generation.stop.signal.aborted &&
+          scope.reason instanceof DEntryPageAuthorityDenied);
       if (!intentional && !revoked) throw scope.reason;
     }
   }
@@ -231,6 +301,7 @@ async function runOwner(
       page,
       send,
       AbortSignal.any([connected, generation.stop.signal, page.signal]),
+      Boolean(shared),
     );
     current = generation;
     generation.stopSkillChanges = page.scope.subscribeSkillChanges?.(() => {
@@ -251,9 +322,22 @@ async function runOwner(
     });
   }
 
+  function sharedStreams(employee: DEntryPageHandle) {
+    return pageStreams(
+      employee,
+      send,
+      AbortSignal.any([connected, employee.signal]),
+      false,
+      // Control events cross thread handoffs. Project titles only through
+      // the live thread's guarded root lookup.
+      (id) => current?.page?.requestNativeTitle(id),
+    );
+  }
+
   function switchThread(
     command: ReturnType<typeof DEntryPageSwitchSchema.parse>,
     id: string,
+    direct = false,
   ) {
     const previous = current;
     const previousPage = previous?.page;
@@ -269,6 +353,7 @@ async function runOwner(
     const reserved = previousPage.reserveThreadSwitch(
       command.requestId,
       command.threadId,
+      direct,
     );
     if (!reserved) return decline();
     staged = begin(
@@ -280,21 +365,41 @@ async function runOwner(
         await reserved.drained;
         // New authority is watching before the old registration is fenced.
         // No stream or unary from the old document can use this new scope ID.
-        await previousPage.assertCurrent(
-          AbortSignal.any([connected, generation.stop.signal]),
+        await readDEntryPageAuthority(() =>
+          previousPage.assertCurrent(
+            AbortSignal.any([connected, generation.stop.signal]),
+          ),
         );
         generation.stop.signal.throwIfAborted();
         page.signal.throwIfAborted();
+        const retiring = shared
+          ? previous.resources?.retire(root.rootNativeSessionId)
+          : undefined;
+        restarting = new Map(
+          retiring?.pending.map((opening) => [opening.streamId, opening]),
+        );
+        if (shared)
+          followHandoff = {
+            previousScopeId: previousPage.scope.opened.scopeId,
+            targetRoot: root.rootNativeSessionId,
+          };
         endPage(previous);
-        await join(previous);
+        try {
+          await join(previous);
+        } catch (error) {
+          // The new page's admission result cannot attest the previous join.
+          throw new AggregateError([error], 'PRINCIPAL_JOIN_UNKNOWN', {
+            cause: error,
+          });
+        }
         generation.stop.signal.throwIfAborted();
-        await page.assertCurrent(page.signal);
+        await readDEntryPageAuthority(() => page.assertCurrent(page.signal));
         page.signal.throwIfAborted();
         generation.stop.signal.throwIfAborted();
         connected.throwIfAborted();
         mount(generation, page);
         staged = undefined;
-        await send({
+        const published = send({
           type: 'item',
           streamId: id,
           value: {
@@ -303,8 +408,14 @@ async function runOwner(
             threadId: command.threadId,
             scopeId: page.scope.opened.scopeId,
             nativeSessionId: root.rootNativeSessionId,
+            ...(retiring?.end.length && { retiredStreams: retiring.end }),
           },
         });
+        for (const opening of restarting.values())
+          generation.resources?.accept(opening);
+        restarting = undefined;
+        publishedScopeId = page.scope.opened.scopeId;
+        await published;
       },
       previousPage,
     );
@@ -321,12 +432,27 @@ async function runOwner(
           staged = undefined;
           handoff = undefined;
           await decline();
-        } else if (!generation.stop.signal.aborted) fail(error);
+        } else if (
+          !generation.stop.signal.aborted &&
+          (!(error instanceof DEntryPageAuthorityDenied) ||
+            !withdraw(generation, error))
+        )
+          fail(error);
       })
       .finally(reserved.release);
     void handoff.catch(fail);
     // Publication marks completion below at the mount; handoff owns a
     // rejection listener until the generation itself terminates.
+  }
+
+  async function joinPages() {
+    const generations = new Set([transport, current, staged]);
+    const results = await Promise.allSettled([
+      shared?.close(),
+      ...[...generations].map(join),
+    ]);
+    for (const result of results)
+      if (result.status === 'rejected') throw result.reason;
   }
 
   try {
@@ -337,17 +463,59 @@ async function runOwner(
       lowWaterMark: 1,
     })) {
       if (binary) throw denied();
-      const frame = parseRemoteStreamClientMessage(String(message));
+      const decoded: unknown = JSON.parse(String(message));
+      const pageScopeId =
+        decoded && typeof decoded === 'object' && 'pageScopeId' in decoded
+          ? decoded.pageScopeId
+          : undefined;
+      if (decoded && typeof decoded === 'object' && 'pageScopeId' in decoded)
+        delete decoded.pageScopeId;
+      const frame = parseRemoteStreamClientMessage(JSON.stringify(decoded));
       if (
         !streamId &&
         frame.type === 'open' &&
         frame.endpoint === '$d-entry/page'
       ) {
-        emptyPayload.parse(frame.payload);
+        const { args } = pageOpenPayload.parse(frame.payload);
         const id = (streamId = frame.streamId);
+        const sharedPage = args.reuseEmployee
+          ? new Promise<DEntryPageHandle>((resolve, reject) => {
+              transport = begin(
+                {
+                  workspaceId: input.selection.workspaceId,
+                  employeeInstanceId: input.selection.employeeInstanceId,
+                },
+                async (_generation, page) => {
+                  resolve(page);
+                },
+                undefined,
+                false,
+              );
+              void transport.operation.then(() => reject(denied()), reject);
+            })
+          : undefined;
+        void sharedPage?.catch((error: unknown) => {
+          if (!requestedClose) fail(error);
+        });
         current = begin(input.selection, async (generation, page) => {
+          if (sharedPage) {
+            const employee = await sharedPage;
+            if (
+              !sameDEntryIdentity(employee.identity, {
+                ...page.identity,
+                threadId: null,
+              }) ||
+              employee.sessionId !== page.sessionId ||
+              employee.bindingRef !== page.bindingRef
+            )
+              throw denied();
+            employee.signal.throwIfAborted();
+            shared = sharedStreams(employee);
+          }
+          generation.stop.signal.throwIfAborted();
+          page.signal.throwIfAborted();
           mount(generation, page);
-          await send({
+          const opened = send({
             type: 'item',
             streamId: id,
             value: {
@@ -356,14 +524,57 @@ async function runOwner(
               bindingRef: page.bindingRef,
             },
           });
+          publishedScopeId = page.scope.opened.scopeId;
+          await opened;
         });
         void current.operation.catch((error) => {
-          if (!requestedClose && !revokedPage) fail(error);
+          if (!requestedClose) fail(error);
         });
       } else if (frame.streamId !== streamId) {
-        if (revokedPage) continue;
+        if (revokedScopeId) continue;
         if (!current?.resources || requestedClose) throw denied();
-        if (!current.stop.signal.aborted) current.resources.accept(frame);
+        const local = current.resources;
+        const id = frame.streamId;
+        if (frame.type === 'cancel') restarting?.delete(id);
+        const stable =
+          shared &&
+          (frame.type === 'open'
+            ? employeeStreams.has(frame.endpoint)
+            : shared.has(id));
+        if (
+          frame.type === 'open' &&
+          (local.has(id) || shared?.has(id) || restarting?.has(id))
+        )
+          throw denied();
+        // A native selection may dispatch its journal open just as the
+        // old scope retires. Only its exact new root can enter the new scope.
+        const followsTarget =
+          followHandoff &&
+          pageScopeId === followHandoff.previousScopeId &&
+          followedSessionId(frame) === followHandoff.targetRoot;
+        if (followsTarget && restarting) {
+          restarting.set(id, frame);
+          continue;
+        }
+        const resources = stable ? shared : local;
+        const replaced =
+          frame.type === 'open' &&
+          !stable &&
+          !followsTarget &&
+          (pageScopeId !== undefined || Boolean(shared)) &&
+          pageScopeId !== current.page?.scope.opened.scopeId;
+        if (resources && !resources.signal.aborted && !replaced)
+          resources.accept(frame);
+        else if (frame.type === 'open')
+          await send({
+            type: 'error',
+            streamId: id,
+            error: {
+              code: 'gateway/cancelled',
+              message: 'Native session selection changed',
+              details: {},
+            },
+          });
       } else if (
         frame.type === 'item' &&
         frame.value === 'close' &&
@@ -371,8 +582,7 @@ async function runOwner(
       ) {
         requestedClose = true;
         const reason = new DOMException('Page closed', 'AbortError');
-        endPage(current, reason);
-        endPage(staged, reason);
+        stopPages(reason);
       } else if (frame.type === 'item' && !requestedClose) {
         const refresh = DEntryPageSkillRefreshSchema.safeParse(frame.value);
         if (refresh.success && refresh.data.type === 'refresh-skills') {
@@ -384,15 +594,21 @@ async function runOwner(
             refresh.data.scopeId !== page.scope.opened.scopeId
           )
             continue; // An in-place thread handoff can supersede the notice.
-          await generation.resources?.close();
+          const employee = transport?.page;
+          await Promise.all([generation.resources?.close(), shared?.close()]);
           if (generation !== current || generation.stop.signal.aborted)
             continue;
           page.signal.throwIfAborted();
+          if (employee) {
+            employee.signal.throwIfAborted();
+            shared = sharedStreams(employee);
+          }
           generation.skillsChanged = false;
           generation.resources = pageStreams(
             page,
             send,
             AbortSignal.any([connected, generation.stop.signal, page.signal]),
+            Boolean(shared),
           );
           await send({
             type: 'item',
@@ -407,12 +623,10 @@ async function runOwner(
         );
       } else if (frame.type === 'end') {
         if (!requestedClose) break;
-        const scopeId = current?.page?.scope.opened.scopeId;
         try {
-          const joins = await Promise.allSettled([join(staged), join(current)]);
-          for (const result of joins)
-            if (result.status === 'rejected') throw result.reason;
+          await joinPages();
           connected.throwIfAborted();
+          const scopeId = publishedScopeId;
           if (!scopeId) {
             await send({
               type: 'error',
@@ -443,24 +657,21 @@ async function runOwner(
     }
   } catch (error) {
     if (
-      revokedPage &&
+      revokedScopeId &&
       withdrawal.signal.aborted &&
       streamId &&
-      !connected.aborted &&
-      error instanceof Error &&
-      error.cause === withdrawal.signal.reason
+      !connected.aborted
     ) {
       // The original page already fenced its authority. Only receipt of the
       // exact close below confirms that its streams, principal and permit joined.
-      const { generation, scopeId, reason } = revokedPage;
-      endPage(generation, reason);
+      const scopeId = revokedScopeId;
       try {
         await send({
           type: 'item',
           streamId,
           value: { type: 'revoked', scopeId },
         });
-        await join(generation);
+        await joinPages();
         connected.throwIfAborted();
         await send({
           type: 'item',
@@ -472,24 +683,30 @@ async function runOwner(
         await notify(cleanupError);
       }
     } else {
-      endPage(current, error);
-      endPage(staged, error);
+      stopPages(error);
       await notify(error);
     }
   } finally {
-    endPage(current, connected.reason);
-    endPage(staged, connected.reason);
-    await Promise.allSettled([join(current), join(staged), handoff, terminal]);
+    stopPages(connected.reason);
+    await Promise.allSettled([joinPages(), handoff, terminal]);
   }
 }
 
-function pageStreams(page: DEntryPageHandle, send: Send, signal: AbortSignal) {
+function pageStreams(
+  page: DEntryPageHandle,
+  send: Send,
+  signal: AbortSignal,
+  exactRoot = false,
+  requestNativeTitle = (id: string) => page.requestNativeTitle(id),
+) {
   const streams = new Map<
     string,
     {
       cancel(): void;
       sendInput(input: DEntryPageInput): void;
       work: Promise<void>;
+      isOpen(): boolean;
+      beforeSnapshot(nativeId: string): Frame | undefined;
     }
   >();
   const scopeId = page.scope.opened.scopeId;
@@ -501,6 +718,9 @@ function pageStreams(page: DEntryPageHandle, send: Send, signal: AbortSignal) {
     const id = frame.streamId;
     let settled = false;
     let follow: Awaited<ReturnType<DEntryPageHandle['watchFollow']>>;
+    let verifyRegistration: (() => Promise<void>) | undefined;
+    const followedId = exactRoot ? followedSessionId(frame) : undefined;
+    let openingSent = false;
     let buffered = 0;
     let input = Promise.resolve();
     let inputError = Promise.resolve();
@@ -520,8 +740,13 @@ function pageStreams(page: DEntryPageHandle, send: Send, signal: AbortSignal) {
       void inputError.catch((error: unknown) => stop.abort(error));
     }
     const source = page.use(child, async (child) => {
-      if (frame.endpoint === 'session/follow')
+      if (frame.endpoint === 'session/follow') {
+        if (exactRoot) {
+          if (!followedId) throw denied();
+          verifyRegistration = await page.authorizeFollow(followedId, child);
+        }
         follow = await page.watchFollow(child);
+      }
       if (follow) {
         if (!page.scope.opened.followWithdrawals)
           throw new RemoteError(
@@ -563,20 +788,27 @@ function pageStreams(page: DEntryPageHandle, send: Send, signal: AbortSignal) {
         for await (const item of stream) {
           if (item.scopeId !== scopeId || !isRemoteJsonValue(item.value))
             throw denied();
-          if (follow) {
+          if (!follow) await page.assertCurrent(child);
+          // A notification can start and finish during a registered root read.
+          let revision: number | undefined;
+          do {
             let pending;
-            while ((pending = follow.pending())) await pending;
-            follow.signal.throwIfAborted();
-          } else await page.assertCurrent(child);
+            while ((pending = follow?.pending())) await pending;
+            follow?.signal.throwIfAborted();
+            revision = follow?.revision();
+            if (verifyRegistration) await verifyRegistration();
+          } while (revision !== follow?.revision());
+          follow?.signal.throwIfAborted();
           if ('revoked' in stream) stream.revoked?.throwIfAborted();
           child.throwIfAborted();
+          openingSent = true;
           await send({ type: 'item', streamId: id, value: item.value });
           if (frame.endpoint === 'session/control') {
             for (const nativeId of controlTitleTargets(item.value))
-              page.requestNativeTitle(nativeId);
+              requestNativeTitle(nativeId);
           } else if (frame.endpoint === 'session/follow') {
             const nativeId = snapshotTitleTarget(item.value);
-            if (nativeId) page.requestNativeTitle(nativeId);
+            if (nativeId) requestNativeTitle(nativeId);
           }
         }
         follow?.signal.throwIfAborted();
@@ -617,6 +849,9 @@ function pageStreams(page: DEntryPageHandle, send: Send, signal: AbortSignal) {
     streams.set(id, {
       work,
       cancel: () => controller.abort(),
+      isOpen: () => !settled && !child.aborted,
+      beforeSnapshot: (nativeId) =>
+        !openingSent && followedId === nativeId ? frame : undefined,
       sendInput(command) {
         if (settled || child.aborted) return;
         const bytes = Buffer.byteLength(JSON.stringify(command));
@@ -650,8 +885,26 @@ function pageStreams(page: DEntryPageHandle, send: Send, signal: AbortSignal) {
     });
     void work.catch((error) => stop.abort(error));
   }
+  async function close() {
+    stop.abort();
+    await Promise.allSettled([...streams.values()].map(({ work }) => work));
+  }
   return {
     signal: active,
+    has: (id: string) => streams.has(id),
+    retire(nativeId: string) {
+      const end: string[] = [];
+      const pending: Frame[] = [];
+      for (const [id, entry] of streams) {
+        if (!entry.isOpen()) continue;
+        // rc.2 treats EOF before its first snapshot as terminal. Resume an
+        // opening follow of the target on the new scope with the same id.
+        const opening = entry.beforeSnapshot(nativeId);
+        if (opening) pending.push(opening);
+        else end.push(id);
+      }
+      return { end, pending };
+    },
     accept(frame: Frame) {
       active.throwIfAborted();
       const prior = streams.get(frame.streamId);
@@ -671,10 +924,7 @@ function pageStreams(page: DEntryPageHandle, send: Send, signal: AbortSignal) {
         });
       }
     },
-    async close() {
-      stop.abort();
-      await Promise.allSettled([...streams.values()].map(({ work }) => work));
-    },
+    close,
   };
 }
 
@@ -748,6 +998,7 @@ export function createDEntryPageMux(
           const {
             organizationId,
             scopeId,
+            warm,
             workspaceId,
             employeeInstanceId,
             threadId,
@@ -767,6 +1018,7 @@ export function createDEntryPageMux(
             peer.on('error', stop);
             return peer;
           };
+          if (warm && (scopeId || !threadId)) throw denied();
           if (scopeId) {
             await pages.borrow(
               token,
@@ -784,7 +1036,7 @@ export function createDEntryPageMux(
               },
             );
           } else {
-            await pages.authorizeUpgrade(token, input, connected);
+            await pages.authorizeUpgrade(token, input, connected, warm === '1');
             await runOwner(pages, token, input, await accept(), connected);
           }
         })

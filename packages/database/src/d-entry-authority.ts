@@ -651,7 +651,15 @@ async function watchDEntryAuthority(
       close,
     };
   } catch (error) {
-    await close();
+    try {
+      await close();
+    } catch (cleanupError) {
+      throw new AggregateError(
+        [error, cleanupError],
+        'D entry authority cleanup unknown',
+        { cause: error },
+      );
+    }
     throw error;
   }
 }

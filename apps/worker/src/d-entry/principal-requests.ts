@@ -10,6 +10,7 @@ import {
 } from '@allrice/contracts';
 import {
   DataAccessError,
+  EmployeeInstanceError,
   getDEntryHistoryRootPin,
   getDEntryPageNativeRoot,
   isDEntryNativeTitleRetryable,
@@ -21,13 +22,18 @@ import {
   type DEntryHistoryRootPin,
   type DEntryPageForkSource,
 } from '@allrice/database';
+import { PersonVmError } from '@allrice/person-vm';
 import { nativeSessionRoot } from '@allrice/d-entry-principal/policy';
 import type {
   DEntryPageNativeCall,
   DEntryPrincipalActivity,
   DEntryPrincipalControlScope,
 } from '@allrice/d-entry-principal/types';
-import { currentDEntryRequest, type DEntryHttpDependencies } from './http.js';
+import {
+  currentDEntryRequest,
+  dEntryHttpProblem,
+  type DEntryHttpDependencies,
+} from './http.js';
 import { ownDEntryCatalog } from './native-data.js';
 import {
   currentDEntryNativeOwner,
@@ -59,6 +65,40 @@ export const dEntryPageHistory = {
 
 const denied = () => new DataAccessError('authorization_denied');
 export class DEntryPageSwitchUnavailable extends Error {}
+
+/** Identifies an authority read denial or a business denial with proven cleanup. */
+export class DEntryPageAuthorityDenied extends Error {
+  constructor(readonly reason: unknown) {
+    super('D entry page authority denied', { cause: reason });
+  }
+}
+
+export function isDEntryPageAuthorityWithdrawal(reason: unknown) {
+  if (reason instanceof DEntryPageAuthorityDenied) return true;
+  const { status } = dEntryHttpProblem(reason);
+  return (
+    status === 401 ||
+    status === 404 ||
+    (reason instanceof EmployeeInstanceError &&
+      reason.code === 'instance_archived') ||
+    (reason instanceof PersonVmError && reason.code === 'LEASE_LOST')
+  );
+}
+
+function pageAuthorityFailure(error: unknown) {
+  return isDEntryPageAuthorityWithdrawal(error) &&
+    !(error instanceof DEntryPageAuthorityDenied)
+    ? new DEntryPageAuthorityDenied(error)
+    : error;
+}
+
+export async function readDEntryPageAuthority<T>(read: () => Promise<T>) {
+  try {
+    return await read();
+  } catch (error) {
+    throw pageAuthorityFailure(error);
+  }
+}
 function sameRoot(a: DEntryHistoryRootPin, b: DEntryHistoryRootPin) {
   return (
     sameDEntryIdentity(a.identity, b.identity) &&
@@ -86,10 +126,15 @@ export type DEntryPageHandle = Readonly<{
     ReturnType<typeof currentDEntryNativeOwner>
   >['view']['receipt']['binding'];
   signal: AbortSignal;
-  confirmThreadSwitch(requestId: string, threadId: string): void;
+  confirmThreadSwitch(
+    requestId: string,
+    threadId: string,
+    direct?: boolean,
+  ): (() => void) | undefined;
   reserveThreadSwitch(
     requestId: string,
     threadId: string,
+    direct?: boolean,
   ): { drained: Promise<unknown>; release(): void } | undefined;
   runThreadWrite<T>(invoke: () => Promise<T>): Promise<T>;
   assertCurrent(signal: AbortSignal): Promise<void>;
@@ -98,6 +143,10 @@ export type DEntryPageHandle = Readonly<{
   watchFollow(
     signal: AbortSignal,
   ): Promise<Awaited<ReturnType<typeof openFollowAuthority>> | undefined>;
+  authorizeFollow(
+    nativeSessionId: string,
+    signal: AbortSignal,
+  ): Promise<(() => Promise<void>) | undefined>;
   canReuseNativeSession(
     nativeSessionId: string,
     signal: AbortSignal,
@@ -294,16 +343,21 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
     opened: (page: DEntryPageHandle) => Promise<void>,
     revoked: (reason: unknown) => void,
     previous?: DEntryPageHandle,
+    dispatchSwitch?: (requestId: string, threadId: string) => void,
+    borrowable = true,
   ) {
+    if (!borrowable && (previous || input.selection.threadId)) throw denied();
     // The explicit editor open may bind a new root on an existing Host.
     // This path never starts a VM to make a missing cold source exist.
     const timing = dEntryStartupTiming('page-open');
     const original = await timing.run('history-authority', () =>
-      history(token, input, signal),
+      readDEntryPageAuthority(() => history(token, input, signal)),
     );
     const existing = input.selection.threadId
       ? await timing.run('history-root', () =>
-          deps.historyRoot(original.context, input.selection),
+          readDEntryPageAuthority(() =>
+            deps.historyRoot(original.context, input.selection),
+          ),
         )
       : null;
     if (
@@ -325,7 +379,9 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
     if (existing && !sameDEntryIdentity(existing.identity, original.identity))
       throw denied();
     const auth = await timing.run('current-authority', () =>
-      currentDEntryRequest(deps, token, input, signal),
+      readDEntryPageAuthority(() =>
+        currentDEntryRequest(deps, token, input, signal),
+      ),
     );
     if (
       auth.context.sessionId !== original.context.sessionId ||
@@ -333,16 +389,21 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
     )
       throw denied();
     const authority = await timing.run('watch-authority', () =>
-      deps.watch(auth.context, input.selection, auth.identity, signal),
+      readDEntryPageAuthority(() =>
+        deps.watch(auth.context, input.selection, auth.identity, signal),
+      ),
     );
+    let failure: { error: unknown } | undefined;
     try {
       const active = AbortSignal.any([signal, authority.revoked]);
       const current = await timing.run('host-owner-and-roster', () =>
-        currentDEntryNativeOwner(
-          deps.owners,
-          auth.context,
-          auth.identity,
-          active,
+        readDEntryPageAuthority(() =>
+          currentDEntryNativeOwner(
+            deps.owners,
+            auth.context,
+            auth.identity,
+            active,
+          ),
         ),
       );
       if (!current.owner.controlReady()) throw new DEntryNativeUnavailable();
@@ -406,13 +467,15 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
       }
       const operationId = randomUUID();
       const owner = await timing.run('admission-editor-proof', () =>
-        data.resolveAdmissionOwner({
-          ...auth,
-          owner: current.owner,
-          operationId,
-          signal: current.signal,
-          access: 'page',
-        }),
+        readDEntryPageAuthority(() =>
+          data.resolveAdmissionOwner({
+            ...auth,
+            owner: current.owner,
+            operationId,
+            signal: current.signal,
+            access: borrowable ? 'page' : 'employee-streams',
+          }),
+        ),
       );
       if (
         owner.operationId !== operationId ||
@@ -426,6 +489,7 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
         {
           ports: data.admission,
           signal: current.signal,
+          mapSettledFailure: pageAuthorityFailure,
           owner: {
             ...owner,
             async assertCurrent(caller) {
@@ -441,10 +505,17 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
           const lifetime = AbortSignal.any([admitted, ended.signal]);
           const scopeId = randomUUID();
           const children = new Set<Promise<unknown>>();
-          const threadWrites = new Set<Promise<unknown>>();
+          const threadWork = new Set<Promise<unknown>>();
+          const registeredRoots = new Map<string, DEntryHistoryRootPin>();
           let switching = false;
           let switchProof:
-            { requestId: string; threadId: string; until: number } | undefined;
+            | {
+                requestId: string;
+                threadId: string;
+                until: number;
+                direct: boolean;
+              }
+            | undefined;
           let running: Promise<void> | undefined;
           let principal: DEntryPrincipalActivity | undefined;
           let scope: DEntryPrincipalControlScope | undefined;
@@ -485,6 +556,17 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
             fence();
             return closing;
           }
+          async function ownThreadWork<T>(invoke: () => Promise<T>) {
+            lifetime.throwIfAborted();
+            if (switching) throw denied();
+            const task = Promise.resolve().then(invoke);
+            threadWork.add(task);
+            try {
+              return await task;
+            } finally {
+              threadWork.delete(task);
+            }
+          }
           function stopPage() {
             fence(stop.reason);
           }
@@ -518,10 +600,10 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
                     throw denied();
                   return resource;
                 };
-                const authorizeForkSource = async (
+                const readNativeRoot = async (
                   nativeSessionId: string,
                   active: AbortSignal,
-                ): Promise<DEntryPageForkSource> => {
+                ) => {
                   await assertCurrent(active);
                   const sessions = await catalog.owner.readSessions(active);
                   if (!sessions.ok) throw denied();
@@ -531,6 +613,13 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
                   );
                   const root = nativeSessionRoot(entries, nativeSessionId);
                   if (!root || entries.size !== items.length) throw denied();
+                  return root;
+                };
+                const authorizeForkSource = async (
+                  nativeSessionId: string,
+                  active: AbortSignal,
+                ): Promise<DEntryPageForkSource> => {
+                  const root = await readNativeRoot(nativeSessionId, active);
                   const vmId = current.view.receipt.binding.vmId;
                   const registered = await (
                     deps.findRoot ?? pageRootStore.findRoot
@@ -603,43 +692,38 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
                   sessionId: auth.context.sessionId,
                   vmBinding: current.view.receipt.binding,
                   signal: lifetime,
-                  confirmThreadSwitch(requestId, threadId) {
+                  confirmThreadSwitch(requestId, threadId, direct = false) {
                     lifetime.throwIfAborted();
-                    if (switching || !pin) throw denied();
+                    if (switching || !pin || (direct && !dispatchSwitch))
+                      throw denied();
                     switchProof = {
                       requestId,
                       threadId,
                       until: performance.now() + 10_000,
+                      direct,
                     };
+                    if (direct)
+                      return () => dispatchSwitch?.(requestId, threadId);
                   },
-                  reserveThreadSwitch(requestId, threadId) {
+                  reserveThreadSwitch(requestId, threadId, direct = false) {
                     if (
                       switching ||
                       switchProof?.requestId !== requestId ||
                       switchProof.threadId !== threadId ||
+                      switchProof.direct !== direct ||
                       switchProof.until <= performance.now()
                     )
                       return;
                     switchProof = undefined;
                     switching = true;
                     return {
-                      drained: Promise.allSettled(threadWrites),
+                      drained: Promise.allSettled(threadWork),
                       release() {
                         switching = false;
                       },
                     };
                   },
-                  async runThreadWrite(invoke) {
-                    lifetime.throwIfAborted();
-                    if (switching) throw denied();
-                    const task = Promise.resolve().then(invoke);
-                    threadWrites.add(task);
-                    try {
-                      return await task;
-                    } finally {
-                      threadWrites.delete(task);
-                    }
-                  },
+                  runThreadWrite: ownThreadWork,
                   async watchFollow(caller) {
                     if (!authority.observation) return;
                     return openFollowAuthority(
@@ -744,6 +828,55 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
                       active,
                     );
                   },
+                  async authorizeFollow(nativeSessionId, active) {
+                    // Drain dispatched catalog work before retiring this page.
+                    const recheck = await ownThreadWork(async () => {
+                      active.throwIfAborted();
+                      // A native create/fork can keep the current page scope.
+                      // Children must resolve through native ancestry to a
+                      // durably registered root in that scope.
+                      let registered = registeredRoots.get(nativeSessionId);
+                      if (
+                        !registered &&
+                        registeredRoots.size &&
+                        nativeSessionId !== pin?.rootNativeSessionId
+                      ) {
+                        const root = await readNativeRoot(
+                          nativeSessionId,
+                          lifetime,
+                        );
+                        registered = registeredRoots.get(root.sessionId);
+                      }
+                      const threadId = registered?.identity.threadId;
+                      if (!registered || !threadId) {
+                        await authorize(nativeSessionId, 'read', lifetime);
+                        return;
+                      }
+                      const registeredPin = async (caller: AbortSignal) => {
+                        await assertCurrent(caller);
+                        const next = await deps.root(auth.context, {
+                          ...input.selection,
+                          threadId,
+                        });
+                        if (!sameRoot(next, registered)) throw denied();
+                        caller.throwIfAborted();
+                        return next;
+                      };
+                      await resolveDEntryNativeResource({
+                        ...auth,
+                        identity: registered.identity,
+                        nativeSessionId,
+                        owner: catalog.owner,
+                        signal: lifetime,
+                        root: () => registeredPin(lifetime),
+                      });
+                      return async () => {
+                        await registeredPin(active);
+                      };
+                    });
+                    active.throwIfAborted();
+                    return recheck;
+                  },
                   async canReuseNativeSession(nativeSessionId, active) {
                     await assertCurrent(active);
                     const binding = current.view.receipt.binding;
@@ -805,6 +938,7 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
                     const thread = ChatSessionSchema.parse(registered.thread);
                     if (thread.id !== registered.identity.threadId)
                       throw denied();
+                    registeredRoots.set(nativeSessionId, registered);
                     // A fork can inherit a title before its SQL registration.
                     if (forkSource) page.requestNativeTitle(nativeSessionId);
                     return thread;
@@ -839,11 +973,12 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
                   },
                 };
                 if (pages.has(scopeId)) throw denied();
-                pages.set(scopeId, {
-                  sessionId: auth.context.sessionId,
-                  selection: input.selection,
-                  page,
-                });
+                if (borrowable)
+                  pages.set(scopeId, {
+                    sessionId: auth.context.sessionId,
+                    selection: input.selection,
+                    page,
+                  });
                 // The send is part of run, even when the page closes mid-send.
                 await timing.run('opened-reply', () => opened(page));
                 timing.ready();
@@ -860,9 +995,20 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
           };
         },
       );
-    } finally {
-      await authority.close();
+    } catch (error) {
+      failure = { error };
     }
+    try {
+      await authority.close();
+    } catch (cleanupError) {
+      // A failed join is never a business denial in the mux.
+      throw new AggregateError(
+        failure ? [failure.error, cleanupError] : [cleanupError],
+        'PRINCIPAL_AUTHORITY_JOIN_UNKNOWN',
+        { cause: cleanupError },
+      );
+    }
+    if (failure) throw failure.error;
   }
 
   async function borrow<T>(
@@ -907,6 +1053,7 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
       token: string,
       input: Selection,
       signal: AbortSignal,
+      warm = false,
     ) {
       const auth = await history(token, input, signal);
       const data = deps.data();
@@ -914,7 +1061,24 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
       const root =
         input.selection.threadId &&
         (await deps.historyRoot(auth.context, input.selection));
-      if (!root) {
+      if (warm) {
+        if (!root || !data.confirmVerifiedEditor)
+          throw new DEntryNativeUnavailable();
+        const current = await currentDEntryRequest(deps, token, input, signal);
+        if (
+          current.context.sessionId !== auth.context.sessionId ||
+          !sameDEntryIdentity(current.identity, root.identity)
+        )
+          throw denied();
+        const ready = await data.confirmVerifiedEditor(
+          current.context,
+          current.identity,
+          signal,
+        );
+        if (!ready || ready.binding.vmId !== root.vmId)
+          throw new DEntryNativeUnavailable();
+        ready.proof.throwIfAborted();
+      } else if (!root) {
         // Qualification only. Opening the socket alone never creates a root.
         await currentDEntryRequest(deps, token, input, signal);
       }

@@ -145,11 +145,22 @@ export async function runDEntryAdmittedActivity<T>(
     owner: DEntryAdmissionOwner;
     signal: AbortSignal;
     queued?: Acquire<void>;
+    /** Receives authority read denials before acquire, or business rejections after join. */
+    mapSettledFailure?: (error: unknown) => unknown;
   },
   acquire: Acquire<T>,
 ): Promise<T> {
   const { boundary, participant } = input.ports;
   const { owner } = input;
+  const mapSettledFailure =
+    input.mapSettledFailure ?? ((error: unknown) => error);
+  async function checkBeforeAdmission(check: () => Promise<void>) {
+    try {
+      await check();
+    } catch (error) {
+      throw mapSettledFailure(error);
+    }
+  }
   const binding = Object.freeze({ ...owner.binding });
   const context = structuredClone(owner.context);
   if (
@@ -170,7 +181,7 @@ export async function runDEntryAdmittedActivity<T>(
   let cleanupFailed = false;
   try {
     root.throwIfAborted();
-    await owner.assertCurrent(root);
+    await checkBeforeAdmission(() => owner.assertCurrent(root));
     const admit = () =>
       boundary.admit(
         context,
@@ -185,8 +196,10 @@ export async function runDEntryAdmittedActivity<T>(
       permit = undefined;
       root.throwIfAborted();
       if (!sameBinding(ready, binding)) throw new PersonVmError('LEASE_LOST');
-      await owner.assertCurrent(root);
-      await owner.assertUndispatched(root);
+      await checkBeforeAdmission(async () => {
+        await owner.assertCurrent(root);
+        await owner.assertUndispatched(root);
+      });
       permit = await admit();
     }
     if (input.queued) {
@@ -234,6 +247,6 @@ export async function runDEntryAdmittedActivity<T>(
   }
   if (failed) throw failure;
   if (!outcome) throw new PersonVmError('CLEANUP_INCOMPLETE');
-  if (!outcome.ok) throw outcome.error;
+  if (!outcome.ok) throw mapSettledFailure(outcome.error);
   return outcome.value;
 }

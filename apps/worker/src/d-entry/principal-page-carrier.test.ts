@@ -19,7 +19,7 @@ import { Readable } from 'node:stream';
 import { expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
 import { z } from 'zod';
-import { DataAccessError } from '@allrice/database';
+import { DataAccessError, EmployeeInstanceError } from '@allrice/database';
 import { PersonVmError } from '@allrice/person-vm';
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol';
 import Llm from '@deepseek-ai/dsh-llm';
@@ -287,22 +287,124 @@ it('qualifies a new 4.0 editor without writing on upgrade, then prepares its roo
   await next.receive();
 });
 
-it('replaces the bound root on the same page socket and only the target watch remains live', async () => {
+it('requires an exact current editor proof before accepting a warm socket', async () => {
   const f = await fixture();
+  f.confirmVerifiedEditor
+    .mockResolvedValueOnce(undefined)
+    .mockResolvedValueOnce({
+      binding: { ...f.binding, vmId: randomUUID() },
+      proof: f.owner.revoked,
+    });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const denied = f.connect(undefined, sessionToken, '&warm=1');
+    const [, reply] = await once(denied, 'unexpected-response');
+    expect(reply.statusCode).toBe(503);
+    reply.resume();
+    denied.terminate();
+    expect(f.owner.acquirePrincipal).not.toHaveBeenCalled();
+  }
+  const peer = f.connect(undefined, sessionToken, '&warm=1');
+  await once(peer, 'open');
+  expect(f.confirmVerifiedEditor).toHaveBeenCalledTimes(3);
+});
+
+it('replaces the borrowed root while keeping native employee events on the same channel', async () => {
+  const f = await fixture();
+  const previousRevocation = f.registerThread(f.selection.threadId);
   const target = randomUUID();
   const revoked = f.registerThread(target);
-  const { peer, scopeId, receive } = await open(f);
+  const { peer, scopeId, receive } = await open(f, true);
+  expect(
+    vi
+      .mocked(f.data.resolveAdmissionOwner)
+      .mock.calls.map(([input]) => input.access)
+      .sort(),
+  ).toEqual(['employee-streams', 'page']);
   const requestId = randomUUID();
-  expect((await f.proveSwitch(scopeId, target, requestId)).status).toBe(204);
   send(peer, {
-    type: 'item',
-    streamId: 'life',
-    value: {
-      type: 'switch',
-      requestId,
-      threadId: target,
-    },
+    type: 'open',
+    streamId: 'employee-events',
+    endpoint: '$events',
+    payload: { args: {} },
   });
+  expect(await receive('employee-events')).toMatchObject({
+    value: { type: 'ready' },
+  });
+  peer.send(
+    JSON.stringify({
+      type: 'open',
+      streamId: 'previous-journal',
+      pageScopeId: scopeId,
+      endpoint: 'session/follow',
+      payload: {
+        args: {
+          request: {
+            address: {
+              kind: 'session',
+              sessionId: 'root-' + f.selection.threadId,
+            },
+          },
+        },
+      },
+    }),
+  );
+  expect(await receive('previous-journal')).toMatchObject({
+    type: 'item',
+    value: { type: 'snapshot' },
+  });
+  const readStarted = deferred<AbortSignal>();
+  const releaseRead = deferred();
+  const read = vi.mocked(f.owner.readSessions);
+  const readCatalog = read.getMockImplementation()!;
+  read.mockImplementationOnce(async (signal, notDispatched) => {
+    readStarted.resolve(signal);
+    await releaseRead.promise;
+    signal.throwIfAborted();
+    return readCatalog(signal, notDispatched);
+  });
+  peer.send(
+    JSON.stringify({
+      type: 'open',
+      streamId: 'cancelled-opening',
+      pageScopeId: scopeId,
+      endpoint: 'session/follow',
+      payload: {
+        args: {
+          request: {
+            address: {
+              kind: 'session',
+              sessionId: 'root-' + f.selection.threadId,
+            },
+          },
+        },
+      },
+    }),
+  );
+  try {
+    const readSignal = await readStarted.promise;
+    send(peer, { type: 'cancel', streamId: 'cancelled-opening' });
+    send(peer, {
+      type: 'open',
+      streamId: 'cancel-order',
+      endpoint: '$events',
+      payload: { args: {} },
+    });
+    expect(await receive('cancel-order')).toMatchObject({
+      value: { type: 'ready' },
+    });
+    expect(
+      (
+        await f.proveSwitch(scopeId, target, requestId, sessionToken, {
+          dispatch: 'direct',
+        })
+      ).status,
+    ).toBe(204);
+    await vi.waitFor(() => expect(f.pageSignals.size).toBe(3));
+    expect(readSignal.aborted).toBe(false);
+    expect(f.pageSignals.get(scopeId)?.aborted).toBe(false);
+  } finally {
+    releaseRead.resolve();
+  }
   const switched = await receive('life');
   expect(switched).toMatchObject({
     type: 'item',
@@ -311,10 +413,63 @@ it('replaces the bound root on the same page socket and only the target watch re
       requestId,
       threadId: target,
       nativeSessionId: 'root-' + target,
+      retiredStreams: ['previous-journal'],
     },
   });
   const nextScope = switched.value.scopeId as string;
   expect(nextScope).not.toBe(scopeId);
+  expect(f.pageSignals.get(scopeId)?.aborted).toBe(true);
+  peer.send(
+    JSON.stringify({
+      type: 'open',
+      streamId: 'stale-follow',
+      pageScopeId: scopeId,
+      endpoint: 'session/follow',
+      payload: { args: {} },
+    }),
+  );
+  expect(await receive('stale-follow')).toMatchObject({
+    type: 'error',
+    error: { code: 'gateway/cancelled' },
+  });
+  peer.send(
+    JSON.stringify({
+      type: 'open',
+      streamId: 'retired-root-follow',
+      pageScopeId: nextScope,
+      endpoint: 'session/follow',
+      payload: {
+        args: {
+          request: {
+            address: {
+              kind: 'session',
+              sessionId: 'root-' + f.selection.threadId,
+            },
+          },
+        },
+      },
+    }),
+  );
+  expect(await receive('retired-root-follow')).toMatchObject({ type: 'error' });
+  peer.send(
+    JSON.stringify({
+      type: 'open',
+      streamId: 'late-target-follow',
+      pageScopeId: scopeId,
+      endpoint: 'session/follow',
+      payload: {
+        args: {
+          request: {
+            address: { kind: 'session', sessionId: 'root-' + target },
+          },
+        },
+      },
+    }),
+  );
+  expect(await receive('late-target-follow')).toMatchObject({
+    type: 'item',
+    value: { type: 'snapshot' },
+  });
   expect((await f.invokeThread(scopeId, f.selection.threadId)).status).toBe(
     404,
   );
@@ -322,11 +477,55 @@ it('replaces the bound root on the same page socket and only the target watch re
   expect((await f.invokeThread(nextScope, f.selection.threadId)).status).toBe(
     404,
   );
+  previousRevocation.abort();
+  expect((await f.invokeThread(nextScope, target)).status).toBe(200);
   const targetClosed = once(peer, 'close');
   revoked.abort();
   expect(await receive('life')).toMatchObject({ type: 'error' });
   await targetClosed;
   expect((await f.invokeThread(nextScope, target)).status).toBe(404);
+});
+
+it('joins both parts of an employee carrier cancelled before its opened frame', async () => {
+  const f = await fixture();
+  const employeeEntered = deferred<void>();
+  const releaseEmployee = deferred<void>();
+  const read = f.historyIdentity.getMockImplementation()!;
+  f.historyIdentity.mockImplementation(async (context, input) => {
+    if (!(input as { threadId?: string }).threadId) {
+      employeeEntered.resolve();
+      await releaseEmployee.promise;
+    }
+    return read(context, input);
+  });
+  const peer = f.connect();
+  const receive = messages(peer);
+  await once(peer, 'open');
+  send(peer, {
+    type: 'open',
+    streamId: 'life',
+    endpoint: '$d-entry/page',
+    payload: { args: { reuseEmployee: true } },
+  });
+  try {
+    await employeeEntered.promise;
+    await vi.waitFor(() => expect(f.pageSignals.size).toBe(1));
+    closePage(peer);
+    await vi.waitFor(() =>
+      expect(
+        [...f.pageSignals.values()].every((signal) => signal.aborted),
+      ).toBe(true),
+    );
+  } finally {
+    releaseEmployee.resolve();
+  }
+  expect(await receive('life')).toMatchObject({
+    type: 'error',
+    error: { code: 'gateway/cancelled', message: 'Page closed during setup' },
+  });
+  expect([...f.pageSignals.values()].every((signal) => signal.aborted)).toBe(
+    true,
+  );
 });
 
 it('requires proof from the current browser login even while the original login remains active', async () => {
@@ -443,36 +642,79 @@ it.each([
   },
 );
 
-it('joins a cancelled target lookup and the old page on close during a handoff', async () => {
-  const f = await fixture();
-  const target = randomUUID();
-  f.registerThread(target);
-  const { peer, scopeId, receive, revoked } = await open(f);
-  const requestId = randomUUID();
-  expect((await f.proveSwitch(scopeId, target, requestId)).status).toBe(204);
-  const entered = deferred();
-  const allow = deferred();
-  f.authenticate.mockImplementationOnce(async () => {
-    entered.resolve();
-    await allow.promise;
-    return f.context;
-  });
-  send(peer, {
-    type: 'item',
-    streamId: 'life',
-    value: { type: 'switch', requestId, threadId: target },
-  });
-  await entered.promise;
-  const fenced = once(revoked, 'abort');
-  closePage(peer);
-  await fenced;
-  allow.resolve();
-  expect(await receive('life')).toMatchObject({
-    value: { type: 'closed', scopeId },
-  });
-  expect(await receive('life')).toMatchObject({ type: 'end' });
-  expect(f.owner.acquirePrincipal).toHaveBeenCalledTimes(1);
-});
+it.each([
+  'close',
+  'authenticate',
+  'authority',
+  'host',
+  'admission',
+  'pre-admit',
+  'target-first',
+] as const)(
+  'joins a target lookup interrupted before native ownership (%s)',
+  async (phase) => {
+    const f = await fixture();
+    const target = randomUUID();
+    const targetRevoked = f.registerThread(target);
+    const { peer, scopeId, receive, revoked } = await open(f);
+    const requestId = randomUUID();
+    expect((await f.proveSwitch(scopeId, target, requestId)).status).toBe(204);
+    const entered = deferred();
+    const allow = deferred();
+    const interruptedRead = async () => {
+      entered.resolve();
+      await allow.promise;
+      throw new EmployeeInstanceError('instance_archived');
+    };
+    if (phase === 'close') {
+      f.authenticate.mockImplementationOnce(async () => {
+        entered.resolve();
+        await allow.promise;
+        return f.context;
+      });
+    } else if (phase === 'authenticate') {
+      f.authenticate.mockImplementationOnce(interruptedRead);
+    } else if (phase === 'authority') {
+      f.deps.watch.mockImplementationOnce(interruptedRead);
+    } else if (phase === 'host' || phase === 'target-first') {
+      f.deps.owners.resolve.mockImplementationOnce(interruptedRead);
+    } else {
+      const admission = vi.mocked(f.data.resolveAdmissionOwner);
+      if (phase === 'pre-admit') {
+        const resolve = admission.getMockImplementation()!;
+        admission.mockImplementationOnce(async (input) => ({
+          ...(await resolve(input)),
+          assertCurrent: interruptedRead,
+        }));
+      } else admission.mockImplementationOnce(interruptedRead);
+    }
+    send(peer, {
+      type: 'item',
+      streamId: 'life',
+      value: { type: 'switch', requestId, threadId: target },
+    });
+    await entered.promise;
+    const fenced = once(revoked, 'abort');
+    try {
+      if (phase !== 'close') {
+        if (phase === 'target-first')
+          targetRevoked.abort(new EmployeeInstanceError('instance_archived'));
+        f.identityRevoked.abort(new EmployeeInstanceError('instance_archived'));
+        expect(await receive('life')).toMatchObject({
+          value: { type: 'revoked', scopeId },
+        });
+      } else closePage(peer);
+      await fenced;
+    } finally {
+      allow.resolve();
+    }
+    expect(await receive('life')).toMatchObject({
+      value: { type: 'closed', scopeId },
+    });
+    expect(await receive('life')).toMatchObject({ type: 'end' });
+    expect(f.owner.acquirePrincipal).toHaveBeenCalledTimes(1);
+  },
+);
 
 it('joins a staged native scope and acknowledges the old page on close before publication', async () => {
   const f = await fixture();
@@ -508,6 +750,200 @@ it('joins a staged native scope and acknowledges the old page on close before pu
   expect([...f.pageSignals.values()].every((signal) => signal.aborted)).toBe(
     true,
   );
+});
+
+it.each(['withdrawn', 'cleanup-failed', 'close-first'] as const)(
+  'handles an independent archive denial during a staged switch (%s)',
+  async (scenario) => {
+    const f = await fixture();
+    const target = randomUUID();
+    f.registerThread(target);
+    const { peer, scopeId, receive } = await open(f, true);
+    const requestId = randomUUID();
+    expect((await f.proveSwitch(scopeId, target, requestId)).status).toBe(204);
+    const entered = deferred();
+    const release = deferred();
+    const rejection = new EmployeeInstanceError('instance_archived');
+    f.authenticate.mockImplementation(async () => {
+      if (f.pageSignals.size === 3) {
+        entered.resolve();
+        await release.promise;
+        throw rejection;
+      }
+      return f.context;
+    });
+    const frames = vi.fn();
+    peer.on('message', (raw) => frames(JSON.parse(String(raw))));
+    send(peer, {
+      type: 'item',
+      streamId: 'life',
+      value: { type: 'switch', requestId, threadId: target },
+    });
+    const socketClosed = once(peer, 'close');
+    try {
+      await entered.promise;
+      if (scenario === 'cleanup-failed')
+        f.authorityClose.mockRejectedValueOnce(
+          new EmployeeInstanceError('instance_archived'),
+        );
+      if (scenario === 'close-first') {
+        const fenced = once(f.pageSignals.get(scopeId)!, 'abort');
+        closePage(peer);
+        await fenced;
+      }
+      f.identityRevoked.abort(new EmployeeInstanceError('instance_archived'));
+      if (scenario !== 'close-first')
+        expect(await receive('life')).toMatchObject({
+          value: { type: 'revoked', scopeId },
+        });
+      expect(f.pageSignals.size).toBe(3);
+      expect(
+        [...f.pageSignals.values()].every((signal) => signal.aborted),
+      ).toBe(true);
+      expect(frames.mock.calls.map(([frame]) => frame.value?.type)).toEqual(
+        scenario === 'close-first' ? [] : ['revoked'],
+      );
+    } finally {
+      release.resolve();
+    }
+    if (scenario === 'cleanup-failed') {
+      expect(await receive('life')).toMatchObject({
+        type: 'error',
+        error: { code: 'gateway/internal', message: 'PRINCIPAL_JOIN_UNKNOWN' },
+      });
+    } else {
+      expect(await receive('life')).toMatchObject({
+        value: { type: 'closed', scopeId },
+      });
+      expect(await receive('life')).toEqual({ type: 'end', streamId: 'life' });
+    }
+    await socketClosed;
+  },
+);
+
+it('reports a retiring permit failure instead of claiming authority withdrawal', async () => {
+  const f = await fixture();
+  const target = randomUUID();
+  f.registerThread(target);
+  const { peer, scopeId, receive } = await open(f, true);
+  const requestId = randomUUID();
+  expect((await f.proveSwitch(scopeId, target, requestId)).status).toBe(204);
+  vi.mocked(f.data.admission.boundary.finish).mockRejectedValueOnce(
+    new PersonVmError('LEASE_LOST'),
+  );
+  const socketClosed = once(peer, 'close');
+  send(peer, {
+    type: 'item',
+    streamId: 'life',
+    value: { type: 'switch', requestId, threadId: target },
+  });
+  expect(await receive('life')).toMatchObject({
+    type: 'error',
+    error: { code: 'gateway/internal', message: 'PRINCIPAL_JOIN_UNKNOWN' },
+  });
+  await socketClosed;
+});
+
+it('follows a child of a native root registered in the same scope and denies unrelated or replaced roots', async () => {
+  const f = await fixture();
+  const subscribers = new Set<() => void>();
+  const observed = deferred();
+  let notified = false;
+  const watch = f.deps.watch.getMockImplementation()!;
+  f.deps.watch.mockImplementation(async () => ({
+    ...(await watch()),
+    observation: {
+      subscribe(invalidate) {
+        subscribers.add(invalidate);
+        return () => subscribers.delete(invalidate);
+      },
+      async observeThroughCommit() {
+        if (notified) observed.resolve();
+      },
+    },
+  }));
+  const { peer, scopeId, receive } = await open(f, true);
+  const root = 'native-created-for-child';
+  const child = 'child-of-native-create';
+  f.host.catalog.allocateSessionId = () => summary(root).sessionId;
+  expect(
+    (
+      await f.invoke(scopeId, sessionToken, {
+        endpoint: 'session/create',
+        payload: { args: { request: {} } },
+      })
+    ).status,
+  ).toBe(200);
+  const registered = await f.registerRoot.mock.results[0]!.value;
+  f.rememberRoot(registered);
+  f.host.catalog.items.push(
+    summary(child, root),
+    summary('unrelated-root'),
+    summary('unrelated-child', 'unrelated-root'),
+  );
+  function follow(streamId: string, childId: string, parentId: string) {
+    send(peer, {
+      type: 'open',
+      streamId,
+      pageScopeId: scopeId,
+      endpoint: 'session/follow',
+      payload: {
+        args: {
+          request: {
+            address: {
+              kind: 'subagent',
+              childSessionId: childId,
+              parentSessionId: parentId,
+              mode: 'unknown',
+            },
+          },
+        },
+      },
+    });
+    return receive(streamId);
+  }
+  expect(await follow('registered-child', child, root)).toMatchObject({
+    value: { type: 'snapshot', header: { id: child } },
+  });
+  expect(
+    await follow('unrelated-child', 'unrelated-child', 'unrelated-root'),
+  ).toMatchObject({ type: 'error' });
+  const rootRead = f.selectedRoot.getMockImplementation()!;
+  const readPending = deferred();
+  const allowRead = deferred();
+  let registrationReads = 0;
+  f.selectedRoot.mockImplementation(async (...args) => {
+    const pin = await rootRead(...args);
+    if (
+      pin.identity.threadId === registered.thread.id &&
+      ++registrationReads === 3
+    ) {
+      // The first two reads bracket native ancestry resolution. Hold the
+      // first buffered frame's pin read after it saw the old row.
+      readPending.resolve();
+      await allowRead.promise;
+    }
+    return pin;
+  });
+  const lateFrame = follow('old-registration', child, root);
+  try {
+    await readPending.promise;
+    f.rememberRoot({ ...registered, rootOriginDigest: 'replacement-origin' });
+    notified = true;
+    for (const invalidate of subscribers) invalidate();
+    await observed.promise;
+    // Finish the observation's promise chain while the stale read stays held.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  } finally {
+    allowRead.resolve();
+  }
+  expect(await lateFrame).toMatchObject({ type: 'error' });
+  expect(registrationReads).toBe(4);
+  closePage(peer);
+  expect(await receive('life')).toMatchObject({
+    value: { type: 'closed', scopeId },
+  });
+  expect(await receive('life')).toMatchObject({ type: 'end' });
 });
 
 it.each(['employee', 'login', 'tenant', 'epoch'] as const)(
