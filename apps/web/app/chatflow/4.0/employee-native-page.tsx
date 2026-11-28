@@ -255,7 +255,7 @@ export function EmployeeNativePage({
     let activeArchive:
       | {
           navigation?: { selection: DEntrySelectionInput; reopen: boolean };
-          withdrawn?: () => void;
+          withdrawn?: (reopen?: boolean) => void;
         }
       | undefined;
     const archiveLifetime = new AbortController();
@@ -584,6 +584,25 @@ export function EmployeeNativePage({
         }
       });
     }
+    function leaveEmployeePage(workspaceId?: string) {
+      navigating = true;
+      window.clearTimeout(timer);
+      void retire().then((closed) => {
+        if (detached || replace.current !== applyQuery) return;
+        if (!closed) {
+          setStatus('unknown');
+          return;
+        }
+        if (nextQuery.current !== displayedQuery.current)
+          activateSelection(nextQuery.current);
+        else
+          location.replace(
+            workspaceId
+              ? '/chatflow/4.0?' + new URLSearchParams({ workspaceId })
+              : '/chatflow/4.0',
+          );
+      });
+    }
     async function archiveActiveSession(
       identity: DEntryIdentity,
       sender: Window,
@@ -616,6 +635,10 @@ export function EmployeeNativePage({
       try {
         const { threadId: archivedThread, ...employee } = source;
         const query = new URLSearchParams({ ...employee, entry: '4.0' });
+        const signal = AbortSignal.any([
+          archiveLifetime.signal,
+          AbortSignal.timeout(entryWaitMs),
+        ]);
         // The archive can revoke the iframe before the Worker returns its
         // native readback and PG projection. Keep this receipt on the shell.
         const response = await fetch(
@@ -629,10 +652,7 @@ export function EmployeeNativePage({
               'x-allrice-organization-id': identity.organizationId,
               'x-allrice-expected-viewer-id': identity.personId,
             },
-            signal: AbortSignal.any([
-              archiveLifetime.signal,
-              AbortSignal.timeout(entryWaitMs),
-            ]),
+            signal,
             body: JSON.stringify({
               archived: true,
               ...(stopActivity && { stopActivity: true }),
@@ -653,12 +673,43 @@ export function EmployeeNativePage({
           !session.archivedAt
         )
           throw Error('Invalid archived session receipt');
+        if (!stillCurrent()) return response;
+        // An earlier archive receipt cannot vouch for the current login or
+        // employee. The old carrier can also have been revoked for either.
+        let current: DEntryIdentity;
+        try {
+          current = await readEmployeeEntryIdentity(
+            employee,
+            signal,
+            'execute',
+          );
+        } catch (error) {
+          if (
+            error instanceof EmployeeEntryError &&
+            !error.reason &&
+            [401, 403, 404, 409].includes(error.status)
+          ) {
+            if (stillCurrent())
+              leaveEmployeePage(
+                error.status === 401 ? undefined : employee.workspaceId,
+              );
+            return response;
+          }
+          throw error;
+        }
         if (stillCurrent()) {
           const next = archive.navigation;
-          if (next) navigate(next.selection, next.reopen);
+          if (
+            current.organizationId !== identity.organizationId ||
+            current.personId !== identity.personId
+          )
+            leaveEmployeePage();
+          else if (next) navigate(next.selection, next.reopen);
           else
             navigate(
-              selectedEmployee === source ? employee : selectedEmployee!,
+              selectedEmployee?.threadId === archivedThread
+                ? employee
+                : (selectedEmployee ?? employee),
               true,
             );
         }
@@ -668,7 +719,7 @@ export function EmployeeNativePage({
         if (stillCurrent()) {
           if (archive.navigation)
             navigate(archive.navigation.selection, archive.navigation.reopen);
-          else if (archive.withdrawn) archive.withdrawn();
+          else if (archive.withdrawn) archive.withdrawn(false);
           else if (navigationClosed) finish('failed');
         }
       }
@@ -850,17 +901,7 @@ export function EmployeeNativePage({
         !detached &&
         !remoteRevoked
       ) {
-        navigating = true;
-        void retire().then((closed) => {
-          if (!closed) setStatus('unknown');
-          else if (!detached && replace.current === applyQuery)
-            location.replace(
-              '/chatflow/4.0?' +
-                new URLSearchParams({
-                  workspaceId: selectedEmployee!.workspaceId,
-                }),
-            );
-        });
+        leaveEmployeePage(selectedEmployee?.workspaceId);
         return;
       }
       if (data.type === pageNavigate) {
@@ -1011,7 +1052,7 @@ export function EmployeeNativePage({
           remoteRevoked = true;
           unbindMemoryWrites?.();
           send(pageRevoked);
-          const recover = () => {
+          const recover = (reopen = true) => {
             if (!prepare && !lifetime.signal.aborted) setFailed(true);
             // Before issuance, ready's rejection is handled by setting below.
             if (prepare && mounted) finish('failed');
@@ -1074,6 +1115,7 @@ export function EmployeeNativePage({
                     );
                     return;
                   }
+                  if (!reopen) return;
                   if (
                     next.organizationId !== identity.organizationId ||
                     next.personId !== identity.personId

@@ -3,7 +3,6 @@ import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import type { Browser } from '../../../../worker/node_modules/playwright-core/index.js';
 import { describe, expect, it } from 'vitest';
-import { DataAccessError } from '@allrice/database';
 import {
   closes,
   fixture,
@@ -14,6 +13,8 @@ import { initialDocumentLifecycle } from '../../../lib/d-entry/initial-document'
 import {
   pageClosing,
   pageCompletion,
+  pageEditorMounted,
+  pageNativeThreadSelected,
 } from '../../../lib/d-entry/page-messages';
 
 const suite =
@@ -22,8 +23,8 @@ const suite =
     : describe.skip;
 
 suite('4.0 archive while viewing a session', () => {
-  it.each(['existing', 'new'])(
-    'joins the old page and its PATCH before opening a %s conversation',
+  it.each(['existing', 'new', 'rejected', 'signed-out'])(
+    'handles the archive handoff (%s)',
     { timeout: 60_000 },
     async (replacement) => {
       const f = await fixture();
@@ -34,7 +35,7 @@ suite('4.0 archive while viewing a session', () => {
       };
       const current = randomUUID();
       const next = randomUUID();
-      const revoked = f.registerThread(current);
+      const remaining = replacement !== 'new';
       const stamp = '2026-11-28T00:00:00.000Z';
       const session = (id: string, title: string) => ({
         ...employee,
@@ -60,7 +61,8 @@ suite('4.0 archive while viewing a session', () => {
       const documents: string[] = [];
       const employeeEntryRequests: unknown[] = [];
       const allowPatchReply = deferred<void>();
-      if (replacement === 'existing') f.registerThread(next);
+      const patchStarted = deferred<void>();
+      const withdrawal = deferred<() => Promise<void>>();
       const require = createRequire(
         new URL(
           '../../../../../packages/dsh-web-composition/package.json',
@@ -105,13 +107,14 @@ suite('4.0 archive while viewing a session', () => {
                     <EmployeeSidebarView {...snapshot.tree} archive={management.archive} collapsed={false}/>
                     <button onClick={management.openArchive}>查看归档</button>
                     {management.overlays}
+                    {management.archive.error && <p role="alert">{management.archive.error}</p>}
                     <label>消息<input /></label>
                   </>;
                 }
                 installEmployeeProductOwner({ effect() {}, inject() {}, provide(name, port) {
                   if (name !== 'allriceEmployeeSidebar') return;
                   root.render(<Sidebar port={port}/>);
-                  parent.postMessage({ type: 'allrice:d-entry:editor-mounted', scopeId: owner.scopeId }, location.origin);
+                  parent.postMessage({ type: ${JSON.stringify(pageEditorMounted)}, scopeId: owner.scopeId }, location.origin);
                 }});
               }`,
             resolveDir: join(process.cwd(), 'apps/web'),
@@ -143,6 +146,42 @@ suite('4.0 archive while viewing a session', () => {
         { name: 'allrice_session', value: sessionToken, url: f.origin },
       ]);
       try {
+        // The browser runs the real carrier client. Delay the archive HTTP
+        // receipt so the execute withdrawal and close can reach it first.
+        await context.routeWebSocket(
+          /\/api\/v1\/d-entry\/native-mux\?/,
+          (socket) => {
+            const threadId = new URL(socket.url()).searchParams.get('threadId');
+            const scopeId = randomUUID();
+            let streamId: string;
+            const send = (value: object) =>
+              socket.send(JSON.stringify({ streamId, ...value }));
+            const close = async () => {
+              send({ type: 'item', value: { type: 'closed', scopeId } });
+              send({ type: 'end' });
+              await socket.close({ code: 1000 });
+            };
+            socket.onMessage((raw) => {
+              const packet = JSON.parse(raw.toString());
+              if (packet.type === 'open') {
+                streamId = packet.streamId;
+                send({
+                  type: 'item',
+                  value: {
+                    type: 'opened',
+                    scopeReference: { scopeId },
+                    bindingRef: 'test-owner',
+                  },
+                });
+                if (threadId === current)
+                  withdrawal.resolve(async () => {
+                    send({ type: 'item', value: { type: 'revoked', scopeId } });
+                    await close();
+                  });
+              } else if (packet.type === 'end') void close();
+            });
+          },
+        );
         const page = await context.newPage();
         page.setDefaultTimeout(10_000);
         const browserErrors: string[] = [];
@@ -173,6 +212,9 @@ suite('4.0 archive while viewing a session', () => {
             body: '<!doctype html><link rel="stylesheet" href="/archive.css"><div id="root"></div><script src="/archive.js"></script>',
           }),
         );
+        await page.route('**/chatflow/4.0', (route) =>
+          route.fulfill({ body: '已退出当前工作台' }),
+        );
         await page.route(/\/archive\.(?:js|css)$/, (route) => {
           const file = bundle.outputFiles.find(({ path }) =>
             route
@@ -190,22 +232,20 @@ suite('4.0 archive while viewing a session', () => {
         await page.route('**/api/v1/d-entry/native-prewarm', (route) =>
           route.fulfill({ status: 204 }),
         );
-        await page.route('**/api/v1/d-entry/identity?**', (route) =>
-          route.fulfill({
+        await page.route('**/api/v1/d-entry/identity?**', (route) => {
+          const query = new URL(route.request().url()).searchParams;
+          if (archived && replacement === 'signed-out')
+            return route.fulfill({ status: 401 });
+          return route.fulfill({
             json: {
-              identity: f.selectionIdentity(
-                Object.fromEntries(new URL(route.request().url()).searchParams),
-              ),
+              identity: { ...f.identity, threadId: query.get('threadId') },
             },
-          }),
-        );
+          });
+        });
         await page.route('**/api/v1/sessions?**', async (route) => {
           if (route.request().method() === 'POST') {
             employeeEntryRequests.push(route.request().postDataJSON());
-            if (replacement === 'new') {
-              f.registerThread(next);
-              created = true;
-            }
+            if (replacement === 'new') created = true;
             return route.fulfill({ json: { ...employee, threadId: next } });
           }
           const query = new URL(route.request().url()).searchParams;
@@ -227,10 +267,20 @@ suite('4.0 archive while viewing a session', () => {
             Object.fromEntries(new URL(request.url()).searchParams),
           ).toEqual({ ...employee, entry: '4.0' });
           expect(request.postDataJSON()).toEqual({ archived: true });
+          patchStarted.resolve();
+          if (replacement === 'rejected') {
+            await allowPatchReply.promise;
+            return route.fulfill({
+              status: 409,
+              json: { error: { code: 'CONFLICT', message: '归档状态已变化' } },
+            });
+          }
           archived = true;
           // Same ordering as a committed projection: invalidate the execute
           // carrier while the independent history mutation is still replying.
-          revoked.abort(new DataAccessError('authorization_denied'));
+          await (
+            await withdrawal.promise
+          )();
           await allowPatchReply.promise;
           await route.fulfill({ json: { session: archive } });
         });
@@ -255,7 +305,7 @@ suite('4.0 archive while viewing a session', () => {
             ],
             sessions: [
               ...(!archived ? [original] : []),
-              ...(replacement === 'existing' || created ? [successor] : []),
+              ...(remaining || created ? [successor] : []),
             ],
           };
           return route.fulfill({
@@ -301,6 +351,32 @@ suite('4.0 archive while viewing a session', () => {
         );
         void reply.catch(() => {});
         await frame.getByText('归档会话', { exact: true }).click();
+        await patchStarted.promise;
+        if (replacement === 'rejected') {
+          await frame.locator('#app').evaluate(
+            (element, { selection, type }) => {
+              const scopeId = (element as HTMLElement).dataset.scopeId;
+              parent.postMessage(
+                { type, scopeId, resourceScopeId: scopeId, selection },
+                location.origin,
+              );
+            },
+            {
+              selection: { ...employee, threadId: next },
+              type: pageNativeThreadSelected,
+            },
+          );
+          await page.waitForURL(
+            (url) => url.searchParams.get('threadId') === next,
+          );
+          allowPatchReply.resolve();
+          expect((await reply).status()).toBe(409);
+          await frame.getByRole('alert').getByText('归档状态已变化').waitFor();
+          expect(new URL(page.url()).searchParams.get('threadId')).toBe(next);
+          expect(documents).toEqual([current]);
+          expect(employeeEntryRequests).toEqual([]);
+          return;
+        }
         await frame
           .locator('body[data-authority-revoked=yes]')
           .waitFor({ state: 'attached' });
@@ -321,6 +397,13 @@ suite('4.0 archive while viewing a session', () => {
         await frame
           .locator('#app')
           .evaluate(() => Reflect.get(window, 'finishFixtureClose')());
+        if (replacement === 'signed-out') {
+          await page.waitForURL(f.origin + '/chatflow/4.0');
+          expect(documents).toEqual([current]);
+          expect(employeeEntryRequests).toEqual([]);
+          expect(patchFailures).toEqual([]);
+          return;
+        }
         await page.waitForURL(
           (url) => url.searchParams.get('threadId') === next,
         );
