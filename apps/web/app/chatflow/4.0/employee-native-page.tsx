@@ -255,9 +255,10 @@ export function EmployeeNativePage({
     let activeArchive:
       | {
           navigation?: { selection: DEntrySelectionInput; reopen: boolean };
-          withdrawn?: (reopen?: boolean) => void;
+          withdrawn?: () => void;
         }
       | undefined;
+    const unconfirmedArchives = new Set<string>();
     const archiveLifetime = new AbortController();
     const archiveHost: ActiveSessionArchiveHost = window;
     let selectedQuery = activation.confirmedQuery;
@@ -632,13 +633,15 @@ export function EmployeeNativePage({
         !navigating &&
         !superseded &&
         replace.current === applyQuery;
+      const { threadId: archivedThread, ...employee } = source;
+      const query = new URLSearchParams({ ...employee, entry: '4.0' });
+      const signal = AbortSignal.any([
+        archiveLifetime.signal,
+        AbortSignal.timeout(entryWaitMs),
+      ]);
+      let confirmed = false;
+      unconfirmedArchives.add(archivedThread);
       try {
-        const { threadId: archivedThread, ...employee } = source;
-        const query = new URLSearchParams({ ...employee, entry: '4.0' });
-        const signal = AbortSignal.any([
-          archiveLifetime.signal,
-          AbortSignal.timeout(entryWaitMs),
-        ]);
         // The archive can revoke the iframe before the Worker returns its
         // native readback and PG projection. Keep this receipt on the shell.
         const response = await fetch(
@@ -673,57 +676,59 @@ export function EmployeeNativePage({
           !session.archivedAt
         )
           throw Error('Invalid archived session receipt');
-        if (!stillCurrent()) return response;
-        // An earlier archive receipt cannot vouch for the current login or
-        // employee. The old carrier can also have been revoked for either.
-        let current: DEntryIdentity;
-        try {
-          current = await readEmployeeEntryIdentity(
-            employee,
-            signal,
-            'execute',
-          );
-        } catch (error) {
-          if (
-            error instanceof EmployeeEntryError &&
-            !error.reason &&
-            [401, 403, 404, 409].includes(error.status)
-          ) {
-            if (stillCurrent())
-              leaveEmployeePage(
-                error.status === 401 ? undefined : employee.workspaceId,
-              );
-            return response;
-          }
-          throw error;
-        }
-        if (stillCurrent()) {
-          const next = archive.navigation;
-          if (
-            current.organizationId !== identity.organizationId ||
-            current.personId !== identity.personId
-          )
-            leaveEmployeePage();
-          else if (next) navigate(next.selection, next.reopen);
-          else
-            navigate(
-              selectedEmployee?.threadId === archivedThread
-                ? employee
-                : (selectedEmployee ?? employee),
-              true,
-            );
-        }
+        confirmed = true;
+        unconfirmedArchives.delete(archivedThread);
         return response;
       } finally {
-        activeArchive = undefined;
-        if (stillCurrent()) {
-          if (archive.navigation)
-            navigate(archive.navigation.selection, archive.navigation.reopen);
-          else if (archive.withdrawn) archive.withdrawn(false);
-          else if (navigationClosed) finish('failed');
+        try {
+          if (stillCurrent() && (confirmed || archive.navigation)) {
+            // Recheck the login before replaying a queued choice or choosing
+            // a replacement. A valid archive receipt may predate logout.
+            try {
+              const current = await readEmployeeEntryIdentity(
+                employee,
+                signal,
+                'execute',
+              );
+              if (stillCurrent()) {
+                const next = archive.navigation;
+                if (
+                  current.organizationId !== identity.organizationId ||
+                  current.personId !== identity.personId
+                )
+                  leaveEmployeePage();
+                else if (next) navigate(next.selection, next.reopen);
+                else if (confirmed)
+                  navigate(
+                    selectedEmployee?.threadId === archivedThread
+                      ? employee
+                      : (selectedEmployee ?? employee),
+                    true,
+                  );
+              }
+            } catch (error) {
+              if (
+                !(error instanceof EmployeeEntryError) ||
+                error.reason ||
+                ![401, 403, 404, 409].includes(error.status)
+              )
+                throw error;
+              if (stillCurrent())
+                leaveEmployeePage(
+                  error.status === 401 ? undefined : employee.workspaceId,
+                );
+            }
+          }
+        } finally {
+          activeArchive = undefined;
+          if (stillCurrent()) {
+            if (archive.withdrawn) archive.withdrawn();
+            else if (navigationClosed) finish('failed');
+          }
         }
       }
     }
+
     function cancelSwitch(target: ThreadHandoff) {
       switching = undefined;
       window.clearTimeout(switchTimer);
@@ -887,6 +892,7 @@ export function EmployeeNativePage({
         }).toString();
         // The live carrier and its authority stay pinned to the same document.
         // This is the URL for reload, not a request to replace that document.
+        if (activeArchive) activeArchive.navigation = undefined;
         selectedEmployee = next.data;
         frameSelection.current = next.data;
         displayedQuery.current = query;
@@ -1052,7 +1058,7 @@ export function EmployeeNativePage({
           remoteRevoked = true;
           unbindMemoryWrites?.();
           send(pageRevoked);
-          const recover = (reopen = true) => {
+          const recover = () => {
             if (!prepare && !lifetime.signal.aborted) setFailed(true);
             // Before issuance, ready's rejection is handled by setting below.
             if (prepare && mounted) finish('failed');
@@ -1115,7 +1121,6 @@ export function EmployeeNativePage({
                     );
                     return;
                   }
-                  if (!reopen) return;
                   if (
                     next.organizationId !== identity.organizationId ||
                     next.personId !== identity.personId
@@ -1123,6 +1128,10 @@ export function EmployeeNativePage({
                     return;
                   const thread = threadId ? await readCurrent(target) : next;
                   if (!stillCurrent() || target !== selectedEmployee) return;
+                  // A delayed carrier withdrawal can follow a failed HTTP
+                  // receipt. Missing execute access is not proof of archive.
+                  if (!thread && threadId && unconfirmedArchives.has(threadId))
+                    return;
                   if (
                     !thread ||
                     next.employeeRevision !== identity.employeeRevision ||

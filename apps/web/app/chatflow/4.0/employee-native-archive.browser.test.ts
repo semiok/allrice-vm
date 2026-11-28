@@ -14,6 +14,7 @@ import {
   pageClosing,
   pageCompletion,
   pageEditorMounted,
+  pageNavigate,
   pageNativeThreadSelected,
 } from '../../../lib/d-entry/page-messages';
 
@@ -23,7 +24,7 @@ const suite =
     : describe.skip;
 
 suite('4.0 archive while viewing a session', () => {
-  it.each(['existing', 'new', 'rejected', 'signed-out'])(
+  it.each(['existing', 'new', 'rejected', 'signed-out', 'unconfirmed'])(
     'handles the archive handoff (%s)',
     { timeout: 60_000 },
     async (replacement) => {
@@ -63,6 +64,7 @@ suite('4.0 archive while viewing a session', () => {
       const allowPatchReply = deferred<void>();
       const patchStarted = deferred<void>();
       const withdrawal = deferred<() => Promise<void>>();
+      const identityRechecked = deferred<void>();
       const require = createRequire(
         new URL(
           '../../../../../packages/dsh-web-composition/package.json',
@@ -234,6 +236,16 @@ suite('4.0 archive while viewing a session', () => {
         );
         await page.route('**/api/v1/d-entry/identity?**', (route) => {
           const query = new URL(route.request().url()).searchParams;
+          if (query.get('access') === 'execute') {
+            if (
+              query.get('threadId') === current &&
+              replacement === 'unconfirmed'
+            ) {
+              identityRechecked.resolve();
+              return route.fulfill({ status: 404 });
+            }
+            if (replacement !== 'unconfirmed') identityRechecked.resolve();
+          }
           if (archived && replacement === 'signed-out')
             return route.fulfill({ status: 401 });
           return route.fulfill({
@@ -242,6 +254,9 @@ suite('4.0 archive while viewing a session', () => {
             },
           });
         });
+        await page.route('**/api/v1/auth/session', (route) =>
+          route.fulfill({ json: { user: { id: personId } } }),
+        );
         await page.route('**/api/v1/sessions?**', async (route) => {
           if (route.request().method() === 'POST') {
             employeeEntryRequests.push(route.request().postDataJSON());
@@ -275,6 +290,11 @@ suite('4.0 archive while viewing a session', () => {
               json: { error: { code: 'CONFLICT', message: '归档状态已变化' } },
             });
           }
+          if (replacement === 'unconfirmed')
+            return route.fulfill({
+              status: 503,
+              json: { error: { message: '未取得归档回执' } },
+            });
           archived = true;
           // Same ordering as a committed projection: invalidate the execute
           // carrier while the independent history mutation is still replying.
@@ -354,8 +374,12 @@ suite('4.0 archive while viewing a session', () => {
         await patchStarted.promise;
         if (replacement === 'rejected') {
           await frame.locator('#app').evaluate(
-            (element, { selection, type }) => {
+            (element, { selection, queued, navigate, type }) => {
               const scopeId = (element as HTMLElement).dataset.scopeId;
+              parent.postMessage(
+                { type: navigate, scopeId, selection: queued },
+                location.origin,
+              );
               parent.postMessage(
                 { type, scopeId, resourceScopeId: scopeId, selection },
                 location.origin,
@@ -363,6 +387,8 @@ suite('4.0 archive while viewing a session', () => {
             },
             {
               selection: { ...employee, threadId: next },
+              queued: { ...employee, threadId: randomUUID() },
+              navigate: pageNavigate,
               type: pageNativeThreadSelected,
             },
           );
@@ -373,6 +399,31 @@ suite('4.0 archive while viewing a session', () => {
           expect((await reply).status()).toBe(409);
           await frame.getByRole('alert').getByText('归档状态已变化').waitFor();
           expect(new URL(page.url()).searchParams.get('threadId')).toBe(next);
+          expect(documents).toEqual([current]);
+          expect(employeeEntryRequests).toEqual([]);
+          return;
+        }
+        if (replacement === 'unconfirmed') {
+          expect((await reply).status()).toBe(503);
+          await frame.getByRole('alert').getByText('未取得归档回执').waitFor();
+          await (
+            await withdrawal.promise
+          )();
+          await frame
+            .locator('body[data-remote-closed=yes]')
+            .waitFor({ state: 'attached' });
+          await frame
+            .locator('#app')
+            .evaluate(() => Reflect.get(window, 'finishFixtureClose')());
+          await identityRechecked.promise;
+          await page.waitForFunction(() =>
+            Array.from(document.querySelectorAll('button')).some(
+              (button) => button.textContent === '重试' && !button.disabled,
+            ),
+          );
+          expect(new URL(page.url()).searchParams.get('threadId')).toBe(
+            current,
+          );
           expect(documents).toEqual([current]);
           expect(employeeEntryRequests).toEqual([]);
           return;
@@ -391,6 +442,7 @@ suite('4.0 archive while viewing a session', () => {
         expect(documents).toEqual([current]);
         allowPatchReply.resolve();
         expect((await reply).status()).toBe(200);
+        await identityRechecked.promise;
         expect(patchFailures).toEqual([]);
         expect(documents).toEqual([current]);
         expect(employeeEntryRequests).toEqual([]);
