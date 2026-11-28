@@ -3,7 +3,9 @@
 import { useEffect, useRef, useState } from 'react';
 import { StateDot } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
+  ChatSessionSchema,
   DEntrySelectionInputSchema,
+  type DEntryIdentity,
   type DEntryNativePrewarmTicket,
   type DEntrySelectionInput,
 } from '@allrice/contracts';
@@ -30,6 +32,7 @@ import {
   pageRevoked,
   pageStartupFailed,
   readPageMessage,
+  type ActiveSessionArchiveHost,
 } from '../../../lib/d-entry/page-messages';
 import {
   cancelEmployeeCapacityWait,
@@ -249,6 +252,10 @@ export function EmployeeNativePage({
     let documentStarted = false;
     let discardingPendingDocument = false;
     let remoteRevoked = false;
+    let archivePending = false;
+    let afterArchiveWithdrawal: (() => void) | undefined;
+    const archiveLifetime = new AbortController();
+    const archiveHost: ActiveSessionArchiveHost = window;
     let selectedQuery = activation.confirmedQuery;
     let selectedEmployee: DEntrySelectionInput | undefined;
     let nextWarmup: EntryWarmup | undefined;
@@ -573,6 +580,87 @@ export function EmployeeNativePage({
         }
       });
     }
+    async function archiveActiveSession(
+      identity: DEntryIdentity,
+      sender: Window,
+      documentScope: string,
+      threadScope: string,
+      threadId: string,
+      stopActivity: boolean,
+    ) {
+      const source = selectedEmployee;
+      if (
+        sender !== frame.current?.contentWindow ||
+        documentScope !== scopeId ||
+        threadScope !== resourceScopeId ||
+        source?.threadId !== threadId ||
+        detached ||
+        navigating ||
+        navigationClosed ||
+        remoteRevoked ||
+        switching ||
+        archivePending
+      )
+        throw new DOMException('Employee page is closed', 'AbortError');
+      archivePending = true;
+      try {
+        const { threadId: archivedThread, ...employee } = source;
+        const query = new URLSearchParams({ ...employee, entry: '4.0' });
+        // The archive can revoke the iframe before the Worker returns its
+        // native readback and PG projection. Keep this receipt on the shell.
+        const response = await fetch(
+          `/api/v1/sessions/${encodeURIComponent(archivedThread)}?${query}`,
+          {
+            method: 'PATCH',
+            credentials: 'same-origin',
+            headers: {
+              'content-type': 'application/json',
+              'x-allrice-workspace-id': employee.workspaceId,
+              'x-allrice-organization-id': identity.organizationId,
+              'x-allrice-expected-viewer-id': identity.personId,
+            },
+            signal: AbortSignal.any([
+              archiveLifetime.signal,
+              AbortSignal.timeout(entryWaitMs),
+            ]),
+            body: JSON.stringify({
+              archived: true,
+              ...(stopActivity && { stopActivity: true }),
+            }),
+          },
+        );
+        if (!response.ok) return response;
+        const session = ChatSessionSchema.parse(
+          (await response.clone().json()).session,
+        );
+        if (
+          session.id !== archivedThread ||
+          session.organizationId !== identity.organizationId ||
+          session.ownerId !== identity.personId ||
+          session.workspaceId !== employee.workspaceId ||
+          session.employeeInstanceId !== employee.employeeInstanceId ||
+          session.visibility !== 'private' ||
+          !session.archivedAt
+        )
+          throw Error('Invalid archived session receipt');
+        if (
+          !detached &&
+          !navigating &&
+          !superseded &&
+          source === selectedEmployee &&
+          replace.current === applyQuery
+        )
+          navigate(employee, true);
+        return response;
+      } finally {
+        archivePending = false;
+        if (!navigating && !detached) {
+          if (afterArchiveWithdrawal) afterArchiveWithdrawal();
+          else if (navigationClosed) finish('failed');
+        }
+        afterArchiveWithdrawal = undefined;
+      }
+    }
     function cancelSwitch(target: ThreadHandoff) {
       switching = undefined;
       window.clearTimeout(switchTimer);
@@ -666,7 +754,8 @@ export function EmployeeNativePage({
       }
       if (data.type === pageClosing) {
         navigationClosed = true;
-        if (prepare && !navigating && !detached) finish('failed');
+        if (archivePending) void retire();
+        else if (prepare && !navigating && !detached) finish('failed');
         else void close();
       }
       if (data.type === pageStartupFailed) {
@@ -714,6 +803,7 @@ export function EmployeeNativePage({
         if (
           !prepare ||
           !carrier ||
+          archivePending ||
           switching?.submitted ||
           data.resourceScopeId !== resourceScopeId ||
           !next.success ||
@@ -822,6 +912,7 @@ export function EmployeeNativePage({
       if (detached) return;
       detached = true;
       capacityCancellation.abort();
+      archiveLifetime.abort();
       nextWarmup?.lifetime.abort();
       lifetime.abort();
       send(pageRevoked);
@@ -902,81 +993,92 @@ export function EmployeeNativePage({
           remoteRevoked = true;
           unbindMemoryWrites?.();
           send(pageRevoked);
-          if (!prepare && !lifetime.signal.aborted) setFailed(true);
-          // Before issuance, ready's rejection is handled by setting below.
-          if (prepare && mounted) finish('failed');
-          // Password changes and logout can revoke this carrier before their
-          // responses reach the iframe. Only the current cookie decides where
-          // the outer page goes.
-          if (mounted)
-            void retire()
-              .then(async (closed) => {
-                if (!closed || detached || replace.current !== applyQuery)
-                  return;
-                const response = await fetch('/api/v1/auth/session', {
-                  credentials: 'same-origin',
-                  cache: 'no-store',
-                  signal: lifetime.signal,
-                });
-                // The unqualified entry checks the cookie again on navigation.
-                const stillCurrent = () =>
-                  !detached &&
-                  !superseded &&
-                  nextQuery.current === displayedQuery.current &&
-                  replace.current === applyQuery;
-                if (!stillCurrent()) return;
-                if (response.status === 401) {
-                  location.replace('/chatflow/4.0');
-                  return;
-                }
-                if (!mayReopenSelection || !prepare || !response.ok || !target)
-                  return;
-                // Committed metadata can revoke the old document before the
-                // initiating dialog receives its HTTP reply.
-                const { threadId, ...employee } = target;
-                const readCurrent = (selection: typeof target) =>
-                  readEmployeeEntryIdentity(
-                    selection,
-                    lifetime.signal,
-                    'execute',
-                  ).catch((error: unknown) => {
-                    if (
-                      error instanceof EmployeeEntryError &&
-                      [403, 404, 409].includes(error.status) &&
-                      !error.reason
-                    )
-                      return null;
-                    throw error;
+          const recover = () => {
+            if (!prepare && !lifetime.signal.aborted) setFailed(true);
+            // Before issuance, ready's rejection is handled by setting below.
+            if (prepare && mounted) finish('failed');
+            // Password changes and logout can revoke this carrier before their
+            // responses reach the iframe. Only the current cookie decides where
+            // the outer page goes.
+            if (mounted)
+              void retire()
+                .then(async (closed) => {
+                  if (!closed || detached || replace.current !== applyQuery)
+                    return;
+                  const response = await fetch('/api/v1/auth/session', {
+                    credentials: 'same-origin',
+                    cache: 'no-store',
+                    signal: lifetime.signal,
                   });
-                const next = await readCurrent(employee);
-                if (!stillCurrent() || target !== selectedEmployee) return;
-                if (!next) {
-                  location.replace(
-                    '/chatflow/4.0?' +
-                      new URLSearchParams({
-                        workspaceId: employee.workspaceId,
-                      }),
-                  );
-                  return;
-                }
-                if (
-                  next.organizationId !== identity.organizationId ||
-                  next.personId !== identity.personId
-                )
-                  return;
-                const thread = threadId ? await readCurrent(target) : next;
-                if (!stillCurrent() || target !== selectedEmployee) return;
-                if (
-                  !thread ||
-                  next.employeeRevision !== identity.employeeRevision ||
-                  next.employeeVersionId !== identity.employeeVersionId
-                )
-                  location.replace(
-                    '/chatflow/4.0?' +
-                      new URLSearchParams(thread ? target : employee),
-                  );
-              })
-              .catch(() => {});
+                  // The unqualified entry checks the cookie again on navigation.
+                  const stillCurrent = () =>
+                    !detached &&
+                    !superseded &&
+                    nextQuery.current === displayedQuery.current &&
+                    replace.current === applyQuery;
+                  if (!stillCurrent()) return;
+                  if (response.status === 401) {
+                    location.replace('/chatflow/4.0');
+                    return;
+                  }
+                  if (
+                    !mayReopenSelection ||
+                    !prepare ||
+                    !response.ok ||
+                    !target
+                  )
+                    return;
+                  // Committed metadata can revoke the old document before the
+                  // initiating dialog receives its HTTP reply.
+                  const { threadId, ...employee } = target;
+                  const readCurrent = (selection: typeof target) =>
+                    readEmployeeEntryIdentity(
+                      selection,
+                      lifetime.signal,
+                      'execute',
+                    ).catch((error: unknown) => {
+                      if (
+                        error instanceof EmployeeEntryError &&
+                        [403, 404, 409].includes(error.status) &&
+                        !error.reason
+                      )
+                        return null;
+                      throw error;
+                    });
+                  const next = await readCurrent(employee);
+                  if (!stillCurrent() || target !== selectedEmployee) return;
+                  if (!next) {
+                    location.replace(
+                      '/chatflow/4.0?' +
+                        new URLSearchParams({
+                          workspaceId: employee.workspaceId,
+                        }),
+                    );
+                    return;
+                  }
+                  if (
+                    next.organizationId !== identity.organizationId ||
+                    next.personId !== identity.personId
+                  )
+                    return;
+                  const thread = threadId ? await readCurrent(target) : next;
+                  if (!stillCurrent() || target !== selectedEmployee) return;
+                  if (
+                    !thread ||
+                    next.employeeRevision !== identity.employeeRevision ||
+                    next.employeeVersionId !== identity.employeeVersionId
+                  )
+                    location.replace(
+                      '/chatflow/4.0?' +
+                        new URLSearchParams(thread ? target : employee),
+                    );
+                })
+                .catch(() => {});
+          };
+          if (archivePending) {
+            afterArchiveWithdrawal = recover;
+            void retire();
+          } else recover();
         },
         (refreshedScopeId) => {
           if (
@@ -1005,6 +1107,20 @@ export function EmployeeNativePage({
       selectedEmployee = selection;
       frameSelection.current = selection;
       params.set('scopeId', issued.scopeId);
+      if (prepare) {
+        const archive: NonNullable<
+          ActiveSessionArchiveHost['__ALLRICE_ARCHIVE_ACTIVE_SESSION__']
+        > = (...args) => archiveActiveSession(identity, ...args);
+        archiveHost.__ALLRICE_ARCHIVE_ACTIVE_SESSION__ = archive;
+        archiveLifetime.signal.addEventListener(
+          'abort',
+          () => {
+            if (archiveHost.__ALLRICE_ARCHIVE_ACTIVE_SESSION__ === archive)
+              delete archiveHost.__ALLRICE_ARCHIVE_ACTIVE_SESSION__;
+          },
+          { once: true },
+        );
+      }
       unbindMemoryWrites = bindMemoryWrites(window, issued.scopeId, identity);
       mounted = true;
       const documentUrl = '/chatflow/4.0/document?' + params;

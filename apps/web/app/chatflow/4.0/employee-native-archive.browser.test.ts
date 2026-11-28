@@ -1,0 +1,340 @@
+import { randomUUID } from 'node:crypto';
+import { createRequire } from 'node:module';
+import { join } from 'node:path';
+import type { Browser } from '../../../../worker/node_modules/playwright-core/index.js';
+import { describe, expect, it } from 'vitest';
+import { DataAccessError } from '@allrice/database';
+import {
+  closes,
+  fixture,
+  sessionToken,
+} from '../../../../worker/src/d-entry/principal-page-carrier.fixture';
+import { deferred } from '../../../../../packages/d-entry-principal/test/host-fixture';
+import { initialDocumentLifecycle } from '../../../lib/d-entry/initial-document';
+import {
+  pageClosing,
+  pageCompletion,
+} from '../../../lib/d-entry/page-messages';
+
+const suite =
+  process.env.ALLRICE_RUN_BROWSER_INTEGRATION === '1'
+    ? describe
+    : describe.skip;
+
+suite('4.0 archive while viewing a session', () => {
+  it.each(['existing', 'new'])(
+    'joins the old page and its PATCH before opening a %s conversation',
+    { timeout: 60_000 },
+    async (replacement) => {
+      const f = await fixture();
+      const { organizationId, personId, employeeVersionId } = f.identity;
+      const employee = {
+        workspaceId: f.selection.workspaceId,
+        employeeInstanceId: f.selection.employeeInstanceId,
+      };
+      const current = randomUUID();
+      const next = randomUUID();
+      const revoked = f.registerThread(current);
+      const stamp = '2026-11-28T00:00:00.000Z';
+      const session = (id: string, title: string) => ({
+        ...employee,
+        id,
+        organizationId,
+        ownerId: personId,
+        employeeAssignmentId: employee.employeeInstanceId,
+        employeeVersionId,
+        title,
+        visibility: 'private',
+        createdAt: stamp,
+        updatedAt: stamp,
+        archivedAt: null,
+      });
+      const original = session(current, '当前对话');
+      const successor = session(
+        next,
+        replacement === 'existing' ? '已有对话' : '新建对话',
+      );
+      const archive = { ...original, archivedAt: stamp };
+      let archived = false;
+      let created = false;
+      const documents: string[] = [];
+      const employeeEntryRequests: unknown[] = [];
+      const allowPatchReply = deferred<void>();
+      if (replacement === 'existing') f.registerThread(next);
+      const require = createRequire(
+        new URL(
+          '../../../../../packages/dsh-web-composition/package.json',
+          import.meta.url,
+        ),
+      );
+      const bundle: { outputFiles: { path: string; text: string }[] } =
+        await require('esbuild').build({
+          stdin: {
+            contents: `
+              import { createRoot } from 'react-dom/client';
+              import { useSyncExternalStore } from 'react';
+              import { EmployeeNativePage } from './app/chatflow/4.0/employee-native-page';
+              import { useEmployeeSidebarManagement } from './app/chatflow/4.0/employee-sidebar-management';
+              import { EmployeeSidebarView } from './app/chatflow/employee-sidebar-view';
+              import { installEmployeeProductOwner } from '../../packages/dsh-web-composition/src/employee-product-owner';
+              const app = document.getElementById('app');
+              if (!app) {
+                createRoot(document.getElementById('root')).render(
+                  <EmployeeNativePage prepare query={location.search.slice(1)} />);
+              } else {
+                const owner = window.__ALLRICE_EMPLOYEE_DOCUMENT__;
+                window.__ALLRICE_D_ENTRY_LIFETIME__ = owner.signal;
+                window.finishFixtureClose = () => owner.finish('closed');
+                owner.claim();
+                addEventListener('message', (event) => {
+                  if (event.source === parent && event.origin === location.origin &&
+                      event.data?.type === ${JSON.stringify(pageCompletion)} &&
+                      event.data.scopeId === owner.scopeId && event.data.state === 'closed')
+                    document.body.dataset.remoteClosed = 'yes';
+                });
+                owner.signal.addEventListener('abort', () => {
+                  parent.postMessage({ type: ${JSON.stringify(pageClosing)}, scopeId: owner.scopeId }, location.origin);
+                  document.body.dataset.authorityRevoked = 'yes';
+                }, { once: true });
+                const root = createRoot(app);
+                function Sidebar({ port }) {
+                  const snapshot = useSyncExternalStore(port.subscribe, port.getSnapshot);
+                  const management = useEmployeeSidebarManagement(snapshot?.tree.workspace ?? null, port.management);
+                  if (!snapshot || !management) return null;
+                  return <>
+                    <EmployeeSidebarView {...snapshot.tree} archive={management.archive} collapsed={false}/>
+                    <button onClick={management.openArchive}>查看归档</button>
+                    {management.overlays}
+                    <label>消息<input /></label>
+                  </>;
+                }
+                installEmployeeProductOwner({ effect() {}, inject() {}, provide(name, port) {
+                  if (name !== 'allriceEmployeeSidebar') return;
+                  root.render(<Sidebar port={port}/>);
+                  parent.postMessage({ type: 'allrice:d-entry:editor-mounted', scopeId: owner.scopeId }, location.origin);
+                }});
+              }`,
+            resolveDir: join(process.cwd(), 'apps/web'),
+            loader: 'tsx',
+          },
+          bundle: true,
+          write: false,
+          outdir: '/archive-active-test',
+          jsx: 'automatic',
+          loader: {
+            '.woff': 'dataurl',
+            '.woff2': 'dataurl',
+            '.ttf': 'dataurl',
+          },
+        });
+      const executablePath =
+        process.env.ALLRICE_BROWSER_EXECUTABLE ??
+        process.env.ALLRICE_MANAGED_BROWSER_EXECUTABLE;
+      if (!executablePath)
+        throw Error('Locked Chromium executable is required');
+      const browser: Browser = await require('playwright-core').chromium.launch(
+        { executablePath },
+      );
+      closes.push(() => browser.close());
+      const context = await browser.newContext({
+        viewport: { width: 1440, height: 900 },
+      });
+      await context.addCookies([
+        { name: 'allrice_session', value: sessionToken, url: f.origin },
+      ]);
+      try {
+        const page = await context.newPage();
+        page.setDefaultTimeout(10_000);
+        await page.addInitScript(() => {
+          if (window !== window.top) return;
+          new MutationObserver(() => {
+            if (document.body?.textContent?.includes('暂时打不开工作台'))
+              document.documentElement.dataset.fixtureWorkbenchFailed = 'yes';
+          }).observe(document, {
+            subtree: true,
+            childList: true,
+            characterData: true,
+          });
+        });
+        const patchFailures: string[] = [];
+        const archivePath = '/api/v1/sessions/' + current;
+        page.on('requestfailed', (request) => {
+          if (
+            new URL(request.url()).pathname === archivePath &&
+            request.method() === 'PATCH'
+          )
+            patchFailures.push(request.failure()!.errorText);
+        });
+        await page.route('**/chatflow/4.0?**', (route) =>
+          route.fulfill({
+            contentType: 'text/html',
+            body: '<!doctype html><link rel="stylesheet" href="/archive.css"><div id="root"></div><script src="/archive.js"></script>',
+          }),
+        );
+        await page.route(/\/archive\.(?:js|css)$/, (route) => {
+          const file = bundle.outputFiles.find(({ path }) =>
+            route
+              .request()
+              .url()
+              .endsWith(path.endsWith('.js') ? '.js' : '.css'),
+          )!;
+          return route.fulfill({
+            contentType: file.path.endsWith('.js')
+              ? 'application/javascript'
+              : 'text/css',
+            body: file.text,
+          });
+        });
+        await page.route('**/api/v1/d-entry/native-prewarm', (route) =>
+          route.fulfill({ status: 204 }),
+        );
+        await page.route('**/api/v1/d-entry/identity?**', (route) =>
+          route.fulfill({
+            json: {
+              identity: f.selectionIdentity(
+                Object.fromEntries(new URL(route.request().url()).searchParams),
+              ),
+            },
+          }),
+        );
+        await page.route('**/api/v1/sessions?**', async (route) => {
+          if (route.request().method() === 'POST') {
+            employeeEntryRequests.push(route.request().postDataJSON());
+            if (replacement === 'new') {
+              f.registerThread(next);
+              created = true;
+            }
+            return route.fulfill({ json: { ...employee, threadId: next } });
+          }
+          const query = new URL(route.request().url()).searchParams;
+          expect(query.get('entry')).toBe('4.0');
+          expect(query.get('archived')).toBe('only');
+          return route.fulfill({
+            json: { sessions: archived ? [archive] : [], nextCursor: null },
+          });
+        });
+        await page.route('**/api/v1/employee-instances?**', (route) =>
+          route.fulfill({
+            json: { instances: [] },
+          }),
+        );
+        await page.route('**' + archivePath + '?**', async (route) => {
+          const request = route.request();
+          expect(request.method()).toBe('PATCH');
+          expect(
+            Object.fromEntries(new URL(request.url()).searchParams),
+          ).toEqual({ ...employee, entry: '4.0' });
+          expect(request.postDataJSON()).toEqual({ archived: true });
+          archived = true;
+          // Same ordering as a committed projection: invalidate the execute
+          // carrier while the independent history mutation is still replying.
+          revoked.abort(new DataAccessError('authorization_denied'));
+          await allowPatchReply.promise;
+          await route.fulfill({ json: { session: archive } });
+        });
+        await page.route('**/chatflow/4.0/document?**', (route) => {
+          const query = new URL(route.request().url()).searchParams;
+          const scopeId = query.get('scopeId')!;
+          const threadId = query.get('threadId')!;
+          documents.push(threadId);
+          const directory = {
+            ...employee,
+            organizationId,
+            viewerId: personId,
+            employees: [
+              {
+                id: employee.employeeInstanceId,
+                isDefault: false,
+                currentVersion: {
+                  id: employeeVersionId,
+                  manifest: { name: '文案助手' },
+                },
+              },
+            ],
+            sessions: [
+              ...(!archived ? [original] : []),
+              ...(replacement === 'existing' || created ? [successor] : []),
+            ],
+          };
+          return route.fulfill({
+            contentType: 'text/html',
+            body: `<!doctype html><meta charset="utf-8">
+              <script data-scope-id="${scopeId}">${initialDocumentLifecycle}</script>
+              <link rel="stylesheet" href="/archive.css">
+              <div id="app" data-native-session-id="root-${threadId}"
+                data-scope-id="${scopeId}" data-thread-id="${threadId}"
+                data-organization-id="${organizationId}" data-viewer-id="${personId}"
+                data-workspace-id="${employee.workspaceId}"
+                data-employee-instance-id="${employee.employeeInstanceId}"></div>
+              <script id="allrice-employee-directory" type="application/json">${JSON.stringify(directory)}</script>
+              <script src="/archive.js"></script>`,
+          });
+        });
+        await page.goto(
+          f.origin +
+            '/chatflow/4.0?' +
+            new URLSearchParams({ ...employee, threadId: current }),
+        );
+        const frame = page.frameLocator('iframe');
+        await frame.getByRole('textbox', { name: '消息' }).waitFor();
+        const row = frame.locator(`[data-row-key="session:${current}"]`);
+        await row.hover();
+        await row.locator('button[aria-label]').last().click();
+        const reply = page.waitForResponse(
+          (response) =>
+            new URL(response.url()).pathname === archivePath &&
+            response.request().method() === 'PATCH',
+        );
+        void reply.catch(() => {});
+        await frame.getByText('归档会话', { exact: true }).click();
+        await frame
+          .locator('body[data-authority-revoked=yes]')
+          .waitFor({ state: 'attached' });
+        await frame
+          .locator('body[data-remote-closed=yes]')
+          .waitFor({ state: 'attached' });
+        expect(
+          await page
+            .locator('html')
+            .getAttribute('data-fixture-workbench-failed'),
+        ).toBeNull();
+        expect(documents).toEqual([current]);
+        allowPatchReply.resolve();
+        expect((await reply).status()).toBe(200);
+        expect(patchFailures).toEqual([]);
+        expect(documents).toEqual([current]);
+        expect(employeeEntryRequests).toEqual([]);
+        await frame
+          .locator('#app')
+          .evaluate(() => Reflect.get(window, 'finishFixtureClose')());
+        await page.waitForURL(
+          (url) => url.searchParams.get('threadId') === next,
+        );
+        await frame.locator(`#app[data-thread-id="${next}"]`).waitFor();
+        await frame.getByRole('textbox', { name: '消息' }).waitFor();
+        expect(await row.count()).toBe(0);
+        await frame.getByRole('button', { name: '查看归档' }).click();
+        await frame.getByRole('tab', { name: '对话', exact: true }).click();
+        await frame
+          .getByRole('dialog', { name: '已归档' })
+          .locator(`[data-row-key="session:${current}"]`)
+          .waitFor();
+        expect(
+          await page
+            .locator('html')
+            .getAttribute('data-fixture-workbench-failed'),
+        ).toBeNull();
+        expect(documents).toEqual([current, next]);
+        expect(employeeEntryRequests).toEqual([{ selection: employee }]);
+        expect(patchFailures).toEqual([]);
+        // Let the new fixture document join if it is later retired.
+        await frame
+          .locator('#app')
+          .evaluate(() => Reflect.get(window, 'finishFixtureClose')());
+      } finally {
+        allowPatchReply.resolve();
+        await context.close();
+      }
+    },
+  );
+});
