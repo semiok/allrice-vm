@@ -1128,11 +1128,12 @@ suite('4.0 native Run audit projection with real PostgreSQL', () => {
       const platform = boundary === 'platform';
       const sourceRun = boundary === 'legacy-run' ? f.task.runId : runId;
       await db`insert into allrice_storage_objects
-        (id,organization_id,workspace_id,owner_id,object_key,category,media_type,size_bytes,checksum,visibility,immutable,state,retention_until,deleted_at)
+        (id,organization_id,workspace_id,owner_id,object_key,category,media_type,size_bytes,checksum,visibility,immutable,state,retention_until,deleted_at,created_at)
         select ${target},organization_id,workspace_id,owner_id,replace(object_key,id::text,${target}),
           category,media_type,size_bytes,checksum,visibility,immutable,${state},
           case when ${boundary === 'expired'} then clock_timestamp()-interval '1 hour' end,
-          case when ${state === 'deleted'} then clock_timestamp() end
+          case when ${state === 'deleted'} then clock_timestamp() end,
+          clock_timestamp()-interval '2 hours'
         from allrice_storage_objects where id=${objectId}`;
       await db`insert into allrice_deliverable_versions
         (id,organization_id,workspace_id,owner_id,object_id,series_id,version,session_id,platform_test_run_id,file_name,format)
