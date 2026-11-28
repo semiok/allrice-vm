@@ -1425,8 +1425,9 @@ function EmployeeNativePane({
       frameSelection.current = selection;
       params.set('scopeId', issued.scopeId);
       if (prepare) {
-        const bindings = (archiveHost.__ALLRICE_ARCHIVE_ACTIVE_SESSIONS__ ??=
-          new Map());
+        const bindings: NonNullable<
+          ActiveSessionArchiveHost['__ALLRICE_ARCHIVE_ACTIVE_SESSIONS__']
+        > = (archiveHost.__ALLRICE_ARCHIVE_ACTIVE_SESSIONS__ ??= new Map());
         bindings.set(issued.scopeId, (...args) =>
           archiveActiveSession(identity, ...args),
         );
