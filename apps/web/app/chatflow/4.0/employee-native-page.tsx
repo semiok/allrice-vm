@@ -682,7 +682,7 @@ function EmployeeNativePane({
             nextQuery.current = query;
             pendingWarmup.current = warmup;
             if (location.search !== '?' + query || owner)
-              commitRoute(query, true);
+              commitRoute(query, archivedThread === undefined);
             activateSelection(query, warmup);
           } else location.assign('/chatflow/4.0?' + query);
         } else {
@@ -874,6 +874,7 @@ function EmployeeNativePane({
         )
           throw Error('Invalid archived session receipt');
         unconfirmedArchives.delete(archivedThread);
+        owner?.recordArchivedThread(archivedThread);
         return response;
       }
       return writeArchive()
@@ -1177,14 +1178,20 @@ function EmployeeNativePane({
           );
           return;
         }
-        if (!switching && (!navigating || pendingNavigation))
+        if (!switching && (!navigating || pendingNavigation)) {
+          owner?.foregroundSelectionChanged();
           requestNavigation(selection, data.reopen === true);
+        }
       }
     };
     function requestNavigation(
       selection: DEntrySelectionInput,
       reopen: boolean,
     ) {
+      if (selection.threadId && owner?.wasThreadArchived(selection.threadId)) {
+        owner.navigate(selection, reopen, false);
+        return;
+      }
       if (
         !pendingNavigation &&
         selection.threadId &&

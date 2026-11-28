@@ -11,7 +11,11 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import type { DEntrySelectionInput } from '@allrice/contracts';
-import { employeeEntryQuery } from '../../../lib/d-entry/entry-client';
+import {
+  employeeEntryQuery,
+  EmployeeEntryError,
+  readEmployeeEntryIdentity,
+} from '../../../lib/d-entry/entry-client';
 import {
   emptyEmployeeFramePool,
   updateEmployeeFramePool,
@@ -40,6 +44,9 @@ export type EmployeeFrameOwner = {
     resumeEmployee: boolean,
   ): void;
   route(query: string, push?: boolean): void;
+  foregroundSelectionChanged(): void;
+  recordArchivedThread(threadId: string): void;
+  wasThreadArchived(threadId: string): boolean;
   archived(path: string): void;
   resetLogin(): void;
   revoked(recover?: RecoverSelection, preserveSlot?: boolean): void;
@@ -101,6 +108,8 @@ export function EmployeeNativeFrameShell({
   const replacingLogin = useRef(false);
   const leavingWorkspace = useRef<string | undefined>(undefined);
   const rememberedFocus = useRef(new Map<number, HTMLElement>());
+  const archivedThreads = useRef(new Set<string>());
+  const selectionRevision = useRef(0);
 
   const update = useCallback(
     (action: Parameters<typeof updateEmployeeFramePool>[1]) => {
@@ -139,16 +148,59 @@ export function EmployeeNativeFrameShell({
       record.controller.select(intent.selection, !!intent.reopen);
   }, []);
 
+  const resetLogin = useCallback(() => {
+    replacingLogin.current = true;
+    archivedThreads.current.clear();
+    update({ type: 'reset' });
+  }, [update]);
+
   const request = useCallback(
     (intent: Intent) => {
       if (replacingLogin.current || leavingWorkspace.current) return;
-      lastIntent.current = intent;
-      const previous = current.current.visible;
-      const next = update({ type: 'select', request: intent });
-      if (next.visible !== undefined && !next.wanted)
-        publish(next.visible, intent, previous !== next.visible);
+      const revision = ++selectionRevision.current;
+      const select = () => {
+        lastIntent.current = intent;
+        const previous = current.current.visible;
+        const next = update({ type: 'select', request: intent });
+        if (next.visible !== undefined && !next.wanted)
+          publish(next.visible, intent, previous !== next.visible);
+      };
+      const threadId = intent.selection.threadId;
+      if (!threadId || !archivedThreads.current.has(threadId)) return select();
+      const signal = lifetime.current?.signal;
+      if (!signal) return;
+      const stillCurrent = () =>
+        !signal.aborted &&
+        revision === selectionRevision.current &&
+        !replacingLogin.current &&
+        !leavingWorkspace.current;
+      // History and retained sidebars can outlive a confirmed archive. An
+      // explicit restore can make that same thread eligible again.
+      void readEmployeeEntryIdentity(intent.selection, signal, 'execute').then(
+        () => {
+          if (!stillCurrent()) return;
+          archivedThreads.current.delete(threadId);
+          select();
+        },
+        (error: unknown) => {
+          if (!stillCurrent()) return;
+          if (error instanceof EmployeeEntryError && error.status === 401) {
+            resetLogin();
+            return;
+          }
+          const id = current.current.visible;
+          const visible =
+            id === undefined ? undefined : directory.current.get(id);
+          if (
+            visible &&
+            intent.fromHistory &&
+            location.search === '?' + intent.query
+          )
+            reportURL(visible.query, false);
+        },
+      );
     },
-    [publish, update],
+    [publish, resetLogin, update],
   );
 
   useEffect(() => {
@@ -172,11 +224,6 @@ export function EmployeeNativeFrameShell({
       request({ ...initial, fromHistory: true });
     }
   }, [initial, request]);
-
-  const resetLogin = useCallback(() => {
-    replacingLogin.current = true;
-    update({ type: 'reset' });
-  }, [update]);
 
   const leaveWorkspace = useCallback(
     (path: string) => {
@@ -241,8 +288,19 @@ export function EmployeeNativeFrameShell({
       route(id: number, query: string, push?: boolean) {
         const record = directory.current.get(id);
         if (record) record.query = query;
-        if (push !== undefined && current.current.visible === id)
+        if (push !== undefined && current.current.visible === id) {
+          ++selectionRevision.current;
           reportURL(query, push);
+        }
+      },
+      recordArchivedThread(threadId: string) {
+        archivedThreads.current.add(threadId);
+      },
+      foregroundSelectionChanged() {
+        ++selectionRevision.current;
+      },
+      wasThreadArchived(threadId: string) {
+        return archivedThreads.current.has(threadId);
       },
       archived(id: number, path: string) {
         if (current.current.visible === id && !current.current.wanted)
@@ -462,6 +520,9 @@ type Driver = {
   activate(id: number, query: string, loginSessionId: string | undefined): void;
   register(id: number, query: string, controller: Controller): () => void;
   route(id: number, query: string, push?: boolean): void;
+  foregroundSelectionChanged(): void;
+  recordArchivedThread(threadId: string): void;
+  wasThreadArchived(threadId: string): boolean;
   archived(id: number, path: string): void;
   resetLogin(): void;
   revoked(id: number, recover?: RecoverSelection, preserveSlot?: boolean): void;
@@ -508,6 +569,9 @@ function FrameSlot({
       },
       navigate: driver.navigate,
       route: (query, push) => driver.route(frame.id, query, push),
+      foregroundSelectionChanged: driver.foregroundSelectionChanged,
+      recordArchivedThread: driver.recordArchivedThread,
+      wasThreadArchived: driver.wasThreadArchived,
       archived: (path) => driver.archived(frame.id, path),
       resetLogin: driver.resetLogin,
       revoked: (recover, preserveSlot) =>
