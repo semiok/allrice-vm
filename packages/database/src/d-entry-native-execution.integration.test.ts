@@ -9,6 +9,7 @@ import { DataAccessError } from './data.ts';
 import { createDeliverablesPort } from './deliverables-port.ts';
 import { createEnterpriseMaterialsPort } from './enterprise-materials-port.ts';
 import { requireEmployeePanelsAccess } from './employee-panels-access.ts';
+import { withEmployeeFileMentions } from './employee-file-mention.ts';
 import { createDEntryAuthorityFeed } from './d-entry-authority.ts';
 import * as rootPin from './d-entry-native-root.ts';
 import { dEntryReleasePolicyKey } from './d-entry-release-policy.ts';
@@ -37,6 +38,7 @@ import {
 } from './reference-processing.ts';
 import { createRunAuthorityFixture } from './run-authority.fixture.ts';
 import { readWorkbenchDeliverables } from './workbench-files.ts';
+import { createChatSession } from './workspace/service.ts';
 import {
   createRuntimeFixtureDatabase,
   runtimeFixtureStorage,
@@ -253,7 +255,10 @@ suite('4.0 native Run audit projection with real PostgreSQL', () => {
     }
   });
 
-  async function prepareNativeDelivery(upgradeEmployee = false) {
+  async function prepareNativeDelivery(
+    upgradeEmployee = false,
+    delegated = false,
+  ) {
     const { db } = fixture;
     const f = await createRunAuthorityFixture(db, {
       configure: false,
@@ -288,7 +293,7 @@ suite('4.0 native Run audit projection with real PostgreSQL', () => {
     const executionId = randomUUID();
     const prompt = {
       generation: '4.0',
-      source: 'dsh-native-prompt',
+      source: delegated ? 'dsh-native-delegation' : 'dsh-native-prompt',
       threadId: f.session,
       employeeInstanceId: f.assignment,
       employeeRelease: f.version,
@@ -302,8 +307,8 @@ suite('4.0 native Run audit projection with real PostgreSQL', () => {
     const attempt = {
       source: 'dsh-native-attempt',
       profile: prompt.adapterId,
-      sessionId: rootSessionId,
-      parentSessionId: null,
+      sessionId: delegated ? 'delegate-' + randomUUID() : rootSessionId,
+      parentSessionId: delegated ? rootSessionId : null,
       nativeInstanceId: randomUUID(),
       vmInstanceId: randomUUID(),
       leaseEpoch: 3,
@@ -976,202 +981,220 @@ suite('4.0 native Run audit projection with real PostgreSQL', () => {
     });
   });
 
-  it('offers and publishes captured native files through the employee panels, with live audience and revoke checks', async () => {
-    const { db } = fixture;
-    const {
-      f,
-      context,
-      owner,
-      prompt,
-      attempt,
-      runId,
-      executionId,
-      readPin,
-      publishRollout,
-    } = await prepareNativeDelivery(true);
-    const { organizationId, workspaceId, personId } = owner;
-    const peerId = randomUUID();
-    await db`insert into allrice_users(id,email,display_name,password_hash)
+  it.each(['prompt', 'delegation'] as const)(
+    'offers and publishes a captured native %s file through the employee panels',
+    async (source) => {
+      const { db } = fixture;
+      const {
+        f,
+        context,
+        owner,
+        prompt,
+        attempt,
+        runId,
+        executionId,
+        readPin,
+        publishRollout,
+      } = await prepareNativeDelivery(true, source === 'delegation');
+      const { organizationId, workspaceId, personId } = owner;
+      const peerId = randomUUID();
+      await db`insert into allrice_users(id,email,display_name,password_hash)
       values (${peerId},${peerId + '@example.test'},'Material reader','not-login')`;
-    await db`insert into allrice_memberships(organization_id,workspace_id,user_id,role)
+      await db`insert into allrice_memberships(organization_id,workspace_id,user_id,role)
       values (${organizationId},${workspaceId},${peerId},'member')`;
-    const peerEmployee = randomUUID();
-    await db.begin(async (tx) => {
-      await tx`insert into allrice_employee_assignments
+      const peerEmployee = randomUUID();
+      await db.begin(async (tx) => {
+        await tx`insert into allrice_employee_assignments
         (id,organization_id,workspace_id,employee_id,employee_version_id,user_id,is_default)
         select ${peerEmployee},organization_id,workspace_id,employee_id,employee_version_id,${peerId},false
         from allrice_employee_assignments where id=${f.assignment}`;
-      await ensureGeneralEmployeeInstance(tx, peerEmployee);
-    });
-    await publishRollout(true, [peerId]);
-    const peer = (await authenticateSession(
-      (await createSession(peerId)).token,
-      {
-        organizationId,
-        workspaceId,
-      },
-    ))!;
-    const storage = runtimeFixtureStorage(db);
-    const signal = new AbortController().signal;
-    const {
-      candidates: [candidate],
-    } = await listDEntryNativeRunCandidates(owner);
-    if (!candidate) throw Error('Expected a native Run candidate');
-    const path = '/work/native-present.md';
-    const bytes = '# Native present\nPublished exact bytes';
-    await publishCapturedDEntryDelivery(
-      candidate,
-      {
-        ticket: randomUUID(),
-        sessionId: attempt.sessionId,
-        turn: attempt.turn,
-        callId: 'native-present',
-        callSequence: attempt.cursor + 1,
-        attemptId: attempt.attemptId,
-        cursor: attempt.cursor,
-        files: [{ path, base64: Buffer.from(bytes).toString('base64') }],
-      },
-      storage,
-      (tx) => assertDEntryNativeDeliveryRun(tx, candidate, owner, signal),
-      signal,
-    );
-    const objectId = await findDEntryNativeDelivery(
-      context,
-      {
-        workspaceId,
-        threadId: f.session,
-        employeeInstanceId: f.assignment,
-      },
-      createHash('sha256')
-        .update(JSON.stringify([attempt.sessionId, path]))
-        .digest('hex'),
-    );
-    readPin.mockRestore();
-    // The archived delivery is available independently of the VM and the Run's live phase.
-    await db`update allrice_runs set state='succeeded',completed_at=clock_timestamp() where id=${runId}`;
-    await db`delete from person_virtual_machines where person_id=${personId}`;
-    expect(
-      await db`select run_id from allrice_employee_runs where run_id=${runId}`,
-    ).toEqual([]);
-
-    const { files } = await readWorkbenchDeliverables(context, {
-      workspaceId,
-      objectId,
-    });
-    expect(files).toMatchObject([{ objectId, canPublishReference: true }]);
-    const options = { storage, async requireCurrentAccess() {} };
-    const deliverables = createDeliverablesPort(options);
-    const materials = createEnterpriseMaterialsPort(options);
-    const input = {
-      workspaceId,
-      requestId: randomUUID(),
-      origin: 'file' as const,
-      objectId,
-      purpose: 'Native present',
-      audience: { scope: 'company' as const, departmentIds: [] },
-    };
-    const publish = (actor = context, target = objectId) =>
-      materials.publishFile(
-        actor,
+        await ensureGeneralEmployeeInstance(tx, peerEmployee);
+      });
+      await publishRollout(true, [peerId]);
+      const peer = (await authenticateSession(
+        (await createSession(peerId)).token,
         {
-          ...input,
-          workspaceId: actor.workspaceId!,
-          objectId: target,
-          requestId: randomUUID(),
+          organizationId,
+          workspaceId,
         },
-        (reading) =>
-          deliverables.download(actor, { objectId: target }, reading),
+      ))!;
+      const peerThread = await createChatSession(
+        peer,
+        { workspaceId, employeeInstanceId: peerEmployee },
+        { executionGeneration: '4.0' },
+      );
+      const storage = runtimeFixtureStorage(db);
+      const signal = new AbortController().signal;
+      const {
+        candidates: [candidate],
+      } = await listDEntryNativeRunCandidates(owner);
+      if (!candidate) throw Error('Expected a native Run candidate');
+      const path = '/work/native-present.md';
+      const bytes = '# Native present\nPublished exact bytes';
+      await publishCapturedDEntryDelivery(
+        candidate,
+        {
+          ticket: randomUUID(),
+          sessionId: attempt.sessionId,
+          turn: attempt.turn,
+          callId: 'native-present',
+          callSequence: attempt.cursor + 1,
+          attemptId: attempt.attemptId,
+          cursor: attempt.cursor,
+          files: [{ path, base64: Buffer.from(bytes).toString('base64') }],
+        },
+        storage,
+        (tx) => assertDEntryNativeDeliveryRun(tx, candidate, owner, signal),
         signal,
       );
-    await expect(publish(peer)).rejects.toMatchObject({
-      code: 'source_unavailable',
-    });
-    const otherWorkspace = randomUUID();
-    await db`insert into allrice_workspaces(id,organization_id,slug,name)
+      const objectId = await findDEntryNativeDelivery(
+        context,
+        {
+          workspaceId,
+          threadId: f.session,
+          employeeInstanceId: f.assignment,
+        },
+        createHash('sha256')
+          .update(JSON.stringify([attempt.sessionId, path]))
+          .digest('hex'),
+      );
+      readPin.mockRestore();
+      // The archived delivery is available independently of the VM and the Run's live phase.
+      await db`update allrice_runs set state='succeeded',completed_at=clock_timestamp() where id=${runId}`;
+      await db`delete from person_virtual_machines where person_id=${personId}`;
+      expect(
+        await db`select run_id from allrice_employee_runs where run_id=${runId}`,
+      ).toEqual([]);
+
+      const { files } = await readWorkbenchDeliverables(context, {
+        workspaceId,
+        objectId,
+      });
+      expect(files).toMatchObject([{ objectId, canPublishReference: true }]);
+      const options = { storage, async requireCurrentAccess() {} };
+      const deliverables = createDeliverablesPort(options);
+      const materials = createEnterpriseMaterialsPort(options);
+      const input = {
+        workspaceId,
+        requestId: randomUUID(),
+        origin: 'file' as const,
+        objectId,
+        purpose: 'Native present',
+        audience: { scope: 'company' as const, departmentIds: [] },
+      };
+      const publish = (actor = context, target = objectId) =>
+        materials.publishFile(
+          actor,
+          {
+            ...input,
+            workspaceId: actor.workspaceId!,
+            objectId: target,
+            requestId: randomUUID(),
+          },
+          (reading) =>
+            deliverables.download(actor, { objectId: target }, reading),
+          signal,
+        );
+      await expect(publish(peer)).rejects.toMatchObject({
+        code: 'source_unavailable',
+      });
+      const otherWorkspace = randomUUID();
+      await db`insert into allrice_workspaces(id,organization_id,slug,name)
       values (${otherWorkspace},${organizationId},'other-materials','Other workspace')`;
-    await db`insert into allrice_memberships(organization_id,workspace_id,user_id,role)
+      await db`insert into allrice_memberships(organization_id,workspace_id,user_id,role)
       values (${organizationId},${otherWorkspace},${personId},'admin')`;
-    const elsewhere = { ...context, workspaceId: otherWorkspace };
-    await expect(publish(elsewhere)).rejects.toMatchObject({
-      code: 'source_unavailable',
-    });
-    const outsider = await createRunAuthorityFixture(db, { configure: false });
-    const foreign = (await authenticateSession(
-      (await createSession(outsider.context.actor.id)).token,
-      {
-        organizationId: outsider.context.organizationId,
-        workspaceId: outsider.workspace,
-      },
-    ))!;
-    await expect(publish(foreign)).rejects.toMatchObject({
-      code: 'source_unavailable',
-    });
+      const elsewhere = { ...context, workspaceId: otherWorkspace };
+      await expect(publish(elsewhere)).rejects.toMatchObject({
+        code: 'source_unavailable',
+      });
+      const outsider = await createRunAuthorityFixture(db, {
+        configure: false,
+      });
+      const foreign = (await authenticateSession(
+        (await createSession(outsider.context.actor.id)).token,
+        {
+          organizationId: outsider.context.organizationId,
+          workspaceId: outsider.workspace,
+        },
+      ))!;
+      await expect(publish(foreign)).rejects.toMatchObject({
+        code: 'source_unavailable',
+      });
 
-    for (const mismatched of [
-      { ...prompt, generation: '3.x' },
-      { ...prompt, rootSessionId: 'other-native-root' },
-      { ...prompt, threadId: randomUUID() },
-      { ...prompt, employeeInstanceId: randomUUID() },
-    ]) {
-      await db`update allrice_runs set execution_spec=${db.json(mismatched)} where id=${runId}`;
-      expect(
-        (await readWorkbenchDeliverables(context, { workspaceId, objectId }))
-          .files,
-      ).toMatchObject([{ objectId, canPublishReference: false }]);
+      for (const mismatched of [
+        { ...prompt, generation: '3.x' },
+        { ...prompt, rootSessionId: 'other-native-root' },
+        { ...prompt, threadId: randomUUID() },
+        { ...prompt, employeeInstanceId: randomUUID() },
+      ]) {
+        await db`update allrice_runs set execution_spec=${db.json(mismatched)} where id=${runId}`;
+        expect(
+          (await readWorkbenchDeliverables(context, { workspaceId, objectId }))
+            .files,
+        ).toMatchObject([{ objectId, canPublishReference: false }]);
+        await expect(publish()).rejects.toMatchObject({
+          code: 'source_unavailable',
+        });
+      }
+      await db`update allrice_runs set execution_spec=${db.json(prompt)} where id=${runId}`;
+      const wrongScope =
+        source === 'delegation'
+          ? { ...attempt, parentSessionId: attempt.sessionId }
+          : { ...attempt, sessionId: 'another-native-session' };
+      for (const wrongStep of [
+        wrongScope,
+        { ...attempt, turn: null },
+        { ...attempt, turn: 0 },
+        {
+          ...attempt,
+          contributingRequestIds: { [prompt.nativeRequestId]: true },
+        },
+      ]) {
+        await db`update allrice_run_events set payload=${db.json(wrongStep)} where id=${executionId}`;
+        expect(
+          (await readWorkbenchDeliverables(context, { workspaceId, objectId }))
+            .files,
+        ).toMatchObject([{ objectId, canPublishReference: false }]);
+        await expect(publish()).rejects.toMatchObject({
+          code: 'source_unavailable',
+        });
+      }
+      await db`delete from allrice_run_events where id=${executionId}`;
       await expect(publish()).rejects.toMatchObject({
         code: 'source_unavailable',
       });
-    }
-    await db`update allrice_runs set execution_spec=${db.json(prompt)} where id=${runId}`;
-    for (const wrongStep of [
-      { ...attempt, sessionId: 'another-native-session' },
-      { ...attempt, parentSessionId: 'another-native-parent' },
-    ]) {
-      await db`update allrice_run_events set payload=${db.json(wrongStep)} where id=${executionId}`;
-      expect(
-        (await readWorkbenchDeliverables(context, { workspaceId, objectId }))
-          .files,
-      ).toMatchObject([{ objectId, canPublishReference: false }]);
-      await expect(publish()).rejects.toMatchObject({
-        code: 'source_unavailable',
-      });
-    }
-    await db`delete from allrice_run_events where id=${executionId}`;
-    await expect(publish()).rejects.toMatchObject({
-      code: 'source_unavailable',
-    });
-    await db`insert into allrice_run_events(id,organization_id,workspace_id,run_id,sequence,event_type,payload)
+      await db`insert into allrice_run_events(id,organization_id,workspace_id,run_id,sequence,event_type,payload)
       values (${executionId},${organizationId},${workspaceId},${runId},0,'step.started',${db.json(attempt)})`;
-    await db`update allrice_memberships set role='viewer' where user_id=${personId}`;
-    expect(
-      (await readWorkbenchDeliverables(context, { workspaceId, objectId }))
-        .files,
-    ).toMatchObject([{ objectId, canPublishReference: false }]);
-    await expect(publish()).rejects.toMatchObject({
-      code: 'authorization_denied',
-    });
-    await db`update allrice_memberships set role='admin' where user_id=${personId}`;
+      await db`update allrice_memberships set role='viewer' where user_id=${personId}`;
+      expect(
+        (await readWorkbenchDeliverables(context, { workspaceId, objectId }))
+          .files,
+      ).toMatchObject([{ objectId, canPublishReference: false }]);
+      await expect(publish()).rejects.toMatchObject({
+        code: 'authorization_denied',
+      });
+      await db`update allrice_memberships set role='admin' where user_id=${personId}`;
 
-    const platformTestId = randomUUID();
-    await db`insert into allrice_platform_employee_test_runs
+      const platformTestId = randomUUID();
+      await db`insert into allrice_platform_employee_test_runs
       (id,employee_id,revision_id,requested_by_label,status,input,purpose,completed_at)
       select ${platformTestId},employee_id,id,'fixture','succeeded','{}','platform_preview',clock_timestamp()
       from allrice_platform_employee_revisions order by id limit 1`;
-    for (const boundary of [
-      'pending',
-      'expired',
-      'deleted',
-      'platform',
-      'legacy-run',
-    ] as const) {
-      // Seed independent rows; a real ready object is immutable.
-      const target = randomUUID(),
-        version = randomUUID();
-      const state =
-        boundary === 'pending' || boundary === 'deleted' ? boundary : 'ready';
-      const platform = boundary === 'platform';
-      const sourceRun = boundary === 'legacy-run' ? f.task.runId : runId;
-      await db`insert into allrice_storage_objects
+      for (const boundary of [
+        'pending',
+        'expired',
+        'deleted',
+        'platform',
+        'legacy-run',
+      ] as const) {
+        // Seed independent rows; a real ready object is immutable.
+        const target = randomUUID(),
+          version = randomUUID();
+        const state =
+          boundary === 'pending' || boundary === 'deleted' ? boundary : 'ready';
+        const platform = boundary === 'platform';
+        const sourceRun = boundary === 'legacy-run' ? f.task.runId : runId;
+        await db`insert into allrice_storage_objects
         (id,organization_id,workspace_id,owner_id,object_key,category,media_type,size_bytes,checksum,visibility,immutable,state,retention_until,deleted_at,created_at)
         select ${target},organization_id,workspace_id,owner_id,replace(object_key,id::text,${target}),
           category,media_type,size_bytes,checksum,visibility,immutable,${state},
@@ -1179,117 +1202,164 @@ suite('4.0 native Run audit projection with real PostgreSQL', () => {
           case when ${state === 'deleted'} then clock_timestamp() end,
           clock_timestamp()-interval '2 hours'
         from allrice_storage_objects where id=${objectId}`;
-      await db`insert into allrice_deliverable_versions
+        await db`insert into allrice_deliverable_versions
         (id,organization_id,workspace_id,owner_id,object_id,series_id,version,session_id,platform_test_run_id,file_name,format)
         values (${version},${organizationId},${workspaceId},${personId},${target},${randomUUID()},1,
           ${platform ? null : f.session},${platform ? platformTestId : null},${boundary + '.md'},'markdown')`;
-      await db`insert into allrice_workbench_artifacts
+        await db`insert into allrice_workbench_artifacts
         (version_id,organization_id,workspace_id,owner_id,run_id,kind,provenance,request_id,request_digest)
         values (${version},${organizationId},${workspaceId},${personId},${sourceRun},'file',
           ${db.json({ kind: 'tool_result', runId: sourceRun, operationId: null, stepId: executionId })},
           ${'dsh-delivery:' + randomUUID()},${'sha256:' + '0'.repeat(64)})`;
-      await expect(publish(context, target), boundary).rejects.toMatchObject({
-        code: 'source_unavailable',
-      });
-    }
-    expect(
-      (await materials.listCurrent(peer, { workspaceId }, signal)).references,
-    ).toEqual([]);
+        await expect(publish(context, target), boundary).rejects.toMatchObject({
+          code: 'source_unavailable',
+        });
+      }
+      expect(
+        (await materials.listCurrent(peer, { workspaceId }, signal)).references,
+      ).toEqual([]);
 
-    const panels = createEnterpriseMaterialsPort({
-      storage,
-      async requireCurrentAccess(actor, active, tx) {
-        active.throwIfAborted();
-        await requireEmployeePanelsAccess(
+      const panels = createEnterpriseMaterialsPort({
+        storage,
+        async requireCurrentAccess(actor, active, tx) {
+          active.throwIfAborted();
+          await requireEmployeePanelsAccess(
+            actor,
+            {
+              workspaceId,
+              employeeInstanceId:
+                actor.actor.id === peerId ? peerEmployee : f.assignment,
+            },
+            tx,
+          );
+        },
+      });
+      const publication = await panels.publishFile(
+        context,
+        input,
+        (reading) => deliverables.download(context, { objectId }, reading),
+        signal,
+      );
+      const { revisionId, sourceId } = publication;
+      const list = (actor = peer) =>
+        panels.query(
+          actor,
+          { category: 'all', query: 'native-present' },
+          signal,
+        );
+      expect((await list()).references).toMatchObject([
+        { revisionId, sourceId },
+      ]);
+      const claim = await claimReferenceProcessing();
+      if (claim?.revisionId !== revisionId)
+        throw Error(
+          'Expected the published file to enter reference processing',
+        );
+      const retainedText = await new Response(
+        await storage.get(claim.object),
+      ).text();
+      expect(retainedText).toBe(bytes);
+      await finishReferenceProcessing(claim, [
+        { content: retainedText, start: 0, end: retainedText.length },
+      ]);
+      const selected = await panels.captureSelection(
+        peer,
+        { workspaceId, revisionId },
+        signal,
+      );
+      expect(selected).toMatchObject({
+        canReference: true,
+        selection: { revisionId, sourceId, fileName: 'native-present.md' },
+      });
+      const open = () =>
+        panels.authorizedRevisionResource(
+          peer,
+          { workspaceId, revisionId },
+          signal,
+        );
+      expect(await new Response(await (await open()).open(signal)).text()).toBe(
+        bytes,
+      );
+      const { revision, digest, checksum } = selected.selection;
+      const readMention = (actor = peer) =>
+        withEmployeeFileMentions(
           actor,
           {
             workspaceId,
             employeeInstanceId:
               actor.actor.id === peerId ? peerEmployee : f.assignment,
+            employeeVersionId: owner.employeeRelease,
+            threadId: actor.actor.id === peerId ? peerThread.id : f.session,
           },
-          tx,
+          [
+            {
+              kind: 'material',
+              revisionId,
+              sourceId,
+              revision,
+              digest,
+              checksum,
+            },
+          ],
+          signal,
+          async (identity) => {
+            expect(identity.personId).toBe(actor.actor.id);
+          },
+          async ([file]) =>
+            new Response(await storage.get(file!.object)).text(),
         );
-      },
-    });
-    const publication = await panels.publishFile(
-      context,
-      input,
-      (reading) => deliverables.download(context, { objectId }, reading),
-      signal,
-    );
-    const { revisionId, sourceId } = publication;
-    const list = (actor = peer) =>
-      panels.query(actor, { category: 'all', query: 'native-present' }, signal);
-    expect((await list()).references).toMatchObject([{ revisionId, sourceId }]);
-    const claim = await claimReferenceProcessing();
-    if (claim?.revisionId !== revisionId)
-      throw Error('Expected the published file to enter reference processing');
-    const retainedText = await new Response(
-      await storage.get(claim.object),
-    ).text();
-    expect(retainedText).toBe(bytes);
-    await finishReferenceProcessing(claim, [
-      { content: retainedText, start: 0, end: retainedText.length },
-    ]);
-    expect(
-      await panels.captureSelection(peer, { workspaceId, revisionId }, signal),
-    ).toMatchObject({
-      canReference: true,
-      selection: { revisionId, sourceId, fileName: 'native-present.md' },
-    });
-    const open = () =>
-      panels.authorizedRevisionResource(
-        peer,
-        { workspaceId, revisionId },
-        signal,
-      );
-    expect(await new Response(await (await open()).open(signal)).text()).toBe(
-      bytes,
-    );
-    const change = (
-      actor: typeof context,
-      body:
-        | {
-            action: 'audience';
-            audience: { scope: 'personal'; departmentIds: string[] };
-          }
-        | { action: 'revoke' },
-      expectedRevision: number,
-    ) =>
-      panels.changePublication(
-        actor,
-        {
-          target: { sourceId },
-          body: {
-            workspaceId,
-            requestId: randomUUID(),
-            expectedRevision,
-            ...body,
+      expect(await readMention()).toBe(bytes);
+      const change = (
+        actor: typeof context,
+        body:
+          | {
+              action: 'audience';
+              audience: { scope: 'personal'; departmentIds: string[] };
+            }
+          | { action: 'revoke' },
+        expectedRevision: number,
+      ) =>
+        panels.changePublication(
+          actor,
+          {
+            target: { sourceId },
+            body: {
+              workspaceId,
+              requestId: randomUUID(),
+              expectedRevision,
+              ...body,
+            },
           },
-        },
-        signal,
-      );
-    const personal = {
-      action: 'audience' as const,
-      audience: { scope: 'personal' as const, departmentIds: [] },
-    };
-    await expect(change(peer, personal, 1)).rejects.toMatchObject({
-      code: 'not_found',
-    });
-    await change(context, personal, 1);
-    expect((await list()).references).toEqual([]);
-    await expect(open()).rejects.toMatchObject({ code: 'not_found' });
-    expect((await list(context)).references).toMatchObject([
-      { revisionId, sourceId },
-    ]);
-    await change(context, { action: 'revoke' }, 2);
-    expect((await list(context)).references).toEqual([]);
-    await expect(
-      panels.captureSelection(context, { workspaceId, revisionId }, signal),
-    ).rejects.toMatchObject({ code: 'REFERENCE_SELECTION_UNAVAILABLE' });
-    expect(
-      (await readWorkbenchDeliverables(context, { workspaceId, objectId }))
-        .files,
-    ).toMatchObject([{ objectId, canPublishReference: true }]);
-  });
+          signal,
+        );
+      const personal = {
+        action: 'audience' as const,
+        audience: { scope: 'personal' as const, departmentIds: [] },
+      };
+      await expect(change(peer, personal, 1)).rejects.toMatchObject({
+        code: 'not_found',
+      });
+      await change(context, personal, 1);
+      expect((await list()).references).toEqual([]);
+      await expect(open()).rejects.toMatchObject({ code: 'not_found' });
+      await expect(readMention()).rejects.toMatchObject({
+        code: 'REFERENCE_UNAVAILABLE',
+      });
+      expect((await list(context)).references).toMatchObject([
+        { revisionId, sourceId },
+      ]);
+      await change(context, { action: 'revoke' }, 2);
+      await expect(readMention(context)).rejects.toMatchObject({
+        code: 'REFERENCE_UNAVAILABLE',
+      });
+      expect((await list(context)).references).toEqual([]);
+      await expect(
+        panels.captureSelection(context, { workspaceId, revisionId }, signal),
+      ).rejects.toMatchObject({ code: 'REFERENCE_SELECTION_UNAVAILABLE' });
+      expect(
+        (await readWorkbenchDeliverables(context, { workspaceId, objectId }))
+          .files,
+      ).toMatchObject([{ objectId, canPublishReference: true }]);
+    },
+  );
 });
