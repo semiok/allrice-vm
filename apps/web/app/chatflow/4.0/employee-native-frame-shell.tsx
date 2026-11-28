@@ -42,7 +42,7 @@ export type EmployeeFrameOwner = {
   route(query: string, push?: boolean): void;
   archived(path: string): void;
   resetLogin(): void;
-  revoked(recover?: RecoverSelection): void;
+  revoked(recover?: RecoverSelection, preserveSlot?: boolean): void;
   bindMemoryWrites: ReturnType<typeof createEmployeeMemoryPageWrites>;
 };
 
@@ -249,7 +249,7 @@ export function EmployeeNativeFrameShell({
           leaveWorkspace(path);
         else update({ type: 'invalidate', id });
       },
-      revoked(id: number, recover?: RecoverSelection) {
+      revoked(id: number, recover?: RecoverSelection, preserveSlot = false) {
         const currentFrame = current.current.frames.find(
           (frame) => frame.id === id,
         );
@@ -259,9 +259,11 @@ export function EmployeeNativeFrameShell({
         )
           return;
         const recoverVisible =
-          current.current.visible === id && !current.current.wanted;
+          !preserveSlot &&
+          current.current.visible === id &&
+          !current.current.wanted;
         const intent = lastIntent.current;
-        update({ type: 'invalidate', id });
+        if (!preserveSlot) update({ type: 'invalidate', id });
         if (!lifetime.current) return;
         const check = ++loginCheckSequence.current;
         const signal = lifetime.current.signal;
@@ -462,7 +464,7 @@ type Driver = {
   route(id: number, query: string, push?: boolean): void;
   archived(id: number, path: string): void;
   resetLogin(): void;
-  revoked(id: number, recover?: RecoverSelection): void;
+  revoked(id: number, recover?: RecoverSelection, preserveSlot?: boolean): void;
   navigate(
     selection: DEntrySelectionInput,
     reopen: boolean,
@@ -508,7 +510,8 @@ function FrameSlot({
       route: (query, push) => driver.route(frame.id, query, push),
       archived: (path) => driver.archived(frame.id, path),
       resetLogin: driver.resetLogin,
-      revoked: (recover) => driver.revoked(frame.id, recover),
+      revoked: (recover, preserveSlot) =>
+        driver.revoked(frame.id, recover, preserveSlot),
       bindMemoryWrites: driver.bindMemoryWrites,
     }),
     [driver, frame.id, frame.query],

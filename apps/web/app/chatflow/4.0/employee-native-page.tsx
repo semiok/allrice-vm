@@ -326,7 +326,8 @@ function EmployeeNativePane({
     let resourceScopeId: string | undefined;
     let navigating = false;
     let navigationClosed = false;
-    let pendingNavigation: { target: string; query: string } | undefined;
+    let pendingNavigation:
+      { target: string; query: string; archiveHandoff: boolean } | undefined;
     let retired = false;
     let mounted = false;
     let documentStarted = false;
@@ -635,7 +636,12 @@ function EmployeeNativePane({
       if (pendingNavigation?.target === target) return;
       if (newThread) params.set('new', crypto.randomUUID());
       const joining = !!pendingNavigation;
-      pendingNavigation = { target, query: params.toString() };
+      pendingNavigation = {
+        target,
+        query: params.toString(),
+        archiveHandoff:
+          pendingNavigation?.archiveHandoff ?? archivedThread !== undefined,
+      };
       if (joining) {
         nextWarmup?.lifetime.abort();
         nextWarmup = undefined;
@@ -1306,7 +1312,12 @@ function EmployeeNativePane({
           unbindMemoryWrites?.();
           send(pageRevoked);
           const reportWithdrawal = () => {
-            if (mounted || owner?.ready()) owner?.revoked(recover);
+            // A confirmed archive already owns selection and both close
+            // proofs. Still check the login without discarding its slot.
+            const archiveHandoff = pendingNavigation?.archiveHandoff === true;
+            if (mounted || owner?.ready())
+              owner?.revoked(recover, archiveHandoff);
+            if (archiveHandoff) return;
             if (!prepare && !lifetime.signal.aborted) setFailed(true);
             // Before issuance, ready's rejection is handled by setting below.
             if (prepare && mounted) finish('failed');
