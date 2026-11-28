@@ -252,8 +252,12 @@ export function EmployeeNativePage({
     let documentStarted = false;
     let discardingPendingDocument = false;
     let remoteRevoked = false;
-    let archivePending = false;
-    let afterArchiveWithdrawal: (() => void) | undefined;
+    let activeArchive:
+      | {
+          navigation?: { selection: DEntrySelectionInput; reopen: boolean };
+          withdrawn?: () => void;
+        }
+      | undefined;
     const archiveLifetime = new AbortController();
     const archiveHost: ActiveSessionArchiveHost = window;
     let selectedQuery = activation.confirmedQuery;
@@ -599,10 +603,16 @@ export function EmployeeNativePage({
         navigationClosed ||
         remoteRevoked ||
         switching ||
-        archivePending
+        activeArchive
       )
         throw new DOMException('Employee page is closed', 'AbortError');
-      archivePending = true;
+      const archive: NonNullable<typeof activeArchive> = {};
+      activeArchive = archive;
+      const stillCurrent = () =>
+        !detached &&
+        !navigating &&
+        !superseded &&
+        replace.current === applyQuery;
       try {
         const { threadId: archivedThread, ...employee } = source;
         const query = new URLSearchParams({ ...employee, entry: '4.0' });
@@ -643,22 +653,24 @@ export function EmployeeNativePage({
           !session.archivedAt
         )
           throw Error('Invalid archived session receipt');
-        if (
-          !detached &&
-          !navigating &&
-          !superseded &&
-          source === selectedEmployee &&
-          replace.current === applyQuery
-        )
-          navigate(employee, true);
+        if (stillCurrent()) {
+          const next = archive.navigation;
+          if (next) navigate(next.selection, next.reopen);
+          else
+            navigate(
+              selectedEmployee === source ? employee : selectedEmployee!,
+              true,
+            );
+        }
         return response;
       } finally {
-        archivePending = false;
-        if (!navigating && !detached) {
-          if (afterArchiveWithdrawal) afterArchiveWithdrawal();
+        activeArchive = undefined;
+        if (stillCurrent()) {
+          if (archive.navigation)
+            navigate(archive.navigation.selection, archive.navigation.reopen);
+          else if (archive.withdrawn) archive.withdrawn();
           else if (navigationClosed) finish('failed');
         }
-        afterArchiveWithdrawal = undefined;
       }
     }
     function cancelSwitch(target: ThreadHandoff) {
@@ -754,7 +766,7 @@ export function EmployeeNativePage({
       }
       if (data.type === pageClosing) {
         navigationClosed = true;
-        if (archivePending) void retire();
+        if (activeArchive) void retire();
         else if (prepare && !navigating && !detached) finish('failed');
         else void close();
       }
@@ -803,7 +815,6 @@ export function EmployeeNativePage({
         if (
           !prepare ||
           !carrier ||
-          archivePending ||
           switching?.submitted ||
           data.resourceScopeId !== resourceScopeId ||
           !next.success ||
@@ -874,6 +885,13 @@ export function EmployeeNativePage({
           selectedEmployee.employeeInstanceId === selection.employeeInstanceId
         )
           return;
+        if (activeArchive) {
+          activeArchive.navigation = {
+            selection,
+            reopen: data.reopen === true,
+          };
+          return;
+        }
         if (
           prepare &&
           !navigating &&
@@ -1075,8 +1093,8 @@ export function EmployeeNativePage({
                 })
                 .catch(() => {});
           };
-          if (archivePending) {
-            afterArchiveWithdrawal = recover;
+          if (activeArchive) {
+            activeArchive.withdrawn = recover;
             void retire();
           } else recover();
         },

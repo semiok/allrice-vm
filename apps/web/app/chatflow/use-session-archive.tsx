@@ -441,8 +441,10 @@ export function useSessionArchive({
     pending.current.set(sessionId, operation);
     setError('');
     try {
-      const response = await ((archived &&
-        archiveActiveSession?.(sessionId, stopActivity)) ||
+      const handedOff = archived
+        ? archiveActiveSession?.(sessionId, stopActivity)
+        : undefined;
+      const response = await (handedOff ??
         fetch(updateUrl(sessionId, employeeId), {
           method: 'PATCH',
           headers: { ...headers, 'content-type': 'application/json' },
@@ -467,7 +469,8 @@ export function useSessionArchive({
         throw new Error(body.error?.message ?? '归档失败');
       }
       const result = await readJson<{ session: Session }>(response);
-      if (lifetime?.aborted || currentScope.current !== scope) return;
+      if (handedOff || lifetime?.aborted || currentScope.current !== scope)
+        return;
       generation.current++;
       onUpdated(result.session);
       setPage((old) =>

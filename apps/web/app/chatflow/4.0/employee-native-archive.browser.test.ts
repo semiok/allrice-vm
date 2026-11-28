@@ -145,6 +145,8 @@ suite('4.0 archive while viewing a session', () => {
       try {
         const page = await context.newPage();
         page.setDefaultTimeout(10_000);
+        const browserErrors: string[] = [];
+        page.on('pageerror', (error) => browserErrors.push(error.message));
         await page.addInitScript(() => {
           if (window !== window.top) return;
           new MutationObserver(() => {
@@ -276,7 +278,19 @@ suite('4.0 archive while viewing a session', () => {
             new URLSearchParams({ ...employee, threadId: current }),
         );
         const frame = page.frameLocator('iframe');
-        await frame.getByRole('textbox', { name: '消息' }).waitFor();
+        await frame
+          .getByRole('textbox', { name: '消息' })
+          .waitFor()
+          .catch(async (error) => {
+            throw new Error(
+              JSON.stringify({
+                browserErrors,
+                body: await page.locator('body').innerText(),
+                frames: page.frames().map((entry) => entry.url()),
+              }),
+              { cause: error },
+            );
+          });
         const row = frame.locator(`[data-row-key="session:${current}"]`);
         await row.hover();
         await row.locator('button[aria-label]').last().click();
