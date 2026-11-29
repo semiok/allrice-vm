@@ -2094,8 +2094,16 @@ function EmployeeNativePane({
       if (error.reason === 'UPGRADE_OPEN_REQUIRED')
         return finish('restart-confirmation');
       const responseMismatch = error.reason === 'response-mismatch';
-      if (error.status === 401) finish('sign-in');
-      else if (error.status === 403 && !responseMismatch) finish('forbidden');
+      if (error.status === 401) {
+        if (outerSidebar && owner?.expectedLogin())
+          void owner.confirmLogin().then(
+            (current) => {
+              if (current) finish('sign-in');
+            },
+            () => finish('sign-in'),
+          );
+        else finish('sign-in');
+      } else if (error.status === 403 && !responseMismatch) finish('forbidden');
       else if (responseMismatch || [400, 404].includes(error.status))
         finish('selection-unavailable');
       else finish('failed', error.status === 408);

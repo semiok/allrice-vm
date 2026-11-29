@@ -3873,12 +3873,32 @@ it
       ]);
       // The background slot is the first and only owner to notice the new
       // login during recovery. The visible slot must also be withdrawn.
-      if (parkedLoginChange) dropParkedTransport!();
+      if (outerSidebar) {
+        const refused = deferred<void>();
+        await page.route(
+          (url) => url.pathname === '/api/v1/sessions',
+          async (route) => {
+            if (route.request().method() !== 'POST') return route.fallback();
+            expect(
+              route.request().headers()['x-allrice-expected-session-id'],
+            ).toBe(f.context.sessionId);
+            await route.fulfill({ status: 401 });
+            refused.resolve();
+          },
+        );
+        await page.getByRole('button', { name: '和 小夯哥 开新会话' }).click();
+        await Promise.race([
+          refused.promise,
+          delay(8_000).then(() => {
+            throw Error('Expected old-login thread creation to be refused');
+          }),
+        ]);
+      } else if (parkedLoginChange) dropParkedTransport!();
       else f.loginRevoked.abort();
       await page.waitForURL(
         (url) => url.pathname === '/chatflow/4.0' && !url.search,
       );
-      if (parkedLoginChange) f.loginRevoked.abort();
+      if (parkedLoginChange || outerSidebar) f.loginRevoked.abort();
       await expect.poll(() => page.locator('iframe').count()).toBe(0);
       expect(f.pageSignals.get(firstScope)?.aborted).toBe(true);
       expect(f.pageSignals.get(fourthScope)?.aborted).toBe(true);
