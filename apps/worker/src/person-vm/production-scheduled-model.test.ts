@@ -8,6 +8,8 @@ import {
 import { MessageId } from '@deepseek-ai/dsh-llm/brand';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import { expect, it, vi } from 'vitest';
+// @ts-expect-error The sealed guest plugin is copied as JavaScript.
+import { readPromptOrigins } from '../../dsh/allrice-native-web-owner.mjs';
 import {
   assertScheduledDelivery,
   checkScheduledDelivery,
@@ -111,4 +113,63 @@ it('verifies an older adopted message against its retained delivery, with a fres
   await expect(
     assertScheduledDelivery(read, sessionId, [proof], signal, false, history),
   ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+});
+
+it('carries both independently provable origins when native adopts a schedule and a human steer together', () => {
+  const prompt = {
+    sessionId,
+    turn: 1,
+    requestId: 'steer',
+    messageId: 'human',
+    scopeId: 'scope',
+  };
+  const input = [
+    { seq: 0, type: 'turn/start', data: { turn: 1 } },
+    {
+      seq: 1,
+      type: 'user/message',
+      data: {
+        id: prompt.messageId,
+        source: { kind: 'user', rpcId: prompt.requestId },
+      },
+    },
+    {
+      seq: 2,
+      type: 'user/message',
+      data: {
+        id: messageId,
+        source: { kind: 'schedule' },
+        content: [
+          {
+            type: 'text',
+            text: renderRecurringReminderBatchFraming(
+              rows.map((record) => ({ record, occurrenceAt })),
+            ),
+          },
+        ],
+      },
+    },
+    {
+      seq: 3,
+      type: 'user/message',
+      data: { source: { kind: 'runtime-context' } },
+    },
+  ];
+  const prove = (events: unknown[]) =>
+    readPromptOrigins(
+      events,
+      3,
+      1,
+      'assistant',
+      () => null,
+      0,
+      () => prompt,
+    );
+  expect(prove(input)).toMatchObject({ prompts: [prompt], scheduled: [proof] });
+  expect(
+    prove([
+      ...input.slice(0, 3),
+      { ...input[3], data: { source: { kind: 'unknown' } } },
+    ]),
+  ).toBeNull();
 });
