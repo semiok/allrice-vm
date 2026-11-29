@@ -1,7 +1,12 @@
 'use client';
 
 import { useId, useLayoutEffect, useRef, useState } from 'react';
-import { Button, Input, Modal } from '@deepseek-ai/dsh-client-ui-primitives';
+import {
+  Button,
+  Input,
+  Modal,
+  observeComposition,
+} from '@deepseek-ai/dsh-client-ui-primitives';
 import styles from './session-rename-dialog.module.css';
 
 export function SessionRenameDialog({
@@ -21,13 +26,18 @@ export function SessionRenameDialog({
 }) {
   const id = useId();
   const input = useRef<HTMLInputElement>(null);
-  const composing = useRef(false);
+  const composition = useRef<ReturnType<typeof observeComposition>>(null);
   const [value, setValue] = useState(title);
 
   useLayoutEffect(() => {
     // The row menu's dismissal may restore focus during the same commit.
-    input.current?.focus({ preventScroll: true });
+    const field = input.current;
+    field?.focus({ preventScroll: true });
+    const guard = field && observeComposition(field.ownerDocument);
+    composition.current = guard;
     return () => {
+      guard?.dispose();
+      composition.current = null;
       if (returnFocus) queueMicrotask(returnFocus);
     };
   }, [returnFocus]);
@@ -59,8 +69,7 @@ export function SessionRenameDialog({
         className={styles.form}
         onSubmit={(event) => {
           event.preventDefault();
-          if (!composing.current && !busy && value.trim())
-            void onSubmit(value.trim());
+          if (!busy && value.trim()) void onSubmit(value.trim());
         }}
       >
         <label htmlFor={id + '-title'}>会话名称</label>
@@ -73,16 +82,10 @@ export function SessionRenameDialog({
           value={value}
           disabled={busy}
           aria-describedby={error ? id + '-error' : undefined}
-          onCompositionStart={() => {
-            composing.current = true;
-          }}
-          onCompositionEnd={() => {
-            composing.current = false;
-          }}
           onKeyDown={(event) => {
             if (
               event.key === 'Enter' &&
-              (composing.current || event.nativeEvent.isComposing)
+              composition.current?.guards(event.nativeEvent)
             )
               event.preventDefault();
           }}

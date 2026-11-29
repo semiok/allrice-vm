@@ -844,6 +844,8 @@ suite('U1 employee archive lifecycle', () => {
         expect(await rename.isVisible()).toBe(true);
         await titleInput.dispatchEvent('compositionend');
         await titleInput.press('Enter');
+        expect(await rename.isVisible()).toBe(true);
+        await titleInput.press('Enter');
         await rename.waitFor({ state: 'detached' });
         await row.getByText('核对完成', { exact: true }).waitFor();
         expect(
