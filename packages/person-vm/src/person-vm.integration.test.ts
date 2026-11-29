@@ -1,6 +1,13 @@
 import postgres from 'postgres';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  writeFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
@@ -960,9 +967,11 @@ suite(
       try {
         await ledger.recordOrdinaryOwner(owner, active, async () => {});
         // Prepare the empty synthetic disk layout before proving absence.
+        await mkdir(keyRoot, { mode: 0o700 });
         expect(await disk.inspect(owner.vmId, active)).toEqual({
           state: 'absent',
         });
+        expect(await disk.confirmAbsence(owner.vmId, active)).toBe(true);
         await db`insert into person_vm_audit
           (vm_id, person_id, organization_id, request_id, action, result, lease_epoch)
           values (${owner.vmId}, ${owner.personId}, ${owner.organizationId},
@@ -998,7 +1007,7 @@ suite(
           ),
         ).resolves.toBe('predecessor-unverified');
         expect(await db`select vm_id from person_virtual_machines`).toEqual([]);
-        const snapshot = await ledger.read(active);
+        const snapshot = await ledger.read(active, true);
         expect(snapshot.slots[0]).toMatchObject({
           revision: 2,
           entry: { state: 'ready', ...stock },

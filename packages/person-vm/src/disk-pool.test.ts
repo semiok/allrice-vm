@@ -1533,6 +1533,39 @@ it('defers only the admin replacement with a historical owner and no exact delet
   expect(bound.size).toBe(2);
 });
 
+it('does not defer when another predecessor still has a disk', async () => {
+  const f = await fixture();
+  const rc = context();
+  await f.pool.refill(signal());
+  const removed = await f.service.create(rc, signal());
+  f.store.rows.delete(rc.actor.id);
+  f.h.disks.delete(removed.vmId);
+
+  const retained = randomUUID();
+  await f.ledger.recordOrdinaryOwner(
+    {
+      personId: rc.actor.id,
+      organizationId: rc.organizationId,
+      vmId: retained,
+    },
+    signal(),
+    async () => {},
+  );
+  f.h.disks.add(retained);
+  await f.pool.refill(signal());
+  const absence = vi.spyOn(f.h.disk, 'confirmAbsence');
+  await expect(
+    f.service.diskPreparationPort().prepare(adminTarget(rc), adminGuard()),
+  ).rejects.toMatchObject({ code: 'CLEANUP_INCOMPLETE' });
+  expect(absence.mock.calls.map(([vmId]) => vmId)).toEqual([
+    removed.vmId,
+    retained,
+  ]);
+  expect(await f.store.read(rc.actor.id)).toBeNull();
+  expect(f.platform.binds).toHaveLength(1);
+  expect([...f.h.disks]).toEqual([retained]);
+});
+
 it('does not defer an unfinished claim hidden by an unverified predecessor', async () => {
   const f = await fixture();
   const rc = context();

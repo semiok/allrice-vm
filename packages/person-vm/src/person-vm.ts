@@ -736,7 +736,10 @@ export class PersonVmService
           (await lease.hasCompletedDiskDeletion?.(previous)) === true;
         if (!audited && !verifyAbsentWithoutAudit) return 'unconfirmed';
         signal.throwIfAborted();
-        if (!(await this.options.disk.confirmAbsence?.(previous.vmId, signal)))
+        if (
+          (await this.options.disk.confirmAbsence?.(previous.vmId, signal)) !==
+          true
+        )
           return 'unconfirmed';
         return audited ? 'retired' : 'audit-missing';
       },
