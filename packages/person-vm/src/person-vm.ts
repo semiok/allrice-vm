@@ -2241,6 +2241,9 @@ export class PersonVmService
         if (platformDetach || completion?.requireNativeStopped)
           await this.options.native.stop(binding, signal, {
             requireStopped: true,
+            ...(completion?.afterRequiredStop && {
+              verifyPredecessorNames: true,
+            }),
           });
         else await this.options.native.stop(binding, signal);
       }
@@ -2827,6 +2830,7 @@ export class PersonVmService
     prepareWake?: PrepareUpgradeWake,
     dispatchUpgradeStop?: PersonVmPrewarmFence['dispatchUpgradeStop'],
     recoveredRosterStop = false,
+    heldPredecessorFence?: PersonVmEgressReceipt,
   ) {
     const binding = bindingOf(row);
     if (row.holds.length) throw new PersonVmError('VM_ACTIVE');
@@ -2841,7 +2845,8 @@ export class PersonVmService
     // The physical lease excludes fresh admissions. Keep the usual
     // count gate, with one recovery path for an independently fenced,
     // already stopped predecessor during an explicit Worker drain.
-    const recoverPredecessor = previousWorker && this.workerDrain;
+    const recoverPredecessor =
+      previousWorker && heldPredecessorFence !== undefined;
     const assertNoPermits = async () => {
       await lease.assertAdmissionOpen(true);
       await admission.transaction(
@@ -2886,6 +2891,12 @@ export class PersonVmService
         binding,
         mount,
         signal,
+        recoverPredecessor
+          ? {
+              requireUnambiguousName: true,
+              ...(row.phase === 'failed' && { restoreSocketAlias: true }),
+            }
+          : undefined,
       );
       // Only a currently authorized foreground open permits restarting a
       // running orphan. Release/admin drain never borrows this authority.
@@ -2955,21 +2966,20 @@ export class PersonVmService
       return stopped;
     };
     if (previousWorker) {
-      if (
-        !row.egressReceipt ||
-        !this.needsUpgradeStop(row) ||
-        !this.options.withPreviousGatewayFenced
-      )
-        throw new PersonVmError('LEASE_LOST');
-      const receipt = this.receipt(binding, row.egressReceipt);
-      if (
-        receipt.gatewayPorts.some(
-          (port, index) => port !== row.gatewayPorts[index],
-        ) ||
-        receipt.gatewayPorts.length !== row.gatewayPorts.length
-      )
-        throw new PersonVmError('EGRESS_BINDING_INVALID');
-      return this.options.withPreviousGatewayFenced(
+      const receipt = this.previousGatewayReceipt(row, binding);
+      if (heldPredecessorFence) {
+        if (
+          receipt.bindingId !== heldPredecessorFence.bindingId ||
+          receipt.gatewayPorts.length !==
+            heldPredecessorFence.gatewayPorts.length ||
+          receipt.gatewayPorts.some(
+            (port, index) => port !== heldPredecessorFence.gatewayPorts[index],
+          )
+        )
+          throw new PersonVmError('LEASE_LOST');
+        return stop();
+      }
+      return this.options.withPreviousGatewayFenced!(
         binding,
         receipt.gatewayPorts,
         signal,
@@ -3049,6 +3059,19 @@ export class PersonVmService
     this.options.observeOwnedStop?.(binding);
     return stopped;
   }
+  private previousGatewayReceipt(row: VmRecord, binding: PersonVmBinding) {
+    if (!row.egressReceipt || !this.needsUpgradeStop(row))
+      throw new PersonVmError('LEASE_LOST');
+    const receipt = this.receipt(binding, row.egressReceipt);
+    if (
+      receipt.gatewayPorts.length !== row.gatewayPorts.length ||
+      receipt.gatewayPorts.some(
+        (port, index) => port !== row.gatewayPorts[index],
+      )
+    )
+      throw new PersonVmError('EGRESS_BINDING_INVALID');
+    return receipt;
+  }
   async stopRunningForUpgrade(
     binding: PersonVmBinding,
     requestId: string,
@@ -3074,32 +3097,70 @@ export class PersonVmService
       recoveredRosterStop = await this.recoverStoppedEntryWork(binding, signal);
     }
     if (!recoveredRosterStop) await preflight?.(signal);
-    return this.options.store.withLease(
-      binding.personId,
-      { now: this.now, ttlMs: this.options.leaseTtlMs },
-      async (lease) => {
-        const active = AbortSignal.any([signal, lease.signal]);
-        active.throwIfAborted();
-        const row = this.required(lease.row);
-        if (!sameVmBinding(bindingOf(row), binding))
-          throw new PersonVmError('LEASE_LOST');
-        if (row.phase === 'stopped' && !row.egressReceipt) return;
-        const previousWorker = await this.canStopPreviousWorkerVm(lease, row);
-        if (row.phase !== 'running' && !previousWorker && !recoveredRosterStop)
-          throw new PersonVmError('ACTIVITY_UNKNOWN');
-        await this.stopForUpgrade(
-          lease,
-          row,
-          requestId,
-          active,
-          previousWorker,
-          assertAuthority,
-          prepareWake,
-          undefined,
-          recoveredRosterStop,
-        );
-      },
-    );
+    const drain = (
+      heldPredecessorFence?: PersonVmEgressReceipt,
+      permitId?: string,
+    ) =>
+      this.options.store.withLease(
+        binding.personId,
+        {
+          now: this.now,
+          ttlMs: this.options.leaseTtlMs,
+          ...(permitId && {
+            stoppedRosterRecovery: { binding, permitId, signal },
+          }),
+        },
+        async (lease) => {
+          const active = AbortSignal.any([signal, lease.signal]);
+          active.throwIfAborted();
+          const row = this.required(lease.row);
+          if (!sameVmBinding(bindingOf(row), binding))
+            throw new PersonVmError('LEASE_LOST');
+          if (row.phase === 'stopped' && !row.egressReceipt) return;
+          const previousWorker = await this.canStopPreviousWorkerVm(lease, row);
+          if (heldPredecessorFence && !previousWorker)
+            throw new PersonVmError('LEASE_LOST');
+          if (
+            row.phase !== 'running' &&
+            !previousWorker &&
+            !recoveredRosterStop
+          )
+            throw new PersonVmError('ACTIVITY_UNKNOWN');
+          await this.stopForUpgrade(
+            lease,
+            row,
+            requestId,
+            active,
+            previousWorker,
+            assertAuthority,
+            prepareWake,
+            undefined,
+            recoveredRosterStop,
+            heldPredecessorFence,
+          );
+        },
+      );
+    const snapshot = await this.options.store.read(binding.personId);
+    if (!snapshot?.instanceId || !sameVmBinding(bindingOf(snapshot), binding))
+      throw new PersonVmError('LEASE_LOST');
+    if (
+      (snapshot.phase === 'running' || snapshot.phase === 'failed') &&
+      this.needsUpgradeStop(snapshot)
+    ) {
+      const receipt = this.previousGatewayReceipt(snapshot, binding);
+      await assertAuthority?.(signal);
+      return this.options.withPreviousGatewayFenced!(
+        binding,
+        receipt.gatewayPorts,
+        signal,
+        async () =>
+          drain(
+            receipt,
+            await this.admissionHost?.previousRosterPermit(binding, signal),
+          ),
+      );
+    }
+    return drain();
   }
   private async commitStop(
     requestId: string,

@@ -612,11 +612,7 @@ export class PersonVmAdmissionHost
       return this.admitBound(binding, input, signal, authorize);
     if (input.operationId === NATIVE_ROSTER_PREPARATION_OPERATION)
       throw new PersonVmError('AUTHORIZATION_DENIED');
-    try {
-      await this.recoverJoinedPermits(binding.personId, signal, true);
-    } catch (error) {
-      throw new EntryPermitReleasePending(error);
-    }
+    await this.recoverJoinedPermits(binding.personId, signal, true);
     return this.admitBound(
       binding,
       input,
@@ -842,11 +838,8 @@ export class PersonVmAdmissionHost
         preparingRoster,
       );
     } catch (error) {
-      if (inserting && retainUnknown) {
-        retainUnknown(permitId, owner);
-        if (!preparingRoster && input.participant === 'entry')
-          throw new EntryPermitReleasePending(error);
-      } else if (!retainUnknown) this.unacknowledged.add(owner);
+      if (inserting && retainUnknown) retainUnknown(permitId, owner);
+      else if (!retainUnknown) this.unacknowledged.add(owner);
       throw error;
     }
     const { disposition, source, freeze } = issued;
@@ -1083,7 +1076,8 @@ export class PersonVmAdmissionHost
             'entry',
             owned.owner,
           );
-          throw new EntryPermitReleasePending(error);
+          if (owned.operationId !== NATIVE_ROSTER_PREPARATION_OPERATION)
+            throw new EntryPermitReleasePending(error);
         }
         throw error;
       }
@@ -1127,6 +1121,33 @@ export class PersonVmAdmissionHost
       bounded,
     );
     if (participant === 'entry') this.localEntryOwners.delete(owner);
+  }
+
+  /** Caller holds the predecessor ingress fence. This nominates an exact
+   * roster row for the lease claim. It releases nothing by itself. */
+  async previousRosterPermit(binding: PersonVmBinding, signal: AbortSignal) {
+    return this.options.shared.transaction(
+      binding.personId,
+      signal,
+      async (tx) => {
+        this.check(tx, binding);
+        const [row] =
+          await tx.sql`select permit_id, owner_ref, disposition from person_vm_admission_permits
+          where person_id=${binding.personId} and vm_id=${binding.vmId}
+            and organization_id=${binding.organizationId} and instance_id=${binding.instanceId}
+            and lease_epoch=${binding.leaseEpoch} and participant='entry'
+            and operation_id=${NATIVE_ROSTER_PREPARATION_OPERATION}`;
+        if (!row) return undefined;
+        if (
+          row.disposition === 'deferred' ||
+          this.localEntryOwners.has(String(row.owner_ref))
+        )
+          throw new PersonVmError('VM_ACTIVE');
+        return String(row.permit_id);
+      },
+      false,
+      true,
+    );
   }
 
   /** Caller holds the physical lease and the prior Worker's ingress fence,

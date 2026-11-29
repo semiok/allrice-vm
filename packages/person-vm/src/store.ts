@@ -95,8 +95,8 @@ type VmLeaseOptions = {
   now: () => Date;
   ttlMs: number;
   deletionAction?: PlatformVmDeletionRequest['action'];
-  /** Only the original Host's joined handle after an exact stopped read.
-   * The recovery operation must recheck native stop under this lease. */
+  /** Exact local joined handle or exact roster row under the predecessor
+   * ingress fence. The recovery must confirm native stop under this lease. */
   stoppedRosterRecovery?: Readonly<{
     binding: PersonVmBinding;
     permitId: string;

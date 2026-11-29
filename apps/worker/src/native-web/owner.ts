@@ -525,10 +525,13 @@ export async function openNativeWebOwner(input: {
     context: RequestContext,
     sessionId: string,
     active: AbortSignal,
-    expectedParent?: string,
+    expectedParent: string | undefined,
+    readSettled: () => void,
   ) {
-    const result = await readCurrentSessions(active, (current) =>
-      input.vm.assertCurrentBinding(context, binding, current),
+    const result = await readCurrentSessions(
+      active,
+      (current) => input.vm.assertCurrentBinding(context, binding, current),
+      readSettled,
     );
     if (!result.ok) throw result.error;
     const rows = result.value.items;
@@ -954,7 +957,30 @@ export async function openNativeWebOwner(input: {
       ) {
         if (!ready || closing || signal.aborted)
           throw new PersonVmError('RUNTIME_NOT_READY');
-        return principals.acquire(
+        let childCatalogFailure: { error: unknown } | undefined;
+        async function childTarget(
+          current: RequestContext,
+          sessionId: string,
+          active: AbortSignal,
+          parent?: string,
+        ) {
+          let joined = false;
+          try {
+            return await readChildPromptTarget(
+              current,
+              sessionId,
+              active,
+              parent,
+              () => {
+                joined = true;
+              },
+            );
+          } catch (error) {
+            if (!joined) childCatalogFailure = { error };
+            throw error;
+          }
+        }
+        const activity = principals.acquire(
           issue,
           AbortSignal.any([requestSignal, signal]),
           async (call, active) => {
@@ -987,7 +1013,7 @@ export async function openNativeWebOwner(input: {
               if (issue.access !== 'page')
                 throw new PersonVmError('AUTHORIZATION_DENIED');
               const { childSessionId, parentSessionId } = call.args.request;
-              ({ rootSessionId, child } = await readChildPromptTarget(
+              ({ rootSessionId, child } = await childTarget(
                 context,
                 childSessionId,
                 active,
@@ -1001,7 +1027,7 @@ export async function openNativeWebOwner(input: {
               ) {
                 pin = await readPagePin(rootSessionId);
                 if (!pin)
-                  ({ rootSessionId, child } = await readChildPromptTarget(
+                  ({ rootSessionId, child } = await childTarget(
                     context,
                     rootSessionId,
                     active,
@@ -1093,6 +1119,16 @@ export async function openNativeWebOwner(input: {
           },
           context && nativeWebSkillSource(context, issue, binding, input.vm),
         );
+        return {
+          run: activity.run,
+          async close() {
+            await activity.close();
+            if (childCatalogFailure)
+              throw new PersonVmError('CLEANUP_INCOMPLETE', {
+                cause: childCatalogFailure.error,
+              });
+          },
+        };
       },
       readSessions(requestSignal: AbortSignal) {
         const context = input.context;

@@ -529,6 +529,7 @@ suite(
       'local activity',
       'gateway',
       'mixed gateway',
+      'roster',
       'join fails',
       'detach acknowledgement lost',
     ] as const)(
@@ -624,7 +625,7 @@ suite(
               participant,operation_id,owner_ref,disposition)
               values (${randomUUID()},${personId},${vmId},${organizationId},${instanceId},
                 ${mode === 'wrong epoch' ? leaseEpoch - 1 : leaseEpoch},
-                ${participant},${randomUUID()},${randomUUID()},'active')`;
+                ${participant},${mode === 'roster' ? NATIVE_ROSTER_PREPARATION_OPERATION : randomUUID()},${randomUUID()},'active')`;
         }
         const originals = await counts(personId);
         const nextState = mode === 'running' ? 'running' : 'stopped';
@@ -659,6 +660,9 @@ suite(
               egressReceipt: expect.any(Object),
             });
             await drain();
+          } else if (mode === 'roster') {
+            await drain();
+            expect(stopCalls).toBe(1);
           } else if (mode === 'stopped') {
             const stopping = drain();
             try {

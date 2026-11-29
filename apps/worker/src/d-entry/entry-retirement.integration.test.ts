@@ -98,6 +98,9 @@ suite('Worker page disconnect with PostgreSQL admission', () => {
         await db.unsafe(
           'drop trigger fixture_refuse_entry_release on person_vm_admission_permits',
         );
+        vi.spyOn(boundary, 'admit').mockRejectedValueOnce(
+          new Error('fixture PG failed before the permit was inserted'),
+        );
         await expect
           .poll(
             async () => {

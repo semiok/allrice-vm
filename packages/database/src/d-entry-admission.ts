@@ -184,7 +184,6 @@ export async function runDEntryAdmittedActivity<T>(
   let cleanupFailure: unknown;
   let cleanupFailed = false;
   let activityRetired = true;
-  let unacknowledgedAdmission = false;
   function track<Q>(open: Acquire<Q>): Acquire<Q> {
     if (!input.onRetired) return open;
     return (signal) => {
@@ -202,19 +201,15 @@ export async function runDEntryAdmittedActivity<T>(
   try {
     root.throwIfAborted();
     await checkBeforeAdmission(() => owner.assertCurrent(root));
-    const admit = async () => {
-      // A lost insert/commit acknowledgement can leave a permit we cannot
-      // finish locally. A rejected admit is not proof of its retirement.
-      unacknowledgedAdmission = true;
-      const admitted = await boundary.admit(
+    // Admission alone dispatches no activity. The producer owns exact
+    // retirement of any insert for which it never returned a handle.
+    const admit = () =>
+      boundary.admit(
         context,
         binding,
         { participant: 'entry', operationId: owner.operationId },
         root,
       );
-      unacknowledgedAdmission = false;
-      return admitted;
-    };
     permit = await admit();
     while (permit.disposition === 'deferred') {
       const ready = await boundary.waitUntilReady(context, permit, root);
@@ -242,8 +237,6 @@ export async function runDEntryAdmittedActivity<T>(
       root,
     );
   } catch (error) {
-    if (error instanceof EntryPermitReleasePending)
-      unacknowledgedAdmission = false;
     failed = true;
     failure = error;
   } finally {
@@ -258,8 +251,7 @@ export async function runDEntryAdmittedActivity<T>(
   }
   if (
     (!cleanupFailed || cleanupFailure instanceof EntryPermitReleasePending) &&
-    activityRetired &&
-    !unacknowledgedAdmission
+    activityRetired
   )
     input.onRetired?.();
   if (cleanupFailed) {
