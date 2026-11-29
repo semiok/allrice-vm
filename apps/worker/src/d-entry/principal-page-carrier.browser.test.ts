@@ -721,7 +721,7 @@ it
             ...row,
             blank: !nativeCreate && !memoryRefresh,
             cwd: '/work',
-            ...(outerCreate && { agentAvailable: true }),
+            ...((outerCreate || memoryRefresh) && { agentAvailable: true }),
           }
         : row,
     );
@@ -991,7 +991,7 @@ it
     const unary: string[] = [];
     const startupReplies = new Map<string, unknown>();
     let nativeEventOpens = 0;
-    let memoryIdleDelivered = false;
+    let memoryStatusDelivered: boolean | undefined;
     const startupMethods = new Set([
       'session/list',
       'dynamicCordisRunner/inventory',
@@ -2246,9 +2246,9 @@ it
           frame.value.type === 'emit' &&
           frame.value.event === 'api-session/status' &&
           frame.value.args[0] === summary('root').sessionId &&
-          frame.value.args[1] === false
+          typeof frame.value.args[1] === 'boolean'
         )
-          memoryIdleDelivered = true;
+          memoryStatusDelivered = frame.value.args[1];
         if (frame.type === 'item' && frame.value.type === 'directory-changed')
           directoryNotices.push(frame.value.scopeId);
         if (
@@ -2877,15 +2877,24 @@ it
       await editor.fill('');
       await expect.poll(() => nativeEventOpens).toBeGreaterThan(0);
       const root = summary('root').sessionId;
+      await expect
+        .poll(() => followed.has(`${root}/${lastScopeId}`))
+        .toBe(true);
+      const setRunning = (running: boolean) => {
+        f.host.catalog.items = f.host.catalog.items.map((row) =>
+          row.sessionId === root ? { ...row, running } : row,
+        );
+        f.host.host.emit('api-session/status', root, running);
+      };
       // Wait for the actual subscription, not only its transmitted open.
       await expect
         .poll(() => {
-          if (!memoryIdleDelivered)
-            f.host.host.emit('api-session/status', root, false);
-          return memoryIdleDelivered;
+          if (memoryStatusDelivered === undefined) setRunning(false);
+          return memoryStatusDelivered;
         })
-        .toBe(true);
-      f.host.host.emit('api-session/status', root, true);
+        .toBe(false);
+      setRunning(true);
+      await expect.poll(() => memoryStatusDelivered).toBe(true);
       await workbench
         .getByRole('button', { name: /停止生成|Stop generating/ })
         .first()
@@ -2893,7 +2902,7 @@ it
       // The synthetic API now observes a committed candidate. A real DSH
       // status event ends the turn through the existing browser carrier.
       memoryRow = candidate;
-      f.host.host.emit('api-session/status', root, false);
+      setRunning(false);
       await expect.poll(() => candidateReads).toBe(1);
       expect(await empty.isVisible()).toBe(true);
       expect(await panel.getByText('正在读取记忆…').count()).toBe(0);
