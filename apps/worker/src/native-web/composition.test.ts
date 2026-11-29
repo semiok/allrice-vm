@@ -2034,6 +2034,8 @@ it.each([true, false])(
     open.mockImplementationOnce(async ({ context, dispatchLaunch }) => {
       expect(context).toBeUndefined();
       expect(dispatchLaunch).toBeTypeOf('function');
+      expect(f.service.openedActivityOwnerForStop(f.binding)).toBe(false);
+      await dispatchLaunch(signal(), async () => 'dormant-native-job');
       return dormantOwner;
     });
     f.readRoster.mockResolvedValue({

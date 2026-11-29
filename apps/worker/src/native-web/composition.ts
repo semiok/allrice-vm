@@ -761,7 +761,6 @@ export function createAssignedNativeWebStartup(input: {
       await scope.assertCurrent();
       let owner: NativeWebOwner | undefined;
       let openingOwner = false;
-      if (!context) group.openedForStop = true;
       group.startingEmployees.add(employeeId);
       try {
         const launcher = await guest.bootstrap(scope, memory, {
@@ -781,7 +780,15 @@ export function createAssignedNativeWebStartup(input: {
           { ...scope, ...launcher },
           nativeWebLaunchOnGuest(launch, guestAddress),
           context,
-          stopAuthority && { dispatchLaunch: stopAuthority.dispatch(roster) },
+          stopAuthority && {
+            dispatchLaunch: (signal, launch) =>
+              stopAuthority.dispatch(roster)(signal, (active) => {
+                active.throwIfAborted();
+                // Even a lost dispatch ACK can have started the scheduler.
+                group.openedForStop = true;
+                return launch(active);
+              }),
+          },
         );
         await scope.assertCurrent();
         const current = await rosterFor();

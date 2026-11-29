@@ -28,6 +28,7 @@ import {
   readCurrentPersonVmWakeRoster,
   requireCurrentPlatformAdmin,
   subscribeDEntryEmployeeArchive,
+  withOwnedPersonVmAuthorityTransaction,
 } from '@allrice/database';
 import {
   createModelGateway,
@@ -1364,20 +1365,24 @@ export function createProductionPersonVmHost(input: {
           dispatch:
             (roster: PersonVmWebRoster): PersonVmGuestLaunchDispatch =>
             (signal, launch) =>
-              trustedDatabase.begin(async (tx) => {
-                signal.throwIfAborted();
-                const current = await readCompletePersonVmWakeRoster(
-                  tx,
-                  binding,
-                  roster.entries,
-                  true,
-                );
-                if (current?.digest !== roster.digest)
-                  throw new PersonVmError('ACTIVITY_UNKNOWN');
-                await authorize(tx, signal);
-                signal.throwIfAborted();
-                return launch(signal);
-              }),
+              withOwnedPersonVmAuthorityTransaction(
+                trustedDatabase,
+                'isolation level repeatable read',
+                signal,
+                async (tx, active) => {
+                  const current = await readCompletePersonVmWakeRoster(
+                    tx,
+                    binding,
+                    roster.entries,
+                    true,
+                  );
+                  if (current?.digest !== roster.digest)
+                    throw new PersonVmError('ACTIVITY_UNKNOWN');
+                  await authorize(tx, active);
+                  active.throwIfAborted();
+                  return launch(active);
+                },
+              ),
         };
       }
 
@@ -1436,6 +1441,7 @@ export function createProductionPersonVmHost(input: {
           )
         )
           return;
+        await admission.recoverJoinedPublicEgress(binding.personId, signal);
         await store.withLease(
           binding.personId,
           {
