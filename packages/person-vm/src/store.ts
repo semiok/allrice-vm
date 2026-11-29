@@ -942,41 +942,69 @@ export class PostgresPersonVmStore implements PersonVmStore {
         if (!row || reviewOnly || erasing)
           throw new PersonVmError('LEASE_LOST');
         ownsDurable = true;
-        // A permit write advances admission_revision under the same row lock.
-        // Recheck the version even when the UPDATE snapshot cannot yet see a
-        // concurrent permit that commits while this claim waits on the row.
-        const guardRoster =
-          stored && row.instanceId && 'admission_revision' in stored;
+        const vmId = row.vmId;
+        const leaseEpoch = row.leaseEpoch;
+        const publish = async () => {
+          const [claimed] = await session.query(
+            () => sql`update person_virtual_machines
+            set lease_owner=${token},lease_expires_at=${expires()}
+            where person_id=${personId} and lease_owner is null and vm_id=${vmId}
+              and lease_epoch=${leaseEpoch} returning vm_id`,
+          );
+          if (!claimed) throw new PersonVmError('LEASE_CONFLICT');
+        };
+        if (!stored || !row.instanceId || !('admission_state' in stored)) {
+          await publish();
+          return;
+        }
+        const instanceId = row.instanceId;
         const recovery = options.stoppedRosterRecovery;
         const recoverPermit =
           recovery &&
-          recovery.binding.vmId === row.vmId &&
-          recovery.binding.personId === row.personId &&
+          recovery.binding.vmId === vmId &&
+          recovery.binding.personId === personId &&
           recovery.binding.organizationId === row.organizationId &&
-          recovery.binding.instanceId === row.instanceId &&
-          recovery.binding.leaseEpoch === row.leaseEpoch
+          recovery.binding.instanceId === instanceId &&
+          recovery.binding.leaseEpoch === leaseEpoch
             ? recovery.permitId
             : null;
-        const [claimed] = await session.query(
-          () => sql`update person_virtual_machines
-          set lease_owner=${token},lease_expires_at=${expires()}
-          where person_id=${personId} and lease_owner is null and vm_id=${row.vmId}
-            and lease_epoch=${row.leaseEpoch}
-            ${
-              guardRoster
-                ? sql`and admission_revision=${stored.admission_revision}
-              and not exists (
-                select 1 from person_vm_admission_permits
-                where person_id=${personId} and instance_id=${row.instanceId}
-                  and lease_epoch=${row.leaseEpoch} and participant='entry'
-                  and operation_id=${NATIVE_ROSTER_PREPARATION_OPERATION}
-                  and permit_id is distinct from ${recoverPermit}::uuid
-              )`
-                : sql``
-            }
-            returning vm_id`,
+        await session.query(() =>
+          sql.unsafe('begin isolation level read committed'),
         );
-        if (!claimed) throw new PersonVmError('LEASE_CONFLICT');
+        try {
+          // Admission uses the same VM row lock. Check permits in a second
+          // statement so a preparation that just committed is visible.
+          const [claimable] = await session.query(
+            () => sql`select 1 from person_virtual_machines
+              where person_id=${personId} and lease_owner is null and vm_id=${vmId}
+                and lease_epoch=${leaseEpoch} and instance_id=${instanceId}
+              for update`,
+          );
+          if (!claimable) throw new PersonVmError('LEASE_CONFLICT');
+          const [preparing] = await session.query(
+            () => sql`select 1 from person_vm_admission_permits
+              where person_id=${personId} and instance_id=${instanceId}
+                and lease_epoch=${leaseEpoch} and participant='entry'
+                and operation_id=${NATIVE_ROSTER_PREPARATION_OPERATION}
+                and permit_id is distinct from ${recoverPermit}::uuid limit 1`,
+          );
+          if (preparing) throw new PersonVmError('LEASE_CONFLICT');
+          await publish();
+          await session.query(() => sql.unsafe('commit'));
+        } catch (error) {
+          if (!session.connectionFailure) {
+            try {
+              await session.query(() => sql.unsafe('rollback'));
+            } catch (rollback) {
+              throw new AggregateError(
+                [error, rollback],
+                'VM_LEASE_CLAIM_ROLLBACK_FAILED',
+                { cause: error },
+              );
+            }
+          }
+          throw error;
+        }
       }
       if (ownsDurable) {
         options.beforeClaim?.(row, token, session.signal);
