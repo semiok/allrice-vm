@@ -1013,6 +1013,11 @@ function EmployeeNativePane({
       const node = frame.current;
       const document = node?.contentDocument;
       if (!document) return;
+      const visibleControl = (element: HTMLElement | null | undefined) =>
+        !!element?.getClientRects().length &&
+        !element.closest('[hidden]') &&
+        document.defaultView?.getComputedStyle(element).visibility ===
+          'visible';
       const verify = () => {
         if (
           lifetime.signal.aborted ||
@@ -1025,27 +1030,36 @@ function EmployeeNativePane({
           mountObserver?.disconnect();
           return;
         }
-        const editor = document.querySelector<HTMLElement>(
-          '[data-conversation-content] [data-composer-input]:is([contenteditable="true"],input:not(:disabled):not([readonly]),textarea:not(:disabled):not([readonly]))',
-        );
-        const conversation = editor?.closest<HTMLElement>(
+        const conversation = document.querySelector<HTMLElement>(
           '[data-conversation-content]',
+        );
+        const editor = conversation?.querySelector<HTMLElement>(
+          '[data-composer-input]',
         );
         // A route without a thread may reopen a populated conversation. The
         // native view, not the launch URL, decides whether it has a Hero.
         const phase = conversation?.dataset.contentPhase;
-        if (
-          !editor ||
-          (phase !== 'active' && phase !== 'hero') ||
-          editor.closest('[hidden], [aria-disabled="true"]') ||
-          !editor.getClientRects().length ||
-          document.defaultView?.getComputedStyle(editor).visibility !==
-            'visible' ||
-          !document.getElementById('chat-sidebar') ||
-          (phase === 'hero' &&
-            !conversation?.querySelector('[data-allrice-hero-brand]'))
-        )
-          return;
+        const editable = editor?.matches(
+          '[contenteditable="true"],input:not(:disabled):not([readonly]),textarea:not(:disabled):not([readonly])',
+        );
+        // An existing conversation can show a native continuation question in
+        // place of the editor, or keep its editor read-only by design.
+        const ready =
+          phase === 'hero'
+            ? editable &&
+              visibleControl(editor) &&
+              !editor?.closest('[aria-disabled="true"]') &&
+              visibleControl(
+                conversation?.querySelector('[data-allrice-hero-brand]'),
+              )
+            : phase === 'active' &&
+              (visibleControl(editor) ||
+                visibleControl(
+                  conversation?.querySelector(
+                    '[data-composer-seat] [data-question-key]',
+                  ),
+                ));
+        if (!ready || !document.getElementById('chat-sidebar')) return;
         mountObserver?.disconnect();
         window.clearTimeout(timer);
         setStatus('ready');
@@ -1076,6 +1090,8 @@ function EmployeeNativePane({
           'data-content-phase',
           'data-composer-input',
           'data-allrice-hero-brand',
+          'data-question-key',
+          'style',
         ],
       });
       verify();

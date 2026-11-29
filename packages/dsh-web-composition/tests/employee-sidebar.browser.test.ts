@@ -763,9 +763,12 @@ suite('real AllRice sidebar in installed native profiles', () => {
     const dialog = page.getByRole('dialog', { name: '创建 AI 员工' });
     await page.setViewportSize({ width: 390, height: 900 });
     try {
-      await sidebar
-        .getByRole('button', { name: '收起侧边栏', exact: true })
-        .click({ timeout: 3000 });
+      const collapse = sidebar.getByRole('button', {
+        name: '收起侧边栏',
+        exact: true,
+      });
+      if (await collapse.isVisible()) await collapse.click({ timeout: 3000 });
+      expect(await sidebar.getAttribute('aria-modal')).toBeNull();
       await sidebar
         .getByRole('button', { name: '创建员工', exact: true })
         .click({ timeout: 3000 });

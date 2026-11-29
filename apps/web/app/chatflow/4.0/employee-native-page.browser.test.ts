@@ -207,7 +207,9 @@ async function exerciseMultiEmployeeNavigation(
           '<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="/outer.css">',
           employee === createdEmployee
             ? '<script>window.__waitForEditor = true;</script>'
-            : '',
+            : employee === b
+              ? '<script>window.__resumeQuestion = true;</script>'
+              : '',
           '<script data-scope-id="' +
             scopeId +
             '">' +
@@ -349,7 +351,10 @@ async function exerciseMultiEmployeeNavigation(
     expect(creates).toEqual([c]);
     await editor.fill('丙的草稿');
 
-    await choose(1, b);
+    await employeeButton(1).click();
+    await expect.poll(currentEmployee).toBe(b);
+    await frame.getByRole('button', { name: '回答已有问题' }).click();
+    await editor.waitFor();
     await choose(0, a);
     expect(await editor.inputValue()).toBe('甲的草稿');
     await choose(2, c);
@@ -552,13 +557,14 @@ suite('4.0 browser cold entry', () => {
               const snapshot = useSyncExternalStore(port.subscribe, port.getSnapshot);
               const [draft, setDraft] = useState(() => localStorage.getItem(storageKey) ?? '');
               const [creating, setCreating] = useState(false);
+              const [question, setQuestion] = useState(window.__resumeQuestion);
               return snapshot && <><div id="chat-sidebar"><EmployeeSidebarView {...snapshot.tree} collapsed={false}/></div>
                 {snapshot.error && <p role="alert">{snapshot.error}</p>}
                 <button onClick={() => setCreating(true)}>创建员工</button>
                 {creating && <EmployeeCreateDialog {...port.createEmployee} personal onClose={() => setCreating(false)}/>}
-                <div data-conversation-region="chat" data-conversation-content data-content-phase="active"><span data-allrice-hero-brand /><label>消息<input data-composer-input={!window.__waitForEditor || undefined} value={draft} onChange={e => {
+                <div data-conversation-region="chat" data-conversation-content data-content-phase="active"><span data-allrice-hero-brand>AllRice</span><div data-composer-seat>{question && <div data-question-key="continued"><button onClick={() => setQuestion(false)}>回答已有问题</button></div>}<label hidden={question}>消息<input data-composer-input={!window.__waitForEditor || undefined} value={draft} onChange={e => {
                   setDraft(e.target.value); localStorage.setItem(storageKey, e.target.value);
-                }}/></label></div></>;
+                }}/></label></div></div></>;
             }
             installEmployeeProductOwner({ effect() {}, inject() {}, provide(name, port) {
               if (name !== 'allriceEmployeeSidebar') return;
