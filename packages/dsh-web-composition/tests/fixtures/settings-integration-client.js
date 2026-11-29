@@ -73,6 +73,8 @@ window.__ModuleLoader__.load({
         'sessions',
         'workspaces',
         'uiWorkspace',
+        'locale',
+        'configForms',
       ],
       apply(ctx) {
         const lifecycle = createLifecycleRecorder(ctx.slots);
@@ -297,6 +299,7 @@ window.__ModuleLoader__.load({
         let composition = [...runtime.fibers][0];
         const parent = composition.parent;
         let oldOpen;
+        const localeForm = ctx.configForms.get('locale');
         const test = {
           markStage: lifecycle.markStage,
           diagnostics: lifecycle.diagnostics,
@@ -308,6 +311,14 @@ window.__ModuleLoader__.load({
             scopeKey: settings?.scopeKey ?? null,
             nativeShells: ctx.slots.entries('sidebar.settings').length,
             nativeLaunchers: ctx.slots.entries('settings.launcher').length,
+          }),
+          selectLegacyLocale: (preference) =>
+            localeForm.set('preference', preference),
+          localeEvidence: () => ({
+            preference: localeForm.getSnapshot().value?.preference,
+            active: ctx.locale.getSnapshot().active,
+            catalog: ctx.locale.getSnapshot().locales.map(({ id }) => id),
+            thinking: ctx.locale.bind('chat')('chat.deepDiving'),
           }),
           closeAccount: () => setAccount(false),
           setTheme: (theme) => ctx.theme.setTheme(theme),
