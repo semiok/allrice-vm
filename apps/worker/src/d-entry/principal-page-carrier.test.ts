@@ -257,10 +257,13 @@ it('requires the old scope to retire and rejects recovery with a changed login o
     siblingOwnsClaim.resolve();
     return resolveAdmission(input);
   });
-  f.selectedRoot.mockImplementationOnce(async () => {
-    await siblingOwnsClaim.promise;
-    throw Error('temporary history read failure');
-  });
+  const readRoot = f.selectedRoot.getMockImplementation()!;
+  f.selectedRoot
+    .mockImplementationOnce(readRoot) // The upgrade preflight precedes the two opens.
+    .mockImplementationOnce(async () => {
+      await siblingOwnsClaim.promise;
+      throw Error('temporary history read failure');
+    });
   const withoutRoot = await reconnect();
   expect(withoutRoot.result).toMatchObject({ type: 'error' });
   await withoutRoot.joined;
