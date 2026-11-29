@@ -89,6 +89,7 @@ export function findDEntryNativeRunTerminal(
     delegated = false,
     parentSessionId = null,
     forkedFromNativeSessionId,
+    scheduledMessageIds,
   },
   { header, events, inheritedEventCount },
   witnessedStartSequence,
@@ -153,6 +154,7 @@ export function findDEntryNativeRunTerminal(
   }
 
   let start;
+  const scheduled = scheduledMessageIds && new Set(scheduledMessageIds);
   // Child scope was established at admission. Its header and own bracket
   // pin that fact. A root wake also needs an actual adopted native message.
   let hasInput = child;
@@ -168,14 +170,21 @@ export function findDEntryNativeRunTerminal(
       start = event;
       break;
     }
-    if (!hasInput)
+    if (scheduled && event.type === 'user/message') {
+      const message = record(event.data);
+      if (
+        record(message.source).kind !== 'schedule' ||
+        !scheduled.delete(message.id)
+      )
+        return null;
+    } else if (!scheduled && !hasInput)
       hasInput = delegated
         ? isWakeMessage(event, sessionId)
         : isPrompt(event, nativeRequestId);
   }
   const turn = record(start?.data).turn;
   if (
-    !hasInput ||
+    (scheduled ? scheduled.size !== 0 : !hasInput) ||
     typeof turn !== 'number' ||
     !Number.isSafeInteger(turn) ||
     turn < 1 ||
@@ -213,6 +222,7 @@ export async function readPersistedRunTerminal(
     delegated = false,
     parentSessionId = null,
     forkedFromNativeSessionId,
+    scheduledMessageIds,
   } = selection;
   if (
     typeof sessionId !== 'string' ||
@@ -225,6 +235,18 @@ export async function readPersistedRunTerminal(
     cursor < 0 ||
     !(turn === null || Number.isSafeInteger(turn)) ||
     typeof delegated !== 'boolean' ||
+    (scheduledMessageIds !== undefined &&
+      (delegated ||
+        parentSessionId !== null ||
+        selection.purpose !== 'assistant' ||
+        !Array.isArray(scheduledMessageIds) ||
+        scheduledMessageIds.length === 0 ||
+        scheduledMessageIds.length > 64 ||
+        scheduledMessageIds[0] !== nativeRequestId ||
+        new Set(scheduledMessageIds).size !== scheduledMessageIds.length ||
+        scheduledMessageIds.some(
+          (id) => typeof id !== 'string' || !id || id.length > 256,
+        ))) ||
     (forkedFromNativeSessionId !== undefined &&
       (parentSessionId !== null ||
         typeof forkedFromNativeSessionId !== 'string' ||

@@ -388,8 +388,9 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
       const sessionId = SessionId('scheduled-native-root');
       await db.begin(async (tx) => {
         await tx`insert into allrice_chat_sessions
-          (id,organization_id,workspace_id,owner_id,title,employee_instance_id,execution_generation,d_entry_native_root_claim)
-          values (${threadId},${f.binding.organizationId},${workspaceId},${f.binding.personId},'Scheduled reminder',${employeeInstanceId},'4.0',${tx.json(original)})`;
+          (id,organization_id,workspace_id,owner_id,title,employee_instance_id,execution_generation)
+          values (${threadId},${f.binding.organizationId},${workspaceId},${f.binding.personId},'Scheduled reminder',${employeeInstanceId},'4.0')`;
+        await tx`update allrice_chat_sessions set d_entry_native_root_claim=${tx.json(original)} where id=${threadId}`;
         await tx`update allrice_chat_sessions set d_entry_native_root=${tx.json({ ...original, nativeSessionId: sessionId })} where id=${threadId}`;
       });
       let binding: PersonVmBinding = f.binding;
@@ -524,9 +525,15 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
           endpoints: [endpoint],
         },
       };
+      const contacted = deferred<void>();
+      let publishedOwner = !retained;
       const startup = {
         catalog: () => profile,
-        runJournalOwners: () => [profile],
+        runJournalOwners() {
+          contacted.resolve();
+          return publishedOwner ? [profile] : [];
+        },
+        hasLocalOwner: () => true,
         installModelAdapter: () => () => {},
         installModelPromptObserver: () => () => {},
       };
@@ -614,7 +621,13 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ sessionId, adapterId, recipient, ...route }),
           });
-        const response = await issue();
+        const opening = issue();
+        if (retained) {
+          await contacted.promise;
+          expect(upstream.requests).toHaveLength(0);
+          publishedOwner = true;
+        }
+        const response = await opening;
         expect({ status: response.status, errors }).toEqual({
           status: 200,
           errors: [],

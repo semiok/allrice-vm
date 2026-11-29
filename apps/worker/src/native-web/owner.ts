@@ -1616,6 +1616,7 @@ export async function openNativeWebOwner(input: {
           delegated?: boolean;
           parentSessionId?: string | null;
           forkedFromNativeSessionId?: string;
+          scheduledMessageIds?: readonly string[];
         },
         assertCurrent: (active: AbortSignal) => Promise<void>,
         caller: AbortSignal,

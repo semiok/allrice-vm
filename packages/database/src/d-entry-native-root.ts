@@ -153,18 +153,19 @@ export async function getDEntryScheduledRootPin(
   nativeSessionId: string,
   signal: AbortSignal,
   sql = getDatabase(),
-): Promise<DEntryHistoryRootPin> {
+): Promise<DEntryHistoryRootPin | null> {
   signal.throwIfAborted();
   const pin = await sql.begin(
     'isolation level repeatable read read only',
     async (tx) => {
       await tx`set local statement_timeout = '2s'`;
-      const [vm] = await tx`
-      select 1 from person_virtual_machines
+      const [vm] = await tx<{ published: boolean }[]>`
+      select (phase='running' and lease_owner is null) as published
+      from person_virtual_machines
       where person_id=${binding.personId} and organization_id=${binding.organizationId}
         and vm_id=${binding.vmId} and instance_id=${binding.instanceId}
-        and lease_epoch=${binding.leaseEpoch} and phase='running'
-        and lease_owner is null and disk_retained and egress_receipt is not null`;
+        and lease_epoch=${binding.leaseEpoch} and phase in ('starting','running')
+        and disk_retained and egress_receipt is not null`;
       if (!vm || !(await readPersonVmWakeRoster(tx, binding, [employee])))
         return deny();
       const rows = await tx<{ id: string; root: unknown }[]>`
@@ -186,7 +187,7 @@ export async function getDEntryScheduledRootPin(
         threadId: rows[0]!.id,
       });
       if (pin.vmId !== binding.vmId) return deny();
-      return pin;
+      return vm.published ? pin : null;
     },
   );
   signal.throwIfAborted();

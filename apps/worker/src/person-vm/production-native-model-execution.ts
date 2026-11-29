@@ -2,6 +2,7 @@ import { createProductionFileMentionContext } from './production-file-mentions.j
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import type { IncomingMessage } from 'node:http';
+import { setTimeout as wait } from 'node:timers/promises';
 import { z } from 'zod';
 import {
   memoryIndexPolicy,
@@ -1379,13 +1380,23 @@ export function createProductionNativeModelExecution(
         binding: PersonVmBinding,
         active: AbortSignal,
       ) {
-        const profiles = host.startup
-          .runJournalOwners()
-          .filter(
-            (profile) =>
-              sameVmBinding(profile.receipt.binding, binding) &&
-              profile.owner.modelAdapterId === wanted.adapterId,
-          );
+        const publication = AbortSignal.any([
+          active,
+          AbortSignal.timeout(20_000),
+        ]);
+        const findProfile = () =>
+          host.startup
+            .runJournalOwners()
+            .filter(
+              (profile) =>
+                sameVmBinding(profile.receipt.binding, binding) &&
+                profile.owner.modelAdapterId === wanted.adapterId,
+            );
+        let profiles = findProfile();
+        while (!profiles.length && host.startup.hasLocalOwner(binding)) {
+          await wait(100, undefined, { signal: publication, ref: false });
+          profiles = findProfile();
+        }
         if (profiles.length !== 1) return reject();
         const profile = profiles[0]!;
         const current = AbortSignal.any([active, profile.revoked]);
@@ -1411,15 +1422,25 @@ export function createProductionNativeModelExecution(
           signal.throwIfAborted();
           return pin;
         };
-        const pin = await readRoot(current);
+        // An overdue native wake can reach egress before the same startup
+        // publishes running and releases the physical lease. Wait only for
+        // that existing generation. Never dispatch under the starting lease.
+        const publishing = AbortSignal.any([publication, profile.revoked]);
+        let pin = await readRoot(publishing);
+        while (!pin) {
+          await wait(100, undefined, { signal: publishing, ref: false });
+          pin = await readRoot(publishing);
+        }
+        const publishedPin = pin;
         const identity = pin.identity;
         if (!identity.threadId) return reject();
         const threadId = identity.threadId;
         const readPin = async (signal: AbortSignal) => {
           const after = await readRoot(signal);
           if (
+            !after ||
             !sameDEntryIdentity(after.identity, identity) ||
-            after.rootOriginDigest !== pin.rootOriginDigest
+            after.rootOriginDigest !== publishedPin.rootOriginDigest
           )
             return reject();
           return after;

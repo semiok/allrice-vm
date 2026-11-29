@@ -281,7 +281,7 @@ export function readScheduledMessage(message) {
   if (typeof text !== 'string' || text.length > 256_000) return null;
   const lines = text.split('\n');
   const payload = 'reminders_json: ';
-  // r1-exempt(external-text): This is the rc.2 schedule runtime's fixed machine framing. Host independently compares the exact bytes using its public renderer and current delivery receipts.
+  // Host compares this machine framing against its native renderer and receipts.
   if (lines.length !== 3 || !lines[2].startsWith(payload)) return null;
   try {
     const batch = JSON.parse(lines[2].slice(payload.length));
@@ -369,6 +369,7 @@ export function readPromptOrigins(
   const inherited = new Map();
   const scheduled = [];
   let delegated = false;
+  let unclassified = false;
   for (let seq = start.seq + 1; seq <= cursor; seq++) {
     const event = events[seq];
     if (event.type === 'turn/end' || event.type === 'turn/start') return null;
@@ -380,7 +381,10 @@ export function readPromptOrigins(
       scheduled.push(delivery);
       continue;
     }
-    if (!nativeOriginInput(event.data.source)) continue;
+    if (!nativeOriginInput(event.data.source)) {
+      unclassified = true;
+      continue;
+    }
     if (isNativeRpcPrompt(event.data.source)) {
       const occurrence = readDirect(event, turn);
       if (!occurrence) return null;
@@ -395,7 +399,7 @@ export function readPromptOrigins(
       collectPrompt(prompts, occurrence);
     }
   }
-  if (scheduled.length && (prompts.size || inherited.size || delegated))
+  if (scheduled.length && (prompts.size || delegated || unclassified))
     return null;
   return {
     turn,
