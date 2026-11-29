@@ -898,6 +898,7 @@ it
     const unary: string[] = [];
     const startupReplies = new Map<string, unknown>();
     let nativeEventOpens = 0;
+    let nativeEventsReady = false;
     const startupMethods = new Set([
       'session/list',
       'dynamicCordisRunner/inventory',
@@ -2112,6 +2113,7 @@ it
     page.on('websocket', (socket) => {
       socketCount++;
       let attachedScope: string | undefined;
+      let nativeEventStreamId: string | undefined;
       let acknowledged = false;
       let joined = false;
       socket.on('close', () => {
@@ -2122,8 +2124,10 @@ it
       socket.on('framesent', ({ payload }) => {
         const frame = JSON.parse(payload.toString());
         if (frame.type === 'open') streams.set(frame.streamId, frame.endpoint);
-        if (frame.type === 'open' && frame.endpoint === '$events')
+        if (frame.type === 'open' && frame.endpoint === '$events') {
           nativeEventOpens++;
+          nativeEventStreamId = frame.streamId;
+        }
         if (frame.type === 'open' && frame.endpoint === 'session/follow') {
           const address = frame.payload.args.request.address;
           followAddresses.set(frame.streamId, {
@@ -2134,6 +2138,13 @@ it
       });
       socket.on('framereceived', ({ payload }) => {
         const frame = JSON.parse(payload.toString());
+        if (
+          frame.type === 'item' &&
+          frame.value.type === 'ready' &&
+          typeof frame.value.clientId === 'string' &&
+          nativeEventStreamId === frame.streamId
+        )
+          nativeEventsReady = true;
         if (frame.type === 'item' && frame.value.type === 'directory-changed')
           directoryNotices.push(frame.value.scopeId);
         if (
@@ -2617,7 +2628,9 @@ it
       const empty = panel.getByText('还没有记忆', { exact: true });
       await empty.waitFor();
       await editor.fill('');
-      await expect.poll(() => nativeEventOpens).toBeGreaterThan(0);
+      // The native Gateway registers this event consumer before sending ready.
+      // An outbound open only shows that the browser asked to subscribe.
+      await expect.poll(() => nativeEventsReady).toBe(true);
       const root = summary('root').sessionId;
       f.host.host.emit('api-session/status', root, true);
       await workbench
