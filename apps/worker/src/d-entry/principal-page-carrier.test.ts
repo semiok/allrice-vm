@@ -170,6 +170,7 @@ it('requires the old scope to retire and rejects recovery with a changed login o
   ) => {
     const socket = f.connect(undefined, token);
     await once(socket, 'open');
+    const joined = once(socket, 'close');
     const next = messages(socket);
     send(socket, {
       type: 'open',
@@ -179,7 +180,7 @@ it('requires the old scope to retire and rejects recovery with a changed login o
         args: { reuseEmployee: true, reconnect: { ...proof, ...changes } },
       },
     });
-    return { socket, next, result: await next() };
+    return { socket, next, joined, result: await next() };
   };
   const pending = await reconnect();
   expect(pending.result).toMatchObject({ type: 'error' });
@@ -198,6 +199,12 @@ it('requires the old scope to retire and rejects recovery with a changed login o
       error: { code: 'gateway/forbidden' },
     },
   );
+  vi.mocked(f.data.resolveAdmissionOwner).mockRejectedValueOnce(
+    Error('temporary admission dependency failure'),
+  );
+  const unavailable = await reconnect();
+  expect(unavailable.result).toMatchObject({ type: 'error' });
+  await unavailable.joined;
   const recovered = await reconnect();
   expect(recovered.result).toMatchObject({
     type: 'item',

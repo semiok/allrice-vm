@@ -164,6 +164,7 @@ it
     'reconnect-background',
     'reconnect-401',
     'reconnect-403',
+    'reconnect-archived',
     'reconnect-document-403',
     'reconnect-document-503',
     'reconnect-foreground-probe',
@@ -1126,6 +1127,17 @@ it
           if (url.pathname === '/api/v1/d-entry/identity') {
             if (
               reconnectDenied &&
+              scenario === 'reconnect-archived' &&
+              url.searchParams.get('access') === 'execute'
+            )
+              return await copy(
+                Response.json(
+                  { error: { code: 'EMPLOYEE_INSTANCE_ARCHIVED' } },
+                  { status: 409 },
+                ),
+              );
+            if (
+              reconnectDenied &&
               scenario === 'reconnect-403' &&
               url.searchParams.get('access') === 'execute'
             )
@@ -1603,7 +1615,13 @@ it
             }),
           })
           .end(encoded ?? html);
-      } catch {
+      } catch (error) {
+        if (reconnect)
+          console.info(
+            'RECONNECT_FIXTURE_RESPONSE',
+            url.pathname,
+            String(error).slice(0, 250),
+          );
         response.writeHead(500).end();
       }
     });
@@ -1809,6 +1827,12 @@ it
       });
       socket.on('framereceived', ({ payload }) => {
         const frame = JSON.parse(payload.toString());
+        if (
+          reconnect &&
+          frame.type === 'error' &&
+          streams.get(frame.streamId) === '$d-entry/page'
+        )
+          errors.push('page:' + frame.error.code + ':' + frame.error.message);
         if (frame.type === 'item' && frame.value.type === 'opened')
           lastScopeId = attachedScope = frame.value.scopeReference.scopeId;
         if (frame.type === 'item' && frame.value.type === 'switched') {
@@ -2111,6 +2135,12 @@ it
     }
     expect(await editor.isEditable()).toBe(true);
     if (reconnect) {
+      const diagnostic = (error: unknown) => {
+        throw Error(
+          JSON.stringify({ scenario, documentLoads, socketCount, errors }),
+          { cause: error },
+        );
+      };
       const app = workbench.locator('#app');
       const oldScope = (await app.getAttribute('data-scope-id'))!;
       const before = { documentLoads, socketCount };
@@ -2155,7 +2185,7 @@ it
         scenario === 'reconnect-document-503' ||
         scenario === 'reconnect-foreground-probe'
       ) {
-        await banner.waitFor({ state: 'detached' });
+        await banner.waitFor({ state: 'detached' }).catch(diagnostic);
         await editor.fill('重连后可编辑', { timeout: 15_000 });
         expect(await app.getAttribute('data-scope-id')).not.toBe(oldScope);
         expect(await app.getAttribute('data-thread-id')).toBe(
@@ -2176,7 +2206,8 @@ it
             name:
               scenario === 'reconnect-401' ? '请重新登录' : '当前请求未获授权',
           })
-          .waitFor();
+          .waitFor()
+          .catch(diagnostic);
         expect(await page.locator('iframe').count()).toBe(0);
         const replacements = scenario === 'reconnect-document-403' ? 1 : 0;
         expect({ documentLoads, socketCount }).toEqual({

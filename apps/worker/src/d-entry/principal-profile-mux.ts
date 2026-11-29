@@ -29,7 +29,7 @@ import {
   D_ENTRY_PAGE_UPLINK_BYTES,
   type DEntryPageInput,
 } from '@allrice/d-entry-principal/types';
-import { DataAccessError } from '@allrice/database';
+import { DataAccessError, EmployeeInstanceError } from '@allrice/database';
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
 import { dEntryBearer, dEntryHttpProblem } from './http.js';
 import { controlTitleTargets, snapshotTitleTarget } from './native-title.js';
@@ -147,6 +147,7 @@ type OwnedPage = {
   resources?: ReturnType<typeof pageStreams>;
   stopSkillChanges?: () => void;
   skillsChanged?: boolean;
+  retired?: boolean;
   withdrawal?: { reason: unknown };
   operation: Promise<void>;
 };
@@ -233,7 +234,12 @@ async function runOwner(
       const cause =
         reason instanceof DEntryPageAuthorityDenied ? reason.reason : reason;
       const status = dEntryHttpProblem(cause).status;
-      if (status === 401 || status === 404)
+      if (
+        status === 401 ||
+        status === 404 ||
+        (cause instanceof EmployeeInstanceError &&
+          cause.code === 'instance_archived')
+      )
         revokedStatus = status === 401 ? 401 : 403;
       stopPages(reason);
       if (!requestedClose) withdrawal.abort();
@@ -299,6 +305,9 @@ async function runOwner(
             return false;
           },
         },
+        () => {
+          generation.retired = true;
+        },
       ),
     };
     return generation;
@@ -316,7 +325,7 @@ async function runOwner(
     endPage(transport, reason);
   }
 
-  async function join(generation: OwnedPage | undefined) {
+  async function join(generation: OwnedPage | undefined, retiring = false) {
     if (!generation) return;
     const [streams, scope] = await Promise.allSettled([
       generation.resources?.close(),
@@ -334,7 +343,8 @@ async function runOwner(
           scope.reason === generation.withdrawal.reason) ||
         (generation.stop.signal.aborted &&
           scope.reason instanceof DEntryPageAuthorityDenied);
-      if (!intentional && !revoked) throw scope.reason;
+      if (!intentional && !revoked && !(retiring && generation.retired))
+        throw scope.reason;
     }
   }
 
@@ -487,11 +497,11 @@ async function runOwner(
     // rejection listener until the generation itself terminates.
   }
 
-  async function joinPages() {
+  async function joinPages(retiring = false) {
     const generations = new Set([transport, current, staged]);
     const results = await Promise.allSettled([
       shared?.close(),
-      ...[...generations].map(join),
+      ...[...generations].map((generation) => join(generation, retiring)),
     ]);
     for (const result of results)
       if (result.status === 'rejected') throw result.reason;
@@ -637,9 +647,9 @@ async function runOwner(
         stopPages(reason);
       } else if (frame.type === 'item' && !requestedClose) {
         if (frame.value === 'ping') {
-          const page = current?.page;
-          if (!page) throw denied();
-          await page.assertCurrent(connected);
+          if (!current?.page) throw denied();
+          // This is only a transport round-trip. All data and writes still
+          // go through the current page's authority checks.
           await send({ type: 'item', streamId: frame.streamId, value: 'pong' });
           continue;
         }
@@ -752,7 +762,7 @@ async function runOwner(
   } finally {
     stopPages(connected.reason);
     const [retired] = await Promise.allSettled([
-      joinPages(),
+      joinPages(true),
       handoff,
       terminal,
     ]);

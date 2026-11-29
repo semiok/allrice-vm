@@ -124,7 +124,6 @@ export function openNativePageCarrier(
       document.hidden ||
       !navigator.onLine ||
       !scopeId ||
-      switching ||
       complete ||
       requested ||
       probeTimer !== undefined ||

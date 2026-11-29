@@ -34,7 +34,11 @@ export async function checkPageReconnect(
 export function pageReconnectDenial(error: unknown) {
   if (error instanceof EmployeeEntryError) {
     if (error.status === 401) return 'sign-in';
-    if ([403, 404].includes(error.status)) return 'forbidden';
+    if (
+      [403, 404].includes(error.status) ||
+      error.reason === 'EMPLOYEE_INSTANCE_ARCHIVED'
+    )
+      return 'forbidden';
   }
   if (
     error &&
@@ -52,7 +56,8 @@ export function reconnectDocumentError(doc: Document) {
     'navigation',
   )[0] as PerformanceNavigationTiming | undefined;
   const status = timing?.responseStatus;
-  if (status && status >= 400) return new EmployeeEntryError(status);
+  if (status && status >= 400 && status !== 409)
+    return new EmployeeEntryError(status);
   if (doc.contentType === 'application/json') {
     try {
       const problem: { error?: { code?: unknown } } = JSON.parse(
@@ -60,12 +65,12 @@ export function reconnectDocumentError(doc: Document) {
       );
       if (problem.error?.code === 'AUTHENTICATION_REQUIRED')
         return new EmployeeEntryError(401);
-      if (
-        ['AUTHORIZATION_DENIED', 'RESOURCE_NOT_FOUND'].includes(
-          String(problem.error?.code),
-        )
-      )
+      if (problem.error?.code === 'EMPLOYEE_INSTANCE_ARCHIVED')
+        return new EmployeeEntryError(409, 'EMPLOYEE_INSTANCE_ARCHIVED');
+      if (problem.error?.code === 'AUTHORIZATION_DENIED')
         return new EmployeeEntryError(403);
+      if (problem.error?.code === 'RESOURCE_NOT_FOUND')
+        return new EmployeeEntryError(404);
     } catch {
       // An unverifiable response is never mounted.
     }

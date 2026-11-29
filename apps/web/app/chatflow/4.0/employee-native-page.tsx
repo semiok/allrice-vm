@@ -347,6 +347,7 @@ function EmployeeNativePane({
     let bindingRef: string | undefined;
     let recovering: AbortController | undefined;
     let retiringRecovery = false;
+    let predecessorJoined = false;
     let reconnectMount: ReturnType<typeof pendingPageResult<void>> | undefined;
     let releaseHeld: (() => void) | undefined;
     let unregisterArchive: (() => void) | undefined;
@@ -445,7 +446,9 @@ function EmployeeNativePane({
             await carrier.ready.catch(() => {});
           lifetime.abort();
           const [remote] = await Promise.all([close(), setting]);
-          return remote !== 'unknown';
+          return (
+            remote !== 'unknown' && (!retiringRecovery || predecessorJoined)
+          );
         }
         send(pageRevoked);
         // A request stalled before its first HTML never installed a local
@@ -506,6 +509,7 @@ function EmployeeNativePane({
       navigating = true;
       resumable = retainTicket;
       const authorityLost = status === 'sign-in' || status === 'forbidden';
+      if (authorityLost) setSettled(true);
       window.clearTimeout(timer);
       setStatus(status);
       void Promise.all([retire(!authorityLost), join]).then(([closed]) => {
@@ -1464,6 +1468,7 @@ function EmployeeNativePane({
       const heldScopeId = proof.scopeId;
       const recovery = new AbortController();
       recovering = recovery;
+      predecessorJoined = false;
       editorMounted = false;
       mounted = false;
       remoteRevoked = true;
@@ -1513,6 +1518,7 @@ function EmployeeNativePane({
         let ready = false;
         try {
           const opened = await candidate.ready;
+          predecessorJoined = true;
           signal.throwIfAborted();
           if (opened.bindingRef !== proof.bindingRef)
             throw new EmployeeEntryError(403);
@@ -1531,6 +1537,17 @@ function EmployeeNativePane({
         } catch (error) {
           // Browsers expose an HTTP upgrade rejection as an opaque socket
           // failure. Recheck current auth before treating it as repairable.
+          if (
+            error instanceof EmployeeEntryError &&
+            error.status === 404 &&
+            !signal.aborted
+          ) {
+            // The document can return 404 when a second network loss fenced
+            // this candidate scope. Only an independent execute read can
+            // distinguish that from a lost thread or employee.
+            await checkPageReconnect(proof, selection, signal);
+            throw new EmployeeEntryError(503);
+          }
           if (!candidate.dispatched && !signal.aborted)
             await checkPageReconnect(proof, selection, signal);
           throw error;

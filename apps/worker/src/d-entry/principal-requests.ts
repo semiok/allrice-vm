@@ -351,6 +351,7 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
       bindingRef: string;
       priorScopeIsActive(): boolean;
     },
+    onRetired?: () => void,
   ) {
     if (!borrowable && (previous || input.selection.threadId)) throw denied();
     // The explicit editor open may bind a new root on an existing Host.
@@ -412,6 +413,7 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
       ),
     );
     let failure: { error: unknown } | undefined;
+    let admissionSettled = true;
     try {
       const active = AbortSignal.any([signal, authority.revoked]);
       const current = await timing.run('host-owner-and-roster', () =>
@@ -509,11 +511,15 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
       )
         throw denied();
       const finishAdmission = timing.begin('admission-activation');
+      admissionSettled = false;
       await runDEntryAdmittedActivity(
         {
           ports: data.admission,
           signal: current.signal,
-          mapSettledFailure: pageAuthorityFailure,
+          mapSettledFailure(error) {
+            admissionSettled = true;
+            return pageAuthorityFailure(error);
+          },
           owner: {
             ...owner,
             async assertCurrent(caller) {
@@ -1019,6 +1025,7 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
           };
         },
       );
+      admissionSettled = true;
     } catch (error) {
       failure = { error };
     }
@@ -1032,6 +1039,7 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
         { cause: cleanupError },
       );
     }
+    if (admissionSettled) onRetired?.();
     if (failure) throw failure.error;
   }
 
