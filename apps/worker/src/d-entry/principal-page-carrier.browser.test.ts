@@ -56,14 +56,37 @@ function walletInterference(
   denied: boolean,
   ownedError: boolean,
   writeDenied = false,
+  dropsPorts = false,
+  rejectsClone = false,
 ) {
   return String.raw`(() => {
     if ((window !== parent) !== ${child}) return;
+    if (${dropsPorts}) {
+      const native = window.postMessage;
+      window.postMessage = function (message, target) {
+        return native.call(this, message, typeof target === 'object' ? target.targetOrigin : target);
+      };
+      if (!${child}) window.addEventListener('message', (event) => {
+        if (event.data?.type !== 'allrice:d-entry:mux-attach') return;
+        const peer = document.querySelector('iframe')?.contentWindow;
+        document.documentElement.dataset.walletAttach = [
+          event.isTrusted, event.source === peer, event.ports.length,
+        ].join(':');
+      }, { capture: true });
+    }
+    if (${rejectsClone}) {
+      const clone = window.structuredClone;
+      window.structuredClone = function (value, options) {
+        if (options?.transfer?.length)
+          throw new DOMException('Synthetic port transfer rejected', 'DataCloneError');
+        return clone.call(this, value, options);
+      };
+    }
     if (${denied}) {
       const blocked = () => {
         throw new DOMException('Access to storage is not allowed from this context', 'SecurityError');
       };
-      for (const name of ['localStorage', 'caches', 'indexedDB'])
+      for (const name of ['localStorage', 'sessionStorage', 'caches', 'indexedDB'])
         Object.defineProperty(window, name, { get: blocked });
       Object.defineProperty(Storage.prototype, 'getItem', { value: blocked });
     }
@@ -155,6 +178,45 @@ function walletInterference(
   })();`;
 }
 
+// Model asynchronous iframe-only injection between socket allocation and the
+// queued open acknowledgement. The wrapper forwards native construction but
+// does not copy the static readyState values.
+const iframeSocketInterference = String.raw`<script>(() => {
+  const Socket = window.WebSocket;
+  const Channel = window.MessageChannel;
+  window.MessageChannel = function () {
+    const channel = new Channel();
+    channel.port1.addEventListener('message', ({ data }) => {
+      if (data?.type !== 'open') return;
+      window.WebSocket = function (...args) { return new Socket(...args); };
+      document.documentElement.dataset.testMuxOpen = 'yes';
+    });
+    return channel;
+  };
+})();</script>`;
+
+// Hold notices from the real iframe before the application listener handles
+// them. Leave invalid coordinates unblocked so the actual listener sees them.
+const holdFirstMuxAttach = String.raw`(() => {
+  if (window !== parent) return;
+  window.addEventListener('message', (event) => {
+    const offer = event.data;
+    if (offer?.type !== 'allrice:d-entry:mux-attach') return;
+    const node = document.querySelector('iframe[data-page-mux]');
+    const app = node?.contentDocument?.getElementById('app');
+    if (
+      event.source === node?.contentWindow &&
+      offer.scopeId === app?.dataset.scopeId &&
+      offer.resourceScopeId === app?.dataset.scopeId &&
+      offer.bindingRef === app?.dataset.bindingRef
+    ) {
+      window.__firstMuxOffer = offer;
+      window.__muxOfferAttempts = (window.__muxOfferAttempts ?? 0) + 1;
+      if (!window.__acceptMuxOffer) event.stopImmediatePropagation();
+    }
+  }, true);
+})();`;
+
 const browserExecutable =
   process.env.ALLRICE_BROWSER_EXECUTABLE ??
   process.env.ALLRICE_MANAGED_BROWSER_EXECUTABLE;
@@ -193,6 +255,12 @@ it
     'wallet-storage',
     'wallet-write',
     'wallet-messages',
+    'wallet-port-transfer',
+    'wallet-attach-retry',
+    'wallet-switch',
+    'iframe-socket-wrapper',
+    'wallet-port-clone-failure',
+    'wallet-skills-refresh',
     'wallet-owned-error',
     ...(process.platform === 'darwin'
       ? (['native-create-linux'] as const)
@@ -212,8 +280,12 @@ it
     const stall = scenario === 'stall';
     const automation = scenario.startsWith('native-automations');
     const oneEmployee = scenario === 'native-automations-single';
+    const wrappedSwitch = scenario === 'wallet-switch';
     const switching =
-      scenario === 'switch' || scenario === 'baseline' || automation;
+      scenario === 'switch' ||
+      scenario === 'baseline' ||
+      automation ||
+      wrappedSwitch;
     const outerCreate = scenario === 'outer-create';
     const sidebarCreate = scenario === 'sidebar-create-after-switch';
     const nativeCreate =
@@ -224,7 +296,17 @@ it
       (nativeCreate && !outerCreate && process.platform !== 'darwin');
     const holdOldOpening = scenario === 'native-create' && !createAfterSwitch;
     const wallet = scenario.startsWith('wallet-');
-    const skillsRefresh = scenario === 'skills-refresh';
+    const losesFirstAttach = scenario === 'wallet-attach-retry';
+    const wrapsChildSocket = scenario === 'iframe-socket-wrapper';
+    const rejectsClone = scenario === 'wallet-port-clone-failure';
+    const dropsPorts =
+      scenario === 'wallet-port-transfer' ||
+      losesFirstAttach ||
+      wrappedSwitch ||
+      scenario === 'wallet-skills-refresh' ||
+      rejectsClone;
+    const skillsRefresh =
+      scenario === 'skills-refresh' || scenario === 'wallet-skills-refresh';
     const memoryRefresh = scenario === 'memory-refresh';
     const automationsReturn = scenario === 'automations-return';
     const parkedLoginChange = scenario === 'cross-retain-reconnect-login';
@@ -248,6 +330,7 @@ it
       nativeCreate ||
       usePublicFiles ||
       wallet ||
+      wrapsChildSocket ||
       skillsRefresh ||
       reconnect ||
       automationsReturn ||
@@ -1889,7 +1972,8 @@ it
         const bootJson = JSON.stringify(published).replaceAll('<', '\\u003c');
         const lifecycle = `<script data-scope-id="${scopeId}" data-public-startup-bundles='${JSON.stringify(earlyUrls)}'>${initialDocumentLifecycle}</script>`;
         const html = `<!doctype html>
-          ${wallet ? '<script>' + walletInterference(true, scenario === 'wallet-storage', scenario === 'wallet-owned-error', scenario === 'wallet-write') + '</script>' : ''}
+          ${wrapsChildSocket ? iframeSocketInterference : ''}
+          ${wallet ? '<script>' + walletInterference(true, scenario === 'wallet-storage' || scenario === 'wallet-port-transfer' || losesFirstAttach, scenario === 'wallet-owned-error', scenario === 'wallet-write', dropsPorts) + '</script>' : ''}
           ${refreshBenchmark ? lifecycle : ''}
           ${usePublicFiles ? managedPreloads : ''}
           ${usePublicFiles ? nativeStyles : ''}
@@ -1998,9 +2082,18 @@ it
         );
       });
     }
+    if (losesFirstAttach)
+      await page.addInitScript({ content: holdFirstMuxAttach });
     if (wallet)
       await page.addInitScript({
-        content: walletInterference(false, false, false),
+        content: walletInterference(
+          false,
+          losesFirstAttach,
+          false,
+          false,
+          dropsPorts,
+          rejectsClone,
+        ),
       });
     if (bench === 'overlap') {
       const href = f.origin + applicationPath;
@@ -2235,6 +2328,128 @@ it
     const editor = workbench.locator(
       '[role="textbox"][data-composer-input][contenteditable="true"]',
     );
+    if (losesFirstAttach) {
+      const getAttempts = () =>
+        page.evaluate(() =>
+          Number(Reflect.get(window, '__muxOfferAttempts') ?? 0),
+        );
+      await expect.poll(getAttempts).toBeGreaterThanOrEqual(2);
+      expect(lastScopeId).toBeDefined();
+      expect(nativeEventOpens).toBe(0);
+      const offer = await page.evaluate(
+        () => Reflect.get(window, '__firstMuxOffer') as Record<string, unknown>,
+      );
+      expect(offer.portId).toEqual(expect.any(String));
+      // Exercise wrong scope, resource generation, binding and offered token
+      // from the exact owned WindowProxy before the good retry is released.
+      await workbench.locator('html').evaluate((_, offer) => {
+        for (const changed of [
+          { scopeId: 'older-document' },
+          { bindingRef: 'older-binding' },
+          { resourceScopeId: 'older-thread' },
+          { portId: 'older-port' },
+        ])
+          Reflect.apply(window.postMessage, parent, [
+            { ...offer, ...changed },
+            location.origin,
+          ]);
+      }, offer);
+      const foreignOffers = await page.evaluate(async (offer) => {
+        const offered = new Set<string>();
+        const entries = ['same-origin-sibling', 'opaque-origin-sibling'];
+        let resolve!: (value: string[]) => void;
+        const done = new Promise<string[]>((finish) => {
+          resolve = finish;
+        });
+        const receive = (event: MessageEvent) => {
+          if (!entries.includes(event.data?.probe)) return;
+          offered.add(
+            event.origin === location.origin ? 'same-origin' : 'opaque-origin',
+          );
+          if (offered.size === entries.length) resolve([...offered].sort());
+        };
+        window.addEventListener('message', receive);
+        const frames = entries.map((probe) => {
+          const node = document.createElement('iframe');
+          node.hidden = true;
+          if (probe.startsWith('opaque')) node.sandbox.add('allow-scripts');
+          const payload = JSON.stringify({ ...offer, probe }).replaceAll(
+            '<',
+            '\\u003c',
+          );
+          node.srcdoc =
+            '<script>Reflect.apply(window.postMessage,parent,[' +
+            payload +
+            ', ' +
+            JSON.stringify(location.origin) +
+            '])<' +
+            '/script>';
+          document.body.appendChild(node);
+          return node;
+        });
+        try {
+          return await done;
+        } finally {
+          window.removeEventListener('message', receive);
+          for (const node of frames) node.remove();
+        }
+      }, offer);
+      expect(foreignOffers).toEqual(['opaque-origin', 'same-origin']);
+      expect(nativeEventOpens).toBe(0);
+      await page.evaluate(() => Reflect.set(window, '__acceptMuxOffer', true));
+      await expect.poll(() => nativeEventOpens).toBe(1);
+      const attempts = await getAttempts();
+      expect(attempts).toBeGreaterThanOrEqual(3);
+      await editor.waitFor();
+      await workbench.locator('html').evaluate((_, offer) => {
+        Reflect.apply(window.postMessage, parent, [offer, location.origin]);
+      }, offer);
+      await expect.poll(getAttempts).toBe(attempts + 1);
+      expect(nativeEventOpens).toBe(1);
+      expect(socketCount).toBe(1);
+    }
+    if (wrapsChildSocket) {
+      await page
+        .locator('iframe')
+        .waitFor({ state: 'attached', timeout: 15_000 });
+      expect(
+        await page.evaluate(() => {
+          const original = Function.prototype.toString;
+          return {
+            intrinsics: [window.postMessage, MessageChannel, WebSocket].map(
+              (fn) => original.call(fn).includes('[native code]'),
+            ),
+            iframes: document.querySelectorAll('iframe').length,
+          };
+        }),
+      ).toEqual({ intrinsics: [true, true, true], iframes: 1 });
+      await workbench.locator('html[data-test-mux-open=yes]').waitFor();
+      expect(
+        await workbench
+          .locator('html')
+          .evaluate(() =>
+            [WebSocket.CONNECTING, WebSocket.OPEN, WebSocket.CLOSED].map(
+              (value) => typeof value,
+            ),
+          ),
+      ).toEqual(['undefined', 'undefined', 'undefined']);
+      await expect.poll(() => Boolean(lastScopeId)).toBe(true);
+    }
+    if (rejectsClone) {
+      await page
+        .getByRole('heading', { name: '暂时打不开工作台' })
+        .waitFor({ timeout: 12_000 });
+      expect(lastScopeId).toBeDefined();
+      await expect.poll(() => joinedScopes.has(lastScopeId!)).toBe(true);
+      await expect.poll(() => page.locator('iframe').count()).toBe(0);
+      expect(
+        await page.locator('html').getAttribute('data-wallet-attach'),
+      ).toBe('true:true:0');
+      expect(nativeEventOpens).toBe(0);
+      expect(errors).not.toContain('Synthetic port transfer rejected');
+      await context.close();
+      return;
+    }
     if (scenario === 'wallet-owned-error') {
       try {
         await page.getByRole('alert').waitFor({ timeout: 12_000 });
@@ -2470,6 +2685,17 @@ it
           streamEndpoints: [...streams.values()],
           firstItems,
           workspaceBaselines,
+          carrierOpened: Boolean(lastScopeId),
+          ...(wrapsChildSocket && {
+            iframePortOpened: await workbench
+              .locator('html')
+              .getAttribute('data-test-mux-open'),
+          }),
+          ...(dropsPorts && {
+            attach: await page
+              .locator('html')
+              .getAttribute('data-wallet-attach'),
+          }),
           startupReplies: Object.fromEntries(startupReplies),
           errors,
           text: (
@@ -2694,6 +2920,12 @@ it
       await context.close();
       return;
     }
+    if (wrapsChildSocket) {
+      expect(nativeEventOpens).toBe(1);
+      expect(socketCount).toBe(1);
+      await context.close();
+      return;
+    }
     if (reopening || scenario === 'native-title') {
       const row = workbench.locator(
         `[data-row-key="session:${f.selection.threadId}"]`,
@@ -2833,6 +3065,24 @@ it
       return;
     }
     if (wallet) {
+      if (dropsPorts) {
+        const root = page.locator('html');
+        await expect
+          .poll(async () => root.getAttribute('data-wallet-attach'), {
+            timeout: 15_000,
+          })
+          .not.toBeNull();
+        expect(
+          await root.getAttribute('data-wallet-attach'),
+          JSON.stringify({
+            carrierOpened: Boolean(lastScopeId),
+            nativeEventOpens,
+            errors,
+          }),
+        ).toBe('true:true:0');
+        expect(nativeEventOpens).toBe(1);
+        expect(socketCount).toBe(1);
+      }
       expect(await editor.innerText()).toContain('未发送的原生草稿');
       await expect.poll(() => page.locator('iframe').isVisible()).toBe(true);
       expect(
@@ -2857,6 +3107,27 @@ it
       await expect
         .poll(() => errors.includes('404 /wallet-extension-chunk.js'))
         .toBe(true);
+      if (wrappedSwitch) {
+        const id = 'root-' + otherThread;
+        const row = workbench.locator(
+          '[data-row-key="session:' + otherThread + '"]',
+        );
+        await row.press('Enter');
+        await page.waitForURL(
+          (url) => url.searchParams.get('threadId') === otherThread,
+        );
+        await workbench
+          .locator(
+            '[data-conversation-session="' +
+              id +
+              '"] [data-composer-input][contenteditable="true"]',
+          )
+          .waitFor();
+        expect(await row.getAttribute('aria-selected')).toBe('true');
+        expect(nativeEventOpens).toBe(1);
+        expect(socketCount).toBe(1);
+        expect(documentLoads).toBe(1);
+      }
       if (scenario === 'wallet-write') {
         const persisted = await workbench
           .locator('#app')

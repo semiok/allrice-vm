@@ -70,7 +70,7 @@ it('hands off each download once and waits for an in-flight response to settle b
     setTimeout,
     location: { origin: 'https://allrice.test' },
     parent: { postMessage },
-    window: { addEventListener() {}, removeEventListener() {} },
+    window: { postMessage, addEventListener() {}, removeEventListener() {} },
     __ALLRICE_EMPLOYEE_DOCUMENT__: undefined as
       | undefined
       | {
@@ -120,6 +120,7 @@ it('requires the browser load event to confirm an unclaimed document after revoc
     parent,
     location: { origin },
     window: {
+      postMessage: parent.postMessage,
       stop,
       addEventListener(type: string, listener: (event: unknown) => void) {
         listeners.set(type, listener);

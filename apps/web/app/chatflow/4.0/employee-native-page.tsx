@@ -37,8 +37,10 @@ import {
   pageRevoked,
   pageStartupFailed,
   readPageMessage,
+  sendPageMessage,
   type ActiveSessionArchiveHost,
 } from '../../../lib/d-entry/page-messages';
+import { takePageMuxPort } from '../../../lib/d-entry/page-mux-handoff';
 import {
   cancelEmployeeCapacityWait,
   EmployeeEntryError,
@@ -394,12 +396,12 @@ function EmployeeNativePane({
     setFailed(false);
     setStatus('warming');
     setSettled(false);
+    function sendToFrame(data: object) {
+      const peer = frame.current?.contentWindow;
+      if (peer) sendPageMessage(peer, data);
+    }
     const send = (type: string, state?: 'closed' | 'unknown') => {
-      if (scopeId)
-        frame.current?.contentWindow?.postMessage(
-          { type, scopeId, state },
-          location.origin,
-        );
+      if (scopeId) sendToFrame({ type, scopeId, state });
     };
     function close() {
       return carrier?.close().then(
@@ -986,10 +988,11 @@ function EmployeeNativePane({
     function cancelSwitch(target: ThreadHandoff) {
       switching = undefined;
       window.clearTimeout(switchTimer);
-      frame.current?.contentWindow?.postMessage(
-        { type: pageThreadSwitchCancel, scopeId, requestId: target.requestId },
-        location.origin,
-      );
+      sendToFrame({
+        type: pageThreadSwitchCancel,
+        scopeId,
+        requestId: target.requestId,
+      });
     }
     function submitSwitch(target: ThreadHandoff) {
       if (!carrier) return;
@@ -1062,10 +1065,11 @@ function EmployeeNativePane({
         cancelSwitch(target);
         if (target.restored) restoreUnavailable();
       }, liveSwitchWaitMs);
-      frame.current?.contentWindow?.postMessage(
-        { type: pageThreadSwitchPrepare, scopeId, requestId: target.requestId },
-        location.origin,
-      );
+      sendToFrame({
+        type: pageThreadSwitchPrepare,
+        scopeId,
+        requestId: target.requestId,
+      });
       return true;
     }
     const receive = (event: MessageEvent) => {
@@ -1103,13 +1107,49 @@ function EmployeeNativePane({
         if (data.type === pageDirectoryLoginChanged)
           void owner.confirmLogin().catch(() => {});
       }
-      if (
-        data.type === pageMuxAttach &&
-        event.ports.length === 1 &&
-        (data.resourceScopeId === undefined ||
-          typeof data.resourceScopeId === 'string')
-      )
-        carrier?.attachMux(event.ports[0]!, data.resourceScopeId ?? scopeId);
+      if (data.type === pageMuxAttach) {
+        const { resourceScopeId: requestedScope, portId } = data;
+        if (
+          !carrier ||
+          !scopeId ||
+          !bindingRef ||
+          data.bindingRef !== bindingRef ||
+          typeof requestedScope !== 'string' ||
+          typeof portId !== 'string' ||
+          event.ports.length !== 0 ||
+          !mounted ||
+          detached ||
+          navigating ||
+          remoteRevoked
+        )
+          return;
+        try {
+          const current = frame.current?.contentDocument;
+          if (
+            !current ||
+            !matchesDocument(current.URL) ||
+            current.getElementById('app')?.dataset.bindingRef !== bindingRef
+          )
+            return;
+          const address = {
+            scopeId,
+            resourceScopeId: requestedScope,
+            bindingRef,
+          };
+          carrier.attachMux(
+            () => takePageMuxPort(current, portId, address),
+            requestedScope,
+          );
+        } catch (error) {
+          if (recovering && !retiringRecovery) reconnectMount?.reject(error);
+          else if (prepare) finish('failed');
+          else {
+            setFailed(true);
+            void close();
+          }
+        }
+        return;
+      }
       if (data.type === pageSwitchReady) switchReady = true;
       if (
         data.type === pageThreadSwitchPrepared &&
@@ -1519,18 +1559,12 @@ function EmployeeNativePane({
       setReconnectStatus('trying');
       scopeId = resourceScopeId = undefined;
       releaseHeld = () => {
-        oldWindow.postMessage(
-          { type: pageRevoked, scopeId: heldScopeId },
-          location.origin,
-        );
-        oldWindow.postMessage(
-          {
-            type: pageCompletion,
-            scopeId: heldScopeId,
-            state: 'unknown',
-          },
-          location.origin,
-        );
+        sendPageMessage(oldWindow, { type: pageRevoked, scopeId: heldScopeId });
+        sendPageMessage(oldWindow, {
+          type: pageCompletion,
+          scopeId: heldScopeId,
+          state: 'unknown',
+        });
       };
 
       async function attempt(signal: AbortSignal) {
@@ -1765,14 +1799,11 @@ function EmployeeNativePane({
                 refreshedScopeId !== switching?.scopeId)
             )
               return;
-            frame.current?.contentWindow?.postMessage(
-              {
-                type: pageSkillsRefreshed,
-                scopeId,
-                resourceScopeId: refreshedScopeId,
-              },
-              location.origin,
-            );
+            sendToFrame({
+              type: pageSkillsRefreshed,
+              scopeId,
+              resourceScopeId: refreshedScopeId,
+            });
           },
         },
       );
@@ -1958,6 +1989,7 @@ function EmployeeNativePane({
           ref={url === heldSource ? undefined : frame}
           title="员工工作区"
           data-page-mux="v1"
+          data-page-mux-offer=""
           src={url}
           inert={url === heldSource}
           onLoad={(event) => {

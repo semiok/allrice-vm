@@ -454,7 +454,10 @@ export function openNativePageCarrier(
         });
       return result.promise;
     },
-    attachMux(port: MessagePort, requestedScope = scopeId) {
+    attachMux(
+      endpoint: MessagePort | (() => MessagePort | undefined),
+      requestedScope = scopeId,
+    ) {
       if (
         !scopeId ||
         scopeId !== requestedScope ||
@@ -464,10 +467,15 @@ export function openNativePageCarrier(
         complete ||
         socket.readyState !== WebSocket.OPEN
       ) {
-        port.postMessage({ type: 'close' });
-        port.close();
+        if (typeof endpoint !== 'function') {
+          endpoint.postMessage({ type: 'close' });
+          endpoint.close();
+        }
         return;
       }
+      // Leave the offer in its original document until the carrier can own it.
+      const port = typeof endpoint === 'function' ? endpoint() : endpoint;
+      if (!port) return;
       nativeMux = port;
       port.onmessage = (event) => {
         if (nativeMux !== port || requested || complete) return;
