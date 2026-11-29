@@ -328,12 +328,20 @@ suite('4.0 archive while viewing a session', () => {
               document.documentElement.dataset.fixtureLocalClosed = 'yes';
           });
           new MutationObserver(() => {
-            if (document.body?.textContent?.includes('暂时打不开工作台'))
+            const visibleFailure = [...document.querySelectorAll('h1')].some(
+              (heading) =>
+                heading.textContent === '暂时打不开工作台' &&
+                heading.getClientRects().length > 0 &&
+                getComputedStyle(heading).visibility === 'visible',
+            );
+            if (visibleFailure)
               document.documentElement.dataset.fixtureWorkbenchFailed = 'yes';
           }).observe(document, {
             subtree: true,
             childList: true,
             characterData: true,
+            attributes: true,
+            attributeFilter: ['class', 'style', 'hidden'],
           });
         }, pageCompletion);
         const patchFailures: string[] = [];
