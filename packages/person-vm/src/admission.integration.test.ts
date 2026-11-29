@@ -256,6 +256,31 @@ suite(
       expect(prepare).not.toHaveBeenCalled();
     });
 
+    it('rejects idle roster preparation when fresh activity lands before activation', async () => {
+      const f = await setup();
+      const idleBefore = f.now().getTime() - 1_000;
+      const stale = new Date(idleBefore - 1_000);
+      await db`update person_virtual_machines set last_activity_at=${stale}
+        where person_id=${f.binding.personId}`;
+      let checks = 0;
+      const prepare = vi.fn(async () => {});
+      await expect(
+        f.host.withActivityRosterEntry(
+          f.binding,
+          async () => {
+            if (++checks === 2)
+              await db`update person_virtual_machines set last_activity_at=${f.now()}
+                where person_id=${f.binding.personId}`;
+          },
+          prepare,
+          signal(),
+          idleBefore,
+        ),
+      ).rejects.toMatchObject({ code: 'VM_ACTIVE' });
+      expect(checks).toBe(2);
+      expect(prepare).not.toHaveBeenCalled();
+    });
+
     it('bounds roster SQL lock waits and recovers only the joined permit', async () => {
       const f = await setup();
       const check = async (active: AbortSignal) => active.throwIfAborted();
@@ -719,13 +744,20 @@ suite(
           completed: false,
         });
         rejectDetach = false;
+        const preflight = vi.fn(async () => {
+          throw new Error(
+            'joined stops must recover before roster preparation',
+          );
+        });
         await vm.stopRunningForUpgrade(
           h.binding,
           randomUUID(),
           signal(),
           authorize,
           prepare,
+          preflight,
         );
+        expect(preflight).not.toHaveBeenCalled();
         expect(h.log.filter((entry) => entry === 'native:stop')).toHaveLength(
           1,
         );

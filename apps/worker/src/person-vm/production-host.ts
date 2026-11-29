@@ -1488,6 +1488,7 @@ export function createProductionPersonVmHost(input: {
               active,
             ),
           signal,
+          idleBefore,
         );
       }
 
@@ -1771,48 +1772,6 @@ export function createProductionPersonVmHost(input: {
               };
               const drain = async () => {
                 const startup = requireStartup();
-                if (startup.isLiveSlottedBinding(binding)) {
-                  const roster = await readActivityRoster(binding, deadline);
-                  if (!startup.activityRosterFits(binding, roster))
-                    throw new PersonVmError('RUNTIME_NOT_READY');
-                  if (
-                    !startup.activityRosterIsCurrent(binding, roster, deadline)
-                  )
-                    await admission.withActivityRosterEntry(
-                      binding,
-                      authorize,
-                      (active) =>
-                        startup.completeActivityRoster(
-                          binding,
-                          activityRosterAuthority(
-                            binding,
-                            async (tx, checking) => {
-                              await requireCurrentPlatformAdmin(context, tx);
-                              checking.throwIfAborted();
-                            },
-                          ),
-                          authorize,
-                          active,
-                        ),
-                      deadline,
-                    );
-                  // Once we have started a native owner for inspection, do
-                  // not claim the physical lease while it needs the gateway.
-                  // The ordinary stop still rechecks native and SQL facts.
-                  if (startup.openedActivityOwnerForStop(binding)) {
-                    const sample = await bound?.nativeActivity?.observe(
-                      binding,
-                      deadline,
-                      'inspection',
-                    );
-                    if (
-                      sample?.activity.state !== 'known' ||
-                      sample.coverage.state === 'unknown' ||
-                      sample.activeScheduleDeliveries !== 0
-                    )
-                      throw new PersonVmError('ACTIVITY_UNKNOWN');
-                  }
-                }
                 return vm.stopRunningForUpgrade(
                   binding,
                   randomUUID(),
@@ -1864,6 +1823,63 @@ export function createProductionPersonVmHost(input: {
                           },
                         ),
                     };
+                  },
+                  async (preparing) => {
+                    if (
+                      row.phase === 'running' &&
+                      startup.isLiveSlottedBinding(binding)
+                    ) {
+                      const roster = await readActivityRoster(
+                        binding,
+                        preparing,
+                      );
+                      if (!startup.activityRosterFits(binding, roster))
+                        throw new PersonVmError('RUNTIME_NOT_READY');
+                      if (
+                        !startup.activityRosterIsCurrent(
+                          binding,
+                          roster,
+                          preparing,
+                        )
+                      )
+                        await admission.withActivityRosterEntry(
+                          binding,
+                          authorize,
+                          (active) =>
+                            startup.completeActivityRoster(
+                              binding,
+                              activityRosterAuthority(
+                                binding,
+                                async (tx, checking) => {
+                                  await requireCurrentPlatformAdmin(
+                                    context,
+                                    tx,
+                                  );
+                                  checking.throwIfAborted();
+                                },
+                              ),
+                              authorize,
+                              active,
+                            ),
+                          preparing,
+                        );
+                      // Once we have started a native owner for inspection, do
+                      // not claim the physical lease while it needs the gateway.
+                      // The ordinary stop still rechecks native and SQL facts.
+                      if (startup.openedActivityOwnerForStop(binding)) {
+                        const sample = await bound?.nativeActivity?.observe(
+                          binding,
+                          preparing,
+                          'inspection',
+                        );
+                        if (
+                          sample?.activity.state !== 'known' ||
+                          sample.coverage.state === 'unknown' ||
+                          sample.activeScheduleDeliveries !== 0
+                        )
+                          throw new PersonVmError('ACTIVITY_UNKNOWN');
+                      }
+                    }
                   },
                 );
               };

@@ -60,6 +60,7 @@ type OwnedPermit = {
   joined: boolean;
   unsafe?: 'entry-guest-launch' | 'unknown';
   entryLaunchListenerJoined?: true;
+  rosterIdleBefore?: number;
   detach(): void;
 };
 const ROSTER_PREPARATION = 'native-roster-preparation';
@@ -620,6 +621,7 @@ export class PersonVmAdmissionHost
     authorize: (signal: AbortSignal) => Promise<void>,
     prepare: (signal: AbortSignal) => Promise<void>,
     signal: AbortSignal,
+    idleBefore?: number,
   ) {
     const personId = binding.personId;
     await authorize(signal);
@@ -631,6 +633,7 @@ export class PersonVmAdmissionHost
       (_binding, active) => authorize(active),
       (permitId, owner) =>
         this.retainJoinedPermitRelease(personId, permitId, 'entry', owner),
+      idleBefore,
     );
     let outcome: { error: unknown } | undefined;
     try {
@@ -760,6 +763,7 @@ export class PersonVmAdmissionHost
     signal: AbortSignal,
     authorize: OwnedPermit['authorize'],
     retainUnknown?: (permitId: string, owner: string) => void,
+    rosterIdleBefore?: number,
   ) {
     const owner = randomUUID(),
       permitId = randomUUID();
@@ -781,7 +785,7 @@ export class PersonVmAdmissionHost
         async (tx) => {
           this.check(tx, binding);
           if (preparingRoster) {
-            this.assertRosterPreparationOpen(tx);
+            this.assertRosterPreparationOpen(tx, rosterIdleBefore);
             const [busy] =
               await tx.sql`select 1 from person_vm_admission_permits
               where person_id=${binding.personId} and disposition<>'deferred' limit 1`;
@@ -845,16 +849,25 @@ export class PersonVmAdmissionHost
       closing: false,
       activated: false,
       joined: false,
+      rosterIdleBefore,
       detach: () => signal.removeEventListener('abort', cancel),
     });
     return permit;
   }
-  private assertRosterPreparationOpen(tx: AdmissionTransaction) {
+  private assertRosterPreparationOpen(
+    tx: AdmissionTransaction,
+    idleBefore?: number,
+  ) {
     if (tx.row.phase !== 'running')
       throw new PersonVmError('RUNTIME_NOT_READY');
     if (tx.row.lease_owner || (tx.state.round && !released(tx.state.round)))
       throw new PersonVmError('LEASE_CONFLICT');
     if (!Array.isArray(tx.row.holds) || tx.row.holds.length)
+      throw new PersonVmError('VM_ACTIVE');
+    if (
+      idleBefore !== undefined &&
+      !(new Date(tx.row.last_activity_at).getTime() <= idleBefore)
+    )
       throw new PersonVmError('VM_ACTIVE');
   }
 
@@ -928,7 +941,8 @@ export class PersonVmAdmissionHost
             this.check(tx, permit.binding);
             if (tx.state.sourceId !== owned.source)
               throw new PersonVmError('LEASE_LOST');
-            if (preparingRoster) this.assertRosterPreparationOpen(tx);
+            if (preparingRoster)
+              this.assertRosterPreparationOpen(tx, owned.rosterIdleBefore);
             const [record] =
               await tx.sql`select * from person_vm_admission_permits where permit_id=${permit.permitId} and owner_ref=${owned.owner} for update`;
             if (!record || record.disposition === 'deferred')

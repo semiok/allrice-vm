@@ -2931,6 +2931,7 @@ export class PersonVmService
     signal: AbortSignal,
     assertAuthority: PersonVmPrewarmFence['assertAuthority'],
     prepareWake: PrepareUpgradeWake,
+    preflight?: (signal: AbortSignal) => Promise<void>,
   ) {
     if (!this.workerDrain) throw new PersonVmError('AUTHORIZATION_DENIED');
     if (
@@ -2938,6 +2939,7 @@ export class PersonVmService
       (await this.recoverIdleStop(binding, assertAuthority, signal))
     )
       return;
+    await preflight?.(signal);
     return this.options.store.withLease(
       binding.personId,
       { now: this.now, ttlMs: this.options.leaseTtlMs },
