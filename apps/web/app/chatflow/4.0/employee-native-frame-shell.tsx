@@ -75,7 +75,6 @@ export type EmployeeFrameOwner = {
   foregroundSelectionChanged(): void;
   directoryChanged(beforeReady?: boolean): void;
   workbenchState(state: Record<string, unknown>): void;
-  selectionRevision(): number;
   workbenchReconnected(repair?: SidebarSelectionRepair): void;
   expectedLogin(): string | undefined;
   recordArchivedThread(threadId: string): void;
@@ -87,7 +86,10 @@ export type EmployeeFrameOwner = {
   bindMemoryWrites: ReturnType<typeof createEmployeeMemoryPageWrites>;
 };
 
-type SidebarSelectionRepair = { query: string; revision: number };
+type SidebarSelectionRepair = {
+  query: string;
+  interrupted: DEntrySelectionInput;
+};
 
 type Intent = {
   selection: DEntrySelectionInput;
@@ -584,13 +586,15 @@ export function EmployeeNativeFrameShell({
         const appearance = readWorkbenchAppearance(state.appearance);
         if (appearance) saveAppearance(appearance);
       },
-      selectionRevision: () => selectionRevision.current,
       workbenchReconnected(id: number, repair?: SidebarSelectionRepair) {
         if (current.current.visible !== id || current.current.wanted) return;
         setWorkbenchRevision((value) => value + 1);
-        if (repair?.revision === selectionRevision.current) {
+        if (repair) {
           const selected = readFrameIntent(repair.query)?.selection;
-          if (selected) setDisplayed(selected);
+          if (selected)
+            setDisplayed((current) =>
+              current === repair.interrupted ? selected : current,
+            );
         }
       },
       expectedLogin: () => loginSessionId.current,
@@ -933,7 +937,6 @@ type Driver = {
   foregroundSelectionChanged(): void;
   directoryChanged(id: number, beforeReady?: boolean): void;
   workbenchState(id: number, state: Record<string, unknown>): void;
-  selectionRevision(): number;
   workbenchReconnected(id: number, repair?: SidebarSelectionRepair): void;
   expectedLogin(): string | undefined;
   recordArchivedThread(threadId: string): void;
@@ -990,7 +993,6 @@ function FrameSlot({
       directoryChanged: (beforeReady) =>
         driver.directoryChanged(frame.id, beforeReady),
       workbenchState: (state) => driver.workbenchState(frame.id, state),
-      selectionRevision: driver.selectionRevision,
       workbenchReconnected: (repair) =>
         driver.workbenchReconnected(frame.id, repair),
       expectedLogin: driver.expectedLogin,

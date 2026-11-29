@@ -1800,9 +1800,7 @@ function EmployeeNativePane({
 
       const selection = target;
       const proof = parsed.data;
-      const interruptedSelectionRevision = nativeSelection
-        ? owner?.selectionRevision()
-        : undefined;
+      const interrupted = nativeSelection?.selection;
       const heldScopeId = proof.scopeId;
       const recovery = new AbortController();
       recovering = recovery;
@@ -1963,10 +1961,8 @@ function EmployeeNativePane({
         const hasNextQuery = nextQuery.current !== displayedQuery.current;
         if (outerSidebar)
           owner?.workbenchReconnected(
-            !hasNextQuery &&
-              selectedQuery &&
-              interruptedSelectionRevision !== undefined
-              ? { query: selectedQuery, revision: interruptedSelectionRevision }
+            !hasNextQuery && selectedQuery && interrupted
+              ? { query: selectedQuery, interrupted }
               : undefined,
           );
         if (hasNextQuery) applyQuery();
