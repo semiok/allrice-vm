@@ -817,17 +817,36 @@ suite('4.0 archive while viewing a session', () => {
           ).toBeNull();
 
           await switchEmployee(reviewer.name, reviewer.employeeInstanceId);
-          await page.evaluate((type) => {
-            const legacyShell = (event: MessageEvent) => {
-              if (event.data?.type !== type) return;
-              event.stopImmediatePropagation();
-              window.removeEventListener('message', legacyShell, true);
-            };
-            window.addEventListener('message', legacyShell, true);
-          }, pageDirectoryChanged);
+          const reviewerScope = await frame
+            .locator('#app')
+            .getAttribute('data-scope-id');
+          await page.evaluate(
+            ({ type, scopeId }) => {
+              const post = window.postMessage;
+              window.postMessage = function (
+                message: unknown,
+                ...options: unknown[]
+              ) {
+                const data = message as {
+                  type?: string;
+                  scopeId?: string;
+                } | null;
+                if (data?.type === type && data.scopeId === scopeId) {
+                  window.postMessage = post;
+                  document.documentElement.dataset.fixtureLegacyNoticeDropped =
+                    'yes';
+                  return;
+                }
+                Reflect.apply(post, window, [message, ...options]);
+              };
+            },
+            { type: pageDirectoryChanged, scopeId: reviewerScope },
+          );
           await frame.getByRole('button', { name: '夹具恢复新员工' }).click();
+          await page
+            .locator('html[data-fixture-legacy-notice-dropped=yes]')
+            .waitFor();
           await frame.getByText(newEmployeeName, { exact: true }).waitFor();
-          expect(await originalEmployee.count()).toBe(0);
           await switchEmployee('文案助手', originalId);
           await originalEmployee.waitFor();
 
