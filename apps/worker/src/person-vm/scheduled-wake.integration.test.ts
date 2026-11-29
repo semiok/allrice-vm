@@ -674,40 +674,6 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
         });
       });
       try {
-        if (origin === 'running') {
-          const loginSessionId = randomUUID();
-          await db`insert into allrice_sessions (id,user_id,token_hash,expires_at)
-            values (${loginSessionId},${binding.personId},${randomUUID()},now()+interval '1 hour')`;
-          const hold = (
-            send: Parameters<typeof withDEntryScheduledRootAuthority>[4],
-          ) =>
-            withDEntryScheduledRootAuthority(
-              binding,
-              f.origin,
-              sessionId,
-              AbortSignal.timeout(3000),
-              send,
-              { loginSessionId },
-            );
-          const second = vi.fn(async () => {});
-          await hold(async () => {
-            // Two deliveries for the same employee can both own a read fence.
-            await hold(second);
-            await expect(
-              db.begin(async (tx) => {
-                await tx`set local lock_timeout = '100ms'`;
-                await tx`update allrice_sessions set revoked_at=now() where id=${loginSessionId}`;
-              }),
-            ).rejects.toMatchObject({ code: '55P03' });
-          });
-          expect(second).toHaveBeenCalledOnce();
-          await db`update allrice_sessions set revoked_at=now() where id=${loginSessionId}`;
-          const revoked = vi.fn(async () => {});
-          await expect(hold(revoked)).rejects.toMatchObject({
-            code: 'authorization_denied',
-          });
-          expect(revoked).not.toHaveBeenCalled();
-        }
         const url = await listen(server);
         const issue = () =>
           fetch(url + referencePath, {
@@ -793,6 +759,42 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
         const replay = await dispatch(reference);
         expect(replay.status).toBe(403);
         await replay.body?.cancel();
+
+        if (origin === 'running') {
+          const loginSessionId = randomUUID();
+          const tokenHash = randomBytes(32).toString('hex');
+          await db`insert into allrice_sessions (id,user_id,token_hash,expires_at)
+            values (${loginSessionId},${binding.personId},${tokenHash},now()+interval '1 hour')`;
+          const hold = (
+            send: Parameters<typeof withDEntryScheduledRootAuthority>[4],
+          ) =>
+            withDEntryScheduledRootAuthority(
+              binding,
+              f.origin,
+              sessionId,
+              AbortSignal.timeout(3000),
+              send,
+              { loginSessionId },
+            );
+          const second = vi.fn(async () => {});
+          await hold(async () => {
+            // Two deliveries for the same employee can both own a read fence.
+            await hold(second);
+            await expect(
+              db.begin(async (tx) => {
+                await tx`set local lock_timeout = '100ms'`;
+                await tx`update allrice_sessions set revoked_at=now() where id=${loginSessionId}`;
+              }),
+            ).rejects.toMatchObject({ code: '55P03' });
+          });
+          expect(second).toHaveBeenCalledOnce();
+          await db`update allrice_sessions set revoked_at=now() where id=${loginSessionId}`;
+          const revoked = vi.fn(async () => {});
+          await expect(hold(revoked)).rejects.toMatchObject({
+            code: 'authorization_denied',
+          });
+          expect(revoked).not.toHaveBeenCalled();
+        }
 
         attemptId = randomUUID();
         turn++;
