@@ -34,6 +34,7 @@ import {
   pageThreadSwitchPrepared,
   pageThreadSelected,
   pageNativeThreadSelected,
+  pageNativeThreadRegistered,
   pageWorkbenchCommand,
   pageWorkbenchState,
   pageRevoked,
@@ -340,6 +341,10 @@ function EmployeeNativePane({
     let scopeId: string | undefined;
     let unbindMemoryWrites: (() => void) | undefined;
     let resourceScopeId: string | undefined;
+    const nativeRegisteredThreads = new Set<string>();
+    let nativeSelection:
+      | { requestId: string; selection: DEntrySelectionInput; reopen: boolean }
+      | undefined;
     let documentIdentity: DEntryIdentity | undefined;
     let archiveForOuter:
       ((id: string, stop: boolean) => Promise<Response>) | undefined;
@@ -833,8 +838,12 @@ function EmployeeNativePane({
       stopActivity: boolean,
     ) {
       const source = selectedEmployee;
+      const attachedLogin =
+        frame.current?.contentDocument?.getElementById('app')?.dataset
+          .loginSessionId;
       if (
         (owner && !owner.visible()) ||
+        (outerSidebar && !attachedLogin) ||
         sender !== frame.current?.contentWindow ||
         documentScope !== scopeId ||
         threadScope !== resourceScopeId ||
@@ -928,6 +937,10 @@ function EmployeeNativePane({
               'x-allrice-workspace-id': employee.workspaceId,
               'x-allrice-organization-id': identity.organizationId,
               'x-allrice-expected-viewer-id': identity.personId,
+              ...(outerSidebar &&
+                attachedLogin && {
+                  'x-allrice-expected-session-id': attachedLogin,
+                }),
             },
             signal,
             body: JSON.stringify({
@@ -1213,13 +1226,33 @@ function EmployeeNativePane({
           owner.directoryChanged();
         if (
           outerSidebar &&
+          data.type === pageNativeThreadRegistered &&
+          data.resourceScopeId === resourceScopeId &&
+          typeof data.threadId === 'string'
+        )
+          nativeRegisteredThreads.add(data.threadId);
+        if (
+          outerSidebar &&
           data.type === pageWorkbenchState &&
           owner.interactive() &&
           !switching &&
           !navigating &&
           data.resourceScopeId === resourceScopeId
-        )
-          owner.workbenchState(data);
+        ) {
+          if (
+            nativeSelection &&
+            data.nativeSelectionFallback === nativeSelection.requestId
+          ) {
+            const intent = nativeSelection;
+            nativeSelection = undefined;
+            requestNavigation(intent.selection, intent.reopen);
+          } else if (
+            nativeSelection &&
+            data.nativeSelectionSettled === nativeSelection.requestId
+          ) {
+            nativeSelection = undefined;
+          } else owner.workbenchState(data);
+        }
         if (data.type === pageDirectoryLoginChanged)
           void owner.confirmLogin().catch(() => {});
       }
@@ -1251,6 +1284,8 @@ function EmployeeNativePane({
       ) {
         const { selection, restored } = switching;
         resourceScopeId = switching.scopeId;
+        nativeRegisteredThreads.clear();
+        nativeRegisteredThreads.add(selection.threadId!);
         const query = new URLSearchParams({
           workspaceId: selection.workspaceId,
           employeeInstanceId: selection.employeeInstanceId,
@@ -1337,7 +1372,7 @@ function EmployeeNativePane({
         if (
           !prepare ||
           !carrier ||
-          switching?.submitted ||
+          (outerSidebar ? !!switching : switching?.submitted) ||
           data.resourceScopeId !== resourceScopeId ||
           !next.success ||
           !next.data.threadId ||
@@ -1363,7 +1398,15 @@ function EmployeeNativePane({
         selectedEmployee = next.data;
         frameSelection.current = next.data;
         nextQuery.current = displayedQuery.current = selectedQuery = query;
-        commitRoute(query, false);
+        if (
+          nativeSelection &&
+          nativeSelection.selection.threadId !== next.data.threadId
+        )
+          commitRoute(query);
+        else {
+          nativeSelection = undefined;
+          commitRoute(query, false);
+        }
       }
       if (
         data.type === pageEmployeeArchived &&
@@ -1380,6 +1423,7 @@ function EmployeeNativePane({
         if (
           !next.success ||
           !carrier ||
+          (outerSidebar && data.resourceScopeId !== resourceScopeId) ||
           (owner && !owner.interactive()) ||
           detached ||
           navigationClosed ||
@@ -1411,6 +1455,7 @@ function EmployeeNativePane({
     function requestNavigation(
       selection: DEntrySelectionInput,
       reopen: boolean,
+      preferNative = false,
     ) {
       if (recovering) {
         const params = new URLSearchParams({ ...selection });
@@ -1418,6 +1463,40 @@ function EmployeeNativePane({
           params.set('new', crypto.randomUUID());
         nextQuery.current = params.toString();
         return;
+      }
+      if (outerSidebar && preferNative) {
+        const target = selection.threadId;
+        if (switching && target) {
+          restore(new URLSearchParams({ ...selection }).toString());
+          return;
+        }
+        const peer = frame.current?.contentWindow;
+        if (
+          peer &&
+          scopeId &&
+          resourceScopeId &&
+          editorMounted &&
+          !navigating &&
+          !activeArchive &&
+          target &&
+          nativeRegisteredThreads.has(target)
+        ) {
+          const requestId = crypto.randomUUID();
+          nativeSelection = { requestId, selection, reopen };
+          peer.postMessage(
+            {
+              type: pageWorkbenchCommand,
+              scopeId,
+              resourceScopeId,
+              action: 'select-session',
+              threadId: target,
+              requestId,
+            },
+            location.origin,
+          );
+          return;
+        }
+        nativeSelection = undefined;
       }
       if (selection.threadId && owner?.wasThreadArchived(selection.threadId)) {
         owner.navigate(selection, reopen, false);
@@ -1549,6 +1628,9 @@ function EmployeeNativePane({
       const issued = opened.scopeReference;
       scopeId = resourceScopeId = issued.scopeId;
       documentIdentity = identity;
+      nativeRegisteredThreads.clear();
+      if (selection.threadId) nativeRegisteredThreads.add(selection.threadId);
+      nativeSelection = undefined;
       bindingRef = opened.bindingRef;
       selectedEmployee = selection;
       frameSelection.current = selection;
@@ -1771,6 +1853,7 @@ function EmployeeNativePane({
         // The replacement can now refresh against the same verified login.
         // Its joined predecessor may have missed a directory notification.
         owner?.directoryChanged();
+        if (outerSidebar) owner?.workbenchReconnected();
         if (nextQuery.current !== displayedQuery.current) applyQuery();
       });
       retryReconnect.current = () => {
@@ -2034,7 +2117,8 @@ function EmployeeNativePane({
         )
           send(pageDirectoryRefresh);
       },
-      select: requestNavigation,
+      select: (selection, reopen) =>
+        requestNavigation(selection, reopen, outerSidebar),
       restore,
       async retire() {
         navigating = true;

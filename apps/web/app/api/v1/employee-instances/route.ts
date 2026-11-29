@@ -37,7 +37,14 @@ export async function POST(request: Request) {
     if (!sameOriginBrowserWrite(request))
       throw new DataAccessError('authorization_denied');
     const context = await getRequestContext(request);
-    if (!context) throw new DataAccessError('authentication_required');
+    const expectedSession = request.headers.get(
+      'x-allrice-expected-session-id',
+    );
+    if (
+      !context ||
+      (expectedSession !== null && expectedSession !== context.sessionId)
+    )
+      throw new DataAccessError('authentication_required');
     return Response.json(
       { instance: await createEmployeeInstance(context, await request.json()) },
       { status: 201 },

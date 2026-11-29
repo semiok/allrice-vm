@@ -10,7 +10,7 @@ import {
   useSyncExternalStore,
   type ReactNode,
 } from 'react';
-import { Modal } from '@deepseek-ai/dsh-client-ui-primitives';
+import { Modal, Toast } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
   defaultUserPreferences,
   type DEntryIdentity,
@@ -75,6 +75,7 @@ export type EmployeeFrameOwner = {
   foregroundSelectionChanged(): void;
   directoryChanged(beforeReady?: boolean): void;
   workbenchState(state: Record<string, unknown>): void;
+  workbenchReconnected(): void;
   recordArchivedThread(threadId: string): void;
   wasThreadArchived(threadId: string): boolean;
   archived(path: string): void;
@@ -147,6 +148,7 @@ export function EmployeeNativeFrameShell({
   const loginSessionId = useRef<string | undefined>(undefined);
   const replacingLogin = useRef(false);
   const leavingWorkspace = useRef<string | undefined>(undefined);
+  const redirected = useRef(false);
   const rememberedFocus = useRef(new Map<number, HTMLElement>());
   const archivedThreads = useRef(new Set<string>());
   const selectionRevision = useRef(0);
@@ -162,6 +164,8 @@ export function EmployeeNativeFrameShell({
   interactionBlocked.current = drawer || blockedByDialog;
   const [automationsOpen, setAutomationsOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [sessionCreateFailed, setSessionCreateFailed] = useState(false);
+  const [workbenchRevision, setWorkbenchRevision] = useState(0);
   const settingsReturn = useRef<HTMLElement | null>(null);
   const settingsWasOpen = useRef(false);
   const lastFocusedDocument = useRef<Document | undefined>(undefined);
@@ -232,11 +236,13 @@ export function EmployeeNativeFrameShell({
       if (outerSidebar && selected) {
         directoryAnchor.current = selected.selection.employeeInstanceId;
         if (intent.resumeEmployee) setDisplayed(selected.selection);
+        record.controller.command({ action: 'conversation' });
       }
       if (
         selected &&
         !intent.resumeEmployee &&
-        (intent.selection.threadId !== selected.selection.threadId ||
+        (outerSidebar ||
+          intent.selection.threadId !== selected.selection.threadId ||
           !intent.selection.threadId)
       )
         record.controller.select(intent.selection, !!intent.reopen);
@@ -245,6 +251,7 @@ export function EmployeeNativeFrameShell({
   );
 
   const resetLogin = useCallback(() => {
+    if (replacingLogin.current) return;
     replacingLogin.current = true;
     if (outerSidebar) {
       principalRef.current = undefined;
@@ -414,13 +421,17 @@ export function EmployeeNativeFrameShell({
   );
 
   useEffect(() => {
+    if (redirected.current) return;
     if (
       replacingLogin.current &&
       !pool.frames.some((frame) => frame.phase === 'closing')
-    )
+    ) {
+      redirected.current = true;
       location.replace(entryPath);
-    else if (leavingWorkspace.current && pool.frames.length === 0)
+    } else if (leavingWorkspace.current && pool.frames.length === 0) {
+      redirected.current = true;
       location.replace(leavingWorkspace.current);
+    }
   }, [pool]);
 
   const driver = useMemo(
@@ -552,8 +563,13 @@ export function EmployeeNativeFrameShell({
           setAutomationsOpen(state.automationsOpen);
         if (typeof state.settingsOpen === 'boolean')
           setSettingsOpen(state.settingsOpen);
+        if (state.sessionCreateFailed === true) setSessionCreateFailed(true);
         const appearance = readWorkbenchAppearance(state.appearance);
         if (appearance) saveAppearance(appearance);
+      },
+      workbenchReconnected(id: number) {
+        if (current.current.visible === id && !current.current.wanted)
+          setWorkbenchRevision((value) => value + 1);
       },
       foregroundSelectionChanged() {
         ++selectionRevision.current;
@@ -715,7 +731,13 @@ export function EmployeeNativeFrameShell({
         readWorkbenchAppearance(currentAppearance()) ??
         defaultUserPreferences.appearance,
     });
-  }, [outerSidebar, pending, pool.visible, displayed.threadId]);
+  }, [
+    outerSidebar,
+    pending,
+    pool.visible,
+    displayed.threadId,
+    workbenchRevision,
+  ]);
 
   useEffect(() => {
     if (!outerSidebar || !appearance) return;
@@ -768,16 +790,19 @@ export function EmployeeNativeFrameShell({
   if (!outerSidebar) return workbench;
 
   const command = (
-    action: 'settings' | 'automations',
+    action: Exclude<
+      WorkbenchCommand['action'],
+      'appearance' | 'select-session'
+    >,
     returnFocus?: HTMLElement | null,
   ) => {
     const visible = current.current.visible;
-    if (current.current.wanted || visible === undefined) return;
-    if (
-      directory.current.get(visible)?.controller.command({ action }) &&
-      action === 'settings'
-    )
+    if (current.current.wanted || visible === undefined) return false;
+    const sent =
+      directory.current.get(visible)?.controller.command({ action }) === true;
+    if (sent && action === 'settings')
       settingsReturn.current = returnFocus ?? null;
+    return sent;
   };
   return (
     <EmployeeOuterSidebar
@@ -820,6 +845,13 @@ export function EmployeeNativeFrameShell({
       }}
     >
       {workbench}
+      {sessionCreateFailed && (
+        <Toast
+          text="暂时无法新建会话。"
+          tone="error"
+          onDone={() => setSessionCreateFailed(false)}
+        />
+      )}
     </EmployeeOuterSidebar>
   );
 }
@@ -853,6 +885,7 @@ type Driver = {
   foregroundSelectionChanged(): void;
   directoryChanged(id: number, beforeReady?: boolean): void;
   workbenchState(id: number, state: Record<string, unknown>): void;
+  workbenchReconnected(id: number): void;
   recordArchivedThread(threadId: string): void;
   wasThreadArchived(threadId: string): boolean;
   archived(id: number, path: string): void;
@@ -907,6 +940,7 @@ function FrameSlot({
       directoryChanged: (beforeReady) =>
         driver.directoryChanged(frame.id, beforeReady),
       workbenchState: (state) => driver.workbenchState(frame.id, state),
+      workbenchReconnected: () => driver.workbenchReconnected(frame.id),
       recordArchivedThread: driver.recordArchivedThread,
       wasThreadArchived: driver.wasThreadArchived,
       archived: (path) => driver.archived(frame.id, path),

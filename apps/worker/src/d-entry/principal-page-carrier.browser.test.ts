@@ -3247,6 +3247,16 @@ it
         .first()
         .waitFor();
       await openManager();
+      if (outerSidebar) {
+        await page.locator(`[data-row-key="session:${otherThread}"]`).click();
+        await currentWorkbench()
+          .getByTestId('task-manager-page')
+          .waitFor({ state: 'hidden' });
+        expect(new URL(page.url()).searchParams.get('threadId')).toBe(
+          otherThread,
+        );
+        await openManager();
+      }
       if (cross) {
         await taskRow('大航哥').click();
         await linked().click();
@@ -3499,6 +3509,7 @@ it
             {
               type: 'allrice:d-entry:navigate',
               scopeId: node.dataset.scopeId,
+              resourceScopeId: node.dataset.scopeId,
               selection,
             },
             location.origin,
@@ -3710,6 +3721,9 @@ it
           (url) => url.pathname === archivePath,
           async (route) => {
             expect(route.request().method()).toBe('PATCH');
+            expect(
+              route.request().headers()['x-allrice-expected-session-id'],
+            ).toBe(f.context.sessionId);
             expect(route.request().postDataJSON()).toEqual({ archived: true });
             attempted++;
             await route.fulfill({

@@ -62,6 +62,11 @@ export async function PATCH(
       const expected = request.headers.get('x-allrice-expected-viewer-id');
       if (expected && expected !== context.actor.id)
         throw new DataAccessError('authorization_denied');
+      const expectedSession = request.headers.get(
+        'x-allrice-expected-session-id',
+      );
+      if (expectedSession !== null && expectedSession !== context.sessionId)
+        throw new DataAccessError('authentication_required');
       if (
         entry.length !== 1 ||
         entry[0] !== '4.0' ||

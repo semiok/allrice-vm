@@ -44,6 +44,12 @@
   flex: none;
 }
 
+.catalogFailure {
+  padding: var(--ar-space-3);
+  color: var(--dsw-alias-label-primary);
+  background: var(--dsw-alias-bg-base);
+}
+
 @media (max-width: 760px) {
   .sidebar {
     position: absolute;
@@ -52,6 +58,12 @@
   }
 
   .sidebar > aside {
+    pointer-events: auto;
+  }
+
+  .catalogFailure {
+    position: relative;
+    z-index: 39;
     pointer-events: auto;
   }
 }

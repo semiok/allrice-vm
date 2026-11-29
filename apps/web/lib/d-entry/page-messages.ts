@@ -46,7 +46,8 @@ export const pageWorkbenchCommand = 'allrice:d-entry:workbench-command';
 export const pageWorkbenchState = 'allrice:d-entry:workbench-state';
 
 export type WorkbenchCommand =
-  | { action: 'settings' | 'automations' }
+  | { action: 'settings' | 'automations' | 'conversation' | 'new-session' }
+  | { action: 'select-session'; threadId: string; requestId: string }
   | { action: 'appearance'; preference: Appearance };
 
 export function readWorkbenchAppearance(

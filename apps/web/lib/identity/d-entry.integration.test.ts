@@ -725,6 +725,7 @@ suite(
         employee = f.assignment,
         origin = 'https://allrice.test',
         requestSignal?: AbortSignal,
+        expectedSession?: string,
       ) =>
         PATCH(
           new Request(
@@ -739,6 +740,9 @@ suite(
                 'x-allrice-organization-id': f.org,
                 'x-allrice-workspace-id': f.workspace,
                 'x-allrice-expected-viewer-id': f.user,
+                ...(expectedSession && {
+                  'x-allrice-expected-session-id': expectedSession,
+                }),
               },
               body: JSON.stringify(change),
             },
@@ -751,6 +755,17 @@ suite(
         from allrice_chat_sessions where id=${f.thread.id}`
         )[0]!;
       try {
+        expect(
+          (
+            await patch(
+              { archived: true },
+              f.assignment,
+              undefined,
+              undefined,
+              randomUUID(),
+            )
+          ).status,
+        ).toBe(401);
         expect(
           (await patch({ archived: true }, randomUUID())).status,
         ).toBeGreaterThanOrEqual(400);

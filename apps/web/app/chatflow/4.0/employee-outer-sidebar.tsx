@@ -15,6 +15,7 @@ import {
   IconSettingsOutlineRegular,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import type { DEntrySelectionInput } from '@allrice/contracts';
+import type { WorkbenchCommand } from '../../../lib/d-entry/page-messages';
 import { ChatSidebarFrame } from '../chat-sidebar-frame';
 import { EmployeeCreateDialog } from '../employee-create-dialog';
 import { employeeChoice, sessionEmployeeKey } from '../employee-instances';
@@ -28,6 +29,10 @@ import saas from '../dsh-saas.module.css';
 import styles from './employee-outer-sidebar.module.css';
 
 type Catalog = Pick<Workspace, 'employees' | 'sessions'>;
+type WorkbenchAction = Exclude<
+  WorkbenchCommand['action'],
+  'appearance' | 'select-session'
+>;
 
 export type DirectoryPrincipal = {
   organizationId: string;
@@ -76,10 +81,7 @@ export function EmployeeOuterSidebar({
   setDialogOpen(open: boolean): void;
   settingsOpen: boolean;
   automationsOpen: boolean;
-  command(
-    action: 'settings' | 'automations',
-    returnFocus?: HTMLElement | null,
-  ): void;
+  command(action: WorkbenchAction, returnFocus?: HTMLElement | null): boolean;
   navigate(
     selection: DEntrySelectionInput,
     reopen: boolean,
@@ -94,6 +96,7 @@ export function EmployeeOuterSidebar({
   const isCompact = useSyncExternalStore(subscribeCompact, compact, no);
   const [collapsed, setCollapsed] = useState(false);
   const [creating, setCreating] = useState(false);
+  const [directoryFailure, setDirectoryFailure] = useState(false);
   const [directory, setDirectory] = useState<{
     principal: DirectoryPrincipal;
     catalog: Catalog;
@@ -153,7 +156,10 @@ export function EmployeeOuterSidebar({
         } else if ([403, 404, 409].includes(response.status)) {
           setDirectory(undefined);
         }
-        if (!response.ok) return;
+        if (!response.ok) {
+          setDirectoryFailure(true);
+          return;
+        }
         const raw = (await response.json()) as Catalog &
           Omit<DirectoryPrincipal, 'loginSessionId'>;
         if (
@@ -179,9 +185,10 @@ export function EmployeeOuterSidebar({
           principal,
           catalog: { employees: raw.employees, sessions },
         });
+        setDirectoryFailure(false);
       })
       .catch(() => {
-        // A failed transport does not supersede the last checked directory.
+        if (current()) setDirectoryFailure(true);
       });
     return () => active.abort();
   }, [headers, lifetime, principal, revision]);
@@ -280,7 +287,11 @@ export function EmployeeOuterSidebar({
     if (!isCompact) setDrawer(false);
   }, [isCompact, setDrawer]);
 
-  function workbenchAction(action: 'settings' | 'automations') {
+  function workbenchAction(
+    action: WorkbenchAction,
+    fallback?: () => void,
+    opener?: HTMLElement,
+  ) {
     if (pending || dialogOpen || !principal) return;
     if (drawer) {
       const employee = readAnchor();
@@ -289,16 +300,20 @@ export function EmployeeOuterSidebar({
         if (
           latest.current.principal === principal &&
           latest.current.readAnchor() === employee
-        )
-          latest.current.command(action, menu.current);
+        ) {
+          if (!latest.current.command(action, menu.current)) fallback?.();
+        }
       });
-    } else
-      command(
+    } else if (
+      !command(
         action,
-        document.activeElement instanceof HTMLElement
-          ? document.activeElement
-          : null,
-      );
+        opener ??
+          (document.activeElement instanceof HTMLElement
+            ? document.activeElement
+            : null),
+      )
+    )
+      fallback?.();
   }
   const openSettings = useRef(() => {});
   openSettings.current = () => workbenchAction('settings');
@@ -355,11 +370,11 @@ export function EmployeeOuterSidebar({
                 collapsed={railCollapsed}
                 onDetails={management.openDetails}
                 onEmployeeNavigate={(employeeInstanceId) => {
-                  if (
-                    selection.employeeInstanceId === employeeInstanceId ||
-                    !employeeChoice(workspace, employeeInstanceId)
-                  )
+                  if (!employeeChoice(workspace, employeeInstanceId)) return;
+                  if (selection.employeeInstanceId === employeeInstanceId) {
+                    workbenchAction('conversation');
                     return;
+                  }
                   const first = workspace.sessions.find(
                     (session) =>
                       sessionEmployeeKey(session) === employeeInstanceId,
@@ -388,10 +403,11 @@ export function EmployeeOuterSidebar({
                       false,
                       false,
                     );
-                  else if (drawerOpen) setDrawer(false);
+                  else if (session) workbenchAction('conversation');
                 }}
                 onNewSession={(employeeInstanceId) => {
-                  if (employeeChoice(workspace, employeeInstanceId))
+                  if (!employeeChoice(workspace, employeeInstanceId)) return;
+                  const create = () =>
                     navigate(
                       {
                         workspaceId: workspace.workspaceId,
@@ -400,6 +416,9 @@ export function EmployeeOuterSidebar({
                       false,
                       false,
                     );
+                  if (employeeInstanceId === selection.employeeInstanceId)
+                    workbenchAction('new-session', create);
+                  else create();
                 }}
               />
             }
@@ -415,7 +434,9 @@ export function EmployeeOuterSidebar({
                 aria-label="设置"
                 aria-haspopup="dialog"
                 aria-expanded={settingsOpen}
-                onClick={() => workbenchAction('settings')}
+                onClick={(event) =>
+                  workbenchAction('settings', undefined, event.currentTarget)
+                }
               >
                 <IconSettingsOutlineRegular size={18} />
                 {!railCollapsed && '设置'}
@@ -423,9 +444,17 @@ export function EmployeeOuterSidebar({
             }
           />
         )}
+        {!isCompact && !workspace && principal && directoryFailure && (
+          <div className={styles.catalogFailure} role="alert">
+            <p>暂时无法刷新员工列表。</p>
+            <Button size="sm" variant="outline" onClick={refresh}>
+              重试
+            </Button>
+          </div>
+        )}
       </div>
       <section className={styles.workbench} aria-label="员工工作台">
-        {isCompact && workspace && (
+        {isCompact && principal && (
           <div
             className={styles.toolbar}
             inert={pending || drawerOpen || settingsOpen || dialogOpen}
@@ -434,10 +463,10 @@ export function EmployeeOuterSidebar({
               ref={menu}
               size="sm"
               variant="toolbar"
-              aria-label="展开侧边栏"
+              aria-label={workspace ? '展开侧边栏' : '重新加载员工列表'}
               aria-expanded={drawerOpen}
               aria-controls="chat-sidebar"
-              onClick={() => setDrawer(true)}
+              onClick={workspace ? () => setDrawer(true) : refresh}
             >
               <IconPanelLeftOutlineRegular size={18} />
             </Button>

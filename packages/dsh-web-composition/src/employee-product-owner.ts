@@ -335,6 +335,7 @@ export function installEmployeeProductOwner(ctx: Context) {
       {
         type: pageNavigate,
         scopeId,
+        resourceScopeId,
         ...(reopen && { reopen }),
         ...(resumeEmployee && { resumeEmployee }),
         selection: {
@@ -779,10 +780,29 @@ export function installEmployeeProductOwner(ctx: Context) {
               report({ automationsOpen: currentPanel() === 'schedules' });
             }
           } else if (
-            message.action === 'automations' &&
-            !document.documentElement.inert
+            message.action === 'select-session' &&
+            typeof message.threadId === 'string' &&
+            typeof message.requestId === 'string'
           ) {
-            native.layout.selectPanel('schedules' as MainPanelId);
+            const id = message.threadId;
+            if (!openRegisteredSession?.(id))
+              report({ nativeSelectionFallback: message.requestId });
+            else if (id === activeThreadId)
+              report({ nativeSelectionSettled: message.requestId });
+          } else if (!document.documentElement.inert) {
+            if (message.action === 'automations')
+              native.layout.selectPanel('schedules' as MainPanelId);
+            else if (message.action === 'conversation')
+              native.layout.selectPanel(null);
+            else if (message.action === 'new-session') {
+              native.layout.selectPanel(null);
+              if (
+                !startNativeSession?.(() =>
+                  report({ sessionCreateFailed: true }),
+                )
+              )
+                navigate(selection.employeeInstanceId);
+            }
           }
         };
         window.addEventListener('message', receive, { signal });
@@ -826,6 +846,16 @@ export function installEmployeeProductOwner(ctx: Context) {
       threadId: session.id,
       scopeId: receipt.resourceScopeId,
     });
+    if (outerSidebar)
+      parent.postMessage(
+        {
+          type: pageNativeThreadRegistered,
+          scopeId,
+          resourceScopeId,
+          threadId: session.id,
+        },
+        location.origin,
+      );
     void workspaceTask
       .then(() => {
         if (signal!.aborted) return;
