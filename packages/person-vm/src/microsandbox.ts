@@ -1501,20 +1501,24 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       prior?.selected ??
       this.lifecycleState(await this.rawStatus(binding, signal));
     if (status !== 'running') throw new PersonVmError('ACTIVITY_UNKNOWN');
+    // Join the stopped legacy runtime before acquiring the authorization
+    // transaction for dispatch to the live Web runtime.
+    if (prior?.retainedLegacy) {
+      await assertCurrent();
+      signal.throwIfAborted();
+      await this.command(binding, ['stop', prior.retainedLegacy], signal);
+      const state = await this.namedStatus(
+        binding,
+        prior.retainedLegacy,
+        signal,
+      );
+      if (state !== 'stopped' && state !== 'absent')
+        throw new PersonVmError('CLEANUP_INCOMPLETE');
+    }
     await assertCurrent();
     signal.throwIfAborted();
     let commandJoined = false;
     const stop = async (active: AbortSignal) => {
-      if (prior?.retainedLegacy) {
-        await this.command(binding, ['stop', prior.retainedLegacy], active);
-        const state = await this.namedStatus(
-          binding,
-          prior.retainedLegacy,
-          active,
-        );
-        if (state !== 'stopped' && state !== 'absent')
-          throw new PersonVmError('CLEANUP_INCOMPLETE');
-      }
       await this.command(binding, ['stop', this.name(binding)], active);
       commandJoined = true;
     };

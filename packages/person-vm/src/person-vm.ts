@@ -2625,7 +2625,7 @@ export class PersonVmService
   }
 
   /** A current user may prepare a new ticket after verifying the retained
-   * compute or reconciling their own old entry. No native start or stop. */
+   * compute or joining cleanup of their already-stopped entry. */
   async reconcileStoppedEntryForPrewarm(
     context: RequestContext,
     binding: PersonVmBinding,
@@ -2635,19 +2635,24 @@ export class PersonVmService
     if (this.workerDrain) throw new PersonVmError('RUNTIME_NOT_READY');
     const host = this.admissionHost;
     if (!retained && !host?.hasStoppedEntryRecovery(binding)) return false;
-    const identity = await this.identity(context, 'start', signal);
-    if (
-      identity.personId !== binding.personId ||
-      identity.organizationId !== binding.organizationId
-    )
-      throw new PersonVmError('AUTHORIZATION_DENIED');
+    const authorize = async (active: AbortSignal) => {
+      if (this.workerDrain) throw new PersonVmError('RUNTIME_NOT_READY');
+      const identity = await this.identity(context, 'start', active);
+      if (
+        identity.personId !== binding.personId ||
+        identity.organizationId !== binding.organizationId
+      )
+        throw new PersonVmError('AUTHORIZATION_DENIED');
+      active.throwIfAborted();
+    };
+    await authorize(signal);
     await host?.recoverJoinedPermits(binding.personId, signal, true);
     if (!retained) {
       const state = await this.options.native.status(binding, signal);
       if (state !== 'stopped' && state !== 'absent') return false;
     }
     if (host?.stoppedRosterRecoveryPermit(binding))
-      await this.recoverStoppedEntryWork(binding, signal);
+      await this.recoverStoppedEntryWork(binding, signal, authorize);
     return this.leased(
       context,
       'start',
@@ -2673,7 +2678,12 @@ export class PersonVmService
         if (retained) throw new PersonVmError('LEASE_LOST');
         if (
           row.phase !== 'running' ||
-          !(await host?.recoverStoppedEntryPermits(lease, current, binding))
+          !(await host?.recoverStoppedEntryPermits(
+            lease,
+            current,
+            binding,
+            authorize,
+          ))
         )
           return false;
         await lease.assertAdmissionOpen(true);
@@ -2923,7 +2933,7 @@ export class PersonVmService
         signal,
       );
       const joinedPredecessor =
-        (recoverPredecessor || recoveredEntryStop) &&
+        (previousWorker || recoveredEntryStop) &&
         (await lease.hasPreviousUpgradeStop?.(binding, true)) === true;
       if (!mount && joinedPredecessor) {
         // Retry a lost detach acknowledgement against the original disk.
@@ -3000,21 +3010,20 @@ export class PersonVmService
         state !== 'running',
         (previousWorker || recoveredEntryStop) && state !== 'running'
           ? {
-              requirePresent: retirePredecessorPermits,
+              requirePresent: state === 'stopped',
               beforeDispatch: (native) =>
                 assertCurrent(AbortSignal.any([signal, native])),
               afterJoin: async (native) => {
                 const active = AbortSignal.any([signal, native]);
                 await assertCurrent(active);
-                if (recoverPredecessor || recoveredEntryStop)
-                  await lease.audit(row, {
-                    requestId,
-                    action:
-                      state === 'absent'
-                        ? 'stop.upgrade-absence'
-                        : 'stop.upgrade-dispatch',
-                    result: 'succeeded',
-                  });
+                await lease.audit(row, {
+                  requestId,
+                  action:
+                    state === 'absent'
+                      ? 'stop.upgrade-absence'
+                      : 'stop.upgrade-dispatch',
+                  result: 'succeeded',
+                });
                 if (retirePredecessorPermits)
                   await this.admissionHost?.reconcilePreviousStoppedEntries(
                     lease,
