@@ -28,7 +28,12 @@ export function retainNativeTitle(
   now: number,
 ) {
   if (pending.until <= now) return false;
-  // Renaming back can reuse persisted text before the new projection lands.
-  if (pending.superseded.has(storedTitle)) return true;
-  return storedTitle !== pending.title && pending !== pendingAtRead;
+  // A matching read can arrive before an in-flight intermediate projection.
+  // Keep the guard for known older titles, while accepting an independent
+  // newer title from a read started after the native observation.
+  return (
+    storedTitle === pending.title ||
+    pending.superseded.has(storedTitle) ||
+    pending !== pendingAtRead
+  );
 }
