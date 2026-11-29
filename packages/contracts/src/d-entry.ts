@@ -162,6 +162,8 @@ export const DEntryPageClosedSchema = z
   .strict();
 export const dEntryDirectoryProtocol = 'allrice-directory-v1';
 export const dEntryDirectoryProtocolHeader = 'x-allrice-d-entry-directory';
+export const dEntryPageReconnectProtocol = 'allrice-page-reconnect-v1';
+export const dEntryPageReconnectHeader = 'x-allrice-d-entry-reconnect';
 export const DEntryPageDirectoryChangedSchema = z.strictObject({
   type: z.literal('directory-changed'),
   scopeId: UuidSchema,

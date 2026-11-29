@@ -17,6 +17,8 @@ import {
   DEntryPageMuxQuerySchema,
   dEntryDirectoryProtocol,
   dEntryDirectoryProtocolHeader,
+  dEntryPageReconnectHeader,
+  dEntryPageReconnectProtocol,
   DEntryPageReconnectSchema,
   DEntryPageRpcRequestSchema,
   DEntryPageUnarySchema,
@@ -174,6 +176,7 @@ async function runOwner(
   peer: WebSocket,
   connected: AbortSignal,
   directoryUpdates: boolean,
+  reconnectAware: boolean,
   ownerScopes: Set<string>,
   reconnectingOwners: Set<string>,
 ) {
@@ -770,7 +773,7 @@ async function runOwner(
           value: {
             type: 'revoked',
             scopeId,
-            ...(revokedStatus && { status: revokedStatus }),
+            ...(reconnectAware && revokedStatus && { status: revokedStatus }),
           },
         });
         await joinPages();
@@ -1064,6 +1067,14 @@ export function createDEntryPageMux(
   serviceSignal: AbortSignal,
 ) {
   const wss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
+  const supportsReconnect = (request: IncomingMessage) =>
+    request.headers[dEntryPageReconnectHeader] === dEntryPageReconnectProtocol;
+  wss.on('headers', (headers, request) => {
+    if (supportsReconnect(request))
+      headers.push(
+        dEntryPageReconnectHeader + ': ' + dEntryPageReconnectProtocol,
+      );
+  });
   const lifetime = new AbortController();
   const pending = new Set<Promise<void>>();
   const ownerScopes = new Set<string>();
@@ -1157,6 +1168,7 @@ export function createDEntryPageMux(
               connected,
               request.headers[dEntryDirectoryProtocolHeader] ===
                 dEntryDirectoryProtocol,
+              supportsReconnect(request),
               ownerScopes,
               reconnectingOwners,
             );

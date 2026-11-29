@@ -1639,6 +1639,7 @@ function EmployeeNativePane({
           setSource(undefined);
           setStatus(outcome);
           setSettled(true);
+          if (outcome === 'sign-in') owner?.resetLogin();
           return;
         }
         editorMounted = true;

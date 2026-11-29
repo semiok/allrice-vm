@@ -9,6 +9,8 @@ import {
   DEntryPageMuxQuerySchema,
   dEntryDirectoryProtocol,
   dEntryDirectoryProtocolHeader,
+  dEntryPageReconnectHeader,
+  dEntryPageReconnectProtocol,
   DEntryNativeOwnerRequestSchema,
 } from '@allrice/contracts';
 import { createPendingWork } from './pending-work.mjs';
@@ -73,6 +75,11 @@ export function createDEntryNativeGateway({
             throw Error('D_ENTRY_ORIGIN');
           const url = new URL(request.url, origin);
           const page = url.searchParams.has('carrier');
+          const protocols = request.headers['sec-websocket-protocol']
+            ?.split(',')
+            .map((value) => value.trim());
+          const wantsReconnect =
+            page && protocols?.includes(dEntryPageReconnectProtocol) === true;
           if (page) rejection = 400;
           if (
             [...url.searchParams.keys()].some(
@@ -176,12 +183,24 @@ export function createDEntryNativeGateway({
             headers: {
               authorization: `Bearer ${token}`,
               ...(page &&
-                request.headers['sec-websocket-protocol'] ===
-                  dEntryDirectoryProtocol && {
+                protocols?.includes(dEntryDirectoryProtocol) && {
                   [dEntryDirectoryProtocolHeader]: dEntryDirectoryProtocol,
                 }),
+              ...(wantsReconnect && {
+                [dEntryPageReconnectHeader]: dEntryPageReconnectProtocol,
+              }),
             },
             followRedirects: false,
+          });
+          // An older Worker may accept the socket without implementing
+          // reconnect. Only a positive response from the fixed Worker
+          // permits the browser to send the newer commands.
+          let supportsReconnect = false;
+          worker.once('upgrade', (reply) => {
+            supportsReconnect =
+              wantsReconnect &&
+              reply.headers[dEntryPageReconnectHeader] ===
+                dEntryPageReconnectProtocol;
           });
           workerClosed = new Promise((resolve) =>
             worker.once('close', resolve),
@@ -224,6 +243,13 @@ export function createDEntryNativeGateway({
                 return;
               }
               try {
+                if (wantsReconnect) {
+                  request.headers['sec-websocket-protocol'] = supportsReconnect
+                    ? dEntryPageReconnectProtocol
+                    : protocols?.includes(dEntryDirectoryProtocol)
+                      ? dEntryDirectoryProtocol
+                      : undefined;
+                }
                 wss.handleUpgrade(request, socket, head, (ws) => {
                   if (done) {
                     ws.terminate();

@@ -131,7 +131,9 @@ export function installEmployeeProductOwner(ctx: Context) {
   };
   const directoryLifetime = new AbortController();
   const directorySignal = AbortSignal.any([signal, directoryLifetime.signal]);
-  let directoryRead: AbortController | undefined;
+  let directoryRead:
+    { controller: AbortController; replacement: boolean } | undefined;
+  let directoryDirty = false;
   let employeeToRestore: string | undefined;
   let nativeTitleRecheck: number | undefined;
   directorySignal.addEventListener(
@@ -147,7 +149,8 @@ export function installEmployeeProductOwner(ctx: Context) {
 
   function directoryChanged() {
     if (directorySignal.aborted || !loginSessionId) return;
-    directoryRead?.abort();
+    // Do not let a snapshot from before this local write overwrite its receipt.
+    directoryRead?.controller.abort();
     // Keep a successful restore visible even when a previous-version shell
     // ignores the notice and another local mutation supersedes the read.
     if (employeeToRestore || window === parent) void refreshDirectory();
@@ -160,9 +163,17 @@ export function installEmployeeProductOwner(ctx: Context) {
 
   async function refreshDirectory() {
     if (directorySignal.aborted || !loginSessionId || switchingScope) return;
-    directoryRead?.abort();
+    const previous = directoryRead;
+    if (previous?.replacement && !previous.controller.signal.aborted) {
+      // One replacement per in-flight round. Later notices still get a
+      // fresh read, while a busy set of slots cannot cancel every response.
+      directoryDirty = true;
+      return;
+    }
+    previous?.controller.abort();
     const read = new AbortController();
-    directoryRead = read;
+    directoryRead = { controller: read, replacement: !!previous };
+    directoryDirty = false;
     const active = AbortSignal.any([directorySignal, read.signal]);
     const restoring = employeeToRestore;
     const nativeTitlesAtRequest = new Map(pendingNativeTitles);
@@ -242,10 +253,15 @@ export function installEmployeeProductOwner(ctx: Context) {
     } catch {
       // Keep the last authorized directory on a failed background read.
     } finally {
-      if (directoryRead === read) directoryRead = undefined;
+      const currentRead = directoryRead?.controller === read;
+      if (currentRead) directoryRead = undefined;
       if (!active.aborted && restoring && employeeToRestore === restoring) {
         employeeToRestore = undefined;
         if (!restored) notice('员工已恢复，暂时无法刷新员工列表。');
+      }
+      if (currentRead && directoryDirty) {
+        directoryDirty = false;
+        void refreshDirectory();
       }
     }
   }

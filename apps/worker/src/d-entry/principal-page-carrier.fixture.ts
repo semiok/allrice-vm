@@ -8,7 +8,7 @@ import { on, once } from 'node:events';
 import { createServer, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterEach, expect, vi } from 'vitest';
-import { WebSocket } from 'ws';
+import { WebSocket, type ClientOptions } from 'ws';
 import type {
   registerDEntryPageNativeRoot,
   getDEntryPageNativeRoot,
@@ -27,6 +27,7 @@ import { createDEntryPageMux } from './principal-profile-mux.js';
 import { createDEntryPageRequests } from './principal-requests.js';
 import { createDEntryProfile } from './profile.js';
 import {
+  dEntryPageReconnectHeader,
   DEntryProfileGraphSchema,
   DEntrySelectionInputSchema,
 } from '@allrice/contracts';
@@ -87,6 +88,7 @@ export async function fixture(
   newRoot = false,
   rootless = false,
   cleanupTimeoutMs = 3000,
+  legacyWorker = false,
 ) {
   const selected = issue('execute');
   const f = nativeEntryFixture();
@@ -538,6 +540,13 @@ export async function fixture(
   const gateway = createDEntryNativeGateway({
     port: (web.address() as AddressInfo).port,
     probe,
+    ...(legacyWorker && {
+      connect(url: URL, options: ClientOptions) {
+        // Older Workers do not acknowledge the internal reconnect header.
+        delete options.headers?.[dEntryPageReconnectHeader];
+        return new WebSocket(url, options);
+      },
+    }),
   });
   web.on(
     'upgrade',
@@ -549,7 +558,12 @@ export async function fixture(
     await gateway.close();
     await new Promise<void>((resolve) => web.close(() => resolve()));
   });
-  const connect = (scopeId?: string, token = sessionToken, suffix = '') => {
+  const connect = (
+    scopeId?: string,
+    token = sessionToken,
+    suffix = '',
+    protocols?: string[],
+  ) => {
     const query = new URLSearchParams({
       carrier: 'page',
       organizationId: f.identity.organizationId,
@@ -561,6 +575,7 @@ export async function fixture(
         '/api/v1/d-entry/native-mux?' +
         query +
         suffix,
+      protocols ?? [],
       { headers: { origin, cookie: 'allrice_session=' + token } },
     );
     client.on('error', () => {});

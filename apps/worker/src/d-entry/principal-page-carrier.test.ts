@@ -32,6 +32,8 @@ import {
 import { PendingPublication } from './profile.js';
 import { holdReleasedProfile } from './released-profile.js';
 import {
+  dEntryDirectoryProtocol,
+  dEntryPageReconnectProtocol,
   DEntryProfileBootstrapSchema,
   DEntryProfileGraphSchema,
   DEntrySelectionInputSchema,
@@ -155,6 +157,50 @@ it('answers a foreground round-trip only on the active owner stream', async () =
   await receive();
 });
 
+it.each([
+  { legacyWorker: false, legacyPage: false, status: 401 },
+  { legacyWorker: false, legacyPage: true, status: undefined },
+  { legacyWorker: true, legacyPage: false, status: undefined },
+])(
+  'negotiates reconnect only when both ends support it (%j)',
+  async ({ legacyWorker, legacyPage, status }) => {
+    const f = await fixture(undefined, false, false, 3000, legacyWorker);
+    const peer = f.connect(undefined, sessionToken, '', [
+      dEntryDirectoryProtocol,
+      ...(!legacyPage ? [dEntryPageReconnectProtocol] : []),
+    ]);
+    await once(peer, 'open');
+    const receive = messages(peer);
+    expect(peer.protocol).toBe(
+      legacyWorker || legacyPage
+        ? dEntryDirectoryProtocol
+        : dEntryPageReconnectProtocol,
+    );
+    send(peer, {
+      type: 'open',
+      streamId: 'life',
+      endpoint: '$d-entry/page',
+      payload: { args: {} },
+    });
+    const opened = await receive('life');
+    const scopeId = opened.value.scopeReference.scopeId;
+    const closed = once(peer, 'close');
+    f.loginRevoked.abort(new DataAccessError('authentication_required'));
+    expect(await receive('life')).toEqual({
+      type: 'item',
+      streamId: 'life',
+      value: { type: 'revoked', scopeId, ...(status && { status }) },
+    });
+    expect(await receive('life')).toEqual({
+      type: 'item',
+      streamId: 'life',
+      value: { type: 'closed', scopeId },
+    });
+    expect(await receive('life')).toEqual({ type: 'end', streamId: 'life' });
+    await closed;
+  },
+);
+
 it('requires the old scope to retire and rejects recovery with a changed login or VM binding', async () => {
   const f = await fixture();
   const old = await open(f);
@@ -199,12 +245,25 @@ it('requires the old scope to retire and rejects recovery with a changed login o
       error: { code: 'gateway/forbidden' },
     },
   );
-  vi.mocked(f.data.resolveAdmissionOwner).mockRejectedValueOnce(
-    Error('temporary admission dependency failure'),
-  );
+  const admit = vi.mocked(f.data.resolveAdmissionOwner);
+  admit.mockRejectedValueOnce(Error('temporary admission dependency failure'));
   const unavailable = await reconnect();
   expect(unavailable.result).toMatchObject({ type: 'error' });
   await unavailable.joined;
+
+  const siblingOwnsClaim = deferred();
+  const resolveAdmission = admit.getMockImplementation()!;
+  admit.mockImplementationOnce(async (input) => {
+    siblingOwnsClaim.resolve();
+    return resolveAdmission(input);
+  });
+  f.selectedRoot.mockImplementationOnce(async () => {
+    await siblingOwnsClaim.promise;
+    throw Error('temporary history read failure');
+  });
+  const withoutRoot = await reconnect();
+  expect(withoutRoot.result).toMatchObject({ type: 'error' });
+  await withoutRoot.joined;
   const recovered = await reconnect();
   expect(recovered.result).toMatchObject({
     type: 'item',

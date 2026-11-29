@@ -358,56 +358,67 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
     // The explicit editor open may bind a new root on an existing Host.
     // This path never starts a VM to make a missing cold source exist.
     const timing = dEntryStartupTiming('page-open');
-    const original = await timing.run('history-authority', () =>
-      readDEntryPageAuthority(() => history(token, input, signal)),
-    );
-    const existing = input.selection.threadId
-      ? await timing.run('history-root', () =>
-          readDEntryPageAuthority(() =>
-            deps.historyRoot(original.context, input.selection),
-          ),
+    // These reads precede the authority watcher and any admission. A peer
+    // employee-wide open may already own the reconnect claim.
+    async function readPreflight() {
+      const original = await timing.run('history-authority', () =>
+        readDEntryPageAuthority(() => history(token, input, signal)),
+      );
+      const existing = input.selection.threadId
+        ? await timing.run('history-root', () =>
+            readDEntryPageAuthority(() =>
+              deps.historyRoot(original.context, input.selection),
+            ),
+          )
+        : null;
+      if (reconnect) {
+        if (original.context.sessionId !== reconnect.sessionId)
+          throw new DataAccessError('authentication_required');
+        if (
+          !sameDEntryIdentity(original.identity, {
+            ...reconnect.identity,
+            threadId: input.selection.threadId ?? null,
+          }) ||
+          (input.selection.threadId && !existing)
         )
-      : null;
-    if (reconnect) {
-      if (original.context.sessionId !== reconnect.sessionId)
-        throw new DataAccessError('authentication_required');
+          throw denied();
+      }
       if (
-        !sameDEntryIdentity(original.identity, {
-          ...reconnect.identity,
-          threadId: input.selection.threadId ?? null,
-        }) ||
-        (input.selection.threadId && !existing)
+        previous &&
+        (!input.selection.threadId ||
+          !existing ||
+          !previous.root ||
+          existing.rootNativeSessionId === previous.root.rootNativeSessionId ||
+          original.context.sessionId !== previous.sessionId ||
+          !sameDEntryIdentity(original.identity, {
+            ...previous.identity,
+            threadId: input.selection.threadId,
+          }))
+      )
+        throw new DEntryPageSwitchUnavailable();
+      signal.throwIfAborted();
+      const data = deps.data();
+      if (!data) throw new DEntryNativeUnavailable();
+      if (existing && !sameDEntryIdentity(existing.identity, original.identity))
+        throw denied();
+      const auth = await timing.run('current-authority', () =>
+        readDEntryPageAuthority(() =>
+          currentDEntryRequest(deps, token, input, signal),
+        ),
+      );
+      if (
+        auth.context.sessionId !== original.context.sessionId ||
+        !sameDEntryIdentity(auth.identity, original.identity)
       )
         throw denied();
+      return { existing, data, auth };
     }
-    if (
-      previous &&
-      (!input.selection.threadId ||
-        !existing ||
-        !previous.root ||
-        existing.rootNativeSessionId === previous.root.rootNativeSessionId ||
-        original.context.sessionId !== previous.sessionId ||
-        !sameDEntryIdentity(original.identity, {
-          ...previous.identity,
-          threadId: input.selection.threadId,
-        }))
-    )
-      throw new DEntryPageSwitchUnavailable();
-    signal.throwIfAborted();
-    const data = deps.data();
-    if (!data) throw new DEntryNativeUnavailable();
-    if (existing && !sameDEntryIdentity(existing.identity, original.identity))
-      throw denied();
-    const auth = await timing.run('current-authority', () =>
-      readDEntryPageAuthority(() =>
-        currentDEntryRequest(deps, token, input, signal),
-      ),
+    const { existing, data, auth } = await readPreflight().catch(
+      (error: unknown) => {
+        onRetired?.();
+        throw error;
+      },
     );
-    if (
-      auth.context.sessionId !== original.context.sessionId ||
-      !sameDEntryIdentity(auth.identity, original.identity)
-    )
-      throw denied();
     const authority = await timing.run('watch-authority', () =>
       readDEntryPageAuthority(() =>
         deps.watch(auth.context, input.selection, auth.identity, signal),

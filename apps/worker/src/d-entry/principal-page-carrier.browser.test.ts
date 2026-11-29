@@ -176,6 +176,7 @@ it
     'skills-refresh',
     'automations-return',
     'cross-retain',
+    'cross-retain-reconnect-login',
     'baseline',
     'attached',
     'unattached',
@@ -217,7 +218,8 @@ it
     const wallet = scenario.startsWith('wallet-');
     const skillsRefresh = scenario === 'skills-refresh';
     const automationsReturn = scenario === 'automations-return';
-    const crossRetain = scenario === 'cross-retain';
+    const parkedLoginChange = scenario === 'cross-retain-reconnect-login';
+    const crossRetain = scenario === 'cross-retain' || parkedLoginChange;
     const warmRefresh = scenario === 'refresh';
     const reconnect = scenario.startsWith('reconnect-');
     let reconnectDenied = false;
@@ -270,6 +272,17 @@ it
     };
     const f = await fixture({ ...live, directory: release.directory });
     let dropTransport: (() => void) | undefined;
+    let dropParkedTransport: (() => void) | undefined;
+    if (parkedLoginChange)
+      f.web.on('upgrade', (request, socket) => {
+        const query = new URL(request.url!, f.origin).searchParams;
+        if (
+          query.get('employeeInstanceId') === f.selection.employeeInstanceId &&
+          query.get('carrier') === 'page' &&
+          !query.has('scopeId')
+        )
+          dropParkedTransport = () => socket.destroy();
+      });
     if (reconnect) {
       f.web.on('upgrade', (request, socket) => {
         if (
@@ -2331,13 +2344,16 @@ it
           unary.filter((method) => method === 'session/prompt'),
         ).toHaveLength(scenario === 'reconnect-background' ? 1 : 0);
       } else {
-        await page
-          .getByRole('heading', {
-            name:
-              scenario === 'reconnect-401' ? '请重新登录' : '当前请求未获授权',
-          })
-          .waitFor()
-          .catch(diagnostic);
+        if (scenario === 'reconnect-401') {
+          await page.waitForURL(
+            (url) => url.pathname === '/chatflow/4.0' && !url.search,
+          );
+        } else {
+          await page
+            .getByRole('heading', { name: '当前请求未获授权' })
+            .waitFor()
+            .catch(diagnostic);
+        }
         expect(await page.locator('iframe').count()).toBe(0);
         const replacements = scenario === 'reconnect-document-403' ? 1 : 0;
         expect({ documentLoads, socketCount }).toEqual({
@@ -2809,10 +2825,14 @@ it
       await context.addCookies([
         { name: 'allrice_session', value: otherToken, url: f.origin },
       ]);
-      f.loginRevoked.abort();
+      // The background slot is the first and only owner to notice the new
+      // login during recovery. The visible slot must also be withdrawn.
+      if (parkedLoginChange) dropParkedTransport!();
+      else f.loginRevoked.abort();
       await page.waitForURL(
         (url) => url.pathname === '/chatflow/4.0' && !url.search,
       );
+      if (parkedLoginChange) f.loginRevoked.abort();
       await expect.poll(() => page.locator('iframe').count()).toBe(0);
       expect(f.pageSignals.get(firstScope)?.aborted).toBe(true);
       expect(f.pageSignals.get(fourthScope)?.aborted).toBe(true);
@@ -2906,13 +2926,15 @@ it
           exact: true,
         })
         .click();
-      await dock(nativeId)
-        .getByRole('button', {
-          name: 'AllRice 账号',
-          exact: true,
-        })
+      const settings = workbench.getByRole('dialog', {
+        name: '设置',
+        exact: true,
+      });
+      await settings
+        .getByRole('button', { name: '账号管理', exact: true })
         .waitFor();
-      await closeWorkbenchPane(nativeId, '设置');
+      await page.keyboard.press('Escape');
+      await settings.waitFor({ state: 'hidden' });
       await openWorkbenchPane(nativeId, '能力');
       await dock(nativeId)
         .getByRole('button', {

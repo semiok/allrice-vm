@@ -4,6 +4,7 @@ import {
   DEntryPageDirectoryChangedSchema,
   dEntryDirectoryProtocol,
   DEntryPageOpenedSchema,
+  dEntryPageReconnectProtocol,
   DEntryPageRevokedSchema,
   DEntryPageSkillRefreshSchema,
   DEntryPageSwitchResultSchema,
@@ -87,7 +88,11 @@ export function openNativePageCarrier(
       undefined,
       warm,
     ),
-    onDirectoryChanged ? dEntryDirectoryProtocol : undefined,
+    options.onDisconnected || options.reconnect
+      ? [dEntryDirectoryProtocol, dEntryPageReconnectProtocol]
+      : onDirectoryChanged
+        ? dEntryDirectoryProtocol
+        : undefined,
   );
   let scopeId: string | undefined;
   let carrierSelection = selection;
@@ -128,6 +133,7 @@ export function openNativePageCarrier(
       document.hidden ||
       !navigator.onLine ||
       !scopeId ||
+      socket.protocol !== dEntryPageReconnectProtocol ||
       complete ||
       requested ||
       probeTimer !== undefined ||
@@ -177,6 +183,7 @@ export function openNativePageCarrier(
       !requested &&
       !revoked &&
       scopeId &&
+      socket.protocol === dEntryPageReconnectProtocol &&
       options.onDisconnected?.();
     closeMux(suspended ? 'suspend' : 'close');
     if (!revoked && !suspended) onRevoked(reason);
@@ -194,6 +201,11 @@ export function openNativePageCarrier(
     () => {
       if (requested) return;
       try {
+        if (
+          options.reconnect &&
+          socket.protocol !== dEntryPageReconnectProtocol
+        )
+          throw new EmployeeEntryError(503);
         send({
           type: 'open',
           endpoint: '$d-entry/page',
