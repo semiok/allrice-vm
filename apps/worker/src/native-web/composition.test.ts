@@ -2003,9 +2003,10 @@ it('scheduled bootstrap starts the native scheduler and obtains editor proof onl
     await f.service.close();
   }
 });
-it.each([true, false])(
-  'joins archive and obtains the dormant employee’s real owner before activity sampling (archive notification: %s)',
-  async (notified) => {
+it.each(['notified', 'not yet notified', 'dispatch disconnected'] as const)(
+  'joins archive and prepares the dormant employee’s real owner for activity sampling (%s)',
+  async (scenario) => {
+    const disconnect = scenario === 'dispatch disconnected';
     const f = capacityFixture(createProductionEmployeeRuntime({}, 20)!);
     const [opened, dormant] = f.web.receipt.endpoints;
     const temporary = { ...dormant!, employeeInstanceId: randomUUID() };
@@ -2027,7 +2028,14 @@ it.each([true, false])(
     const dispatch = vi.fn(
       (record: typeof census): PersonVmGuestLaunchDispatch => {
         expect(record).toBe(census);
-        return (active, start) => start(active);
+        return async (active, start) => {
+          try {
+            return await start(active);
+          } catch (error) {
+            if (!disconnect) throw error;
+            throw new AggregateError([new Error('PG disconnected'), error]);
+          }
+        };
       },
     );
     open.mockResolvedValueOnce(owner).mockResolvedValueOnce(archived);
@@ -2035,6 +2043,20 @@ it.each([true, false])(
       expect(context).toBeUndefined();
       expect(dispatchLaunch).toBeTypeOf('function');
       expect(f.service.openedActivityOwnerForStop(f.binding)).toBe(false);
+      if (disconnect) {
+        try {
+          await dispatchLaunch(signal(), async () => {
+            throw new PersonVmError('CLEANUP_INCOMPLETE');
+          });
+          throw new Error('Expected unacknowledged launch');
+        } catch (error) {
+          expect(error).toMatchObject({ code: 'CLEANUP_INCOMPLETE' });
+          throw new NativeWebGuestLaunchUnacknowledged(
+            f.binding,
+            error as PersonVmError,
+          );
+        }
+      }
       await dispatchLaunch(signal(), async () => 'dormant-native-job');
       return dormantOwner;
     });
@@ -2052,17 +2074,26 @@ it.each([true, false])(
         async (entry) =>
           entry.employeeInstanceId === temporary.employeeInstanceId,
       );
-      if (notified) await f.notifyArchive(temporary.employeeInstanceId);
+      if (scenario === 'notified')
+        await f.notifyArchive(temporary.employeeInstanceId);
       expect(() => f.service.activityCatalogs(f.binding, signal())).toThrow(
         'RUNTIME_NOT_READY',
       );
       const authority = { read: vi.fn(async () => census), dispatch };
-      await f.service.completeActivityRoster(
-        f.binding,
-        authority,
-        check,
-        signal(),
-      );
+      const complete = () =>
+        f.service.completeActivityRoster(f.binding, authority, check, signal());
+      if (disconnect) {
+        await expect(complete()).rejects.toBeInstanceOf(
+          NativeWebGuestLaunchUnacknowledged,
+        );
+        await expect(complete()).rejects.toMatchObject({
+          code: 'ACTIVITY_UNKNOWN',
+        });
+        expect(open).toHaveBeenCalledTimes(3);
+        await f.service.retireAfterNativeStop(f.binding, signal());
+        return;
+      }
+      await complete();
       expect(archived.close).toHaveBeenCalledOnce();
       expect(open).toHaveBeenCalledTimes(3);
       expect(dispatch).toHaveBeenCalledOnce();

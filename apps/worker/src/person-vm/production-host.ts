@@ -1344,9 +1344,17 @@ export function createProductionPersonVmHost(input: {
         signal: AbortSignal,
       ) {
         signal.throwIfAborted();
-        const roster = await trustedDatabase.begin(
-          'isolation level repeatable read read only',
-          (tx) => readCurrentPersonVmWakeRoster(tx, binding),
+        const roster = await withOwnedPersonVmAuthorityTransaction(
+          trustedDatabase,
+          'isolation level repeatable read',
+          signal,
+          async (tx, active) => {
+            // Reads run under a stop lease. A blocked table lookup must not
+            // pin that lease beyond the bounded preparation budget.
+            await tx`set local statement_timeout = '2s'`;
+            active.throwIfAborted();
+            return readCurrentPersonVmWakeRoster(tx, binding);
+          },
         );
         signal.throwIfAborted();
         if (!roster) throw new PersonVmError('ACTIVITY_UNKNOWN');
@@ -1367,9 +1375,14 @@ export function createProductionPersonVmHost(input: {
             (signal, launch) =>
               withOwnedPersonVmAuthorityTransaction(
                 trustedDatabase,
-                'isolation level repeatable read',
+                'isolation level read committed',
                 signal,
                 async (tx, active) => {
+                  // Roster writers take the user's row before changing its
+                  // census. Read the census after taking the same lock.
+                  const [person] = await tx`select id from allrice_users
+                    where id=${binding.personId} for share nowait`;
+                  if (!person) throw new PersonVmError('AUTHORIZATION_DENIED');
                   const current = await readCompletePersonVmWakeRoster(
                     tx,
                     binding,
@@ -1433,12 +1446,10 @@ export function createProductionPersonVmHost(input: {
         await check(signal);
         // Normal idle samples on a complete running group never need an
         // extra physical lease. The later native/SQL sample rechecks it.
+        const roster = await readActivityRoster(binding, signal);
         if (
-          nativeStartup.activityRosterIsCurrent(
-            binding,
-            await readActivityRoster(binding, signal),
-            signal,
-          )
+          !nativeStartup.activityRosterFits(binding, roster) ||
+          nativeStartup.activityRosterIsCurrent(binding, roster, signal)
         )
           return;
         await admission.recoverJoinedPublicEgress(binding.personId, signal);
@@ -1595,7 +1606,8 @@ export function createProductionPersonVmHost(input: {
                     );
                 },
                 IDLE_RECONCILE_TIMEOUT_MS +
-                  providers!.configuration.web.startupTimeoutMs,
+                  (employeeRuntime?.maxRunning ?? 1) *
+                    providers!.configuration.web.startupTimeoutMs,
               );
             }
           }

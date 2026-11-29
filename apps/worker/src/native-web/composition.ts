@@ -781,13 +781,33 @@ export function createAssignedNativeWebStartup(input: {
           nativeWebLaunchOnGuest(launch, guestAddress),
           context,
           stopAuthority && {
-            dispatchLaunch: (signal, launch) =>
-              stopAuthority.dispatch(roster)(signal, (active) => {
-                active.throwIfAborted();
-                // Even a lost dispatch ACK can have started the scheduler.
-                group.openedForStop = true;
-                return launch(active);
-              }),
+            async dispatchLaunch(signal, launch) {
+              let unconfirmed = false;
+              try {
+                return await stopAuthority.dispatch(roster)(
+                  signal,
+                  async (active) => {
+                    active.throwIfAborted();
+                    // Even a lost dispatch ACK can have started the scheduler.
+                    group.openedForStop = true;
+                    try {
+                      return await launch(active);
+                    } catch (error) {
+                      unconfirmed =
+                        error instanceof PersonVmError &&
+                        error.code === 'CLEANUP_INCOMPLETE';
+                      throw error;
+                    }
+                  },
+                );
+              } catch (cause) {
+                // Preserve the native failure's cleanup contract even when the
+                // joined SQL transaction also failed and aggregated both errors.
+                if (unconfirmed)
+                  throw new PersonVmError('CLEANUP_INCOMPLETE', { cause });
+                throw cause;
+              }
+            },
           },
         );
         await scope.assertCurrent();
@@ -1367,6 +1387,14 @@ export function createAssignedNativeWebStartup(input: {
         reportCapacity,
       );
     },
+    activityRosterFits(binding: PersonVmBinding, roster: PersonVmWebRoster) {
+      const group = running.get(binding.vmId);
+      return (
+        !!group?.slots &&
+        sameVmBinding(group.binding, binding) &&
+        roster.entries.length <= (group.runtimeLimit ?? group.slots.length)
+      );
+    },
     activityRosterIsCurrent(
       binding: PersonVmBinding,
       roster: PersonVmWebRoster,
@@ -1432,23 +1460,32 @@ export function createAssignedNativeWebStartup(input: {
       if (this.activityRosterIsCurrent(binding, roster, signal)) return;
       await update(group, async () => {
         assertGroup();
+        if (!this.activityRosterFits(binding, roster))
+          throw new PersonVmError('ACTIVITY_UNKNOWN');
         for (const [id, owner] of group.owners) {
           const endpoint = ownerEndpoint(group, id);
           const entry = roster.entries.find(
             ({ employeeInstanceId }) => employeeInstanceId === id,
           );
           if (entry && endpoint && sameEmployee(entry, endpoint)) continue;
-          if (entry || !endpoint || !(await confirmArchive(group, endpoint)))
-            throw new PersonVmError('ACTIVITY_UNKNOWN');
-          await check(signal);
-          assertGroup();
-          await retireEmployee(group, endpoint, owner, () =>
-            joinEmployeeOwner(group, owner),
-          );
+          if (!endpoint) throw new PersonVmError('ACTIVITY_UNKNOWN');
+          if (entry) {
+            const exited = owner.retireAfterJobExit(binding);
+            if (!exited) throw new PersonVmError('ACTIVITY_UNKNOWN');
+            await check(signal);
+            assertGroup();
+            await retireEmployee(group, endpoint, owner, () => exited);
+          } else {
+            if (!(await confirmArchive(group, endpoint)))
+              throw new PersonVmError('ACTIVITY_UNKNOWN');
+            await check(signal);
+            assertGroup();
+            await retireEmployee(group, endpoint, owner, () =>
+              joinEmployeeOwner(group, owner),
+            );
+          }
         }
         group.census = roster.entries;
-        if (roster.entries.length > (group.runtimeLimit ?? slots.length))
-          throw new PersonVmError('ACTIVITY_UNKNOWN');
       });
       for (const entry of roster.entries) {
         assertGroup();
@@ -1666,6 +1703,10 @@ export function createAssignedNativeWebStartup(input: {
       editor: PersonVmEditorSelection,
       signal: AbortSignal,
     ): AbortSignal;
+    activityRosterFits(
+      binding: PersonVmBinding,
+      roster: PersonVmWebRoster,
+    ): boolean;
     activityRosterIsCurrent(
       binding: PersonVmBinding,
       roster: PersonVmWebRoster,
