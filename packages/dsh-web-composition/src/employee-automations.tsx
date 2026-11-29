@@ -1,0 +1,280 @@
+import {
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ComponentType,
+} from 'react';
+import type { Context } from '@deepseek-ai/cordis';
+import type { StoredEntry } from '@deepseek-ai/dsh-client-ui-slots';
+import { Button, Modal } from '@deepseek-ai/dsh-client-ui-primitives';
+import type {} from '@deepseek-ai/dsh-client-ui-schedule/client';
+import {
+  getScheduleDirectory,
+  subscribeScheduleDirectory,
+} from '../../../apps/web/lib/d-entry/schedule-directory';
+import styles from './employee-automations.module.css';
+
+type Employee = { id: string; name: string };
+type Navigation = {
+  employees(): Promise<Employee[]>;
+  create(employeeId: string): void;
+  open(employeeId: string, threadId: string): void;
+};
+type Sessions = {
+  ids: readonly string[];
+  byId: Record<string, { title?: string }>;
+};
+type Catalog = { records: readonly { id: string }[] };
+type NativeProps = {
+  useSessions: <T>(select: (value: Sessions) => T) => T;
+  useCatalog: <T>(select: (value: Catalog) => T) => T;
+  onOpenSession(sessionId: string): void;
+  onNewTask?(): void;
+};
+
+function showEmployeeLabels(
+  root: HTMLElement,
+  directory: NonNullable<ReturnType<typeof getScheduleDirectory>>,
+) {
+  const employees = new Map(
+    directory.employees.map(({ id, name }) => [id, name]),
+  );
+  const tasks = new Map(
+    directory.tasks.map((task) => [task.id, employees.get(task.employeeId)]),
+  );
+  const update = () => {
+    const rows = root.querySelectorAll(
+      '[data-testid="task-manager-page"] li button[aria-describedby]',
+    );
+    for (const row of rows) {
+      const target = row.getAttribute('aria-describedby');
+      const id = target?.split('-metadata-')[1];
+      const metadata = target && document.getElementById(target);
+      if (!id || !metadata || !row.contains(metadata)) continue;
+      const name = tasks.get(id);
+      let label = metadata.querySelector<HTMLElement>(
+        '[data-allrice-schedule-employee]',
+      );
+      if (!name) {
+        label?.remove();
+        continue;
+      }
+      if (!label) {
+        label = document.createElement('span');
+        label.dataset.allriceScheduleEmployee = '';
+        label.className = styles.employeeLabel!;
+        metadata.prepend(label);
+      }
+      if (label.textContent !== name) label.textContent = name;
+    }
+  };
+  const observer = new MutationObserver(update);
+  observer.observe(root, { childList: true, subtree: true });
+  update();
+  return () => {
+    observer.disconnect();
+    root
+      .querySelectorAll('[data-allrice-schedule-employee]')
+      .forEach((node) => node.remove());
+  };
+}
+
+function wrapSchedule(
+  Native: ComponentType<NativeProps>,
+  navigation: Navigation,
+  manager: boolean,
+) {
+  return function EmployeeSchedule(input: object) {
+    const props = input as NativeProps;
+    const directory = useSyncExternalStore(
+      subscribeScheduleDirectory,
+      getScheduleDirectory,
+    );
+    const [choices, setChoices] = useState<Employee[] | null>(null);
+    const [failure, setFailure] = useState(false);
+    const container = useRef<HTMLDivElement>(null);
+    const sessions = props.useSessions((value) => value);
+    const catalog = props.useCatalog((value) => value);
+    const employees = new Map(
+      directory?.employees.map(({ id, name }) => [id, name]),
+    );
+    const tasks = new Map(directory?.tasks.map((row) => [row.id, row]));
+    const links = new Map(directory?.tasks.map((row) => [row.sessionId, row]));
+    const projected = {
+      ...sessions,
+      ids: [...sessions.ids],
+      byId: { ...sessions.byId },
+    };
+    for (const { sessionId, threadId, employeeId } of links.values()) {
+      if (!threadId) {
+        projected.ids = projected.ids.filter((id) => id !== sessionId);
+        continue;
+      }
+      if (!projected.ids.includes(sessionId)) projected.ids.push(sessionId);
+      const title = projected.byId[sessionId]?.title;
+      projected.byId[sessionId] = {
+        ...projected.byId[sessionId],
+        title: [employees.get(employeeId), title].filter(Boolean).join(' · '),
+      };
+    }
+    useEffect(() => {
+      if (manager && container.current && directory)
+        return showEmployeeLabels(container.current, directory);
+    }, [directory]);
+
+    function start() {
+      void navigation.employees().then(
+        (people) => {
+          if (people.length === 1) navigation.create(people[0]!.id);
+          else if (people.length > 1) setChoices(people);
+        },
+        () => setFailure(true),
+      );
+    }
+
+    const offline = directory?.employees.filter(({ available }) => !available);
+    const native = (
+      <Native
+        {...props}
+        useSessions={(select) => select(projected)}
+        useCatalog={(select) =>
+          select(
+            manager
+              ? {
+                  ...catalog,
+                  records: directory
+                    ? catalog.records.filter(({ id }) => tasks.has(id))
+                    : [],
+                }
+              : catalog,
+          )
+        }
+        onOpenSession={(id) => {
+          const link = links.get(id);
+          if (link?.threadId) navigation.open(link.employeeId, link.threadId);
+          else setFailure(true);
+        }}
+        {...(manager && { onNewTask: start })}
+      />
+    );
+
+    return (
+      <>
+        {manager ? (
+          <div className={styles.panel} ref={container}>
+            {(!!offline?.length || failure) && (
+              <div className={styles.notice} role="status">
+                {failure
+                  ? '暂时无法打开，请重试。'
+                  : `暂未取得任务清单：${offline?.map(({ name }) => name).join('、')}`}
+              </div>
+            )}
+            {native}
+          </div>
+        ) : (
+          native
+        )}
+        {choices && (
+          <Modal
+            open
+            title="选择员工"
+            closeLabel="关闭"
+            onClose={() => setChoices(null)}
+          >
+            <div className={styles.choices}>
+              {choices.map(({ id, name }, index) => (
+                <Button
+                  key={id}
+                  variant="outline"
+                  data-modal-autofocus={index === 0 ? '' : undefined}
+                  onClick={() => {
+                    setChoices(null);
+                    navigation.create(id);
+                  }}
+                >
+                  {name}
+                </Button>
+              ))}
+            </div>
+          </Modal>
+        )}
+      </>
+    );
+  };
+}
+
+/** Keep native slot, catalog state, and action callbacks. Replace only the
+ * navigation callback and add the read-only owner presentation. */
+export function bindEmployeeAutomations(ctx: Context, navigation: Navigation) {
+  ctx.inject(['slots'], (scope) => {
+    function decorate(name: 'main' | 'sidebar.right.pane.tab', key: string) {
+      return scope.slots.inject(name, () => {
+        let active = true;
+        let queued = false;
+        let source: StoredEntry | undefined;
+        let dispose: (() => void) | undefined;
+        const reconcile = () => {
+          queued = false;
+          if (!active) return;
+          const next = scope.slots
+            .entries(name)
+            .find(
+              (entry) =>
+                entry.options.key === key &&
+                entry.locale === 'schedule.manager' &&
+                entry.options.priority !== -100,
+            );
+          if (next === source) return;
+          source = next;
+          dispose?.();
+          dispose = undefined;
+          if (!next?.inject) return;
+          const Native = next.component as ComponentType<NativeProps>;
+          const Wrapper = wrapSchedule(Native, navigation, name === 'main');
+          if (name === 'main')
+            dispose = scope.slots.register(
+              {
+                name,
+                key,
+                priority: -100,
+                locale: 'schedule.manager',
+                inject: next.inject as () => object,
+              },
+              Wrapper,
+            );
+          else
+            dispose = scope.slots.register(
+              {
+                name,
+                key,
+                priority: -100,
+                locale: 'schedule.manager',
+                inject: next.inject as () => object,
+              },
+              Wrapper,
+            );
+        };
+        const schedule = () => {
+          if (queued || !active) return;
+          queued = true;
+          queueMicrotask(reconcile);
+        };
+        const off = scope.on('slots/changed', (slot) => {
+          if (slot === name) schedule();
+        });
+        schedule();
+        return () => {
+          active = false;
+          off();
+          dispose?.();
+        };
+      });
+    }
+    decorate('main', 'schedules');
+    decorate(
+      'sidebar.right.pane.tab',
+      '@deepseek-ai/dsh-client-ui-schedule/task',
+    );
+  });
+}

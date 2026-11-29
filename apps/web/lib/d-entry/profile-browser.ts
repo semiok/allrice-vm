@@ -11,6 +11,7 @@ import {
   decodeDEntryRegisteredThread,
 } from '@allrice/contracts';
 import { z } from 'zod';
+import { publishScheduleDirectory } from './schedule-directory';
 import type { EarlyProfileBundles } from './initial-document';
 import {
   findPublicProfileBundle,
@@ -473,6 +474,13 @@ export function nativeProfileDocument(
             }).then(async (reply) => {
               const bytes = await reply.arrayBuffer();
               signal.throwIfAborted();
+              if (request.method === 'schedule/catalog') {
+                const decoded = JSON.parse(new TextDecoder().decode(bytes));
+                const { scheduleDirectory, ...native } = decoded;
+                publishScheduleDirectory(scheduleDirectory);
+                if (scheduleDirectory)
+                  return Response.json(native, { status: reply.status });
+              }
               if (
                 request.method === 'session/create' ||
                 request.method === 'session/fork'

@@ -29,7 +29,10 @@ export type NativeOwnedUnary =
   | 'session/projections'
   | 'workspace/create'
   | 'goals/get'
-  | 'schedule/catalog';
+  | 'schedule/catalog'
+  | 'schedule/history'
+  | 'schedule/update'
+  | 'schedule/delete';
 
 /** Dedicated outbound resources; never the global fetch pool or a listener. */
 export function nativeWebTransport(

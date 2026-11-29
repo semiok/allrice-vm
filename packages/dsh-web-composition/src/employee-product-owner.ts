@@ -9,6 +9,8 @@ import { readDEntryEmployeeSkills } from '../../../apps/web/app/chatflow/employe
 import type { EmployeeSkillWriteStore } from '../../../apps/web/app/chatflow/employee-skills-host';
 import {
   employeeChoice,
+  employeeChoiceId,
+  employeeChoices,
   sessionEmployeeKey,
 } from '../../../apps/web/app/chatflow/employee-instances';
 import { unreadKeys } from '../../../apps/web/app/chatflow/workbench-modules';
@@ -38,6 +40,7 @@ import {
   type EmployeePanelsSnapshot,
 } from './employee-panels';
 import { bindEmployeeSettings } from './employee-settings-port';
+import { bindEmployeeAutomations } from './employee-automations';
 
 function position<T>() {
   let snapshot: T | null = null;
@@ -462,6 +465,35 @@ export function installEmployeeProductOwner(ctx: Context) {
     )
       throw Error('Employee catalog changed');
     return workspace;
+  });
+  bindEmployeeAutomations(ctx, {
+    async employees() {
+      const workspace =
+        sidebar.getSnapshot()?.tree.workspace ?? (await workspaceTask);
+      signal.throwIfAborted();
+      return employeeChoices(workspace).map((employee) => ({
+        id: employeeChoiceId(employee),
+        name: employee.currentVersion.manifest.name,
+      }));
+    },
+    create(employeeId) {
+      if (signal.aborted || switchingScope) return;
+      const tree = sidebar.getSnapshot()?.tree;
+      if (!tree || !employeeChoice(tree.workspace, employeeId)) return;
+      ctx.layout.selectPanel(null);
+      tree.onNewSession(employeeId);
+    },
+    open(employeeId, target) {
+      if (signal.aborted || switchingScope) return;
+      if (
+        employeeId === selection.employeeInstanceId &&
+        target === activeThreadId
+      ) {
+        ctx.layout.selectPanel(null);
+        return;
+      }
+      navigate(employeeId, target);
+    },
   });
 
   function registerThread(event: Event) {

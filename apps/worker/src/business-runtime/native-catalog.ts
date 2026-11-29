@@ -208,6 +208,27 @@ export function createDEntryNativeCatalogPort(input: {
               context = who;
             });
           },
+          ...(owner.owner.runSchedule && {
+            runSchedule(
+              endpoint: Parameters<
+                NonNullable<ResolvedDEntryNativeOwner['runSchedule']>
+              >[0],
+              args: Record<string, unknown>,
+              caller: AbortSignal,
+            ) {
+              const who = context;
+              return own(() =>
+                owner.owner.runSchedule(
+                  endpoint,
+                  args,
+                  async (active) => {
+                    await current(who, active);
+                  },
+                  AbortSignal.any([caller, revoked]),
+                ),
+              );
+            },
+          }),
           acquirePrincipal(who, issue, caller) {
             if (!sameDEntryIdentity(issue.identity, identity)) deny();
             return principalChildren.acquire({

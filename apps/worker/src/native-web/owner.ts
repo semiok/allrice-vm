@@ -58,6 +58,7 @@ import {
   readNativeProfileActivity,
 } from './activity.js';
 import { nativeWebTransport, type NativeOwnedUnary } from './transport.js';
+import type { NativeScheduleAction } from '../d-entry/schedules.js';
 import { nativeSetupError, nativeSetupTarget } from './startup-diagnostic.js';
 import {
   deferredPromptFact,
@@ -1186,6 +1187,24 @@ export async function openNativeWebOwner(input: {
           if (!isDeepStrictEqual(value, parsed))
             throw new PersonVmError('PROVIDER_FAILED');
           return parsed;
+        });
+      },
+      runSchedule(
+        endpoint: NativeScheduleAction,
+        args: Record<string, unknown>,
+        assertCurrent: (signal: AbortSignal) => Promise<void>,
+        caller: AbortSignal,
+      ) {
+        const method = SCHEDULE_REMOTE.methods[endpoint];
+        const parsed = method.input({ strict: true }).create().parse(args);
+        return readCurrent(caller, assertCurrent, async (active) => {
+          const result = await readUnaryReply(endpoint, parsed, active);
+          return result.ok
+            ? {
+                ok: true as const,
+                value: method.result.create().parse(result.value),
+              }
+            : result;
         });
       },
       /** The existing native index supplies the running Host's own graph.

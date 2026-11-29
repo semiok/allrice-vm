@@ -31,6 +31,7 @@ import { createDEntryHttpReplies } from './http-replies.js';
 import { authorizeDEntryNativeInvocation } from './native-invocation.js';
 import { pageRemoteFailure } from './principal-profile-mux.js';
 import type { createDEntryPageRequests } from './principal-requests.js';
+import { scheduleEndpoints } from './schedules.js';
 
 const reply = (rpcId: string, result: object) => ({
   type: 'server-response',
@@ -190,7 +191,20 @@ export function createDEntryPageRpc(
                 let native: Response;
                 let created: string | undefined;
                 try {
-                  if (attachment) {
+                  const schedule = scheduleEndpoints.find(
+                    (name) => name === endpoint,
+                  );
+                  if (schedule && page.schedule && page.root) {
+                    const { result, directory } = await page.schedule(
+                      schedule,
+                      args,
+                      active,
+                    );
+                    native = Response.json({
+                      ...reply(rpcId, result),
+                      ...(directory && { scheduleDirectory: directory }),
+                    });
+                  } else if (attachment) {
                     const result = await page.scope.invoke(
                       {
                         scopeId: input.scopeId,

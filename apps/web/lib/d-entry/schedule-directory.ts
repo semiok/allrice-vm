@@ -1,0 +1,41 @@
+import { z } from 'zod';
+
+const schema = z.object({
+  employees: z.array(
+    z.object({
+      id: z.uuid(),
+      name: z.string(),
+      available: z.boolean(),
+    }),
+  ),
+  tasks: z.array(
+    z.object({
+      id: z.string(),
+      sessionId: z.string(),
+      employeeId: z.uuid(),
+      threadId: z.uuid().optional(),
+    }),
+  ),
+});
+
+type ScheduleDirectory = z.infer<typeof schema>;
+const key = Symbol.for('allrice.d-entry.schedule-directory');
+const changed = 'allrice:d-entry:schedule-directory';
+
+export function publishScheduleDirectory(value: unknown) {
+  const parsed = schema.safeParse(value);
+  Object.defineProperty(document, key, {
+    configurable: true,
+    value: parsed.success ? parsed.data : null,
+  });
+  document.dispatchEvent(new Event(changed));
+}
+
+export function getScheduleDirectory(): ScheduleDirectory | null {
+  return Reflect.get(document, key) ?? null;
+}
+
+export function subscribeScheduleDirectory(notify: () => void) {
+  document.addEventListener(changed, notify);
+  return () => document.removeEventListener(changed, notify);
+}
