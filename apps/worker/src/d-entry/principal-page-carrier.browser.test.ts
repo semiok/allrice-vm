@@ -4421,8 +4421,8 @@ it
       await context.addCookies([
         { name: 'allrice_session', value: otherToken, url: f.origin },
       ]);
-      // The background slot is the first and only owner to notice the new
-      // login during recovery. The visible slot must also be withdrawn.
+      const parkedSocket = pageSockets.get(a);
+      const visibleSocket = pageSockets.get(d);
       if (outerSidebar) {
         const refused = deferred<void>();
         await page.route(
@@ -4443,15 +4443,12 @@ it
             throw Error('Expected old-login thread creation to be refused');
           }),
         ]);
-      } else {
-        const parkedSocket = pageSockets.get(a);
-        const visibleSocket = pageSockets.get(d);
-        if (parkedLoginChange) {
-          expect(parkedSocket?.destroyed).toBe(false);
-          expect(visibleSocket?.destroyed).toBe(false);
-          parkedSocket!.destroy();
-        } else f.loginRevoked.abort();
-      }
+      } else if (parkedLoginChange) {
+        // The background slot sees the new login first during recovery.
+        expect(parkedSocket?.destroyed).toBe(false);
+        expect(visibleSocket?.destroyed).toBe(false);
+        parkedSocket!.destroy();
+      } else f.loginRevoked.abort();
 
       await page.waitForURL(
         (url) => url.pathname === '/chatflow/4.0' && !url.search,
