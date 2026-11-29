@@ -252,6 +252,7 @@ it
     'wallet-messages',
     'wallet-port-transfer',
     'wallet-attach-retry',
+    'wallet-switch',
     'iframe-socket-wrapper',
     'wallet-port-clone-failure',
     'wallet-skills-refresh',
@@ -272,7 +273,9 @@ it
     const coldAssets = scenario === 'cold-assets';
     const bench = coldAssets && process.env.ALLRICE_RUN_ASSET_BENCH;
     const stall = scenario === 'stall';
-    const switching = scenario === 'switch' || scenario === 'baseline';
+    const wrappedSwitch = scenario === 'wallet-switch';
+    const switching =
+      scenario === 'switch' || scenario === 'baseline' || wrappedSwitch;
     const outerCreate = scenario === 'outer-create';
     const sidebarCreate = scenario === 'sidebar-create-after-switch';
     const nativeCreate =
@@ -289,6 +292,7 @@ it
     const dropsPorts =
       scenario === 'wallet-port-transfer' ||
       losesFirstAttach ||
+      wrappedSwitch ||
       scenario === 'wallet-skills-refresh' ||
       rejectsClone;
     const skillsRefresh =
@@ -2771,6 +2775,27 @@ it
       await expect
         .poll(() => errors.includes('404 /wallet-extension-chunk.js'))
         .toBe(true);
+      if (wrappedSwitch) {
+        const id = 'root-' + otherThread;
+        const row = workbench.locator(
+          '[data-row-key="session:' + otherThread + '"]',
+        );
+        await row.press('Enter');
+        await page.waitForURL(
+          (url) => url.searchParams.get('threadId') === otherThread,
+        );
+        await workbench
+          .locator(
+            '[data-conversation-session="' +
+              id +
+              '"] [data-composer-input][contenteditable="true"]',
+          )
+          .waitFor();
+        expect(await row.getAttribute('aria-selected')).toBe('true');
+        expect(nativeEventOpens).toBe(1);
+        expect(socketCount).toBe(1);
+        expect(documentLoads).toBe(1);
+      }
       if (scenario === 'wallet-write') {
         const persisted = await workbench
           .locator('#app')
