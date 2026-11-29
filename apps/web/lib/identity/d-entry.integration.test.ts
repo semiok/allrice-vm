@@ -2793,15 +2793,23 @@ suite(
           },
         ]);
         expect(await readPersonNativeWebRoster(owner)).toEqual(roster);
-        const readRoster = (sessionId?: string) =>
+        const readRoster = (
+          sessionId?: string,
+          viewerId = ownerId,
+          employeeInstanceId = instance.id,
+        ) =>
           readWorkspace(
             new Request(
               'https://allrice.test/api/v1/workspace?' +
-                new URLSearchParams({ ...selection, entry: '4.0' }),
+                new URLSearchParams({
+                  ...selection,
+                  employeeInstanceId,
+                  entry: '4.0',
+                }),
               {
                 headers: {
                   ...headers,
-                  'x-allrice-expected-viewer-id': ownerId,
+                  'x-allrice-expected-viewer-id': viewerId,
                   ...(sessionId && {
                     'x-allrice-expected-session-id': sessionId,
                   }),
@@ -2811,6 +2819,13 @@ suite(
           );
         expect((await readRoster()).status).toBe(401);
         expect((await readRoster(randomUUID())).status).toBe(401);
+        expect((await readRoster(owner.sessionId, f.user)).status).toBe(403);
+        expect(
+          (await readRoster(owner.sessionId, ownerId, f.assignment)).status,
+        ).toBe(404);
+        await expect(
+          readDEntryEmployeeDirectory(owner, selection, signal),
+        ).rejects.toMatchObject({ code: 'not_found' });
         const prewarmDirectory = await readRoster(owner.sessionId);
         expect(prewarmDirectory.status).toBe(200);
         expect(await prewarmDirectory.json()).toMatchObject({
@@ -2850,6 +2865,9 @@ suite(
         await expect(
           readDEntryEmployeeDirectory(owner, native, signal),
         ).rejects.toMatchObject({ code: 'not_found' });
+        expect(await (await readRoster(owner.sessionId)).json()).toMatchObject({
+          sessions: [],
+        });
         const identity = await requireDEntryNativeIdentity(owner, native);
         const receipt = creation({ org: f.org, user: ownerId });
         const createRoot = vi.fn(async () => receipt);
@@ -2872,6 +2890,9 @@ suite(
         expect(directory.sessions.map(({ id }) => id)).toEqual([
           native.threadId,
         ]);
+        expect(await (await readRoster(owner.sessionId)).json()).toEqual(
+          directory,
+        );
         expect(
           await getSessionExecutionGeneration(
             f.context,

@@ -42,7 +42,9 @@ export async function GET(request: Request) {
       )
         throw new DataAccessError('authorization_denied');
       return Response.json(
-        await readDEntryEmployeeDirectory(context, selection, request.signal),
+        await readDEntryEmployeeDirectory(context, selection, request.signal, {
+          allowEmployeeOnly: expectedSession !== null,
+        }),
         { headers: { 'cache-control': 'private, no-store' } },
       );
     } catch (error) {

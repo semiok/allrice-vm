@@ -161,15 +161,17 @@ export function readDEntrySessionArchivePage(
   );
 }
 
-/** The authenticated workbench can read its directory before a native root
- * comes up. A supplied thread must still belong to that employee and have a
- * pinned native root. Every page comes from the same read-only SQL snapshot. */
+/** The document requires a pinned native root. The session-bound outer
+ * directory may read before that root exists. Every page is from one snapshot. */
 export async function readDEntryEmployeeDirectory(
   context: RequestContext,
   input: unknown,
   signal: AbortSignal,
+  options: { allowEmployeeOnly?: boolean } = {},
 ) {
   const identity = await requireDEntryNativeIdentity(context, input);
+  if (!identity.threadId && !options.allowEmployeeOnly)
+    throw new DataAccessError('not_found');
   signal.throwIfAborted();
   const scope = { ...context, workspaceId: identity.workspaceId };
   const result = await getDatabase().begin(
