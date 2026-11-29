@@ -217,6 +217,11 @@ suite(
             active,
           );
           expect(accepted.disposition).toBe('queued');
+          await f.host.activate(
+            accepted,
+            async (active) => active.throwIfAborted(),
+            active,
+          );
           await f.host.finish(accepted);
           await expect(
             store.withLease(
@@ -235,6 +240,73 @@ suite(
         (lease) => lease.assertAdmissionOpen(true),
       );
     });
+    it('never starts roster preparation while only the gateway is frozen', async () => {
+      const f = await setup();
+      const lease = await f.host.issue(f.rc, f.binding, signal());
+      await f.host.participant('gateway').freeze(lease, signal());
+      const prepare = vi.fn(async () => {});
+      await expect(
+        f.host.withActivityRosterEntry(
+          f.binding,
+          async () => {},
+          prepare,
+          signal(),
+        ),
+      ).rejects.toMatchObject({ code: 'LEASE_CONFLICT' });
+      expect(prepare).not.toHaveBeenCalled();
+    });
+
+    it('bounds roster SQL lock waits and recovers only the joined permit', async () => {
+      const f = await setup();
+      const check = async (active: AbortSignal) => active.throwIfAborted();
+      const prepare = vi.fn(async () => {});
+      const lock = (tx: postgres.TransactionSql) =>
+        tx`select 1 from person_virtual_machines
+          where person_id=${f.binding.personId} for update`;
+      await db.begin(async (tx) => {
+        await lock(tx);
+        await expect(
+          f.host.withActivityRosterEntry(f.binding, check, prepare, signal()),
+        ).rejects.toMatchObject({ code: 'LEASE_CONFLICT' });
+      });
+      expect(prepare).not.toHaveBeenCalled();
+
+      const held = latch();
+      const unlock = latch();
+      let transaction: Promise<unknown> | undefined;
+      try {
+        await expect(
+          f.host.withActivityRosterEntry(
+            f.binding,
+            check,
+            async () => {
+              transaction = own(
+                db.begin(async (tx) => {
+                  await lock(tx);
+                  held.resolve();
+                  await unlock.promise;
+                }),
+              );
+              await held.promise;
+            },
+            signal(),
+          ),
+        ).rejects.toMatchObject({ code: 'LEASE_CONFLICT' });
+      } finally {
+        unlock.resolve();
+        await transaction;
+      }
+      await expect(
+        db`select disposition from person_vm_admission_permits
+          where person_id=${f.binding.personId} and participant='entry'`,
+      ).resolves.toEqual([{ disposition: 'active' }]);
+      await f.host.recoverJoinedPermits(f.binding.personId, signal());
+      await expect(
+        db`select disposition from person_vm_admission_permits
+          where person_id=${f.binding.personId} and participant='entry'`,
+      ).resolves.toHaveLength(0);
+    });
+
     it('restarts an orphan only for the current foreground open and keeps the original disk', async () => {
       const h = await setup();
       const store = new PostgresPersonVmStore(h.physical.open);

@@ -1796,6 +1796,22 @@ export function createProductionPersonVmHost(input: {
                         ),
                       deadline,
                     );
+                  // Once we have started a native owner for inspection, do
+                  // not claim the physical lease while it needs the gateway.
+                  // The ordinary stop still rechecks native and SQL facts.
+                  if (startup.openedActivityOwnerForStop(binding)) {
+                    const sample = await bound?.nativeActivity?.observe(
+                      binding,
+                      deadline,
+                      'inspection',
+                    );
+                    if (
+                      sample?.activity.state !== 'known' ||
+                      sample.coverage.state === 'unknown' ||
+                      sample.activeScheduleDeliveries !== 0
+                    )
+                      throw new PersonVmError('ACTIVITY_UNKNOWN');
+                  }
                 }
                 return vm.stopRunningForUpgrade(
                   binding,

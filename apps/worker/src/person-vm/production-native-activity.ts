@@ -89,6 +89,7 @@ export function createProductionNativeActivity(
   options: {
     sampleIntervalMs: number;
     scheduleGuardMs: number;
+    openedActivityOwnerForStop?(binding: PersonVmBinding): boolean;
     assertCompleteCensus?(
       binding: PersonVmBinding,
       signal: AbortSignal,
@@ -250,7 +251,9 @@ export function createProductionNativeActivity(
         );
         const earliest = earliestNativeScheduleTarget(batches);
         const tooClose =
-          earliest !== null && earliest - end.wall <= options.scheduleGuardMs;
+          earliest !== null &&
+          (earliest - end.wall <= options.scheduleGuardMs ||
+            options.openedActivityOwnerForStop?.(binding));
         const previous = scope.window;
         const changed = catalogs.some(
           ({ owner }, index) =>

@@ -62,6 +62,7 @@ type OwnedPermit = {
   entryLaunchListenerJoined?: true;
   detach(): void;
 };
+const ROSTER_PREPARATION = 'native-roster-preparation';
 type Frame = { personId: string; lease: VmLease; active: boolean };
 const cursorEqual = (
   a: PersonVmActivityCursor | null,
@@ -264,6 +265,12 @@ export class PersonVmAdmissionHost
             this.check(tx, binding);
             if (tx.state.round && !released(tx.state.round))
               return tx.state.round.lease;
+            const [preparing] =
+              await tx.sql`select 1 from person_vm_admission_permits
+              where person_id=${binding.personId} and instance_id=${binding.instanceId}
+                and lease_epoch=${binding.leaseEpoch} and participant='entry'
+                and operation_id=${ROSTER_PREPARATION} limit 1`;
+            if (preparing) throw new PersonVmError('VM_ACTIVE');
             if (
               tx.state.round &&
               !['none', 'confirmed'].includes(tx.state.round.stop)
@@ -619,7 +626,7 @@ export class PersonVmAdmissionHost
     await this.recoverJoinedPermits(personId, signal);
     const permit = await this.admitBound(
       binding,
-      { participant: 'entry', operationId: 'native-roster-preparation' },
+      { participant: 'entry', operationId: ROSTER_PREPARATION },
       signal,
       (_binding, active) => authorize(active),
       (permitId, owner) =>
@@ -627,8 +634,6 @@ export class PersonVmAdmissionHost
     );
     let outcome: { error: unknown } | undefined;
     try {
-      if (permit.disposition === 'deferred')
-        throw new PersonVmError('LEASE_CONFLICT');
       outcome = await this.activate(
         permit,
         async (active) => {
@@ -741,6 +746,7 @@ export class PersonVmAdmissionHost
         permitId,
         owner,
         signal,
+        participant === 'entry',
       );
       releases.delete(permitId);
     }
@@ -757,6 +763,11 @@ export class PersonVmAdmissionHost
   ) {
     const owner = randomUUID(),
       permitId = randomUUID();
+    const preparingRoster =
+      input.participant === 'entry' && input.operationId === ROSTER_PREPARATION;
+    // Keep the internal operation inaccessible to public entry callers.
+    if (preparingRoster && !retainUnknown)
+      throw new PersonVmError('AUTHORIZATION_DENIED');
     let inserting = false;
     let issued: {
       disposition: 'queued' | 'deferred';
@@ -769,6 +780,13 @@ export class PersonVmAdmissionHost
         signal,
         async (tx) => {
           this.check(tx, binding);
+          if (preparingRoster) {
+            this.assertRosterPreparationOpen(tx);
+            const [busy] =
+              await tx.sql`select 1 from person_vm_admission_permits
+              where person_id=${binding.personId} and disposition<>'deferred' limit 1`;
+            if (busy) throw new PersonVmError('VM_ACTIVE');
+          }
           const frozen =
             tx.state.round?.frozen.includes(input.participant) &&
             !released(tx.state.round);
@@ -796,6 +814,8 @@ export class PersonVmAdmissionHost
           tx.touch(input.participant, disposition === 'queued');
           return { disposition, source: tx.state.sourceId, freeze } as const;
         },
+        false,
+        preparingRoster,
       );
     } catch (error) {
       if (inserting && retainUnknown) retainUnknown(permitId, owner);
@@ -829,6 +849,15 @@ export class PersonVmAdmissionHost
     });
     return permit;
   }
+  private assertRosterPreparationOpen(tx: AdmissionTransaction) {
+    if (tx.row.phase !== 'running')
+      throw new PersonVmError('RUNTIME_NOT_READY');
+    if (tx.row.lease_owner || (tx.state.round && !released(tx.state.round)))
+      throw new PersonVmError('LEASE_CONFLICT');
+    if (!Array.isArray(tx.row.holds) || tx.row.holds.length)
+      throw new PersonVmError('VM_ACTIVE');
+  }
+
   private owned(permit: PersonVmAdmissionPermit) {
     const owned = this.permits.get(permit);
     if (!owned) throw new PersonVmError('LEASE_LOST');
@@ -844,6 +873,9 @@ export class PersonVmAdmissionHost
     if (owned.closing || owned.activated || permit.disposition === 'deferred')
       return Promise.reject(new PersonVmError('LEASE_CONFLICT'));
     if (active) owned.activated = true;
+    const preparingRoster =
+      permit.participant === 'entry' &&
+      owned.operationId === ROSTER_PREPARATION;
     const promise = Promise.resolve().then(async () => {
       const current = AbortSignal.any([signal, permit.signal]);
       current.throwIfAborted();
@@ -861,6 +893,8 @@ export class PersonVmAdmissionHost
                 if (tx.state.sourceId !== owned.source)
                   throw new PersonVmError('LEASE_LOST');
               },
+              false,
+              preparingRoster,
             );
           })
           .catch((error) => {
@@ -894,6 +928,7 @@ export class PersonVmAdmissionHost
             this.check(tx, permit.binding);
             if (tx.state.sourceId !== owned.source)
               throw new PersonVmError('LEASE_LOST');
+            if (preparingRoster) this.assertRosterPreparationOpen(tx);
             const [record] =
               await tx.sql`select * from person_vm_admission_permits where permit_id=${permit.permitId} and owner_ref=${owned.owner} for update`;
             if (!record || record.disposition === 'deferred')
@@ -903,6 +938,8 @@ export class PersonVmAdmissionHost
               tx.touch(permit.participant, true);
             }
           },
+          false,
+          preparingRoster,
         );
         operationSignal.throwIfAborted();
         entered = true;
@@ -984,6 +1021,8 @@ export class PersonVmAdmissionHost
       permit.permitId,
       owned.owner,
       signal,
+      permit.participant === 'entry' &&
+        owned.operationId === ROSTER_PREPARATION,
     );
   }
 
@@ -993,6 +1032,7 @@ export class PersonVmAdmissionHost
     permitId: string,
     owner: string,
     signal: AbortSignal,
+    bounded = false,
   ) {
     await this.options.shared.transaction(
       personId,
@@ -1005,6 +1045,7 @@ export class PersonVmAdmissionHost
           tx.touch(participant, records[0]!.disposition !== 'deferred');
       },
       true, // Actual join may finish after an authorized VM tombstone; never admit there.
+      bounded,
     );
   }
   /** Explicit retry after same-process actual join but a lost finish write.
