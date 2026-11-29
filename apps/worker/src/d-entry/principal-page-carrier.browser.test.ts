@@ -2351,18 +2351,21 @@ it
       expect(offer.portId).toEqual(expect.any(String));
       // Exercise wrong scope, resource generation, binding and offered token
       // from the exact owned WindowProxy before the good retry is released.
-      await workbench.locator('html').evaluate((_, offer) => {
-        for (const changed of [
-          { scopeId: 'older-document' },
-          { bindingRef: 'older-binding' },
-          { resourceScopeId: 'older-thread' },
-          { portId: mismatchedMuxOfferId },
-        ])
-          Reflect.apply(window.postMessage, parent, [
-            { ...offer, ...changed },
-            location.origin,
-          ]);
-      }, offer);
+      await workbench.locator('html').evaluate(
+        (_, { offer, invalidPortId }) => {
+          for (const changed of [
+            { scopeId: 'older-document' },
+            { bindingRef: 'older-binding' },
+            { resourceScopeId: 'older-thread' },
+            { portId: invalidPortId },
+          ])
+            Reflect.apply(window.postMessage, parent, [
+              { ...offer, ...changed },
+              location.origin,
+            ]);
+        },
+        { offer, invalidPortId: mismatchedMuxOfferId },
+      );
       const foreignOffers = await page.evaluate(async (offer) => {
         const offered = new Set<string>();
         const entries = ['same-origin-sibling', 'opaque-origin-sibling'];
