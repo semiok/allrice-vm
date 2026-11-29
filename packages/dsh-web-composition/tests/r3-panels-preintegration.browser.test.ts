@@ -402,7 +402,9 @@ suite('R3 preintegration through the installed workbench', () => {
           if (mobile) {
             if (await corner.isVisible()) await corner.click();
             if (await tab(name).isVisible()) {
-              await tab(name).click();
+              // The compact native strip can clip a tab down to its close
+              // button. Activate the existing tab through its keyboard action.
+              await tab(name).press('Enter');
             } else {
               if (!(await card(name).isVisible()))
                 await page
@@ -417,6 +419,9 @@ suite('R3 preintegration through the installed workbench', () => {
           }
           await tab(name).waitFor();
           expect(await tab(name).count()).toBe(1);
+          await expect
+            .poll(() => tab(name).getAttribute('aria-selected'))
+            .toBe('true');
         };
 
         if (mobile) {
