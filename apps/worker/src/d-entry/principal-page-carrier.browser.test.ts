@@ -40,7 +40,10 @@ import {
 } from '../../../web/lib/d-entry/initial-document.js';
 import { publicProfileBundles } from '../../../web/lib/d-entry/public-profile-bundles.js';
 import { headlessPresentedHost } from '../../../web/lib/d-entry/presented-host.js';
-import { pageWorkbenchCommand } from '../../../web/lib/d-entry/page-messages.js';
+import {
+  pageWorkbenchCommand,
+  pageWorkbenchState,
+} from '../../../web/lib/d-entry/page-messages.js';
 import { publicProfileModules } from '../../../web/lib/d-entry/public-profile-warmup.js';
 import { recordRefreshWaterfall } from './refresh-waterfall.fixture.js';
 import { notifyScheduleChange } from './schedule-changes.js';
@@ -2263,7 +2266,15 @@ it
                   event.stopImmediatePropagation();
                 if (event.data.action === 'select-session' && event.data.threadId === threadId) {
                   event.stopImmediatePropagation();
-                  frame.dataset.interruptedSelection = threadId;
+                  frame.dataset.interruptedRequest = event.data.requestId;
+                  // Deliver the child acknowledgment while withholding a
+                  // conversation change, then let the test cut the carrier.
+                  parent.postMessage({
+                    type: ${JSON.stringify(pageWorkbenchState)},
+                    scopeId: event.data.scopeId,
+                    resourceScopeId: event.data.resourceScopeId,
+                    nativeSelectionSettled: event.data.requestId,
+                  }, location.origin);
                 }
               }, true);</script>`
             : '';
@@ -3957,10 +3968,27 @@ it
         const currentThread = new URL(page.url()).searchParams.get('threadId')!;
         expect(await app.getAttribute('data-scope-id')).toBe(originalScope);
         await page.getByRole('button', { name: '展开其余 1 个会话' }).click();
-        await frame.evaluate((element, threadId) => {
-          (element as HTMLIFrameElement).dataset.selectionToInterrupt =
-            threadId;
-        }, previousThread);
+        await frame.evaluate(
+          (element, { type, threadId }) => {
+            const iframe = element as HTMLIFrameElement;
+            iframe.dataset.selectionToInterrupt = threadId;
+            const settled = (event: MessageEvent) => {
+              if (
+                event.source !== iframe.contentWindow ||
+                event.origin !== location.origin ||
+                event.data?.type !== type ||
+                !iframe.dataset.interruptedRequest ||
+                event.data.nativeSelectionSettled !==
+                  iframe.dataset.interruptedRequest
+              )
+                return;
+              iframe.dataset.interruptedSelection = threadId;
+              window.removeEventListener('message', settled);
+            };
+            window.addEventListener('message', settled);
+          },
+          { type: pageWorkbenchState, threadId: previousThread },
+        );
         const row = (id: string) =>
           page.locator(`[data-row-key="session:${id}"]`);
         await row(previousThread).click();
