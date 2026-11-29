@@ -961,6 +961,9 @@ function EmployeeNativePane({
             return;
           }
           target.scopeId = issued.scopeId;
+          // The Worker has joined the previous scope, including any title
+          // commit whose notification was fenced during the handoff.
+          owner?.directoryChanged();
         })
         .catch((error: unknown) => {
           if (switching !== target) return;
