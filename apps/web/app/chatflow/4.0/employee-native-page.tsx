@@ -338,6 +338,7 @@ function EmployeeNativePane({
     let retired = false;
     let mounted = false;
     let documentStarted = false;
+    let createdDirectoryThread = false;
     let discardingPendingDocument = false;
     let remoteRevoked = false;
     let activeArchive: ActiveArchive | undefined;
@@ -1139,6 +1140,10 @@ function EmployeeNativePane({
           if (owner) {
             const app = frame.current?.contentDocument?.getElementById('app');
             owner.activate(selectedQuery, app?.dataset.loginSessionId);
+            if (createdDirectoryThread) {
+              createdDirectoryThread = false;
+              owner.directoryChanged();
+            }
           } else commitRoute(selectedQuery, false);
         }
       }
@@ -1414,6 +1419,16 @@ function EmployeeNativePane({
         },
         {
           warm,
+          onDirectoryChanged(changedScopeId) {
+            if (
+              !detached &&
+              !navigationClosed &&
+              !remoteRevoked &&
+              (changedScopeId === resourceScopeId ||
+                changedScopeId === switching?.scopeId)
+            )
+              owner?.directoryChanged();
+          },
           onSkillsRefreshed(refreshedScopeId) {
             if (
               !mounted ||
@@ -1490,8 +1505,10 @@ function EmployeeNativePane({
               prewarming,
             )
           : entry.selection;
-        if (selection.threadId && !entry.selection.threadId)
+        if (selection.threadId && !entry.selection.threadId) {
           params.set('threadId', selection.threadId);
+          createdDirectoryThread = true;
+        }
         if (prepare && selection.threadId) selectedQuery = params.toString();
         identity =
           warmup?.readIdentity() ??
@@ -1552,7 +1569,7 @@ function EmployeeNativePane({
     });
     const unregister = owner?.register({
       element: () => frame.current,
-      refreshDirectory(revision) {
+      refreshDirectory() {
         if (
           scopeId &&
           !detached &&
@@ -1560,10 +1577,7 @@ function EmployeeNativePane({
           !navigationClosed &&
           !remoteRevoked
         )
-          frame.current?.contentWindow?.postMessage(
-            { type: pageDirectoryRefresh, scopeId, revision },
-            location.origin,
-          );
+          send(pageDirectoryRefresh);
       },
       select: requestNavigation,
       restore,

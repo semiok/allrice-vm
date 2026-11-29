@@ -141,6 +141,7 @@ type OwnedPage = {
   page?: DEntryPageHandle;
   resources?: ReturnType<typeof pageStreams>;
   stopSkillChanges?: () => void;
+  stopDirectoryChanges?: () => void;
   skillsChanged?: boolean;
   withdrawal?: { reason: unknown };
   operation: Promise<void>;
@@ -264,6 +265,7 @@ async function runOwner(
 
   function endPage(generation: OwnedPage | undefined, reason?: unknown) {
     generation?.stopSkillChanges?.();
+    generation?.stopDirectoryChanges?.();
     generation?.stop.abort(reason);
     if (!generation?.page) generation?.setup.abort(reason);
   }
@@ -304,6 +306,23 @@ async function runOwner(
       Boolean(shared),
     );
     current = generation;
+    generation.stopDirectoryChanges = page.subscribeDirectoryChanges?.(() => {
+      const scopeId = page.scope.opened.scopeId;
+      if (
+        !streamId ||
+        generation !== current ||
+        scopeId !== publishedScopeId ||
+        requestedClose ||
+        generation.stop.signal.aborted
+      )
+        return;
+      // Directory refresh is advisory and never tears down the page carrier.
+      void send({
+        type: 'item',
+        streamId,
+        value: { type: 'directory-changed', scopeId },
+      }).catch(() => {});
+    });
     generation.stopSkillChanges = page.scope.subscribeSkillChanges?.(() => {
       if (
         !streamId ||

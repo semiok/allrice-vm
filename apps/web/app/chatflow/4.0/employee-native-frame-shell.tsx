@@ -27,7 +27,7 @@ import styles from './employee-native-page.module.css';
 
 type Controller = {
   retire(): Promise<boolean>;
-  refreshDirectory(revision: number): void;
+  refreshDirectory(): void;
   element(): HTMLIFrameElement | null;
   select(selection: DEntrySelectionInput, reopen: boolean): void;
   restore(query: string): void;
@@ -151,7 +151,7 @@ export function EmployeeNativeFrameShell({
       !leavingWorkspace.current
     ) {
       record.directoryRevision = directoryRevision.current;
-      record.controller.refreshDirectory(directoryRevision.current);
+      record.controller.refreshDirectory();
     }
   }, []);
 

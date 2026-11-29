@@ -113,6 +113,7 @@ suite('4.0 archive while viewing a session', () => {
       let sessionCreated = false;
       let currentLogin = loginSessionId;
       const sockets: (string | null)[] = [];
+      const directoryNotices = new Map<string, () => void>();
       const directoryRequests: string[] = [];
       let holdOriginalRead = false;
       const originalReadStarted = deferred<void>();
@@ -272,6 +273,13 @@ suite('4.0 archive while viewing a session', () => {
               const packet = JSON.parse(raw.toString());
               if (packet.type === 'open') {
                 streamId = packet.streamId;
+                if (threadId)
+                  directoryNotices.set(threadId, () =>
+                    send({
+                      type: 'item',
+                      value: { type: 'directory-changed', scopeId },
+                    }),
+                  );
                 send({
                   type: 'item',
                   value: {
@@ -686,6 +694,12 @@ suite('4.0 archive while viewing a session', () => {
             .click();
           await newTitle.waitFor({ state: 'attached' });
 
+          newSession = { ...newSession, title: '原生标题已提交' };
+          directoryNotices.get(firstNewSession.id)!();
+          await originalRow
+            .getByText('原生标题已提交', { exact: true })
+            .waitFor({ state: 'attached' });
+
           const readsBeforeSpoof = directoryRequests.length;
           await frame.locator('#app').evaluate(
             async (element, { scopeId, changed, refresh }) => {
@@ -696,7 +710,6 @@ suite('4.0 archive while viewing a session', () => {
                   data: {
                     type: refresh,
                     scopeId: (element as HTMLElement).dataset.scopeId,
-                    revision: 0,
                   },
                   source: parent,
                   origin: location.origin,
@@ -726,6 +739,16 @@ suite('4.0 archive while viewing a session', () => {
           expect(closedThreads).toEqual([]);
 
           await switchEmployee(reviewer.name, reviewer.employeeInstanceId);
+          const freshRead = page.waitForRequest((request) => {
+            const url = new URL(request.url());
+            return (
+              url.pathname === '/api/v1/workspace' &&
+              url.searchParams.get('employeeInstanceId') === originalId
+            );
+          });
+          await switchEmployee('文案助手', originalId);
+          await freshRead;
+          await switchEmployee(reviewer.name, reviewer.employeeInstanceId);
           await frame.getByRole('button', { name: '夹具归档新员工' }).click();
           await originalEmployee.waitFor({ state: 'detached' });
           releaseOriginalRead.resolve();
@@ -747,7 +770,11 @@ suite('4.0 archive while viewing a session', () => {
           ).toBeNull();
 
           currentLogin = randomUUID();
-          await switchEmployee(reviewer.name, reviewer.employeeInstanceId);
+          await frame
+            .getByRole('treeitem')
+            .filter({ hasText: reviewer.name })
+            .first()
+            .click();
           await page.waitForURL(f.origin + '/chatflow/4.0');
           expect(await page.locator('iframe').count()).toBe(0);
           return;

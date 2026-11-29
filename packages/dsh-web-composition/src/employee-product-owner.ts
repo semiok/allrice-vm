@@ -124,28 +124,35 @@ export function installEmployeeProductOwner(ctx: Context) {
   };
   const directoryLifetime = new AbortController();
   const directorySignal = AbortSignal.any([signal, directoryLifetime.signal]);
-  let directoryRead: { revision: number; request: AbortController } | undefined;
+  let directoryRead: AbortController | undefined;
+  let employeeToRestore: string | undefined;
+
+  function notice(error: string) {
+    const current = sidebar.getSnapshot();
+    if (!signal!.aborted && current) sidebar.update({ ...current, error });
+  }
 
   function directoryChanged() {
     if (directorySignal.aborted || !loginSessionId) return;
-    directoryRead?.request.abort();
+    directoryRead?.abort();
+    if (window === parent) {
+      void refreshDirectory();
+      return;
+    }
     parent.postMessage(
       { type: pageDirectoryChanged, scopeId },
       location.origin,
     );
   }
 
-  async function refreshDirectory(revision: number) {
+  async function refreshDirectory() {
     if (directorySignal.aborted || !loginSessionId) return;
-    if (
-      directoryRead?.revision === revision &&
-      !directoryRead.request.signal.aborted
-    )
-      return;
-    directoryRead?.request.abort();
-    const read = { revision, request: new AbortController() };
+    directoryRead?.abort();
+    const read = new AbortController();
     directoryRead = read;
-    const active = AbortSignal.any([directorySignal, read.request.signal]);
+    const active = AbortSignal.any([directorySignal, read.signal]);
+    const restoring = employeeToRestore;
+    let restored = false;
     const query = new URLSearchParams({
       ...selection,
       threadId: activeThreadId,
@@ -183,22 +190,24 @@ export function installEmployeeProductOwner(ctx: Context) {
       const sessions = fresh.sessions.filter(
         (session) => session.ownerId === viewerId && !session.archivedAt,
       );
+      const workspace = {
+        ...current.tree.workspace,
+        employees: fresh.employees,
+        sessions,
+      };
+      restored = !!restoring && !!employeeChoice(workspace, restoring);
       sidebar.update({
         ...current,
-        tree: {
-          ...current.tree,
-          sessions,
-          workspace: {
-            ...current.tree.workspace,
-            employees: fresh.employees,
-            sessions,
-          },
-        },
+        tree: { ...current.tree, sessions, workspace },
       });
     } catch {
       // Keep the last authorized directory on a failed background read.
     } finally {
       if (directoryRead === read) directoryRead = undefined;
+      if (!active.aborted && restoring && employeeToRestore === restoring) {
+        employeeToRestore = undefined;
+        if (!restored) notice('员工已恢复，暂时无法刷新员工列表。');
+      }
     }
   }
 
@@ -342,7 +351,7 @@ export function installEmployeeProductOwner(ctx: Context) {
           return { ...session, title };
         });
         if (!changed) return;
-        directoryChanged();
+        directoryRead?.abort();
         sidebar.update({
           ...current,
           tree: {
@@ -650,22 +659,12 @@ export function installEmployeeProductOwner(ctx: Context) {
           },
         },
       };
-      function notice(error: string) {
-        const current = sidebar.getSnapshot();
-        if (!signal!.aborted && current) sidebar.update({ ...current, error });
-      }
       sidebar.update(initial);
       window.addEventListener(
         'message',
         (event) => {
           const message = readPageMessage(event, parent, scopeId);
-          if (
-            message?.type === pageDirectoryRefresh &&
-            typeof message.revision === 'number' &&
-            Number.isSafeInteger(message.revision) &&
-            message.revision >= 0
-          )
-            void refreshDirectory(message.revision);
+          if (message?.type === pageDirectoryRefresh) void refreshDirectory();
         },
         { signal: directorySignal },
       );
@@ -752,8 +751,10 @@ export function installEmployeeProductOwner(ctx: Context) {
               instance.organizationId !== organizationId
             )
               return;
-            directoryChanged();
             const workspace = current.tree.workspace;
+            if (!instance.archivedAt && !employeeChoice(workspace, instance.id))
+              employeeToRestore = instance.id;
+            directoryChanged();
             if (
               instance.archivedAt &&
               instance.id === selection.employeeInstanceId

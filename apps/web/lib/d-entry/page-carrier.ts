@@ -1,6 +1,7 @@
 import { EmployeeEntryError } from './entry-client';
 import {
   DEntryPageClosedSchema,
+  DEntryPageDirectoryChangedSchema,
   DEntryPageOpenedSchema,
   DEntryPageRevokedSchema,
   DEntryPageSkillRefreshSchema,
@@ -63,9 +64,10 @@ export function openNativePageCarrier(
   options: {
     warm?: boolean;
     onSkillsRefreshed?: (scopeId: string) => void;
+    onDirectoryChanged?: (scopeId: string) => void;
   } = {},
 ) {
-  const { warm, onSkillsRefreshed } = options;
+  const { warm, onSkillsRefreshed, onDirectoryChanged } = options;
   const ready =
     pendingPageResult<ReturnType<typeof DEntryPageOpenedSchema.parse>>();
   const joined = pendingPageResult<void>();
@@ -211,6 +213,14 @@ export function openNativePageCarrier(
           switching?.result.reject(reason);
           switching = undefined;
           onRevoked();
+          return;
+        }
+        const directoryNotice = DEntryPageDirectoryChangedSchema.safeParse(
+          frame.value,
+        );
+        if (directoryNotice.success) {
+          if (!requested && directoryNotice.data.scopeId === scopeId)
+            onDirectoryChanged?.(scopeId);
           return;
         }
         const skillNotice = DEntryPageSkillRefreshSchema.safeParse(frame.value);
