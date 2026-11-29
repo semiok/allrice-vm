@@ -2476,7 +2476,9 @@ it
         await context.close();
         return;
       }
-      await editor.fill('未发送的原生草稿', { timeout: 15_000 });
+      // A running root shows Stop only when its native composer is empty.
+      if (memoryRefresh) await editor.waitFor({ timeout: 15_000 });
+      else await editor.fill('未发送的原生草稿', { timeout: 15_000 });
     } catch (error) {
       throw Error(
         JSON.stringify({
@@ -2627,20 +2629,27 @@ it
       const panel = workbench.getByRole('region', { name: '个人记忆' });
       const empty = panel.getByText('还没有记忆', { exact: true });
       await empty.waitFor();
-      await editor.fill('');
+      const root = summary('root').sessionId;
+      const composer = workbench.locator(
+        `[data-conversation-session="${root}"]`,
+      );
+      const send = composer.getByRole('button', {
+        name: /^(发送消息|Send message)$/,
+      });
+      await expect.poll(() => send.isDisabled()).toBe(true);
       // The native Gateway registers this event consumer before sending ready.
       // An outbound open only shows that the browser asked to subscribe.
       await expect.poll(() => nativeEventsReady).toBe(true);
-      const root = summary('root').sessionId;
-      f.host.host.emit('api-session/status', root, true);
-      await workbench
+      const stop = composer
         .getByRole('button', { name: /停止生成|Stop generating/ })
-        .first()
-        .waitFor();
+        .first();
+      f.host.host.emit('api-session/status', root, true);
+      await stop.waitFor();
       // The synthetic API now observes a committed candidate. A real DSH
       // status event ends the turn through the existing browser carrier.
       memoryRow = candidate;
       f.host.host.emit('api-session/status', root, false);
+      await stop.waitFor({ state: 'hidden' });
       await expect.poll(() => candidateReads).toBe(1);
       expect(await empty.isVisible()).toBe(true);
       expect(await panel.getByText('正在读取记忆…').count()).toBe(0);
