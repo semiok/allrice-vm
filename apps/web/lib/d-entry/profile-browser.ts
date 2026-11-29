@@ -11,6 +11,7 @@ import {
   decodeDEntryRegisteredThread,
 } from '@allrice/contracts';
 import { z } from 'zod';
+import { installPageWriteFence } from './page-write-safety';
 import { publishScheduleDirectory } from './schedule-directory';
 import type { EarlyProfileBundles } from './initial-document';
 import {
@@ -47,6 +48,43 @@ const sender = z.strictObject({
   rpcId: z.string(),
   payload: z.strictObject({ args: z.record(z.string(), z.unknown()) }),
 });
+// These published methods are reads even though Typert uses HTTP POST.
+const readOnlyMethods = new Set([
+  'settings/describe',
+  'dynamicCordisRunner/inventory',
+  'session/list',
+  'session/modelCatalog',
+  'session/projections',
+  'commands/list',
+  'skills/list',
+  'agentPresets/list',
+  'permissionPresets/catalog',
+  'schedule/list',
+  'schedule/catalog',
+  'schedule/deliveryHistory',
+]);
+const settledReply = z.object({
+  type: z.literal('server-response'),
+  rpcId: z.string(),
+  result: z.discriminatedUnion('ok', [
+    z.object({ ok: z.literal(true) }),
+    z.object({ ok: z.literal(false), error: z.object({ code: z.string() }) }),
+  ]),
+});
+function isSettledReply(reply: Response, bytes: ArrayBuffer, rpcId: string) {
+  if (!reply.ok) return false;
+  try {
+    const decoded = settledReply.safeParse(
+      JSON.parse(new TextDecoder().decode(bytes)),
+    );
+    if (!decoded.success || decoded.data.rpcId !== rpcId) return false;
+    const result = decoded.data.result;
+    return result.ok || !result.error.code.startsWith('gateway/');
+  } catch {
+    return false;
+  }
+}
+
 const createdSessionReply = z.object({
   type: z.literal('server-response'),
   rpcId: z.string(),
@@ -227,6 +265,11 @@ export function nativeProfileDocument(
     selection,
     lifetime: new AbortController(),
   };
+  const writes = installPageWriteFence(
+    container,
+    (resourceScopeId) =>
+      !lifetime.signal.aborted && authority.scopeId === resourceScopeId,
+  );
   const pending = new Set<Promise<unknown>>();
   const threadWrites = new Set<Promise<Response>>();
   let switching: { requestId: string; drainsComplete?: boolean } | undefined;
@@ -466,6 +509,11 @@ export function nativeProfileDocument(
               request.method === 'schedule/catalog'
                 ? ++scheduleRead
                 : undefined;
+            writes.assertWritable();
+            const settle = readOnlyMethods.has(request.method)
+              ? undefined
+              : writes.begin();
+            let confirmed = false;
             return fetch('/api/v1/d-entry/native-rpc?carrier=page', {
               method: 'POST',
               credentials: 'same-origin',
@@ -479,46 +527,50 @@ export function nativeProfileDocument(
                 endpoint: request.method,
                 payload: request.payload,
               }),
-            }).then(async (reply) => {
-              const bytes = await reply.arrayBuffer();
-              signal.throwIfAborted();
-              if (catalogRead !== undefined) {
-                try {
-                  const decoded = JSON.parse(new TextDecoder().decode(bytes));
-                  const { scheduleDirectory, ...native } = decoded;
-                  if (catalogRead === scheduleRead)
-                    publishScheduleDirectory(
-                      reply.ok &&
-                        decoded.type === 'server-response' &&
-                        decoded.rpcId === request.rpcId &&
-                        decoded.result?.ok === true
-                        ? scheduleDirectory
-                        : null,
-                    );
-                  if (scheduleDirectory)
-                    return Response.json(native, { status: reply.status });
-                } catch {
-                  if (catalogRead === scheduleRead)
-                    publishScheduleDirectory(null);
+            })
+              .then(async (reply) => {
+                const bytes = await reply.arrayBuffer();
+                if (settle)
+                  confirmed = isSettledReply(reply, bytes, request.rpcId);
+                signal.throwIfAborted();
+                if (catalogRead !== undefined) {
+                  try {
+                    const decoded = JSON.parse(new TextDecoder().decode(bytes));
+                    const { scheduleDirectory, ...native } = decoded;
+                    if (catalogRead === scheduleRead)
+                      publishScheduleDirectory(
+                        reply.ok &&
+                          decoded.type === 'server-response' &&
+                          decoded.rpcId === request.rpcId &&
+                          decoded.result?.ok === true
+                          ? scheduleDirectory
+                          : null,
+                      );
+                    if (scheduleDirectory)
+                      return Response.json(native, { status: reply.status });
+                  } catch {
+                    if (catalogRead === scheduleRead)
+                      publishScheduleDirectory(null);
+                  }
                 }
-              }
-              if (
-                request.method === 'session/create' ||
-                request.method === 'session/fork'
-              )
-                publishNativeThread(
-                  reply,
-                  bytes,
-                  scopeId,
-                  current.scopeId,
-                  request.rpcId,
-                  onThreadRegistered,
-                );
-              return new Response(bytes, {
-                status: reply.status,
-                headers: reply.headers,
-              });
-            });
+                if (
+                  request.method === 'session/create' ||
+                  request.method === 'session/fork'
+                )
+                  publishNativeThread(
+                    reply,
+                    bytes,
+                    scopeId,
+                    current.scopeId,
+                    request.rpcId,
+                    onThreadRegistered,
+                  );
+                return new Response(bytes, {
+                  status: reply.status,
+                  headers: reply.headers,
+                });
+              })
+              .finally(() => settle?.(confirmed));
           }),
         );
         if (isThreadWrite) {
@@ -532,6 +584,7 @@ export function nativeProfileDocument(
       },
       createWebSocket(input: string) {
         lifetime.signal.throwIfAborted();
+        writes.assertWritable();
         const expected = new URL('api/remote.mux', document.baseURI);
         expected.protocol = expected.protocol === 'https:' ? 'wss:' : 'ws:';
         if (new URL(input).href !== expected.href || peer)
@@ -560,15 +613,12 @@ export function nativeProfileDocument(
           new Promise((resolve) => {
             socket.addEventListener(
               'close',
-              (event) => {
+              () => {
                 channels.delete(socket);
                 resolve();
                 if (peer === socket && !lifetime.signal.aborted) {
                   cancel();
-                  // The parent has fenced the lost scope and is retaining
-                  // this document as a non-interactive view during recovery.
-                  if (!(event instanceof CloseEvent) || event.code !== 1012)
-                    onRevoked();
+                  onRevoked();
                 }
               },
               { once: true },

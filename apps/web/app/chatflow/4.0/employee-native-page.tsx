@@ -54,6 +54,10 @@ import {
   reconnectDocumentError,
   startPageReconnect,
 } from '../../../lib/d-entry/page-reconnect';
+import {
+  acknowledgePageNavigation,
+  sealIdlePageWrites,
+} from '../../../lib/d-entry/page-write-safety';
 import { createEmployeeMemoryPageWrites } from '../../../lib/memory/employee-memory-page-writes';
 import styles from './employee-native-page.module.css';
 import {
@@ -1075,6 +1079,15 @@ function EmployeeNativePane({
         scopeId,
       );
       if (!data) return;
+      if (
+        data.type === pageNavigate ||
+        data.type === pageEmployeeArchived ||
+        data.type === pageNativeThreadSelected
+      )
+        acknowledgePageNavigation(
+          frame.current?.contentDocument,
+          data.navigationId,
+        );
       if (recovering && !retiringRecovery) {
         if (data.type === pageStartupFailed || data.type === pageClosing) {
           reconnectMount?.reject(Error('Replacement workbench did not start'));
@@ -1472,9 +1485,10 @@ function EmployeeNativePane({
       const oldWindow = oldFrame?.contentWindow;
       const previousSource = oldFrame?.getAttribute('src');
       const doc = oldFrame?.contentDocument;
+      const app = doc?.getElementById('app');
       const parsed = DEntryPageReconnectSchema.safeParse({
         scopeId,
-        sessionId: doc?.getElementById('app')?.dataset.loginSessionId,
+        sessionId: app?.dataset.loginSessionId,
         bindingRef,
         identity: { ...identity, threadId: target?.threadId },
       });
@@ -1486,12 +1500,23 @@ function EmployeeNativePane({
         !previousSource ||
         !oldWindow ||
         !doc ||
+        !app ||
+        !resourceScopeId ||
+        !matchesDocument(doc.URL) ||
+        app.dataset.scopeId !== scopeId ||
+        app.dataset.bindingRef !== bindingRef ||
         recovering ||
         navigating ||
+        navigationClosed ||
+        replacing ||
+        retired ||
+        switching ||
         detached ||
         superseded ||
         remoteRevoked ||
-        activeArchive
+        activeArchive ||
+        unconfirmedArchives.size ||
+        !sealIdlePageWrites(app, resourceScopeId)
       )
         return false;
 

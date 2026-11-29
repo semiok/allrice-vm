@@ -1,5 +1,6 @@
 'use client';
 
+import { beginEmployeePageWrite } from '../../lib/d-entry/page-write-safety';
 import {
   useCallback,
   useEffect,
@@ -396,7 +397,10 @@ function EmployeeDetailsReader(
     setSaving(true);
     setEditor({ ...editor, error: undefined });
     let responseStatus = 0;
+    let settle: ReturnType<typeof beginEmployeePageWrite>;
+    let confirmed = false;
     try {
+      settle = beginEmployeePageWrite(document);
       const response = await fetch(instanceUrl, {
         method: 'PATCH',
         headers: { ...props.headers, 'content-type': 'application/json' },
@@ -404,6 +408,7 @@ function EmployeeDetailsReader(
         signal: controller.signal,
       });
       responseStatus = response.status;
+      confirmed = responseStatus >= 400 && responseStatus < 500;
       const value = await readJson<{ instance: unknown }>(response);
       const instance = EmployeeInstanceSchema.parse(value.instance);
       if (
@@ -418,6 +423,7 @@ function EmployeeDetailsReader(
         instance.revision !== current.revision + 1
       )
         throw Error('员工设置回执不匹配，请重新读取详情。');
+      confirmed = true;
       if (!controller.signal.aborted) {
         props.onProfileUpdated?.(instance);
         refresh();
@@ -438,6 +444,7 @@ function EmployeeDetailsReader(
         } else setEditor({ loading: false, instance: current, error: message });
       }
     } finally {
+      settle?.(confirmed);
       if (!controller.signal.aborted) {
         editWrite.current = null;
         setSaving(false);

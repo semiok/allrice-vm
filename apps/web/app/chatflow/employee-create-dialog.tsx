@@ -1,4 +1,5 @@
 'use client';
+import { beginEmployeePageWrite } from '../../lib/d-entry/page-write-safety';
 import { useEffect, useRef, useState } from 'react';
 import {
   EmployeeInstanceSchema,
@@ -89,7 +90,10 @@ export function EmployeeCreateDialog({
     active.current = controller;
     setBusy(true);
     setError('');
+    let settle: ReturnType<typeof beginEmployeePageWrite>;
+    let confirmed = false;
     try {
+      settle = beginEmployeePageWrite(document);
       const response = await fetch('/api/v1/employee-instances', {
         method: 'POST',
         headers: { ...headers, 'content-type': 'application/json' },
@@ -99,6 +103,8 @@ export function EmployeeCreateDialog({
           requestId: request.current.id,
         }),
       });
+      // Employee creation's 4xx responses reject before committing.
+      confirmed = response.status >= 400 && response.status < 500;
       if (personal) {
         if (response.status === 401 && window !== window.parent) {
           // A login document inside the native frame cannot acknowledge its close.
@@ -123,6 +129,7 @@ export function EmployeeCreateDialog({
           instance.kind !== 'custom')
       )
         throw new Error('创建未完成，请重试。');
+      confirmed = true;
       onCreated(instance);
     } catch (cause) {
       if (!controller.signal.aborted)
@@ -130,6 +137,7 @@ export function EmployeeCreateDialog({
           cause instanceof Error ? cause.message : '创建未完成，请重试。',
         );
     } finally {
+      settle?.(confirmed);
       if (!controller.signal.aborted) {
         active.current = null;
         setBusy(false);

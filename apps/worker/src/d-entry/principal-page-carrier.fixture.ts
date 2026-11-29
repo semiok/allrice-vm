@@ -90,7 +90,7 @@ export async function fixture(
   newRoot = false,
   rootless = false,
   cleanupTimeoutMs = 3000,
-  legacyWorker = false,
+  legacyWorker: boolean | (() => boolean) = false,
 ) {
   const selected = issue('execute');
   const f = nativeEntryFixture();
@@ -574,7 +574,8 @@ export async function fixture(
     ...(legacyWorker && {
       connect(url: URL, options: ClientOptions) {
         // Older Workers do not acknowledge the internal reconnect header.
-        delete options.headers?.[dEntryPageReconnectHeader];
+        if (typeof legacyWorker === 'function' ? legacyWorker() : legacyWorker)
+          delete options.headers?.[dEntryPageReconnectHeader];
         return new WebSocket(url, options);
       },
     }),

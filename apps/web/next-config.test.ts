@@ -9,10 +9,12 @@ import {
   PHASE_PRODUCTION_BUILD,
   PHASE_PRODUCTION_SERVER,
 } from 'next/constants.js';
+import { unstable_doesMiddlewareMatch } from 'next/experimental/testing/server';
 import { getCloneableBody } from 'next/dist/server/body-streams.js';
 import ts from 'typescript';
 import { expect, it } from 'vitest';
 import configureNext from './next.config.js';
+import { config as proxyConfig } from './proxy';
 
 const directory = dirname(fileURLToPath(import.meta.url));
 function readConfig(name: string) {
@@ -100,4 +102,19 @@ it('buffers Base64 JSON for legal publications above the Next default limit', as
   } finally {
     socket.destroy();
   }
+});
+
+it('keeps only employee publication bodies out of Next Proxy cloning', () => {
+  const path =
+    '/api/v1/d-entry/panels/a9c72d68-8d71-4383-9c20-cdfd26e28506/materials/publications';
+  const matches = (url: string) =>
+    unstable_doesMiddlewareMatch({
+      config: proxyConfig,
+      nextConfig: configureNext(PHASE_PRODUCTION_SERVER),
+      url,
+    });
+  expect(matches(path + '?workspaceId=fixture')).toBe(false);
+  expect(matches(path + '/')).toBe(false);
+  expect(matches(path + '/revision')).toBe(true);
+  expect(matches('/api/v1/references/publications')).toBe(true);
 });

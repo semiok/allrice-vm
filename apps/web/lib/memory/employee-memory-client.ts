@@ -13,6 +13,7 @@ import {
   type MemorySourceViewProjection,
 } from '@allrice/contracts';
 import type { z } from 'zod';
+import type { BeginPageWrite } from '../d-entry/page-write-safety.js';
 
 export type MemoryRow = Omit<EmployeeMemoryRecord, 'details'>;
 export type MemoryList = z.infer<typeof EmployeeMemoryListSchema>;
@@ -176,6 +177,7 @@ export function employeeMemoryClient(
     readSource?: EmployeeMemorySourceReader;
     lifetimeSignal?: AbortSignal;
     assertCurrent?: () => void;
+    beginWrite?: BeginPageWrite;
   } = {},
 ) {
   const headers = { ...target.headers };
@@ -296,6 +298,8 @@ export function employeeMemoryClient(
         '?workspaceId=' +
         encodeURIComponent(target.workspaceId)
       : '/api/v1/memories';
+    const settle = options.beginWrite?.();
+    let confirmed = false;
     operation.inFlight += 1;
     try {
       const response = await fetch(url, {
@@ -308,6 +312,7 @@ export function employeeMemoryClient(
       if (action === 'delete') {
         if (response.status !== 204) throw new MemoryClientError(memoryUnknown);
         if (writes.get(slot) === operation) writes.delete(slot);
+        confirmed = true;
         return null;
       }
       if (response.status !== (action === 'create' ? 201 : 200))
@@ -332,9 +337,11 @@ export function employeeMemoryClient(
       )
         throw new MemoryClientError(memoryUnknown);
       if (writes.get(slot) === operation) writes.delete(slot);
+      confirmed = true;
       return result;
     } catch (error) {
       if (error instanceof MemoryClientError && error.definitive) {
+        confirmed = true;
         // A later denial/conflict cannot disprove an earlier unknown outcome.
         if (
           !operation.uncertain &&
@@ -357,6 +364,7 @@ export function employeeMemoryClient(
         : new MemoryClientError(memoryUnknown);
     } finally {
       operation.inFlight -= 1;
+      settle?.(confirmed);
     }
   }
   return {

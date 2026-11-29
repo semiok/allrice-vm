@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { BeginPageWrite } from '../d-entry/page-write-safety';
 import {
   ApiErrorSchema,
   DEntrySelectionInputSchema,
@@ -54,7 +55,9 @@ async function panelError(response: Response) {
 
 function rejectedBeforeUpload(error: EmployeePanelsHttpError) {
   return (
-    (error.status === 413 && error.code === 'QUOTA_EXCEEDED') ||
+    (error.status === 413 &&
+      (error.code === 'QUOTA_EXCEEDED' ||
+        error.code === 'VALIDATION_FAILED')) ||
     (error.status === 400 &&
       error.code === 'VALIDATION_FAILED' &&
       // r1-exempt(own-text): 固定文案来自同源 referenceError 的 invalid_content 响应，其他通用 400 仍按原回执未决处理。
@@ -77,6 +80,7 @@ export interface EmployeePanelsHttpOptions {
   fetch?: typeof globalThis.fetch;
   expectedViewerId?: string;
   lifetimeSignal?: AbortSignal;
+  beginWrite?: BeginPageWrite;
 }
 const workspace = z.object({ workspaceId: UuidSchema }).strict();
 const material = workspace.extend({ revisionId: UuidSchema });
@@ -87,6 +91,7 @@ const page = {
 };
 const queryInput = workspace.extend({ query: ReferencePublicationQuerySchema });
 const materialPreview = material.extend(page);
+const capturedReference = z.object({ reference: ReferenceRevisionSchema });
 const catalog = ReferencePublicationQueryResultSchema.extend({
   viewerId: UuidSchema,
   options: ReferenceLibraryOptionsSchema,
@@ -107,6 +112,7 @@ export function createEmployeePanelsHttpClient(
     input: { workspaceId: string },
     config: {
       method?: 'POST' | 'PUT';
+      writeReceipt?: z.ZodType;
       body?: unknown;
       query?: Record<string, unknown>;
       revisions?: string[];
@@ -129,6 +135,8 @@ export function createEmployeePanelsHttpClient(
           key,
           typeof value === 'object' ? JSON.stringify(value) : String(value),
         );
+    const settle = config.method && options.beginWrite?.();
+    let confirmed = false;
     try {
       const response = await fetcher(`${root}${path}?${query}`, {
         method: config.method ?? 'GET',
@@ -153,17 +161,21 @@ export function createEmployeePanelsHttpClient(
         if (
           config.operation === 'publish-upload' &&
           rejectedBeforeUpload(error)
-        )
+        ) {
+          confirmed = true;
           throw new EmployeePanelsWriteRejectedError(
             error.status,
             error.message,
             error.code,
           );
+        }
         throw error;
       }
       const result: unknown = config.blob
         ? await response.blob()
         : await response.json();
+      if (settle)
+        confirmed = config.writeReceipt?.safeParse(result).success === true;
       active.throwIfAborted();
       return result;
     } catch (error) {
@@ -178,6 +190,8 @@ export function createEmployeePanelsHttpClient(
           { cause: error },
         );
       throw error;
+    } finally {
+      if (settle) settle(confirmed);
     }
   }
   const preview = async (
@@ -269,6 +283,7 @@ export function createEmployeePanelsHttpClient(
         await call('/materials/publications', signal, value, {
           method: 'POST',
           body: value,
+          writeReceipt: ReferenceSaveResultSchema,
           operation: 'publish-file',
           requestId: value.requestId,
         }),
@@ -283,6 +298,7 @@ export function createEmployeePanelsHttpClient(
         await call('/materials/publications', signal, value, {
           method: 'POST',
           body: value,
+          writeReceipt: ReferenceSaveResultSchema,
           operation: 'publish-upload',
           requestId: value.requestId,
         }),
@@ -316,6 +332,7 @@ export function createEmployeePanelsHttpClient(
           {
             method: 'POST',
             body: value.body,
+            writeReceipt: MaterialsActionResultProjectionSchema,
             operation: 'change-publication',
             requestId: value.body.requestId,
           },
@@ -334,6 +351,7 @@ export function createEmployeePanelsHttpClient(
         await call(`/materials/sources/${value.sourceId}`, signal, value.body, {
           method: 'POST',
           body: value.body,
+          writeReceipt: MaterialsActionResultProjectionSchema,
           operation: 'change-source',
           requestId: value.body.requestId,
         }),
@@ -377,10 +395,11 @@ export function createEmployeePanelsHttpClient(
       signal: AbortSignal,
     ) {
       const value = file.extend({ requestId: UuidSchema }).parse(input);
-      return z.object({ reference: ReferenceRevisionSchema }).parse(
+      return capturedReference.parse(
         await call(`/deliverables/${value.objectId}/reference`, signal, value, {
           method: 'POST',
           body: { requestId: value.requestId },
+          writeReceipt: capturedReference,
           operation: 'capture',
           requestId: value.requestId,
         }),
@@ -411,6 +430,7 @@ export function createEmployeePanelsHttpClient(
       return DeliverableFavoriteResultProjectionSchema.parse(
         await call(`/deliverables/${value.objectId}/favorite`, signal, value, {
           method: 'PUT',
+          writeReceipt: DeliverableFavoriteResultProjectionSchema,
           body: value.body,
         }),
       );
@@ -453,6 +473,7 @@ export function createEmployeePanelsHttpClient(
         await call('/deliverables', signal, value, {
           method: 'POST',
           body: value,
+          writeReceipt: DeliverableUploadResultProjectionSchema,
           operation: 'upload',
           requestId: value.requestId,
         }),
@@ -514,7 +535,7 @@ export function createEmployeePanelsHttpResolver<T>(
     snapshot: T,
   ) => { selection: DEntrySelectionInput; viewerId: string } | null,
   lifetimeSignal: AbortSignal,
-  options: Pick<EmployeePanelsHttpOptions, 'fetch'> = {},
+  options: Pick<EmployeePanelsHttpOptions, 'fetch' | 'beginWrite'> = {},
 ) {
   return (nativeSessionId: string, snapshot: T) => {
     lifetimeSignal.throwIfAborted();

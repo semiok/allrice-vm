@@ -79,21 +79,27 @@ it.each(['close', 'error', 'shutdown'] as const)(
       vi.advanceTimersByTime(24_999);
       expect(ping).not.toHaveBeenCalled();
       vi.advanceTimersByTime(1);
-      expect(ping).toHaveBeenCalledTimes(1);
-      const serverPeer = ping.mock.contexts[0] as WebSocket;
-      const pong = once(serverPeer, 'pong');
+      expect(ping).toHaveBeenCalledTimes(2);
+      const [serverPeer, upstream] = ping.mock.contexts as WebSocket[];
+      const pongs = Promise.all([
+        once(serverPeer!, 'pong'),
+        once(upstream!, 'pong'),
+      ]);
       expect(await control).toEqual([Buffer.alloc(0)]);
-      expect(await pong).toEqual([Buffer.alloc(0)]);
-      const idlePings = (30 * 60_000) / 25_000;
+      expect(await pongs).toEqual([[Buffer.alloc(0)], [Buffer.alloc(0)]]);
+      const idlePings = (50 * 60_000) / 25_000;
       // Advance through the reported idle period with no application traffic.
       for (let tick = 1; tick < idlePings; tick++) {
         const nextPing = once(peer, 'ping');
-        const nextPong = once(serverPeer, 'pong');
+        const nextPongs = Promise.all([
+          once(serverPeer!, 'pong'),
+          once(upstream!, 'pong'),
+        ]);
         vi.advanceTimersByTime(25_000);
         expect(await nextPing).toEqual([Buffer.alloc(0)]);
-        expect(await nextPong).toEqual([Buffer.alloc(0)]);
+        expect(await nextPongs).toEqual([[Buffer.alloc(0)], [Buffer.alloc(0)]]);
       }
-      expect(ping).toHaveBeenCalledTimes(idlePings);
+      expect(ping).toHaveBeenCalledTimes(idlePings * 2);
       expect(messages).not.toHaveBeenCalled();
 
       const closed = once(peer, 'close');
@@ -106,7 +112,7 @@ it.each(['close', 'error', 'shutdown'] as const)(
         expect(await receive()).toMatchObject({ type: 'end' });
         expect((await closed)[0]).toBe(1000);
       } else if (reason === 'error') {
-        serverPeer.emit('error', Error('fixture socket error'));
+        upstream!.emit('error', Error('fixture socket error'));
         expect(cleared).toHaveBeenCalledWith(timer);
       } else {
         const shuttingDown = f.closeWebGateway();
@@ -116,7 +122,7 @@ it.each(['close', 'error', 'shutdown'] as const)(
       await closed;
       expect(cleared).toHaveBeenCalledWith(timer);
       vi.advanceTimersByTime(50_000);
-      expect(ping).toHaveBeenCalledTimes(idlePings);
+      expect(ping).toHaveBeenCalledTimes(idlePings * 2);
     } finally {
       ping.mockRestore();
       intervals.mockRestore();

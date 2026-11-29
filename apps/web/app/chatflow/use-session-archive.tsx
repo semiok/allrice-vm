@@ -1,5 +1,6 @@
 'use client';
 
+import { beginEmployeePageWrite } from '../../lib/d-entry/page-write-safety';
 import { sessionEmployeeKey } from './employee-instances';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
@@ -440,12 +441,16 @@ export function useSessionArchive({
     const operation = Symbol();
     pending.current.set(sessionId, operation);
     setError('');
+    let settle: ReturnType<typeof beginEmployeePageWrite>;
+    let confirmed = false;
     try {
       const handedOff = archived
         ? archiveActiveSession?.(sessionId, stopActivity)
         : undefined;
+      const url = handedOff ? undefined : updateUrl(sessionId, employeeId);
+      if (url) settle = beginEmployeePageWrite(document);
       const response = await (handedOff ??
-        fetch(updateUrl(sessionId, employeeId), {
+        fetch(url!, {
           method: 'PATCH',
           headers: { ...headers, 'content-type': 'application/json' },
           signal: lifetime,
@@ -454,6 +459,7 @@ export function useSessionArchive({
             ...(stopActivity ? { stopActivity: true } : {}),
           }),
         }));
+      confirmed = response.status >= 400 && response.status < 500;
       if (lifetime?.aborted || currentScope.current !== scope) return;
       if (response.status === 409) {
         const body = await response.json();
@@ -469,6 +475,9 @@ export function useSessionArchive({
         throw new Error(body.error?.message ?? '归档失败');
       }
       const result = await readJson<{ session: Session }>(response);
+      confirmed =
+        result.session?.id === sessionId &&
+        Boolean(result.session.archivedAt) === archived;
       if (handedOff || lifetime?.aborted || currentScope.current !== scope)
         return;
       generation.current++;
@@ -501,6 +510,7 @@ export function useSessionArchive({
         });
       await load();
     } finally {
+      settle?.(confirmed);
       if (
         currentScope.current === scope &&
         pending.current.get(sessionId) === operation
@@ -523,13 +533,24 @@ export function useSessionArchive({
     pending.current.set(id, operation);
     setEditing(id);
     setError('');
+    let settle: ReturnType<typeof beginEmployeePageWrite>;
+    let confirmed = false;
     try {
-      const result = await fetch(updateUrl(id), {
+      const url = updateUrl(id);
+      settle = beginEmployeePageWrite(document);
+      const response = await fetch(url, {
         method: 'PATCH',
         headers: { ...headers, 'content-type': 'application/json' },
         signal: lifetime,
         body: JSON.stringify(update),
-      }).then(readJson<{ session: Session }>);
+      });
+      confirmed = response.status >= 400 && response.status < 500;
+      const result = await readJson<{ session: Session }>(response);
+      confirmed =
+        result.session?.id === id &&
+        (update.title === undefined || result.session.title === update.title) &&
+        (update.pinned === undefined ||
+          Boolean(result.session.pinnedAt) === update.pinned);
       if (lifetime?.aborted || currentScope.current !== scope) return false;
       generation.current++;
       onUpdated(result.session);
@@ -554,6 +575,7 @@ export function useSessionArchive({
         );
       return false;
     } finally {
+      settle?.(confirmed);
       if (
         currentScope.current === scope &&
         pending.current.get(id) === operation

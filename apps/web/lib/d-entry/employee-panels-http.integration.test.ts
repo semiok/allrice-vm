@@ -7,9 +7,12 @@ import { createProductionFileMentionContext } from '../../../worker/src/person-v
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createServer, type ServerResponse } from 'node:http';
 import { createRequire } from 'node:module';
+import { spawn } from 'node:child_process';
+import { createInterface } from 'node:readline';
+import { fileURLToPath } from 'node:url';
 import type { Browser, Response as BrowserResponse } from 'playwright-core';
 import { randomUUID, createHash } from 'node:crypto';
-import { once } from 'node:events';
+import { on, once } from 'node:events';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { beforeAll, afterAll, describe, expect, it, vi } from 'vitest';
@@ -17,6 +20,7 @@ import {
   brandMediaModule,
   brandMediaRelease,
   encodeEmployeeFileMention,
+  REFERENCE_UPLOAD_MAX_BYTES,
   type EmployeeFileMentionPin,
 } from '@allrice/contracts';
 import {
@@ -1419,6 +1423,197 @@ suite(
           fixtureDocument = undefined;
           fixtureAssets.clear();
           dropPublishReply = false;
+        }
+      },
+    );
+
+    async function startProductionWeb() {
+      // The fixture validates the host/database before creating its schema.
+      const databaseUrl = new URL(process.env.ALLRICE_TEST_DATABASE_URL!);
+      const searchPath = f.db.options.connection.options;
+      if (
+        typeof searchPath !== 'string' ||
+        !/^-csearch_path=p25_[a-f0-9]{32},public$/.test(searchPath)
+      )
+        throw Error('Production upload test requires the isolated schema');
+      databaseUrl.searchParams.set('options', searchPath);
+      const child = spawn(
+        process.execPath,
+        [
+          '--input-type=module',
+          '--eval',
+          `import { createServer } from 'node:http';
+           import { once } from 'node:events';
+           import next from 'next';
+           let handle;
+           const server = createServer((req, res) => handle(req, res));
+           const hostname = '127.0.0.1';
+           server.listen(0, hostname);
+           await once(server, 'listening');
+           const { port } = server.address();
+           const app = next({ dev: false, hostname, port, httpServer: server });
+           await app.prepare();
+           handle = app.getRequestHandler();
+           console.log('UPLOAD_TEST_PORT=' + port);`,
+        ],
+        {
+          cwd: fileURLToPath(new URL('../../', import.meta.url)),
+          env: {
+            ...process.env,
+            NODE_ENV: 'production',
+            DATABASE_URL: databaseUrl.href,
+            ALLRICE_STORAGE_ROOT: f.storageRoot,
+          },
+          stdio: ['ignore', 'pipe', 'pipe'],
+        },
+      );
+      let diagnostics = '';
+      child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
+        diagnostics = (diagnostics + chunk).slice(-8_000);
+      });
+      const lines = createInterface({ input: child.stdout });
+      const exited = once(child, 'exit');
+      void exited.catch(() => {});
+      async function close() {
+        if (child.exitCode === null && child.signalCode === null) child.kill();
+        lines.close();
+        await exited;
+      }
+      try {
+        for await (const [line] of on(lines, 'line', {
+          close: ['close'],
+          signal: AbortSignal.timeout(20_000),
+        })) {
+          const port = /^UPLOAD_TEST_PORT=(\d+)$/.exec(String(line))?.[1];
+          if (port)
+            return {
+              origin: 'http://127.0.0.1:' + port,
+              diagnostics: () => diagnostics,
+              close,
+            };
+        }
+        throw Error('Production upload server exited before startup');
+      } catch (error) {
+        await close();
+        throw Error('Production upload server failed: ' + diagnostics, {
+          cause: error,
+        });
+      }
+    }
+    it.skipIf(
+      process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1' ||
+        process.env.ALLRICE_RUN_NEXT_UPLOAD_INTEGRATION !== '1',
+    )(
+      'publishes a browser upload above 10 MiB through production Next and rejects a file above 50 MiB',
+      { timeout: 60_000 },
+      async () => {
+        const p = await person();
+        await release(p);
+        const require = createRequire(import.meta.url);
+        const production = await startProductionWeb();
+        const { origin } = production;
+        let browser: Browser | undefined;
+        try {
+          browser = await require('playwright-core').chromium.launch({
+            executablePath: process.env.ALLRICE_BROWSER_EXECUTABLE,
+          });
+          const context = await browser!.newContext();
+          const path =
+            '/api/v1/d-entry/panels/' +
+            p.selection.employeeInstanceId +
+            '/materials/publications';
+          expect(
+            (
+              await context.request.fetch(origin + path, { method: 'OPTIONS' })
+            ).status(),
+          ).toBe(401);
+          await context.addCookies([
+            { name: 'allrice_session', value: p.login.token, url: origin },
+          ]);
+          const options = await context.request.fetch(origin + path, {
+            method: 'OPTIONS',
+          });
+          expect(options.status()).toBe(204);
+          expect(options.headers().allow).toBe('OPTIONS, POST');
+          const page = await context.newPage();
+          await page.route(origin + '/upload-limit-fixture', (route) =>
+            route.fulfill({
+              contentType: 'text/html',
+              body: '<!doctype html>',
+            }),
+          );
+          await page.goto(origin + '/upload-limit-fixture');
+          const publish = (bytes: number) =>
+            page.evaluate(
+              async ({ bytes, employeeId, upload }) => {
+                const query = new URLSearchParams({
+                  workspaceId: upload.workspaceId,
+                });
+                const response = await fetch(
+                  '/api/v1/d-entry/panels/' +
+                    employeeId +
+                    '/materials/publications?' +
+                    query,
+                  {
+                    method: 'POST',
+                    headers: { 'content-type': 'application/json' },
+                    body: JSON.stringify({
+                      ...upload,
+                      requestId: crypto.randomUUID(),
+                      contentBase64: btoa('a'.repeat(bytes)),
+                    }),
+                  },
+                );
+                return {
+                  status: response.status,
+                  value: await response.json(),
+                };
+              },
+              {
+                bytes,
+                employeeId: p.selection.employeeInstanceId,
+                upload: {
+                  ...uploadInput(p, '上限回归.txt'),
+                  origin: 'upload',
+                  purpose: '',
+                  audience: { scope: 'personal', departmentIds: [] },
+                },
+              },
+            );
+          const size = 12 * 1024 * 1024;
+          const saved = await publish(size);
+          expect(saved).toMatchObject({
+            status: 200,
+            value: { sourceId: expect.any(String) },
+          });
+          const listing = await p.client.queryMaterials(
+            {
+              workspaceId: p.selection.workspaceId,
+              query: { sourceId: saved.value.sourceId },
+            },
+            signal(),
+          );
+          expect(listing.references[0]).toMatchObject({
+            sizeBytes: size,
+            checksum:
+              'sha256:' +
+              createHash('sha256').update(Buffer.alloc(size, 97)).digest('hex'),
+          });
+          const refused = await publish(REFERENCE_UPLOAD_MAX_BYTES + 1);
+          expect(refused).toMatchObject({
+            status: 400,
+            value: { error: { code: 'VALIDATION_FAILED' } },
+          });
+          expect(production.diagnostics()).not.toContain(
+            'Request body exceeded',
+          );
+          console.info('UPLOAD_PRODUCTION_NEXT_OK', size);
+        } finally {
+          try {
+            await browser?.close();
+          } finally {
+            await production.close();
+          }
         }
       },
     );

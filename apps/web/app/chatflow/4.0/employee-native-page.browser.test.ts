@@ -1037,7 +1037,23 @@ suite('4.0 browser cold entry', () => {
           document.documentElement.dataset.oldDocument = 'yes';
         });
 
-        // Drop the real browser-to-Web socket before a closed/end exchange.
+        // A close in progress still needs the real closed/end exchange.
+        socket.pause(); // keep the close request from reaching the Worker
+        await disconnected
+          .frameLocator('iframe')
+          .locator('body')
+          .evaluate((_, type) => {
+            const owner = Reflect.get(window, '__ALLRICE_EMPLOYEE_DOCUMENT__');
+            owner.claim();
+            parent.postMessage(
+              { type, scopeId: owner.scopeId },
+              location.origin,
+            );
+            owner.finish('closed');
+          }, pageClosing);
+        await disconnected
+          .getByRole('heading', { name: '暂时打不开工作台' })
+          .waitFor();
         socket.destroy();
         await disconnected
           .getByRole('alert')
