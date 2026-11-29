@@ -864,11 +864,16 @@ export class PersonVmAdmissionHost
       throw new PersonVmError('LEASE_CONFLICT');
     if (!Array.isArray(tx.row.holds) || tx.row.holds.length)
       throw new PersonVmError('VM_ACTIVE');
-    if (
-      idleBefore !== undefined &&
-      !(new Date(tx.row.last_activity_at).getTime() <= idleBefore)
-    )
-      throw new PersonVmError('VM_ACTIVE');
+    if (idleBefore !== undefined) {
+      const lastActivity = tx.row.last_activity_at;
+      const lastActivityMs =
+        lastActivity instanceof Date
+          ? lastActivity.getTime()
+          : typeof lastActivity === 'string'
+            ? Date.parse(lastActivity)
+            : NaN;
+      if (!(lastActivityMs <= idleBefore)) throw new PersonVmError('VM_ACTIVE');
+    }
   }
 
   private owned(permit: PersonVmAdmissionPermit) {
