@@ -482,8 +482,9 @@ function FileMenu({
   return (
     <>
       <Tooltip label="引用到对话" side="bottom" portal>
-        <span>
-          <button
+        <span data-reference-quote>
+          <Button
+            size="sm"
             type="button"
             className={nativeFiles.tool}
             aria-label={`引用到对话 ${file.fileName}`}
@@ -491,7 +492,7 @@ function FileMenu({
             onClick={onUse}
           >
             <IconPlusOutlineRegular size={15} />
-          </button>
+          </Button>
         </span>
       </Tooltip>
       <Menu

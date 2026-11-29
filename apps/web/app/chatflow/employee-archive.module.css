@@ -26,8 +26,7 @@
   flex: 1;
   min-width: 0;
   margin: 0;
-  font-size: var(--dsw-font-base-16-font-size);
-  line-height: var(--dsw-font-base-16-line-height);
+  font: var(--dsw-font-base-16, var(--ar-font-heading));
   font-weight: 500;
   overflow-wrap: anywhere;
 }

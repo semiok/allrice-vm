@@ -758,6 +758,11 @@ export function EmployeeSceneDialog(props: {
               />
               <div
                 role="tabpanel"
+                id={`${sourceTabs}-${zip ? 'github' : 'zip'}-panel`}
+                hidden
+              />
+              <div
+                role="tabpanel"
                 id={`${sourceTabs}-${tab}-panel`}
                 aria-labelledby={`${sourceTabs}-${tab}`}
               >

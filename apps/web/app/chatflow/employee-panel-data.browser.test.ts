@@ -727,9 +727,15 @@ suite(
             expect(await cancel.count()).toBe(0);
             await search.clear();
             await cancel.waitFor();
-            await cancel.click();
+            await cancel.focus();
+            await page.keyboard.press('Enter');
             await cancel.waitFor({ state: 'detached' });
             expect(await quote.isEnabled()).toBe(true);
+            await expect
+              .poll(() =>
+                quote.evaluate((node) => node === document.activeElement),
+              )
+              .toBe(true);
             expect(await layout()).toEqual(baseline);
             expect(
               (await evidence(page)).calls
@@ -744,11 +750,17 @@ suite(
 
             await quote.click();
             await status.waitFor();
+            await cancel.focus();
             expect(await layout()).toEqual(baseline);
             await page.evaluate(() =>
               window.__panelDataFixture.finishReferencePreparation(),
             );
             await cancel.waitFor({ state: 'detached' });
+            await expect
+              .poll(() =>
+                quote.evaluate((node) => node === document.activeElement),
+              )
+              .toBe(true);
             expect(await layout()).toEqual(baseline);
             expect((await evidence(page)).used).toHaveLength(++usedCount);
             await screenshot(kind + '-complete');
@@ -808,9 +820,19 @@ suite(
             .toContain('reference');
           expect(await cancel.isVisible()).toBe(true);
           expect(await quoteSearchResult.isDisabled()).toBe(true);
-          await cancel.click();
+          await cancel.evaluate((button) =>
+            button.focus({ preventScroll: true }),
+          );
+          await page.keyboard.press('Enter');
           expect(await cancel.count()).toBe(0);
           expect(await quoteSearchResult.isEnabled()).toBe(true);
+          await expect
+            .poll(() =>
+              quoteSearchResult.evaluate(
+                (node) => node === document.activeElement,
+              ),
+            )
+            .toBe(true);
           expect(await layout()).toEqual(searchIdle);
           expect(await excerptWidth()).toBe(idleExcerptWidth);
           expect(

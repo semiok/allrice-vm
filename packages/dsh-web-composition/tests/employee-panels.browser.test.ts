@@ -1815,9 +1815,7 @@ suite('installed native employee panels with synthetic business owner', () => {
       }, 180_000);
     }
 
-  it('shows View details when the native language preference is English', async () => {
-    // The native language preference is shared by this isolated Host. Run the
-    // locale-changing exercise after the Chinese visual reference captures.
+  it('opens exact delivery details in the locked AllRice Chinese locale', async () => {
     await page.setViewportSize({ width: 1440, height: 1000 });
     await command('setTheme', 'light');
     await page.route('**/api/present.host', (route) =>
@@ -1831,15 +1829,16 @@ suite('installed native employee panels with synthetic business owner', () => {
     );
     await command('openSession', sessions[1]!);
     const card = page.locator('[data-presented-files-row]').first();
-    await card.getByRole('button', { name: '查看详情', exact: true }).waitFor();
-    await command('setLocale', 'en-x-allrice');
+    expect(await page.locator('html').getAttribute('lang')).toBe(
+      'zh-x-allrice',
+    );
     const action = card.getByRole('button', {
-      name: 'View details',
+      name: '查看详情',
       exact: true,
     });
     await action.waitFor();
     await page.screenshot({
-      path: join(artifacts, 'b-1440-light-delivery-english.png'),
+      path: join(artifacts, 'b-1440-light-delivery-details.png'),
     });
     await action.click();
     await expect

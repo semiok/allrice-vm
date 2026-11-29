@@ -208,7 +208,10 @@ export function scanCss(css, report = () => {}, tracker) {
     }
     if (node.type === 'css-decl') {
       const value = node.value?.text?.trim() ?? '';
-      visuals.inspect(node.prop, value, (unknown) =>
+      const property = node.prop.startsWith('--')
+        ? node.prop
+        : node.prop.toLowerCase();
+      visuals.inspect(property, value, (unknown) =>
         report(
           'visual-token',
           [...scope, node.prop, value],

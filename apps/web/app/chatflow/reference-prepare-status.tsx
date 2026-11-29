@@ -1,5 +1,6 @@
 'use client';
 
+import { useLayoutEffect, useRef } from 'react';
 import { Button } from '@deepseek-ai/dsh-client-ui-primitives';
 import css from './reference-prepare-status.module.css';
 
@@ -16,9 +17,35 @@ export function ReferencePrepareStatus({
   reserved?: boolean;
   className?: string;
 }) {
+  const status = useRef<HTMLSpanElement>(null);
+  useLayoutEffect(() => {
+    const node = status.current;
+    const actions = node?.parentElement;
+    if (!inline || reserved || !node || !actions) return;
+    return () => {
+      const document = node.ownerDocument;
+      const previousFocus = document.activeElement;
+      if (!node.contains(previousFocus)) return;
+      queueMicrotask(() => {
+        if (
+          !actions.isConnected ||
+          actions.closest('[inert], [hidden]') ||
+          (document.activeElement !== document.body &&
+            document.activeElement !== previousFocus)
+        )
+          return;
+        actions
+          .querySelector<HTMLButtonElement>(
+            '[data-reference-quote] button:not(:disabled)',
+          )
+          ?.focus({ preventScroll: true });
+      });
+    };
+  }, [inline, reserved]);
   const message = `正在准备“${fileName}”…`;
   return (
     <span
+      ref={status}
       className={inline ? css.inline : className}
       data-reserved={reserved || undefined}
       aria-hidden={reserved || undefined}

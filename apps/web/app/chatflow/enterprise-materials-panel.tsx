@@ -458,10 +458,12 @@ export function EnterpriseMaterialsPanel(props: {
     onClick: () => void,
     disabled = false,
     className = reader.iconButton,
+    quoteControl = false,
   ) => (
     <Tooltip label={label} side="bottom" portal>
-      <span>
-        <button
+      <span data-reference-quote={quoteControl || undefined}>
+        <Button
+          size="sm"
           type="button"
           className={className}
           aria-label={label}
@@ -469,7 +471,7 @@ export function EnterpriseMaterialsPanel(props: {
           disabled={disabled}
         >
           {icon}
-        </button>
+        </Button>
       </span>
     </Tooltip>
   );
@@ -553,6 +555,8 @@ export function EnterpriseMaterialsPanel(props: {
                     <IconPlusOutlineRegular size={20} />,
                     () => void quote(reference),
                     quoteDisabled(reference),
+                    reader.iconButton,
+                    true,
                   )}
                 </>
               ),
@@ -779,6 +783,7 @@ export function EnterpriseMaterialsPanel(props: {
                             () => void quote(r),
                             quoteDisabled(r),
                             nativeFiles.tool,
+                            true,
                           )}
                           <MaterialMenu
                             reference={r}

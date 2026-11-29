@@ -218,11 +218,11 @@
   gap: 7px;
   font-size: 12px;
 }
-.passwordForm input {
+.passwordForm label > span {
   width: 100%;
-  border: 1px solid var(--dsw-alias-border-primary);
-  border-radius: 9px;
-  padding: 10px 12px;
+  min-width: 0;
+}
+.passwordForm input {
   font: inherit;
 }
 .passwordForm button {

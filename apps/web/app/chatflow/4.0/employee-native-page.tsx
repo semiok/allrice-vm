@@ -2118,9 +2118,9 @@ export function EntryStatus({
     const node = surface.current;
     const dialog = node
       ?.closest('[data-employee-transition]')
-      ?.closest('[role="dialog"]');
+      ?.closest<HTMLElement>('[role="dialog"]');
     if (node && dialog && !dialog.contains(node.ownerDocument.activeElement))
-      node.focus({ preventScroll: true });
+      dialog.focus({ preventScroll: true });
   }, [status]);
   const [title, description] = messages[status];
   const starting = [
@@ -2147,7 +2147,7 @@ export function EntryStatus({
       'unknown',
     ].includes(status);
   return (
-    <div className={styles.status} ref={surface} tabIndex={-1}>
+    <div className={styles.status} ref={surface}>
       <section>
         <div role={attention ? 'alert' : 'status'} aria-atomic="true">
           {starting && <StateDot state="ongoing" size={28} />}

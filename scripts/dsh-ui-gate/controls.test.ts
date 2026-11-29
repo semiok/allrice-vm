@@ -97,6 +97,7 @@ describe('DSH UI gate', () => {
       .row { background-color: var(--dsw-alias-bg-layer-1, #fff); line-height: 1.4; }
       .row { color: var(--ar-text); font-size: var(--dsw-font-s-14-font-size); outline-color: currentColor; }
       .row { box-shadow: 0 2px 6px #0002; border-radius: 6px; background-color: var(--custom); }
+      .row { Color: #123456; }
     `,
       (_rule: string, _identity: unknown, _line: number, detail: string) =>
         diagnostics.push(detail),
@@ -107,6 +108,7 @@ describe('DSH UI gate', () => {
       'box-shadow: 0 2px 6px #0002',
       'border-radius: 6px',
       'background-color: var(--custom)',
+      'Color: #123456',
     ]);
   });
 

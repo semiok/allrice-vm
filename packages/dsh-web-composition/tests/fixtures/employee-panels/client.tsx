@@ -327,8 +327,6 @@ function installSyntheticPanelsOwner(ctx: Context, product: Product) {
       ctx.conversation.input.for(binding.ctx).setDraft('');
     },
     setTheme: (theme: 'light' | 'dark') => ctx.theme.setTheme(theme),
-    setLocale: (locale: 'zh-x-allrice' | 'en-x-allrice') =>
-      ctx.locale.setLocale(locale),
     renameSession: (title: string) => {
       const id = ctx.sidebarRight.mounted.getSnapshot();
       const binding = id && bindings.get(id);

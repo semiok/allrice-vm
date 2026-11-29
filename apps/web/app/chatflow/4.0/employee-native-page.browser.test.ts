@@ -321,6 +321,14 @@ async function exerciseMultiEmployeeNavigation(
       ),
     ).toBe(true);
     await capture('cold-capacity-wait');
+    const cancelWaiting = layer.getByRole('button', {
+      name: '取消等待',
+      exact: true,
+    });
+    await page.keyboard.press('Shift+Tab');
+    expect(
+      await cancelWaiting.evaluate((node) => node === document.activeElement),
+    ).toBe(true);
     await page.mouse.click(40, 100);
     await page.touchscreen.tap(50, 120);
     await page.keyboard.press('Tab');
@@ -329,16 +337,19 @@ async function exerciseMultiEmployeeNavigation(
       await layer.evaluate((node) => node.contains(document.activeElement)),
     ).toBe(true);
     expect(warmups).toEqual([a, c, c]);
-    await layer.getByRole('button', { name: '取消等待', exact: true }).click();
+    await cancelWaiting.click();
     await capacityCancellation.promise;
     const continueButton = page.getByRole('button', {
       name: '继续',
       exact: true,
     });
     expect(await continueButton.isDisabled()).toBe(true);
-    expect(
-      await layer.evaluate((node) => node.contains(document.activeElement)),
-    ).toBe(true);
+    for (const key of ['Tab', 'Shift+Tab']) {
+      await page.keyboard.press(key);
+      expect(
+        await layer.evaluate((node) => node === document.activeElement),
+      ).toBe(true);
+    }
     expect(capacityDeletes).toEqual(['DELETE']);
     expect(creates).toEqual([]);
     allowCapacityCancellation.resolve();
