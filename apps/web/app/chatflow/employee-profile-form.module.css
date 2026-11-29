@@ -481,6 +481,9 @@
 .createForm .nameInput {
   min-height: 44px;
 }
+.createForm .nameInput input::placeholder {
+  color: var(--ar-text-placeholder);
+}
 .createForm .field textarea {
   min-height: 64px;
 }

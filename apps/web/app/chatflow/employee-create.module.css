@@ -18,9 +18,8 @@
 }
 .dialog > header h2 {
   margin: 0;
-  font-size: var(--dsw-font-base-16-font-size);
-  line-height: var(--dsw-font-base-16-line-height);
-  font-weight: 500;
+  font: var(--dsw-font-base-16, var(--ar-font-heading));
+  font-weight: var(--ar-font-weight-medium);
 }
 .dialog > header button {
   display: grid;
