@@ -134,11 +134,10 @@ suite('4.0 archive while viewing a session', () => {
                   if (!snapshot || !management) return null;
                   return <>
                     <div id="chat-sidebar"><EmployeeSidebarView {...snapshot.tree} archive={management.archive} collapsed={false}/></div>
-                    <span data-allrice-hero-brand />
                     <button onClick={management.openArchive}>查看归档</button>
                     {management.overlays}
                     {management.archive.error && <p role="alert">{management.archive.error}</p>}
-                    <label>消息<input data-composer-input /></label>
+                    <div data-conversation-content data-content-phase="active"><label>消息<input data-composer-input /></label></div>
                   </>;
                 }
                 installEmployeeProductOwner({ effect() {}, inject() {}, provide(name, port) {

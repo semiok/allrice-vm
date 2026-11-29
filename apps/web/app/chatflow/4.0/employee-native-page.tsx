@@ -331,7 +331,6 @@ function EmployeeNativePane({
     let mounted = false;
     let documentStarted = false;
     let mountObserver: MutationObserver | undefined;
-    let needsBrandHero = false;
     let discardingPendingDocument = false;
     let remoteRevoked = false;
     let activeArchive: ActiveArchive | undefined;
@@ -1027,14 +1026,24 @@ function EmployeeNativePane({
           return;
         }
         const editor = document.querySelector<HTMLElement>(
-          '[data-composer-input]:is([contenteditable="true"],input:not(:disabled):not([readonly]),textarea:not(:disabled):not([readonly]))',
+          '[data-conversation-content] [data-composer-input]:is([contenteditable="true"],input:not(:disabled):not([readonly]),textarea:not(:disabled):not([readonly]))',
         );
+        const conversation = editor?.closest<HTMLElement>(
+          '[data-conversation-content]',
+        );
+        // A route without a thread may reopen a populated conversation. The
+        // native view, not the launch URL, decides whether it has a Hero.
+        const phase = conversation?.dataset.contentPhase;
         if (
           !editor ||
+          (phase !== 'active' && phase !== 'hero') ||
           editor.closest('[hidden], [aria-disabled="true"]') ||
+          !editor.getClientRects().length ||
+          document.defaultView?.getComputedStyle(editor).visibility !==
+            'visible' ||
           !document.getElementById('chat-sidebar') ||
-          (needsBrandHero &&
-            !document.querySelector('[data-allrice-hero-brand]'))
+          (phase === 'hero' &&
+            !conversation?.querySelector('[data-allrice-hero-brand]'))
         )
           return;
         mountObserver?.disconnect();
@@ -1064,6 +1073,7 @@ function EmployeeNativePane({
           'readonly',
           'hidden',
           'aria-disabled',
+          'data-content-phase',
           'data-composer-input',
           'data-allrice-hero-brand',
         ],
@@ -1541,7 +1551,6 @@ function EmployeeNativePane({
       scopeId = resourceScopeId = issued.scopeId;
       lifetime.signal.throwIfAborted();
       if (navigating) return;
-      needsBrandHero = prepare && !entry.selection.threadId;
       selectedEmployee = selection;
       frameSelection.current = selection;
       params.set('scopeId', issued.scopeId);

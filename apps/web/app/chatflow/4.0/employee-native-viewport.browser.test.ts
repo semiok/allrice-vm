@@ -56,7 +56,7 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
     let createdVisible = false;
     const allowCreate = deferred<void>();
     const allowCreatedDocument = deferred<void>();
-    const documentRequested = deferred<void>();
+    let documentRequested = false;
     const newSelection = {
       workspaceId: selection.workspaceId,
       employeeInstanceId: created.identity.employeeInstanceId,
@@ -287,7 +287,7 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             url.searchParams.get('employeeInstanceId') ===
             newSelection.employeeInstanceId
           ) {
-            documentRequested.resolve();
+            documentRequested = true;
             await allowCreatedDocument.promise;
           }
           return await relay(await documentRedirect(new Request(url)));
@@ -446,7 +446,9 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       await expect.poll(() => createPosts).toBe(1);
       await capture('create-submitting');
       allowCreate.resolve();
-      await documentRequested.promise;
+      await expect
+        .poll(() => ({ createPosts, sessionPosts, documentRequested }))
+        .toEqual({ createPosts: 1, sessionPosts: 1, documentRequested: true });
       const waiting = page.getByRole('dialog', { name: '打开员工工作台' });
       await waiting.waitFor();
       expect(await page.locator('iframe:visible').count()).toBe(0);

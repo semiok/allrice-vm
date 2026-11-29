@@ -312,7 +312,7 @@ export function EmployeeNativeFrameShell({
         record.query = query;
         const previous = current.current.visible;
         const next = update({ type: 'ready', id });
-        if (next.visible === id) {
+        if (next.visible === id && !next.wanted) {
           reportURL(
             query,
             previous !== undefined &&
@@ -467,7 +467,7 @@ export function EmployeeNativeFrameShell({
         element?.nodeType === 1 &&
         element !== doc.body &&
         !element.closest(
-          '[data-row-key^="workspace:"], [role="dialog"], [role="menu"]',
+          '[data-row-key^="workspace:"], [role="dialog"]:not(#chat-sidebar), [role="menu"]',
         )
       )
         rememberedFocus.current.set(visible, element);

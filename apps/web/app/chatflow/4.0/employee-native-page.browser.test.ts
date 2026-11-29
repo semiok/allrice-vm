@@ -481,11 +481,21 @@ async function exerciseMultiEmployeeNavigation(
       window.dispatchEvent(new Event('release-editor')),
     );
     await expect.poll(() => layer.isVisible()).toBe(true);
-    await pendingFrame.evaluate(() =>
-      document
-        .querySelector('#app input')!
-        .setAttribute('data-composer-input', ''),
-    );
+    await pendingFrame.evaluate(() => {
+      const conversation = document.querySelector<HTMLElement>(
+        '[data-conversation-content]',
+      )!;
+      conversation.dataset.contentPhase = 'settling';
+      conversation
+        .querySelector('input')!
+        .setAttribute('data-composer-input', '');
+    });
+    expect(await layer.isVisible()).toBe(true);
+    await pendingFrame.evaluate(() => {
+      document.querySelector<HTMLElement>(
+        '[data-conversation-content]',
+      )!.dataset.contentPhase = 'hero';
+    });
     await expect.poll(currentEmployee).toBe(createdEmployee);
     await editor.waitFor();
     expect(await layer.count()).toBe(0);
@@ -543,11 +553,10 @@ suite('4.0 browser cold entry', () => {
               const [draft, setDraft] = useState(() => localStorage.getItem(storageKey) ?? '');
               const [creating, setCreating] = useState(false);
               return snapshot && <><div id="chat-sidebar"><EmployeeSidebarView {...snapshot.tree} collapsed={false}/></div>
-                <span data-allrice-hero-brand />
                 {snapshot.error && <p role="alert">{snapshot.error}</p>}
                 <button onClick={() => setCreating(true)}>创建员工</button>
                 {creating && <EmployeeCreateDialog {...port.createEmployee} personal onClose={() => setCreating(false)}/>}
-                <div data-conversation-region="chat"><label>消息<input data-composer-input={!window.__waitForEditor || undefined} value={draft} onChange={e => {
+                <div data-conversation-region="chat" data-conversation-content data-content-phase="active"><span data-allrice-hero-brand /><label>消息<input data-composer-input={!window.__waitForEditor || undefined} value={draft} onChange={e => {
                   setDraft(e.target.value); localStorage.setItem(storageKey, e.target.value);
                 }}/></label></div></>;
             }
@@ -671,7 +680,7 @@ suite('4.0 browser cold entry', () => {
           const scopeId = address.searchParams.get('scopeId')!;
           documents.push(address.searchParams.get('threadId')!);
           return html(`<!doctype html><head><script data-scope-id="${scopeId}">${initialDocumentLifecycle}</script></head>
-          <body><div id="chat-sidebar"></div><span data-allrice-hero-brand></span><button id="new">新建对话</button><label>消息<textarea data-composer-input></textarea></label>
+          <body><div id="chat-sidebar"></div><button id="new">新建对话</button><div data-conversation-content data-content-phase="active"><label>消息<textarea data-composer-input></textarea></label></div>
           <script>
             window.publishMount = () => parent.postMessage(${JSON.stringify({ type: pageEditorMounted, scopeId })}, location.origin);
             document.querySelector('#new').onclick = () => parent.postMessage(${JSON.stringify({ type: pageNavigate, scopeId, selection: employee })}, location.origin);
