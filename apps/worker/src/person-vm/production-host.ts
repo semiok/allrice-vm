@@ -28,6 +28,7 @@ import {
   readCurrentPersonVmWakeRoster,
   requireCurrentPlatformAdmin,
   subscribeDEntryEmployeeArchive,
+  withBoundedPersonVmWakeAuthorityRead,
   withOwnedPersonVmAuthorityTransaction,
 } from '@allrice/database';
 import {
@@ -1344,17 +1345,10 @@ export function createProductionPersonVmHost(input: {
         signal: AbortSignal,
       ) {
         signal.throwIfAborted();
-        const roster = await withOwnedPersonVmAuthorityTransaction(
+        const roster = await withBoundedPersonVmWakeAuthorityRead(
           trustedDatabase,
-          'isolation level repeatable read',
           signal,
-          async (tx, active) => {
-            // Reads run under a stop lease. A blocked table lookup must not
-            // pin that lease beyond the bounded preparation budget.
-            await tx`set local statement_timeout = '2s'`;
-            active.throwIfAborted();
-            return readCurrentPersonVmWakeRoster(tx, binding);
-          },
+          (tx) => readCurrentPersonVmWakeRoster(tx, binding),
         );
         signal.throwIfAborted();
         if (!roster) throw new PersonVmError('ACTIVITY_UNKNOWN');
@@ -1438,7 +1432,11 @@ export function createProductionPersonVmHost(input: {
             context.actor.type !== 'user' ||
             context.actor.id !== binding.personId ||
             context.organizationId !== binding.organizationId ||
-            !(await readContentPrincipal(context, trustedDatabase))
+            !(await withBoundedPersonVmWakeAuthorityRead(
+              trustedDatabase,
+              active,
+              (tx) => readContentPrincipal(context, tx),
+            ))
           )
             throw new PersonVmError('AUTHORIZATION_DENIED');
           active.throwIfAborted();
@@ -1813,8 +1811,9 @@ export function createProductionPersonVmHost(input: {
                       request.binding,
                       reading,
                     );
-                    const roster = await trustedDatabase.begin(
-                      'isolation level repeatable read read only',
+                    const roster = await withBoundedPersonVmWakeAuthorityRead(
+                      trustedDatabase,
+                      reading,
                       (tx) =>
                         readCompletePersonVmWakeRoster(
                           tx,

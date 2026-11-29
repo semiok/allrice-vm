@@ -6,6 +6,7 @@ import {
   createPostgresNativeScheduleObservationLedger,
   createPostgresPersonVmScheduledWakeStore,
   readCompletePersonVmWakeRoster,
+  withBoundedPersonVmWakeAuthorityRead,
   readPersonNativeWebRoster,
   readPersonVmWakeRoster,
   getDatabase,
@@ -275,8 +276,9 @@ export function createProductionScheduledWake(input: {
           const roster =
             'context' in request
               ? await readPersonNativeWebRoster(request.context, input.database)
-              : await input.database.begin(
-                  'isolation level repeatable read read only',
+              : await withBoundedPersonVmWakeAuthorityRead(
+                  input.database,
+                  signal,
                   (tx) =>
                     readCompletePersonVmWakeRoster(
                       tx,
@@ -409,8 +411,9 @@ export function createProductionScheduledWake(input: {
       const signal = AbortSignal.any([caller, lifetime]);
       signal.throwIfAborted();
       if (paused) throw new PersonVmError('RUNTIME_NOT_READY');
-      const roster = await input.database.begin(
-        'isolation level repeatable read read only',
+      const roster = await withBoundedPersonVmWakeAuthorityRead(
+        input.database,
+        signal,
         (tx) => readCompletePersonVmWakeRoster(tx, binding, expected.entries),
       );
       signal.throwIfAborted();

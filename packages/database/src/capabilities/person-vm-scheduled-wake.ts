@@ -512,6 +512,25 @@ export async function withOwnedPersonVmAuthorityTransaction<T>(
   }
 }
 
+/** Roster and login reads in VM stop preparation may hold the physical
+ * lease. Bound SQL lock waits and join the dedicated connection. */
+export function withBoundedPersonVmWakeAuthorityRead<T>(
+  sql: Sql,
+  signal: AbortSignal,
+  read: (tx: TransactionSql) => Promise<T>,
+) {
+  return withOwnedPersonVmAuthorityTransaction(
+    sql,
+    'isolation level repeatable read',
+    signal,
+    async (tx, active) => {
+      await tx`set local statement_timeout = '2s'`;
+      active.throwIfAborted();
+      return read(tx);
+    },
+  );
+}
+
 /** Stores host boot intent. The eventual boot caller must hold the ordinary VM
  * lifecycle lease and establish current authority independently of this store. */
 export function createPostgresPersonVmScheduledWakeStore(sql: Sql) {

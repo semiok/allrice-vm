@@ -2003,7 +2003,12 @@ it('scheduled bootstrap starts the native scheduler and obtains editor proof onl
     await f.service.close();
   }
 });
-it.each(['notified', 'not yet notified', 'dispatch disconnected'] as const)(
+it.each([
+  'notified',
+  'not yet notified',
+  'dispatch disconnected',
+  'authority lost before stale owner retirement',
+] as const)(
   'joins archive and prepares the dormant employee’s real owner for activity sampling (%s)',
   async (scenario) => {
     const disconnect = scenario === 'dispatch disconnected';
@@ -2074,7 +2079,10 @@ it.each(['notified', 'not yet notified', 'dispatch disconnected'] as const)(
         async (entry) =>
           entry.employeeInstanceId === temporary.employeeInstanceId,
       );
-      if (scenario === 'notified')
+      if (
+        scenario === 'notified' ||
+        scenario === 'authority lost before stale owner retirement'
+      )
         await f.notifyArchive(temporary.employeeInstanceId);
       expect(() => f.service.activityCatalogs(f.binding, signal())).toThrow(
         'RUNTIME_NOT_READY',
@@ -2082,6 +2090,24 @@ it.each(['notified', 'not yet notified', 'dispatch disconnected'] as const)(
       const authority = { read: vi.fn(async () => census), dispatch };
       const complete = () =>
         f.service.completeActivityRoster(f.binding, authority, check, signal());
+      if (scenario === 'authority lost before stale owner retirement') {
+        authority.read.mockResolvedValueOnce({
+          ...census,
+          entries: [
+            { ...opened!, employeeRevision: opened!.employeeRevision + 1 },
+            dormant!,
+          ],
+        });
+        check
+          .mockResolvedValueOnce(undefined)
+          .mockRejectedValueOnce(new PersonVmError('AUTHORIZATION_DENIED'));
+        await expect(complete()).rejects.toMatchObject({
+          code: 'AUTHORIZATION_DENIED',
+        });
+        expect(owner.retireAfterJobExit).not.toHaveBeenCalled();
+        expect(open).toHaveBeenCalledTimes(2);
+        return;
+      }
       if (disconnect) {
         await expect(complete()).rejects.toBeInstanceOf(
           NativeWebGuestLaunchUnacknowledged,

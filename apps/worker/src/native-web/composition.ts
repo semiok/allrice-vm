@@ -1470,10 +1470,12 @@ export function createAssignedNativeWebStartup(input: {
           if (entry && endpoint && sameEmployee(entry, endpoint)) continue;
           if (!endpoint) throw new PersonVmError('ACTIVITY_UNKNOWN');
           if (entry) {
-            const exited = owner.retireAfterJobExit(binding);
-            if (!exited) throw new PersonVmError('ACTIVITY_UNKNOWN');
             await check(signal);
             assertGroup();
+            const exited = owner.retireAfterJobExit(binding);
+            if (!exited) throw new PersonVmError('ACTIVITY_UNKNOWN');
+            // Register the join synchronously with the exact slot owner before
+            // any other async check can reject or leave the cleanup detached.
             await retireEmployee(group, endpoint, owner, () => exited);
           } else {
             if (!(await confirmArchive(group, endpoint)))

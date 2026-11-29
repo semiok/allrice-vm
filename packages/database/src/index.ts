@@ -474,6 +474,7 @@ export {
   readPersonVmWakeRoster,
   readCurrentPersonVmWakeRoster,
   withOwnedPersonVmAuthorityTransaction,
+  withBoundedPersonVmWakeAuthorityRead,
   type ScheduledWakeClaim,
 } from './capabilities/person-vm-scheduled-wake.ts';
 export {
