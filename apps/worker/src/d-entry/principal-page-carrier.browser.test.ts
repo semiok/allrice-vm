@@ -1863,6 +1863,8 @@ it
       await editor.waitFor();
       await editor.fill('切回原会话保留草稿');
       expect(await session.getAttribute('aria-selected')).toBe('true');
+      await expect.poll(() => lastScopeId).toEqual(expect.any(String));
+      const originalScope = lastScopeId!;
       const original = { url: page.url(), documentLoads, socketCount };
       const mark = randomUUID();
       await workbench.locator('#app').evaluate((node, value) => {
@@ -1882,6 +1884,8 @@ it
       expect(await automations.getAttribute('aria-current')).toBeNull();
       expect(await session.getAttribute('aria-selected')).toBe('true');
       expect({ url: page.url(), documentLoads, socketCount }).toEqual(original);
+      expect(lastScopeId).toBe(originalScope);
+      expect(closedSockets.has(originalScope)).toBe(false);
       expect(
         await workbench
           .locator('#app')
