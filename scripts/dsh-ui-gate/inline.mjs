@@ -86,9 +86,13 @@ export function staticExpressions(source) {
       ts.isElementAccessExpression(node)
     ) {
       const [object, key] = member(node);
-      if (key !== undefined)
-        for (const [, value] of lookup(object, key, ancestors).assignments)
-          yield* values(value, ancestors);
+      if (key === undefined) {
+        yield node;
+        return;
+      }
+      const { optional, assignments } = lookup(object, key, ancestors);
+      for (const [, value] of assignments) yield* values(value, ancestors);
+      if (optional) yield node;
     } else yield node;
   }
   function resolveProperty(records, prior) {

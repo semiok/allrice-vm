@@ -220,6 +220,12 @@ describe('DSH UI gate', () => {
         `const override = enabled ? {style: {color: 'var(--ar-text)'}} : {}; const div = <div style={{color: 'red'}} {...override} />`,
       ).map(({ detail }) => detail),
     ).toEqual(['color: red']);
+    expect(
+      audit(`
+        const options = enabled ? { override: { style: {color: 'var(--ar-text)'} } } : {};
+        const div = <div style={{color: 'red'}} {...options.override} />;
+      `).map(({ detail }) => detail),
+    ).toEqual(['color: red']);
   });
 
   it('rejects a raw value passed through custom token chains across files and JSX', () => {
