@@ -413,6 +413,13 @@ export function EmployeeNativeFrameShell({
             body: JSON.stringify({ appearance: value }),
             signal,
           });
+          if (
+            (response.status === 401 || response.status === 409) &&
+            !signal.aborted &&
+            principalRef.current === scope &&
+            !(await confirmLogin())
+          )
+            return;
           if (!response.ok) throw Error('Appearance was not saved');
         })
         .catch(() => {
@@ -424,7 +431,7 @@ export function EmployeeNativeFrameShell({
             void reloadAppearance();
         });
     },
-    [],
+    [confirmLogin],
   );
 
   useEffect(() => {

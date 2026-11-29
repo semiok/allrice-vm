@@ -1800,6 +1800,7 @@ function EmployeeNativePane({
 
       const selection = target;
       const proof = parsed.data;
+      const interruptedNativeSelection = nativeSelection !== undefined;
       const heldScopeId = proof.scopeId;
       const recovery = new AbortController();
       recovering = recovery;
@@ -1959,6 +1960,8 @@ function EmployeeNativePane({
         owner?.directoryChanged();
         if (outerSidebar) owner?.workbenchReconnected();
         if (nextQuery.current !== displayedQuery.current) applyQuery();
+        else if (interruptedNativeSelection && selectedQuery)
+          commitRoute(selectedQuery, false);
       });
       retryReconnect.current = () => {
         setReconnectStatus(connectionState());

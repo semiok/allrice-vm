@@ -40,6 +40,7 @@ import {
 } from '../../../web/lib/d-entry/initial-document.js';
 import { publicProfileBundles } from '../../../web/lib/d-entry/public-profile-bundles.js';
 import { headlessPresentedHost } from '../../../web/lib/d-entry/presented-host.js';
+import { pageWorkbenchCommand } from '../../../web/lib/d-entry/page-messages.js';
 import { publicProfileModules } from '../../../web/lib/d-entry/public-profile-warmup.js';
 import { recordRefreshWaterfall } from './refresh-waterfall.fixture.js';
 import { notifyScheduleChange } from './schedule-changes.js';
@@ -411,7 +412,7 @@ it
     );
     let dropTransport: (() => void) | undefined;
     const pageSockets = new Map<string, Duplex>();
-    if (parkedLoginChange)
+    if (parkedLoginChange || outerSidebar)
       f.web.on('upgrade', (request, socket) => {
         const query = new URL(request.url!, f.origin).searchParams;
         const employee = query.get('employeeInstanceId');
@@ -537,7 +538,7 @@ it
       ]);
     let otherThread = randomUUID();
     let outerCreated = false;
-    let automationCreatedThread: string | undefined;
+    const automationCreatedThreads = new Set<string>();
     let automationMissingLink = false;
     const revokeOther =
       switching || createAfterSwitch
@@ -574,9 +575,10 @@ it
       const threads = [
         ...people,
         ...(switching ? [{ ...f.identity, threadId: otherThread }] : []),
-        ...(automationCreatedThread
-          ? [{ ...f.identity, threadId: automationCreatedThread }]
-          : []),
+        ...Array.from(automationCreatedThreads, (threadId) => ({
+          ...f.identity,
+          threadId,
+        })),
       ];
       const roster =
         launchedEmployee &&
@@ -1095,7 +1097,7 @@ it
             thread: { ...registeredFixture.thread, id: threadId },
           };
           registered = true;
-          if (automation) automationCreatedThread = threadId;
+          if (automation) automationCreatedThreads.add(threadId);
           f.rememberRoot(root);
           nativeRoots.set(identity.employeeInstanceId + '/' + nativeId, root);
           nativeIdsByThread.set(threadId, nativeId);
@@ -1675,11 +1677,18 @@ it
           }
           if (outerSidebar && url.pathname === '/api/v1/me/preferences') {
             if (request.method === 'PATCH') {
+              const token =
+                request.headers.cookie
+                  ?.split('; ')
+                  .find((part) => part.startsWith('allrice_session='))
+                  ?.slice('allrice_session='.length) ?? '';
+              const current = await f.authenticate(token);
+              if (!current) return response.writeHead(401).end();
               if (
                 request.headers['x-allrice-expected-viewer-id'] !==
-                  f.identity.personId ||
+                  current.actor.id ||
                 request.headers['x-allrice-expected-session-id'] !==
-                  f.context.sessionId
+                  current.sessionId
               )
                 return response.writeHead(409).end();
               const chunks: Buffer[] = [];
@@ -1814,7 +1823,7 @@ it
             for await (const chunk of request) chunks.push(chunk);
             const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
             const targetThread = body.operationId;
-            if (automation) automationCreatedThread = targetThread;
+            if (automation) automationCreatedThreads.add(targetThread);
             else otherThread = targetThread;
             f.registerThread(targetThread);
             const nativeId = 'root-' + targetThread;
@@ -2196,9 +2205,7 @@ it
                     f.selection.threadId,
                     ...(crossRetain ? [] : [otherThread]),
                     ...employees.map(({ identity }) => identity.threadId!),
-                    ...(automationCreatedThread
-                      ? [automationCreatedThread]
-                      : []),
+                    ...automationCreatedThreads,
                   ]
                 : [selection.threadId]
               ).map((id) => ({
@@ -3918,6 +3925,81 @@ it
           '[role="textbox"][data-composer-input][contenteditable="true"]',
         )
         .waitFor();
+      if (outerSidebar) {
+        const url = new URL(page.url());
+        const previousThread = url.searchParams.get('threadId')!;
+        const employee = url.searchParams.get('employeeInstanceId')!;
+        const frame = page.locator('iframe:visible');
+        const app = currentWorkbench().locator('#app');
+        const originalScope = await app.getAttribute('data-scope-id');
+        await page.getByRole('button', { name: '和 小夯哥 开新会话' }).click();
+        await page.waitForURL(
+          (next) => next.searchParams.get('threadId') !== previousThread,
+        );
+        const currentThread = new URL(page.url()).searchParams.get('threadId')!;
+        expect(await app.getAttribute('data-scope-id')).toBe(originalScope);
+        await frame.evaluate(
+          (element, { type, threadId }) => {
+            const iframe = element as HTMLIFrameElement;
+            iframe.contentWindow!.addEventListener(
+              'message',
+              (event) => {
+                if (
+                  event.data?.type !== type ||
+                  event.data.action !== 'select-session' ||
+                  event.data.threadId !== threadId
+                )
+                  return;
+                event.stopImmediatePropagation();
+                iframe.dataset.interruptedSelection = threadId;
+              },
+              { capture: true },
+            );
+          },
+          { type: pageWorkbenchCommand, threadId: previousThread },
+        );
+        const row = (id: string) =>
+          page.locator(`[data-row-key="session:${id}"]`);
+        await row(previousThread).click();
+        await expect
+          .poll(() => frame.getAttribute('data-interrupted-selection'))
+          .toBe(previousThread);
+        expect(await row(previousThread).getAttribute('aria-selected')).toBe(
+          'true',
+        );
+        pageSockets.get(employee)!.destroy();
+        await expect
+          .poll(() => app.getAttribute('data-scope-id'), { timeout: 20_000 })
+          .not.toBe(originalScope);
+        await expect
+          .poll(() => row(currentThread).getAttribute('aria-selected'))
+          .toBe('true');
+        expect(new URL(page.url()).searchParams.get('threadId')).toBe(
+          currentThread,
+        );
+
+        await page.getByRole('button', { name: '设置', exact: true }).click();
+        const appearance = currentWorkbench()
+          .getByRole('dialog')
+          .getByRole('button', { name: '深色', exact: true });
+        await appearance.waitFor();
+        await context.addCookies([
+          { name: 'allrice_session', value: otherToken, url: f.origin },
+        ]);
+        const refused = page.waitForResponse(
+          (response) =>
+            new URL(response.url()).pathname === '/api/v1/me/preferences' &&
+            response.request().method() === 'PATCH' &&
+            response.status() === 409,
+        );
+        await appearance.click();
+        await refused;
+        await page.waitForURL(
+          (url) => url.pathname === '/chatflow/4.0' && !url.search,
+        );
+        expect(await page.locator('iframe').count()).toBe(0);
+        expect(appearanceWrites).toEqual([]);
+      }
       await context.close();
       return;
     }
