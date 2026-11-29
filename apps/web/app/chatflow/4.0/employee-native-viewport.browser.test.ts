@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import type { AddressInfo } from 'node:net';
-import { extname, join } from 'node:path';
+import { extname, join, resolve } from 'node:path';
 import type { Browser } from '../../../../worker/node_modules/playwright-core/index.js';
 import { expect, it, vi } from 'vitest';
 import * as database from '@allrice/database';
@@ -260,10 +260,55 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       await workbench.locator('#chat-sidebar').waitFor();
       await workbench.locator('#app [data-phase="active"]').waitFor();
       expect(await editor.isEditable()).toBe(true);
-      await editor.fill('你好，帮我检查工作台布局。');
     } catch (error) {
       throw Error(JSON.stringify(errors), { cause: error });
     }
+    const evidence = process.env.ALLRICE_RUN_PASS_A_EVIDENCE;
+    if (evidence) {
+      await workbench.locator('[data-allrice-hero-brand]').waitFor();
+      const directory = resolve(
+        process.env.HOME!,
+        '..',
+        'evidence',
+        evidence,
+        'native-ready',
+      );
+      await mkdir(directory, { recursive: true });
+      await writeFile(
+        join(directory, 'browser.json'),
+        JSON.stringify(
+          {
+            chromium: browser.version(),
+            node: process.version,
+            platform: process.platform,
+            profile: 'locked rc.2',
+            deviceScaleFactor: 1,
+            reducedMotion: 'reduce',
+          },
+          null,
+          2,
+        ),
+      );
+      for (const width of [1440, 390]) {
+        await page.setViewportSize({ width, height: 900 });
+        for (const colorScheme of ['light', 'dark'] as const) {
+          await page.emulateMedia({ colorScheme });
+          await iframe.evaluate((node, dark) => {
+            (node as HTMLIFrameElement).contentDocument!.body.toggleAttribute(
+              'data-ds-dark-theme',
+              dark,
+            );
+          }, colorScheme === 'dark');
+          expect(await editor.isEditable()).toBe(true);
+          await page.screenshot({
+            path: join(directory, `ready-${width}-${colorScheme}.png`),
+            animations: 'disabled',
+          });
+        }
+      }
+      await page.emulateMedia({ colorScheme: 'light' });
+    }
+    await editor.fill('你好，帮我检查工作台布局。');
     for (const [width, height] of [
       [1440, 900],
       [1920, 1080],

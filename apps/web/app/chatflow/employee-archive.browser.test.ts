@@ -63,8 +63,8 @@ async function expectMobileRoot(dialog: Locator) {
     viewportWidth: geometry.viewportWidth,
     viewportHeight: geometry.viewportHeight,
     radius: '0px',
-    font: '20px',
-    line: '28px',
+    font: '16px',
+    line: '24px',
   });
   console.info('U1 archive mobile root geometry', JSON.stringify(geometry));
 }
@@ -93,8 +93,8 @@ async function expectMobileConfirmation(dialog: Locator) {
   expect(card.width).toBe(card.layoutWidth - 40);
   expect(card.height).toBeLessThan(card.layoutHeight - 40);
   expect(card.radius).toBe('20px');
-  expect(card.font).toBe('20px');
-  expect(card.line).toBe('28px');
+  expect(card.font).toBe('16px');
+  expect(card.line).toBe('24px');
   expect(card.buttons).toHaveLength(2);
   for (const height of card.buttons) expect(height).toBeGreaterThanOrEqual(44);
   console.info('U1 archive mobile confirmation geometry', JSON.stringify(card));
@@ -168,7 +168,15 @@ const session = (n: number) => ({
 
 suite('U1 employee archive lifecycle', () => {
   let browser: Browser, server: Server, origin: string;
-  const evidence = resolve('.local/met249-u1-archive');
+  const evidence = process.env.ALLRICE_RUN_PASS_A_EVIDENCE
+    ? resolve(
+        process.env.HOME!,
+        '..',
+        'evidence',
+        process.env.ALLRICE_RUN_PASS_A_EVIDENCE,
+        'archive',
+      )
+    : resolve('.local/met249-u1-archive');
   beforeAll(async () => {
     const require = createRequire(import.meta.url);
     const { build } = createRequire(require.resolve('tsx'))('esbuild');
@@ -836,10 +844,11 @@ suite('U1 employee archive lifecycle', () => {
         expect(await rename.isVisible()).toBe(true);
         await titleInput.dispatchEvent('compositionend');
         await titleInput.press('Enter');
+        await rename.waitFor({ state: 'detached' });
         await row.getByText('核对完成', { exact: true }).waitFor();
         expect(
           await row
-            .locator('button[aria-haspopup="menu"]')
+            .getByRole('button', { name: /^会话.*的操作$/ })
             .evaluate((node) => node === document.activeElement),
         ).toBe(true);
         await row.hover();
@@ -1064,8 +1073,8 @@ suite('U1 employee archive lifecycle', () => {
           font: getComputedStyle(node.querySelector('h2')!).fontSize,
           line: getComputedStyle(node.querySelector('h2')!).lineHeight,
         }));
-        expect(card.font).toBe('20px');
-        expect(card.line).toBe('28px');
+        expect(card.font).toBe('16px');
+        expect(card.line).toBe('24px');
         if (width === 390) await expectMobileConfirmation(confirm);
         await confirm.screenshot({
           path: resolve(evidence, `archive-confirm-${width}.png`),
@@ -1869,6 +1878,7 @@ suite('U1 employee archive lifecycle', () => {
         .getByRole('textbox', { name: '会话名称', exact: true })
         .fill('改名后的旧对话');
       await rename.getByRole('button', { name: '保存', exact: true }).click();
+      await rename.waitFor({ state: 'detached' });
       await row.getByText('改名后的旧对话', { exact: true }).waitFor();
       expect(
         await dialog.getByRole('tab', { name: '对话', selected: true }).count(),

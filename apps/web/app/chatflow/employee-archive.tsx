@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useId, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import {
   Button,
   IconArchiveOutlineRegular,
@@ -143,7 +143,9 @@ export function EmployeeArchiveDialog({
   entry?: '4.0';
   lifetime?: AbortSignal;
 }) {
+  const listRoot = useRef<HTMLDivElement>(null);
   const sessionArchive = useSessionArchive({
+    listRoot,
     workspace,
     headers,
     onUpdated: onSessionUpdated,
@@ -205,7 +207,7 @@ export function EmployeeArchiveDialog({
             <IconCloseOutlineRegular size={14} />
           </Button>
         </header>
-        <div className={css.body}>
+        <div className={css.body} ref={listRoot}>
           <SegmentedControl
             id={tabsId}
             value={tab}

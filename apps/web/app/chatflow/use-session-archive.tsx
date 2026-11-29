@@ -50,7 +50,9 @@ export function useSessionArchive({
   entry,
   lifetime,
   archiveActiveSession,
+  listRoot,
 }: {
+  listRoot?: React.RefObject<HTMLElement | null>;
   selectedSession?: Session;
   workspace: Workspace | null;
   headers: Record<string, string>;
@@ -625,16 +627,26 @@ export function useSessionArchive({
             icon={<IconEditOutlineRegular size={14} />}
             disabled={editing === session.id}
             onSelect={() => {
-              const trigger = document.querySelector<HTMLElement>(
-                `[data-row-key="session:${CSS.escape(session.id)}"] [aria-haspopup="menu"][aria-expanded="true"]`,
+              const root =
+                listRoot?.current ??
+                document.getElementById('chat-sidebar') ??
+                document;
+              const row = root.querySelector<HTMLElement>(
+                `[data-row-key="session:${CSS.escape(session.id)}"]`,
               );
+              const label = employeeTranslate('actions.session.aria', {
+                name: props.displayTitle,
+              });
+              const trigger = Array.from(
+                row?.querySelectorAll('button') ?? [],
+              ).find((button) => button.getAttribute('aria-label') === label);
               closeMenu();
               setError('');
               setRename({
                 scope,
                 sessionId: session.id,
                 title: session.title,
-                returnFocus: trigger ?? undefined,
+                returnFocus: trigger ?? row ?? undefined,
               });
             }}
           >
