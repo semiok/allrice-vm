@@ -16,6 +16,8 @@ import { ApfsPersonVmDisk, FilePersonVmKeyStore } from './encrypted-disk.ts';
 import type { CommandRunner } from './process.ts';
 import { PersonVmService } from './person-vm.ts';
 import { PersonVmDiskPool } from './disk-pool.ts';
+import { DiskPoolLedger } from './disk-pool-ledger.ts';
+import { MacosPersonVmDiskPool } from './disk-pool-macos.ts';
 import type { PersonVmStartingScope } from './guest-bootstrap.ts';
 import type { PersonVmWebRoster } from './web-endpoints.ts';
 
@@ -913,6 +915,112 @@ suite(
         ]);
       },
     );
+    it('does not accept a maintenance audit as a deletion receipt and joins the PG owners before deferring', async () => {
+      const h = harness(store);
+      const { root, volume, disk } = await syntheticDisk();
+      const keyRoot = join(root, 'keys');
+      const keys = new FilePersonVmKeyStore(keyRoot);
+      const manifestSha256 = '1'.repeat(64);
+      const platform = new MacosPersonVmDiskPool({
+        root: volume,
+        keyRoot,
+        disk,
+        keys,
+        capacityGiB: 40,
+        image: `docker.io/library/node@sha256:${'2'.repeat(64)}`,
+        imageCache: { directory: join(root, manifestSha256), manifestSha256 },
+      });
+      const pool = new PersonVmDiskPool(
+        volume,
+        store.diskPoolLocks(volume),
+        () => {},
+        {
+          platform,
+          source: platform.source,
+          minimumFreeBytes: 0n,
+          reserveBytes: 1024n,
+          cleanupTimeoutMs: 1000,
+        },
+      );
+      const service = new PersonVmService({
+        ...h.options,
+        disk,
+        diskPool: pool,
+      });
+      const ledger = new DiskPoolLedger(volume);
+      const active = signal();
+      const rc = context();
+      const owner = {
+        vmId: randomUUID(),
+        personId: rc.actor.id,
+        organizationId: rc.organizationId,
+      };
+      const stock = { ref: randomUUID(), source: platform.source };
+      const firstConnection = workerClosures.length;
+      try {
+        await ledger.recordOrdinaryOwner(owner, active, async () => {});
+        // Prepare the empty synthetic disk layout before proving absence.
+        expect(await disk.inspect(owner.vmId, active)).toEqual({
+          state: 'absent',
+        });
+        await db`insert into person_vm_audit
+          (vm_id, person_id, organization_id, request_id, action, result, lease_epoch)
+          values (${owner.vmId}, ${owner.personId}, ${owner.organizationId},
+            ${randomUUID()}, 'maintenance.pre59.synthetic-retired', 'succeeded', 1)`;
+        await ledger.append(
+          { index: 0, revision: 0, entry: null },
+          { ...stock, state: 'filling' },
+          active,
+        );
+        const { slots } = await ledger.read(active);
+        await ledger.append(
+          slots[0]!,
+          { ...stock, state: 'ready', proof: 'synthetic catalog proof' },
+          active,
+        );
+
+        await expect(
+          service.diskPreparationPort().prepare(
+            {
+              ...owner,
+              workspaceId: randomUUID(),
+              employeeInstanceId: randomUUID(),
+              employeeVersionId: randomUUID(),
+              employeeRevision: 1,
+              platformRevisionId: null,
+              policyRevision: 'fixture',
+            },
+            {
+              signal: active,
+              assertCurrent: async () => {},
+              assertCapacity: async () => {},
+            },
+          ),
+        ).resolves.toBe('predecessor-unverified');
+        expect(await db`select vm_id from person_virtual_machines`).toEqual([]);
+        const snapshot = await ledger.read(active);
+        expect(snapshot.slots[0]).toMatchObject({
+          revision: 2,
+          entry: { state: 'ready', ...stock },
+        });
+        expect(snapshot.ordinaryOwners.get(owner.vmId)).toEqual({
+          version: 1,
+          ...owner,
+        });
+        expect(await disk.listFormalDiskIds(active)).toEqual([]);
+        expect(workerClosures.length).toBe(firstConnection + 1);
+        await Promise.all(workerClosures.slice(firstConnection));
+        await expect
+          .poll(
+            async () => db`select pid from pg_stat_activity
+          where application_name=${workerNames[firstConnection]!}`,
+          )
+          .toEqual([]);
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    });
+
     it('preserves cold and legacy disk ownership across a missing PostgreSQL row', async () => {
       const h = harness(store);
       const { root, volume, disk } = await syntheticDisk();

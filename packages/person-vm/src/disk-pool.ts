@@ -114,12 +114,15 @@ export class PersonVmDiskPool {
   async status(
     owner: DiskPoolOwner,
     signal: AbortSignal,
-    verifyPriorRetirement?: (previous: DiskPoolOwner) => Promise<boolean>,
+    verifyPriorRetirement?: (
+      previous: DiskPoolOwner,
+    ) => Promise<'retired' | 'audit-missing' | 'unconfirmed'>,
     allocating = false,
   ) {
     const { slots, bound, boundByPerson, ordinaryOwners } =
       await this.ledger.read(signal, allocating);
     const ordinary = ordinaryOwners.get(owner.vmId);
+    const slot = pendingFor(slots, owner.personId, owner.vmId);
     if (verifyPriorRetirement) {
       for (const previous of [
         ...(boundByPerson.get(owner.personId) ?? []).map(
@@ -131,14 +134,15 @@ export class PersonVmDiskPool {
       ]) {
         if (previous.organizationId !== owner.organizationId)
           throw new PersonVmError('ORGANIZATION_CONFLICT');
-        if (
-          previous.vmId !== owner.vmId &&
-          !(await verifyPriorRetirement(previous))
-        )
-          throw new DiskPoolPredecessorUnverified();
+        if (previous.vmId === owner.vmId) continue;
+        const retirement = await verifyPriorRetirement(previous);
+        if (retirement === 'retired') continue;
+        // A missing audit must not hide an unfinished claim or an old disk
+        // whose absence was not independently confirmed.
+        if (slot || retirement !== 'audit-missing') incomplete();
+        throw new DiskPoolPredecessorUnverified();
       }
     }
-    const slot = pendingFor(slots, owner.personId, owner.vmId);
     if (slot) {
       const entry = slot.entry!;
       if (

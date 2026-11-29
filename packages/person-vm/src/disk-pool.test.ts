@@ -1533,6 +1533,48 @@ it('defers only the admin replacement with a historical owner and no exact delet
   expect(bound.size).toBe(2);
 });
 
+it('does not defer an unfinished claim hidden by an unverified predecessor', async () => {
+  const f = await fixture();
+  const rc = context();
+  await f.ledger.recordOrdinaryOwner(
+    {
+      personId: rc.actor.id,
+      organizationId: rc.organizationId,
+      vmId: randomUUID(),
+    },
+    signal(),
+    async () => {},
+  );
+  await f.pool.refill(signal());
+  const slot = (await f.ledger.read(signal())).slots[0]!;
+  if (slot.entry?.state !== 'ready') throw Error('Stock proof missing');
+  await f.ledger.append(
+    slot,
+    {
+      ...slot.entry,
+      state: 'claiming',
+      intent: {
+        id: randomUUID(),
+        requestId: randomUUID(),
+        owner: {
+          personId: rc.actor.id,
+          organizationId: rc.organizationId,
+          vmId: randomUUID(),
+        },
+      },
+    },
+    signal(),
+  );
+  await expect(
+    f.service.diskPreparationPort().prepare(adminTarget(rc), adminGuard()),
+  ).rejects.toMatchObject({ code: 'CLEANUP_INCOMPLETE' });
+  expect((await f.ledger.read(signal())).slots[0]?.entry?.state).toBe(
+    'claiming',
+  );
+  expect(await f.store.read(rc.actor.id)).toBeNull();
+  expect(f.platform.binds).toHaveLength(0);
+});
+
 it('preserves the initial target and disk when roster authority is withdrawn during binding', async () => {
   const f = await fixture();
   await f.pool.refill(signal());

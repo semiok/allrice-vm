@@ -895,6 +895,20 @@ it.skipIf(
       organizationId: randomUUID(),
       personId: randomUUID(),
     };
+    async function verifyCleanup() {
+      try {
+        // A failed test must not recursively remove a possibly mounted image.
+        const cleanup = AbortSignal.timeout(20_000);
+        for (const { entry } of (await ledger.read(cleanup)).slots)
+          if (entry) await platform.unmountDisk(entry.ref, cleanup);
+        await disk.verifyOffline({ vmId: owner.vmId, tier: 'warm' }, cleanup);
+      } catch (error) {
+        roots.splice(roots.indexOf(f.root), 1);
+        throw new Error('Isolated APFS cleanup unconfirmed: ' + f.root, {
+          cause: error,
+        });
+      }
+    }
     try {
       for (let i = 0; i < 3; i++) await pool.refill(signal);
       const initial = (await ledger.read(signal)).slots;
@@ -933,18 +947,7 @@ it.skipIf(
       expect(refilled.slots.slice(1)).toEqual(initial.slice(1));
       expect(refilled.bound.get(owner.vmId)).toEqual(claim);
     } finally {
-      try {
-        // A failed test must not recursively remove a possibly mounted image.
-        const cleanup = AbortSignal.timeout(20_000);
-        for (const { entry } of (await ledger.read(cleanup)).slots)
-          if (entry) await platform.unmountDisk(entry.ref, cleanup);
-        await disk.verifyOffline({ vmId: owner.vmId, tier: 'warm' }, cleanup);
-      } catch (error) {
-        roots.splice(roots.indexOf(f.root), 1);
-        throw new Error('Isolated APFS cleanup unconfirmed: ' + f.root, {
-          cause: error,
-        });
-      }
+      await verifyCleanup();
     }
   },
 );

@@ -724,6 +724,7 @@ export class PersonVmService
     lease: VmLease,
     signal: AbortSignal,
     allocating = false,
+    verifyAbsentWithoutAudit = false,
   ) {
     return this.options.diskPool?.status(
       row,
@@ -731,12 +732,13 @@ export class PersonVmService
       async (previous) => {
         // Both the exact delete audit and independent disk/key absence must
         // agree before a durable owner can be replaced with a different VM.
-        if (!(await lease.hasCompletedDiskDeletion?.(previous))) return false;
+        const audited =
+          (await lease.hasCompletedDiskDeletion?.(previous)) === true;
+        if (!audited && !verifyAbsentWithoutAudit) return 'unconfirmed';
         signal.throwIfAborted();
-        return (
-          (await this.options.disk.confirmAbsence?.(previous.vmId, signal)) ===
-          true
-        );
+        if (!(await this.options.disk.confirmAbsence?.(previous.vmId, signal)))
+          return 'unconfirmed';
+        return audited ? 'retired' : 'audit-missing';
       },
       allocating,
     );
@@ -783,22 +785,23 @@ export class PersonVmService
   ) {
     const pool = this.options.diskPool;
     const assertTicket = input.assertPrewarmAuthority;
-    const catalog = await this.creationCatalog(row, lease, signal, true)?.catch(
-      (error: unknown) => {
-        if (
-          input.lane === 'admin' &&
-          error instanceof DiskPoolPredecessorUnverified
-        )
-          return 'predecessor-unverified' as const;
-        throw error;
-      },
-    );
+    const needsCandidate = input.lane === 'admin' && !lease.row;
+    const catalog = await this.creationCatalog(
+      row,
+      lease,
+      signal,
+      true,
+      needsCandidate,
+    )?.catch((error: unknown) => {
+      if (needsCandidate && error instanceof DiskPoolPredecessorUnverified)
+        return 'predecessor-unverified' as const;
+      throw error;
+    });
     // Report this inside the lease so the store can still surface a failure
     // to release the lease or its connection as its own error.
     if (catalog === 'predecessor-unverified') return catalog;
     const audit = { requestId: input.requestId, action: input.action };
     const newIdentity = lease.row?.vmId !== row.vmId;
-    const needsCandidate = input.lane === 'admin' && !lease.row;
     if (catalog === 'pending' && !pool?.enabled)
       throw new PersonVmError('CLEANUP_INCOMPLETE');
     if (newIdentity) await this.assertAccountedFormalDisks(lease, signal);
