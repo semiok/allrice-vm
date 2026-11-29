@@ -153,6 +153,27 @@ describe('DSH UI gate', () => {
     ]);
   });
 
+  it('checks JSX member tags and CSS Modules aliases without guessing at shadowed names', () => {
+    expect(
+      audit(`
+      import styles from './view.module.css';
+      import * as Native from '@deepseek-ai/dsh-client-ui-primitives';
+      const css = styles;
+      const edge = { style: css } as const;
+      const names = { Submit: 'button' as const };
+      const view = <names.Submit className={edge.style.nameInput} />;
+      const good = <Native.Button className={css.form} />;
+      function separate(styles: Record<string, string>) {
+        const css = styles;
+        return <Native.Button className={css.localOnly} />;
+      }
+    `).map(({ detail }) => detail),
+    ).toEqual([
+      '<button> needs a DSH primitive or a reviewed styled exception',
+      'edge.style.nameInput is absent from ./view.module.css',
+    ]);
+  });
+
   it('rejects a raw value passed through custom token chains across files and JSX', () => {
     const tracker = createVisualTracker();
     const diagnostics: string[] = [];

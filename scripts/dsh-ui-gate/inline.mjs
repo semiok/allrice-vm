@@ -51,11 +51,10 @@ export function staticExpressions(source) {
   function declarationOf(node) {
     checker ??= checkerFor(source);
     const parent = node.parent;
-    return (
-      ts.isShorthandPropertyAssignment(parent)
-        ? checker.getShorthandAssignmentValueSymbol(parent)
-        : checker.getSymbolAtLocation(node)
-    )?.valueDeclaration;
+    const symbol = ts.isShorthandPropertyAssignment(parent)
+      ? checker.getShorthandAssignmentValueSymbol(parent)
+      : checker.getSymbolAtLocation(node);
+    return symbol?.valueDeclaration ?? symbol?.declarations?.[0];
   }
   function* values(input, visited = new Set()) {
     const node = unwrapped(input);
@@ -70,7 +69,7 @@ export function staticExpressions(source) {
         decl.parent.flags & ts.NodeFlags.Const
       ) {
         yield* values(decl.initializer, ancestors);
-      }
+      } else yield node;
     } else if (ts.isConditionalExpression(node)) {
       yield* values(node.whenTrue, ancestors);
       yield* values(node.whenFalse, ancestors);
@@ -129,5 +128,5 @@ export function staticExpressions(source) {
       }
     }
   }
-  return { values, properties, styles };
+  return { declarationOf, values, properties, styles };
 }

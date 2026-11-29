@@ -774,11 +774,12 @@ suite('DSH native document previews', () => {
         )
         .toBe('complete');
       stage = 'interactive-click';
-      const buttonRead = page
+      const interactiveButton = page
         .frameLocator('section[aria-label="interactive.html"] iframe')
-        .getByRole('button')
-        .elementHandle();
-      priorButton = (await observe('button-handle', buttonRead)) ?? null;
+        .getByRole('button');
+      priorButton =
+        (await observe('button-handle', interactiveButton.elementHandle())) ??
+        null;
       const documentRead = priorButton?.evaluateHandle(
         (node) => node.ownerDocument,
       );
@@ -850,11 +851,22 @@ suite('DSH native document previews', () => {
             );
         }),
       );
+      // A blob frame can report complete before Chromium routes pointer input
+      // into it. Verify that the actual pointer reaches its button first.
+      stage = 'interactive-pointer-ready';
+      await expect
+        .poll(
+          async () => {
+            await page.mouse.move(0, 0);
+            await interactiveButton.hover({ timeout: 1000 });
+            return interactiveButton.evaluate((node) => node.matches(':hover'));
+          },
+          { timeout: 5000 },
+        )
+        .toBe(true);
       await snapshot('before-click');
-      await page
-        .frameLocator('section[aria-label="interactive.html"] iframe')
-        .getByRole('button')
-        .click();
+      stage = 'interactive-click';
+      await interactiveButton.click();
       await snapshot('after-click');
       stage = 'interactive-heading';
       await page

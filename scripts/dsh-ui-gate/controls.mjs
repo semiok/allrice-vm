@@ -81,8 +81,8 @@ export function scanControls(
     )
       continue;
     const path = node.moduleSpecifier.text;
-    const name = node.importClause?.name?.text;
-    if (name && path.endsWith('.module.css')) aliases.set(name, path);
+    if (node.importClause?.name && path.endsWith('.module.css'))
+      aliases.set(node.importClause, path);
     const bindings = node.importClause?.namedBindings;
     if (factories.has(path) && bindings && ts.isNamedImports(bindings)) {
       for (const binding of bindings.elements) {
@@ -125,11 +125,14 @@ export function scanControls(
     }
   }
 
-  function cssAlias(object) {
-    const expression = unwrapped(object);
-    return expression && ts.isIdentifier(expression)
-      ? aliases.get(expression.text)
-      : undefined;
+  function cssAliases(object) {
+    if (!object || !aliases.size) return [];
+    return new Set(
+      [...expressions.values(object)]
+        .filter(ts.isIdentifier)
+        .map((expression) => aliases.get(expressions.declarationOf(expression)))
+        .filter(Boolean),
+    );
   }
 
   function inspectMember(node, alias, key) {
@@ -146,26 +149,28 @@ export function scanControls(
 
   visitNodes(source, (node) => {
     const [object, key] = member(node);
-    const alias = cssAlias(object);
-    if (alias && key === undefined && ts.isElementAccessExpression(node)) {
-      for (const value of expressions.values(node.argumentExpression))
-        inspectMember(node, alias, literal(value));
-    } else if (alias) inspectMember(node, alias, key);
+    for (const alias of cssAliases(object)) {
+      if (key === undefined && ts.isElementAccessExpression(node)) {
+        for (const value of expressions.values(node.argumentExpression))
+          inspectMember(node, alias, literal(value));
+      } else inspectMember(node, alias, key);
+    }
     if (
       ts.isVariableDeclaration(node) &&
       ts.isObjectBindingPattern(node.name)
     ) {
-      const owner = cssAlias(node.initializer);
-      for (const name of node.name.elements) {
-        if (
-          !name.dotDotDotToken &&
-          (name.propertyName || ts.isIdentifier(name.name))
-        ) {
-          inspectMember(
-            name,
-            owner,
-            nameOf(name.propertyName ?? name.name, source),
-          );
+      for (const alias of cssAliases(node.initializer)) {
+        for (const name of node.name.elements) {
+          if (
+            !name.dotDotDotToken &&
+            (name.propertyName || ts.isIdentifier(name.name))
+          ) {
+            inspectMember(
+              name,
+              alias,
+              nameOf(name.propertyName ?? name.name, source),
+            );
+          }
         }
       }
     }
@@ -174,12 +179,11 @@ export function scanControls(
     let tags = [];
     let attributes;
     if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
-      tags = [
-        node.tagName.getText(source),
-        ...(/^[a-z]/.test(node.tagName.getText(source))
-          ? []
-          : [...expressions.values(node.tagName)].map(literal)),
-      ];
+      const tag = node.tagName;
+      tags =
+        ts.isIdentifier(tag) && /^[a-z]/.test(tag.text)
+          ? [tag.text]
+          : [...expressions.values(tag)].map(literal);
       attributes = node.attributes;
     } else if (ts.isCallExpression(node)) {
       const [, name] = member(node.expression);
