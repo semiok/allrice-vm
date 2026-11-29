@@ -465,7 +465,7 @@ export function EnterpriseMaterialsPanel(props: {
         <Button
           size="sm"
           type="button"
-          className={className}
+          className={`${className} ${files.iconAction}`}
           aria-label={label}
           onClick={onClick}
           disabled={disabled}

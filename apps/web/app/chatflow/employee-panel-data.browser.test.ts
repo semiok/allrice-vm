@@ -857,6 +857,40 @@ suite(
           await page.evaluate(() =>
             window.__panelDataFixture.holdReferencePreparation(),
           );
+          await quoteSearchResult.click();
+          await cancel.waitFor();
+          await cancel.evaluate((button) =>
+            button.focus({ preventScroll: true }),
+          );
+          await page.evaluate(() =>
+            window.__panelDataFixture.setReferenceReadOnly(true),
+          );
+          await cancel.waitFor({ state: 'detached' });
+          expect(await quoteSearchResult.isDisabled()).toBe(true);
+          const more = row.getByRole('button', {
+            name: '资料选项 ' + firstFile,
+          });
+          await expect
+            .poll(() =>
+              more.evaluate((node) => node === document.activeElement),
+            )
+            .toBe(true);
+          await expect
+            .poll(
+              async () =>
+                (await evidence(page)).calls
+                  .filter(({ method }) => method === 'selectMaterial')
+                  .at(-1)?.aborted,
+            )
+            .toBe(true);
+          expect((await evidence(page)).used).toHaveLength(usedCount);
+          await page.evaluate(() =>
+            window.__panelDataFixture.setReferenceReadOnly(false),
+          );
+
+          await page.evaluate(() =>
+            window.__panelDataFixture.holdReferencePreparation(),
+          );
           await search.clear();
           await row
             .getByRole('button', { name: firstFile, exact: true })

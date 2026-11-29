@@ -368,6 +368,7 @@ function Fixture() {
   });
   const [receiptViewer, setReceiptViewer] = useState(panelsViewer);
   const [error, setError] = useState('');
+  const [referenceReadOnly, setReferenceReadOnly] = useState(false);
   const uploadInput = useRef<HTMLInputElement>(null);
   const client = state === 'unbound' ? unbound : bound;
   const common = {
@@ -415,6 +416,7 @@ function Fixture() {
       setReferenceExcerpt(value) {
         referenceExcerpt = value;
       },
+      setReferenceReadOnly,
       holdReferencePreparation() {
         referencePreparationGate = Promise.withResolvers<void>();
       },
@@ -507,6 +509,7 @@ function Fixture() {
           <EnterpriseMaterialsPanel
             {...common}
             key={common.ownerKey + kind}
+            readOnly={referenceReadOnly}
             onUse={onUse}
             onUpload={() => setPublication({ kind: 'upload' })}
             onManage={(reference: ReferenceRevision, action) =>

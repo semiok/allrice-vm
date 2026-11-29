@@ -25,6 +25,7 @@ export function ReferencePrepareStatus({
     return () => {
       const document = node.ownerDocument;
       const previousFocus = document.activeElement;
+      // Keep focus that has already moved to the composer or another control.
       if (!node.contains(previousFocus)) return;
       queueMicrotask(() => {
         if (
@@ -34,11 +35,14 @@ export function ReferencePrepareStatus({
             document.activeElement !== previousFocus)
         )
           return;
-        actions
-          .querySelector<HTMLButtonElement>(
+        const target =
+          actions.querySelector<HTMLButtonElement>(
             '[data-reference-quote] button:not(:disabled)',
-          )
-          ?.focus({ preventScroll: true });
+          ) ??
+          actions.querySelector<HTMLButtonElement>(
+            'button[aria-haspopup="menu"]:not(:disabled)',
+          );
+        target?.focus({ preventScroll: true });
       });
     };
   }, [inline, reserved]);

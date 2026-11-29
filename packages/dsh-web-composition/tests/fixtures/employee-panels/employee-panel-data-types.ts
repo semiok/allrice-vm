@@ -17,6 +17,7 @@ export interface PanelDataFixture {
   losePublicationReply(): void;
   rejectNextPublication(status?: number): void;
   setReferenceExcerpt(value: string): void;
+  setReferenceReadOnly(value: boolean): void;
   holdReferencePreparation(): void;
   finishReferencePreparation(): void;
   holdPublication(): void;

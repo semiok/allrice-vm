@@ -486,7 +486,7 @@ function FileMenu({
           <Button
             size="sm"
             type="button"
-            className={nativeFiles.tool}
+            className={`${nativeFiles.tool} ${css.iconAction}`}
             aria-label={`引用到对话 ${file.fileName}`}
             disabled={disabled}
             onClick={onUse}

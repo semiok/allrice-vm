@@ -274,3 +274,6 @@
   flex: 1;
   min-width: 0;
 }
+.iconAction {
+  font-size: inherit;
+}
