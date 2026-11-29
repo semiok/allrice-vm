@@ -1489,6 +1489,50 @@ it('permits authorized deletion and replacement only after the exact prior disk 
   expect((await f.ledger.read(signal())).bound.get(v1.vmId)).toBeDefined();
 });
 
+it('defers only the admin replacement with a historical owner and no exact deletion audit', async () => {
+  const f = await fixture();
+  const first = context();
+  const historical = context();
+  const other = context();
+  await f.ledger.recordOrdinaryOwner(
+    {
+      personId: historical.actor.id,
+      organizationId: historical.organizationId,
+      vmId: randomUUID(),
+    },
+    signal(),
+    async () => {},
+  );
+  const prepare = (rc: RequestContext) =>
+    f.service.diskPreparationPort().prepare(adminTarget(rc), adminGuard());
+
+  await f.pool.refill(signal());
+  await expect(prepare(first)).resolves.toBe('prepared');
+  await expect(prepare(historical)).resolves.toBe('deferred');
+  expect(f.events).toHaveBeenCalledWith({ event: 'pool-empty', lane: 'admin' });
+
+  await f.pool.refill(signal());
+  const replacement = (await f.ledger.read(signal())).slots[0];
+  expect(replacement).toMatchObject({ revision: 6, entry: { state: 'ready' } });
+  await expect(prepare(historical)).resolves.toBe('predecessor-unverified');
+  await expect(f.service.create(historical, signal())).rejects.toMatchObject({
+    code: 'CLEANUP_INCOMPLETE',
+  });
+  expect(await f.store.read(historical.actor.id)).toBeNull();
+  expect((await f.ledger.read(signal())).slots[0]).toEqual(replacement);
+  expect(f.platform.binds).toHaveLength(1);
+
+  await expect(prepare(other)).resolves.toBe('prepared');
+  for (let i = 0; i < 3; i++) await f.pool.refill(signal());
+  const { slots, bound } = await f.ledger.read(signal());
+  expect(slots.map(({ entry }) => entry?.state)).toEqual([
+    'ready',
+    'ready',
+    'ready',
+  ]);
+  expect(bound.size).toBe(2);
+});
+
 it('preserves the initial target and disk when roster authority is withdrawn during binding', async () => {
   const f = await fixture();
   await f.pool.refill(signal());

@@ -46,7 +46,10 @@ import type {
   PersonVmDiskIdentity,
   PersonVmDiskPort,
 } from './encrypted-disk.ts';
-import type { PersonVmDiskPool } from './disk-pool.ts';
+import {
+  DiskPoolPredecessorUnverified,
+  type PersonVmDiskPool,
+} from './disk-pool.ts';
 import type { DiskPoolOwner } from './disk-pool-platform.ts';
 import type { PersonVmNativePort } from './microsandbox.ts';
 import {
@@ -780,7 +783,19 @@ export class PersonVmService
   ) {
     const pool = this.options.diskPool;
     const assertTicket = input.assertPrewarmAuthority;
-    const catalog = await this.creationCatalog(row, lease, signal, true);
+    const catalog = await this.creationCatalog(row, lease, signal, true)?.catch(
+      (error: unknown) => {
+        if (
+          input.lane === 'admin' &&
+          error instanceof DiskPoolPredecessorUnverified
+        )
+          return 'predecessor-unverified' as const;
+        throw error;
+      },
+    );
+    // Report this inside the lease so the store can still surface a failure
+    // to release the lease or its connection as its own error.
+    if (catalog === 'predecessor-unverified') return catalog;
     const audit = { requestId: input.requestId, action: input.action };
     const newIdentity = lease.row?.vmId !== row.vmId;
     const needsCandidate = input.lane === 'admin' && !lease.row;

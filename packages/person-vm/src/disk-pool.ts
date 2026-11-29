@@ -55,6 +55,13 @@ type PoolEvent = Readonly<{
 function incomplete(cause?: unknown): never {
   throw new PersonVmError('CLEANUP_INCOMPLETE', { cause });
 }
+
+/** A historical owner blocks a replacement before any new disk work starts. */
+export class DiskPoolPredecessorUnverified extends PersonVmError {
+  constructor() {
+    super('CLEANUP_INCOMPLETE');
+  }
+}
 function pendingFor(slots: DiskPoolSlot[], personId: string, vmId?: string) {
   const matches = slots.filter(
     ({ entry }) =>
@@ -128,7 +135,7 @@ export class PersonVmDiskPool {
           previous.vmId !== owner.vmId &&
           !(await verifyPriorRetirement(previous))
         )
-          incomplete();
+          throw new DiskPoolPredecessorUnverified();
       }
     }
     const slot = pendingFor(slots, owner.personId, owner.vmId);

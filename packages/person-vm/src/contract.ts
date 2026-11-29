@@ -108,7 +108,9 @@ export interface PersonVmDiskPreparationPort {
       assertCurrent(): Promise<void>;
       assertCapacity(): Promise<void>;
     }>,
-  ): Promise<'prepared' | 'already-prepared' | 'deferred'>;
+  ): Promise<
+    'prepared' | 'already-prepared' | 'deferred' | 'predecessor-unverified'
+  >;
 }
 
 export type PersonVmActivity = Readonly<{
