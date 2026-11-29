@@ -1162,17 +1162,6 @@ suite('installed native employee panels with synthetic business owner', () => {
       await page.screenshot({
         path: join(artifacts, `b-${width}-${theme}-delivery-headless.png`),
       });
-      if (width === 1440 && theme === 'light') {
-        await command('setLocale', 'en-x-allrice');
-        await card
-          .getByRole('button', { name: 'View details', exact: true })
-          .waitFor();
-        await page.screenshot({
-          path: join(artifacts, 'b-1440-light-delivery-english.png'),
-        });
-        await command('setLocale', 'zh-x-allrice');
-        await action.waitFor();
-      }
       await card.evaluate((node) => {
         document.addEventListener(
           'click',
@@ -1825,6 +1814,40 @@ suite('installed native employee panels with synthetic business owner', () => {
         await baseline.close();
       }, 180_000);
     }
+
+  it('shows View details when the native language preference is English', async () => {
+    // The native language preference is shared by this isolated Host. Run the
+    // locale-changing exercise after the Chinese visual reference captures.
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    await command('setTheme', 'light');
+    await page.route('**/api/present.host', (route) =>
+      route.fulfill({
+        json: {
+          name: 'isolated headless host',
+          available: false,
+          fileManager: null,
+        },
+      }),
+    );
+    await command('openSession', sessions[1]!);
+    const card = page.locator('[data-presented-files-row]').first();
+    await card.getByRole('button', { name: '查看详情', exact: true }).waitFor();
+    await command('setLocale', 'en-x-allrice');
+    const action = card.getByRole('button', {
+      name: 'View details',
+      exact: true,
+    });
+    await action.waitFor();
+    await page.screenshot({
+      path: join(artifacts, 'b-1440-light-delivery-english.png'),
+    });
+    await action.click();
+    await expect
+      .poll(async () => (await evidence()).activeContent)
+      .toBe(
+        `dsh-resource://allrice-delivery-version/${encodeURIComponent(sessions[1]!)}/14/0`,
+      );
+  });
 
   it('keeps all native/runtime errors visible for the whole file', async () => {
     for (const observation of observations.values()) await observation.flush();
