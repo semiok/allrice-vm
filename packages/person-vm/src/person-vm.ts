@@ -2406,7 +2406,9 @@ export class PersonVmService
       {
         now: this.now,
         ttlMs: this.options.leaseTtlMs,
-        ...(permitId && { stoppedRosterRecovery: { binding, permitId } }),
+        ...(permitId && {
+          stoppedRosterRecovery: { binding, permitId, signal },
+        }),
       },
       (lease) => host.recoverStoppedEntryPermits(lease, signal, binding),
     );
@@ -2790,7 +2792,7 @@ export class PersonVmService
     await lease.assertAdmissionOpen(true);
     if (
       !this.admissionShared ||
-      !row.egressReceipt ||
+      (!row.egressReceipt && !recoveredRosterStop) ||
       this.options.hasUnconfirmedEgress?.(binding)
     )
       throw new PersonVmError('CLEANUP_INCOMPLETE');

@@ -418,9 +418,15 @@ suite(
           const prepare = vi.fn(async () => {
             throw new Error('already stopped');
           });
+          const detach = f.disk.detach;
+          f.disk.detach = vi
+            .fn(detach)
+            .mockRejectedValueOnce(
+              new Error('fixture detach fails after egress revocation'),
+            );
           const reopen = f.service.fenceWorkerStartup();
-          try {
-            await f.service.stopRunningForUpgrade(
+          const drain = () =>
+            f.service.stopRunningForUpgrade(
               f.binding,
               randomUUID(),
               signal(),
@@ -428,6 +434,21 @@ suite(
               prepare,
               prepare,
             );
+          try {
+            await expect(drain()).rejects.toMatchObject({
+              code: 'CLEANUP_INCOMPLETE',
+            });
+            expect(await store.read(f.binding.personId)).toMatchObject({
+              phase: 'failed',
+              egressReceipt: null,
+              diskRetained: true,
+            });
+            await drain();
+            expect(await store.read(f.binding.personId)).toMatchObject({
+              phase: 'stopped',
+              egressReceipt: null,
+              diskRetained: true,
+            });
           } finally {
             reopen();
           }

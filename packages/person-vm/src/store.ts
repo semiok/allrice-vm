@@ -100,6 +100,7 @@ type VmLeaseOptions = {
   stoppedRosterRecovery?: Readonly<{
     binding: PersonVmBinding;
     permitId: string;
+    signal: AbortSignal;
   }>;
   offlinePreparation?: Readonly<{
     mode: 'prepare' | 'join';
@@ -968,10 +969,17 @@ export class PostgresPersonVmStore implements PersonVmStore {
           recovery.binding.leaseEpoch === leaseEpoch
             ? recovery.permitId
             : null;
+        const recoverySignal = recoverPermit ? recovery?.signal : undefined;
+        recoverySignal?.throwIfAborted();
         await session.query(() =>
           sql.unsafe('begin isolation level read committed'),
         );
         try {
+          if (recoverySignal) {
+            await session.query(() => sql`set local lock_timeout = '250ms'`);
+            await session.query(() => sql`set local statement_timeout = '2s'`);
+          }
+          recoverySignal?.throwIfAborted();
           // Admission uses the same VM row lock. Check permits in a second
           // statement so a preparation that just committed is visible.
           const [claimable] = await session.query(
@@ -980,6 +988,7 @@ export class PostgresPersonVmStore implements PersonVmStore {
                 and lease_epoch=${leaseEpoch} and instance_id=${instanceId}
               for update`,
           );
+          recoverySignal?.throwIfAborted();
           if (!claimable) throw new PersonVmError('LEASE_CONFLICT');
           const [preparing] = await session.query(
             () => sql`select 1 from person_vm_admission_permits
@@ -989,7 +998,9 @@ export class PostgresPersonVmStore implements PersonVmStore {
                 and permit_id is distinct from ${recoverPermit}::uuid limit 1`,
           );
           if (preparing) throw new PersonVmError('LEASE_CONFLICT');
+          recoverySignal?.throwIfAborted();
           await publish();
+          recoverySignal?.throwIfAborted();
           await session.query(() => sql.unsafe('commit'));
         } catch (error) {
           if (!session.connectionFailure) {
@@ -1003,6 +1014,12 @@ export class PostgresPersonVmStore implements PersonVmStore {
               );
             }
           }
+          recoverySignal?.throwIfAborted();
+          if (
+            recoverySignal &&
+            (error as { code?: unknown } | null)?.code === '55P03'
+          )
+            throw new PersonVmError('LEASE_CONFLICT', { cause: error });
           throw error;
         }
       }
