@@ -9,6 +9,9 @@ it('preserves the newest native title across a pending read and an intermediate 
   const latest = rememberNativeTitle('C', 'B', intermediate, 20);
 
   expect(retainNativeTitle(latest, intermediate, 'A', 30)).toBe(true);
+  expect(
+    retainNativeTitle(latest, intermediate, '读开始后才观察到新标题', 30),
+  ).toBe(true);
   expect(retainNativeTitle(latest, latest, 'B', 30)).toBe(true);
   expect(retainNativeTitle(latest, latest, 'C', 30)).toBe(true);
   expect(retainNativeTitle(latest, latest, '独立改名', 30)).toBe(false);

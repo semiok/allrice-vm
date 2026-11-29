@@ -459,6 +459,12 @@ function EmployeeNativePane({
         const [remote, entry] = await Promise.all([close(), local.promise]);
         return remote === 'closed' && entry === 'closed';
       })()
+        .then((closed) => {
+          // The closing carrier can suppress a title notice whose write made
+          // it into the directory just before the Worker joined.
+          if (closed) owner?.directoryChanged();
+          return closed;
+        })
         .catch(() => false)
         .finally(() => {
           window.clearTimeout(closingNotice);

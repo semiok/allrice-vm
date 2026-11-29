@@ -116,6 +116,7 @@ suite('4.0 archive while viewing a session', () => {
       let firstThreadRegistered = false;
       const allowFirstRoot = deferred<void>();
       const allowNewDocument = deferred<void>();
+      const allowEmployeeArchiveReceipt = deferred<void>();
       let sessionCreated = false;
       let currentLogin = loginSessionId;
       const sockets: (string | null)[] = [];
@@ -582,7 +583,10 @@ suite('4.0 archive while viewing a session', () => {
           await page.route('**/fixture/archive-employee', async (route) => {
             const { archived } = route.request().postDataJSON();
             newEmployee.archivedAt = archived ? stamp : null;
-            if (archived) await withdrawEmployees.get(firstNewSession.id)!();
+            if (archived) {
+              await withdrawEmployees.get(firstNewSession.id)!();
+              await allowEmployeeArchiveReceipt.promise;
+            }
             return route.fulfill({ json: { instance: newEmployee } });
           });
           await page.route(
@@ -793,6 +797,7 @@ suite('4.0 archive while viewing a session', () => {
           await switchEmployee(reviewer.name, reviewer.employeeInstanceId);
           await frame.getByRole('button', { name: '夹具归档新员工' }).click();
           await originalEmployee.waitFor({ state: 'detached' });
+          allowEmployeeArchiveReceipt.resolve();
           releaseOriginalRead.resolve();
           await switchEmployee('文案助手', originalId);
           expect(await originalEditor.inputValue()).toBe('保留输入');
@@ -1122,6 +1127,7 @@ suite('4.0 archive while viewing a session', () => {
       } finally {
         allowFirstRoot.resolve();
         allowNewDocument.resolve();
+        allowEmployeeArchiveReceipt.resolve();
         releaseOriginalRead.resolve();
         allowPatchReply.resolve();
         allowFinalLogin.resolve();
