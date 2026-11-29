@@ -1214,6 +1214,8 @@ suite(
           await expect(open('open')).resolves.toMatchObject({
             phase: 'running',
             vmId: h.binding.vmId,
+          });
+          await expect(store.read(h.binding.personId)).resolves.toMatchObject({
             leaseEpoch: h.binding.leaseEpoch + 1,
           });
           return;
