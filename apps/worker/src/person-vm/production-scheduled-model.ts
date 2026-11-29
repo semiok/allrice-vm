@@ -69,7 +69,7 @@ export function checkScheduledDelivery(
 }
 
 export async function assertScheduledDelivery(
-  read: () => Promise<readonly ScheduleCatalogEntry[]>,
+  read: (active: AbortSignal) => Promise<readonly ScheduleCatalogEntry[]>,
   sessionId: string,
   messages: readonly NativeScheduledMessage[],
   signal: AbortSignal,
@@ -77,34 +77,38 @@ export async function assertScheduledDelivery(
   readHistory?: (
     id: string,
     messageId: string,
+    active: AbortSignal,
   ) => Promise<ScheduleDeliveryRecord | undefined>,
 ) {
   // Native followup adopts the message before the scheduler persists its
   // receipt. Bound just this readback wait, never replay the native message.
-  for (const delay of issuing ? [0, 50, 100, 200, 400, 800] : [0]) {
-    if (delay) await wait(delay, undefined, { signal, ref: false });
-    signal.throwIfAborted();
-    const catalog = await read();
-    signal.throwIfAborted();
+  const active = issuing
+    ? AbortSignal.any([signal, AbortSignal.timeout(20_000)])
+    : signal;
+  for (let delay = 0; ; delay = Math.min(500, (delay || 25) * 2)) {
+    if (delay) await wait(delay, undefined, { signal: active, ref: false });
+    active.throwIfAborted();
+    const catalog = await read(active);
+    active.throwIfAborted();
     if (checkScheduledDelivery(catalog, sessionId, messages)) return;
     if (readHistory) {
       const history = new Map<string, ScheduleDeliveryRecord>();
       for (const { messageId, scheduleIds } of messages)
         for (const id of scheduleIds) {
-          const record = await readHistory(id, messageId);
-          signal.throwIfAborted();
+          const record = await readHistory(id, messageId, active);
+          active.throwIfAborted();
           if (record?.messageId === messageId)
             history.set(JSON.stringify([id, messageId]), record);
         }
       if (history.size) {
-        const current = await read();
-        signal.throwIfAborted();
+        const current = await read(active);
+        active.throwIfAborted();
         if (checkScheduledDelivery(current, sessionId, messages, history))
           return;
       }
     }
+    if (!issuing) return deny();
   }
-  return deny();
 }
 
 export function assertOwnerSchedule(
@@ -116,13 +120,13 @@ export function assertOwnerSchedule(
   issuing = false,
 ) {
   return assertScheduledDelivery(
-    () => owner.readScheduleCatalog(verify, signal),
+    (active) => owner.readScheduleCatalog(verify, active),
     sessionId,
     messages,
     signal,
     issuing,
-    (id, messageId) =>
-      owner.readScheduleDelivery(sessionId, id, messageId, verify, signal),
+    (id, messageId, active) =>
+      owner.readScheduleDelivery(sessionId, id, messageId, verify, active),
   );
 }
 

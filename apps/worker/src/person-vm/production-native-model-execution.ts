@@ -1359,13 +1359,6 @@ export function createProductionNativeModelExecution(
           JSON.stringify(attempt.scheduled) !== JSON.stringify(messages)
         )
           return reject();
-        await assertOwnerSchedule(
-          profile.owner,
-          verify,
-          sessionId,
-          messages,
-          active,
-        );
         return {
           profile,
           attempt,
@@ -1684,15 +1677,18 @@ export function createProductionNativeModelExecution(
             profile.owner.modelAdapterId !== call.native.profile
           )
             return reject();
-          if (owned.scheduled && !owned.scope.scheduled)
+          const route = await assertCallRoute(call, active);
+          if (owned.scheduled) {
+            const final = AbortSignal.any([active, route, profile.revoked]);
             await assertOwnerSchedule(
               profile.owner,
               (current) => owned.scope.assertCurrent(current),
               call.native.sessionId,
               owned.scheduled,
-              active,
+              final,
             );
-          await assertCallRoute(call, active);
+            final.throwIfAborted();
+          }
           return { owner: profile.owner, attempt };
         });
       }
@@ -2112,7 +2108,16 @@ export function createProductionNativeModelExecution(
                 binding,
                 kind,
                 active,
-              );
+              ).catch((error: unknown) => {
+                if (
+                  (error instanceof ModelGatewayError &&
+                    error.code === 'AUTHORIZATION_DENIED') ||
+                  (error instanceof DataAccessError &&
+                    error.code === 'authorization_denied')
+                )
+                  throw new EgressError('DENIED');
+                throw error;
+              });
             if (!matched) return reject();
             const {
               scope,

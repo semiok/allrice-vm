@@ -557,7 +557,14 @@ async function checkCurrentRunJournal(
     !belongsToRetainedDisk(candidate.attempt, owner)
   )
     return false;
-  if (lock || leaseOwner) {
+  // A current local owner may close its own previously admitted scheduled
+  // Run after membership revocation. Retained disk reads keep their gate.
+  const localScheduleTerminal =
+    !leaseOwner &&
+    prompt.source === 'dsh-native-schedule' &&
+    candidate.attempt.vmInstanceId === owner.vmInstanceId &&
+    candidate.attempt.leaseEpoch === owner.leaseEpoch;
+  if ((lock || leaseOwner) && !localScheduleTerminal) {
     const [profile] = await sql`
       select i.id from (${retainedJournalProfile(sql, lock)}) i
       where i.id=${owner.employeeInstanceId}

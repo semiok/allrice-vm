@@ -1444,7 +1444,8 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
     const state = turns.get(session);
     if (!state?.firstInput)
       return { kind: agent.status === 'running' ? 'unproven' : 'clear' };
-    if (state.firstInput === 'prompt') return { kind: 'clear' };
+    if (state.firstInput === 'prompt' || state.firstInput === 'schedule')
+      return { kind: 'clear' };
     const origin = collect(
       session,
       [...state.claimed.values()].map(({ origin }) => origin),
@@ -1550,10 +1551,10 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
       const state = turns.get(session);
       if (state?.turn !== turn) return;
       if (record) state.claimed.set(message.id, record);
-      if (
-        isNativeOrdinaryRoot(session.header) &&
-        nativeOriginInput(message.source)
-      ) {
+      if (!isNativeOrdinaryRoot(session.header)) return;
+      if (readScheduledMessage(message)) {
+        state.firstInput ??= 'schedule';
+      } else if (nativeOriginInput(message.source)) {
         const direct = nativePromptOccurrence(session, message, turn);
         state.firstInput ??= direct === null ? 'delegated' : 'prompt';
         if (direct) collectPrompt(state.directClaims, direct);
@@ -1737,7 +1738,7 @@ export function applyNativeWebOwner(
   ctx,
   config,
   registerManagedGatewayAdapter,
-  managedSearch,
+  managed,
 ) {
   const {
     artifactPath,
@@ -1958,7 +1959,7 @@ export function applyNativeWebOwner(
             current,
             unwrap: original,
           });
-          const select = managedSearch?.selectScopedModel;
+          const select = managed?.selectScopedModel;
           if (scoped && typeof select !== 'function')
             throw Error('Native managed model policy is unavailable');
           const promptFacts = observeNativePrompts(scope, signal, current);
@@ -1970,18 +1971,15 @@ export function applyNativeWebOwner(
           );
           let openSearch;
           if (modelAdapter.webSearchEnabled) {
-            const disposeSearch = await managedSearch.applyManagedSearch(
-              scope,
-              {
-                cliPath: modelAdapter.cliPath,
-                origin,
-                capability,
-                adapterId: id,
-                enabled: true,
-              },
-            );
+            const disposeSearch = await managed.applyManagedSearch(scope, {
+              cliPath: modelAdapter.cliPath,
+              origin,
+              capability,
+              adapterId: id,
+              enabled: true,
+            });
             scope.on('dispose', disposeSearch);
-            openSearch = managedSearch.observeManagedSearchCalls(
+            openSearch = managed.observeManagedSearchCalls(
               scope,
               id,
               signal,
@@ -2345,6 +2343,12 @@ export function applyNativeWebOwner(
         !accounted.has(header.id)
       )
         await workspace.attachSession(header.id);
+    }
+    if (!current()) return;
+    if (modelAdapter !== undefined) {
+      // A retained profile can have overdue work. Only the native scheduler
+      // delivers it, after the managed adapter, route and session hooks exist.
+      await managed.mountSchedule(ctx, modelAdapter.cliPath);
     }
     if (!current()) return;
     publicationStage = 'mux';

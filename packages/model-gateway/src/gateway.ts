@@ -482,7 +482,9 @@ export function createModelGateway(options: {
                 assertCurrent,
                 activate,
                 withContextCurrent:
-                  trustedContext === undefined && !references
+                  trustedContext === undefined &&
+                  !references &&
+                  !binding.native.scheduledMessageIds
                     ? undefined
                     : async (active, authority, dispatch) => {
                         const send = (transaction?: Sql) =>
