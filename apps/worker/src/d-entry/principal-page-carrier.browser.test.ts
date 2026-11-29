@@ -165,6 +165,7 @@ it
     'stall',
     'switch',
     'skills-refresh',
+    'automations-return',
     'cross-retain',
     'baseline',
     'attached',
@@ -206,6 +207,7 @@ it
     const holdOldOpening = scenario === 'native-create' && !createAfterSwitch;
     const wallet = scenario.startsWith('wallet-');
     const skillsRefresh = scenario === 'skills-refresh';
+    const automationsReturn = scenario === 'automations-return';
     const crossRetain = scenario === 'cross-retain';
     const warmRefresh = scenario === 'refresh';
     const refreshBenchmark =
@@ -213,7 +215,12 @@ it
     const initialWarmIdentity = warmRefresh || crossRetain;
     const usePublicFiles = coldAssets || initialWarmIdentity;
     const realShell =
-      switching || nativeCreate || usePublicFiles || wallet || skillsRefresh;
+      switching ||
+      nativeCreate ||
+      usePublicFiles ||
+      wallet ||
+      skillsRefresh ||
+      automationsReturn;
     const release = await buildProfileFixture();
     // The production pack and guest materialize the same code separately.
     // Let rc.2 compute each graph and serve exact bytes for Worker attestation.
@@ -1841,6 +1848,45 @@ it
           { cause },
         );
       }
+      await context.close();
+      return;
+    }
+    if (automationsReturn) {
+      const sidebar = workbench.locator('#chat-sidebar');
+      const session = sidebar.locator(
+        `[data-row-key="session:${f.selection.threadId}"]`,
+      );
+      const automations = sidebar.getByRole('button', {
+        name: '自动化任务',
+        exact: true,
+      });
+      await editor.waitFor();
+      await editor.fill('切回原会话保留草稿');
+      expect(await session.getAttribute('aria-selected')).toBe('true');
+      const original = { url: page.url(), documentLoads, socketCount };
+      const mark = randomUUID();
+      await workbench.locator('#app').evaluate((node, value) => {
+        node.dataset.automationReturnDocument = value;
+      }, mark);
+      await automations.click();
+      await expect
+        .poll(() => automations.getAttribute('aria-current'))
+        .toBe('page');
+      await editor.waitFor({ state: 'hidden' });
+      expect(await session.getAttribute('aria-selected')).toBe('false');
+      expect(await sidebar.locator('[aria-selected="true"]').count()).toBe(0);
+      await session.click();
+      await editor.waitFor({ timeout: 5_000 });
+      expect(await editor.isEditable()).toBe(true);
+      expect(await editor.textContent()).toBe('切回原会话保留草稿');
+      expect(await automations.getAttribute('aria-current')).toBeNull();
+      expect(await session.getAttribute('aria-selected')).toBe('true');
+      expect({ url: page.url(), documentLoads, socketCount }).toEqual(original);
+      expect(
+        await workbench
+          .locator('#app')
+          .getAttribute('data-automation-return-document'),
+      ).toBe(mark);
       await context.close();
       return;
     }
