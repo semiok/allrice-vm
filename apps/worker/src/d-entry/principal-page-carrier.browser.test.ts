@@ -2791,10 +2791,33 @@ it
       }
       publishRunning(true);
       await expect.poll(() => nativeStatusFrames).toEqual([true]);
-      await workbench
-        .getByRole('button', { name: /停止生成|Stop generating/ })
-        .first()
-        .waitFor();
+      try {
+        await workbench
+          .getByRole('button', { name: /停止生成|Stop generating/ })
+          .first()
+          .waitFor({ timeout: 10_000 });
+      } catch (cause) {
+        const composer = await editor
+          .evaluate((node) => ({
+            contents: node.textContent,
+            controls: [
+              ...(node
+                .closest('[data-conversation-input]')
+                ?.querySelectorAll('button[aria-label]') ?? []),
+            ].map((control) => control.getAttribute('aria-label')),
+          }))
+          .catch(() => undefined);
+        throw Error(
+          JSON.stringify({
+            composer,
+            errors,
+            nativeStatusFrames,
+            firstItems,
+            unary,
+          }),
+          { cause },
+        );
+      }
       // The synthetic API now observes a committed candidate. A real DSH
       // status event ends the turn through the existing browser carrier.
       memoryRow = candidate;
