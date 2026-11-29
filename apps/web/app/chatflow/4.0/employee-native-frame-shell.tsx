@@ -75,7 +75,8 @@ export type EmployeeFrameOwner = {
   foregroundSelectionChanged(): void;
   directoryChanged(beforeReady?: boolean): void;
   workbenchState(state: Record<string, unknown>): void;
-  workbenchReconnected(): void;
+  selectionRevision(): number;
+  workbenchReconnected(repair?: SidebarSelectionRepair): void;
   expectedLogin(): string | undefined;
   recordArchivedThread(threadId: string): void;
   wasThreadArchived(threadId: string): boolean;
@@ -85,6 +86,8 @@ export type EmployeeFrameOwner = {
   revoked(recover?: RecoverSelection, preserveSlot?: boolean): void;
   bindMemoryWrites: ReturnType<typeof createEmployeeMemoryPageWrites>;
 };
+
+type SidebarSelectionRepair = { query: string; revision: number };
 
 type Intent = {
   selection: DEntrySelectionInput;
@@ -581,9 +584,14 @@ export function EmployeeNativeFrameShell({
         const appearance = readWorkbenchAppearance(state.appearance);
         if (appearance) saveAppearance(appearance);
       },
-      workbenchReconnected(id: number) {
-        if (current.current.visible === id && !current.current.wanted)
-          setWorkbenchRevision((value) => value + 1);
+      selectionRevision: () => selectionRevision.current,
+      workbenchReconnected(id: number, repair?: SidebarSelectionRepair) {
+        if (current.current.visible !== id || current.current.wanted) return;
+        setWorkbenchRevision((value) => value + 1);
+        if (repair?.revision === selectionRevision.current) {
+          const selected = readFrameIntent(repair.query)?.selection;
+          if (selected) setDisplayed(selected);
+        }
       },
       expectedLogin: () => loginSessionId.current,
       foregroundSelectionChanged() {
@@ -925,7 +933,8 @@ type Driver = {
   foregroundSelectionChanged(): void;
   directoryChanged(id: number, beforeReady?: boolean): void;
   workbenchState(id: number, state: Record<string, unknown>): void;
-  workbenchReconnected(id: number): void;
+  selectionRevision(): number;
+  workbenchReconnected(id: number, repair?: SidebarSelectionRepair): void;
   expectedLogin(): string | undefined;
   recordArchivedThread(threadId: string): void;
   wasThreadArchived(threadId: string): boolean;
@@ -981,7 +990,9 @@ function FrameSlot({
       directoryChanged: (beforeReady) =>
         driver.directoryChanged(frame.id, beforeReady),
       workbenchState: (state) => driver.workbenchState(frame.id, state),
-      workbenchReconnected: () => driver.workbenchReconnected(frame.id),
+      selectionRevision: driver.selectionRevision,
+      workbenchReconnected: (repair) =>
+        driver.workbenchReconnected(frame.id, repair),
       expectedLogin: driver.expectedLogin,
       recordArchivedThread: driver.recordArchivedThread,
       wasThreadArchived: driver.wasThreadArchived,

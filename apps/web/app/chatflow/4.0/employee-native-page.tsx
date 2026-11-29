@@ -1800,7 +1800,9 @@ function EmployeeNativePane({
 
       const selection = target;
       const proof = parsed.data;
-      const interruptedNativeSelection = nativeSelection !== undefined;
+      const interruptedSelectionRevision = nativeSelection
+        ? owner?.selectionRevision()
+        : undefined;
       const heldScopeId = proof.scopeId;
       const recovery = new AbortController();
       recovering = recovery;
@@ -1958,10 +1960,16 @@ function EmployeeNativePane({
         // The replacement can now refresh against the same verified login.
         // Its joined predecessor may have missed a directory notification.
         owner?.directoryChanged();
-        if (outerSidebar) owner?.workbenchReconnected();
-        if (nextQuery.current !== displayedQuery.current) applyQuery();
-        else if (interruptedNativeSelection && selectedQuery)
-          commitRoute(selectedQuery, false);
+        const hasNextQuery = nextQuery.current !== displayedQuery.current;
+        if (outerSidebar)
+          owner?.workbenchReconnected(
+            !hasNextQuery &&
+              selectedQuery &&
+              interruptedSelectionRevision !== undefined
+              ? { query: selectedQuery, revision: interruptedSelectionRevision }
+              : undefined,
+          );
+        if (hasNextQuery) applyQuery();
       });
       retryReconnect.current = () => {
         setReconnectStatus(connectionState());
