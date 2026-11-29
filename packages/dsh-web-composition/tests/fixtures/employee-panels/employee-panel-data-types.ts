@@ -16,6 +16,7 @@ export interface PanelDataFixture {
   refusePreview(status: number, code?: string): void;
   losePublicationReply(): void;
   rejectNextPublication(status?: number): void;
+  holdReferencePreparation(): void;
   holdPublication(): void;
   finishPublication(): void;
   finishReceipt(): void;

@@ -54,3 +54,10 @@ button:has(+ * [data-allrice-managed-workspace]),
   font-size: 0.875rem;
   font-weight: 400;
 }
+
+/* The Web profile has no external desktop. Keep the separate native
+ * host-error block and its retry button visible. */
+html:has(> head > style[data-allrice-employee-sidebar])
+  span:empty:has(+ [data-presented-files-row]) {
+  display: none;
+}

@@ -1094,6 +1094,75 @@ suite('installed native employee panels with synthetic business owner', () => {
       .waitFor({ state: 'visible' });
   });
 
+  it.each([
+    [1440, 'light'],
+    [1440, 'dark'],
+    [390, 'light'],
+    [390, 'dark'],
+  ] as const)(
+    'renders native version actions and preserves desktop lookup errors at %i/%s',
+    async (width, theme) => {
+      await page.setViewportSize({ width, height: 1000 });
+      await command('setTheme', theme);
+      let reads = 0;
+      await page.route('**/api/present.host', (route) => {
+        reads++;
+        return reads === 1
+          ? route.fulfill({ status: 503 })
+          : route.fulfill({
+              json: {
+                name: 'isolated headless host',
+                available: false,
+                fileManager: null,
+              },
+            });
+      });
+      await command('openSession', sessions[1]!);
+      const card = page.locator('[data-presented-files-row]').first();
+      const action = card.getByRole('button', { name: '查看此版本详情' });
+      await action.waitFor();
+      const group = card.locator('..');
+      const error = group.getByText('无法读取主机桌面信息', { exact: true });
+      await error.waitFor();
+      const retry = group.getByRole('button', { name: '重试', exact: true });
+      expect(await retry.isVisible()).toBe(true);
+      expect(
+        await action.evaluate((node) => {
+          const style = getComputedStyle(node);
+          return {
+            height: node.getBoundingClientRect().height,
+            radius: style.borderRadius,
+          };
+        }),
+      ).toEqual({ height: 28, radius: '8px' });
+      await page.screenshot({
+        path: join(artifacts, `b-${width}-${theme}-delivery-host-error.png`),
+      });
+
+      await retry.click();
+      await error.waitFor({ state: 'detached' });
+      const hiddenDesktopNotice = group.locator(
+        'span:empty:has(+ [data-presented-files-row])',
+      );
+      await hiddenDesktopNotice.waitFor({ state: 'attached' });
+      expect(await hiddenDesktopNotice.isVisible()).toBe(false);
+      expect(
+        await group.getByText('此主机没有可用的桌面', { exact: false }).count(),
+      ).toBe(0);
+      expect(reads).toBe(2);
+      await page.screenshot({
+        path: join(artifacts, `b-${width}-${theme}-delivery-headless.png`),
+      });
+      await card.evaluate((node) => {
+        node.addEventListener('click', () =>
+          node.setAttribute('data-fixture-bubbled', 'true'),
+        );
+      });
+      await action.click();
+      expect(await card.getAttribute('data-fixture-bubbled')).toBeNull();
+    },
+  );
+
   for (const width of [1440, 390])
     for (const theme of ['light', 'dark'] as const) {
       it(`compares original rev2 content at ${width}/${theme} across all applicable states`, async () => {

@@ -1,4 +1,5 @@
 'use client';
+import { Button } from '@deepseek-ai/dsh-client-ui-primitives';
 import * as React from 'react';
 import type { TabId } from '@deepseek-ai/dsh-client-ui-dockkit';
 import {
@@ -98,7 +99,9 @@ export function NativePdfPreview({
   const body = error ? (
     <div role="alert">
       {error}
-      <button
+      <Button
+        size="sm"
+        variant="outline"
         type="button"
         onClick={() => {
           setError('');
@@ -106,7 +109,7 @@ export function NativePdfPreview({
         }}
       >
         重新加载
-      </button>
+      </Button>
     </div>
   ) : Body ? (
     <Body

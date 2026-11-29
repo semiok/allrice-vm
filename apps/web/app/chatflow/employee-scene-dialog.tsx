@@ -4,7 +4,9 @@ import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import {
   Button,
   IconCloseOutlineRegular,
+  Input,
   Modal,
+  SegmentedControl,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import type {
   PersonalScenePreviewResponse,
@@ -212,13 +214,15 @@ function SceneDetails({
             <p className={css.secondary}>未提供</p>
           )}
         </div>
-        <button
+        <Button
+          variant="ghost"
+          size="sm"
           type="button"
           className={`${css.link} ${css.deliveryLink}`}
           onClick={onDeliveries}
         >
           查看交付结果 →
-        </button>
+        </Button>
       </section>
     </>
   );
@@ -370,6 +374,7 @@ export function EmployeeSceneDialog(props: {
   const [starting, setStarting] = useState(false);
   const [mounted, setMounted] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
+  const sourceTabs = useId();
   const title = useRef<HTMLHeadingElement>(null);
   const sourceGeneration = useRef(0);
   const open = useRef(props.open);
@@ -656,7 +661,9 @@ export function EmployeeSceneDialog(props: {
         ) : (
           <header className={css.header}>
             {page !== 'list' && (
-              <button
+              <Button
+                variant="ghost"
+                size="sm"
                 type="button"
                 className={css.iconButton}
                 aria-label="返回上一层"
@@ -664,7 +671,7 @@ export function EmployeeSceneDialog(props: {
                 onClick={page === 'success' ? finish : back}
               >
                 <SceneIcon kind="back" />
-              </button>
+              </Button>
             )}
             <div className={css.titleGroup}>
               <h2 tabIndex={-1} ref={title}>
@@ -674,7 +681,9 @@ export function EmployeeSceneDialog(props: {
               {page === 'list' && <p className={css.caption}>{employeeName}</p>}
             </div>
             {page === 'list' && (
-              <button
+              <Button
+                variant="ghost"
+                size="sm"
                 type="button"
                 className={css.iconButton}
                 aria-label="关闭工作场景"
@@ -682,7 +691,7 @@ export function EmployeeSceneDialog(props: {
                 disabled={busy}
               >
                 <IconCloseOutlineRegular size={18} />
-              </button>
+              </Button>
             )}
           </header>
         )}
@@ -736,47 +745,21 @@ export function EmployeeSceneDialog(props: {
             </>
           ) : page === 'source' ? (
             <>
-              <div className={css.tabs} role="tablist" aria-label="安装来源">
-                {(['github', 'zip'] as const).map((kind) => (
-                  <button
-                    type="button"
-                    key={kind}
-                    role="tab"
-                    id={`scene-source-${kind}`}
-                    aria-controls="scene-source-panel"
-                    aria-selected={tab === kind}
-                    tabIndex={tab === kind ? 0 : -1}
-                    onClick={() => switchTab(kind)}
-                    onKeyDown={(event) => {
-                      if (
-                        ['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(
-                          event.key,
-                        )
-                      ) {
-                        event.preventDefault();
-                        const next =
-                          event.key === 'Home'
-                            ? 'github'
-                            : event.key === 'End'
-                              ? 'zip'
-                              : tab === 'github'
-                                ? 'zip'
-                                : 'github';
-                        switchTab(next);
-                        document
-                          .getElementById(`scene-source-${next}`)
-                          ?.focus();
-                      }
-                    }}
-                  >
-                    {kind === 'github' ? 'GitHub 链接' : '压缩包'}
-                  </button>
-                ))}
-              </div>
+              <SegmentedControl
+                className={css.tabs}
+                label="安装来源"
+                id={sourceTabs}
+                value={tab}
+                options={[
+                  { value: 'github', label: 'GitHub 链接' },
+                  { value: 'zip', label: '压缩包' },
+                ]}
+                onChange={switchTab}
+              />
               <div
                 role="tabpanel"
-                id="scene-source-panel"
-                aria-labelledby={`scene-source-${tab}`}
+                id={`${sourceTabs}-${tab}-panel`}
+                aria-labelledby={`${sourceTabs}-${tab}`}
               >
                 {zip ? (
                   <>
@@ -808,7 +791,7 @@ export function EmployeeSceneDialog(props: {
                       </div>
                     )}
                     <input
-                      className={css.fileInput}
+                      hidden
                       type="file"
                       ref={fileInput}
                       aria-label="选择 Workflow 压缩包"
@@ -825,7 +808,7 @@ export function EmployeeSceneDialog(props: {
                 ) : (
                   <div className={css.field}>
                     <label htmlFor="scene-github-url">仓库链接</label>
-                    <input
+                    <Input
                       id="scene-github-url"
                       className={css.input}
                       type="text"

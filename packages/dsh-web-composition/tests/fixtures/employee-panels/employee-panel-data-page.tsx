@@ -53,6 +53,7 @@ files[2]!.sources[0]!.employeeName = 'Mika';
 files[2]!.favorite = true;
 let references = structuredClone(sample.references);
 let state: PanelDataState = 'list';
+let holdReferencePreparation = false;
 let metadataStatus: number | undefined;
 let metadataCode: string | undefined;
 let publicationReplyLost = false;
@@ -83,7 +84,10 @@ async function call(
     },
     { once: true },
   );
-  if (state === 'loading')
+  if (
+    state === 'loading' ||
+    (holdReferencePreparation && name === 'selectMaterial')
+  )
     await new Promise<never>((_resolve, reject) => {
       signal.addEventListener('abort', () => reject(signal.reason), {
         once: true,
@@ -186,16 +190,22 @@ const bound = createEmployeePanelDataClient({
   },
   async captureReference(input, signal) {
     await call('captureReference', input, signal);
+    const reference =
+      sample.references[files.findIndex((f) => f.objectId === input.objectId)]!;
     return {
-      reference:
-        sample.references[
-          files.findIndex((f) => f.objectId === input.objectId)
-        ]!,
+      reference: holdReferencePreparation
+        ? { ...reference, processing: 'processing' }
+        : reference,
     };
   },
   async readPreparedReference(input, signal) {
     await call('readPreparedReference', input, signal);
-    return references.find((r) => r.revisionId === input.revisionId)!;
+    const reference = references.find(
+      (r) => r.revisionId === input.revisionId,
+    )!;
+    return holdReferencePreparation
+      ? { ...reference, processing: 'processing' }
+      : reference;
   },
   async previewDeliverable(input, signal) {
     await call('previewDeliverable', input, signal);
@@ -397,6 +407,9 @@ function Fixture() {
       },
       rejectNextPublication(status = 409) {
         publicationRejected = status;
+      },
+      holdReferencePreparation() {
+        holdReferencePreparation = true;
       },
       holdPublication() {
         publicationGate = Promise.withResolvers<void>();

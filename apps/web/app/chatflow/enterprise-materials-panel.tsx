@@ -16,6 +16,7 @@ import {
   type ReferenceRevision,
 } from '@allrice/contracts';
 import {
+  Button,
   IconPlusOutlineRegular,
   IconLinkOutlineRegular,
   IconEllipsisOutlineRegular,
@@ -42,6 +43,7 @@ import {
   referencePublicationLink,
   clearReferencePublicationLocation,
 } from './reference-publication-link';
+import { ReferencePrepareStatus } from './reference-prepare-status';
 import reader from './document-reader.module.css';
 import files from './workbench-files-panel.module.css';
 import css from './enterprise-materials-panel.module.css';
@@ -120,7 +122,13 @@ export function EnterpriseMaterialsPanel(props: {
     error: '',
     denied: false,
   });
-  const [action, setAction] = useState({
+  const [action, setAction] = useState<{
+    key: string;
+    busy: string;
+    quoting?: boolean;
+    error: string;
+    notice: string;
+  }>({
     key: '',
     busy: '',
     error: '',
@@ -156,18 +164,27 @@ export function EnterpriseMaterialsPanel(props: {
   useEffect(() => {
     setAction((prior) =>
       prior.key === identity
-        ? { ...prior, busy: '', notice: props.active ? prior.notice : '' }
+        ? {
+            ...prior,
+            busy: '',
+            quoting: false,
+            notice: props.active ? prior.notice : '',
+          }
         : { key: identity, busy: '', error: '', notice: '' },
     );
     return () => operation.current?.abort();
   }, [identity, props.active, data]);
-  useEffect(() => {
-    if (!props.readOnly || !quoteOperation.current) return;
-    quoteOperation.current.abort();
-    if (operation.current === quoteOperation.current)
-      setAction((prior) => ({ ...prior, busy: '' }));
+  const cancelQuote = useCallback(() => {
+    const controller = quoteOperation.current;
+    if (!controller) return;
     quoteOperation.current = null;
-  }, [props.readOnly]);
+    controller.abort();
+    if (operation.current === controller)
+      setAction((prior) => ({ ...prior, busy: '', quoting: false }));
+  }, []);
+  useEffect(() => {
+    if (props.readOnly) cancelQuote();
+  }, [props.readOnly, cancelQuote]);
   useEffect(() => {
     if (!props.active || !props.viewerId) return;
     const controller = new AbortController();
@@ -299,7 +316,13 @@ export function EnterpriseMaterialsPanel(props: {
     const controller = new AbortController();
     operation.current = controller;
     quoteOperation.current = controller;
-    setAction({ key: identity, busy: r.revisionId, error: '', notice: '' });
+    setAction({
+      key: identity,
+      busy: r.revisionId,
+      quoting: true,
+      error: '',
+      notice: '',
+    });
     try {
       const value = await data.selectMaterial(
         { workspaceId: props.workspaceId, revisionId: r.revisionId },
@@ -654,9 +677,14 @@ export function EnterpriseMaterialsPanel(props: {
           {visibleStatus?.error ? (
             <div className={files.error} role="alert">
               资料加载失败{' '}
-              <button type="button" onClick={reload}>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={reload}
+              >
                 重新加载
-              </button>
+              </Button>
             </div>
           ) : !catalog ? (
             <MaterialLoading />
@@ -725,6 +753,15 @@ export function EnterpriseMaterialsPanel(props: {
                       }
                       actions={
                         <>
+                          {!props.readOnly &&
+                            activeAction?.quoting &&
+                            activeAction.busy === r.revisionId && (
+                              <ReferencePrepareStatus
+                                inline
+                                fileName={r.fileName}
+                                onCancel={cancelQuote}
+                              />
+                            )}
                           {iconAction(
                             '引用到对话',
                             <IconPlusOutlineRegular size={15} />,

@@ -54,11 +54,6 @@
   color: var(--dsw-alias-label-secondary);
   text-align: center;
 }
-.deliveryDetail .previewError button {
-  color: var(--dsw-alias-label-primary);
-  background: var(--dsw-alias-bg-base);
-  border-color: var(--dsw-alias-border-l2);
-}
 .employeeAvatar {
   display: inline-grid;
   place-items: center;
@@ -256,7 +251,7 @@
 }
 .notice {
   color: var(--dsw-alias-label-secondary);
-  background: var(--dsw-alias-bg-l1);
+  background: var(--dsw-alias-bg-layer-1);
 }
 
 @media (max-width: 520px) {

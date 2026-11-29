@@ -8,6 +8,7 @@ import {
   useSyncExternalStore,
 } from 'react';
 import type { Context } from '@deepseek-ai/cordis';
+import { Button } from '@deepseek-ai/dsh-client-ui-primitives';
 import type {
   PropsRuntime,
   SessionIdOf,
@@ -556,9 +557,12 @@ function NativeDeliveryVersionAction({
   const coords = presentedCoordinates(actionUrl, sessionId);
   if (!coords || !snapshot?.files.dataClient) return null;
   return (
-    <button
+    <Button
       type="button"
-      onClick={() => {
+      size="sm"
+      variant="outline"
+      onClick={(event) => {
+        event.stopPropagation();
         assertEmployeePanelSession(ctx, sessionId);
         assertEmployeePanelsCurrent(
           binding,
@@ -575,7 +579,7 @@ function NativeDeliveryVersionAction({
       }}
     >
       查看此版本详情
-    </button>
+    </Button>
   );
 }
 

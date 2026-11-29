@@ -1,0 +1,169 @@
+import postcss from 'prettier/plugins/postcss';
+
+const parser = postcss.parsers.css;
+const colors =
+  /^(?:color|background(?:-color)?|(?:outline|border(?:-(?:block|inline|top|right|bottom|left|start|end))*)(?:-color)?|(?:box|text)-shadow|fill|stroke)$/;
+const colorSyntax = new Set(
+  (
+    'none transparent currentcolor inherit initial revert revert-layer unset auto normal ' +
+    'in srgb srgb-linear display-p3 a98-rgb prophoto-rgb rec2020 xyz xyz-d50 xyz-d65 oklab oklch lab lch hsl hwb shorter longer increasing decreasing hue ' +
+    'to at top right bottom left center circle ellipse closest-side closest-corner farthest-side farthest-corner ' +
+    'inset hidden dotted dashed solid double groove ridge outset thin medium thick ' +
+    'repeat no-repeat repeat-x repeat-y round space fixed local scroll border-box padding-box content-box text cover contain'
+  ).split(' '),
+);
+const sizes =
+  /^(?:font-size|line-height|border-(?:(?:start|end|top|bottom|left|right)-){0,2}radius)$/;
+const keywords =
+  /^(?:none|transparent|currentcolor|inherit|initial|revert(?:-layer)?|unset|auto|normal)$/i;
+const allowedToken =
+  /^(?:--(?:dsw-|ar-)[\w-]+|--ds-font-family-code|--dsh-content-font-size(?:-delta)?)$/;
+
+export function hardcodedVisual(property, value) {
+  if (!(
+    colors.test(property) ||
+    sizes.test(property) ||
+    property === 'font-family'
+  )) {
+    return false;
+  }
+  const withoutImportance = value.replace(/\s*!important\s*$/i, '').trim();
+  if (keywords.test(withoutImportance)) return false;
+  const variables = [...value.matchAll(/var\(\s*(--[\w-]+)/g)];
+  if (variables.some((match) => !allowedToken.test(match[1]))) return true;
+  // Inspect var() fallbacks too. A valid token must not hide a new raw value.
+  const literal = withoutImportance
+    .replace(/var\(\s*--[\w-]+\s*,?/g, '(')
+    .replace(/url\((?:"[^"]*"|'[^']*'|[^)])*\)/g, '');
+  if (sizes.test(property)) {
+    const size = property.endsWith('radius')
+      ? literal.replace(/\b(?:50|100)%/g, '')
+      : literal;
+    return (
+      /(?:^|[^\w-])-?(?:[1-9]\d*|0?\.\d+)(?:[a-z%]+)?(?=$|[^\w-])/i.test(
+        size,
+      ) ||
+      /\b(?:xx?-small|xx?-large|small|medium|large|smaller|larger)\b/i.test(
+        size,
+      )
+    );
+  }
+  if (property === 'font-family') {
+    return literal.replace(/[(),\s]/g, '').length > 0;
+  }
+  if (
+    /#[\da-f]{3,8}\b|\b(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)\s*\(/i.test(
+      literal,
+    )
+  )
+    return true;
+  const words =
+    literal
+      .toLowerCase()
+      .replace(/\b[a-z-]+(?=\()/g, '')
+      .replace(/-?(?:\d*\.)?\d+(?:[a-z%]+)?/g, '')
+      .match(/[a-z][a-z-]*/g) ?? [];
+  return words.some((word) => !colorSyntax.has(word));
+}
+
+function selectorText(css, rule) {
+  return css.slice(
+    rule.selector.source.startOffset,
+    rule.selector.source.endOffset,
+  );
+}
+
+function decodeSelector(css, rule) {
+  const raw = selectorText(css, rule);
+  if (!raw.includes('\\'))
+    return { tree: rule.selector, restore: (name) => name };
+  // The bundled parser treats the optional space after a hex escape as a
+  // combinator. Protect each escaped code point before parsing the selector.
+  const escapes = [];
+  let marker = '__dsh_css_escape_';
+  while (raw.includes(marker)) marker += '_';
+  const text = raw.replace(
+    /\\(?:([\da-f]{1,6})(?:\r\n|[\t\n\f\r ])?|([^\n\f\r]))/gi,
+    (_, hex, character) => {
+      const code = hex && Number.parseInt(hex, 16);
+      escapes.push(
+        hex
+          ? String.fromCodePoint(code > 0 && code <= 0x10ffff ? code : 0xfffd)
+          : character,
+      );
+      return marker + (escapes.length - 1) + '__';
+    },
+  );
+  return {
+    tree: parser.parse(text + ' {}').nodes[0].selector,
+    restore: (name) =>
+      name.replace(
+        new RegExp(marker + '(\\d+)__', 'g'),
+        (_, index) => escapes[index],
+      ),
+  };
+}
+
+function readClasses(node, local, classes, restore) {
+  if (node.type === 'selector-class' && local) classes.add(restore(node.value));
+  for (const child of node.nodes ?? []) {
+    if (
+      child.type === 'selector-pseudo' &&
+      [':global', ':local'].includes(child.value)
+    ) {
+      const childLocal = child.value === ':local';
+      if (child.nodes?.length) readClasses(child, childLocal, classes, restore);
+      else local = childLocal;
+    } else readClasses(child, local, classes, restore);
+  }
+}
+
+export function scanCss(css, report = () => {}) {
+  const tree = parser.parse(css);
+  const classes = new Set();
+  const imports = [];
+  function visit(node, scope) {
+    if (node.type === 'css-rule' && node.selector?.type === 'selector-root') {
+      const { tree: selector, restore } = decodeSelector(css, node);
+      readClasses(selector, true, classes, restore);
+      const raw = selectorText(css, node).trim().replace(/\s+/g, ' ');
+      if (raw === ':export') {
+        for (const child of node.nodes ?? []) {
+          if (child.type === 'css-decl') classes.add(child.prop);
+        }
+      }
+      scope = [...scope, raw];
+    }
+    if (node.type === 'css-atrule') {
+      const prelude = css.slice(
+        node.source.startOffset,
+        node.nodes?.[0]?.source.startOffset ?? node.source.endOffset,
+      );
+      if (node.name === 'import') {
+        const specifier = prelude.match(
+          /^@import\s+(?:url\(\s*)?["']([^"']+)["']/i,
+        )?.[1];
+        if (specifier) imports.push(specifier);
+      }
+      scope = [...scope, prelude.split('{', 1)[0].trim().replace(/\s+/g, ' ')];
+    }
+    if (node.type === 'css-decl') {
+      const value = node.value?.text?.trim() ?? '';
+      if (hardcodedVisual(node.prop, value)) {
+        report(
+          'visual-token',
+          [...scope, node.prop, value],
+          node.source.start.line,
+          `${node.prop}: ${value}`,
+        );
+      }
+      if (node.prop === 'composes' || node.prop === 'compose-with') {
+        const specifier = value.match(/\bfrom\s+["']([^"']+)["']/)?.[1];
+        if (specifier) imports.push(specifier);
+      }
+    }
+    for (const child of node.nodes ?? []) visit(child, scope);
+  }
+  visit(tree, []);
+  return { classes, imports };
+}

@@ -1,4 +1,5 @@
 'use client';
+import { Button } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
   useEffect,
   useMemo,
@@ -58,9 +59,14 @@ export function NativeExcelPreview({
     return (
       <div role="alert">
         {error}
-        <button type="button" onClick={() => setAttempt((v) => v + 1)}>
+        <Button
+          size="sm"
+          variant="outline"
+          type="button"
+          onClick={() => setAttempt((v) => v + 1)}
+        >
           重新加载
-        </button>
+        </Button>
       </div>
     );
   if (!module) return <LoadingIndicator label={zh.loading} />;

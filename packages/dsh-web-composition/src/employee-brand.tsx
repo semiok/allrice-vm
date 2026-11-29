@@ -146,6 +146,9 @@ export function apply(ctx: Context) {
       const dispose = Object.entries(languages).flatMap(([fallback, pack]) => [
         locale.addLanguage({ id: pack.id, label: pack.label, fallback }),
         locale.register('chat', pack.id, pack.chat),
+        locale.register('deliverables', pack.id, {
+          'presented.unavailable': '',
+        }),
         locale.register('conversation', pack.id, {
           'hero.headline': '',
           'hero.preview': '',

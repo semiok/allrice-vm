@@ -17,10 +17,12 @@ import {
 } from '@allrice/contracts';
 import {
   Button,
+  Checkbox,
   FileTypeIcon,
   IconDownloadOutlineRegular,
   classifyFileType,
 } from '@deepseek-ai/dsh-client-ui-primitives';
+import { DshTextarea } from '../../components/dsh-textarea';
 import { DshDialog } from './dsh-upstream/Dialog';
 import { WorkbenchFileIcon } from './workbench-file-icon';
 import {
@@ -742,15 +744,17 @@ function PublicationForm({
               <WorkbenchFileIcon kind="upload" />
               <p>
                 拖文件到这里，或{' '}
-                <button
+                <Button
                   type="button"
+                  size="sm"
+                  variant="ghost"
                   disabled={busy}
                   className={css.textLink}
                   aria-describedby={uploadLimitId}
                   onClick={() => fileInput.current?.click()}
                 >
                   选择文件
-                </button>
+                </Button>
               </p>
               <p id={uploadLimitId} className={css.caption}>
                 单个文件不超过 {uploadSizeLimit}
@@ -795,28 +799,27 @@ function PublicationForm({
               <legend>部门（可多选）</legend>
               <div className={css.departments}>
                 {(options?.departments ?? []).map((department) => (
-                  <label key={department.id}>
-                    <input
-                      type="checkbox"
-                      checked={departmentIds.includes(department.id)}
-                      onChange={(event) => {
-                        edits.current++;
-                        setDepartmentIds((ids) =>
-                          event.target.checked
-                            ? [...ids, department.id]
-                            : ids.filter((id) => id !== department.id),
-                        );
-                      }}
-                    />
-                    {department.name}
-                  </label>
+                  <Checkbox
+                    key={department.id}
+                    label={department.name}
+                    disabled={busy || !permitted}
+                    checked={departmentIds.includes(department.id)}
+                    onChange={(checked) => {
+                      edits.current++;
+                      setDepartmentIds((ids) =>
+                        checked
+                          ? [...ids, department.id]
+                          : ids.filter((id) => id !== department.id),
+                      );
+                    }}
+                  />
                 ))}
               </div>
             </fieldset>
           )}
           <label className={css.field}>
             <span id={purposeLabelId}>用途</span>
-            <textarea
+            <DshTextarea
               aria-labelledby={purposeLabelId}
               value={purpose}
               maxLength={1000}
@@ -851,8 +854,9 @@ function PublicationForm({
         </Button>
         {target.kind === 'delete' &&
           (dataClient ? (
-            <button
+            <Button
               type="button"
+              variant="outline"
               className={css.download}
               onClick={() =>
                 void download.download(
@@ -867,7 +871,7 @@ function PublicationForm({
             >
               <IconDownloadOutlineRegular size={18} />
               先下载
-            </button>
+            </Button>
           ) : (
             <a
               className={css.download}
