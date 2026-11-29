@@ -50,6 +50,8 @@ export function EmployeeOuterSidebar({
   selection,
   pending,
   revision,
+  readAnchor,
+  isCurrentDirectory,
   drawer,
   setDrawer,
   setDialogOpen,
@@ -67,6 +69,8 @@ export function EmployeeOuterSidebar({
   selection: DEntrySelectionInput;
   pending: boolean;
   revision: number;
+  readAnchor(): string;
+  isCurrentDirectory(scope: DirectoryPrincipal, revision: number): boolean;
   drawer: boolean;
   setDrawer(open: boolean): void;
   setDialogOpen(open: boolean): void;
@@ -96,12 +100,18 @@ export function EmployeeOuterSidebar({
   }>();
   const latest = useRef({
     principal,
-    selection,
-    revision,
+    readAnchor,
+    isCurrentDirectory,
     onLoginChanged,
     command,
   });
-  latest.current = { principal, selection, revision, onLoginChanged, command };
+  latest.current = {
+    principal,
+    readAnchor,
+    isCurrentDirectory,
+    onLoginChanged,
+    command,
+  };
   const menu = useRef<HTMLButtonElement>(null);
   const drawerWasOpen = useRef(drawer);
   const headers = useMemo(
@@ -122,17 +132,13 @@ export function EmployeeOuterSidebar({
     if (!principal || !headers) return;
     const active = new AbortController();
     const signal = AbortSignal.any([active.signal, lifetime.signal]);
-    const target = latest.current.selection;
-    if (target.workspaceId !== principal.workspaceId) return;
     const query = new URLSearchParams({
       entry: '4.0',
       workspaceId: principal.workspaceId,
-      employeeInstanceId: target.employeeInstanceId,
+      employeeInstanceId: latest.current.readAnchor(),
     });
     const current = () =>
-      !signal.aborted &&
-      latest.current.principal === principal &&
-      latest.current.revision === revision;
+      !signal.aborted && latest.current.isCurrentDirectory(principal, revision);
     void fetch('/api/v1/workspace?' + query, {
       headers,
       credentials: 'same-origin',

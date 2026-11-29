@@ -460,7 +460,7 @@ export function installEmployeeProductOwner(ctx: Context) {
       const beginNavigation = () => native.layout.beginNavigation();
       beginNativeNavigation = beginNavigation;
       const reflect = () => {
-        if (signal.aborted || switchingScope) return;
+        if (outerSidebar || signal.aborted || switchingScope) return;
         const current = sidebar.getSnapshot();
         if (!current?.tree) return;
         const catalog = list.getSnapshot();

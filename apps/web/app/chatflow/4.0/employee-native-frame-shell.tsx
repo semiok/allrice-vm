@@ -151,6 +151,7 @@ export function EmployeeNativeFrameShell({
   const archivedThreads = useRef(new Set<string>());
   const selectionRevision = useRef(0);
   const directoryRevision = useRef(0);
+  const directoryAnchor = useRef(initial.selection.employeeInstanceId);
   const [outerRevision, setOuterRevision] = useState(0);
   const [principal, setPrincipal] = useState<DirectoryPrincipal>();
   const principalRef = useRef<DirectoryPrincipal | undefined>(undefined);
@@ -162,7 +163,7 @@ export function EmployeeNativeFrameShell({
   const [automationsOpen, setAutomationsOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const settingsReturn = useRef<HTMLElement | null>(null);
-  const lastFocusedFrame = useRef<number | undefined>(undefined);
+  const lastFocusedDocument = useRef<Document | undefined>(undefined);
   const appearanceWrites = useRef(Promise.resolve());
   const appearance = useSyncExternalStore(
     subscribeAppearance,
@@ -217,23 +218,30 @@ export function EmployeeNativeFrameShell({
       if (frame.phase === 'ready') refreshDirectory(frame.id);
   }, [outerSidebar, refreshDirectory]);
 
-  const publish = useCallback((id: number, intent: Intent, push: boolean) => {
-    const record = directory.current.get(id);
-    if (!record) return;
-    if (intent.fromHistory) {
-      record.controller.restore(intent.query);
-      return;
-    }
-    reportURL(record.query, push);
-    const selected = readFrameIntent(record.query);
-    if (
-      selected &&
-      !intent.resumeEmployee &&
-      (intent.selection.threadId !== selected.selection.threadId ||
-        !intent.selection.threadId)
-    )
-      record.controller.select(intent.selection, !!intent.reopen);
-  }, []);
+  const publish = useCallback(
+    (id: number, intent: Intent, push: boolean) => {
+      const record = directory.current.get(id);
+      if (!record) return;
+      if (intent.fromHistory) {
+        record.controller.restore(intent.query);
+        return;
+      }
+      reportURL(record.query, push);
+      const selected = readFrameIntent(record.query);
+      if (outerSidebar && selected) {
+        directoryAnchor.current = selected.selection.employeeInstanceId;
+        if (intent.resumeEmployee) setDisplayed(selected.selection);
+      }
+      if (
+        selected &&
+        !intent.resumeEmployee &&
+        (intent.selection.threadId !== selected.selection.threadId ||
+          !intent.selection.threadId)
+      )
+        record.controller.select(intent.selection, !!intent.reopen);
+    },
+    [outerSidebar],
+  );
 
   const resetLogin = useCallback(() => {
     replacingLogin.current = true;
@@ -456,7 +464,10 @@ export function EmployeeNativeFrameShell({
         if (next.visible === id && !next.wanted) {
           if (outerSidebar) {
             const selected = readFrameIntent(query)?.selection;
-            if (selected) setDisplayed(selected);
+            if (selected) {
+              directoryAnchor.current = selected.employeeInstanceId;
+              setDisplayed(selected);
+            }
             if (identity && sessionId) {
               const scope = principalRef.current;
               if (
@@ -684,8 +695,8 @@ export function EmployeeNativeFrameShell({
       )
         rememberedFocus.current.set(visible, element);
     };
-    if (lastFocusedFrame.current !== visible) {
-      lastFocusedFrame.current = visible;
+    if (!outerSidebar || lastFocusedDocument.current !== doc) {
+      lastFocusedDocument.current = doc;
       if (document.activeElement !== frame)
         frame.focus({ preventScroll: true });
       if (remembered?.isConnected && remembered.ownerDocument === doc)
@@ -695,7 +706,7 @@ export function EmployeeNativeFrameShell({
     const remember = (event: FocusEvent) => rememberControl(event.target);
     doc.addEventListener('focusin', remember);
     return () => doc.removeEventListener('focusin', remember);
-  }, [pool.visible, pending, drawer, blockedByDialog]);
+  }, [pool.visible, pending, drawer, blockedByDialog, outerSidebar]);
 
   useEffect(() => {
     if (!outerSidebar || pending || pool.visible === undefined) return;
@@ -770,6 +781,13 @@ export function EmployeeNativeFrameShell({
       selection={displayed}
       pending={pending}
       revision={outerRevision}
+      readAnchor={() => directoryAnchor.current}
+      isCurrentDirectory={(scope, revision) =>
+        principalRef.current === scope &&
+        directoryRevision.current === revision &&
+        !replacingLogin.current &&
+        !leavingWorkspace.current
+      }
       drawer={drawer}
       setDrawer={setDrawer}
       setDialogOpen={setBlockedByDialog}

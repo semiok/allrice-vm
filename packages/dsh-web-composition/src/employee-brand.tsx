@@ -48,8 +48,11 @@ function bindAccent(ctx: Context) {
   const update = () => {
     const tree = port.getSnapshot()?.tree;
     const session = tree?.sessions.find((item) => item.id === tree.activeId);
-    const employee =
-      tree && session
+    const employee = document.documentElement.hasAttribute(
+      'data-allrice-outer-sidebar',
+    )
+      ? tree?.workspace.employees[0]
+      : tree && session
         ? employeeChoice(tree.workspace, sessionEmployeeKey(session))
         : undefined;
     const accent = employee?.currentVersion.manifest.appearance?.accentColor;

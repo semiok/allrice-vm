@@ -3354,9 +3354,20 @@ it
         expect(await workbench.locator('#chat-sidebar').count()).toBe(0);
         expect(
           await workbench
-            .locator('main')
-            .first()
-            .evaluate((node) => node.getBoundingClientRect().left),
+            .locator('[data-conversation-region="chat"]')
+            .evaluate((node) => {
+              const layout = document.querySelector(
+                '[data-shell-bottom]',
+              )?.parentElement;
+              if (!layout) throw Error('Missing native AppFrame grid');
+              let column = node;
+              while (column.parentElement && column.parentElement !== layout)
+                column = column.parentElement;
+              return (
+                column.getBoundingClientRect().left -
+                layout.getBoundingClientRect().left
+              );
+            }),
         ).toBe(0);
       }
       const scroll = workbench.locator('[data-conversation-scroll]');
