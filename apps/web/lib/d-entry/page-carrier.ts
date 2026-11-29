@@ -463,7 +463,6 @@ export function openNativePageCarrier(
       if (
         !scopeId ||
         scopeId !== requestedScope ||
-        muxGeneration !== requestedGeneration ||
         nativeMux ||
         refreshingSkills ||
         requested ||
@@ -474,6 +473,13 @@ export function openNativePageCarrier(
           endpoint.postMessage({ type: 'close' });
           endpoint.close();
         }
+        return;
+      }
+      if (requestedGeneration !== muxGeneration) {
+        // A refreshed notice can precede the iframe listener on startup.
+        // Its next authenticated offer proves it can now receive the notice.
+        if (requestedGeneration < muxGeneration)
+          onSkillsRefreshed?.(scopeId, muxGeneration);
         return;
       }
       // Leave the offer in its original document until the carrier can own it.

@@ -1117,6 +1117,8 @@ function EmployeeNativePane({
           typeof requestedScope !== 'string' ||
           typeof portId !== 'string' ||
           typeof muxGeneration !== 'number' ||
+          !Number.isSafeInteger(muxGeneration) ||
+          muxGeneration < 0 ||
           event.ports.length !== 0 ||
           !mounted ||
           detached ||
@@ -1794,6 +1796,7 @@ function EmployeeNativePane({
           },
           onSkillsRefreshed(refreshedScopeId, muxGeneration) {
             if (
+              carrier !== connection ||
               !mounted ||
               navigating ||
               detached ||

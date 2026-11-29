@@ -988,6 +988,7 @@ it
     const unary: string[] = [];
     const startupReplies = new Map<string, unknown>();
     let nativeEventOpens = 0;
+    let memoryIdleDelivered = false;
     const startupMethods = new Set([
       'session/list',
       'dynamicCordisRunner/inventory',
@@ -2091,8 +2092,10 @@ it
         );
       });
     }
-    if (losesFirstAttach)
+    if (losesFirstAttach) {
+      await page.clock.install();
       await page.addInitScript({ content: holdFirstMuxAttach });
+    }
     if (wallet)
       await page.addInitScript({
         content: walletInterference(
@@ -2233,6 +2236,16 @@ it
       });
       socket.on('framereceived', ({ payload }) => {
         const frame = JSON.parse(payload.toString());
+        if (
+          memoryRefresh &&
+          streams.get(frame.streamId) === '$events' &&
+          frame.type === 'item' &&
+          frame.value.type === 'emit' &&
+          frame.value.event === 'api-session/status' &&
+          frame.value.args[0] === summary('root').sessionId &&
+          frame.value.args[1] === false
+        )
+          memoryIdleDelivered = true;
         if (frame.type === 'item' && frame.value.type === 'directory-changed')
           directoryNotices.push(frame.value.scopeId);
         if (
@@ -2342,6 +2355,8 @@ it
         page.evaluate(() =>
           Number(Reflect.get(window, '__muxOfferAttempts') ?? 0),
         );
+      await expect.poll(getAttempts).toBeGreaterThanOrEqual(1);
+      await page.clock.runFor(250);
       await expect.poll(getAttempts).toBeGreaterThanOrEqual(2);
       expect(lastScopeId).toBeDefined();
       expect(nativeEventOpens).toBe(0);
@@ -2409,6 +2424,7 @@ it
       expect(foreignOffers).toEqual(['opaque-origin', 'same-origin']);
       expect(nativeEventOpens).toBe(0);
       await page.evaluate(() => Reflect.set(window, '__acceptMuxOffer', true));
+      await page.clock.runFor(250);
       await expect.poll(() => nativeEventOpens).toBe(1);
       const attempts = await getAttempts();
       expect(attempts).toBeGreaterThanOrEqual(3);
@@ -2854,6 +2870,14 @@ it
       await editor.fill('');
       await expect.poll(() => nativeEventOpens).toBeGreaterThan(0);
       const root = summary('root').sessionId;
+      // Wait for the actual subscription, not only its transmitted open.
+      await expect
+        .poll(() => {
+          if (!memoryIdleDelivered)
+            f.host.host.emit('api-session/status', root, false);
+          return memoryIdleDelivered;
+        })
+        .toBe(true);
       f.host.host.emit('api-session/status', root, true);
       await workbench
         .getByRole('button', { name: /停止生成|Stop generating/ })

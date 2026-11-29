@@ -182,8 +182,10 @@ it('leaves an old offer unclaimed when a second skills refresh completes on the 
       expect(onSkillsRefreshed).toHaveBeenLastCalledWith(scopeId, generation);
     }
     const stale = vi.fn(() => channel.port2);
+    onSkillsRefreshed.mockClear();
     carrier.attachMux(stale, scopeId, 1);
     expect(stale).not.toHaveBeenCalled();
+    expect(onSkillsRefreshed).toHaveBeenCalledExactlyOnceWith(scopeId, 2);
     const current = vi.fn(() => channel.port2);
     const opened = new Promise((resolve) => {
       channel.port1.onmessage = ({ data }) => resolve(data);
