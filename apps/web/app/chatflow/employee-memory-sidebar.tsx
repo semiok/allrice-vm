@@ -24,6 +24,7 @@ type Props = {
   targetKey: string;
   employeeName: string;
   rows: readonly MemorySidebarRow[];
+  revalidating?: boolean;
   active?: boolean;
   loading?: boolean;
   error?: string;
@@ -88,7 +89,7 @@ function Sidebar(props: Props) {
     .filter((row) => row.state === 'pending')
     .toSorted((a, b) => Date.parse(b.capturedAt) - Date.parse(a.capturedAt));
   const full = active.length >= 100;
-  const available = !props.loading && !props.error;
+  const available = !props.loading && !props.revalidating && !props.error;
 
   useEffect(() => {
     alive.current = true;

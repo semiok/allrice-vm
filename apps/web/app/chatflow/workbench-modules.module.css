@@ -92,6 +92,14 @@
   color: #52525b;
   border-color: #fff;
 }
+.pendingDot {
+  min-width: 0;
+  width: var(--dsw-radius-sm);
+  height: var(--dsw-radius-sm);
+  padding: 0;
+  border-radius: 50%;
+  background: var(--dsw-alias-state-error-primary);
+}
 .guide {
   height: 100%;
   min-height: 220px;

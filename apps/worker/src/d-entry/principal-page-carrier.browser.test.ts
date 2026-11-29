@@ -23,6 +23,7 @@ import {
   type DEntryPageOpenedSchema,
   DEntryProfileBootstrapSchema,
   DEntryProfileGraphSchema,
+  type EmployeeMemoryRecord,
   ReferenceLibraryOptionsSchema,
   ReferenceRevisionSchema,
 } from '@allrice/contracts';
@@ -176,6 +177,7 @@ it
     'switch',
     'skills-refresh',
     'automations-return',
+    'memory-refresh',
     'cross-retain',
     'cross-retain-reconnect-login',
     'baseline',
@@ -223,6 +225,7 @@ it
     const holdOldOpening = scenario === 'native-create' && !createAfterSwitch;
     const wallet = scenario.startsWith('wallet-');
     const skillsRefresh = scenario === 'skills-refresh';
+    const memoryRefresh = scenario === 'memory-refresh';
     const automationsReturn = scenario === 'automations-return';
     const parkedLoginChange = scenario === 'cross-retain-reconnect-login';
     const crossRetain = scenario === 'cross-retain' || parkedLoginChange;
@@ -247,7 +250,8 @@ it
       wallet ||
       skillsRefresh ||
       reconnect ||
-      automationsReturn;
+      automationsReturn ||
+      memoryRefresh;
     const release = await buildProfileFixture();
     // The production pack and guest materialize the same code separately.
     // Let rc.2 compute each graph and serve exact bytes for Worker attestation.
@@ -300,6 +304,7 @@ it
       closes.push(async () => holdPromptReply.resolve());
       closes.push(async () => allowProbeRecovery.resolve());
     }
+    if (memoryRefresh) await f.host.useNativeEvents();
     const titleChanges = new EventEmitter();
     let projectionSeq = 0;
     let nativeTitle: string | undefined;
@@ -620,7 +625,7 @@ it
       ['root', 'root-' + otherThread].includes(String(row.sessionId))
         ? {
             ...row,
-            blank: !nativeCreate,
+            blank: !nativeCreate && !memoryRefresh,
             cwd: '/work',
             ...(outerCreate && { agentAvailable: true }),
           }
@@ -1096,6 +1101,27 @@ it
       options: materialOptions,
     };
     const late = deferred();
+    const candidate = {
+      id: randomUUID(),
+      summary: '以后要喊我哥',
+      hasDetails: false,
+      state: 'pending',
+      revision: 1,
+      pairDigest: `sha256:${'a'.repeat(64)}`,
+      capturedAt: '2026-11-28T00:00:00.000Z',
+      updatedAt: '2026-11-28T00:00:00.000Z',
+    } as const satisfies Omit<EmployeeMemoryRecord, 'details'>;
+    let memoryRow: Omit<EmployeeMemoryRecord, 'details'> | undefined;
+    let memoryReads = 0;
+    let candidateReads = 0;
+    let promotedReads = 0;
+    const releaseCandidate = deferred();
+    const releasePromoted = deferred();
+    if (memoryRefresh)
+      closes.push(async () => {
+        releaseCandidate.resolve();
+        releasePromoted.resolve();
+      });
     const reads: unknown[] = [];
     const materialReads: {
       kind: 'catalog' | 'selection';
@@ -1119,6 +1145,69 @@ it
       };
       try {
         const scopeId = url.searchParams.get('scopeId');
+        if (memoryRefresh && url.pathname === '/api/v1/memories/manage') {
+          expect(url.searchParams.get('workspaceId')).toBe(
+            f.identity.workspaceId,
+          );
+          expect(url.searchParams.get('instanceId')).toBe(
+            f.identity.employeeInstanceId,
+          );
+          expect(request.headers['x-allrice-expected-viewer-id']).toBe(
+            f.identity.personId,
+          );
+          memoryReads++;
+          const pending = memoryRow?.state === 'pending' ? [memoryRow] : [];
+          const active = memoryRow?.state === 'active' ? [memoryRow] : [];
+          if (pending.length) {
+            candidateReads++;
+            await releaseCandidate.promise;
+          }
+          if (active.length) {
+            promotedReads++;
+            await releasePromoted.promise;
+          }
+          return await copy(
+            Response.json({
+              schemaVersion: 2,
+              workspaceId: f.identity.workspaceId,
+              instanceId: f.identity.employeeInstanceId,
+              counts: {
+                pending: pending.length,
+                active: active.length,
+                maxActive: 100,
+              },
+              pending,
+              active,
+            }),
+          );
+        }
+        if (
+          memoryRefresh &&
+          request.method === 'GET' &&
+          url.pathname === `/api/v1/memories/${candidate.id}`
+        ) {
+          return await copy(
+            Response.json({
+              schemaVersion: 2,
+              memory: { ...memoryRow, details: null },
+            }),
+          );
+        }
+        if (
+          memoryRefresh &&
+          request.method === 'POST' &&
+          url.pathname === `/api/v1/memories/${candidate.id}/promote`
+        ) {
+          expect(memoryRow).toEqual(candidate);
+          memoryRow = { ...candidate, state: 'active', revision: 2 };
+          return await copy(
+            Response.json({
+              schemaVersion: 2,
+              memory: { ...memoryRow, details: null },
+              counts: { pending: 0, active: 1, maxActive: 100 },
+            }),
+          );
+        }
         if (outerCreate && url.pathname.endsWith('/api/present.host'))
           return await copy(headlessPresentedHost());
         if (outerCreate && url.pathname === panelPath + 'deliverables/native') {
@@ -2507,6 +2596,101 @@ it
           socketCount: before.socketCount + replacements,
         });
       }
+      await context.close();
+      return;
+    }
+    if (memoryRefresh) {
+      const entry = workbench.getByLabel('工作台入口');
+      const noPending = entry.getByRole('button', {
+        name: '记忆',
+        exact: true,
+      });
+      const hasPending = entry.getByRole('button', {
+        name: '记忆，有待确认记忆',
+        exact: true,
+      });
+      await noPending.click();
+      const panel = workbench.getByRole('region', { name: '个人记忆' });
+      const empty = panel.getByText('还没有记忆', { exact: true });
+      await empty.waitFor();
+      await editor.fill('');
+      await expect.poll(() => nativeEventOpens).toBeGreaterThan(0);
+      const root = summary('root').sessionId;
+      f.host.host.emit('api-session/status', root, true);
+      await workbench
+        .getByRole('button', { name: /停止生成|Stop generating/ })
+        .first()
+        .waitFor();
+      // The synthetic API now observes a committed candidate. A real DSH
+      // status event ends the turn through the existing browser carrier.
+      memoryRow = candidate;
+      f.host.host.emit('api-session/status', root, false);
+      await expect.poll(() => candidateReads).toBe(1);
+      expect(await empty.isVisible()).toBe(true);
+      expect(await panel.getByText('正在读取记忆…').count()).toBe(0);
+      releaseCandidate.resolve();
+      await hasPending.waitFor();
+      const dot = hasPending.locator(':scope > span[aria-hidden=true]');
+      expect(await dot.isVisible()).toBe(true);
+      expect(
+        await dot.evaluate(
+          (element) => getComputedStyle(element).backgroundColor,
+        ),
+      ).not.toBe('rgba(0, 0, 0, 0)');
+      const pending = panel.getByRole('region', {
+        name: '待确认',
+        exact: true,
+      });
+      await pending.getByText(candidate.summary, { exact: true }).waitFor();
+      await pending.getByRole('button', { name: '确认', exact: true }).click();
+      await expect.poll(() => promotedReads).toBeGreaterThan(0);
+      await workbench
+        .getByRole('tab', { name: /记忆/ })
+        .getByRole('button', { name: /^(关闭|Close)$/ })
+        .click();
+      await panel.waitFor({ state: 'hidden' });
+      await hasPending.click();
+      const confirming = pending.getByRole('button', {
+        name: '确认',
+        exact: true,
+      });
+      await confirming.waitFor();
+      expect(await confirming.isDisabled()).toBe(true);
+      releasePromoted.resolve();
+      await noPending.waitFor();
+      await pending.waitFor({ state: 'detached' });
+      await panel
+        .getByRole('region', { name: '生效中' })
+        .getByText(candidate.summary, { exact: true })
+        .waitFor();
+      await panel.getByText(candidate.summary, { exact: true }).click();
+      await workbench
+        .getByRole('dialog')
+        .getByRole('button', { name: '修改', exact: true })
+        .click();
+      const draft = workbench.getByRole('dialog').getByLabel(/详细说明/);
+      await draft.fill('原样保留的编辑草稿');
+      // Exercise the actual dock collapse while the modal owns input focus.
+      await workbench
+        .locator(
+          '[aria-label="收起右侧边栏"], [aria-label="Collapse right sidebar"]',
+        )
+        .dispatchEvent('click');
+      await draft.waitFor({ state: 'hidden' });
+      const readsBeforeActivation = memoryReads;
+      await noPending.click();
+      await draft.waitFor();
+      await expect.poll(() => memoryReads).toBe(readsBeforeActivation + 1);
+      expect(await draft.inputValue()).toBe('原样保留的编辑草稿');
+      await workbench
+        .locator('button[aria-label="交付成果"]')
+        .dispatchEvent('click');
+      await draft.waitFor({ state: 'hidden' });
+      const readsBeforeSwitch = memoryReads;
+      await noPending.click();
+      await draft.waitFor();
+      await expect.poll(() => memoryReads).toBe(readsBeforeSwitch + 1);
+      expect(await draft.inputValue()).toBe('原样保留的编辑草稿');
       await context.close();
       return;
     }

@@ -13,7 +13,7 @@ type Employee = Pick<
 type Intent =
   | { action: 'save'; pair: MemoryPair; row: MemoryRow | null }
   | { action: 'confirm' | 'remove'; row: MemoryRow };
-type Listener = (source: object) => void;
+type Listener = (source: object) => void | Promise<void>;
 export type EmployeeMemoryPageWrites = {
   mutate(
     intent: Intent,
@@ -98,8 +98,13 @@ export function createEmployeeMemoryPageWrites() {
       },
     };
     const listeners = new Set<Listener>();
-    const notify = (source: object) =>
-      listeners.forEach((listener) => listener(source));
+    const notify = async (source: object) => {
+      // List reads after a verified write may settle before the UI releases its
+      // actions. A subscriber failure cannot change the write receipt.
+      await Promise.allSettled(
+        [...listeners].map(async (listener) => listener(source)),
+      );
+    };
     const isCurrent = () =>
       host.__ALLRICE_EMPLOYEE_MEMORY_WRITES__ === read &&
       bindings.get(scopeId) === binding;
@@ -115,7 +120,7 @@ export function createEmployeeMemoryPageWrites() {
         const result = await (intent.action === 'save'
           ? client.save(intent.pair, intent.row)
           : client[intent.action](intent.row));
-        state.notify?.(source);
+        await state.notify?.(source);
         return result;
       },
       subscribe(listener) {
