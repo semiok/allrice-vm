@@ -75,6 +75,7 @@ export type EmployeeFrameOwner = {
   foregroundSelectionChanged(): void;
   directoryChanged(beforeReady?: boolean): void;
   workbenchState(state: Record<string, unknown>): void;
+  reconnectSelection(): DEntrySelectionInput | undefined;
   workbenchReconnected(repair?: SidebarSelectionRepair): void;
   expectedLogin(): string | undefined;
   recordArchivedThread(threadId: string): void;
@@ -586,6 +587,10 @@ export function EmployeeNativeFrameShell({
         const appearance = readWorkbenchAppearance(state.appearance);
         if (appearance) saveAppearance(appearance);
       },
+      reconnectSelection(id: number) {
+        if (current.current.visible === id && !current.current.wanted)
+          return lastIntent.current.selection;
+      },
       workbenchReconnected(id: number, repair?: SidebarSelectionRepair) {
         if (current.current.visible !== id || current.current.wanted) return;
         setWorkbenchRevision((value) => value + 1);
@@ -937,6 +942,7 @@ type Driver = {
   foregroundSelectionChanged(): void;
   directoryChanged(id: number, beforeReady?: boolean): void;
   workbenchState(id: number, state: Record<string, unknown>): void;
+  reconnectSelection(id: number): DEntrySelectionInput | undefined;
   workbenchReconnected(id: number, repair?: SidebarSelectionRepair): void;
   expectedLogin(): string | undefined;
   recordArchivedThread(threadId: string): void;
@@ -993,6 +999,7 @@ function FrameSlot({
       directoryChanged: (beforeReady) =>
         driver.directoryChanged(frame.id, beforeReady),
       workbenchState: (state) => driver.workbenchState(frame.id, state),
+      reconnectSelection: () => driver.reconnectSelection(frame.id),
       workbenchReconnected: (repair) =>
         driver.workbenchReconnected(frame.id, repair),
       expectedLogin: driver.expectedLogin,

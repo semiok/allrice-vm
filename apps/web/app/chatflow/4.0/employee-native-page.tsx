@@ -1800,7 +1800,11 @@ function EmployeeNativePane({
 
       const selection = target;
       const proof = parsed.data;
-      const interrupted = nativeSelection?.selection;
+      // A child acknowledgement can clear its local command while the outer
+      // sidebar still displays the optimistic selection.
+      const interrupted = outerSidebar
+        ? owner?.reconnectSelection()
+        : undefined;
       const heldScopeId = proof.scopeId;
       const recovery = new AbortController();
       recovering = recovery;
