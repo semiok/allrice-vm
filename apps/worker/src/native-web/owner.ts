@@ -623,6 +623,22 @@ export async function openNativeWebOwner(input: {
     if (result.ok) return result.value;
     throw new PersonVmError('PROVIDER_FAILED');
   }
+  let scheduleChanges: Promise<void> | undefined;
+  function watchScheduleChanges(notify: () => void) {
+    if (!scheduleChanges) {
+      scheduleChanges = own(
+        Promise.resolve(root.remote.$mount(SCHEDULE_REMOTE)).then(() => {
+          signal.throwIfAborted();
+          const off = root.remote.$on('schedule/changed', notify);
+          signal.addEventListener('abort', off, { once: true });
+        }),
+      );
+      void scheduleChanges.catch(() => {
+        scheduleChanges = undefined;
+      });
+    }
+    return scheduleChanges;
+  }
   // The same exported object is used by startup proof and admitted page reads.
   // It is replaced with the actual native owner at every new VM epoch.
   const profileVerificationOwner = {};
@@ -1098,6 +1114,7 @@ export async function openNativeWebOwner(input: {
         );
       },
       nativeActivityRevision: () => activityRevision,
+      watchScheduleChanges,
       /** Activity samples from this authenticated, exact Host. None of
        * these public queries activates or waits for a Session's runtime. */
       readNativeActivity(

@@ -18,6 +18,7 @@ import {
   type DEntryNativeOwnerPort,
   type ResolvedDEntryNativeOwner,
 } from '../d-entry/native-owner.js';
+import { notifyScheduleChange } from '../d-entry/schedule-changes.js';
 
 type Endpoint = ResolvedDEntryNativeOwner['endpoint'];
 /** The existing startup owner publishes this exact receipt, never a guest DTO. */
@@ -30,6 +31,15 @@ export type PublishedNativeCatalog = Readonly<{
     revoked: AbortSignal;
     profileVerificationOwner?: object;
     controlReady(): boolean;
+    watchScheduleChanges?(notify: () => void): Promise<void>;
+    runSchedule?(
+      endpoint: Parameters<
+        NonNullable<ResolvedDEntryNativeOwner['runSchedule']>
+      >[0],
+      args: Record<string, unknown>,
+      assertCurrent: (signal: AbortSignal) => Promise<void>,
+      signal: AbortSignal,
+    ): ReturnType<NonNullable<ResolvedDEntryNativeOwner['runSchedule']>>;
     acquirePrincipal(
       issue: DEntryScopeIssue,
       signal: AbortSignal,
@@ -156,6 +166,7 @@ export function createDEntryNativeCatalogPort(input: {
           owner.revoked,
           owner.owner.revoked,
         ]);
+        const runSchedule = owner.owner.runSchedule?.bind(owner.owner);
         const readGraph = owner.owner.readImmutableGraphFor?.bind(owner.owner);
         const readBundle = owner.owner.readImmutableBundleFor?.bind(
           owner.owner,
@@ -208,7 +219,7 @@ export function createDEntryNativeCatalogPort(input: {
               context = who;
             });
           },
-          ...(owner.owner.runSchedule && {
+          ...(runSchedule && {
             runSchedule(
               endpoint: Parameters<
                 NonNullable<ResolvedDEntryNativeOwner['runSchedule']>
@@ -217,16 +228,26 @@ export function createDEntryNativeCatalogPort(input: {
               caller: AbortSignal,
             ) {
               const who = context;
-              return own(() =>
-                owner.owner.runSchedule(
+              return own(async () => {
+                const active = AbortSignal.any([caller, revoked]);
+                await current(who, active);
+                if (endpoint === 'schedule/catalog')
+                  await owner.owner.watchScheduleChanges?.(() =>
+                    notifyScheduleChange(
+                      view.receipt.binding,
+                      identity.workspaceId,
+                      identity.employeeInstanceId,
+                    ),
+                  );
+                return runSchedule(
                   endpoint,
                   args,
                   async (active) => {
                     await current(who, active);
                   },
-                  AbortSignal.any([caller, revoked]),
-                ),
-              );
+                  active,
+                );
+              });
             },
           }),
           acquirePrincipal(who, issue, caller) {

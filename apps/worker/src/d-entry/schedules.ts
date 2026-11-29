@@ -1,4 +1,8 @@
-import type { RequestContext, DEntryIdentity } from '@allrice/contracts';
+import {
+  sameDEntryIdentity,
+  type RequestContext,
+  type DEntryIdentity,
+} from '@allrice/contracts';
 import {
   DataAccessError,
   EmployeeInstanceError,
@@ -135,7 +139,11 @@ export function createDEntryScheduleReader(
     if (
       !root ||
       root.rootNativeSessionId !== nativeSessionId ||
-      root.vmId !== source.binding.vmId
+      root.vmId !== source.binding.vmId ||
+      !sameDEntryIdentity(root.identity, {
+        ...identity,
+        threadId: root.identity.threadId,
+      })
     )
       return undefined;
     return root.identity.threadId ?? undefined;
@@ -213,7 +221,7 @@ export function createDEntryScheduleReader(
           } catch (error) {
             signal.throwIfAborted();
             if (!unavailable(error)) throw error;
-            return { ...employee, records: [] };
+            return { ...employee, target: undefined, records: [] };
           }
         }),
       );
@@ -258,16 +266,22 @@ export function createDEntryScheduleReader(
     const target = await getTarget(id.employee, signal);
     if (!target.owner.runSchedule) throw new DEntryNativeUnavailable();
     await assertTarget(target, target.signal);
-    const nativeRequest = {
+    const nativeRequest: Record<string, unknown> = {
       ...request,
       id: id.value,
       sessionId: session.value,
     };
-    if ('expected' in nativeRequest) {
-      if (nativeRequest.expected.id !== request.id)
+    if (endpoint === 'schedule/update') {
+      const {
+        request: { expected },
+      } = TYPERT_REMOTE.methods[endpoint]
+        .input({ strict: true })
+        .create()
+        .parse(args);
+      if (expected.id !== request.id)
         throw new DataAccessError('authorization_denied');
       nativeRequest.expected = {
-        ...nativeRequest.expected,
+        ...expected,
         id: id.value as ScheduleCatalogEntry['id'],
       };
     }

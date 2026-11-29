@@ -165,6 +165,8 @@ it
     'stall',
     'switch',
     'skills-refresh',
+    'native-automations',
+    'native-automations-single',
     'cross-retain',
     'baseline',
     'attached',
@@ -194,7 +196,10 @@ it
     const coldAssets = scenario === 'cold-assets';
     const bench = coldAssets && process.env.ALLRICE_RUN_ASSET_BENCH;
     const stall = scenario === 'stall';
-    const switching = scenario === 'switch' || scenario === 'baseline';
+    const automation = scenario.startsWith('native-automations');
+    const oneEmployee = scenario === 'native-automations-single';
+    const switching =
+      scenario === 'switch' || scenario === 'baseline' || automation;
     const outerCreate = scenario === 'outer-create';
     const sidebarCreate = scenario === 'sidebar-create-after-switch';
     const nativeCreate =
@@ -349,7 +354,7 @@ it
         ? f.registerThread(otherThread)
         : undefined;
     const cross =
-      scenario === 'switch' || crossRetain
+      scenario === 'switch' || crossRetain || (automation && !oneEmployee)
         ? await f.registerOtherEmployee()
         : undefined;
     const employees = cross ? [cross] : [];
@@ -358,6 +363,115 @@ it
         await f.registerOtherEmployee(),
         await f.registerOtherEmployee(),
       );
+    const employeeNames = new Map(
+      [
+        f.selection.employeeInstanceId,
+        ...employees.map(({ identity }) => identity.employeeInstanceId),
+      ].map((id, index) => [id, index === 0 ? '小夯哥' : '大航哥']),
+    );
+    const scheduleWrites: {
+      employeeId: string;
+      endpoint: string;
+      request: unknown;
+    }[] = [];
+    if (automation) {
+      const taskId = randomUUID();
+      let tasks = new Map(
+        [...employeeNames].map(([employeeId]) => [
+          employeeId,
+          {
+            id: taskId,
+            sessionId:
+              employeeId === f.selection.employeeInstanceId
+                ? 'root-' + otherThread
+                : 'root',
+            kind: 'every' as const,
+            title: '喝水提醒',
+            prompt: '合成记录',
+            everySeconds: 300,
+            scheduledAt: '2028-01-01T00:00:00.000Z',
+            status: 'active' as const,
+          },
+        ]),
+      );
+      f.findRoot.mockImplementation(
+        async (context, identity, _vm, nativeId) => {
+          const employee = employees.find(
+            (item) =>
+              item.identity.employeeInstanceId === identity.employeeInstanceId,
+          );
+          const thread =
+            employee?.identity.threadId ??
+            (nativeId === 'root-' + otherThread
+              ? otherThread
+              : f.selection.threadId);
+          return f.selectedRoot(context, {
+            workspaceId: identity.workspaceId,
+            employeeInstanceId: identity.employeeInstanceId,
+            threadId: thread,
+          });
+        },
+      );
+      f.setFixtureSchedules(
+        async () => ({
+          ...f.identity,
+          viewerId: f.identity.personId,
+          employees: [...employeeNames].map(([id, name]) => {
+            const currentVersion = {
+              id: f.identity.employeeVersionId,
+              manifest: { name, description: undefined, appearance: undefined },
+            };
+            return {
+              id,
+              instanceId: id,
+              employeeId: id,
+              isDefault: id === f.identity.employeeInstanceId,
+              currentVersion,
+              versions: [currentVersion],
+            };
+          }),
+          sessions: [],
+        }),
+        async (employeeId, endpoint, args, signal) => {
+          signal.throwIfAborted();
+          const task = tasks.get(employeeId);
+          if (endpoint === 'schedule/catalog')
+            return { ok: true, value: task ? [task] : [] };
+          const request = args.request as {
+            id: string;
+            sessionId: string;
+            title?: string;
+          };
+          expect(request).toMatchObject({
+            id: task?.id,
+            sessionId: task?.sessionId,
+          });
+          scheduleWrites.push({ employeeId, endpoint, request });
+          if (endpoint === 'schedule/history')
+            return {
+              ok: true,
+              value: { id: request.id, deliveries: [], hasMore: false },
+            };
+          if (endpoint === 'schedule/delete') {
+            tasks.delete(employeeId);
+            return { ok: true, value: { id: request.id, deleted: true } };
+          }
+          const { sessionId, status, ...record } = task!;
+          tasks = new Map(tasks).set(employeeId, {
+            ...task!,
+            title: request.title!,
+          });
+          return {
+            ok: true,
+            value: {
+              id: record.id,
+              updated: true,
+              record: { ...record, title: request.title },
+            },
+          };
+        },
+      );
+    }
     const fromComposition = createRequire(
       new URL(
         '../../../../packages/dsh-web-composition/package.json',
@@ -1464,7 +1578,9 @@ it
             id,
             employeeId: id,
             isDefault: id === f.selection.employeeInstanceId,
-            currentVersion: version,
+            currentVersion: automation
+              ? { ...version, manifest: { name: employeeNames.get(id)! } }
+              : version,
             versions: [version],
           })),
           sessions: (switching ||
@@ -1841,6 +1957,83 @@ it
           { cause },
         );
       }
+      await context.close();
+      return;
+    }
+    if (automation) {
+      const currentWorkbench = () =>
+        page.locator('iframe:visible').contentFrame();
+      const openManager = async () => {
+        await currentWorkbench()
+          .locator('#chat-sidebar')
+          .getByRole('button', { name: '自动化任务', exact: true })
+          .click();
+        await currentWorkbench().getByTestId('task-manager-page').waitFor();
+      };
+      const taskRow = (name: string) =>
+        currentWorkbench()
+          .getByRole('button', { name: '喝水提醒', exact: true })
+          .filter({ hasText: name });
+      await editor.waitFor();
+      await openManager();
+      await taskRow('小夯哥').waitFor();
+      if (cross) await taskRow('大航哥').waitFor();
+      await taskRow('小夯哥').click();
+      await currentWorkbench()
+        .getByRole('button', { name: /关联会话.*打开原会话/ })
+        .click();
+      await page.waitForURL(
+        (url) => url.searchParams.get('threadId') === otherThread,
+      );
+      await currentWorkbench()
+        .locator('#app')
+        .getByRole('textbox')
+        .first()
+        .waitFor();
+      await openManager();
+      if (cross) {
+        await taskRow('大航哥').click();
+        await currentWorkbench()
+          .getByRole('button', { name: /关联会话.*打开原会话/ })
+          .click();
+        await page.waitForURL(
+          (url) => url.searchParams.get('threadId') === cross.identity.threadId,
+        );
+        await openManager();
+        await taskRow('小夯哥').waitFor();
+        await taskRow('大航哥').waitFor();
+      }
+      expect(errors.join('\n')).not.toContain('ENTRY_ACTION_UNAVAILABLE');
+      expect(scheduleWrites).toEqual([]);
+      const newTask = currentWorkbench()
+        .getByTestId('task-manager-page')
+        .getByRole('button', { name: /新建/ })
+        .first();
+      await newTask.click();
+      const picker = currentWorkbench().getByRole('dialog', {
+        name: '选择员工',
+      });
+      if (cross) {
+        await picker
+          .getByRole('button', { name: '小夯哥', exact: true })
+          .click();
+        await page.waitForURL(
+          (url) =>
+            url.searchParams.get('employeeInstanceId') ===
+            f.selection.employeeInstanceId,
+        );
+      } else {
+        expect(await picker.count()).toBe(0);
+      }
+      await page.waitForURL((url) => {
+        const thread = url.searchParams.get('threadId');
+        return (
+          !!thread &&
+          thread !== f.selection.threadId &&
+          thread !== otherThread &&
+          thread !== cross?.identity.threadId
+        );
+      });
       await context.close();
       return;
     }

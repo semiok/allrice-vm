@@ -31,6 +31,7 @@ import { DataAccessError } from '@allrice/database';
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
 import { dEntryBearer, dEntryHttpProblem } from './http.js';
 import { controlTitleTargets, snapshotTitleTarget } from './native-title.js';
+import { subscribeScheduleChanges } from './schedule-changes.js';
 import {
   DEntryNativeRootRejected,
   DEntryNativeUnavailable,
@@ -721,6 +722,40 @@ function pageStreams(
     let verifyRegistration: (() => Promise<void>) | undefined;
     const followedId = exactRoot ? followedSessionId(frame) : undefined;
     let openingSent = false;
+    let scheduleNotification: Promise<void> | undefined;
+    const unsubscribeSchedule =
+      frame.endpoint === '$events'
+        ? subscribeScheduleChanges(
+            page.vmBinding,
+            page.identity.workspaceId,
+            (employeeId) => {
+              // The original native event stream covers this employee.
+              if (
+                employeeId === page.identity.employeeInstanceId ||
+                !openingSent ||
+                settled ||
+                child.aborted ||
+                scheduleNotification
+              )
+                return;
+              scheduleNotification = (async () => {
+                await page.assertCurrent(child);
+                child.throwIfAborted();
+                await send({
+                  type: 'item',
+                  streamId: id,
+                  value: { type: 'emit', event: 'schedule/changed', args: [] },
+                });
+              })()
+                .catch((error: unknown) => {
+                  if (!child.aborted) stop.abort(error);
+                })
+                .finally(() => {
+                  scheduleNotification = undefined;
+                });
+            },
+          )
+        : undefined;
     let buffered = 0;
     let input = Promise.resolve();
     let inputError = Promise.resolve();
@@ -843,7 +878,13 @@ function pageStreams(
       .finally(async () => {
         settled = true;
         controller.abort();
-        await Promise.allSettled([input, inputError, follow?.close()]);
+        unsubscribeSchedule?.();
+        await Promise.allSettled([
+          input,
+          inputError,
+          follow?.close(),
+          scheduleNotification,
+        ]);
         streams.delete(id);
       });
     streams.set(id, {
