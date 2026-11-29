@@ -872,6 +872,10 @@ export class PersonVmAdmissionHost
             : NaN;
       if (!(lastActivityMs <= idleBefore)) throw new PersonVmError('VM_ACTIVE');
     }
+    const [busy] = await tx.sql`select 1 from person_vm_admission_permits
+      where person_id=${tx.state.binding.personId} and disposition<>'deferred'
+        and permit_id is distinct from ${ownPermit ?? null}::uuid limit 1`;
+    if (busy) throw new PersonVmError('VM_ACTIVE');
   }
 
   private owned(permit: PersonVmAdmissionPermit) {
