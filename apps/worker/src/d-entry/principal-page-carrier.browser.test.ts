@@ -767,14 +767,20 @@ it
     let holdCreatedResponse = false;
     let switchProofRequests = 0;
     let loseNextSwitchProofReply = false;
-    if (nativeCreate) {
+    if (nativeCreate || automation) {
       const registerFixture = f.registerRoot.getMockImplementation()!;
       const nativeRoots = new Map<
         string,
         Awaited<ReturnType<typeof registerFixture>>
       >();
-      f.findRoot.mockImplementation(async (_request, _identity, _vm, id) =>
-        nativeRoots.get(id),
+      const findAutomationLink =
+        automation && f.findRoot.getMockImplementation();
+      f.findRoot.mockImplementation(
+        async (request, identity, vm, id) =>
+          nativeRoots.get(id) ||
+          (findAutomationLink
+            ? findAutomationLink(request, identity, vm, id)
+            : undefined),
       );
       f.registerRoot.mockImplementation(
         async (context, identity, receipt, active) => {
@@ -798,6 +804,7 @@ it
             thread: { ...registeredFixture.thread, id: threadId },
           };
           registered = true;
+          if (automation) automationCreatedThread = threadId;
           f.rememberRoot(root);
           nativeRoots.set(nativeId, root);
           nativeIdsByThread.set(threadId, nativeId);

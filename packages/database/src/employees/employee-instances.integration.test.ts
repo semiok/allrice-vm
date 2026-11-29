@@ -762,7 +762,7 @@ suite('MET179 employee instances (isolated PostgreSQL; no model)', () => {
       (select count(*)::int from allrice_jobs) jobs`;
     expect(after).toEqual(before);
   });
-  it('lists only authorized active automation employees without preparing other workspaces', async () => {
+  it('lists only currently authorized active employees for automations', async () => {
     const f = await setup();
     const own = await f.custom('我的定时员工');
     const archived = await f.custom('已归档员工');
@@ -785,7 +785,7 @@ suite('MET179 employee instances (isolated PostgreSQL; no model)', () => {
     expect(
       await readPersonAutomationRoster(f.a.context, signal),
     ).not.toContainEqual(expect.objectContaining({ id: own.id }));
-    await revokeSession(f.a.context.sessionId);
+    await revokeSession(f.a.login.token);
     await expect(
       readPersonAutomationRoster(f.a.context, signal),
     ).rejects.toMatchObject({

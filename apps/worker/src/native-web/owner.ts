@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { Context } from '@deepseek-ai/cordis';
@@ -639,55 +640,70 @@ export async function openNativeWebOwner(input: {
     if (scheduleChanges) return scheduleChanges;
     const initial = deferredPromptFact<void>();
     scheduleChanges = initial.promise;
-    let observed = false;
-    const scopeId = randomUUID();
+    async function observeChanges() {
+      const scopeId = randomUUID();
+      const readiness = new AbortController();
+      const current = AbortSignal.any([signal, readiness.signal]);
+      const timeout = setTimeout(
+        () => readiness.abort(new PersonVmError('RUNTIME_NOT_READY')),
+        input.launch.auth.timeoutMs,
+      ).unref();
+      const activity = principals.acquire(
+        {
+          access: 'page',
+          scopeId,
+          identity: { ...identity, threadId: null },
+        },
+        current,
+      );
+      let observed = false;
+      try {
+        const scope = await activity.run(current);
+        const events = scope.stream(
+          { kind: 'events', scopeId, payload: REMOTE_EVENT_STREAM_PAYLOAD },
+          current,
+        );
+        for await (const event of events) {
+          current.throwIfAborted();
+          const value = event.value;
+          if (!value || typeof value !== 'object' || !('type' in value))
+            continue;
+          if (value.type === 'ready' && !observed) {
+            clearTimeout(timeout);
+            observed = true;
+            initial.resolve(undefined);
+            // Close gaps before first admission and after reconnecting.
+            notify();
+          } else if (
+            value.type === 'emit' &&
+            'event' in value &&
+            value.event === 'schedule/changed'
+          ) {
+            notify();
+          }
+        }
+      } catch {
+        // The next joined attempt resynchronizes the current catalog.
+      } finally {
+        clearTimeout(timeout);
+        // Do not reacquire if this scope's release could not be confirmed.
+        await activity.close();
+      }
+    }
     const work = own(
       Promise.resolve().then(async () => {
-        const activity = principals.acquire(
-          {
-            access: 'page',
-            scopeId,
-            identity: { ...identity, threadId: null },
-          },
-          signal,
-        );
-        try {
-          const scope = await activity.run(signal);
-          const events = scope.stream(
-            { kind: 'events', scopeId, payload: REMOTE_EVENT_STREAM_PAYLOAD },
-            signal,
-          );
-          for await (const event of events) {
-            signal.throwIfAborted();
-            const value = event.value;
-            if (!value || typeof value !== 'object' || !('type' in value))
-              continue;
-            if (value.type === 'ready' && !observed) {
-              observed = true;
-              initial.resolve(undefined);
-              // Close the gap between the first catalog and event admission.
-              notify();
-            } else if (
-              value.type === 'emit' &&
-              'event' in value &&
-              value.event === 'schedule/changed'
-            ) {
-              notify();
-            }
-          }
-        } finally {
-          await activity.close();
+        while (!signal.aborted) {
+          await observeChanges();
+          // The connector is optional for catalog reads. Retry a joined
+          // watcher on the running owner, independent of further page reads.
+          if (!signal.aborted)
+            await delay(1_000, undefined, { signal, ref: false });
         }
       }),
     );
-    function settled(error: unknown) {
-      scheduleChanges = undefined;
-      initial.reject(error);
-      if (observed && !signal.aborted) notify();
-    }
     void work.then(
-      () => settled(new PersonVmError('RUNTIME_NOT_READY')),
-      settled,
+      () => initial.reject(signal.reason),
+      (error: unknown) => initial.reject(error),
     );
     return initial.promise;
   }
