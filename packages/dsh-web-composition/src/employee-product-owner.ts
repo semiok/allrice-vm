@@ -14,6 +14,9 @@ import {
 import { unreadKeys } from '../../../apps/web/app/chatflow/workbench-modules';
 import { createEmployeePanelsHttpClient } from '../../../apps/web/lib/chatflow/employee-panel-data-http';
 import {
+  pageDirectoryChanged,
+  pageDirectoryLoginChanged,
+  pageDirectoryRefresh,
   pageNavigate,
   type ActiveSessionArchiveHost,
   pageEmployeeArchived,
@@ -25,6 +28,7 @@ import {
   pageSkillsRefreshed,
   pageThreadSelected,
   type PageThreadScope,
+  readPageMessage,
 } from '../../../apps/web/lib/d-entry/page-messages';
 import { readEmployeeDocument } from '../../../apps/web/lib/d-entry/profile-browser';
 import { readEmployeeMemoryPageWrites } from '../../../apps/web/lib/memory/employee-memory-page-writes';
@@ -106,6 +110,7 @@ export function installEmployeeProductOwner(ctx: Context) {
       isCurrentRoot: (id) => panelSelection(id) !== null,
       subscribe: panels.subscribe,
     });
+  const loginSessionId = data.loginSessionId;
   const ownerKey = [
     organizationId,
     viewerId,
@@ -117,6 +122,86 @@ export function installEmployeeProductOwner(ctx: Context) {
     'x-allrice-organization-id': organizationId,
     'x-allrice-expected-viewer-id': viewerId,
   };
+  const directoryLifetime = new AbortController();
+  const directorySignal = AbortSignal.any([signal, directoryLifetime.signal]);
+  let directoryRead: { revision: number; request: AbortController } | undefined;
+
+  function directoryChanged() {
+    if (directorySignal.aborted || !loginSessionId) return;
+    directoryRead?.request.abort();
+    parent.postMessage(
+      { type: pageDirectoryChanged, scopeId },
+      location.origin,
+    );
+  }
+
+  async function refreshDirectory(revision: number) {
+    if (directorySignal.aborted || !loginSessionId) return;
+    if (
+      directoryRead?.revision === revision &&
+      !directoryRead.request.signal.aborted
+    )
+      return;
+    directoryRead?.request.abort();
+    const read = { revision, request: new AbortController() };
+    directoryRead = read;
+    const active = AbortSignal.any([directorySignal, read.request.signal]);
+    const query = new URLSearchParams({
+      ...selection,
+      threadId: activeThreadId,
+      entry: '4.0',
+    });
+    try {
+      const response = await fetch('/api/v1/workspace?' + query, {
+        headers: {
+          ...requestHeaders,
+          'x-allrice-expected-session-id': loginSessionId,
+        },
+        signal: active,
+        cache: 'no-store',
+      });
+      if (active.aborted) return;
+      if (response.status === 401)
+        parent.postMessage(
+          { type: pageDirectoryLoginChanged, scopeId },
+          location.origin,
+        );
+      if (!response.ok) return;
+      const fresh = (await response.json()) as Pick<
+        Workspace,
+        'viewerId' | 'workspaceId' | 'organizationId' | 'employees' | 'sessions'
+      >;
+      const current = sidebar.getSnapshot();
+      if (
+        active.aborted ||
+        !current ||
+        fresh.viewerId !== viewerId ||
+        fresh.organizationId !== organizationId ||
+        fresh.workspaceId !== selection.workspaceId
+      )
+        return;
+      const sessions = fresh.sessions.filter(
+        (session) => session.ownerId === viewerId && !session.archivedAt,
+      );
+      sidebar.update({
+        ...current,
+        tree: {
+          ...current.tree,
+          sessions,
+          workspace: {
+            ...current.tree.workspace,
+            employees: fresh.employees,
+            sessions,
+          },
+        },
+      });
+    } catch {
+      // Keep the last authorized directory on a failed background read.
+    } finally {
+      if (directoryRead === read) directoryRead = undefined;
+    }
+  }
+
   function navigate(
     employeeInstanceId: string,
     target?: string,
@@ -221,6 +306,7 @@ export function installEmployeeProductOwner(ctx: Context) {
   };
   signal.addEventListener('abort', clear, { once: true });
   ctx.effect(() => () => {
+    directoryLifetime.abort();
     signal.removeEventListener('abort', clear);
     document.removeEventListener(pageNativeThreadRegistered, registerThread);
     clear();
@@ -256,6 +342,7 @@ export function installEmployeeProductOwner(ctx: Context) {
           return { ...session, title };
         });
         if (!changed) return;
+        directoryChanged();
         sidebar.update({
           ...current,
           tree: {
@@ -489,6 +576,7 @@ export function installEmployeeProductOwner(ctx: Context) {
       session.archivedAt !== null
     )
       return;
+    directoryChanged();
     registered.set(receipt.nativeSessionId, {
       threadId: session.id,
       scopeId: receipt.resourceScopeId,
@@ -567,6 +655,20 @@ export function installEmployeeProductOwner(ctx: Context) {
         if (!signal!.aborted && current) sidebar.update({ ...current, error });
       }
       sidebar.update(initial);
+      window.addEventListener(
+        'message',
+        (event) => {
+          const message = readPageMessage(event, parent, scopeId);
+          if (
+            message?.type === pageDirectoryRefresh &&
+            typeof message.revision === 'number' &&
+            Number.isSafeInteger(message.revision) &&
+            message.revision >= 0
+          )
+            void refreshDirectory(message.revision);
+        },
+        { signal: directorySignal },
+      );
       followSelection();
       reflectNativeTitle?.();
       bindEmployeeSidebar(ctx, {
@@ -579,7 +681,10 @@ export function installEmployeeProductOwner(ctx: Context) {
             viewerId,
           },
           headers: requestHeaders,
-          onCreated: (instance) => navigate(instance.id, undefined, true),
+          onCreated(instance) {
+            directoryChanged();
+            navigate(instance.id, undefined, true);
+          },
         },
         management: {
           scopeId: ownerKey,
@@ -600,8 +705,15 @@ export function installEmployeeProductOwner(ctx: Context) {
           },
           onSessionChanged(session) {
             const current = sidebar.getSnapshot();
-            if (!current || signal.aborted || session.ownerId !== viewerId)
+            if (
+              !current ||
+              signal.aborted ||
+              session.ownerId !== viewerId ||
+              session.organizationId !== organizationId ||
+              session.workspaceId !== selection.workspaceId
+            )
               return;
+            directoryChanged();
             const sessions = current.tree.sessions.filter(
               (row) => row.id !== session.id,
             );
@@ -629,7 +741,7 @@ export function installEmployeeProductOwner(ctx: Context) {
             if (session.archivedAt && session.id === activeThreadId)
               navigate(selection.employeeInstanceId, undefined, true);
           },
-          async onEmployeeChanged(instance) {
+          onEmployeeChanged(instance) {
             const current = sidebar.getSnapshot();
             if (
               !current ||
@@ -639,75 +751,8 @@ export function installEmployeeProductOwner(ctx: Context) {
               instance.organizationId !== organizationId
             )
               return;
+            directoryChanged();
             const workspace = current.tree.workspace;
-            if (
-              !instance.archivedAt &&
-              !employeeChoice(workspace, instance.id)
-            ) {
-              try {
-                const query = new URLSearchParams({
-                  ...selection,
-                  threadId: activeThreadId,
-                  entry: '4.0',
-                });
-                const response = await fetch('/api/v1/workspace?' + query, {
-                  headers: requestHeaders,
-                  signal,
-                  cache: 'no-store',
-                });
-                if (!response.ok) throw Error('Employee catalog unavailable');
-                const directory = (await response.json()) as Pick<
-                  Workspace,
-                  | 'viewerId'
-                  | 'workspaceId'
-                  | 'organizationId'
-                  | 'employees'
-                  | 'sessions'
-                >;
-                const latest = sidebar.getSnapshot();
-                if (signal.aborted || !latest) return;
-                if (
-                  directory.viewerId !== viewerId ||
-                  directory.organizationId !== organizationId ||
-                  directory.workspaceId !== selection.workspaceId
-                )
-                  throw Error('Employee catalog changed');
-                const choice = employeeChoice(
-                  {
-                    ...latest.tree.workspace,
-                    employees: directory.employees,
-                  },
-                  instance.id,
-                );
-                if (!choice) throw Error('Employee unavailable');
-                if (employeeChoice(latest.tree.workspace, instance.id)) return;
-                const employees = [...latest.tree.workspace.employees, choice];
-                const sessions = [
-                  ...latest.tree.sessions,
-                  ...directory.sessions.filter(
-                    (row) =>
-                      row.ownerId === viewerId &&
-                      !row.archivedAt &&
-                      sessionEmployeeKey(row) === instance.id,
-                  ),
-                ].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-                sidebar.update({
-                  ...latest,
-                  tree: {
-                    ...latest.tree,
-                    sessions,
-                    workspace: {
-                      ...latest.tree.workspace,
-                      employees,
-                      sessions,
-                    },
-                  },
-                });
-              } catch {
-                notice('员工已恢复，暂时无法刷新员工列表。');
-              }
-              return;
-            }
             if (
               instance.archivedAt &&
               instance.id === selection.employeeInstanceId

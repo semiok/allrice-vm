@@ -26,7 +26,12 @@ export async function GET(request: Request) {
         Object.fromEntries(query),
       );
       const context = await getRequestContext(request);
-      if (!context) throw new DataAccessError('authentication_required');
+      if (
+        !context ||
+        request.headers.get('x-allrice-expected-session-id') !==
+          context.sessionId
+      )
+        throw new DataAccessError('authentication_required');
       if (
         context.actor.type !== 'user' ||
         request.headers.get('x-allrice-expected-viewer-id') !== context.actor.id

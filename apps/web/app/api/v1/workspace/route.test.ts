@@ -1,9 +1,11 @@
+import { randomUUID } from 'node:crypto';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type * as Database from '@allrice/database';
 const mocks = vi.hoisted(() => ({
   context: vi.fn(),
   workspace: vi.fn(),
   preferences: vi.fn(),
+  directory: vi.fn(),
 }));
 vi.mock('../../../../lib/identity/session', () => ({
   getRequestContext: mocks.context,
@@ -12,6 +14,7 @@ vi.mock('@allrice/database', async (original) => ({
   ...(await original<typeof Database>()),
   getEmployeeWorkspace: mocks.workspace,
   getUserPreferences: mocks.preferences,
+  readDEntryEmployeeDirectory: mocks.directory,
 }));
 import { GET } from './route';
 describe('workspace viewer identity for layout preferences', () => {
@@ -75,4 +78,48 @@ describe('workspace viewer identity for layout preferences', () => {
       (await GET(new Request('https://allrice.test/api/v1/workspace'))).status,
     ).toBe(401);
   });
+});
+
+it('serves the 4.0 directory only to the expected viewer and exact login', async () => {
+  const viewerId = randomUUID();
+  const organizationId = randomUUID();
+  const sessionId = randomUUID();
+  const selection = {
+    workspaceId: randomUUID(),
+    employeeInstanceId: randomUUID(),
+    threadId: randomUUID(),
+  };
+  const context = { actor: { type: 'user', id: viewerId }, sessionId };
+  const directory = {
+    workspaceId: selection.workspaceId,
+    organizationId,
+    viewerId,
+    employees: [],
+    sessions: [],
+  };
+  mocks.context.mockResolvedValue(context);
+  mocks.directory.mockResolvedValue(directory);
+  const query = new URLSearchParams({ ...selection, entry: '4.0' });
+  const request = (expected: string | undefined, viewer = viewerId) =>
+    new Request('https://allrice.test/api/v1/workspace?' + query, {
+      headers: {
+        'x-allrice-expected-viewer-id': viewer,
+        ...(expected && { 'x-allrice-expected-session-id': expected }),
+      },
+    });
+  expect((await GET(request(undefined))).status).toBe(401);
+  expect((await GET(request(randomUUID()))).status).toBe(401);
+  expect((await GET(request(sessionId, randomUUID()))).status).toBe(403);
+  expect(mocks.directory).not.toHaveBeenCalled();
+
+  const matching = request(sessionId);
+  const response = await GET(matching);
+  expect(response.status).toBe(200);
+  expect(response.headers.get('cache-control')).toBe('private, no-store');
+  expect(await response.json()).toEqual(directory);
+  expect(mocks.directory).toHaveBeenCalledWith(
+    context,
+    selection,
+    matching.signal,
+  );
 });

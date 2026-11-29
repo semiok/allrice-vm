@@ -13,8 +13,11 @@ import { initialDocumentLifecycle } from '../../../lib/d-entry/initial-document'
 import {
   pageClosing,
   pageCompletion,
+  pageDirectoryChanged,
+  pageDirectoryRefresh,
   pageEditorMounted,
   pageNavigate,
+  pageNativeThreadRegistered,
   pageNativeThreadSelected,
   type ActiveSessionArchiveHost,
 } from '../../../lib/d-entry/page-messages';
@@ -33,8 +36,9 @@ suite('4.0 archive while viewing a session', () => {
     'rejected',
     'signed-out',
     'unconfirmed',
+    'directory-sync',
   ])(
-    'handles the archive handoff (%s)',
+    'reconciles retained sidebars and session archive handoffs (%s)',
     { timeout: 60_000 },
     async (replacement) => {
       const f = await fixture();
@@ -45,6 +49,8 @@ suite('4.0 archive while viewing a session', () => {
       };
       const current = randomUUID();
       const next = randomUUID();
+      const directorySync = replacement === 'directory-sync';
+      const loginSessionId = randomUUID();
       const receiptFirst = replacement === 'receipt-first';
       const historyNew = replacement === 'history-new';
       const existing = replacement === 'existing' || receiptFirst;
@@ -67,17 +73,50 @@ suite('4.0 archive while viewing a session', () => {
       const successor = session(next, existing ? '已有对话' : '新建对话');
       const archive = { ...original, archivedAt: stamp };
       const colleagues =
-        existing || historyNew || replacement === 'new'
-          ? ['审稿助手', '资料助手'].map((name) => ({
-              name,
-              employeeInstanceId: randomUUID(),
-              threadId: randomUUID(),
-            }))
+        existing || historyNew || replacement === 'new' || directorySync
+          ? (directorySync ? ['审稿助手'] : ['审稿助手', '资料助手']).map(
+              (name) => ({
+                name,
+                employeeInstanceId: randomUUID(),
+                threadId: randomUUID(),
+              }),
+            )
           : [];
       const initialDocuments = [
         current,
         ...colleagues.map((row) => row.threadId),
       ];
+      const newEmployee = {
+        id: randomUUID(),
+        assignmentId: randomUUID(),
+        organizationId,
+        workspaceId: employee.workspaceId,
+        ownerId: personId,
+        kind: 'custom',
+        revision: 1,
+        profile: { name: '暖槽新助手' },
+        creationSource: { kind: 'tenant_version', employeeVersionId },
+        source: { kind: 'tenant_version', employeeVersionId },
+        createdAt: stamp,
+        updatedAt: stamp,
+        archivedAt: null as string | null,
+      };
+      const forNewEmployee = (title: string) => ({
+        ...session(randomUUID(), title),
+        employeeInstanceId: newEmployee.id,
+        employeeAssignmentId: newEmployee.assignmentId,
+        archivedAt: null as string | null,
+      });
+      const firstNewSession = forNewEmployee('新员工首条会话');
+      let newSession = forNewEmployee('待改名会话');
+      let employeeCreated = false;
+      let sessionCreated = false;
+      let currentLogin = loginSessionId;
+      const sockets: (string | null)[] = [];
+      const directoryRequests: string[] = [];
+      let holdOriginalRead = false;
+      const originalReadStarted = deferred<void>();
+      const releaseOriginalRead = deferred<void>();
       const closedThreads: (string | null)[] = [];
       let archived = false;
       let created = false;
@@ -103,9 +142,10 @@ suite('4.0 archive while viewing a session', () => {
           stdin: {
             contents: `
               import { createRoot } from 'react-dom/client';
-              import { useSyncExternalStore } from 'react';
+              import { useState, useSyncExternalStore } from 'react';
               import { EmployeeNativePage } from './app/chatflow/4.0/employee-native-page';
               import { useEmployeeSidebarManagement } from './app/chatflow/4.0/employee-sidebar-management';
+              import { EmployeeCreateDialog } from './app/chatflow/employee-create-dialog';
               import { EmployeeSidebarView } from './app/chatflow/employee-sidebar-view';
               import { installEmployeeProductOwner } from '../../packages/dsh-web-composition/src/employee-product-owner';
               const app = document.getElementById('app');
@@ -126,10 +166,12 @@ suite('4.0 archive while viewing a session', () => {
                 owner.signal.addEventListener('abort', () => {
                   parent.postMessage({ type: ${JSON.stringify(pageClosing)}, scopeId: owner.scopeId }, location.origin);
                   document.body.dataset.authorityRevoked = 'yes';
+                  if (${directorySync}) owner.finish('closed');
                 }, { once: true });
                 const root = createRoot(app);
                 function Sidebar({ port }) {
                   const snapshot = useSyncExternalStore(port.subscribe, port.getSnapshot);
+                  const [creating, setCreating] = useState(false);
                   const management = useEmployeeSidebarManagement(snapshot?.tree.workspace ?? null, port.management);
                   if (!snapshot || !management) return null;
                   return <>
@@ -137,6 +179,25 @@ suite('4.0 archive while viewing a session', () => {
                     <button onClick={management.openArchive}>查看归档</button>
                     {management.overlays}
                     {management.archive.error && <p role="alert">{management.archive.error}</p>}
+                    {${directorySync} && <>
+                      <button onClick={() => setCreating(true)}>创建员工</button>
+                      {creating && <EmployeeCreateDialog {...port.createEmployee} personal
+                        onClose={() => setCreating(false)}
+                        onCreated={(instance) => {
+                          setCreating(false);
+                          port.createEmployee.onCreated(instance);
+                        }} />}
+                      <button onClick={async () => {
+                        const receipt = await fetch('/fixture/new-native-thread', { method: 'POST' }).then((response) => response.json());
+                        document.dispatchEvent(new CustomEvent(${JSON.stringify(pageNativeThreadRegistered)}, {
+                          detail: { ...receipt, scopeId: owner.scopeId, resourceScopeId: owner.scopeId },
+                        }));
+                      }}>夹具登记原生会话</button>
+                      <button onClick={async () => {
+                        const { instance } = await fetch('/fixture/archive-employee', { method: 'PATCH' }).then((response) => response.json());
+                        port.management.onEmployeeChanged(instance);
+                      }}>夹具归档新员工</button>
+                    </>}
                     <label>消息<input /></label>
                   </>;
                 }
@@ -174,18 +235,20 @@ suite('4.0 archive while viewing a session', () => {
       await context.addCookies([
         { name: 'allrice_session', value: sessionToken, url: f.origin },
       ]);
-      if (receiptFirst)
+      if (receiptFirst || directorySync)
         await context.addInitScript(
-          ({ key, employeeInstanceId }) => {
+          ({ key, employeeIds }) => {
             if (location.pathname === '/chatflow/4.0/document')
               localStorage.setItem(
                 key,
-                JSON.stringify({ [employeeInstanceId]: true }),
+                JSON.stringify(
+                  Object.fromEntries(employeeIds.map((id) => [id, true])),
+                ),
               );
           },
           {
             key: `allrice.employee-tree.v1:${organizationId}:${employee.workspaceId}:${personId}`,
-            employeeInstanceId: employee.employeeInstanceId,
+            employeeIds: [employee.employeeInstanceId, newEmployee.id],
           },
         );
       try {
@@ -195,6 +258,7 @@ suite('4.0 archive while viewing a session', () => {
           (socket) => {
             const threadId = new URL(socket.url()).searchParams.get('threadId');
             const scopeId = randomUUID();
+            sockets.push(threadId);
             let streamId: string;
             const send = (value: object) =>
               socket.send(JSON.stringify({ streamId, ...value }));
@@ -321,11 +385,22 @@ suite('4.0 archive while viewing a session', () => {
             finalLoginRequested.resolve();
             await allowFinalLogin.promise;
           }
-          return route.fulfill({ json: { user: { id: personId } } });
+          return route.fulfill({
+            json: {
+              context: { actor: { id: personId }, sessionId: currentLogin },
+            },
+          });
         });
         await page.route('**/api/v1/sessions?**', async (route) => {
           if (route.request().method() === 'POST') {
             employeeEntryRequests.push(route.request().postDataJSON());
+            if (directorySync) {
+              const selection = route.request().postDataJSON().selection;
+              expect(selection.employeeInstanceId).toBe(newEmployee.id);
+              return route.fulfill({
+                json: { ...selection, threadId: firstNewSession.id },
+              });
+            }
             if (replacement === 'new' || historyNew) created = true;
             return route.fulfill({ json: { ...employee, threadId: next } });
           }
@@ -333,7 +408,16 @@ suite('4.0 archive while viewing a session', () => {
           expect(query.get('entry')).toBe('4.0');
           expect(query.get('archived')).toBe('only');
           return route.fulfill({
-            json: { sessions: archived ? [archive] : [], nextCursor: null },
+            json: {
+              sessions: directorySync
+                ? newSession.archivedAt
+                  ? [newSession]
+                  : []
+                : archived
+                  ? [archive]
+                  : [],
+              nextCursor: null,
+            },
           });
         });
         await page.route('**/api/v1/employee-instances?**', (route) =>
@@ -366,44 +450,125 @@ suite('4.0 archive while viewing a session', () => {
           await allowPatchReply.promise;
           await route.fulfill({ json: { session: archive } });
         });
+        const readDirectory = () => ({
+          ...employee,
+          organizationId,
+          viewerId: personId,
+          employees: [
+            {
+              id: employee.employeeInstanceId,
+              isDefault: false,
+              currentVersion: {
+                id: employeeVersionId,
+                manifest: { name: '文案助手' },
+              },
+            },
+            ...(employeeCreated && !newEmployee.archivedAt
+              ? [
+                  {
+                    id: newEmployee.assignmentId,
+                    instanceId: newEmployee.id,
+                    isDefault: false,
+                    currentVersion: {
+                      id: employeeVersionId,
+                      manifest: { name: newEmployee.profile.name },
+                    },
+                  },
+                ]
+              : []),
+            ...colleagues.map((row) => ({
+              id: row.employeeInstanceId,
+              isDefault: false,
+              currentVersion: {
+                id: employeeVersionId,
+                manifest: { name: row.name },
+              },
+            })),
+          ],
+          sessions: [
+            ...colleagues.map((row) => ({
+              ...session(row.threadId, row.name + '的对话'),
+              employeeInstanceId: row.employeeInstanceId,
+              employeeAssignmentId: row.employeeInstanceId,
+            })),
+            ...(!archived ? [original] : []),
+            ...(remaining || created ? [successor] : []),
+            ...(employeeCreated && !newEmployee.archivedAt
+              ? [firstNewSession]
+              : []),
+            ...(sessionCreated &&
+            !newSession.archivedAt &&
+            !newEmployee.archivedAt
+              ? [newSession]
+              : []),
+          ],
+        });
+        if (directorySync) {
+          await page.route('**/api/v1/workspace?**', async (route) => {
+            const headers = route.request().headers();
+            expect(headers['x-allrice-expected-viewer-id']).toBe(personId);
+            expect(headers['x-allrice-expected-session-id']).toBe(
+              loginSessionId,
+            );
+            const query = new URL(route.request().url()).searchParams;
+            const id = query.get('employeeInstanceId')!;
+            expect(query.get('entry')).toBe('4.0');
+            directoryRequests.push(id);
+            if (currentLogin !== loginSessionId)
+              return route.fulfill({ status: 401 });
+            const directory = readDirectory();
+            if (holdOriginalRead && id === employee.employeeInstanceId) {
+              holdOriginalRead = false;
+              originalReadStarted.resolve();
+              await releaseOriginalRead.promise;
+              // A later invalidation may already have cancelled this request.
+              await route.fulfill({ json: directory }).catch(() => {});
+              return;
+            }
+            await route.fulfill({ json: directory });
+          });
+          await page.route('**/api/v1/employee-instances', (route) => {
+            expect(route.request().method()).toBe('POST');
+            expect(route.request().postDataJSON().profile.name).toBe(
+              newEmployee.profile.name,
+            );
+            employeeCreated = true;
+            return route.fulfill({ json: { instance: newEmployee } });
+          });
+          await page.route('**/fixture/new-native-thread', (route) => {
+            sessionCreated = true;
+            return route.fulfill({
+              json: { thread: newSession, nativeSessionId: randomUUID() },
+            });
+          });
+          await page.route('**/fixture/archive-employee', (route) => {
+            newEmployee.archivedAt = stamp;
+            return route.fulfill({ json: { instance: newEmployee } });
+          });
+          await page.route(
+            '**/api/v1/sessions/' + newSession.id + '?**',
+            (route) => {
+              const change = route.request().postDataJSON() as {
+                title?: string;
+                archived?: boolean;
+              };
+              if (change.title)
+                newSession = { ...newSession, title: change.title };
+              if (change.archived !== undefined)
+                newSession = {
+                  ...newSession,
+                  archivedAt: change.archived ? stamp : null,
+                };
+              return route.fulfill({ json: { session: newSession } });
+            },
+          );
+        }
         await page.route('**/chatflow/4.0/document?**', (route) => {
           const query = new URL(route.request().url()).searchParams;
           const scopeId = query.get('scopeId')!;
           const threadId = query.get('threadId')!;
           const employeeInstanceId = query.get('employeeInstanceId')!;
           documents.push(threadId);
-          const directory = {
-            ...employee,
-            organizationId,
-            viewerId: personId,
-            employees: [
-              {
-                id: employee.employeeInstanceId,
-                isDefault: false,
-                currentVersion: {
-                  id: employeeVersionId,
-                  manifest: { name: '文案助手' },
-                },
-              },
-              ...colleagues.map((row) => ({
-                id: row.employeeInstanceId,
-                isDefault: false,
-                currentVersion: {
-                  id: employeeVersionId,
-                  manifest: { name: row.name },
-                },
-              })),
-            ],
-            sessions: [
-              ...colleagues.map((row) => ({
-                ...session(row.threadId, row.name + '的对话'),
-                employeeInstanceId: row.employeeInstanceId,
-                employeeAssignmentId: row.employeeInstanceId,
-              })),
-              ...(!archived ? [original] : []),
-              ...(remaining || created ? [successor] : []),
-            ],
-          };
           return route.fulfill({
             contentType: 'text/html',
             body: `<!doctype html><meta charset="utf-8">
@@ -411,10 +576,11 @@ suite('4.0 archive while viewing a session', () => {
               <link rel="stylesheet" href="/archive.css">
               <div id="app" data-native-session-id="root-${threadId}"
                 data-scope-id="${scopeId}" data-thread-id="${threadId}"
+                ${directorySync ? 'data-login-session-id="' + loginSessionId + '"' : ''}
                 data-organization-id="${organizationId}" data-viewer-id="${personId}"
                 data-workspace-id="${employee.workspaceId}"
                 data-employee-instance-id="${employeeInstanceId}"></div>
-              <script id="allrice-employee-directory" type="application/json">${JSON.stringify(directory)}</script>
+              <script id="allrice-employee-directory" type="application/json">${JSON.stringify(readDirectory())}</script>
               <script src="/archive.js"></script>`,
           });
         });
@@ -459,6 +625,133 @@ suite('4.0 archive while viewing a session', () => {
         };
         for (const colleague of colleagues)
           await switchEmployee(colleague.name, colleague.employeeInstanceId);
+        if (directorySync) {
+          const originalId = employee.employeeInstanceId;
+          const reviewer = colleagues[0]!;
+          const originalFrame = page
+            .frames()
+            .find(
+              (entry) =>
+                entry !== page.mainFrame() &&
+                new URL(entry.url()).searchParams.get('employeeInstanceId') ===
+                  originalId,
+            )!;
+          const originalApp = originalFrame.locator('#app');
+          const originalScope = await originalApp.getAttribute('data-scope-id');
+          const originalEditor = originalFrame.getByRole('textbox', {
+            name: '消息',
+          });
+          const newEmployeeName = newEmployee.profile.name;
+          await frame.getByRole('button', { name: '创建员工' }).click();
+          const create = frame.getByRole('dialog', { name: '创建 AI 员工' });
+          await create
+            .getByRole('textbox', { name: '员工名字' })
+            .fill(newEmployeeName);
+          await create.locator('button[type=submit]').click();
+          await frame
+            .locator('#app[data-employee-instance-id="' + newEmployee.id + '"]')
+            .waitFor();
+          const originalEmployee = originalFrame.getByText(newEmployeeName, {
+            exact: true,
+          });
+          await originalEmployee.waitFor({ state: 'attached' });
+
+          const rowSelector = '[data-row-key="session:' + newSession.id + '"]';
+          const newRow = frame.locator(rowSelector);
+          const originalRow = originalFrame.locator(rowSelector);
+          const menu = async () => {
+            await newRow.hover();
+            await newRow.locator('button[aria-label]').last().click();
+          };
+          await frame.getByRole('button', { name: '夹具登记原生会话' }).click();
+          await originalRow
+            .getByText('待改名会话', { exact: true })
+            .waitFor({ state: 'attached' });
+          await menu();
+          await frame.getByText('重命名', { exact: true }).click();
+          const rename = frame.getByRole('dialog', { name: '重命名会话' });
+          await rename
+            .getByRole('textbox', { name: '会话名称' })
+            .fill('新的会话标题');
+          await rename.getByRole('button', { name: '保存' }).click();
+          const newTitle = originalRow.getByText('新的会话标题', {
+            exact: true,
+          });
+          await newTitle.waitFor({ state: 'attached' });
+          await menu();
+          await frame.getByText('归档会话', { exact: true }).click();
+          await originalRow.waitFor({ state: 'detached' });
+          await frame
+            .getByRole('button', { name: '撤销', exact: true })
+            .click();
+          await newTitle.waitFor({ state: 'attached' });
+
+          const readsBeforeSpoof = directoryRequests.length;
+          await frame.locator('#app').evaluate(
+            async (element, { scopeId, changed, refresh }) => {
+              // B cannot impersonate A and a synthetic event cannot impersonate the shell.
+              parent.postMessage({ type: changed, scopeId }, location.origin);
+              window.dispatchEvent(
+                new MessageEvent('message', {
+                  data: {
+                    type: refresh,
+                    scopeId: (element as HTMLElement).dataset.scopeId,
+                    revision: 0,
+                  },
+                  source: parent,
+                  origin: location.origin,
+                }),
+              );
+              for (let i = 0; i < 2; i++)
+                await new Promise(requestAnimationFrame);
+            },
+            {
+              scopeId: originalScope,
+              changed: pageDirectoryChanged,
+              refresh: pageDirectoryRefresh,
+            },
+          );
+          expect(directoryRequests).toHaveLength(readsBeforeSpoof);
+
+          holdOriginalRead = true;
+          await switchEmployee('文案助手', originalId);
+          await originalReadStarted.promise;
+          await originalEditor.fill('保留输入');
+          expect(await originalApp.getAttribute('data-scope-id')).toBe(
+            originalScope,
+          );
+          expect(await page.locator('iframe').count()).toBe(3);
+          expect(documents).toEqual([...initialDocuments, firstNewSession.id]);
+          expect(sockets).toEqual(documents);
+          expect(closedThreads).toEqual([]);
+
+          await switchEmployee(reviewer.name, reviewer.employeeInstanceId);
+          await frame.getByRole('button', { name: '夹具归档新员工' }).click();
+          await originalEmployee.waitFor({ state: 'detached' });
+          releaseOriginalRead.resolve();
+          await switchEmployee('文案助手', originalId);
+          expect(await originalEditor.inputValue()).toBe('保留输入');
+          expect(await originalEmployee.count()).toBe(0);
+          expect(await originalRow.count()).toBe(0);
+          expect(await originalApp.getAttribute('data-scope-id')).toBe(
+            originalScope,
+          );
+          expect(documents).toEqual([...initialDocuments, firstNewSession.id]);
+          expect(sockets).toEqual(documents);
+          expect(closedThreads).toEqual([]);
+          expect(browserErrors).toEqual([]);
+          expect(
+            await page
+              .locator('html')
+              .getAttribute('data-fixture-workbench-failed'),
+          ).toBeNull();
+
+          currentLogin = randomUUID();
+          await switchEmployee(reviewer.name, reviewer.employeeInstanceId);
+          await page.waitForURL(f.origin + '/chatflow/4.0');
+          expect(await page.locator('iframe').count()).toBe(0);
+          return;
+        }
         if (colleagues.length) {
           await switchEmployee('文案助手', employee.employeeInstanceId);
           expect(await page.locator('iframe').count()).toBe(3);
@@ -719,6 +1012,7 @@ suite('4.0 archive while viewing a session', () => {
           .locator('#app')
           .evaluate(() => Reflect.get(window, 'finishFixtureClose')());
       } finally {
+        releaseOriginalRead.resolve();
         allowPatchReply.resolve();
         allowFinalLogin.resolve();
         await context.close();

@@ -17,6 +17,9 @@ import {
 import {
   pageClosing,
   pageCompletion,
+  pageDirectoryChanged,
+  pageDirectoryLoginChanged,
+  pageDirectoryRefresh,
   pageDocumentReady,
   pageEditorMounted,
   pageMuxAttach,
@@ -907,6 +910,7 @@ function EmployeeNativePane({
           throw Error('Invalid archived session receipt');
         unconfirmedArchives.delete(archivedThread);
         owner?.recordArchivedThread(archivedThread);
+        owner?.directoryChanged();
         return response;
       }
       return writeArchive()
@@ -1018,6 +1022,11 @@ function EmployeeNativePane({
         scopeId,
       );
       if (!data) return;
+      if (owner?.ready() && !detached && !navigationClosed && !remoteRevoked) {
+        if (data.type === pageDirectoryChanged) owner.directoryChanged();
+        if (data.type === pageDirectoryLoginChanged)
+          void owner.confirmLogin().catch(() => {});
+      }
       if (
         data.type === pageMuxAttach &&
         event.ports.length === 1 &&
@@ -1543,6 +1552,19 @@ function EmployeeNativePane({
     });
     const unregister = owner?.register({
       element: () => frame.current,
+      refreshDirectory(revision) {
+        if (
+          scopeId &&
+          !detached &&
+          !navigating &&
+          !navigationClosed &&
+          !remoteRevoked
+        )
+          frame.current?.contentWindow?.postMessage(
+            { type: pageDirectoryRefresh, scopeId, revision },
+            location.origin,
+          );
+      },
       select: requestNavigation,
       restore,
       async retire() {

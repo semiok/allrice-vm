@@ -5,6 +5,10 @@ import type {
 
 export const pageClosing = 'allrice:d-entry:close';
 export const pageCompletion = 'allrice:d-entry:completion';
+export const pageDirectoryChanged = 'allrice:d-entry:directory-changed';
+export const pageDirectoryRefresh = 'allrice:d-entry:directory-refresh';
+export const pageDirectoryLoginChanged =
+  'allrice:d-entry:directory-login-changed';
 export const pageEmployeeArchived = 'allrice:d-entry:employee-archived';
 export const pageNavigate = 'allrice:d-entry:navigate';
 export const pageRevoked = 'allrice:d-entry:revoked';
