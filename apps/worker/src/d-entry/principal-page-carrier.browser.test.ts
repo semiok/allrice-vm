@@ -441,6 +441,8 @@ it
     );
     let appearance = 'light';
     const appearanceWrites: string[] = [];
+    let launchedEmployee:
+      Awaited<ReturnType<typeof f.registerOtherEmployee>> | undefined;
     const catalogStamp = '2026-01-01T00:00:00.000Z';
     const outerDirectory = () => {
       const people = [
@@ -456,11 +458,20 @@ it
           ? [{ ...f.identity, threadId: automationCreatedThread }]
           : []),
       ];
+      const roster =
+        launchedEmployee &&
+        !people.some(
+          (item) =>
+            item.employeeInstanceId ===
+            launchedEmployee!.identity.employeeInstanceId,
+        )
+          ? [...people, launchedEmployee.identity]
+          : people;
       return {
         organizationId: f.identity.organizationId,
         workspaceId: f.identity.workspaceId,
         viewerId: f.identity.personId,
-        employees: people.map((item) => {
+        employees: roster.map((item) => {
           const id = item.employeeInstanceId;
           const version = {
             id: item.employeeVersionId,
@@ -716,6 +727,7 @@ it
           stdin: {
             contents: `import { createRoot } from 'react-dom/client';
               import { EmployeeNativePage } from './app/chatflow/4.0/employee-native-page';
+              ${outerSidebar ? "import { setAppearance } from './lib/theme/appearance'; import './app/dsh-upstream/design-platform.css'; import './app/dsh-upstream/base.css'; import '@allrice/ui/tokens.css'; import './app/styles/base.css'; window.setFixtureAppearance = setAppearance;" : ''}
               createRoot(document.getElementById('root')).render(
                 <EmployeeNativePage prepare query={location.search.slice(1)}
                   warmIdentity={JSON.parse(document.getElementById('warm-identity')?.textContent ?? 'null') ?? undefined}
@@ -1433,6 +1445,76 @@ it
             )
               return response.writeHead(403).end();
             return await copy(Response.json(outerDirectory()));
+          }
+          if (
+            outerSidebar &&
+            url.pathname === '/api/v1/employee-instances' &&
+            request.method === 'POST'
+          ) {
+            const chunks: Buffer[] = [];
+            for await (const chunk of request) chunks.push(chunk);
+            const body = JSON.parse(Buffer.concat(chunks).toString());
+            launchedEmployee = await f.registerOtherEmployee();
+            const id = launchedEmployee.identity.employeeInstanceId;
+            const source = {
+              kind: 'tenant_version',
+              employeeVersionId: launchedEmployee.identity.employeeVersionId,
+            };
+            employeeNames.set(id, body.profile.name);
+            return await copy(
+              Response.json(
+                {
+                  instance: {
+                    id,
+                    assignmentId: id,
+                    organizationId: f.identity.organizationId,
+                    workspaceId: f.identity.workspaceId,
+                    ownerId: f.identity.personId,
+                    kind: 'custom',
+                    revision: 1,
+                    profile: body.profile,
+                    source,
+                    creationSource: source,
+                    createdAt: catalogStamp,
+                    updatedAt: catalogStamp,
+                    archivedAt: null,
+                  },
+                },
+                { status: 201 },
+              ),
+            );
+          }
+          if (outerSidebar && url.pathname === '/api/v1/sessions') {
+            if (request.method === 'GET')
+              return await copy(
+                Response.json({
+                  sessions:
+                    url.searchParams.get('archived') === 'only'
+                      ? []
+                      : outerDirectory().sessions,
+                  nextCursor: null,
+                }),
+              );
+            if (launchedEmployee && request.method === 'POST') {
+              const chunks: Buffer[] = [];
+              for await (const chunk of request) chunks.push(chunk);
+              const { selection } = JSON.parse(
+                Buffer.concat(chunks).toString(),
+              );
+              if (
+                selection.employeeInstanceId ===
+                launchedEmployee.identity.employeeInstanceId
+              ) {
+                employees.push(launchedEmployee);
+                return await copy(
+                  Response.json({
+                    workspaceId: selection.workspaceId,
+                    employeeInstanceId: selection.employeeInstanceId,
+                    threadId: launchedEmployee.identity.threadId,
+                  }),
+                );
+              }
+            }
           }
           if (outerSidebar && url.pathname === '/api/v1/me/preferences') {
             if (request.method === 'PATCH') {
@@ -3500,6 +3582,113 @@ it
         await page.keyboard.press('Escape');
         await dialog.waitFor({ state: 'hidden' });
         expect(appearanceWrites).toEqual([]);
+        const setFixtureAppearance = (value: 'light' | 'dark' | 'system') =>
+          page.evaluate((value) => {
+            const parent = window as Window & {
+              setFixtureAppearance(value: string): void;
+            };
+            parent.setFixtureAppearance(value);
+          }, value);
+        const theme = async (value: 'light' | 'dark') => {
+          await expect
+            .poll(() => page.locator('html').getAttribute('data-theme'))
+            .toBe(value);
+          await expect
+            .poll(
+              async () =>
+                (await workbench
+                  .locator('body')
+                  .getAttribute('data-ds-dark-theme')) !== null,
+            )
+            .toBe(value === 'dark');
+        };
+        await launcher.click();
+        await dialog.getByRole('button', { name: '深色', exact: true }).click();
+        await theme('dark');
+        await expect.poll(() => appearanceWrites).toEqual(['dark']);
+        await page.keyboard.press('Escape');
+        await dialog.waitFor({ state: 'hidden' });
+        await setFixtureAppearance('light');
+        await theme('light');
+        expect(appearanceWrites).toEqual(['dark']);
+        await setFixtureAppearance('system');
+        await page.emulateMedia({ colorScheme: 'dark' });
+        await expect
+          .poll(
+            async () =>
+              (await workbench
+                .locator('body')
+                .getAttribute('data-ds-dark-theme')) !== null,
+          )
+          .toBe(true);
+        expect(await page.locator('html').getAttribute('data-appearance')).toBe(
+          'system',
+        );
+        expect(appearanceWrites).toEqual(['dark']);
+        await page.emulateMedia({ colorScheme: 'light' });
+        const shots =
+          process.env.ALLRICE_RUN_OUTER_SIDEBAR_SHOTS === '1'
+            ? await mkdtemp(join(tmpdir(), 'allrice-outer-sidebar-shots-'))
+            : undefined;
+        if (shots) console.info('OUTER_SIDEBAR_SHOTS', shots);
+        for (const width of [1440, 390]) {
+          await page.setViewportSize({
+            width,
+            height: width === 1440 ? 900 : 844,
+          });
+          const toggle = page.getByRole('button', { name: '展开侧边栏' });
+          for (const value of ['light', 'dark'] as const) {
+            await setFixtureAppearance(value);
+            await theme(value);
+            if (width === 390) {
+              await toggle.click();
+              const drawer = page.getByRole('dialog', { name: '任务与历史' });
+              await drawer.waitFor();
+              await page.keyboard.press('Shift+Tab');
+              expect(
+                await drawer.evaluate((node) =>
+                  node.contains(document.activeElement),
+                ),
+              ).toBe(true);
+              expect(
+                await workbench.locator('html').getAttribute('inert'),
+              ).not.toBeNull();
+            }
+            expect((await launcher.boundingBox())?.x).toBe(
+              (await automationButton.boundingBox())?.x,
+            );
+            if (shots)
+              await page.screenshot({
+                path: join(shots, width + '-' + value + '-sidebar.png'),
+                animations: 'disabled',
+              });
+            await launcher.click();
+            await dialog.waitFor();
+            if (shots)
+              await page.screenshot({
+                path: join(shots, width + '-' + value + '-settings.png'),
+                animations: 'disabled',
+              });
+            await page.keyboard.press('Escape');
+            await dialog.waitFor({ state: 'hidden' });
+            const refocus = width === 390 ? toggle : launcher;
+            await expect
+              .poll(() =>
+                refocus.evaluate((node) => node === document.activeElement),
+              )
+              .toBe(true);
+            if (width === 390) {
+              await toggle.click();
+              await page.keyboard.press('Escape');
+              await expect
+                .poll(() =>
+                  toggle.evaluate((node) => node === document.activeElement),
+                )
+                .toBe(true);
+            }
+          }
+        }
+        await page.setViewportSize({ width: 1440, height: 900 });
       }
 
       await open(c);
@@ -3526,6 +3715,53 @@ it
       expect((await borrow(thirdScope, third!.identity)).status).toBe(404);
       expect(await scope()).toBe(fourthScope);
       expect(await editor.isEditable()).toBe(true);
+
+      if (outerSidebar) {
+        await page
+          .getByRole('button', { name: '创建员工', exact: true })
+          .click();
+        const create = page.getByRole('dialog', { name: '创建 AI 员工' });
+        await create
+          .getByPlaceholder('例如：文案专家、财务专员')
+          .fill('运营专员');
+        const seen = deferred<void>();
+        const allowDocument = deferred<void>();
+        await page.route(
+          (url) =>
+            url.pathname === '/chatflow/4.0/document' &&
+            url.searchParams.get('employeeInstanceId') ===
+              launchedEmployee?.identity.employeeInstanceId,
+          async (route) => {
+            seen.resolve();
+            await allowDocument.promise;
+            await route.continue();
+          },
+          { times: 1 },
+        );
+        try {
+          await create.getByRole('button', { name: '确认创建' }).click();
+          await Promise.race([
+            seen.promise,
+            delay(8_000).then(() => {
+              throw Error('No document for created employee');
+            }),
+          ]);
+          await pending.waitFor();
+          expect(await page.locator('iframe:visible').count()).toBe(0);
+        } finally {
+          allowDocument.resolve();
+        }
+        await pending.waitFor({ state: 'hidden' });
+        await workbench.locator('[data-allrice-hero-brand]').waitFor();
+        const created = page.locator(
+          '[data-row-key="workspace:' +
+            launchedEmployee!.identity.employeeInstanceId +
+            '"]',
+        );
+        await created.waitFor();
+        await open(d);
+        await created.waitFor();
+      }
 
       await context.addCookies([
         { name: 'allrice_session', value: otherToken, url: f.origin },
