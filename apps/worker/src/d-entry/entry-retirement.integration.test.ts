@@ -7,8 +7,10 @@ import { deferred } from '../../../../packages/d-entry-principal/test/host-fixtu
 import { harness } from '../../../../packages/person-vm/src/test-support.ts';
 import { PostgresPersonVmStore } from '@allrice/person-vm';
 import {
+  closePage,
   closes,
   fixture,
+  messages,
   open,
   send,
 } from './principal-page-carrier.fixture.js';
@@ -96,10 +98,47 @@ suite('Worker page disconnect with PostgreSQL admission', () => {
         await db.unsafe(
           'drop trigger fixture_refuse_entry_release on person_vm_admission_permits',
         );
-        await boundary.recoverJoinedPermits(
-          personId,
-          AbortSignal.timeout(5000),
-        );
+        await expect
+          .poll(
+            async () => {
+              const peer = f.connect();
+              await once(peer, 'open');
+              const disconnected = once(peer, 'close');
+              const receive = messages(peer);
+              send(peer, {
+                type: 'open',
+                streamId: 'life',
+                endpoint: '$d-entry/page',
+                payload: {
+                  args: {
+                    reuseEmployee: true,
+                    reconnect: {
+                      scopeId: life.scopeId,
+                      sessionId: f.context.sessionId,
+                      identity: f.identity,
+                      bindingRef: f.owner.bindingRef,
+                    },
+                  },
+                },
+              });
+              try {
+                const frame = await receive();
+                if (frame.value?.type !== 'opened') return false;
+                expect(await read()).not.toContainEqual(originals[0]);
+                closePage(peer);
+                expect(await receive()).toMatchObject({
+                  value: { type: 'closed' },
+                });
+                await receive();
+                return true;
+              } finally {
+                peer.terminate();
+                await disconnected;
+              }
+            },
+            { timeout: 5000 },
+          )
+          .toBe(true);
       }
       expect(await read()).toEqual([]);
     },

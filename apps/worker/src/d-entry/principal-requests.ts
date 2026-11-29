@@ -536,7 +536,7 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
       await runDEntryAdmittedActivity(
         {
           ports: data.admission,
-          signal: AbortSignal.any([current.signal, stop]),
+          signal: current.signal,
           mapSettledFailure: pageAuthorityFailure,
           onRetired() {
             admissionSettled = true;

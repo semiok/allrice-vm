@@ -1879,6 +1879,10 @@ function observeFetches() {
           calls++;
           return transport.fetch(...request);
         },
+        readUnaryReply: (...request) => {
+          if (request[0] === 'session/list') calls++;
+          return transport.readUnaryReply(...request);
+        },
       };
     },
   );

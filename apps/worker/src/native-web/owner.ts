@@ -512,8 +512,9 @@ export async function openNativeWebOwner(input: {
           readSettled?.();
           throw error;
         }
-        const result = await root.remote.session.list({}, current);
-        readSettled?.();
+        const result = readSettled
+          ? await readOwnedSessions(readSettled)
+          : await root.remote.session.list({}, current);
         await assertCurrent(current);
         current.throwIfAborted();
         return result;
@@ -622,6 +623,28 @@ export async function openNativeWebOwner(input: {
   function replyValue(result: Awaited<ReturnType<typeof readUnaryReply>>) {
     if (result.ok) return result.value;
     throw new PersonVmError('PROVIDER_FAILED');
+  }
+  async function readOwnedSessions(readSettled: () => void) {
+    // After dispatch, the read belongs to the native owner. Losing a browser
+    // must not discard the answer that proves it joined. Only the exact wire
+    // reply, including a native application error, supplies that proof.
+    const method = TYPERT_REMOTE.methods['session/list'];
+    const args = method
+      .input({ strict: true })
+      .create()
+      .parse({ _request: {} });
+    const result = await readUnaryReply(
+      'session/list',
+      args,
+      AbortSignal.any([
+        signal,
+        AbortSignal.timeout(input.launch.auth.timeoutMs),
+      ]),
+    );
+    readSettled();
+    return result.ok
+      ? { ok: true as const, value: method.result.create().parse(result.value) }
+      : result;
   }
   // The same exported object is used by startup proof and admitted page reads.
   // It is replaced with the actual native owner at every new VM epoch.

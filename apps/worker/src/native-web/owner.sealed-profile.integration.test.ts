@@ -96,6 +96,13 @@ it(
     expect(f.owner.controlReady()).toBe(true);
     expect((await f.owner.readSessions(active)).ok).toBe(true);
     const revoked = Error('fixture revoked catalogue caller');
+    const caller = new AbortController();
+    const readSettled = vi.fn(() => caller.abort(revoked));
+    await expect(
+      f.owner.readSessionsFor(f.context, caller.signal, readSettled),
+    ).rejects.toBe(revoked);
+    expect(readSettled).toHaveBeenCalledOnce();
+    expect(f.owner.controlReady()).toBe(true);
     await expect(
       f.owner.readScheduleCatalog(async () => {
         throw revoked;

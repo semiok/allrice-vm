@@ -3,6 +3,7 @@ import { DataAccessError } from './data.ts';
 import { EmployeeInstanceError } from './employees/employee-instances.ts';
 import { IdentityError } from './identity.ts';
 import {
+  EntryPermitReleasePending,
   NativeWebGuestLaunchUnacknowledged,
   PersonVmError,
   type PersonVmAdmissionBoundary,
@@ -147,7 +148,8 @@ export async function runDEntryAdmittedActivity<T>(
     queued?: Acquire<void>;
     /** Receives authority read denials before acquire, or business rejections after join. */
     mapSettledFailure?: (error: unknown) => unknown;
-    /** Reports joined activity and permit even if the request itself failed. */
+    /** Reports joined local activity, including when exact PG release is queued.
+     * The returned outcome still requires a successful durable release. */
     onRetired?: () => void;
   },
   acquire: Acquire<T>,
@@ -240,6 +242,8 @@ export async function runDEntryAdmittedActivity<T>(
       root,
     );
   } catch (error) {
+    if (error instanceof EntryPermitReleasePending)
+      unacknowledgedAdmission = false;
     failed = true;
     failure = error;
   } finally {
@@ -252,7 +256,11 @@ export async function runDEntryAdmittedActivity<T>(
       }
     }
   }
-  if (!cleanupFailed && activityRetired && !unacknowledgedAdmission)
+  if (
+    (!cleanupFailed || cleanupFailure instanceof EntryPermitReleasePending) &&
+    activityRetired &&
+    !unacknowledgedAdmission
+  )
     input.onRetired?.();
   if (cleanupFailed) {
     if (failed || outcome?.ok === false) {

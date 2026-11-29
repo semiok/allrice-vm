@@ -10,6 +10,7 @@ import {
   type PersonVmView,
 } from './contract.ts';
 import {
+  EntryPermitReleasePending,
   NativeWebGuestLaunchUnacknowledged,
   NATIVE_ROSTER_PREPARATION_OPERATION,
   type PersonVmAdmissionBoundary,
@@ -607,11 +608,15 @@ export class PersonVmAdmissionHost
     await authorize(binding, signal);
     if (!['gateway', 'entry'].includes(input.participant) || !input.operationId)
       throw new PersonVmError('AUTHORIZATION_DENIED');
-    if (input.operationId === NATIVE_ROSTER_PREPARATION_OPERATION)
-      throw new PersonVmError('AUTHORIZATION_DENIED');
     if (input.participant !== 'entry')
       return this.admitBound(binding, input, signal, authorize);
-    await this.recoverJoinedPermits(binding.personId, signal, true);
+    if (input.operationId === NATIVE_ROSTER_PREPARATION_OPERATION)
+      throw new PersonVmError('AUTHORIZATION_DENIED');
+    try {
+      await this.recoverJoinedPermits(binding.personId, signal, true);
+    } catch (error) {
+      throw new EntryPermitReleasePending(error);
+    }
     return this.admitBound(
       binding,
       input,
@@ -837,8 +842,11 @@ export class PersonVmAdmissionHost
         preparingRoster,
       );
     } catch (error) {
-      if (inserting && retainUnknown) retainUnknown(permitId, owner);
-      else if (!retainUnknown) this.unacknowledged.add(owner);
+      if (inserting && retainUnknown) {
+        retainUnknown(permitId, owner);
+        if (!preparingRoster && input.participant === 'entry')
+          throw new EntryPermitReleasePending(error);
+      } else if (!retainUnknown) this.unacknowledged.add(owner);
       throw error;
     }
     const { disposition, source, freeze } = issued;
@@ -1067,14 +1075,16 @@ export class PersonVmAdmissionHost
         await this.releasePermit(permit, owned, new AbortController().signal);
         report('released');
       } catch (error) {
-        if (entry)
+        report('release_failed');
+        if (entry) {
           this.retainJoinedPermitRelease(
             permit.binding.personId,
             permit.permitId,
             'entry',
             owned.owner,
           );
-        report('release_failed');
+          throw new EntryPermitReleasePending(error);
+        }
         throw error;
       }
     })());
