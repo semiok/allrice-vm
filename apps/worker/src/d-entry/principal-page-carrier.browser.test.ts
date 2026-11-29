@@ -3938,6 +3938,7 @@ it
         );
         const currentThread = new URL(page.url()).searchParams.get('threadId')!;
         expect(await app.getAttribute('data-scope-id')).toBe(originalScope);
+        await page.getByRole('button', { name: '展开其余 1 个会话' }).click();
         await frame.evaluate(
           (element, { type, threadId }) => {
             const iframe = element as HTMLIFrameElement;
