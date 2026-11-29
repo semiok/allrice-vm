@@ -1884,7 +1884,7 @@ it('refreshes the generation after local recovery of a running row with a durabl
       instanceId: vm.instanceId,
       leaseEpoch: vm.leaseEpoch,
     },
-    active,
+    expect.any(AbortSignal),
     false,
   );
   expect(plan).toMatchObject({
