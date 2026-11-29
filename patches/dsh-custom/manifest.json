@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "target": "@deepseek-ai/dsh-client-ui-layout@0.2.1-rc.2",
+  "path": "patches/dsh-custom/layout-no-sidebar.patch",
+  "sha256": "68d03592332e6628c009a92da00570c03dbb217e28894fc7ec5f51f545779317",
+  "files": {
+    "package.json": "02fa6537f627306046bea272131e681034f8fdc8be66b0fd4bb84088a1980412",
+    "lib/index.js": "c62669c2bcf72075724aa3d4c90bb6064f8b5952322c7950640cc8ca95389859",
+    "lib/client.js": "d28a14352de5315dd3ebaeed2071bedba97806ec799dabd35f7b38f96f1f8481"
+  }
+}
