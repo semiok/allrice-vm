@@ -128,9 +128,12 @@ jobs:
         env:
           ALLRICE_RUN_DB_INTEGRATION: 1
           ALLRICE_RUN_BROWSER_INTEGRATION: 1
+          ALLRICE_RUN_NEXT_UPLOAD_INTEGRATION: 1
           ALLRICE_WORKBENCH_BROWSER_TEST: 1
           ALLRICE_TEST_DATABASE_URL: postgres://allrice:allrice@127.0.0.1:54329/allrice
-        run: node scripts/ci-integration-tests.mjs run browser+db -- --maxWorkers=1
+        run: |
+          pnpm --filter @allrice/web... build
+          node scripts/ci-integration-tests.mjs run browser+db -- --maxWorkers=1
       - name: Verify private repository credential write reconciliation
         env:
           ALLRICE_RUN_BROWSER_INTEGRATION: 1
