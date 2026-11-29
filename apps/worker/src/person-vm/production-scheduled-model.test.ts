@@ -155,17 +155,19 @@ it('carries both independently provable origins when native adopts a schedule an
       data: { source: { kind: 'runtime-context' } },
     },
   ];
-  const prove = (events: unknown[]) =>
+  const prove = (events: unknown[], purpose = 'assistant') =>
     readPromptOrigins(
       events,
       3,
       1,
-      'assistant',
+      purpose,
       () => null,
       0,
       () => prompt,
     );
   expect(prove(input)).toMatchObject({ prompts: [prompt], scheduled: [proof] });
+  expect(prove(input, 'compaction')).toMatchObject({ scheduled: [proof] });
+  expect(prove(input, 'session-title')).toBeNull();
   expect(
     prove([
       ...input.slice(0, 3),

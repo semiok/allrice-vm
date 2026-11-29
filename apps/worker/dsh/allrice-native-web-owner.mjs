@@ -375,8 +375,7 @@ export function readPromptOrigins(
     if (event.type === 'turn/end' || event.type === 'turn/start') return null;
     if (event.type !== 'user/message') continue;
     if (event.data.source?.kind === 'schedule') {
-      const delivery =
-        purpose === 'assistant' && readScheduledMessage(event.data);
+      const delivery = readScheduledMessage(event.data);
       if (!delivery || scheduled.length === 64) return null;
       scheduled.push(delivery);
       continue;

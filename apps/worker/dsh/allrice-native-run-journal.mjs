@@ -236,7 +236,7 @@ export async function readPersistedRunTerminal(
     (scheduledMessageIds !== undefined &&
       (delegated ||
         parentSessionId !== null ||
-        selection.purpose !== 'assistant' ||
+        !['assistant', 'compaction'].includes(selection.purpose) ||
         !Array.isArray(scheduledMessageIds) ||
         scheduledMessageIds.length === 0 ||
         scheduledMessageIds.length > 64 ||

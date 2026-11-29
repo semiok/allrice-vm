@@ -1333,8 +1333,10 @@ export function createProductionNativeModelExecution(
         context: RequestContext,
         scheduled: NonNullable<NativeModelSelection['scheduled']>,
         sessionId: string,
+        kind: NativeModelAttemptKind,
         signal: AbortSignal,
       ) {
+        if (kind === 'session-title') return reject();
         const { profile, readPin, messages } = scheduled;
         const active = AbortSignal.any([signal, profile.revoked]);
         const verify = async (current: AbortSignal) => {
@@ -1349,7 +1351,7 @@ export function createProductionNativeModelExecution(
           context,
           address,
           active,
-          'assistant',
+          kind,
           verify,
         );
         if (
@@ -1379,6 +1381,7 @@ export function createProductionNativeModelExecution(
       async function resolveScheduledCall(
         wanted: Awaited<ReturnType<typeof readSelection>>,
         binding: PersonVmBinding,
+        kind: Exclude<NativeModelAttemptKind, 'session-title'>,
         active: AbortSignal,
       ) {
         const publication = AbortSignal.any([
@@ -1467,7 +1470,7 @@ export function createProductionNativeModelExecution(
           context,
           address,
           current,
-          'assistant',
+          kind,
           verify,
         );
         if (
@@ -1652,6 +1655,7 @@ export function createProductionNativeModelExecution(
                 owned.scope.context,
                 owned.scope.scheduled,
                 call.native.sessionId,
+                call.native.attemptKind ?? 'assistant',
                 active,
               )
             : await resolveSession(
@@ -2102,8 +2106,13 @@ export function createProductionNativeModelExecution(
               };
               break;
             }
-            if (!matched && kind === 'assistant')
-              matched = await resolveScheduledCall(wanted, binding, active);
+            if (!matched && kind !== 'session-title')
+              matched = await resolveScheduledCall(
+                wanted,
+                binding,
+                kind,
+                active,
+              );
             if (!matched) return reject();
             const {
               scope,

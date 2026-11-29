@@ -1519,7 +1519,7 @@ export async function openNativeWebOwner(input: {
               !prompts.success ||
               !scheduled.success ||
               (scheduled.data
-                ? kind !== 'assistant' ||
+                ? kind === 'session-title' ||
                   address.kind !== 'session' ||
                   value.delegated
                 : !prompts.data.length) ||
