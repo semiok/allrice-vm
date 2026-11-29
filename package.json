@@ -63,6 +63,9 @@
     "dsh-ui:sync": "node scripts/dsh-ui.mjs sync",
     "dsh:generate": "node scripts/generate-dsh-distribution.mjs"
   },
+  "dependencies": {
+    "yaml": "2.9.0"
+  },
   "devDependencies": {
     "@eslint/js": "^9.39.1",
     "@types/node": "^22.19.0",
@@ -72,7 +75,6 @@
     "tsx": "^4.21.0",
     "typescript": "^5.9.3",
     "typescript-eslint": "^8.50.0",
-    "vitest": "^4.0.16",
-    "yaml": "2.9.0"
+    "vitest": "^4.0.16"
   }
 }

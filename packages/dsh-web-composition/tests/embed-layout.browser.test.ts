@@ -283,6 +283,19 @@ return fixture;
                     )
                     .first();
                   await panel.waitFor();
+                  await expect
+                    .poll(() => panel.getAttribute('data-sidebar-right-panel'))
+                    .toBe(width === 390 ? 'fullscreen' : 'push');
+                  if (width === 390)
+                    await expect
+                      .poll(async () =>
+                        Math.round((await panel.boundingBox())!.width),
+                      )
+                      .toBe(390);
+                  else
+                    await expect
+                      .poll(async () => (await geometry()).mainWidth)
+                      .toBeLessThan(width - left);
                   for (const [label, title] of [
                     ['交付成果', '交付成果'],
                     ['企业资料', '企业资料'],

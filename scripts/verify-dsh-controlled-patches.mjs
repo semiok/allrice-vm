@@ -177,5 +177,12 @@ if (
   const { version } = JSON.parse(
     await readFile(join(root, 'apps/worker/dsh/upstream.json'), 'utf8'),
   );
-  await readDshControlledPatch(root, version);
+  const { parse } = await import('yaml');
+  const ledger = await verifyDshControlledPatch({
+    root,
+    version,
+    workspace: parse(await readFile(join(root, 'pnpm-workspace.yaml'), 'utf8')),
+    lock: parse(await readFile(join(root, 'pnpm-lock.yaml'), 'utf8')),
+  });
+  assert(ledger, 'approved layout patch manifest is missing');
 }

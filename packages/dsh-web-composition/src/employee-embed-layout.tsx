@@ -5,7 +5,7 @@ import type { PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots';
 
 /** The embedding document sets this attribute on <html> before DSH boots. */
 export function applyEmbedLayout(ctx: Context): boolean {
-  if (!document.documentElement.hasAttribute('data-allrice-embed-no-sidebar'))
+  if (!document.documentElement?.hasAttribute('data-allrice-embed-no-sidebar'))
     return false;
 
   ctx.slots.inject('shell.overlay', () => {
