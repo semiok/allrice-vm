@@ -57,6 +57,8 @@ export type NativeWebSetupFailure = Readonly<{
 export type PersonVmWebStartup = Readonly<
   {
     receipt: PersonVmWebEndpointReceipt;
+    /** Full authoritative roster, independent of slot assignment and lazy launch. */
+    roster?: PersonVmWebRoster;
     dispatchScheduledLaunch?: PersonVmGuestLaunchDispatch;
     selectedEmployee?: PersonVmEmployeeSelection;
     editorThreadId?: string;

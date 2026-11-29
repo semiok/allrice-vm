@@ -21,7 +21,7 @@ import {
   type PersonVmWebRoster,
 } from '@allrice/person-vm';
 import type {
-  AssignedNativeWebCatalog,
+  NativeWebActivityCatalog,
   createAssignedNativeWebStartup,
 } from '../native-web/composition.js';
 import {
@@ -324,8 +324,8 @@ export function createProductionScheduledWake(input: {
 
         const catalogs = await readCatalogs(active);
         function sameOwner(
-          expected: AssignedNativeWebCatalog,
-          current: AssignedNativeWebCatalog | undefined,
+          expected: NativeWebActivityCatalog,
+          current: NativeWebActivityCatalog | undefined,
         ) {
           expected.revoked.throwIfAborted();
           return (

@@ -24,7 +24,7 @@ import {
   readPersonVmDiskPreparationRoster,
   readPersonVmDiskPreparationTarget,
   readPersonVmEmployeeInstructions,
-  readPersonVmWakeRoster,
+  readCompletePersonVmWakeRoster,
   requireCurrentPlatformAdmin,
   subscribeDEntryEmployeeArchive,
 } from '@allrice/database';
@@ -1623,7 +1623,7 @@ export function createProductionPersonVmHost(input: {
                     const roster = await trustedDatabase.begin(
                       'isolation level repeatable read read only',
                       (tx) =>
-                        readPersonVmWakeRoster(
+                        readCompletePersonVmWakeRoster(
                           tx,
                           request.binding,
                           catalogs.map(({ endpoint }) => endpoint),

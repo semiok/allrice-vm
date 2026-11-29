@@ -1569,6 +1569,7 @@ export class PersonVmService
                 scheduledEmployeeIds: retainedStartup?.employeeInstanceIds,
               }),
           receipt: endpoints,
+          roster,
           recordNativeFailure: (
             failure: NativeWebSetupFailure,
             signal: AbortSignal,

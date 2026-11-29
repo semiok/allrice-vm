@@ -69,6 +69,39 @@ const CANONICAL_SOCKET_HASH_BYTES = 12;
 const DARWIN_SOCKET_PATH_CAPACITY = 104;
 const VM_ID_PATH_BYTES = 36; // Host-generated canonical UUID, kept in full.
 const GUEST_WORK_DIRECTORY = '/work';
+// Prove absence of the entire per-employee namespace. An existing home,
+// including an empty or partially initialized one, can contain retained DSH
+// work and requires the real native owner to provide its activity evidence.
+const checkEmployeeHome = String.raw`
+const { lstatSync, realpathSync } = require('node:fs');
+const base = '/work';
+const employees = base + '/.allrice/employees';
+
+function read() {
+  const root = lstatSync(base, { bigint: true });
+  const paths = [base, base + '/.allrice', employees, employees + '/' + process.argv[1]];
+  const identity = [];
+  for (const path of paths) {
+    let stat;
+    try {
+      stat = lstatSync(path, { bigint: true });
+    } catch (error) {
+      if (path === base || error.code !== 'ENOENT') throw error;
+      return { state: 'absent', identity };
+    }
+    if (!stat.isDirectory() || stat.dev !== root.dev || realpathSync(path) !== path)
+      throw new Error('Unverified employee home path');
+    identity.push(String(stat.dev) + ':' + String(stat.ino));
+  }
+  return { state: 'present', identity };
+}
+
+const first = read();
+if (JSON.stringify(first) !== JSON.stringify(read()))
+  throw new Error('Unverified employee home path');
+process.stdout.write(first.state);
+`;
+
 type NativePaths = {
   home: string;
   config: string;
@@ -175,6 +208,11 @@ export interface PersonVmNativePort extends PersonVmGuestBootstrapPort {
     receipt: PersonVmWebEndpointReceipt,
     signal: AbortSignal,
   ): Promise<void>;
+  /** Host-only, joined read of the exact running guest's employee namespace. */
+  readEmployeeHomeAbsent?(
+    scope: PersonVmStartingScope,
+    employeeInstanceId: string,
+  ): Promise<boolean>;
   /** Guest cgroup controls only, not MSB physical RAM evidence. */
   memoryGuestReader?(
     scope: PersonVmStartingScope,
@@ -393,9 +431,10 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     });
   }
   /** Requires a live operation fence; never retain an expired startup scope. */
-  private managedMemoryProbes(
+  private managedGuestProbes(
     scope: PersonVmStartingScope,
     cleanupTimeoutMs: number,
+    executionTimeoutSeconds?: number,
   ): PersonVmManagedProbePort {
     const binding = Object.freeze({ ...scope.binding });
     return {
@@ -409,12 +448,58 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
             },
             name: this.name(binding),
             cleanupTimeoutMs,
+            executionTimeoutSeconds,
             command: (args, running, nonzero) =>
               this.command(binding, args, running, nonzero),
           },
           spec,
         ),
     };
+  }
+  async readEmployeeHomeAbsent(
+    scope: PersonVmStartingScope,
+    employeeInstanceId: string,
+  ) {
+    const id = UuidSchema.parse(employeeInstanceId);
+    const cleanupTimeoutMs = this.options.jobCleanupTimeoutMs ?? 10_000;
+    const signal = AbortSignal.any([
+      scope.signal,
+      AbortSignal.timeout(cleanupTimeoutMs),
+    ]);
+    const job = await this.managedGuestProbes(
+      scope,
+      cleanupTimeoutMs,
+      5,
+    ).launch(
+      {
+        executable: '/usr/local/bin/node',
+        args: ['-e', checkEmployeeHome, id],
+        workdir: '/bin',
+      },
+      signal,
+    );
+    let joined = false;
+    try {
+      const result = await job.wait(signal);
+      joined = true;
+      if (result.exitCode !== 0 || result.timedOut)
+        throw new PersonVmError('ACTIVITY_UNKNOWN');
+      const state = await job.stdout(signal);
+      if (state !== 'absent' && state !== 'present')
+        throw new PersonVmError('ACTIVITY_UNKNOWN');
+      return state === 'absent';
+    } catch (cause) {
+      if (!joined) {
+        try {
+          await job.cancelAndWait(AbortSignal.timeout(cleanupTimeoutMs));
+        } catch (cleanup) {
+          throw new PersonVmError('CLEANUP_INCOMPLETE', {
+            cause: new AggregateError([cause, cleanup]),
+          });
+        }
+      }
+      throw cause;
+    }
   }
   memoryGuestReader(
     scope: PersonVmStartingScope,
@@ -429,7 +514,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     return createPersonVmGuestMemoryReader({
       ...configuration,
       binding: Object.freeze({ ...scope.binding }),
-      probes: this.managedMemoryProbes(scope, cleanupTimeoutMs),
+      probes: this.managedGuestProbes(scope, cleanupTimeoutMs),
       cleanupSignal: () => AbortSignal.timeout(cleanupTimeoutMs),
     });
   }
@@ -447,7 +532,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     const observer = createPersonVmCommandMemoryObserver({
       ...configuration,
       binding,
-      probes: this.managedMemoryProbes(scope, cleanupTimeoutMs),
+      probes: this.managedGuestProbes(scope, cleanupTimeoutMs),
       native: {
         name: this.name(binding),
         command: async (args, signal, nonzero) => {
