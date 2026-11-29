@@ -1413,19 +1413,26 @@ export class PostgresPersonVmStore implements PersonVmStore {
     now: Date,
     signal: AbortSignal,
   ) {
-    return this.releaseJoinedTerminalLease(binding, 'stop', signal, {
+    return this.releaseJoinedTerminalLease(binding, ['stop'], signal, {
       requestId,
       now,
     });
   }
 
-  releaseJoinedUpgradeStopLease(binding: PersonVmBinding, signal: AbortSignal) {
-    return this.releaseJoinedTerminalLease(binding, 'stop.upgrade', signal);
+  releaseJoinedMaintenanceStopLease(
+    binding: PersonVmBinding,
+    signal: AbortSignal,
+  ) {
+    return this.releaseJoinedTerminalLease(
+      binding,
+      ['stop.upgrade', 'stop.entry-recovery'],
+      signal,
+    );
   }
 
   private async releaseJoinedTerminalLease(
     binding: PersonVmBinding,
-    action: 'stop' | 'stop.upgrade',
+    actions: string[],
     signal: AbortSignal,
     idle?: Readonly<{ requestId: string; now: Date }>,
   ) {
@@ -1454,7 +1461,7 @@ export class PostgresPersonVmStore implements PersonVmStore {
                 and a.organization_id=vm.organization_id and a.lease_epoch=vm.lease_epoch
                 and a.xmin=vm.xmin
                 and (${idle?.requestId ?? null}::uuid is null or a.request_id=${idle?.requestId ?? null})
-                and a.action=${action} and a.result='succeeded')
+                and a.action=any(${actions}::text[]) and a.result='succeeded')
           returning vm.vm_id`;
         return row !== undefined;
       });

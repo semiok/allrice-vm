@@ -878,6 +878,88 @@ suite(
       },
     );
 
+    it.each(['prewarm', 'upgrade'] as const)(
+      'releases a foreground entry stop whose terminal write committed before PG loss: %s',
+      async (route) => {
+        let armedPerson: string | undefined;
+        let interrupted = false;
+        const physical = factory('terminal', async (name) => {
+          if (!armedPerson) return;
+          const [joined] = await db`select 1 from person_virtual_machines vm
+            join person_vm_audit a on a.person_id=vm.person_id and a.xmin=vm.xmin
+            where vm.person_id=${armedPerson} and vm.phase='stopped'
+              and vm.lease_owner is not null and a.action='stop.entry-recovery'
+              and a.result='succeeded'`;
+          if (!joined) return;
+          armedPerson = undefined;
+          const [backend] = await admin`select pid from pg_stat_activity
+            where application_name=${name}`;
+          expect(backend?.pid).toEqual(expect.any(Number));
+          await admin`select pg_terminate_backend(${backend!.pid})`;
+          await expect.poll(() => physical.events).toContain(name + ':close');
+          interrupted = true;
+        });
+        const f = await setup(physical.open);
+        const item = await permit(f, 'entry');
+        await expect(
+          f.host.activate(
+            item,
+            async () => {
+              throw new NativeWebGuestLaunchUnacknowledged(
+                f.binding,
+                new PersonVmError('CLEANUP_INCOMPLETE'),
+              );
+            },
+            signal(),
+          ),
+        ).rejects.toMatchObject({ code: 'CLEANUP_INCOMPLETE' });
+        await expect(f.host.finish(item)).rejects.toMatchObject({
+          code: 'CLEANUP_INCOMPLETE',
+        });
+        f.states.set(f.binding.vmId, 'stopped');
+        armedPerson = f.binding.personId;
+        const reconcile = (retained: boolean) =>
+          f.service.reconcileStoppedEntryForPrewarm(
+            f.rc,
+            f.binding,
+            signal(),
+            retained,
+          );
+        await expect(reconcile(false)).rejects.toBeDefined();
+        expect(interrupted).toBe(true);
+        expect(await counts(f.binding.personId)).toEqual([]);
+        expect(await f.store.read(f.binding.personId)).toMatchObject({
+          phase: 'stopped',
+          leaseOwner: expect.any(String),
+        });
+        const effects = f.log.length;
+        if (route === 'prewarm')
+          await expect(reconcile(true)).resolves.toBe(true);
+        else {
+          const restore = f.service.fenceWorkerStartup();
+          try {
+            await f.service.stopRunningForUpgrade(
+              f.binding,
+              randomUUID(),
+              signal(),
+              async (active) => active.throwIfAborted(),
+              async () => {
+                throw Error('must not reopen a terminal native binding');
+              },
+            );
+          } finally {
+            restore();
+          }
+        }
+        expect(await f.store.read(f.binding.personId)).toMatchObject({
+          phase: 'stopped',
+          leaseOwner: null,
+        });
+        expect(f.log.slice(effects)).not.toContain('native:stop');
+        expect(f.log.slice(effects)).not.toContain('disk:detach');
+      },
+    );
+
     it.each(['original', 'rewritten', 'lost release reply'] as const)(
       'releases a lost terminal upgrade acknowledgement only on the original published row: %s',
       async (mode) => {
@@ -910,10 +992,10 @@ suite(
         const effects = h.log.length;
         const restore = vm.fenceWorkerStartup();
         if (mode === 'lost release reply') {
-          const release = store.releaseJoinedUpgradeStopLease.bind(store);
+          const release = store.releaseJoinedMaintenanceStopLease.bind(store);
           vi.spyOn(
             store,
-            'releaseJoinedUpgradeStopLease',
+            'releaseJoinedMaintenanceStopLease',
           ).mockImplementationOnce(async (...args) => {
             expect(await release(...args)).toBe(true);
             throw Error('fixture lost terminal lease release acknowledgement');

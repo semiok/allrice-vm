@@ -2654,6 +2654,12 @@ export class PersonVmService
     if (!retained) {
       const state = await this.options.native.status(binding, signal);
       if (state !== 'stopped' && state !== 'absent') return false;
+    } else if (this.options.store instanceof PostgresPersonVmStore) {
+      const row = await this.options.store.read(binding.personId);
+      if (row?.phase === 'stopped' && row.leaseOwner && !row.egressReceipt) {
+        await authorize(signal);
+        await this.releaseJoinedMaintenanceStopLease(binding, signal);
+      }
     }
     if (host?.stoppedRosterRecoveryPermit(binding))
       await this.recoverStoppedEntryWork(binding, signal, authorize);
@@ -2701,7 +2707,13 @@ export class PersonVmService
           )
         )
           throw new PersonVmError('CLEANUP_INCOMPLETE');
-        const stopped = await this.cleanup(row, lease, 'takeover', false);
+        const stopped = await this.cleanup(row, lease, 'takeover', false, {
+          audit: {
+            action: 'stop.entry-recovery',
+            requestId: context.requestId,
+            result: 'succeeded',
+          },
+        });
         if (row.nativeCreated && stopped !== 'stopped')
           throw new PersonVmError('PROVIDER_FAILED');
         return true;
@@ -3151,6 +3163,27 @@ export class PersonVmService
       throw new PersonVmError('EGRESS_BINDING_INVALID');
     return receipt;
   }
+  private async releaseJoinedMaintenanceStopLease(
+    binding: PersonVmBinding,
+    signal: AbortSignal,
+  ) {
+    const store = this.options.store;
+    if (!(store instanceof PostgresPersonVmStore)) return false;
+    return store
+      .releaseJoinedMaintenanceStopLease(binding, signal)
+      .catch(async (error: unknown) => {
+        const current = await store.read(binding.personId);
+        if (
+          !current?.instanceId ||
+          !sameVmBinding(bindingOf(current), binding) ||
+          current.phase !== 'stopped' ||
+          current.egressReceipt ||
+          current.leaseOwner
+        )
+          throw error;
+        return true;
+      });
+  }
   async stopRunningForUpgrade(
     binding: PersonVmBinding,
     requestId: string,
@@ -3177,24 +3210,13 @@ export class PersonVmService
     if (
       snapshot.phase === 'stopped' &&
       !snapshot.egressReceipt &&
-      snapshot.leaseOwner &&
-      store instanceof PostgresPersonVmStore
+      snapshot.leaseOwner
     ) {
       await assertAuthority?.(signal);
-      const released = await store
-        .releaseJoinedUpgradeStopLease(binding, signal)
-        .catch(async (error: unknown) => {
-          const current = await store.read(binding.personId);
-          if (
-            !current?.instanceId ||
-            !sameVmBinding(bindingOf(current), binding) ||
-            current.phase !== 'stopped' ||
-            current.egressReceipt ||
-            current.leaseOwner
-          )
-            throw error;
-          return true;
-        });
+      const released = await this.releaseJoinedMaintenanceStopLease(
+        binding,
+        signal,
+      );
       if (released) {
         this.admissionHost?.forgetStoppedEntryRecovery(binding);
         this.options.observeOwnedStop?.(binding);
