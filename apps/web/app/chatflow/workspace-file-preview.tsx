@@ -11,6 +11,7 @@ import type {
   EmployeeAccentColor,
 } from '@allrice/contracts';
 import {
+  Button,
   IconPlusOutlineRegular,
   IconDownloadOutlineRegular,
   Tooltip,
@@ -27,6 +28,7 @@ import {
 } from '../../lib/chatflow/workbench-model';
 import { isToolResultFile } from '../../lib/chatflow/document-reader-model';
 import { DocumentToolbar } from './document-reader';
+import { ReferencePrepareStatus } from './reference-prepare-status';
 import reader from './document-reader.module.css';
 import styles from './workbench.module.css';
 import { WorkbenchFileToolbarActions } from './workbench-file-toolbar-actions';
@@ -165,9 +167,14 @@ export function WorkbenchDeliverablePreview(props: {
     ) : (
       <p className={detail.error} role="alert">
         预览加载失败{' '}
-        <button type="button" onClick={() => setAttempt((n) => n + 1)}>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          onClick={() => setAttempt((n) => n + 1)}
+        >
           重新加载
-        </button>
+        </Button>
       </p>
     );
   if (snapshot?.key !== key || snapshot.client !== data)
@@ -504,22 +511,23 @@ export function WorkspaceFilePreview(props: {
             (props.metadataError ? '预览加载失败' : '') ||
             reference.notice}
           {props.metadataError && (
-            <button
+            <Button
               type="button"
-              className={detail.sourceLink}
+              size="sm"
+              variant="outline"
               onClick={props.onReloadMetadata}
             >
               重新加载
-            </button>
+            </Button>
           )}
         </p>
       )}
       {reference.pending && (
-        <p role="status">
-          正在准备“{reference.pending.reference.fileName}”…{' '}
-          <button type="button" onClick={reference.cancel}>
-            取消等待
-          </button>
+        <p>
+          <ReferencePrepareStatus
+            fileName={reference.pending.reference.fileName}
+            onCancel={reference.cancel}
+          />
         </p>
       )}
     </footer>
@@ -538,9 +546,14 @@ export function WorkspaceFilePreview(props: {
         >
           {props.deliverable ? '预览加载失败' : error}
           {props.deliverable && (
-            <button type="button" onClick={() => setAttempt((n) => n + 1)}>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => setAttempt((n) => n + 1)}
+            >
               重新加载
-            </button>
+            </Button>
           )}
         </p>
       ) : preview ? (
@@ -561,9 +574,14 @@ export function WorkspaceFilePreview(props: {
           {props.deliverable &&
             preview.kind === 'download_only' &&
             preview.retryable === true && (
-              <button type="button" onClick={() => setAttempt((n) => n + 1)}>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => setAttempt((n) => n + 1)}
+              >
                 重新加载
-              </button>
+              </Button>
             )}
         </>
       ) : (

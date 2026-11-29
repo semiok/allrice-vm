@@ -15,6 +15,7 @@ import {
   useWorkbenchFileReference,
   type WorkbenchFileReferenceProps,
 } from './use-workbench-file-reference';
+import { ReferencePrepareStatus } from './reference-prepare-status';
 import reader from './document-reader.module.css';
 
 export function WorkbenchFileToolbarActions(
@@ -113,12 +114,11 @@ export function WorkbenchFileToolbarActions(
         </span>
       )}
       {reference.pending && (
-        <span className={reader.actionNotice} role="status">
-          正在准备“{reference.pending.reference.fileName}”…{' '}
-          <button type="button" onClick={reference.cancel}>
-            取消等待
-          </button>
-        </span>
+        <ReferencePrepareStatus
+          className={reader.actionNotice}
+          fileName={reference.pending.reference.fileName}
+          onCancel={reference.cancel}
+        />
       )}
     </>
   );

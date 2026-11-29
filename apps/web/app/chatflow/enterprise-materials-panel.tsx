@@ -16,6 +16,7 @@ import {
   type ReferenceRevision,
 } from '@allrice/contracts';
 import {
+  Button,
   IconPlusOutlineRegular,
   IconLinkOutlineRegular,
   IconEllipsisOutlineRegular,
@@ -42,6 +43,7 @@ import {
   referencePublicationLink,
   clearReferencePublicationLocation,
 } from './reference-publication-link';
+import { ReferencePrepareStatus } from './reference-prepare-status';
 import reader from './document-reader.module.css';
 import files from './workbench-files-panel.module.css';
 import css from './enterprise-materials-panel.module.css';
@@ -120,7 +122,13 @@ export function EnterpriseMaterialsPanel(props: {
     error: '',
     denied: false,
   });
-  const [action, setAction] = useState({
+  const [action, setAction] = useState<{
+    key: string;
+    busy: string;
+    quoting?: boolean;
+    error: string;
+    notice: string;
+  }>({
     key: '',
     busy: '',
     error: '',
@@ -156,18 +164,27 @@ export function EnterpriseMaterialsPanel(props: {
   useEffect(() => {
     setAction((prior) =>
       prior.key === identity
-        ? { ...prior, busy: '', notice: props.active ? prior.notice : '' }
+        ? {
+            ...prior,
+            busy: '',
+            quoting: false,
+            notice: props.active ? prior.notice : '',
+          }
         : { key: identity, busy: '', error: '', notice: '' },
     );
     return () => operation.current?.abort();
   }, [identity, props.active, data]);
-  useEffect(() => {
-    if (!props.readOnly || !quoteOperation.current) return;
-    quoteOperation.current.abort();
-    if (operation.current === quoteOperation.current)
-      setAction((prior) => ({ ...prior, busy: '' }));
+  const cancelQuote = useCallback(() => {
+    const controller = quoteOperation.current;
+    if (!controller) return;
     quoteOperation.current = null;
-  }, [props.readOnly]);
+    controller.abort();
+    if (operation.current === controller)
+      setAction((prior) => ({ ...prior, busy: '', quoting: false }));
+  }, []);
+  useEffect(() => {
+    if (props.readOnly) cancelQuote();
+  }, [props.readOnly, cancelQuote]);
   useEffect(() => {
     if (!props.active || !props.viewerId) return;
     const controller = new AbortController();
@@ -268,6 +285,7 @@ export function EnterpriseMaterialsPanel(props: {
           r.publication,
       )
     : undefined;
+  const preparingReference = activeAction?.quoting ? activeAction.busy : null;
   const canManage = (r: ReferenceRevision) =>
     r.canMaintain &&
     r.publication?.publisherId === props.viewerId &&
@@ -299,7 +317,13 @@ export function EnterpriseMaterialsPanel(props: {
     const controller = new AbortController();
     operation.current = controller;
     quoteOperation.current = controller;
-    setAction({ key: identity, busy: r.revisionId, error: '', notice: '' });
+    setAction({
+      key: identity,
+      busy: r.revisionId,
+      quoting: true,
+      error: '',
+      notice: '',
+    });
     try {
       const value = await data.selectMaterial(
         { workspaceId: props.workspaceId, revisionId: r.revisionId },
@@ -356,21 +380,23 @@ export function EnterpriseMaterialsPanel(props: {
       if (current.current === identity && active.current) {
         const notice = '链接已复制，查看仍需资料访问权限';
         props.onNotice?.(notice);
-        setAction({
-          key: identity,
+        setAction((prior) => ({
           busy: '',
+          ...(prior.key === identity && prior),
+          key: identity,
           error: '',
           notice: props.onNotice ? '' : notice,
-        });
+        }));
       }
     } catch {
       if (current.current === identity && active.current)
-        setAction({
-          key: identity,
+        setAction((prior) => ({
           busy: '',
+          ...(prior.key === identity && prior),
+          key: identity,
           error: '操作未完成，请重试。',
           notice: '',
-        });
+        }));
     }
   }
   async function retry(r: ReferenceRevision) {
@@ -512,11 +538,23 @@ export function EnterpriseMaterialsPanel(props: {
             scopedDownload={scopedDownload}
             material={{
               purpose: reference.purpose,
-              quickActions: iconAction(
-                '引用到对话',
-                <IconPlusOutlineRegular size={20} />,
-                () => void quote(reference),
-                quoteDisabled(reference),
+              quickActions: (
+                <>
+                  {!props.readOnly &&
+                    preparingReference === reference.revisionId && (
+                      <ReferencePrepareStatus
+                        inline
+                        fileName={reference.fileName}
+                        onCancel={cancelQuote}
+                      />
+                    )}
+                  {iconAction(
+                    '引用到对话',
+                    <IconPlusOutlineRegular size={20} />,
+                    () => void quote(reference),
+                    quoteDisabled(reference),
+                  )}
+                </>
               ),
               trailingActions: (
                 <>
@@ -654,9 +692,14 @@ export function EnterpriseMaterialsPanel(props: {
           {visibleStatus?.error ? (
             <div className={files.error} role="alert">
               资料加载失败{' '}
-              <button type="button" onClick={reload}>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={reload}
+              >
                 重新加载
-              </button>
+              </Button>
             </div>
           ) : !catalog ? (
             <MaterialLoading />
@@ -681,6 +724,13 @@ export function EnterpriseMaterialsPanel(props: {
                 .filter((r) => r.publication)
                 .map((r) => {
                   const subtitle = `${r.purpose} · ${r.publication!.publisherId === props.viewerId ? '我' : r.publication!.publisherName} · ${formatFileListDate(r.createdAt)}`;
+                  const searchMatches = query.trim()
+                    ? catalog.matches.filter(
+                        (match) => match.revisionId === r.revisionId,
+                      )
+                    : [];
+                  const preparing = preparingReference === r.revisionId;
+                  const reservePreparation = searchMatches.length > 0;
                   return (
                     <FileRow
                       key={r.revisionId}
@@ -704,27 +754,25 @@ export function EnterpriseMaterialsPanel(props: {
                       }
                       subtitle={subtitle}
                       subtitleTitle={subtitle}
-                      supplement={
-                        query.trim()
-                          ? catalog.matches
-                              .filter(
-                                (match) => match.revisionId === r.revisionId,
-                              )
-                              .map((match) => (
-                                <span
-                                  className={css.excerpt}
-                                  key={match.revisionId}
-                                >
-                                  <MarkedExcerpt
-                                    content={match.content}
-                                    query={query.trim()}
-                                  />
-                                </span>
-                              ))
-                          : undefined
-                      }
+                      supplement={searchMatches.map((match) => (
+                        <span className={css.excerpt} key={match.revisionId}>
+                          <MarkedExcerpt
+                            content={match.content}
+                            query={query.trim()}
+                          />
+                        </span>
+                      ))}
                       actions={
                         <>
+                          {!props.readOnly &&
+                            (preparing || reservePreparation) && (
+                              <ReferencePrepareStatus
+                                inline
+                                reserved={!preparing}
+                                fileName={r.fileName}
+                                onCancel={cancelQuote}
+                              />
+                            )}
                           {iconAction(
                             '引用到对话',
                             <IconPlusOutlineRegular size={15} />,

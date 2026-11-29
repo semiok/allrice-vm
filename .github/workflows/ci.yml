@@ -245,6 +245,10 @@ jobs:
         env:
           BASE: ${{ steps.audit-base.outputs.base }}
         run: node --import tsx scripts/dsh-convergence-gate.ts --base "$BASE"
+      - name: Check native 4.0 UI controls and styles
+        env:
+          BASE: ${{ steps.audit-base.outputs.base }}
+        run: node scripts/dsh-ui-style-gate.mjs --base "$BASE"
       - name: Unit-test the M1 monitor (standard-library Python, no services)
         env:
           PYTHONDONTWRITEBYTECODE: '1'

@@ -46,7 +46,7 @@
 .deliveryDetail .deliveryPreview > :has(> [data-document-zoom-frame]) {
   min-height: 0;
 }
-.deliveryDetail .previewError {
+.previewError {
   display: grid;
   justify-items: center;
   gap: 10px;
@@ -54,10 +54,8 @@
   color: var(--dsw-alias-label-secondary);
   text-align: center;
 }
-.deliveryDetail .previewError button {
+.deliveryDetail .previewError > button {
   color: var(--dsw-alias-label-primary);
-  background: var(--dsw-alias-bg-base);
-  border-color: var(--dsw-alias-border-l2);
 }
 .employeeAvatar {
   display: inline-grid;
@@ -256,7 +254,7 @@
 }
 .notice {
   color: var(--dsw-alias-label-secondary);
-  background: var(--dsw-alias-bg-l1);
+  background: var(--dsw-alias-bg-layer-1);
 }
 
 @media (max-width: 520px) {

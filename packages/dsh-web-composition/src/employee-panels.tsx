@@ -8,6 +8,7 @@ import {
   useSyncExternalStore,
 } from 'react';
 import type { Context } from '@deepseek-ai/cordis';
+import { Button } from '@deepseek-ai/dsh-client-ui-primitives';
 import type {
   PropsRuntime,
   SessionIdOf,
@@ -16,6 +17,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-sidebar-right/client';
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client';
 import type {} from '@deepseek-ai/dsh-client-ui-chat/client';
 import type {} from '@deepseek-ai/dsh-client-ui-deliverables/client';
+import type {} from '@deepseek-ai/dsh-client-locale/client';
 import type {} from '@deepseek-ai/dsh-api-remotes/client';
 import type {} from '@deepseek-ai/dsh-api-session-controller/client';
 import { parseFileAddress } from '@deepseek-ai/dsh-util-workspace-path';
@@ -554,11 +556,18 @@ function NativeDeliveryVersionAction({
 }) {
   const snapshot = useOwner(binding, sessionId);
   const coords = presentedCoordinates(actionUrl, sessionId);
+  const label = useSyncExternalStore(
+    (listener) => ctx.locale.subscribe(listener),
+    () => ctx.locale.resolveText({ zh: '查看详情', en: 'View details' }),
+  );
   if (!coords || !snapshot?.files.dataClient) return null;
   return (
-    <button
+    <Button
       type="button"
-      onClick={() => {
+      size="sm"
+      variant="outline"
+      onClick={(event) => {
+        event.stopPropagation();
         assertEmployeePanelSession(ctx, sessionId);
         assertEmployeePanelsCurrent(
           binding,
@@ -574,8 +583,8 @@ function NativeDeliveryVersionAction({
         );
       }}
     >
-      查看此版本详情
-    </button>
+      {label}
+    </Button>
   );
 }
 
@@ -836,7 +845,7 @@ export function apply(ctx: Context) {
     (scope) => {
       const binding = scope.allriceEmployeePanels;
       scope.inject(
-        ['uiConversation', 'sessions', 'remote', 'remote.session'],
+        ['uiConversation', 'sessions', 'remote', 'remote.session', 'locale'],
         (deliveryScope) => {
           deliveryScope.effect(() =>
             deliveryScope.sidebarRightTabs.register({

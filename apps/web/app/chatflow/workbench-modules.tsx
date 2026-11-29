@@ -8,6 +8,7 @@ import {
   type ReactNode,
 } from 'react';
 import {
+  Button,
   IconFolderOpenOutlineRegular,
   IconClockOutlineRegular,
   IconPanelLeftOutlineRegular,
@@ -134,7 +135,9 @@ export function WorkbenchEntries(props: {
         ] as WorkbenchModule[]
       ).map((kind) => (
         <Tooltip key={kind} label={moduleLabels[kind]} side="bottom" portal>
-          <button
+          <Button
+            size="sm"
+            variant="ghost"
             type="button"
             className={`${css.entry} ${css[kind]}`}
             aria-pressed={props.open && props.selected === kind}
@@ -150,11 +153,13 @@ export function WorkbenchEntries(props: {
                 {props.counts[kind] > 99 ? '99+' : props.counts[kind]}
               </span>
             )}
-          </button>
+          </Button>
         </Tooltip>
       ))}
       {props.schedule && (
-        <button
+        <Button
+          size="sm"
+          variant="ghost"
           type="button"
           className={`${css.entry} ${css.schedule}`}
           aria-label="当前对话的自动化任务"
@@ -163,10 +168,12 @@ export function WorkbenchEntries(props: {
           onClick={props.onSchedule}
         >
           <WorkbenchIcon kind="schedule" />
-        </button>
+        </Button>
       )}
       {!props.open && props.showToggle !== false && (
-        <button
+        <Button
+          size="sm"
+          variant="ghost"
           type="button"
           className={css.toggle}
           ref={props.entryRef}
@@ -177,7 +184,7 @@ export function WorkbenchEntries(props: {
           onClick={props.onToggle}
         >
           <WorkbenchIcon kind="panel" />
-        </button>
+        </Button>
       )}
     </div>
   );
@@ -202,7 +209,9 @@ export function WorkbenchStart(props: {
             ...(props.workflow ? ['workflow'] : []),
           ] as WorkbenchModule[]
         ).map((kind) => (
-          <button
+          <Button
+            size="sm"
+            variant="ghost"
             type="button"
             key={kind}
             className={css.card}
@@ -226,7 +235,7 @@ export function WorkbenchStart(props: {
             <span className={css.chevron} aria-hidden="true">
               <WorkbenchIcon kind="chevron-right" />
             </span>
-          </button>
+          </Button>
         ))}
         {props.terminal}
       </div>

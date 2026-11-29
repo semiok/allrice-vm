@@ -1,6 +1,7 @@
 'use client';
 import { documentPreviewPresentation } from './document-preview-presentation';
 import { useCallback, useEffect, useState, type ReactNode } from 'react';
+import { Button } from '@deepseek-ai/dsh-client-ui-primitives';
 import type { EmployeePanelDataClient } from '../../lib/chatflow/employee-panel-data';
 import {
   useEmployeePanelData,
@@ -106,9 +107,14 @@ export function ReferenceSnapshotPreview(props: {
       ) : error ? (
         <div className={detail.previewError} role="alert">
           <span>预览加载失败</span>
-          <button type="button" onClick={() => setAttempt((n) => n + 1)}>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => setAttempt((n) => n + 1)}
+          >
             重新加载
-          </button>
+          </Button>
         </div>
       ) : preview ? (
         <NativeDocumentPreview
