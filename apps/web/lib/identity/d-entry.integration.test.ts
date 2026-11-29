@@ -70,6 +70,7 @@ import { POST } from '../../app/api/v1/d-entry/admission/route';
 import { POST as createNativeRoot } from '../../app/api/v1/d-entry/native-root/route';
 import { PATCH } from '../../app/api/v1/sessions/[id]/route';
 import { POST as createBusinessThread } from '../../app/api/v1/sessions/route';
+import { GET as readWorkspace } from '../../app/api/v1/workspace/route';
 import {
   findDEntryCreationWorkspace,
   findDEntryEmployee,
@@ -2792,6 +2793,31 @@ suite(
           },
         ]);
         expect(await readPersonNativeWebRoster(owner)).toEqual(roster);
+        const readRoster = (sessionId?: string) =>
+          readWorkspace(
+            new Request(
+              'https://allrice.test/api/v1/workspace?' +
+                new URLSearchParams({ ...selection, entry: '4.0' }),
+              {
+                headers: {
+                  ...headers,
+                  'x-allrice-expected-viewer-id': ownerId,
+                  ...(sessionId && {
+                    'x-allrice-expected-session-id': sessionId,
+                  }),
+                },
+              },
+            ),
+          );
+        expect((await readRoster()).status).toBe(401);
+        expect((await readRoster(randomUUID())).status).toBe(401);
+        const prewarmDirectory = await readRoster(owner.sessionId);
+        expect(prewarmDirectory.status).toBe(200);
+        expect(await prewarmDirectory.json()).toMatchObject({
+          viewerId: ownerId,
+          employees: [expect.objectContaining({ instanceId: instance.id })],
+          sessions: [],
+        });
         expect(
           (
             await createBusinessThread(
@@ -2866,6 +2892,7 @@ suite(
         ).rejects.toMatchObject({
           code: 'authorization_denied',
         });
+        expect((await readRoster(owner.sessionId)).status).toBe(403);
         expect((await create()).status).toBe(403);
         expect(
           await getSessionExecutionGeneration(

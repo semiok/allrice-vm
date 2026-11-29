@@ -32,6 +32,7 @@ export async function GET(request: Request) {
       // Older iframe bundles use this same authorized read after a restore.
       if (
         !context ||
+        (!selection.threadId && expectedSession === null) ||
         (expectedSession !== null && expectedSession !== context.sessionId)
       )
         throw new DataAccessError('authentication_required');

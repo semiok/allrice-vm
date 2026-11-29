@@ -161,15 +161,15 @@ export function readDEntrySessionArchivePage(
   );
 }
 
-/** The authenticated D document owns this directory. The cursor is internal,
- * and every page comes from the same read-only PostgreSQL cut. */
+/** The authenticated workbench can read its directory before a native root
+ * comes up. A supplied thread must still belong to that employee and have a
+ * pinned native root. Every page comes from the same read-only SQL snapshot. */
 export async function readDEntryEmployeeDirectory(
   context: RequestContext,
   input: unknown,
   signal: AbortSignal,
 ) {
   const identity = await requireDEntryNativeIdentity(context, input);
-  if (!identity.threadId) throw new DataAccessError('not_found');
   signal.throwIfAborted();
   const scope = { ...context, workspaceId: identity.workspaceId };
   const result = await getDatabase().begin(
@@ -258,6 +258,7 @@ export async function readDEntryEmployeeDirectory(
         cursor = page.nextCursor ?? undefined;
       } while (cursor);
       if (
+        identity.threadId &&
         !sessions.some(
           (thread) =>
             thread.id === identity.threadId &&
