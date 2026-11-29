@@ -524,6 +524,7 @@ suite(
     it.each([
       'stopped',
       'running',
+      'absent',
       'unfenced',
       'wrong epoch',
       'local activity',
@@ -532,6 +533,7 @@ suite(
       'roster',
       'join fails',
       'detach acknowledgement lost',
+      'final save rolls back',
     ] as const)(
       'upgrade reconciles only fenced, stopped and exact predecessor entry rows: %s',
       async (mode) => {
@@ -628,8 +630,15 @@ suite(
                 ${participant},${mode === 'roster' ? NATIVE_ROSTER_PREPARATION_OPERATION : randomUUID()},${randomUUID()},'active')`;
         }
         const originals = await counts(personId);
-        const nextState = mode === 'running' ? 'running' : 'stopped';
+        const nextState =
+          mode === 'running' || mode === 'absent' ? mode : 'stopped';
         h.states.set(vmId, nextState);
+        if (mode === 'final save rolls back') {
+          await db.unsafe(`create function reject_upgrade_save() returns trigger language plpgsql
+            as $$ begin if new.phase='stopped' then raise exception 'fixture stop DB write'; end if; return new; end $$`);
+          await db.unsafe(`create trigger reject_upgrade_save before update on person_virtual_machines
+            for each row execute function reject_upgrade_save()`);
+        }
         const restore = vm.fenceWorkerStartup();
         try {
           const drain = () =>
@@ -659,6 +668,21 @@ suite(
               phase: 'failed',
               egressReceipt: expect.any(Object),
             });
+            await drain();
+          } else if (mode === 'final save rolls back') {
+            try {
+              await expect(drain()).rejects.toThrow('fixture stop DB write');
+              expect(await counts(personId)).toEqual([]);
+              expect(h.mounts.has(vmId)).toBe(false);
+              expect(await store.read(personId)).toMatchObject({
+                phase: 'running',
+                egressReceipt: expect.any(Object),
+              });
+            } finally {
+              await db.unsafe(
+                'drop trigger reject_upgrade_save on person_virtual_machines',
+              );
+            }
             await drain();
           } else if (mode === 'roster') {
             await drain();

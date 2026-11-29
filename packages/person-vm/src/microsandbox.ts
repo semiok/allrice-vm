@@ -1453,6 +1453,8 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       ? await this.predecessorStatuses(binding, paths!, signal)
       : undefined;
     const state = prior?.selected ?? (await this.status(binding, signal));
+    if (prior && state !== 'stopped')
+      throw new PersonVmError('ACTIVITY_UNKNOWN');
     if (options?.requireStopped && state !== 'stopped' && state !== 'absent')
       throw new PersonVmError('ACTIVITY_UNKNOWN');
     // An exiting runtime can publish Stopped before releasing ownership.

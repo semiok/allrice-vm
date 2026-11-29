@@ -78,7 +78,10 @@ export interface VmLease {
   idleStopReceipt?(
     binding: PersonVmBinding,
   ): ReturnType<typeof readIdleStopReceipt>;
-  hasPreviousUpgradeStop?(binding: PersonVmBinding): Promise<boolean>;
+  hasPreviousUpgradeStop?(
+    binding: PersonVmBinding,
+    joinedOnly?: true,
+  ): Promise<boolean>;
   hasUnjoinedIdleStop?(binding: PersonVmBinding): Promise<boolean>;
   hasCompletedDiskDeletion?(owner: DiskPoolOwner): Promise<boolean>;
   hasRetainedDiskRows?(vmIds: readonly string[]): Promise<boolean>;
@@ -102,6 +105,8 @@ type VmLeaseOptions = {
     permitId: string;
     signal: AbortSignal;
   }>;
+  /** Exact binding under the still-held predecessor ingress fence. */
+  fencedPredecessor?: PersonVmBinding;
   offlinePreparation?: Readonly<{
     mode: 'prepare' | 'join';
     organizationId: string;
@@ -370,6 +375,7 @@ async function hasUnjoinedIdleStop(
 async function hasPreviousUpgradeStop(
   session: VmSqlSession,
   binding: PersonVmBinding,
+  joinedOnly?: true,
 ) {
   const [attempt] = await session.query(
     () => session.client`
@@ -378,8 +384,9 @@ async function hasPreviousUpgradeStop(
     join person_vm_audit a using (person_id, organization_id, vm_id, lease_epoch)
     where vm.person_id=${binding.personId} and vm.organization_id=${binding.organizationId}
       and vm.vm_id=${binding.vmId} and vm.instance_id=${binding.instanceId}
-      and vm.lease_epoch=${binding.leaseEpoch} and vm.phase='failed'
+      and vm.lease_epoch=${binding.leaseEpoch} and (${joinedOnly === true} or vm.phase='failed')
       and a.action='stop.upgrade-dispatch' and a.result in ('started','succeeded')
+      and (${joinedOnly !== true} or a.result='succeeded')
       and (a.result='succeeded' or (
         select later.result from person_vm_audit later
         where later.vm_id=a.vm_id and later.person_id=a.person_id
@@ -885,8 +892,16 @@ export class PostgresPersonVmStore implements PersonVmStore {
       // Expiry is NOT proof the previous owner/operation is fenced. Never steal on TTL alone.
       if (row?.leaseOwner) {
         const oldOwner = row.leaseOwner;
+        const predecessor = options.fencedPredecessor;
+        const exactPredecessor =
+          predecessor &&
+          predecessor.personId === row.personId &&
+          predecessor.organizationId === row.organizationId &&
+          predecessor.vmId === row.vmId &&
+          predecessor.instanceId === row.instanceId &&
+          predecessor.leaseEpoch === row.leaseEpoch;
         if (
-          !options.deletionAction ||
+          (!options.deletionAction && !exactPredecessor) ||
           this.settledOrphans.get(oldOwner) !== personId
         )
           throw new PersonVmError('LEASE_CONFLICT');
@@ -1156,8 +1171,8 @@ export class PostgresPersonVmStore implements PersonVmStore {
             }),
         idleStopReceipt: (binding) => readIdleStopReceipt(session, binding),
         hasUnjoinedIdleStop: (binding) => hasUnjoinedIdleStop(session, binding),
-        hasPreviousUpgradeStop: (binding) =>
-          hasPreviousUpgradeStop(session, binding),
+        hasPreviousUpgradeStop: (binding, joinedOnly) =>
+          hasPreviousUpgradeStop(session, binding, joinedOnly),
         hasCompletedDiskDeletion: async (owner) => {
           if (owner.personId !== personId)
             throw new PersonVmError('LEASE_LOST');

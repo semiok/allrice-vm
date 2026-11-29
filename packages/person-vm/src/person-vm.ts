@@ -2873,7 +2873,11 @@ export class PersonVmService
         { vmId: row.vmId, tier: row.diskTier },
         signal,
       );
-      if (!mount && recoverPredecessor && row.phase === 'failed') {
+      const retryDetached =
+        !mount &&
+        recoverPredecessor &&
+        (await lease.hasPreviousUpgradeStop?.(binding, true)) === true;
+      if (retryDetached) {
         // Retry a lost detach acknowledgement against the original disk.
         // Do not prepare or rewrite the native config before reading it.
         if ((await this.reconcileDisk(row, signal, lease)).state !== 'ready')
@@ -2894,7 +2898,7 @@ export class PersonVmService
         recoverPredecessor
           ? {
               requireUnambiguousName: true,
-              ...(row.phase === 'failed' && { restoreSocketAlias: true }),
+              ...(retryDetached && { restoreSocketAlias: true }),
             }
           : undefined,
       );
@@ -2906,15 +2910,16 @@ export class PersonVmService
         !(dispatchUpgradeStop && state === 'running')
       )
         throw new PersonVmError('ACTIVITY_UNKNOWN');
-      if (recoverPredecessor) {
-        if (state === 'running') throw new PersonVmError('ACTIVITY_UNKNOWN');
+      const retirePredecessorPermits =
+        recoverPredecessor && state === 'stopped';
+      if (retirePredecessorPermits) {
         await this.admissionHost?.reconcilePreviousStoppedEntries(
           lease,
           binding,
           signal,
           false,
         );
-      }
+      } else if (recoverPredecessor) await assertNoPermits();
       const assertCurrent = async (active: AbortSignal) => {
         await lease.guard();
         await assertAuthority?.(active);
@@ -2943,7 +2948,7 @@ export class PersonVmService
           : undefined,
         'stop.upgrade',
         state !== 'running',
-        recoverPredecessor
+        retirePredecessorPermits
           ? async (native) => {
               const active = AbortSignal.any([signal, native]);
               await assertCurrent(active);
@@ -3109,6 +3114,7 @@ export class PersonVmService
           ...(permitId && {
             stoppedRosterRecovery: { binding, permitId, signal },
           }),
+          ...(heldPredecessorFence && { fencedPredecessor: binding }),
         },
         async (lease) => {
           const active = AbortSignal.any([signal, lease.signal]);

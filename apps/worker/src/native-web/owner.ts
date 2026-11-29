@@ -6,6 +6,12 @@ import { SessionId } from '@deepseek-ai/dsh-session';
 import { WorkspaceId } from '@deepseek-ai/dsh-workspace';
 import TypertRegistry from '@deepseek-ai/dsh-typert-registry';
 import {
+  RemoteError,
+  type RemoteErrorCode,
+  type RemoteErrorDetailsMap,
+  type RemoteFailure,
+} from '@deepseek-ai/dsh-typert-protocol';
+import {
   clientRequestSchema,
   serverResponseSchema,
 } from '@deepseek-ai/dsh-client-connection';
@@ -645,9 +651,22 @@ export async function openNativeWebOwner(input: {
       ]),
     );
     readSettled();
+    if (!result.ok) {
+      // Match the native client's reconstruction of a validated JSON fault,
+      // including fault codes from a newer Host.
+      const { code, message, details } = result.error;
+      return {
+        ok: false as const,
+        error: new RemoteError(
+          code as RemoteErrorCode,
+          message,
+          details as RemoteErrorDetailsMap[RemoteErrorCode],
+        ) as RemoteFailure,
+      };
+    }
     return {
       ok: true as const,
-      value: method.result.create().parse(replyValue(result)),
+      value: method.result.create().parse(result.value),
     };
   }
   // The same exported object is used by startup proof and admitted page reads.
