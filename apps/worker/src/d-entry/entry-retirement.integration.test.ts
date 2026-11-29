@@ -217,7 +217,7 @@ suite('Worker page disconnect with PostgreSQL admission', () => {
         {},
         {
           origin: 'http://127.0.0.1:1',
-          capability: randomUUID(),
+          capability: 'a'.repeat(43),
           provider: 'openai-codex',
           model: 'fixture-codex',
           modelInfo: {

@@ -169,6 +169,7 @@ export class PersonVmAdmissionHost
         signal: AbortSignal,
       ): Promise<PersonVmView>;
       assertStopSafe(lease: VmLease, signal: AbortSignal): Promise<void>;
+      joinStoppedEntry(lease: VmLease, signal: AbortSignal): Promise<void>;
       stopIdleOwned(
         requestId: string,
         lease: VmLease,
@@ -1265,7 +1266,7 @@ export class PersonVmAdmissionHost
     const guard = () => lease.assertPhysicalOwner?.() ?? lease.guard();
     await guard();
     try {
-      await this.options.assertStopSafe(lease, active);
+      await this.options.joinStoppedEntry(lease, active);
     } catch (error) {
       if (error instanceof PersonVmError && error.code === 'ACTIVITY_UNKNOWN')
         return false;

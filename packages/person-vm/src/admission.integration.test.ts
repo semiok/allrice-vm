@@ -402,6 +402,19 @@ suite(
           db`select permit_id from person_vm_admission_permits
           where person_id=${f.binding.personId} and participant='entry'`,
         ).resolves.toHaveLength(1);
+        if (route === 'shutdown') {
+          f.native.stop = vi
+            .fn(f.native.stop)
+            .mockRejectedValueOnce(
+              Error('fixture native join remains unconfirmed'),
+            );
+          await expect(
+            f.service.recoverStoppedEntryWork(f.binding, signal()),
+          ).rejects.toThrow('fixture native join remains unconfirmed');
+          expect(await counts(f.binding.personId)).toEqual([
+            { count: 1, disposition: 'active' },
+          ]);
+        }
         if (route === 'foreground') {
           await expect(
             f.service.reconcileStoppedEntryForPrewarm(
@@ -747,7 +760,12 @@ suite(
       async (rewritten) => {
         const h = await setup();
         const store = new PostgresPersonVmStore(h.physical.open);
-        const vm = new PersonVmService({ ...h.options, store });
+        const observeOwnedStop = vi.fn();
+        const vm = new PersonVmService({
+          ...h.options,
+          store,
+          observeOwnedStop,
+        });
         const { personId, vmId, organizationId, leaseEpoch } = h.binding;
         const owner = randomUUID();
         await db.begin(async (sql) => {
@@ -787,6 +805,9 @@ suite(
             leaseOwner: rewritten ? owner : null,
           });
           expect(h.log).toHaveLength(effects);
+          if (rewritten) expect(observeOwnedStop).not.toHaveBeenCalled();
+          else
+            expect(observeOwnedStop).toHaveBeenCalledExactlyOnceWith(h.binding);
         } finally {
           restore();
         }
