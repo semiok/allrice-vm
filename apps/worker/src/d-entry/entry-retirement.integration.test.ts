@@ -1,11 +1,19 @@
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
+import { rm } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { dirname, join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { createDedicatedDatabase } from '../../../../packages/database/src/core/client.ts';
 import { createRuntimeFixtureDatabase } from '../../../../packages/database/src/runtime.fixture.ts';
 import { deferred } from '../../../../packages/d-entry-principal/test/host-fixture.ts';
 import { harness } from '../../../../packages/person-vm/src/test-support.ts';
-import { PostgresPersonVmStore } from '@allrice/person-vm';
+import {
+  PostgresPersonVmStore,
+  type PersonVmBinding,
+} from '@allrice/person-vm';
+import * as NativeTransport from '../native-web/transport.js';
+import { setupNativeWebFixture } from '../native-web/owner.native.fixture.js';
 import {
   closePage,
   closes,
@@ -18,25 +26,27 @@ import {
 const suite =
   process.env.ALLRICE_RUN_DB_INTEGRATION === '1' ? describe : describe.skip;
 
+async function entryBoundary(binding: PersonVmBinding) {
+  const database = await createRuntimeFixtureDatabase({ ownSchemaOnly: true });
+  closes.push(database.close);
+  const { db } = database;
+  const { personId, vmId, organizationId, instanceId, leaseEpoch } = binding;
+  const openSql = () => createDedicatedDatabase(db);
+  await db`insert into person_virtual_machines
+    (person_id,vm_id,organization_id,instance_id,lease_epoch,phase,disk_tier,native_created,egress_receipt)
+    values (${personId}, ${vmId}, ${organizationId}, ${instanceId}, ${leaseEpoch}, 'running','warm',true,
+      ${db.json({ bindingId: randomUUID(), gatewayPorts: [38990] })})`;
+  const { service } = harness(new PostgresPersonVmStore(openSql));
+  return { db, boundary: service.createAdmissionHost({ openSql }) };
+}
+
 suite('Worker page disconnect with PostgreSQL admission', () => {
   it.each(['joined', 'failed release'] as const)(
     'holds the exact permit until pending work joins and settles %s independently',
     async (mode) => {
-      const database = await createRuntimeFixtureDatabase({
-        ownSchemaOnly: true,
-      });
-      closes.push(database.close);
-      const { db } = database;
       const f = await fixture();
-      const { personId, vmId, organizationId, instanceId, leaseEpoch } =
-        f.binding;
-      const openSql = () => createDedicatedDatabase(db);
-      await db`insert into person_virtual_machines
-        (person_id,vm_id,organization_id,instance_id,lease_epoch,phase,disk_tier,native_created,egress_receipt)
-        values (${personId}, ${vmId}, ${organizationId}, ${instanceId}, ${leaseEpoch}, 'running','warm',true,
-          ${db.json({ bindingId: randomUUID(), gatewayPorts: [38990] })})`;
-      const { service } = harness(new PostgresPersonVmStore(openSql));
-      const boundary = service.createAdmissionHost({ openSql });
+      const { personId } = f.binding;
+      const { db, boundary } = await entryBoundary(f.binding);
       f.data.admission = {
         boundary,
         participant: boundary.participant('entry'),
@@ -146,5 +156,152 @@ suite('Worker page disconnect with PostgreSQL admission', () => {
       expect(await read()).toEqual([]);
     },
     25_000,
+  );
+
+  it.each(['missing', 'mismatched'] as const)(
+    'retains the permit when the real child preflight cannot prove its native reply: %s',
+    async (fault) => {
+      const roots: string[] = [];
+      const nativeCloses: (() => Promise<void>)[] = [];
+      closes.push(async () => {
+        try {
+          for (const close of nativeCloses.reverse()) await close();
+        } finally {
+          for (const root of roots)
+            await rm(root, { recursive: true, force: true });
+        }
+      });
+      const install = createRequire(
+        new URL(
+          '../../../../packages/dsh-web-composition/package.json',
+          import.meta.url,
+        ),
+      );
+      const cli = join(
+        dirname(install.resolve('@deepseek-ai/dsh/package.json')),
+        'lib/bin.js',
+      );
+      const readStarted = deferred();
+      const replyAllowed = deferred();
+      let armed = false;
+      const makeTransport = NativeTransport.nativeWebTransport;
+      const spy = vi
+        .spyOn(NativeTransport, 'nativeWebTransport')
+        .mockImplementation((...args) => {
+          const transport = makeTransport(...args);
+          return {
+            ...transport,
+            async readUnaryReply(method, body, active) {
+              if (method !== 'session/list' || !armed)
+                return transport.readUnaryReply(method, body, active);
+              readStarted.resolve();
+              await replyAllowed.promise;
+              active.throwIfAborted();
+              const wire = await transport.readUnaryReply(method, body, active);
+              if (fault === 'missing')
+                throw Error('native reply did not reach the Worker');
+              return JSON.stringify({
+                ...JSON.parse(wire),
+                rpcId: randomUUID(),
+              });
+            },
+          };
+        });
+      closes.push(async () => spy.mockRestore());
+      const beforePrompt = vi.fn(async () => undefined);
+      const f = await setupNativeWebFixture(
+        cli,
+        roots,
+        nativeCloses,
+        undefined,
+        {},
+        {
+          origin: 'http://127.0.0.1:1',
+          capability: randomUUID(),
+          provider: 'openai-codex',
+          model: 'fixture-codex',
+          modelInfo: {
+            provider: 'openai-codex',
+            id: 'fixture-codex',
+            name: 'fixture-codex',
+          },
+        },
+        beforePrompt,
+      );
+      const binding = f.owner.binding;
+      const { db, boundary } = await entryBoundary(binding);
+      const controller = new AbortController();
+      const permit = await boundary.admit(
+        f.context,
+        binding,
+        {
+          participant: 'entry',
+          operationId: randomUUID(),
+        },
+        controller.signal,
+      );
+      const scopeId = randomUUID();
+      const activate = boundary.activate(
+        permit,
+        async (current) => {
+          const activity = f.owner.acquirePrincipal(
+            {
+              scopeId,
+              identity: {
+                ...f.principalProfile,
+                personId: binding.personId,
+                organizationId: binding.organizationId,
+                threadId: null,
+              },
+              access: 'page',
+            },
+            current,
+            f.context,
+          );
+          try {
+            const page = await activity.run(current);
+            armed = true;
+            await page.invokePage(
+              {
+                kind: 'page',
+                scopeId,
+                endpoint: 'subagents/prompt',
+                args: {
+                  request: {
+                    requestId: randomUUID(),
+                    childSessionId: 'fixture-child',
+                    parentSessionId: 'fixture-root',
+                    mode: 'continuable',
+                    delivery: 'queue',
+                    content: [{ type: 'text', text: 'Synthetic preflight' }],
+                  },
+                },
+              },
+              current,
+            );
+          } finally {
+            await activity.close();
+          }
+        },
+        controller.signal,
+      );
+      const outcome = activate.catch((error: unknown) => error);
+      const rows = () =>
+        db`select disposition from person_vm_admission_permits where permit_id=${permit.permitId}`;
+      try {
+        await Promise.race([readStarted.promise, activate]);
+        controller.abort();
+        expect(await rows()).toEqual([{ disposition: 'active' }]);
+      } finally {
+        replyAllowed.resolve();
+      }
+      expect(await outcome).toMatchObject({ code: 'CLEANUP_INCOMPLETE' });
+      expect(beforePrompt).not.toHaveBeenCalled();
+      await expect(boundary.finish(permit)).rejects.toMatchObject({
+        code: 'CLEANUP_INCOMPLETE',
+      });
+      expect(await rows()).toEqual([{ disposition: 'active' }]);
+    },
+    40_000,
   );
 });

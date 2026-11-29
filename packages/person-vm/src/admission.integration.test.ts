@@ -532,6 +532,7 @@ suite(
       'mixed gateway',
       'roster',
       'join fails',
+      'caller leaves before stop',
       'detach acknowledgement lost',
       'final save rolls back',
     ] as const)(
@@ -544,6 +545,8 @@ suite(
         let detachFailed = false;
         const joining = latch();
         const joined = latch();
+        const disconnect = new AbortController();
+        const gone = Error('fixture upgrade caller disconnected');
         const vm = new PersonVmService({
           ...h.options,
           store,
@@ -568,6 +571,10 @@ suite(
               return h.native.status(binding, active);
             },
             async stop(...args) {
+              if (mode === 'caller leaves before stop') {
+                disconnect.abort(gone);
+                await args[2]?.beforeDispatch?.();
+              }
               stopCalls++;
               expect(fenced).toBe(true);
               if (mode === 'join fails')
@@ -649,15 +656,20 @@ suite(
             vm.stopRunningForUpgrade(
               h.binding,
               randomUUID(),
-              signal(),
+              AbortSignal.any([signal(), disconnect.signal]),
               async (active) => active.throwIfAborted(),
               async () => {
                 throw new Error('must not adopt the old running Host');
               },
             );
-          if (mode === 'join fails') {
-            await expect(drain()).rejects.toThrow('unjoined native exit');
-            expect(stopCalls).toBe(1);
+          if (mode === 'join fails' || mode === 'caller leaves before stop') {
+            if (mode === 'caller leaves before stop') {
+              await expect(drain()).rejects.toBe(gone);
+              expect(stopCalls).toBe(0);
+            } else {
+              await expect(drain()).rejects.toThrow('unjoined native exit');
+              expect(stopCalls).toBe(1);
+            }
             expect(await counts(personId)).toEqual(originals);
             expect(h.mounts.has(vmId)).toBe(true);
             return;
@@ -3344,6 +3356,55 @@ suite(
       ).toBe('only-returned-handle-runs');
       await h.host.finish(retry);
       expect(await counts(h.rc.actor.id)).toEqual([]);
+    });
+
+    it('retries a committed entry insert without an acknowledgement before any new entry activity can dispatch', async () => {
+      let armed = false;
+      const source = factory('entry-ack', async () => {
+        if (!armed) return;
+        armed = false;
+        throw Object.assign(
+          Error('fixture lost entry commit acknowledgement'),
+          {
+            code: 'ECONNRESET',
+          },
+        );
+      });
+      const h = await setup(source.open);
+      const retained = await permit(h, 'entry');
+      armed = true;
+      await expect(
+        h.host.admit(
+          h.rc,
+          h.binding,
+          { participant: 'entry', operationId: randomUUID() },
+          signal(),
+        ),
+      ).rejects.toThrow('fixture lost entry commit acknowledgement');
+      const permits =
+        () => db`select permit_id,disposition from person_vm_admission_permits
+        where person_id=${h.binding.personId} and participant='entry' order by permit_id`;
+      const before = await permits();
+      expect(before).toHaveLength(2);
+      expect(before.every((row) => row.disposition === 'queued')).toBe(true);
+      const retry = await permit(h, 'entry');
+      expect(await permits()).toEqual(
+        expect.arrayContaining([
+          { permit_id: retained.permitId, disposition: 'queued' },
+          { permit_id: retry.permitId, disposition: 'queued' },
+        ]),
+      );
+      expect(await permits()).toHaveLength(2);
+      expect(
+        await h.host.activate(
+          retry,
+          async () => 'only the returned permit dispatches',
+          signal(),
+        ),
+      ).toBe('only the returned permit dispatches');
+      await h.host.finish(retry);
+      await h.host.finish(retained);
+      expect(await permits()).toEqual([]);
     });
 
     it('a real COMMIT followed by PG loss joins its actual delivery before end and never issues a post-close rollback', async () => {

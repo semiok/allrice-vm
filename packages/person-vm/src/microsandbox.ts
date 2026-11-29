@@ -137,6 +137,12 @@ function assertSocketHome(home: string) {
     throw new PersonVmError('PROVIDER_FAILED');
 }
 
+type NativeStopOptions = Readonly<{
+  requireStopped: true;
+  verifyPredecessorNames?: true;
+  beforeDispatch?: () => Promise<void>;
+}>;
+
 export interface PersonVmNativePort extends PersonVmGuestBootstrapPort {
   prepare(
     binding: PersonVmBinding,
@@ -212,7 +218,7 @@ export interface PersonVmNativePort extends PersonVmGuestBootstrapPort {
   stop(
     binding: PersonVmBinding,
     signal: AbortSignal,
-    options?: Readonly<{ requireStopped: true; verifyPredecessorNames?: true }>,
+    options?: NativeStopOptions,
   ): Promise<void>;
   /** Optional Host-only retirement operations. */
   stopIdle?(
@@ -1444,7 +1450,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
   async stop(
     binding: PersonVmBinding,
     signal: AbortSignal,
-    options?: Readonly<{ requireStopped: true; verifyPredecessorNames?: true }>,
+    options?: NativeStopOptions,
   ) {
     const paths = this.homes.get(binding.vmId);
     if (options?.verifyPredecessorNames && !paths)
@@ -1460,6 +1466,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     // An exiting runtime can publish Stopped before releasing ownership.
     // The native stop operation joins the known runtime before we detach.
     if (prior?.retainedLegacy) {
+      await options?.beforeDispatch?.();
       await this.command(binding, ['stop', prior.retainedLegacy], signal);
       const retained = await this.namedStatus(
         binding,
@@ -1470,6 +1477,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
         throw new PersonVmError('CLEANUP_INCOMPLETE');
     }
     if (state === 'absent') return;
+    await options?.beforeDispatch?.();
     await this.command(binding, ['stop', this.name(binding)], signal);
     const after = await this.status(binding, signal);
     if (after !== 'stopped' && after !== 'absent')
