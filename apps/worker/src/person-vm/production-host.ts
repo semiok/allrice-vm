@@ -19,7 +19,7 @@ import {
   openDatabaseNotifications,
   readApplicationBuiltinModules,
   readContentPrincipal,
-  readPersonNativeWebRoster,
+  readPersonNativeWebRosterInTransaction,
   readPersonVmDiskPreparationForegroundBusy,
   readPersonVmDiskPreparationRoster,
   readPersonVmDiskPreparationTarget,
@@ -1010,7 +1010,12 @@ export function createProductionPersonVmHost(input: {
         employeeRuntime,
         archive: {
           subscribe: subscribeDEntryEmployeeArchive,
-          confirm: confirmDEntryEmployeeArchive,
+          confirm: (identity, signal) =>
+            withBoundedPersonVmWakeAuthorityRead(
+              trustedDatabase,
+              signal,
+              (tx) => confirmDEntryEmployeeArchive(identity, tx),
+            ),
         },
         memoryGuestPlan: providers.memoryGuestPlan,
         commandMemory: {
@@ -1097,9 +1102,11 @@ export function createProductionPersonVmHost(input: {
               return wake.prepareStopWithWake(request, signal);
 
             const { binding, context } = request;
-            const roster = await readPersonNativeWebRoster(
-              context,
+            const roster = await withBoundedPersonVmWakeAuthorityRead(
               trustedDatabase,
+              signal,
+              (tx, active) =>
+                readPersonNativeWebRosterInTransaction(context, tx, active),
             );
             signal.throwIfAborted();
             const plan = await wake.prepareStopWithWake(request, signal);
@@ -1348,7 +1355,7 @@ export function createProductionPersonVmHost(input: {
         const roster = await withBoundedPersonVmWakeAuthorityRead(
           trustedDatabase,
           signal,
-          (tx) => readCurrentPersonVmWakeRoster(tx, binding),
+          (tx, active) => readCurrentPersonVmWakeRoster(tx, binding, active),
         );
         signal.throwIfAborted();
         if (!roster) throw new PersonVmError('ACTIVITY_UNKNOWN');
@@ -1382,6 +1389,7 @@ export function createProductionPersonVmHost(input: {
                     binding,
                     roster.entries,
                     true,
+                    active,
                   );
                   if (current?.digest !== roster.digest)
                     throw new PersonVmError('ACTIVITY_UNKNOWN');
@@ -1442,36 +1450,19 @@ export function createProductionPersonVmHost(input: {
           active.throwIfAborted();
         };
         await check(signal);
-        // Normal idle samples on a complete running group never need an
-        // extra physical lease. The later native/SQL sample rechecks it.
+        // A complete running group needs no extra entry permit. The later
+        // native and SQL sample still rechecks its authority.
         const roster = await readActivityRoster(binding, signal);
         if (
           !nativeStartup.activityRosterFits(binding, roster) ||
           nativeStartup.activityRosterIsCurrent(binding, roster, signal)
         )
           return;
-        await admission.recoverJoinedPublicEgress(binding.personId, signal);
-        await store.withLease(
-          binding.personId,
-          {
-            now: () => new Date(),
-            ttlMs: providers!.configuration.lifecycle.leaseTtlMs,
-          },
-          async (lease) => {
-            const row = lease.row;
-            if (
-              !row?.instanceId ||
-              row.phase !== 'running' ||
-              !row.egressReceipt ||
-              row.holds.length ||
-              !(Date.parse(row.lastActivityAt) <= idleBefore) ||
-              !sameVmBinding({ ...row, instanceId: row.instanceId }, binding)
-            )
-              return;
-            const active = AbortSignal.any([signal, lease.signal]);
-            await lease.assertAdmissionOpen(true);
-            await admission.assertIdleRosterCanOpen(binding, active);
-            await nativeStartup.completeActivityRoster(
+        await admission.withActivityRosterEntry(
+          binding,
+          check,
+          (active) =>
+            nativeStartup.completeActivityRoster(
               binding,
               activityRosterAuthority(binding, async (tx, checking) => {
                 if (scheduledRoster) {
@@ -1481,6 +1472,7 @@ export function createProductionPersonVmHost(input: {
                     binding,
                     scheduledRoster.entries,
                     true,
+                    checking,
                   );
                   if (current?.digest !== scheduledRoster.digest)
                     throw new PersonVmError('AUTHORIZATION_DENIED');
@@ -1492,13 +1484,10 @@ export function createProductionPersonVmHost(input: {
                   throw new PersonVmError('AUTHORIZATION_DENIED');
                 checking.throwIfAborted();
               }),
-              async (checking) => {
-                await lease.guard();
-                await check(checking);
-              },
+              check,
               active,
-            );
-          },
+            ),
+          signal,
         );
       }
 
@@ -1780,8 +1769,34 @@ export function createProductionPersonVmHost(input: {
                 instanceId: row.instanceId,
                 leaseEpoch: row.leaseEpoch,
               };
-              const drain = () => {
-                let completedRoster = false;
+              const drain = async () => {
+                const startup = requireStartup();
+                if (startup.isLiveSlottedBinding(binding)) {
+                  const roster = await readActivityRoster(binding, deadline);
+                  if (!startup.activityRosterFits(binding, roster))
+                    throw new PersonVmError('RUNTIME_NOT_READY');
+                  if (
+                    !startup.activityRosterIsCurrent(binding, roster, deadline)
+                  )
+                    await admission.withActivityRosterEntry(
+                      binding,
+                      authorize,
+                      (active) =>
+                        startup.completeActivityRoster(
+                          binding,
+                          activityRosterAuthority(
+                            binding,
+                            async (tx, checking) => {
+                              await requireCurrentPlatformAdmin(context, tx);
+                              checking.throwIfAborted();
+                            },
+                          ),
+                          authorize,
+                          active,
+                        ),
+                      deadline,
+                    );
+                }
                 return vm.stopRunningForUpgrade(
                   binding,
                   randomUUID(),
@@ -1791,22 +1806,6 @@ export function createProductionPersonVmHost(input: {
                     const wake = scheduledWake;
                     if (!wake) throw new PersonVmError('ACTIVITY_UNKNOWN');
                     await request.assertStopCurrent(reading);
-                    const startup = requireStartup();
-                    if (!completedRoster) {
-                      await startup.completeActivityRoster(
-                        request.binding,
-                        activityRosterAuthority(
-                          request.binding,
-                          async (tx, active) => {
-                            await requireCurrentPlatformAdmin(context, tx);
-                            active.throwIfAborted();
-                          },
-                        ),
-                        request.assertStopCurrent,
-                        reading,
-                      );
-                      completedRoster = true;
-                    }
                     const catalogs = startup.activityCatalogs(
                       request.binding,
                       reading,
@@ -1814,11 +1813,13 @@ export function createProductionPersonVmHost(input: {
                     const roster = await withBoundedPersonVmWakeAuthorityRead(
                       trustedDatabase,
                       reading,
-                      (tx) =>
+                      (tx, active) =>
                         readCompletePersonVmWakeRoster(
                           tx,
                           request.binding,
                           catalogs.map(({ endpoint }) => endpoint),
+                          false,
+                          active,
                         ),
                     );
                     reading.throwIfAborted();
@@ -1963,10 +1964,7 @@ export function createProductionPersonVmHost(input: {
             reopen = vm.fenceWorkerStartup();
             await vm.settleRetainedStartupMounts(signal);
             for (const { binding } of ownedVms.values()) {
-              await admission.recoverJoinedPublicEgress(
-                binding.personId,
-                signal,
-              );
+              await admission.recoverJoinedPermits(binding.personId, signal);
               await vm.recoverStoppedEntryWork(binding, signal);
               await vm.assertWorkerShutdownSafe(binding, signal);
             }

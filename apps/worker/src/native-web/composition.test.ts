@@ -1342,6 +1342,7 @@ it.each([
         personId: f.binding.personId,
         organizationId: f.binding.organizationId,
       }),
+      expect.any(AbortSignal),
     );
     expect(
       hotGuest.bootstrap.mock.calls[0]?.[2]?.files.every(({ path }) =>

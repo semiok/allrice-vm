@@ -7,7 +7,7 @@ import {
   createPostgresPersonVmScheduledWakeStore,
   readCompletePersonVmWakeRoster,
   withBoundedPersonVmWakeAuthorityRead,
-  readPersonNativeWebRoster,
+  readPersonNativeWebRosterInTransaction,
   readPersonVmWakeRoster,
   getDatabase,
   type ScheduledWakeClaim,
@@ -275,15 +275,26 @@ export function createProductionScheduledWake(input: {
           await request.assertStopCurrent(signal);
           const roster =
             'context' in request
-              ? await readPersonNativeWebRoster(request.context, input.database)
+              ? await withBoundedPersonVmWakeAuthorityRead(
+                  input.database,
+                  signal,
+                  (tx, active) =>
+                    readPersonNativeWebRosterInTransaction(
+                      request.context,
+                      tx,
+                      active,
+                    ),
+                )
               : await withBoundedPersonVmWakeAuthorityRead(
                   input.database,
                   signal,
-                  (tx) =>
+                  (tx, active) =>
                     readCompletePersonVmWakeRoster(
                       tx,
                       binding,
                       request.scheduledRoster.entries,
+                      false,
+                      active,
                     ),
                 );
           signal.throwIfAborted();
@@ -414,7 +425,14 @@ export function createProductionScheduledWake(input: {
       const roster = await withBoundedPersonVmWakeAuthorityRead(
         input.database,
         signal,
-        (tx) => readCompletePersonVmWakeRoster(tx, binding, expected.entries),
+        (tx, active) =>
+          readCompletePersonVmWakeRoster(
+            tx,
+            binding,
+            expected.entries,
+            false,
+            active,
+          ),
       );
       signal.throwIfAborted();
       if (paused || roster?.digest !== expected.digest)

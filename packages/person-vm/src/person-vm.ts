@@ -2726,7 +2726,7 @@ export class PersonVmService
   ) {
     if (!admissionOwned) {
       if (lease.row)
-        await this.admissionHost?.recoverJoinedPublicEgress(
+        await this.admissionHost?.recoverJoinedPermits(
           lease.row.personId,
           signal,
         );
@@ -2754,10 +2754,7 @@ export class PersonVmService
   ) {
     const binding = bindingOf(row);
     if (row.holds.length) throw new PersonVmError('VM_ACTIVE');
-    await this.admissionHost?.recoverJoinedPublicEgress(
-      binding.personId,
-      signal,
-    );
+    await this.admissionHost?.recoverJoinedPermits(binding.personId, signal);
     await lease.assertAdmissionOpen(true);
     if (
       !this.admissionShared ||

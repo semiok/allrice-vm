@@ -114,9 +114,9 @@ export class PersonVmAdmissionHost
   >();
   // Exact local owners only. Retain releases after a failed DB acknowledgement
   // if we never dispatched the transfer or have already joined it.
-  private readonly publicEgressReleases = new Map<
+  private readonly joinedPermitReleases = new Map<
     string,
-    Map<string, string>
+    Map<string, { participant: PersonVmAdmissionParticipant; owner: string }>
   >();
   // Only failed admit calls that never returned a handle/callback. Not TTL takeover.
   private readonly unacknowledged = new Set<string>();
@@ -605,6 +605,72 @@ export class PersonVmAdmissionHost
     return this.admitBound(binding, input, signal, authorize);
   }
 
+  /** Trusted worker-only native roster preparation. Use the existing entry
+   * permit so a stop cannot race the launch and the gateway stays admissible.
+   * The callback owns its exact native child and reports unconfirmed cleanup. */
+  async withActivityRosterEntry(
+    binding: PersonVmBinding,
+    authorize: (signal: AbortSignal) => Promise<void>,
+    prepare: (signal: AbortSignal) => Promise<void>,
+    signal: AbortSignal,
+  ) {
+    const personId = binding.personId;
+    await authorize(signal);
+    await this.recoverJoinedPermits(personId, signal);
+    const permit = await this.admitBound(
+      binding,
+      { participant: 'entry', operationId: 'native-roster-preparation' },
+      signal,
+      (_binding, active) => authorize(active),
+      (permitId, owner) =>
+        this.retainJoinedPermitRelease(personId, permitId, 'entry', owner),
+    );
+    let outcome: { error: unknown } | undefined;
+    try {
+      if (permit.disposition === 'deferred')
+        throw new PersonVmError('LEASE_CONFLICT');
+      outcome = await this.activate(
+        permit,
+        async (active) => {
+          try {
+            await prepare(active);
+            return undefined;
+          } catch (error) {
+            if (
+              error instanceof PersonVmError &&
+              error.code === 'CLEANUP_INCOMPLETE'
+            )
+              throw error;
+            return { error };
+          }
+        },
+        signal,
+      );
+    } catch (error) {
+      outcome = { error };
+    }
+    try {
+      await this.finish(permit);
+    } catch (error) {
+      if (!this.owned(permit).joined)
+        throw new PersonVmError('CLEANUP_INCOMPLETE', {
+          cause: new AggregateError(
+            outcome ? [outcome.error, error] : [error],
+            'Native roster preparation did not join',
+          ),
+        });
+      const owned = this.owned(permit);
+      this.retainJoinedPermitRelease(
+        personId,
+        permit.permitId,
+        'entry',
+        owned.owner,
+      );
+      throw error;
+    }
+    if (outcome) throw outcome.error;
+  }
+
   /** Host-only lifetime for traffic already authenticated to the exact VM
    * proxy. It can never wake a VM or authorize an actor or managed route. */
   async withPublicEgress(
@@ -613,14 +679,14 @@ export class PersonVmAdmissionHost
     transfer: (signal: AbortSignal) => Promise<void>,
   ) {
     const personId = binding.personId;
-    await this.recoverJoinedPublicEgress(personId, signal);
+    await this.recoverJoinedPermits(personId, signal);
     const permit = await this.admitBound(
       binding,
       { participant: 'gateway', operationId: randomUUID() },
       signal,
       async (_bound, active) => active.throwIfAborted(),
       (permitId, owner) =>
-        this.retainPublicEgressRelease(personId, permitId, owner),
+        this.retainJoinedPermitRelease(personId, permitId, 'gateway', owner),
     );
     let failed: { error: unknown } | undefined;
     try {
@@ -635,7 +701,12 @@ export class PersonVmAdmissionHost
     } catch (cleanup) {
       const owned = this.owned(permit);
       if (owned.joined && !owned.unsafe)
-        this.retainPublicEgressRelease(personId, permit.permitId, owned.owner);
+        this.retainJoinedPermitRelease(
+          personId,
+          permit.permitId,
+          'gateway',
+          owned.owner,
+        );
       if (failed)
         throw new AggregateError(
           [failed.error, cleanup],
@@ -649,31 +720,32 @@ export class PersonVmAdmissionHost
     if (failed) throw failed.error;
   }
 
-  private retainPublicEgressRelease(
+  private retainJoinedPermitRelease(
     personId: string,
     permitId: string,
+    participant: PersonVmAdmissionParticipant,
     owner: string,
   ) {
-    const releases = this.publicEgressReleases.get(personId) ?? new Map();
-    releases.set(permitId, owner);
-    this.publicEgressReleases.set(personId, releases);
+    const releases = this.joinedPermitReleases.get(personId) ?? new Map();
+    releases.set(permitId, { participant, owner });
+    this.joinedPermitReleases.set(personId, releases);
   }
 
-  async recoverJoinedPublicEgress(personId: string, signal: AbortSignal) {
-    const releases = this.publicEgressReleases.get(personId);
+  async recoverJoinedPermits(personId: string, signal: AbortSignal) {
+    const releases = this.joinedPermitReleases.get(personId);
     if (!releases) return;
-    for (const [permitId, owner] of [...releases]) {
+    for (const [permitId, { participant, owner }] of [...releases]) {
       await this.releasePermitRecord(
         personId,
-        'gateway',
+        participant,
         permitId,
         owner,
         signal,
       );
       releases.delete(permitId);
     }
-    if (!releases.size && this.publicEgressReleases.get(personId) === releases)
-      this.publicEgressReleases.delete(personId);
+    if (!releases.size && this.joinedPermitReleases.get(personId) === releases)
+      this.joinedPermitReleases.delete(personId);
   }
 
   private async admitBound(
@@ -1379,24 +1451,6 @@ export class PersonVmAdmissionHost
       },
     );
   }
-  /** Caller owns the exact physical VM lease. Activity preparation must not
-   * compete with an admitted foreground operation or a deferred request. */
-  async assertIdleRosterCanOpen(binding: PersonVmBinding, signal: AbortSignal) {
-    await this.options.shared.transaction(
-      binding.personId,
-      signal,
-      async (tx) => {
-        checkAdmissionBinding(tx, binding);
-        for (const participant of ['entry', 'gateway'] as const) {
-          const counts = await this.options.shared.counts(tx, participant);
-          if (counts.active || counts.queued || counts.deferred)
-            throw new PersonVmError('VM_ACTIVE');
-        }
-      },
-      true,
-    );
-  }
-
   private async readIdleCandidate(
     binding: PersonVmBinding,
     row: VmRecord | null,
@@ -1411,7 +1465,7 @@ export class PersonVmAdmissionHost
       !sameBinding(bindingOf(row), binding)
     )
       return undefined;
-    await this.recoverJoinedPublicEgress(binding.personId, signal);
+    await this.recoverJoinedPermits(binding.personId, signal);
     const observations = await this.options.shared.transaction(
       binding.personId,
       signal,

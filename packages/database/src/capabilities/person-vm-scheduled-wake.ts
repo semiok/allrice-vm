@@ -233,8 +233,10 @@ export async function readPersonVmWakeRoster(
 export async function readCurrentPersonVmWakeRoster(
   tx: TransactionSql,
   binding: PersonVmBinding,
+  signal?: AbortSignal,
 ) {
-  const census = await readNativeWebEmployeeIds(tx, binding);
+  const census = await readNativeWebEmployeeIds(tx, binding, false, signal);
+  signal?.throwIfAborted();
   return readWakeRosterEntries(tx, binding, [...census.keys()], false);
 }
 
@@ -244,10 +246,12 @@ export async function readCompletePersonVmWakeRoster(
   binding: PersonVmBinding,
   expected: PersonVmWebRoster['entries'],
   lock = false,
+  signal?: AbortSignal,
 ) {
+  signal?.throwIfAborted();
   const roster = await readPersonVmWakeRoster(tx, binding, expected, lock);
   if (!roster) return null;
-  const census = await readNativeWebEmployeeIds(tx, binding);
+  const census = await readNativeWebEmployeeIds(tx, binding, false, signal);
   return census.size === roster.entries.length &&
     roster.entries.every(({ employeeInstanceId }) =>
       census.has(employeeInstanceId),
@@ -517,7 +521,7 @@ export async function withOwnedPersonVmAuthorityTransaction<T>(
 export function withBoundedPersonVmWakeAuthorityRead<T>(
   sql: Sql,
   signal: AbortSignal,
-  read: (tx: TransactionSql) => Promise<T>,
+  read: (tx: TransactionSql, active: AbortSignal) => Promise<T>,
 ) {
   return withOwnedPersonVmAuthorityTransaction(
     sql,
@@ -526,7 +530,7 @@ export function withBoundedPersonVmWakeAuthorityRead<T>(
     async (tx, active) => {
       await tx`set local statement_timeout = '2s'`;
       active.throwIfAborted();
-      return read(tx);
+      return read(tx, active);
     },
   );
 }

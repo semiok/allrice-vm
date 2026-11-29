@@ -115,7 +115,10 @@ export function createAssignedNativeWebStartup(input: {
   readRoster?: typeof readPersonNativeWebRoster;
   archive?: {
     subscribe: typeof subscribeDEntryEmployeeArchive;
-    confirm: typeof confirmDEntryEmployeeArchive;
+    confirm(
+      identity: Parameters<typeof confirmDEntryEmployeeArchive>[0],
+      signal: AbortSignal,
+    ): ReturnType<typeof confirmDEntryEmployeeArchive>;
   };
   employeeRuntime?: Readonly<{
     maxRunning?: number;
@@ -344,12 +347,19 @@ export function createAssignedNativeWebStartup(input: {
     }
     return false;
   }
-  function confirmArchive(group: RunningGroup, endpoint: Endpoint) {
-    return input.archive?.confirm({
-      ...endpoint,
-      organizationId: group.binding.organizationId,
-      personId: group.binding.personId,
-    });
+  function confirmArchive(
+    group: RunningGroup,
+    endpoint: Endpoint,
+    signal: AbortSignal,
+  ) {
+    return input.archive?.confirm(
+      {
+        ...endpoint,
+        organizationId: group.binding.organizationId,
+        personId: group.binding.personId,
+      },
+      signal,
+    );
   }
   async function joinEmployeeOwner(group: RunningGroup, owner: NativeWebOwner) {
     const exited = owner.retireAfterJobExit(group.binding);
@@ -378,7 +388,7 @@ export function createAssignedNativeWebStartup(input: {
             if (!group.ready || signal.aborted) return;
             const endpoint = ownerEndpoint(group, employeeId);
             if (!endpoint || group.blockedEmployees.has(employeeId)) continue;
-            if (await confirmArchive(group, endpoint)) {
+            if (await confirmArchive(group, endpoint, signal)) {
               if (!group.ready || signal.aborted) return;
               await retireEmployee(group, endpoint, owner, () =>
                 joinEmployeeOwner(group, owner),
@@ -718,7 +728,8 @@ export function createAssignedNativeWebStartup(input: {
           const prior = ownerEndpoint(group, id);
           if (!prior) throw new PersonVmError('CLEANUP_INCOMPLETE');
           const candidate = physicalSlot(prior);
-          if (!candidate || !(await confirmArchive(group, prior))) continue;
+          if (!candidate || !(await confirmArchive(group, prior, signal)))
+            continue;
           await scope.assertCurrent();
           try {
             await retireEmployee(group, prior, owner, () =>
@@ -1478,7 +1489,7 @@ export function createAssignedNativeWebStartup(input: {
             // any other async check can reject or leave the cleanup detached.
             await retireEmployee(group, endpoint, owner, () => exited);
           } else {
-            if (!(await confirmArchive(group, endpoint)))
+            if (!(await confirmArchive(group, endpoint, signal)))
               throw new PersonVmError('ACTIVITY_UNKNOWN');
             await check(signal);
             assertGroup();

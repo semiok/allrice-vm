@@ -196,6 +196,45 @@ suite(
         },
       };
     }
+    it('keeps gateway admission open while an entry permit protects roster preparation', async () => {
+      const f = await setup();
+      const store = new PostgresPersonVmStore(f.physical.open);
+      const check = async (active: AbortSignal) => active.throwIfAborted();
+      let ran = false;
+      await f.host.withActivityRosterEntry(
+        f.binding,
+        check,
+        async (active) => {
+          ran = true;
+          expect((await store.read(f.binding.personId))?.leaseOwner).toBeNull();
+          const accepted = await f.host.admit(
+            f.rc,
+            f.binding,
+            {
+              participant: 'gateway',
+              operationId: randomUUID(),
+            },
+            active,
+          );
+          expect(accepted.disposition).toBe('queued');
+          await f.host.finish(accepted);
+          await expect(
+            store.withLease(
+              f.binding.personId,
+              { now: f.now, ttlMs: 90_000 },
+              (lease) => lease.assertAdmissionOpen(true),
+            ),
+          ).rejects.toMatchObject({ code: 'VM_ACTIVE' });
+        },
+        signal(),
+      );
+      expect(ran).toBe(true);
+      await store.withLease(
+        f.binding.personId,
+        { now: f.now, ttlMs: 90_000 },
+        (lease) => lease.assertAdmissionOpen(true),
+      );
+    });
     it('restarts an orphan only for the current foreground open and keeps the original disk', async () => {
       const h = await setup();
       const store = new PostgresPersonVmStore(h.physical.open);
@@ -1803,9 +1842,9 @@ suite(
       expect(transfer).not.toHaveBeenCalled();
       const active = [{ disposition: 'queued', count: 1 }];
       expect(await counts(h.rc.actor.id)).toEqual(active);
-      await h.peer.recoverJoinedPublicEgress(h.binding.personId, signal());
+      await h.peer.recoverJoinedPermits(h.binding.personId, signal());
       expect(await counts(h.rc.actor.id)).toEqual(active);
-      await h.host.recoverJoinedPublicEgress(h.binding.personId, signal());
+      await h.host.recoverJoinedPermits(h.binding.personId, signal());
       expect(await counts(h.rc.actor.id)).toEqual([]);
     });
 
@@ -1828,7 +1867,7 @@ suite(
       await db.unsafe(
         'drop trigger fixture_block_delete on person_vm_admission_permits',
       );
-      await h.host.recoverJoinedPublicEgress(h.binding.personId, signal());
+      await h.host.recoverJoinedPermits(h.binding.personId, signal());
       expect(await counts(h.rc.actor.id)).toEqual([]);
     });
 
