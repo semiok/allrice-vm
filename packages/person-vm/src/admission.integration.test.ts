@@ -369,7 +369,7 @@ suite(
       }
     });
 
-    it.each(['shutdown', 'foreground', 'upgrade'] as const)(
+    it.each(['shutdown', 'foreground', 'upgrade', 'stop'] as const)(
       'recovers an unacknowledged probe with original ownership and native stop proof for %s',
       async (route) => {
         const f = await setup();
@@ -432,6 +432,11 @@ suite(
             reopen();
           }
           expect(prepare).not.toHaveBeenCalled();
+        } else if (route === 'stop') {
+          await expect(f.service.stop(f.rc, signal())).resolves.toMatchObject({
+            phase: 'stopped',
+            diskRetained: true,
+          });
         } else {
           await expect(
             f.service.recoverStoppedEntryWork(f.binding, signal()),

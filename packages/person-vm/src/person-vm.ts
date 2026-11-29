@@ -423,6 +423,10 @@ export class PersonVmService
     options: {
       allowClosed?: boolean;
       joinOfflinePreparation?: boolean;
+      beforeLease?(identity: {
+        personId: string;
+        organizationId: string;
+      }): Promise<void>;
       beforeClaim?: Parameters<PersonVmStore['withLease']>[1]['beforeClaim'];
       observeRelease?: Parameters<
         PersonVmStore['withLease']
@@ -430,6 +434,7 @@ export class PersonVmService
     } = {},
   ) {
     const identity = await this.identity(context, action, signal);
+    await options.beforeLease?.(identity);
     const foreground =
       this.options.diskPool && (action === 'create' || action === 'start');
     const workWithLease = () =>
@@ -2721,8 +2726,27 @@ export class PersonVmService
     );
   }
   async stop(context: RequestContext, signal: AbortSignal) {
-    return this.leased(context, 'stop', signal, (lease, _identity, current) =>
-      this.stopOwned(context, lease, current),
+    return this.leased(
+      context,
+      'stop',
+      signal,
+      (lease, _identity, current) => this.stopOwned(context, lease, current),
+      {
+        beforeLease: async (identity) => {
+          const host = this.admissionHost;
+          if (!host) return;
+          await host.recoverJoinedPermits(identity.personId, signal, true);
+          const row = await this.options.store.read(identity.personId);
+          if (
+            !row?.instanceId ||
+            row.organizationId !== identity.organizationId
+          )
+            return;
+          const binding = bindingOf(row);
+          if (host.stoppedRosterRecoveryPermit(binding))
+            await this.recoverStoppedEntryWork(binding, signal);
+        },
+      },
     );
   }
   private async stopOwned(
