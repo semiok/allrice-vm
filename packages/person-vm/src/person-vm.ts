@@ -2217,6 +2217,7 @@ export class PersonVmService
       idle?: IdleStopGuard;
       nativeAlreadyJoined?: boolean;
       requireNativeStopped?: boolean;
+      afterRequiredStop?: (signal: AbortSignal) => Promise<void>;
       /** This attempt never dispatched, and the prior epoch already released. */
       unstartedCapacity?: boolean;
       carryWake?: { planId: string; recorded: boolean };
@@ -2224,6 +2225,9 @@ export class PersonVmService
     },
   ) {
     const { idle, onDetached } = completion ?? {};
+    const predecessorReceipt = completion?.afterRequiredStop
+      ? row.egressReceipt
+      : null;
     const retainedDeletion = reason === 'delete' && row.phase === 'deleted';
     const platformDetach = reason === 'delete' && onDetached !== undefined;
     let failed = false;
@@ -2310,6 +2314,7 @@ export class PersonVmService
       await lease.guard();
       stopped = await stopAndConfirm(signal);
       if (!stopped) throw new PersonVmError('CLEANUP_INCOMPLETE');
+      await completion.afterRequiredStop?.(signal);
     }
     if (row.egressReceipt) {
       try {
@@ -2390,6 +2395,9 @@ export class PersonVmService
         failed = true;
       }
     } else failed = true;
+    // Keep the fenced predecessor identity for an exact retry even if
+    // egress was revoked before the disk detach failed.
+    if (failed && predecessorReceipt) row.egressReceipt = predecessorReceipt;
     row.phase = failed ? 'failed' : retainedDeletion ? 'deleted' : 'stopped';
     const carry = !failed && canCarryWake && completion?.carryWake;
     await lease.save(row, {
@@ -2856,10 +2864,14 @@ export class PersonVmService
       await assertAuthority?.(signal);
       signal.throwIfAborted();
       await lease.guard();
-      const mount = await this.options.disk.verifyAttachedMount?.(
-        { vmId: row.vmId, tier: row.diskTier },
-        signal,
-      );
+      const mount =
+        (await this.options.disk.verifyAttachedMount?.(
+          { vmId: row.vmId, tier: row.diskTier },
+          signal,
+        )) ??
+        (recoverPredecessor && row.phase === 'failed'
+          ? await this.mounted(row, signal, lease)
+          : null);
       if (!mount || !this.options.native.readAttachedStatus)
         throw new PersonVmError('ACTIVITY_UNKNOWN');
       await lease.guard();
@@ -2877,15 +2889,13 @@ export class PersonVmService
       )
         throw new PersonVmError('ACTIVITY_UNKNOWN');
       if (recoverPredecessor) {
-        if (state === 'stopped' || state === 'absent') {
-          await assertAuthority?.(signal);
-          await this.admissionHost?.recoverPreviousStoppedEntries(
-            lease,
-            binding,
-            signal,
-          );
-        }
-        await assertNoPermits();
+        if (state === 'running') throw new PersonVmError('ACTIVITY_UNKNOWN');
+        await this.admissionHost?.reconcilePreviousStoppedEntries(
+          lease,
+          binding,
+          signal,
+          false,
+        );
       }
       const assertCurrent = async (active: AbortSignal) => {
         await lease.guard();
@@ -2915,6 +2925,24 @@ export class PersonVmService
           : undefined,
         'stop.upgrade',
         state !== 'running',
+        recoverPredecessor
+          ? async (native) => {
+              const active = AbortSignal.any([signal, native]);
+              await assertCurrent(active);
+              await lease.audit(row, {
+                requestId,
+                action: 'stop.upgrade-dispatch',
+                result: 'succeeded',
+              });
+              await this.admissionHost?.reconcilePreviousStoppedEntries(
+                lease,
+                binding,
+                active,
+                true,
+              );
+              await assertNoPermits();
+            }
+          : undefined,
       );
       if (state === 'running') this.options.observeOwnedStop?.(binding);
       return stopped;
@@ -3073,6 +3101,7 @@ export class PersonVmService
     idle?: IdleStopGuard,
     action = 'stop',
     requireNativeStopped = false,
+    afterRequiredStop?: (signal: AbortSignal) => Promise<void>,
   ) {
     await lease.audit(row, {
       requestId,
@@ -3090,6 +3119,7 @@ export class PersonVmService
           audit: stoppedAudit,
           idle,
           requireNativeStopped,
+          afterRequiredStop,
         });
       else await lease.audit(row, stoppedAudit);
       return view(row);

@@ -1130,11 +1130,13 @@ export class PersonVmAdmissionHost
   }
 
   /** Caller holds the physical lease and the prior Worker's ingress fence,
-   * and has verified the exact native instance is stopped or absent. */
-  async recoverPreviousStoppedEntries(
+   * and has read the exact native instance as stopped or absent. Deletion
+   * additionally requires the native stop operation to have joined. */
+  async reconcilePreviousStoppedEntries(
     lease: VmLease,
     binding: PersonVmBinding,
     signal: AbortSignal,
+    nativeJoined: boolean,
   ) {
     const token = lease.ownerToken;
     if (!token) throw new PersonVmError('LEASE_LOST');
@@ -1165,7 +1167,7 @@ export class PersonVmAdmissionHost
           )
         )
           throw new PersonVmError('VM_ACTIVE');
-        if (!blocking.length) return [];
+        if (!nativeJoined || !blocking.length) return [];
         const removed = await tx.sql`delete from person_vm_admission_permits
           where person_id=${binding.personId} and participant='entry'
             and vm_id=${binding.vmId} and organization_id=${binding.organizationId}

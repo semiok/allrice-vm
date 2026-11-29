@@ -5,6 +5,7 @@ import { Context } from '@deepseek-ai/cordis';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import { WorkspaceId } from '@deepseek-ai/dsh-workspace';
 import TypertRegistry from '@deepseek-ai/dsh-typert-registry';
+import { RemoteError } from '@deepseek-ai/dsh-typert-protocol';
 import {
   clientRequestSchema,
   serverResponseSchema,
@@ -642,9 +643,16 @@ export async function openNativeWebOwner(input: {
       ]),
     );
     readSettled();
-    return result.ok
-      ? { ok: true as const, value: method.result.create().parse(result.value) }
-      : result;
+    if (!result.ok)
+      throw new RemoteError(
+        result.error.code,
+        result.error.message,
+        result.error.details,
+      );
+    return {
+      ok: true as const,
+      value: method.result.create().parse(result.value),
+    };
   }
   // The same exported object is used by startup proof and admitted page reads.
   // It is replaced with the actual native owner at every new VM epoch.

@@ -528,12 +528,19 @@ suite(
       'wrong epoch',
       'local activity',
       'gateway',
+      'mixed gateway',
+      'join fails',
+      'detach acknowledgement lost',
     ] as const)(
       'upgrade reconciles only fenced, stopped and exact predecessor entry rows: %s',
       async (mode) => {
         const h = await setup();
         const store = new PostgresPersonVmStore(h.physical.open);
         let fenced = false;
+        let stopCalls = 0;
+        let detachFailed = false;
+        const joining = latch();
+        const joined = latch();
         const vm = new PersonVmService({
           ...h.options,
           store,
@@ -542,6 +549,13 @@ suite(
             async verifyAttachedMount({ vmId }) {
               return h.mounts.has(vmId) ? '/synthetic/' + vmId : null;
             },
+            async detach(...args) {
+              await h.options.disk.detach(...args);
+              if (mode === 'detach acknowledgement lost' && !detachFailed) {
+                detachFailed = true;
+                throw new Error('lost detach acknowledgement');
+              }
+            },
           },
           native: {
             ...h.native,
@@ -549,6 +563,17 @@ suite(
               expect(fenced).toBe(true);
               expect(binding).toEqual(h.binding);
               return h.native.status(binding, active);
+            },
+            async stop(...args) {
+              stopCalls++;
+              expect(fenced).toBe(true);
+              if (mode === 'join fails')
+                throw new Error('unjoined native exit');
+              if (mode === 'stopped') {
+                joining.resolve();
+                await joined.promise;
+              }
+              await h.native.stop(...args);
             },
           },
           ownsEgressReceipt: () => false,
@@ -589,29 +614,63 @@ suite(
         } else {
           // The predecessor format has no process witness. Only the exact
           // stopped instance plus the independent old Worker fence can qualify it.
-          await db`insert into person_vm_admission_permits
-            (permit_id,person_id,vm_id,organization_id,instance_id,lease_epoch,
-            participant,operation_id,owner_ref,disposition)
-            values (${randomUUID()},${personId},${vmId},${organizationId},${instanceId},
-               ${mode === 'wrong epoch' ? leaseEpoch - 1 : leaseEpoch},
-               ${mode === 'gateway' ? 'gateway' : 'entry'},${randomUUID()},${randomUUID()},'active')`;
+          const participants =
+            mode === 'mixed gateway'
+              ? ['entry', 'gateway']
+              : [mode === 'gateway' ? 'gateway' : 'entry'];
+          for (const participant of participants)
+            await db`insert into person_vm_admission_permits
+              (permit_id,person_id,vm_id,organization_id,instance_id,lease_epoch,
+              participant,operation_id,owner_ref,disposition)
+              values (${randomUUID()},${personId},${vmId},${organizationId},${instanceId},
+                ${mode === 'wrong epoch' ? leaseEpoch - 1 : leaseEpoch},
+                ${participant},${randomUUID()},${randomUUID()},'active')`;
         }
         const originals = await counts(personId);
         const nextState = mode === 'running' ? 'running' : 'stopped';
         h.states.set(vmId, nextState);
         const restore = vm.fenceWorkerStartup();
         try {
-          const drain = vm.stopRunningForUpgrade(
-            h.binding,
-            randomUUID(),
-            signal(),
-            async (active) => active.throwIfAborted(),
-            async () => {
-              throw new Error('must not adopt the old running Host');
-            },
-          );
-          if (mode !== 'stopped') {
-            await expect(drain).rejects.toMatchObject({
+          const drain = () =>
+            vm.stopRunningForUpgrade(
+              h.binding,
+              randomUUID(),
+              signal(),
+              async (active) => active.throwIfAborted(),
+              async () => {
+                throw new Error('must not adopt the old running Host');
+              },
+            );
+          if (mode === 'join fails') {
+            await expect(drain()).rejects.toThrow('unjoined native exit');
+            expect(stopCalls).toBe(1);
+            expect(await counts(personId)).toEqual(originals);
+            expect(h.mounts.has(vmId)).toBe(true);
+            return;
+          }
+          if (mode === 'detach acknowledgement lost') {
+            await expect(drain()).rejects.toMatchObject({
+              code: 'CLEANUP_INCOMPLETE',
+            });
+            expect(await counts(personId)).toEqual([]);
+            expect(h.mounts.has(vmId)).toBe(false);
+            expect(await store.read(personId)).toMatchObject({
+              phase: 'failed',
+              egressReceipt: expect.any(Object),
+            });
+            await drain();
+          } else if (mode === 'stopped') {
+            const stopping = drain();
+            try {
+              await Promise.race([joining.promise, stopping]);
+              expect(await counts(personId)).toEqual(originals);
+              expect(h.mounts.has(vmId)).toBe(true);
+            } finally {
+              joined.resolve();
+              await stopping;
+            }
+          } else {
+            await expect(drain()).rejects.toMatchObject({
               code:
                 mode === 'unfenced'
                   ? 'LEASE_CONFLICT'
@@ -622,9 +681,9 @@ suite(
             expect(await counts(personId)).toEqual(originals);
             expect(h.mounts.has(vmId)).toBe(true);
             expect(h.states.get(vmId)).toBe(nextState);
+            expect(stopCalls).toBe(0);
             return;
           }
-          await drain;
           expect(await counts(personId)).toEqual([]);
           expect(await store.read(personId)).toMatchObject({
             phase: 'stopped',
