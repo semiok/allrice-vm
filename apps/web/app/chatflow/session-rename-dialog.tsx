@@ -1,62 +1,103 @@
 'use client';
 
-import { useState } from 'react';
-import { DshDialog } from './dsh-upstream/Dialog';
-import dialog from './compact-dialog.module.css';
-import form from './employee-create.module.css';
+import { useId, useLayoutEffect, useRef, useState } from 'react';
+import { Button, Input, Modal } from '@deepseek-ai/dsh-client-ui-primitives';
+import styles from './session-rename-dialog.module.css';
 
 export function SessionRenameDialog({
   title,
   busy,
   error,
+  returnFocus,
   onClose,
   onSubmit,
 }: {
   title: string;
   busy: boolean;
   error: string;
+  returnFocus?: HTMLElement;
   onClose: () => void;
   onSubmit: (title: string) => Promise<void>;
 }) {
+  const id = useId();
+  const input = useRef<HTMLInputElement>(null);
+  const composing = useRef(false);
   const [value, setValue] = useState(title);
+
+  useLayoutEffect(() => {
+    // The row menu's dismissal may restore focus during the same commit.
+    input.current?.focus({ preventScroll: true });
+    return () => {
+      if (returnFocus)
+        queueMicrotask(() => {
+          if (returnFocus.isConnected)
+            returnFocus.focus({ preventScroll: true });
+        });
+    };
+  }, [returnFocus]);
+
   return (
-    <DshDialog
-      ariaLabel="重命名会话"
+    <Modal
+      open
       title="重命名会话"
-      className={dialog.dialog}
-      bodyClassName={dialog.body}
-      initialFocusSelector="#session-title"
+      closeLabel="关闭"
       onClose={onClose}
+      footer={
+        <>
+          <Button variant="outline" onClick={onClose}>
+            取消
+          </Button>
+          <Button
+            variant="primary"
+            type="submit"
+            form={id}
+            disabled={busy || !value.trim()}
+          >
+            {busy ? '保存中…' : '保存'}
+          </Button>
+        </>
+      }
     >
       <form
-        className={form.form}
+        id={id}
+        className={styles.form}
         onSubmit={(event) => {
           event.preventDefault();
-          if (!busy && value.trim()) void onSubmit(value.trim());
+          if (!composing.current && !busy && value.trim())
+            void onSubmit(value.trim());
         }}
       >
-        <label className={form.nameLabel} htmlFor="session-title">
-          会话名称
-        </label>
-        <input
-          id="session-title"
-          className={form.nameInput}
+        <label htmlFor={id + '-title'}>会话名称</label>
+        <Input
+          ref={input}
+          id={id + '-title'}
+          data-modal-autofocus
           maxLength={160}
           required
           value={value}
           disabled={busy}
+          aria-describedby={error ? id + '-error' : undefined}
+          onCompositionStart={() => {
+            composing.current = true;
+          }}
+          onCompositionEnd={() => {
+            composing.current = false;
+          }}
+          onKeyDown={(event) => {
+            if (
+              event.key === 'Enter' &&
+              (composing.current || event.nativeEvent.isComposing)
+            )
+              event.preventDefault();
+          }}
           onChange={(event) => setValue(event.target.value)}
         />
-        {error ? <p role="alert">{error}</p> : null}
-        <div className={form.actions}>
-          <button type="button" onClick={onClose}>
-            取消
-          </button>
-          <button type="submit" disabled={busy || !value.trim()}>
-            {busy ? '保存中…' : '保存'}
-          </button>
-        </div>
+        {error && (
+          <p id={id + '-error'} role="alert">
+            {error}
+          </p>
+        )}
       </form>
-    </DshDialog>
+    </Modal>
   );
 }

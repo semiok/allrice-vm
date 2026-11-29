@@ -1,6 +1,7 @@
 'use client';
 
 import { useId, useRef, useState, type ReactNode } from 'react';
+import { Button, Input } from '@deepseek-ai/dsh-client-ui-primitives';
 import { SelectField } from '../../components/select-field';
 import {
   EmployeeInstanceProfileSchema,
@@ -336,7 +337,9 @@ export function EmployeeProfileForm({
                     </span>
                   )}
                 </label>
-                <input
+                <Input
+                  className={css.nameInput}
+                  data-modal-autofocus
                   id={`${id}-name`}
                   data-employee-name
                   value={values.name}
@@ -440,20 +443,27 @@ export function EmployeeProfileForm({
       {error || submitError ? <p role="alert">{error || submitError}</p> : null}
       <footer className={css.actions}>
         {mode === 'edit' && reset && canResetEmployeePersona(reset.profile) && (
-          <button
+          <Button
             type="button"
+            variant="ghost"
             className={css.reset}
             disabled={locked || disabled}
             onClick={reset.onRequest}
           >
             恢复默认
-          </button>
+          </Button>
         )}
-        <button type="button" disabled={locked} onClick={onCancel}>
+        <Button
+          type="button"
+          variant="outline"
+          disabled={locked}
+          onClick={onCancel}
+        >
           取消
-        </button>
-        <button
+        </Button>
+        <Button
           type="submit"
+          variant="primary"
           disabled={
             locked ||
             disabled ||
@@ -469,7 +479,7 @@ export function EmployeeProfileForm({
             : mode === 'create'
               ? '确认创建'
               : '保存'}
-        </button>
+        </Button>
       </footer>
     </form>
   );

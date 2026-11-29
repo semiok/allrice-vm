@@ -240,15 +240,15 @@ async function exerciseMultiEmployeeNavigation(
       await editor.waitFor();
     };
     await employeeButton(2).click();
-    await frame
+    await page
       .getByRole('alert')
       .getByText('可以点重试，或者返回员工页。')
       .waitFor();
     expect(currentEmployee()).toBe(a);
     expect(warmups).toEqual([a, c]);
     expect(creates).toEqual([]);
-    await frame.getByRole('button', { name: '重试', exact: true }).click();
-    const waiting = frame
+    await page.getByRole('button', { name: '重试', exact: true }).click();
+    const waiting = page
       .locator('[data-employee-transition]')
       .getByRole('status');
     await waiting
@@ -263,9 +263,27 @@ async function exerciseMultiEmployeeNavigation(
         .isVisible(),
     ).toBe(true);
     expect(creates).toEqual([]);
-    await frame.getByRole('button', { name: '取消等待', exact: true }).click();
+    const layer = page.getByRole('dialog', { name: '打开员工工作台' });
+    const overlay = await layer.boundingBox();
+    expect(overlay).toEqual({ x: 0, y: 0, width: 1440, height: 900 });
+    expect(await page.locator('iframe:visible').count()).toBe(0);
+    const oldFrame = page.locator('iframe').first();
+    expect(
+      await oldFrame.evaluate(
+        (node: HTMLIFrameElement) =>
+          node.contentDocument?.documentElement.inert,
+      ),
+    ).toBe(true);
+    await page.mouse.click(40, 100);
+    await page.keyboard.press('Tab');
+    await page.keyboard.press('Control+k');
+    expect(
+      await layer.evaluate((node) => node.contains(document.activeElement)),
+    ).toBe(true);
+    expect(warmups).toEqual([a, c, c]);
+    await layer.getByRole('button', { name: '取消等待', exact: true }).click();
     await capacityCancellation.promise;
-    const continueButton = frame.getByRole('button', {
+    const continueButton = page.getByRole('button', {
       name: '继续',
       exact: true,
     });
@@ -292,7 +310,7 @@ async function exerciseMultiEmployeeNavigation(
     await employeeButton(3).click();
     await firstClose.promise;
     await expect
-      .poll(() => frame.locator('[data-employee-transition]').count())
+      .poll(() => page.locator('[data-employee-transition]').count())
       .toBe(1);
     expect(currentEmployee()).toBe(c);
     expect(opens).toEqual([a, c, b]);

@@ -433,16 +433,15 @@ function ContentItem({
   const procedure =
     source.reference.sourceKind === 'procedure' ||
     source.reference.sourceKind === 'workflow';
-  const itemClass = procedure ? `${css.item} ${css.procedureItem}` : css.item;
   if (!source.available)
     return (
-      <article className={itemClass}>
+      <article className={css.item}>
         <h4>内容暂不可用</h4>
         <p className={css.hint}>来源已变更或当前无权访问，请联系维护人核对。</p>
       </article>
     );
   return (
-    <article className={itemClass}>
+    <article className={css.item}>
       <header>
         <div className={css.itemHeading}>
           <h4>

@@ -16,6 +16,7 @@ import {
   type EmployeeInstance,
   type ReferenceSelection,
 } from '@allrice/contracts';
+import { Button } from '@deepseek-ai/dsh-client-ui-primitives';
 import { DshDialog } from './dsh-upstream/Dialog';
 import { EmployeeMemoryEntry } from './employee-memory-entry';
 import { EmployeeSceneList } from './employee-scene-dialog';
@@ -516,25 +517,25 @@ function EmployeeDetailsReader(
               onCancel={cancelEdit}
             />
             {editor.error && (
-              <button type="button" className={css.retry} onClick={refresh}>
+              <Button variant="outline" type="button" onClick={refresh}>
                 重新读取详情
-              </button>
+              </Button>
             )}
           </>
         ) : (
           <>
             <p role="alert">{editor.error ?? '无法读取员工设置。'}</p>
-            <button type="button" className={css.retry} onClick={refresh}>
+            <Button variant="outline" type="button" onClick={refresh}>
               重新读取详情
-            </button>
+            </Button>
           </>
         )
       ) : error ? (
         <>
           <p role="alert">{error}</p>
-          <button type="button" className={css.retry} onClick={refresh}>
+          <Button variant="outline" type="button" onClick={refresh}>
             重新读取
-          </button>
+          </Button>
           {historicalCustom && workflowReadContent}
         </>
       ) : !data ? (

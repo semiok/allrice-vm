@@ -83,6 +83,7 @@ export function useSessionArchive({
     scope: string;
     sessionId: string;
     title: string;
+    returnFocus?: HTMLElement;
   } | null>(null);
   const [copied, setCopied] = useState(false);
   const [loadError, setLoadError] = useState<{
@@ -624,9 +625,17 @@ export function useSessionArchive({
             icon={<IconEditOutlineRegular size={14} />}
             disabled={editing === session.id}
             onSelect={() => {
+              const trigger = document.querySelector<HTMLElement>(
+                `[data-row-key="session:${CSS.escape(session.id)}"] [aria-haspopup="menu"][aria-expanded="true"]`,
+              );
               closeMenu();
               setError('');
-              setRename({ scope, sessionId: session.id, title: session.title });
+              setRename({
+                scope,
+                sessionId: session.id,
+                title: session.title,
+                returnFocus: trigger ?? undefined,
+              });
             }}
           >
             重命名
@@ -704,7 +713,6 @@ export function useSessionArchive({
       },
       [scope, filter, onActivities],
     ),
-    legacyOverlayOpen: rename?.scope === scope,
     filter,
     setFilter,
     loading,
@@ -727,6 +735,7 @@ export function useSessionArchive({
           <SessionRenameDialog
             key={rename.sessionId}
             title={rename.title}
+            returnFocus={rename.returnFocus}
             busy={editing === rename.sessionId}
             error={error}
             onClose={() => setRename(null)}

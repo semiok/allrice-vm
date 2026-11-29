@@ -2,6 +2,7 @@
 
 import { useMemo, useState } from 'react';
 import {
+  Button,
   IconArchiveOutlineRegular,
   Tooltip,
 } from '@deepseek-ai/dsh-client-ui-primitives';
@@ -10,6 +11,8 @@ import { OpenEmployeeArchive } from './employee-sidebar-management';
 import archiveStyles from '../session-archive.module.css';
 import { EmployeeCreateDialog } from '../employee-create-dialog';
 import styles from './employee-native-page.module.css';
+import { EntryStatus } from './employee-native-page';
+import { EmployeeEntryTransition } from './employee-native-frame-shell';
 
 export function EmployeeFirstStart({
   organizationId,
@@ -21,6 +24,7 @@ export function EmployeeFirstStart({
   viewerId: string;
 }) {
   const [open, setOpen] = useState(false);
+  const [starting, setStarting] = useState(false);
   const [showArchive, setShowArchive] = useState(false);
   const workspace = useMemo<Workspace>(
     () => ({
@@ -45,61 +49,79 @@ export function EmployeeFirstStart({
   );
 
   return (
-    <main className={styles.status}>
-      <section>
-        <h1>新建你的第一个员工</h1>
-        <p>给员工起个名字，建好后就能打开工作台。</p>
-        <div className={archiveStyles.newWorkActions}>
-          <button type="button" onClick={() => setOpen(true)}>
-            创建员工
-          </button>
-          <Tooltip label="查看归档">
-            <button
-              type="button"
-              aria-label="查看归档"
-              onClick={() => setShowArchive(true)}
-            >
-              <IconArchiveOutlineRegular size={18} />
-            </button>
-          </Tooltip>
-        </div>
-      </section>
-      {open && (
-        <EmployeeCreateDialog
-          personal
-          workspace={{ organizationId, workspaceId, viewerId }}
-          headers={headers}
-          onClose={() => setOpen(false)}
-          onCreated={(instance) => {
-            const query = new URLSearchParams({
-              workspaceId: instance.workspaceId,
-              employeeInstanceId: instance.id,
-            });
-            window.location.assign(`/chatflow/4.0?${query}`);
-          }}
-        />
+    <>
+      <main
+        className={styles.status}
+        inert={open || starting}
+        aria-hidden={open || starting || undefined}
+      >
+        <section>
+          <h1>新建你的第一个员工</h1>
+          <p>给员工起个名字，建好后就能打开工作台。</p>
+          <div className={archiveStyles.newWorkActions}>
+            <Button variant="primary" onClick={() => setOpen(true)}>
+              创建员工
+            </Button>
+            <Tooltip label="查看归档">
+              <Button
+                variant="outline"
+                type="button"
+                aria-label="查看归档"
+                onClick={() => setShowArchive(true)}
+              >
+                <IconArchiveOutlineRegular size={18} />
+              </Button>
+            </Tooltip>
+          </div>
+        </section>
+        {open && (
+          <EmployeeCreateDialog
+            personal
+            workspace={{ organizationId, workspaceId, viewerId }}
+            headers={headers}
+            onClose={() => setOpen(false)}
+            onCreated={(instance) => {
+              const query = new URLSearchParams({
+                workspaceId: instance.workspaceId,
+                employeeInstanceId: instance.id,
+              });
+              setStarting(true);
+              setOpen(false);
+              window.location.assign(`/chatflow/4.0?${query}`);
+            }}
+          />
+        )}
+        {showArchive && (
+          <OpenEmployeeArchive
+            workspace={workspace}
+            management={{
+              scopeId: viewerId,
+              headers,
+              onEmployeeChanged: (instance) => {
+                if (!instance.archivedAt)
+                  window.location.assign(
+                    '/chatflow/4.0?' +
+                      new URLSearchParams({
+                        workspaceId: instance.workspaceId,
+                        employeeInstanceId: instance.id,
+                      }),
+                  );
+              },
+              onSessionChanged: () => {},
+            }}
+            onClose={() => setShowArchive(false)}
+          />
+        )}
+      </main>
+      {starting && (
+        <EmployeeEntryTransition>
+          <EntryStatus
+            status="warming"
+            settled={false}
+            retry={() => location.reload()}
+          />
+        </EmployeeEntryTransition>
       )}
-      {showArchive && (
-        <OpenEmployeeArchive
-          workspace={workspace}
-          management={{
-            scopeId: viewerId,
-            headers,
-            onEmployeeChanged: (instance) => {
-              if (!instance.archivedAt)
-                window.location.assign(
-                  '/chatflow/4.0?' +
-                    new URLSearchParams({
-                      workspaceId: instance.workspaceId,
-                      employeeInstanceId: instance.id,
-                    }),
-                );
-            },
-            onSessionChanged: () => {},
-          }}
-          onClose={() => setShowArchive(false)}
-        />
-      )}
-    </main>
+    </>
   );
 }

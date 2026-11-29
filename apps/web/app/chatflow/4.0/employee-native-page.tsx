@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { StateDot } from '@deepseek-ai/dsh-client-ui-primitives';
+import { Button, StateDot } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
   ChatSessionSchema,
   DEntrySelectionInputSchema,
@@ -232,12 +232,7 @@ export function EmployeeNativePage(props: EmployeeNativePageProps) {
         />
       )}
       fallback={(status) => (
-        <EntryStatus
-          status={status}
-          settled
-          stop={() => {}}
-          retry={() => location.reload()}
-        />
+        <EntryStatus status={status} settled retry={() => location.reload()} />
       )}
     />
   );
@@ -531,7 +526,7 @@ function EmployeeNativePane({
           child?.__ALLRICE_EMPLOYEE_DOCUMENT__?.scopeId === scopeId
         ) {
           if (owner && doc.documentElement)
-            doc.documentElement.inert = !owner.visible();
+            doc.documentElement.inert = !owner.interactive();
           documentStarted = true;
           return;
         }
@@ -1109,7 +1104,7 @@ function EmployeeNativePane({
       }
       if (data.type === pageDocumentReady) {
         const root = frame.current?.contentDocument?.documentElement;
-        if (owner && root) root.inert = !owner.visible();
+        if (owner && root) root.inert = !owner.interactive();
         documentStarted = true;
         if (replacing || remoteRevoked) send(pageRevoked);
       }
@@ -1188,7 +1183,7 @@ function EmployeeNativePane({
         if (
           !next.success ||
           !carrier ||
-          (owner && !owner.visible()) ||
+          (owner && !owner.interactive()) ||
           detached ||
           navigationClosed ||
           remoteRevoked ||
@@ -1600,7 +1595,6 @@ function EmployeeNativePane({
       activeLimit={activeLimit}
       settled={initialUnavailable || settled}
       stop={() => cancel.current?.()}
-      inFrameTransition={!!pendingArea}
       retry={() => {
         if (initialUnavailable) location.reload();
         else resume.current?.(status === 'restart-confirmation');
@@ -1631,25 +1625,7 @@ function EmployeeNativePane({
           }}
         />
       )}
-      {entryStatus}
-      {pendingArea &&
-        status !== 'ready' &&
-        createPortal(
-          ['warming', 'accepted', 'starting', 'restarting', 'opening'].includes(
-            status,
-          ) ? (
-            <div
-              role="status"
-              style={{ display: 'flex', alignItems: 'center', gap: 8 }}
-            >
-              <StateDot state="ongoing" size={16} />
-              正在打开工作台
-            </div>
-          ) : (
-            entryStatus
-          ),
-          pendingArea,
-        )}
+      {pendingArea ? createPortal(entryStatus, pendingArea) : entryStatus}
       {!prepare && failed && <p role="alert">当前入口暂不可用</p>}
     </main>
   );
@@ -1680,19 +1656,17 @@ const messages = {
   unknown: ['暂时无法打开工作台', '无法确认旧连接已关闭。'],
 } as const;
 
-function EntryStatus({
+export function EntryStatus({
   status,
-  inFrameTransition = false,
   activeLimit,
   settled,
   stop,
   retry,
 }: {
   status: Exclude<Status, 'ready'>;
-  inFrameTransition?: boolean;
   activeLimit?: number;
   settled: boolean;
-  stop(): void;
+  stop?(): void;
   retry(): void;
 }) {
   const [title, description] = messages[status];
@@ -1735,40 +1709,37 @@ function EntryStatus({
             <p>如果一直打不开，请关闭浏览器扩展或者用无痕窗口再试</p>
           )}
         </div>
-        {starting && (
-          <button type="button" onClick={stop}>
+        {starting && stop && (
+          <Button variant="outline" className={styles.action} onClick={stop}>
             取消等待
-          </button>
+          </Button>
         )}
         {resumable && (
-          <button type="button" disabled={!settled} onClick={retry}>
+          <Button
+            variant="primary"
+            className={styles.action}
+            disabled={!settled}
+            onClick={retry}
+          >
             {status === 'restart-confirmation'
               ? '打开员工'
               : status === 'cancelled'
                 ? '继续'
                 : '重试'}
-          </button>
+          </Button>
         )}
         {status === 'unknown' && (
-          <button type="button" onClick={() => location.reload()}>
+          <Button
+            variant="outline"
+            className={styles.action}
+            onClick={() => location.reload()}
+          >
             刷新页面
-          </button>
+          </Button>
         )}
-        {canReturn && settled && (
-          <a
-            href="/chatflow/4.0"
-            target={inFrameTransition ? '_top' : undefined}
-          >
-            返回员工页
-          </a>
-        )}
+        {canReturn && settled && <a href="/chatflow/4.0">返回员工页</a>}
         {status === 'sign-in' && settled && (
-          <a
-            href="/login?next=%2Fchatflow%2F4.0"
-            target={inFrameTransition ? '_top' : undefined}
-          >
-            重新登录
-          </a>
+          <a href="/login?next=%2Fchatflow%2F4.0">重新登录</a>
         )}
       </section>
     </div>

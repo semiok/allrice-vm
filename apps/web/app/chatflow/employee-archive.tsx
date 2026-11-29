@@ -1,11 +1,12 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useId, useState } from 'react';
 import {
   Button,
   IconArchiveOutlineRegular,
   IconCloseOutlineRegular,
   Modal,
+  SegmentedControl,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import type {
   EmployeeDetailsProfile,
@@ -157,12 +158,7 @@ export function EmployeeArchiveDialog({
   const Sidebar = entry ? EmployeeSidebarView : EmployeeSidebar;
   const [tab, setTab] = useState<'employees' | 'conversations'>('employees');
   const [employeeId, setEmployeeId] = useState<string>();
-  const [rootReady, setRootReady] = useState(false);
-  // The existing rename dialog owns its own legacy focus trap. Release the
-  // native layer while it is open, then enter after its passive cleanup.
-  useEffect(() => {
-    setRootReady(!sessionArchive.legacyOverlayOpen);
-  }, [sessionArchive.legacyOverlayOpen]);
+  const tabsId = useId();
   const archived = archive.instances.filter((instance) => instance.archivedAt);
   const busy = Boolean(archive.mutation?.busy);
   const close = () => {
@@ -189,7 +185,7 @@ export function EmployeeArchiveDialog({
   return (
     <>
       <Modal
-        open={rootReady && !sessionArchive.legacyOverlayOpen}
+        open
         headless
         title="已归档"
         onClose={close}
@@ -197,58 +193,39 @@ export function EmployeeArchiveDialog({
       >
         <header className={css.header}>
           <h2>已归档</h2>
-          <button
+          <Button
+            variant="ghost"
+            size="sm"
             className={css.close}
             type="button"
             aria-label="关闭归档"
             disabled={busy}
             onClick={close}
           >
-            <IconCloseOutlineRegular size={18} />
-          </button>
+            <IconCloseOutlineRegular size={14} />
+          </Button>
         </header>
         <div className={css.body}>
-          <div className={css.tabs} role="tablist" aria-label="归档内容">
-            {(['conversations', 'employees'] as const).map((key) => (
-              <button
-                type="button"
-                role="tab"
-                key={key}
-                id={`employee-archive-${key}-tab`}
-                aria-selected={tab === key}
-                aria-controls="employee-archive-panel"
-                tabIndex={tab === key ? 0 : -1}
-                onClick={() => showTab(key)}
-                onKeyDown={(event) => {
-                  if (
-                    !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(
-                      event.key,
-                    )
-                  )
-                    return;
-                  event.preventDefault();
-                  const next =
-                    event.key === 'Home'
-                      ? 'conversations'
-                      : event.key === 'End'
-                        ? 'employees'
-                        : key === 'conversations'
-                          ? 'employees'
-                          : 'conversations';
-                  showTab(next);
-                  document
-                    .getElementById(`employee-archive-${next}-tab`)
-                    ?.focus();
-                }}
-              >
-                {key === 'conversations' ? '对话' : '员工'}
-              </button>
-            ))}
-          </div>
+          <SegmentedControl
+            id={tabsId}
+            value={tab}
+            options={[
+              { value: 'conversations', label: '对话' },
+              { value: 'employees', label: '员工' },
+            ]}
+            onChange={showTab}
+            label="归档内容"
+            className={css.tabs}
+          />
           <div
             role="tabpanel"
-            id="employee-archive-panel"
-            aria-labelledby={`employee-archive-${tab}-tab`}
+            id={`${tabsId}-${tab === 'employees' ? 'conversations' : 'employees'}-panel`}
+            hidden
+          />
+          <div
+            role="tabpanel"
+            id={`${tabsId}-${tab}-panel`}
+            aria-labelledby={`${tabsId}-${tab}`}
           >
             {tab === 'employees' ? (
               archive.loading ? (
