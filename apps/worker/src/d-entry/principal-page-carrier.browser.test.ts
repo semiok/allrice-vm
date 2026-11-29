@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter, on } from 'node:events';
 import { cp, mkdir, mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
 import type { ServerResponse } from 'node:http';
+import type { Duplex } from 'node:stream';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { extname, join } from 'node:path';
@@ -17,6 +18,7 @@ import type {
 import * as database from '@allrice/database';
 import { chromium, type Page } from 'playwright-core';
 import { expect, it, vi } from 'vitest';
+import { WebSocket as NodeWebSocket } from 'ws';
 import {
   dEntryRegisteredThreadHeader,
   dEntryWarmIdentityHeader,
@@ -164,6 +166,8 @@ it
   .each([
     'refresh',
     'reconnect-background',
+    'reconnect-pending-write',
+    'reconnect-pending-logout',
     'reconnect-401',
     'reconnect-403',
     'reconnect-archived',
@@ -226,6 +230,7 @@ it
     const wallet = scenario.startsWith('wallet-');
     const skillsRefresh = scenario === 'skills-refresh';
     const memoryRefresh = scenario === 'memory-refresh';
+    const memoryDraftReconnect = scenario === 'reconnect-background';
     const automationsReturn = scenario === 'automations-return';
     const parkedLoginChange = scenario === 'cross-retain-reconnect-login';
     const crossRetain = scenario === 'cross-retain' || parkedLoginChange;
@@ -280,18 +285,39 @@ it
       '.css': 'text/css',
       '.wasm': 'application/wasm',
     };
-    const f = await fixture({ ...live, directory: release.directory });
+    let legacyUpstream = scenario === 'reconnect-background';
+    const heartbeatPeers = new Set<NodeWebSocket>();
+    if (legacyUpstream) {
+      const emit = NodeWebSocket.prototype.emit;
+      const spy = vi
+        .spyOn(NodeWebSocket.prototype, 'emit')
+        .mockImplementation(function (this: NodeWebSocket, event, ...args) {
+          if (event === 'pong') heartbeatPeers.add(this);
+          return emit.call(this, event, ...args);
+        });
+      closes.push(async () => {
+        spy.mockRestore();
+      });
+    }
+    const f = await fixture(
+      { ...live, directory: release.directory },
+      false,
+      false,
+      undefined,
+      () => legacyUpstream,
+    );
     let dropTransport: (() => void) | undefined;
-    let dropParkedTransport: (() => void) | undefined;
+    const pageSockets = new Map<string, Duplex>();
     if (parkedLoginChange)
       f.web.on('upgrade', (request, socket) => {
         const query = new URL(request.url!, f.origin).searchParams;
+        const employee = query.get('employeeInstanceId');
         if (
-          query.get('employeeInstanceId') === f.selection.employeeInstanceId &&
+          employee &&
           query.get('carrier') === 'page' &&
           !query.has('scopeId')
         )
-          dropParkedTransport = () => socket.destroy();
+          pageSockets.set(employee, socket);
       });
     if (reconnect) {
       f.web.on('upgrade', (request, socket) => {
@@ -625,7 +651,7 @@ it
       ['root', 'root-' + otherThread].includes(String(row.sessionId))
         ? {
             ...row,
-            blank: !nativeCreate && !memoryRefresh,
+            blank: !nativeCreate && !memoryRefresh && !memoryDraftReconnect,
             cwd: '/work',
             ...(outerCreate && { agentAvailable: true }),
           }
@@ -897,6 +923,8 @@ it
     const unary: string[] = [];
     const startupReplies = new Map<string, unknown>();
     let nativeEventOpens = 0;
+    const nativeStatusFrames: boolean[] = [];
+    let readyNativeEvents = 0;
     const startupMethods = new Set([
       'session/list',
       'dynamicCordisRunner/inventory',
@@ -1145,7 +1173,10 @@ it
       };
       try {
         const scopeId = url.searchParams.get('scopeId');
-        if (memoryRefresh && url.pathname === '/api/v1/memories/manage') {
+        if (
+          (memoryRefresh || memoryDraftReconnect) &&
+          url.pathname === '/api/v1/memories/manage'
+        ) {
           expect(url.searchParams.get('workspaceId')).toBe(
             f.identity.workspaceId,
           );
@@ -1560,7 +1591,7 @@ it
           unary.push(input.endpoint);
           const result = await f.invoke(input.scopeId, sessionToken, input);
           if (
-            scenario === 'reconnect-background' &&
+            scenario === 'reconnect-pending-write' &&
             input.endpoint === 'session/prompt'
           ) {
             expect(result.status).toBe(200);
@@ -1941,7 +1972,7 @@ it
     const page = await context.newPage();
     if (scenario === 'reconnect-foreground-probe') {
       await page.addInitScript(() => {
-        const BrowserWebSocket = WebSocket;
+        const BrowserWebSocket = window.WebSocket;
         window.WebSocket = class extends BrowserWebSocket {
           override send(data: Parameters<WebSocket['send']>[0]) {
             if (typeof data === 'string' && JSON.parse(data).value === 'ping')
@@ -2131,6 +2162,19 @@ it
       });
       socket.on('framereceived', ({ payload }) => {
         const frame = JSON.parse(payload.toString());
+        if (
+          streams.get(frame.streamId) === '$events' &&
+          frame.type === 'item'
+        ) {
+          if (frame.value.type === 'ready') readyNativeEvents++;
+          if (
+            memoryRefresh &&
+            frame.value.type === 'emit' &&
+            frame.value.event === 'api-session/status' &&
+            frame.value.args[0] === 'root'
+          )
+            nativeStatusFrames.push(frame.value.args[1]);
+        }
         if (frame.type === 'item' && frame.value.type === 'directory-changed')
           directoryNotices.push(frame.value.scopeId);
         if (
@@ -2493,10 +2537,60 @@ it
       const app = workbench.locator('#app');
       const oldScope = (await app.getAttribute('data-scope-id'))!;
       const before = { documentLoads, socketCount };
+      const sidebar = workbench.locator('#chat-sidebar');
       if (scenario === 'reconnect-background') {
+        await expect
+          .poll(() => heartbeatPeers.size, { timeout: 32_000 })
+          .toBe(2);
+        expect({ documentLoads, socketCount }).toEqual(before);
+        expect(await editor.isEditable()).toBe(true);
+        expect(await sidebar.textContent()).toContain('第一条已存在对话');
+        await workbench
+          .getByLabel('工作台入口')
+          .getByRole('button', { name: '记忆', exact: true })
+          .click();
+        await workbench
+          .getByRole('region', { name: '个人记忆' })
+          .getByRole('button', { name: /新增/ })
+          .click();
+        await workbench
+          .getByRole('dialog', { name: /新增记忆/ })
+          .getByLabel(/一句话/)
+          .fill('掉线前尚未保存的记忆');
+      }
+      let logoutRequests = 0;
+      if (scenario === 'reconnect-pending-logout') {
+        await page.route('**/api/v1/auth/logout', async (route) => {
+          logoutRequests++;
+          await holdPromptReply.promise;
+          await route.fulfill({ status: 204 }).catch(() => {});
+        });
+        await workbench
+          .locator('#chat-sidebar')
+          .getByRole('button', {
+            name: '设置',
+            exact: true,
+          })
+          .click();
+        const settings = workbench.getByRole('dialog', {
+          name: '设置',
+          exact: true,
+        });
+        await settings
+          .getByRole('button', { name: '账号管理', exact: true })
+          .click();
+        await settings
+          .getByRole('button', { name: '退出登录', exact: true })
+          .click();
+        await expect.poll(() => logoutRequests).toBe(1);
+      }
+      if (scenario === 'reconnect-pending-write') {
         await editor.press('Enter');
         await expect.poll(() => promptWasAccepted).toBe(true);
       }
+      // The original Worker did not negotiate reconnect. A replacement
+      // must still negotiate it with the current Worker before rejoining.
+      legacyUpstream = false;
       reconnectDenied = true;
       if (scenario === 'reconnect-foreground-probe') {
         await page.evaluate(() => window.dispatchEvent(new Event('online')));
@@ -2509,21 +2603,79 @@ it
         );
         dropTransport!();
       }
-      const banner = page.getByText('连接已断开，正在自动重连…', {
-        exact: true,
+      if (
+        scenario === 'reconnect-pending-write' ||
+        scenario === 'reconnect-pending-logout'
+      ) {
+        await page
+          .getByRole('alert')
+          .getByText('无法确认旧连接已关闭。', { exact: true })
+          .waitFor();
+        await page.evaluate(() => {
+          Reflect.deleteProperty(document, 'hidden');
+          document.dispatchEvent(new Event('visibilitychange'));
+          window.dispatchEvent(new Event('online'));
+        });
+        expect(
+          await page.getByRole('button', { name: '刷新页面' }).count(),
+        ).toBe(1);
+        expect({ documentLoads, socketCount }).toEqual(before);
+        holdPromptReply.resolve();
+        expect(
+          unary.filter((method) => method === 'session/prompt'),
+        ).toHaveLength(scenario === 'reconnect-pending-write' ? 1 : 0);
+        expect(logoutRequests).toBe(
+          scenario === 'reconnect-pending-logout' ? 1 : 0,
+        );
+        await context.close();
+        return;
+      }
+      const held = page.locator('iframe[inert]:visible');
+      await held.waitFor({ timeout: 15_000 }).catch(async (cause) => {
+        throw Error(
+          JSON.stringify({
+            errors,
+            unary,
+            streams: [...streams.values()],
+            status: await page.getByRole('alert').allInnerTexts(),
+          }),
+          { cause },
+        );
       });
-      await banner.waitFor();
       expect(
         await page.getByText('无法确认旧连接已关闭。', { exact: true }).count(),
       ).toBe(0);
-      expect(await page.locator('iframe[inert]:visible').count()).toBe(1);
+      expect(await held.count()).toBe(1);
+      expect(
+        await page.getByText('连接暂未恢复', { exact: true }).count(),
+      ).toBe(0);
       expect(await app.getAttribute('data-scope-id')).toBe(oldScope);
+      if (scenario === 'reconnect-background')
+        expect(await sidebar.textContent()).toContain('第一条已存在对话');
       expect({ documentLoads, socketCount }).toEqual(before);
       await expect.poll(() => f.pageSignals.get(oldScope)?.aborted).toBe(true);
       expect(
         (await f.invoke(oldScope, sessionToken, { selection: f.selection }))
           .status,
       ).toBe(404);
+      if (memoryDraftReconnect) {
+        await page.evaluate(() => {
+          Object.defineProperty(navigator, 'onLine', {
+            configurable: true,
+            value: false,
+          });
+          window.dispatchEvent(new Event('offline'));
+        });
+        await page
+          .getByRole('status')
+          .filter({ hasText: '连接暂未恢复' })
+          .waitFor();
+        expect(await held.count()).toBe(1);
+        await page.evaluate(() => {
+          Reflect.deleteProperty(navigator, 'onLine');
+          window.dispatchEvent(new Event('online'));
+        });
+      }
       await page.evaluate(() => {
         Reflect.deleteProperty(document, 'hidden');
         document.dispatchEvent(new Event('visibilitychange'));
@@ -2555,7 +2707,7 @@ it
         scenario === 'reconnect-foreground-probe' ||
         scenario === 'reconnect-exhausted'
       ) {
-        await banner.waitFor({ state: 'detached' }).catch(diagnostic);
+        await held.waitFor({ state: 'detached' }).catch(diagnostic);
         await editor.fill('重连后可编辑', { timeout: 15_000 });
         await workbench
           .getByText(reconnectedEmployee, { exact: true })
@@ -2574,10 +2726,18 @@ it
           documentLoads: before.documentLoads + replacements,
           socketCount: before.socketCount + replacements,
         });
+        if (memoryDraftReconnect) {
+          const draft = workbench
+            .getByRole('dialog', { name: /新增记忆/ })
+            .getByLabel(/一句话/);
+          await expect
+            .poll(() => draft.inputValue())
+            .toBe('掉线前尚未保存的记忆');
+        }
         holdPromptReply.resolve();
         expect(
           unary.filter((method) => method === 'session/prompt'),
-        ).toHaveLength(scenario === 'reconnect-background' ? 1 : 0);
+        ).toHaveLength(0);
       } else {
         if (scenario === 'reconnect-401') {
           await page.waitForURL(
@@ -2614,17 +2774,59 @@ it
       const empty = panel.getByText('还没有记忆', { exact: true });
       await empty.waitFor();
       await editor.fill('');
-      await expect.poll(() => nativeEventOpens).toBeGreaterThan(0);
+      await expect.poll(() => readyNativeEvents).toBeGreaterThan(0);
       const root = summary('root').sessionId;
-      f.host.host.emit('api-session/status', root, true);
-      await workbench
-        .getByRole('button', { name: /停止生成|Stop generating/ })
-        .first()
-        .waitFor();
+      await expect
+        .poll(() => followed.has(root + '/' + lastScopeId))
+        .toBe(true);
+      function publishRunning(running: boolean) {
+        // The simulated host's catalog and event source describe the same
+        // turn, including if the native client refreshes the list mid-turn.
+        f.host.catalog.items = f.host.catalog.items.map((row) =>
+          row.sessionId === root
+            ? { ...row, agentAvailable: true, running }
+            : row,
+        );
+        f.host.host.emit('api-session/status', root, running);
+      }
+      publishRunning(true);
+      await expect.poll(() => nativeStatusFrames).toEqual([true]);
+      try {
+        await workbench
+          .getByRole('button', { name: /停止生成|Stop generating/ })
+          .first()
+          .waitFor();
+      } catch (cause) {
+        const composer = await editor
+          .evaluate(
+            (node) => ({
+              contents: node.textContent,
+              controls: [
+                ...(node
+                  .closest('[data-conversation-input]')
+                  ?.querySelectorAll('button[aria-label]') ?? []),
+              ].map((control) => control.getAttribute('aria-label')),
+            }),
+            undefined,
+            { timeout: 1_000 },
+          )
+          .catch(() => undefined);
+        throw Error(
+          JSON.stringify({
+            composer,
+            errors,
+            nativeStatusFrames,
+            firstItems,
+            unary,
+          }),
+          { cause },
+        );
+      }
       // The synthetic API now observes a committed candidate. A real DSH
       // status event ends the turn through the existing browser carrier.
       memoryRow = candidate;
-      f.host.host.emit('api-session/status', root, false);
+      publishRunning(false);
+      await expect.poll(() => nativeStatusFrames).toEqual([true, false]);
       await expect.poll(() => candidateReads).toBe(1);
       expect(await empty.isVisible()).toBe(true);
       expect(await panel.getByText('正在读取记忆…').count()).toBe(0);
@@ -3360,8 +3562,13 @@ it
       ]);
       // The background slot is the first and only owner to notice the new
       // login during recovery. The visible slot must also be withdrawn.
-      if (parkedLoginChange) dropParkedTransport!();
-      else f.loginRevoked.abort();
+      const parkedSocket = pageSockets.get(a);
+      const visibleSocket = pageSockets.get(d);
+      if (parkedLoginChange) {
+        expect(parkedSocket?.destroyed).toBe(false);
+        expect(visibleSocket?.destroyed).toBe(false);
+        parkedSocket!.destroy();
+      } else f.loginRevoked.abort();
       await page.waitForURL(
         (url) => url.pathname === '/chatflow/4.0' && !url.search,
       );
@@ -3370,10 +3577,12 @@ it
       expect(f.pageSignals.get(firstScope)?.aborted).toBe(true);
       expect(f.pageSignals.get(fourthScope)?.aborted).toBe(true);
       await expect
-        .poll(
-          () => closedSockets.has(firstScope) && closedSockets.has(fourthScope),
+        .poll(() =>
+          parkedLoginChange
+            ? [parkedSocket?.destroyed, visibleSocket?.destroyed]
+            : [closedSockets.has(firstScope), closedSockets.has(fourthScope)],
         )
-        .toBe(true);
+        .toEqual([true, true]);
       expect((await borrow(firstScope, f.identity)).status).toBe(401);
       expect((await borrow(fourthScope, fourth!.identity)).status).toBe(401);
       expect((await borrow(firstScope, f.identity, otherToken)).status).toBe(

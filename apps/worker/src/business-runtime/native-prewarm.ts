@@ -559,10 +559,12 @@ export function createDEntryNativePrewarmPort(input: {
           (old.phase === 'deleted' && old.diskRetained === true));
       // Only a fresh POST may reconcile. A previously issued ticket keeps its
       // exact old epoch through status polling and its original activation.
+      // The reconciler checks the local witness and physical lease even when
+      // the row still has the owner token from a broken PG connection.
       if (
         stamp.authorityRevision &&
         !stamp.upgradeRestart &&
-        (retained || (old?.phase === 'running' && !old.leaseOwner))
+        (retained || old?.phase === 'running')
       ) {
         const reconciled =
           binding &&

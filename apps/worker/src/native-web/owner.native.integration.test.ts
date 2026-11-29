@@ -1879,6 +1879,10 @@ function observeFetches() {
           calls++;
           return transport.fetch(...request);
         },
+        readUnaryReply: (...request) => {
+          if (request[0] === 'session/list') calls++;
+          return transport.readUnaryReply(...request);
+        },
       };
     },
   );
@@ -1949,8 +1953,9 @@ it.skipIf(!cli)(
     });
     const before = fetches();
     let ended = false;
+    const readSettled = vi.fn();
     const reading = f.owner
-      .readSessionsFor(current, new AbortController().signal)
+      .readSessionsFor(current, new AbortController().signal, readSettled)
       .catch((error: unknown) => error)
       .finally(() => {
         ended = true;
@@ -1958,6 +1963,7 @@ it.skipIf(!cli)(
     await entered.promise;
     expect(fetches()).toBe(before + 1); // Post-guard failure is not zero I/O.
     expect(ended).toBe(false);
+    expect(readSettled).toHaveBeenCalledOnce();
     expect(f.owner.controlReady()).toBe(true);
     joined.resolve();
     expect(await reading).toBe(denied);

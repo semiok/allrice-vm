@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { z } from 'zod';
+import { beginEmployeePageWrite } from '../../lib/d-entry/page-write-safety';
 import {
   EmployeePanelsWriteUnknownError,
   EmployeePanelsWriteRejectedError,
@@ -497,7 +498,10 @@ function PublicationForm({
     const formVersion = edits.current;
     transport.current = controller;
     let issued: PublicationReceipt | undefined;
+    let settlePreparation: ReturnType<typeof beginEmployeePageWrite>;
     try {
+      // Own file reads and fingerprinting before they can reserve a request ID.
+      settlePreparation = beginEmployeePageWrite(document);
       function readPending() {
         if (!receiptKey) throw new ReceiptStorageUnavailable();
         try {
@@ -659,6 +663,7 @@ function PublicationForm({
       if (alive.current && !controller.signal.aborted)
         setError(saveError(caught, target.kind === 'upload'));
     } finally {
+      settlePreparation?.(true);
       if (alive.current && !controller.signal.aborted) {
         pending.current = false;
         setBusy(false);

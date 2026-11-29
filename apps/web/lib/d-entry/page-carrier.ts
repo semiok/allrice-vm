@@ -17,6 +17,8 @@ import {
   parseRemoteStreamServerMessage,
 } from '@deepseek-ai/dsh-api-gateway/stream-protocol';
 
+import { pageMuxMayWrite } from './page-mux-client';
+
 type SwitchedPage = Extract<
   ReturnType<typeof DEntryPageSwitchResultSchema.parse>,
   { type: 'switched' }
@@ -94,6 +96,7 @@ export function openNativePageCarrier(
         ? dEntryDirectoryProtocol
         : undefined,
   );
+  const unconfirmedStreams = new Set<string>();
   let scopeId: string | undefined;
   let carrierSelection = selection;
   let nativeMux: MessagePort | undefined;
@@ -182,8 +185,10 @@ export function openNativePageCarrier(
       transportLost &&
       !requested &&
       !revoked &&
+      !switching &&
+      !refreshingSkills &&
+      !unconfirmedStreams.size &&
       scopeId &&
-      socket.protocol === dEntryPageReconnectProtocol &&
       options.onDisconnected?.();
     closeMux(suspended ? 'suspend' : 'close');
     if (!revoked && !suspended) onRevoked(reason);
@@ -230,6 +235,7 @@ export function openNativePageCarrier(
         throw Error('Invalid native page frame');
       const frame = parseRemoteStreamServerMessage(event.data);
       if (frame.streamId !== id) {
+        if (frame.type === 'end') unconfirmedStreams.delete(frame.streamId);
         // Already-delivered old-generation frames can follow the reset
         // notice. Reconnect opens new native reads from their normal cursors.
         if (requested || refreshingSkills) return;
@@ -324,6 +330,8 @@ export function openNativePageCarrier(
               scopeId = value.scopeId;
               refreshingSkills = undefined;
               carrierSelection = { ...selection, threadId: value.threadId };
+              for (const streamId of value.retiredStreams ?? [])
+                unconfirmedStreams.delete(streamId);
               // Use the same FIFO as native snapshots and stream terminals.
               nativeMux?.postMessage({ type: 'scope', issued: value });
             }
@@ -352,13 +360,6 @@ export function openNativePageCarrier(
     }
   });
   socket.addEventListener(
-    'error',
-    () => {
-      failure = fail(Error('Native page carrier failed'), true) ?? failure;
-    },
-    { once: true },
-  );
-  socket.addEventListener(
     'close',
     (event) => {
       if (!dispatched) {
@@ -380,6 +381,8 @@ export function openNativePageCarrier(
             : undefined;
       const error =
         failure ?? denial ?? Error('Native page close is unconfirmed');
+      // The close event includes refusal codes which an earlier error event
+      // would hide. A replacement still must negotiate and join the old scope.
       fail(error, !denial);
       joined.reject(error);
     },
@@ -487,6 +490,7 @@ export function openNativePageCarrier(
             (frame.type === 'open' && frame.endpoint === '$d-entry/page')
           )
             throw Error('A borrowed mux cannot control its page');
+          if (pageMuxMayWrite(frame)) unconfirmedStreams.add(frame.streamId);
           if (frame.type === 'open')
             socket.send(
               JSON.stringify({

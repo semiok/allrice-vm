@@ -15,6 +15,7 @@ import {
 import {
   createEmployeeMemoryPageWrites,
   readEmployeeMemoryPageWrites,
+  type EmployeeMemoryDraftSlot,
 } from './employee-memory-page-writes';
 
 const id = (n: number) =>
@@ -197,6 +198,54 @@ describe('native memory across chat navigation', () => {
     expect(
       readEmployeeMemoryPageWrites(host, 'second-chat', other),
     ).toBeUndefined();
+  });
+
+  it('transfers a pane draft only to the authorized replacement frame sharing its slot', () => {
+    const host = {} as Window;
+    const bind = createEmployeeMemoryPageWrites();
+    const slot: EmployeeMemoryDraftSlot = { current: null };
+    const oldFrame = {} as Window;
+    const frame = {} as Window;
+    const retire = bind(
+      host,
+      'first',
+      employee,
+      undefined,
+      () => oldFrame,
+      slot,
+    );
+    const old = readEmployeeMemoryPageWrites(
+      host,
+      'first',
+      employee,
+      oldFrame,
+    )!;
+    const draft = { row: null, summary: '还没保存', details: '保留原文' };
+    old.writeDraft?.(draft);
+    retire();
+    expect(old.readDraft?.()).toBeNull();
+    bind(host, 'replacement', employee, undefined, () => frame, slot);
+    expect(
+      readEmployeeMemoryPageWrites(host, 'replacement', employee, oldFrame),
+    ).toBeUndefined();
+    const replacement = readEmployeeMemoryPageWrites(
+      host,
+      'replacement',
+      employee,
+      frame,
+    )!;
+    expect(replacement.readDraft?.()).toEqual(draft);
+    old.writeDraft?.(null);
+    expect(replacement.readDraft?.()).toEqual(draft);
+    bind(host, 'new-page', employee, undefined, () => frame, { current: null });
+    expect(
+      readEmployeeMemoryPageWrites(
+        host,
+        'new-page',
+        employee,
+        frame,
+      )?.readDraft?.(),
+    ).toBeNull();
   });
 
   it('keeps distinct employee bridges and fences writes from an inactive or retired frame', async () => {

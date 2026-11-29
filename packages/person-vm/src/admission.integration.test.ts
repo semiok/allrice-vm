@@ -402,6 +402,19 @@ suite(
           db`select permit_id from person_vm_admission_permits
           where person_id=${f.binding.personId} and participant='entry'`,
         ).resolves.toHaveLength(1);
+        if (route === 'shutdown') {
+          f.native.stop = vi
+            .fn(f.native.stop)
+            .mockRejectedValueOnce(
+              Error('fixture native join remains unconfirmed'),
+            );
+          await expect(
+            f.service.recoverStoppedEntryWork(f.binding, signal()),
+          ).rejects.toThrow('fixture native join remains unconfirmed');
+          expect(await counts(f.binding.personId)).toEqual([
+            { count: 1, disposition: 'active' },
+          ]);
+        }
         if (route === 'foreground') {
           await expect(
             f.service.reconcileStoppedEntryForPrewarm(
@@ -421,9 +434,10 @@ suite(
           const detach = f.disk.detach;
           f.disk.detach = vi
             .fn(detach)
-            .mockRejectedValueOnce(
-              new Error('fixture detach fails after egress revocation'),
-            );
+            .mockImplementationOnce(async (...args) => {
+              await detach(...args);
+              throw Error('fixture detach committed without acknowledgement');
+            });
           const reopen = f.service.fenceWorkerStartup();
           const drain = () =>
             f.service.stopRunningForUpgrade(
@@ -440,9 +454,10 @@ suite(
             });
             expect(await store.read(f.binding.personId)).toMatchObject({
               phase: 'failed',
-              egressReceipt: null,
+              egressReceipt: expect.any(Object),
               diskRetained: true,
             });
+            expect(f.mounts.has(f.binding.vmId)).toBe(false);
             await drain();
             expect(await store.read(f.binding.personId)).toMatchObject({
               phase: 'stopped',
@@ -467,6 +482,88 @@ suite(
           db`select permit_id from person_vm_admission_permits
           where person_id=${f.binding.personId} and participant='entry'`,
         ).resolves.toHaveLength(0);
+      },
+    );
+
+    it.each(['drain', 'drain after lease loss', 'prewarm after lease loss'])(
+      'recovers an ordinary entry after exact native stop: %s',
+      async (route) => {
+        const f = await setup();
+        const item = await permit(f, 'entry');
+        await expect(
+          f.host.activate(
+            item,
+            async () => {
+              throw new NativeWebGuestLaunchUnacknowledged(
+                f.binding,
+                new PersonVmError('CLEANUP_INCOMPLETE'),
+              );
+            },
+            signal(),
+          ),
+        ).rejects.toMatchObject({ code: 'CLEANUP_INCOMPLETE' });
+        await expect(f.host.finish(item)).rejects.toMatchObject({
+          code: 'CLEANUP_INCOMPLETE',
+        });
+        f.states.set(f.binding.vmId, 'stopped');
+        f.disk.verifyAttachedMount = async ({ vmId }) =>
+          f.mounts.has(vmId) ? '/synthetic/' + vmId : null;
+        f.native.readAttachedStatus = (binding, _mount, active) =>
+          f.native.status(binding, active);
+        const foreground = route === 'prewarm after lease loss';
+        const restore = foreground ? undefined : f.service.fenceWorkerStartup();
+        try {
+          const recover = () =>
+            foreground
+              ? f.service.reconcileStoppedEntryForPrewarm(
+                  f.rc,
+                  f.binding,
+                  signal(),
+                )
+              : f.service.stopRunningForUpgrade(
+                  f.binding,
+                  randomUUID(),
+                  signal(),
+                  async (active) => active.throwIfAborted(),
+                  async () => {
+                    throw Error(
+                      'ordinary stopped recovery must not reopen the guest',
+                    );
+                  },
+                );
+          if (route !== 'drain') {
+            const stop = f.native.stop;
+            f.native.stop = vi
+              .fn(stop)
+              .mockImplementationOnce(async (...args) => {
+                await stop(...args);
+                const backends = await admin`select a.pid, a.application_name
+              from pg_stat_activity a join pg_locks l on l.pid=a.pid
+              where a.application_name like ${prefix + '-physicalA-%'}
+                and l.locktype='advisory' and l.granted`;
+                expect(backends).toHaveLength(1);
+                const backend = backends[0]!;
+                await admin`select pg_terminate_backend(${backend.pid})`;
+                await expect
+                  .poll(() => f.physical.events)
+                  .toContain(backend.application_name + ':close');
+              });
+            await expect(recover()).rejects.toBeDefined();
+            expect(await counts(f.binding.personId)).toEqual([
+              { count: 1, disposition: 'active' },
+            ]);
+            expect(
+              (await f.store.read(f.binding.personId))?.leaseOwner,
+            ).toEqual(expect.any(String));
+          }
+          await recover();
+          expect(await counts(f.binding.personId)).toEqual([]);
+          expect((await f.store.read(f.binding.personId))?.phase).toBe(
+            'stopped',
+          );
+        } finally {
+          restore?.();
+        }
       },
     );
 
@@ -520,6 +617,423 @@ suite(
           where person_id=${f.binding.personId} and participant='entry'`,
       ).resolves.toHaveLength(0);
     });
+
+    it.each([
+      'stopped',
+      'running',
+      'absent',
+      'unfenced',
+      'wrong epoch',
+      'local activity',
+      'gateway',
+      'mixed gateway',
+      'roster',
+      'join fails',
+      'caller leaves before stop',
+      'detach acknowledgement lost',
+      'final save rolls back',
+      'worker exited after detach',
+      'wrong detach token',
+    ] as const)(
+      'upgrade reconciles only fenced, stopped and exact predecessor entry rows: %s',
+      async (mode) => {
+        const h = await setup();
+        const store = new PostgresPersonVmStore(h.physical.open);
+        let fenced = false;
+        let stopCalls = 0;
+        let detachFailed = false;
+        let interruptedRemount = false;
+        const joining = latch();
+        const joined = latch();
+        const disconnect = new AbortController();
+        const gone = Error('fixture upgrade caller disconnected');
+        const vm = new PersonVmService({
+          ...h.options,
+          store,
+          disk: {
+            ...h.options.disk,
+            async verifyAttachedMount({ vmId }) {
+              return h.mounts.has(vmId) ? '/synthetic/' + vmId : null;
+            },
+            async detach(...args) {
+              await h.options.disk.detach(...args);
+              if (mode === 'detach acknowledgement lost' && !detachFailed) {
+                detachFailed = true;
+                throw new Error('lost detach acknowledgement');
+              }
+            },
+          },
+          native: {
+            ...h.native,
+            async readAttachedStatus(binding, _mount, active, options) {
+              expect(fenced).toBe(true);
+              expect(binding).toEqual(h.binding);
+              if (interruptedRemount)
+                expect(options?.restoreSocketAlias).toBe(true);
+              return h.native.status(binding, active);
+            },
+            async stop(...args) {
+              if (mode === 'caller leaves before stop') {
+                disconnect.abort(gone);
+                await args[2]?.beforeDispatch?.();
+              }
+              stopCalls++;
+              expect(fenced).toBe(true);
+              if (mode === 'join fails')
+                throw new Error('unjoined native exit');
+              if (mode === 'stopped') {
+                joining.resolve();
+                await joined.promise;
+              }
+              await h.native.stop(...args);
+            },
+          },
+          ownsEgressReceipt: () => false,
+          async withPreviousGatewayFenced(binding, _ports, active, stop) {
+            expect(binding).toEqual(h.binding);
+            active.throwIfAborted();
+            if (mode === 'unfenced') throw new PersonVmError('LEASE_CONFLICT');
+            fenced = true;
+            try {
+              return await stop();
+            } finally {
+              fenced = false;
+            }
+          },
+        });
+        const next = vm.createAdmissionHost({ openSql: h.physical.open });
+        const { personId, vmId, organizationId, instanceId, leaseEpoch } =
+          h.binding;
+        if (mode === 'local activity') {
+          const item = await next.admit(
+            h.rc,
+            h.binding,
+            {
+              participant: 'entry',
+              operationId: randomUUID(),
+            },
+            signal(),
+          );
+          handles.push([next, item]);
+          await expect(
+            next.activate(
+              item,
+              async () => {
+                throw new Error('current owner cannot confirm its join');
+              },
+              signal(),
+            ),
+          ).rejects.toThrow('cannot confirm its join');
+          await expect(next.finish(item)).rejects.toMatchObject({
+            code: 'CLEANUP_INCOMPLETE',
+          });
+        } else if (
+          mode !== 'worker exited after detach' &&
+          mode !== 'wrong detach token'
+        ) {
+          // The predecessor format has no process witness. Only the exact
+          // stopped instance plus the independent old Worker fence can qualify it.
+          const participants =
+            mode === 'mixed gateway'
+              ? ['entry', 'gateway']
+              : [mode === 'gateway' ? 'gateway' : 'entry'];
+          for (const participant of participants)
+            await db`insert into person_vm_admission_permits
+              (permit_id,person_id,vm_id,organization_id,instance_id,lease_epoch,
+              participant,operation_id,owner_ref,disposition)
+              values (${randomUUID()},${personId},${vmId},${organizationId},${instanceId},
+                ${mode === 'wrong epoch' ? leaseEpoch - 1 : leaseEpoch},
+                ${participant},${mode === 'roster' ? NATIVE_ROSTER_PREPARATION_OPERATION : randomUUID()},${randomUUID()},'active')`;
+        }
+        const originals = await counts(personId);
+        const nextState =
+          mode === 'running' || mode === 'absent' ? mode : 'stopped';
+        h.states.set(vmId, nextState);
+        if (
+          mode === 'worker exited after detach' ||
+          mode === 'wrong detach token'
+        ) {
+          const departedLease = randomUUID();
+          await db.begin(async (sql) => {
+            await sql`update person_virtual_machines
+              set lease_owner=${departedLease},lease_expires_at=now()+interval '5 minutes'
+              where person_id=${personId}`;
+            await sql`insert into person_vm_audit
+              (request_id,person_id,vm_id,organization_id,lease_epoch,action,result)
+              values
+              (${randomUUID()},${personId},${vmId},${organizationId},${leaseEpoch},'stop.upgrade-dispatch','succeeded'),
+              (${mode === 'wrong detach token' ? randomUUID() : departedLease},${personId},${vmId},${organizationId},${leaseEpoch},'stop.upgrade-detach','succeeded')`;
+          });
+          h.mounts.delete(vmId);
+        }
+        if (mode === 'final save rolls back') {
+          await db.unsafe(`create function reject_upgrade_save() returns trigger language plpgsql
+            as $$ begin if new.phase='stopped' then raise exception 'fixture stop DB write'; end if; return new; end $$`);
+          await db.unsafe(`create trigger reject_upgrade_save before update on person_virtual_machines
+            for each row execute function reject_upgrade_save()`);
+        }
+        const restore = vm.fenceWorkerStartup();
+        try {
+          const drain = () =>
+            vm.stopRunningForUpgrade(
+              h.binding,
+              randomUUID(),
+              AbortSignal.any([signal(), disconnect.signal]),
+              async (active) => active.throwIfAborted(),
+              async () => {
+                throw new Error('must not adopt the old running Host');
+              },
+            );
+          if (mode === 'join fails' || mode === 'caller leaves before stop') {
+            if (mode === 'caller leaves before stop') {
+              await expect(drain()).rejects.toBe(gone);
+              expect(stopCalls).toBe(0);
+            } else {
+              await expect(drain()).rejects.toThrow('unjoined native exit');
+              expect(stopCalls).toBe(1);
+            }
+            expect(await counts(personId)).toEqual(originals);
+            expect(h.mounts.has(vmId)).toBe(true);
+            return;
+          }
+          if (mode === 'detach acknowledgement lost') {
+            await expect(drain()).rejects.toMatchObject({
+              code: 'CLEANUP_INCOMPLETE',
+            });
+            expect(await counts(personId)).toEqual([]);
+            expect(h.mounts.has(vmId)).toBe(false);
+            expect(await store.read(personId)).toMatchObject({
+              phase: 'failed',
+              egressReceipt: expect.any(Object),
+            });
+            await drain();
+          } else if (mode === 'final save rolls back') {
+            try {
+              await expect(drain()).rejects.toThrow('fixture stop DB write');
+              expect(await counts(personId)).toEqual([]);
+              expect(h.mounts.has(vmId)).toBe(false);
+              expect(await store.read(personId)).toMatchObject({
+                phase: 'running',
+                egressReceipt: expect.any(Object),
+              });
+            } finally {
+              await db.unsafe(
+                'drop trigger reject_upgrade_save on person_virtual_machines',
+              );
+            }
+            // A prior recovery can attach the original disk and then lose
+            // its request before the native socket alias is restored.
+            h.mounts.add(vmId);
+            interruptedRemount = true;
+            await drain();
+          } else if (mode === 'wrong detach token') {
+            await expect(drain()).rejects.toMatchObject({
+              code: 'LEASE_CONFLICT',
+            });
+            expect(stopCalls).toBe(0);
+            expect(h.mounts.has(vmId)).toBe(false);
+            return;
+          } else if (
+            mode === 'roster' ||
+            mode === 'worker exited after detach'
+          ) {
+            await drain();
+            expect(stopCalls).toBe(1);
+          } else if (mode === 'stopped') {
+            const stopping = drain();
+            try {
+              await Promise.race([joining.promise, stopping]);
+              expect(await counts(personId)).toEqual(originals);
+              expect(h.mounts.has(vmId)).toBe(true);
+            } finally {
+              joined.resolve();
+              await stopping;
+            }
+          } else {
+            await expect(drain()).rejects.toMatchObject({
+              code:
+                mode === 'unfenced'
+                  ? 'LEASE_CONFLICT'
+                  : mode === 'running'
+                    ? 'ACTIVITY_UNKNOWN'
+                    : 'VM_ACTIVE',
+            });
+            expect(await counts(personId)).toEqual(originals);
+            expect(h.mounts.has(vmId)).toBe(true);
+            expect(h.states.get(vmId)).toBe(nextState);
+            expect(stopCalls).toBe(0);
+            return;
+          }
+          expect(await counts(personId)).toEqual([]);
+          expect(await store.read(personId)).toMatchObject({
+            phase: 'stopped',
+            diskRetained: true,
+            leaseEpoch,
+          });
+          expect(h.mounts.has(vmId)).toBe(false);
+          expect(h.disks.has(vmId)).toBe(true);
+        } finally {
+          restore();
+        }
+      },
+    );
+
+    it.each(['prewarm', 'upgrade'] as const)(
+      'releases a foreground entry stop whose terminal write committed before PG loss: %s',
+      async (route) => {
+        const f = await setup();
+        let interrupted = false;
+        const item = await permit(f, 'entry');
+        await expect(
+          f.host.activate(
+            item,
+            async () => {
+              throw new NativeWebGuestLaunchUnacknowledged(
+                f.binding,
+                new PersonVmError('CLEANUP_INCOMPLETE'),
+              );
+            },
+            signal(),
+          ),
+        ).rejects.toMatchObject({ code: 'CLEANUP_INCOMPLETE' });
+        await expect(f.host.finish(item)).rejects.toMatchObject({
+          code: 'CLEANUP_INCOMPLETE',
+        });
+        f.states.set(f.binding.vmId, 'stopped');
+        const withLease = f.store.withLease.bind(f.store);
+        vi.spyOn(f.store, 'withLease').mockImplementationOnce(
+          (personId, options, work) =>
+            withLease(personId, options, async (lease) => {
+              const save = lease.save.bind(lease);
+              lease.save = async (row, details) => {
+                await save(row, details);
+                if (row.phase !== 'stopped') return;
+                const backends = await admin`select a.pid, a.application_name
+                  from pg_stat_activity a join pg_locks l on l.pid=a.pid
+                  where a.application_name like ${prefix + '-physicalA-%'}
+                    and l.locktype='advisory' and l.granted`;
+                expect(backends).toHaveLength(1);
+                const backend = backends[0]!;
+                await admin`select pg_terminate_backend(${backend.pid})`;
+                await expect
+                  .poll(() => f.physical.events)
+                  .toContain(backend.application_name + ':close');
+                interrupted = true;
+              };
+              return work(lease);
+            }),
+        );
+        const reconcile = (retained: boolean) =>
+          f.service.reconcileStoppedEntryForPrewarm(
+            f.rc,
+            f.binding,
+            signal(),
+            retained,
+          );
+        await expect(reconcile(false)).rejects.toBeDefined();
+        expect(interrupted).toBe(true);
+        expect(await counts(f.binding.personId)).toEqual([]);
+        expect(await f.store.read(f.binding.personId)).toMatchObject({
+          phase: 'stopped',
+          leaseOwner: expect.any(String),
+        });
+        const effects = f.log.length;
+        if (route === 'prewarm')
+          await expect(reconcile(true)).resolves.toBe(true);
+        else {
+          const restore = f.service.fenceWorkerStartup();
+          try {
+            await f.service.stopRunningForUpgrade(
+              f.binding,
+              randomUUID(),
+              signal(),
+              async (active) => active.throwIfAborted(),
+              async () => {
+                throw Error('must not reopen a terminal native binding');
+              },
+            );
+          } finally {
+            restore();
+          }
+        }
+        expect(await f.store.read(f.binding.personId)).toMatchObject({
+          phase: 'stopped',
+          leaseOwner: null,
+        });
+        expect(f.log.slice(effects)).not.toContain('native:stop');
+        expect(f.log.slice(effects)).not.toContain('disk:detach');
+      },
+    );
+
+    it.each(['original', 'rewritten', 'lost release reply'] as const)(
+      'releases a lost terminal upgrade acknowledgement only on the original published row: %s',
+      async (mode) => {
+        const rewritten = mode === 'rewritten';
+        const h = await setup();
+        const store = new PostgresPersonVmStore(h.physical.open);
+        const observeOwnedStop = vi.fn();
+        const vm = new PersonVmService({
+          ...h.options,
+          store,
+          observeOwnedStop,
+        });
+        const { personId, vmId, organizationId, leaseEpoch } = h.binding;
+        const owner = randomUUID();
+        await db.begin(async (sql) => {
+          await sql`update person_virtual_machines
+            set phase='stopped',egress_receipt=null,lease_owner=${owner},
+              lease_expires_at=now()+interval '5 minutes'
+            where person_id=${personId}`;
+          await sql`insert into person_vm_audit
+            (request_id,person_id,vm_id,organization_id,lease_epoch,action,result)
+            values (${randomUUID()},${personId},${vmId},${organizationId},${leaseEpoch},
+              'stop.upgrade','succeeded')`;
+        });
+        if (rewritten)
+          await db`update person_virtual_machines set updated_at=clock_timestamp()
+            where person_id=${personId}`;
+        h.mounts.delete(vmId);
+        h.states.set(vmId, 'stopped');
+        const effects = h.log.length;
+        const restore = vm.fenceWorkerStartup();
+        if (mode === 'lost release reply') {
+          const release = store.releaseJoinedMaintenanceStopLease.bind(store);
+          vi.spyOn(
+            store,
+            'releaseJoinedMaintenanceStopLease',
+          ).mockImplementationOnce(async (...args) => {
+            expect(await release(...args)).toBe(true);
+            throw Error('fixture lost terminal lease release acknowledgement');
+          });
+        }
+        try {
+          const result = vm.stopRunningForUpgrade(
+            h.binding,
+            randomUUID(),
+            signal(),
+            async (active) => active.throwIfAborted(),
+            async () => {
+              throw Error('must not reopen a terminal native binding');
+            },
+          );
+          if (rewritten)
+            await expect(result).rejects.toMatchObject({
+              code: 'LEASE_CONFLICT',
+            });
+          else await result;
+          expect(await store.read(personId)).toMatchObject({
+            phase: 'stopped',
+            leaseOwner: rewritten ? owner : null,
+          });
+          expect(h.log).toHaveLength(effects);
+          if (rewritten) expect(observeOwnedStop).not.toHaveBeenCalled();
+          else
+            expect(observeOwnedStop).toHaveBeenCalledExactlyOnceWith(h.binding);
+        } finally {
+          restore();
+        }
+      },
+    );
 
     it('restarts an orphan only for the current foreground open and keeps the original disk', async () => {
       const h = await setup();
@@ -685,7 +1199,7 @@ suite(
       expect(stops).toEqual([{ result: 'started' }, { result: 'succeeded' }]);
     });
 
-    it.each(['foreground', 'release'] as const)(
+    it.each(['foreground', 'release', 'foreground detach'] as const)(
       'recovers a previous-worker stop after its terminal readback fails: %s',
       async (entry) => {
         const h = await setup();
@@ -693,6 +1207,7 @@ suite(
         let ownEpoch = 0;
         let fenced = false;
         let rejectRead = false;
+        let detached = false;
         const joins: boolean[] = [];
         const vm = new PersonVmService({
           ...h.options,
@@ -702,19 +1217,30 @@ suite(
             async verifyAttachedMount({ vmId }) {
               return h.mounts.has(vmId) ? '/synthetic/' + vmId : null;
             },
+            async detach(...args) {
+              await h.options.disk.detach(...args);
+              if (entry === 'foreground detach' && !detached) {
+                detached = true;
+                throw Error('fixture lost foreground detach reply');
+              }
+            },
           },
           native: {
             ...h.native,
             async readAttachedStatus(binding, _mount, active) {
               expect(fenced).toBe(true);
               expect(binding).toEqual(h.binding);
+              expect(
+                (await store.read(binding.personId))?.leaseOwner,
+              ).toBeTruthy();
               return h.native.status(binding, active);
             },
             async stopIdle(...args) {
               expect(fenced).toBe(true);
               if (rejectRead) throw new PersonVmError('PROVIDER_FAILED');
               await h.native.stopIdle!(...args);
-              throw new Error('synthetic failure after joined native stop');
+              if (entry !== 'foreground detach')
+                throw new Error('synthetic failure after joined native stop');
             },
             async stop(binding, active, options) {
               joins.push(options?.requireStopped === true);
@@ -729,9 +1255,6 @@ suite(
           async withPreviousGatewayFenced(binding, ports, _signal, action) {
             expect(binding).toEqual(h.binding);
             expect(ports).toEqual([38990]);
-            expect(
-              (await store.read(binding.personId))?.leaseOwner,
-            ).toBeTruthy();
             fenced = true;
             try {
               return await action();
@@ -773,6 +1296,17 @@ suite(
         await expect(open('page')).rejects.toMatchObject({
           code: 'UPGRADE_OPEN_REQUIRED',
         });
+        if (entry === 'foreground detach') {
+          expect(h.mounts.has(h.binding.vmId)).toBe(false);
+          await expect(open('open')).resolves.toMatchObject({
+            phase: 'running',
+            vmId: h.binding.vmId,
+          });
+          await expect(store.read(h.binding.personId)).resolves.toMatchObject({
+            leaseEpoch: h.binding.leaseEpoch + 1,
+          });
+          return;
+        }
         h.states.set(h.binding.vmId, 'running');
         rejectRead = true;
         await expect(open('open')).rejects.toMatchObject({
@@ -3084,6 +3618,55 @@ suite(
       ).toBe('only-returned-handle-runs');
       await h.host.finish(retry);
       expect(await counts(h.rc.actor.id)).toEqual([]);
+    });
+
+    it('retries a committed entry insert without an acknowledgement before any new entry activity can dispatch', async () => {
+      let armed = false;
+      const source = factory('entry-ack', async () => {
+        if (!armed) return;
+        armed = false;
+        throw Object.assign(
+          Error('fixture lost entry commit acknowledgement'),
+          {
+            code: 'ECONNRESET',
+          },
+        );
+      });
+      const h = await setup(source.open);
+      const retained = await permit(h, 'entry');
+      armed = true;
+      await expect(
+        h.host.admit(
+          h.rc,
+          h.binding,
+          { participant: 'entry', operationId: randomUUID() },
+          signal(),
+        ),
+      ).rejects.toThrow('fixture lost entry commit acknowledgement');
+      const permits =
+        () => db`select permit_id,disposition from person_vm_admission_permits
+        where person_id=${h.binding.personId} and participant='entry' order by permit_id`;
+      const before = await permits();
+      expect(before).toHaveLength(2);
+      expect(before.every((row) => row.disposition === 'queued')).toBe(true);
+      const retry = await permit(h, 'entry');
+      expect(await permits()).toEqual(
+        expect.arrayContaining([
+          { permit_id: retained.permitId, disposition: 'queued' },
+          { permit_id: retry.permitId, disposition: 'queued' },
+        ]),
+      );
+      expect(await permits()).toHaveLength(2);
+      expect(
+        await h.host.activate(
+          retry,
+          async () => 'only the returned permit dispatches',
+          signal(),
+        ),
+      ).toBe('only the returned permit dispatches');
+      await h.host.finish(retry);
+      await h.host.finish(retained);
+      expect(await permits()).toEqual([]);
     });
 
     it('a real COMMIT followed by PG loss joins its actual delivery before end and never issues a post-close rollback', async () => {

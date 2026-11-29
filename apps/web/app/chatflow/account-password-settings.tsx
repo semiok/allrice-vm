@@ -7,6 +7,7 @@ import {
   IconShieldOutlineRegular,
   Input,
 } from '@deepseek-ai/dsh-client-ui-primitives';
+import { beginEmployeePageWrite } from '../../lib/d-entry/page-write-safety';
 import styles from './sidebar-settings.module.css';
 
 // The server may have changed the password and ended this session before the
@@ -44,7 +45,10 @@ export function AccountPasswordSettings({
     }
     setPending(true);
     setError('');
+    let settle: ReturnType<typeof beginEmployeePageWrite>;
+    let confirmed = false;
     try {
+      if (scope) settle = beginEmployeePageWrite(document);
       const response = await fetch('/api/v1/auth/password', {
         method: 'POST',
         headers: {
@@ -59,6 +63,7 @@ export function AccountPasswordSettings({
       });
       if (scope?.signal.aborted) return;
       if (!response.ok) {
+        confirmed = response.status < 500;
         setError(
           response.status === 401
             ? '当前密码不正确，或登录已过期。'
@@ -70,9 +75,11 @@ export function AccountPasswordSettings({
       }
       if (scope) await scope.onChanged();
       else window.location.assign('/login');
+      confirmed = true;
     } catch {
       if (!scope?.signal.aborted) setError(resultUnknown);
     } finally {
+      settle?.(confirmed);
       if (!scope?.signal.aborted) setPending(false);
     }
   }

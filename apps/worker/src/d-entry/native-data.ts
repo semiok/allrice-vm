@@ -109,7 +109,7 @@ export function currentDEntryNativeDataPort() {
 
 /** Own the actual unary catalog children INSIDE one admitted request. A
  * fulfilled readSessions Promise is the owner's completed read operation;
- * raw rejection lacks a joined-close fact and remains unknown on close. */
+ * a rejection without the lower owner's settlement witness remains unknown. */
 export function ownDEntryCatalog(
   owner: ResolvedDEntryNativeOwner,
   signal: AbortSignal,
@@ -137,7 +137,7 @@ export function ownDEntryCatalog(
         acquire: (active) => owner.acquirePrincipal(context, issue, active),
       });
     },
-    readSessions(caller, notDispatched) {
+    readSessions(caller, readSettled) {
       const current = AbortSignal.any([
         signal,
         caller,
@@ -146,12 +146,12 @@ export function ownDEntryCatalog(
       ]);
       current.throwIfAborted();
       let read: ReturnType<ResolvedDEntryNativeOwner['readSessions']>;
-      let joinedBeforeDispatch = false;
+      let joined = false;
       try {
         read = Promise.resolve(
           owner.readSessions(current, () => {
-            joinedBeforeDispatch = true;
-            notDispatched?.();
+            joined = true;
+            readSettled?.();
           }),
         );
       } catch (error) {
@@ -159,10 +159,13 @@ export function ownDEntryCatalog(
       }
       reads.add(read);
       void read.then(
-        () => reads.delete(read),
+        (result) => {
+          reads.delete(read);
+          if (!result.ok && !joined) failures.push(result.error);
+        },
         (error) => {
           reads.delete(read);
-          if (!joinedBeforeDispatch) failures.push(error);
+          if (!joined) failures.push(error);
         },
       );
       return read;

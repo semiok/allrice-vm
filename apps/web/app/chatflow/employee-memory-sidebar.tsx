@@ -15,6 +15,7 @@ import {
 } from '../../lib/memory/employee-memory-client';
 import { EmployeeMemoryDeleteConfirmation } from './employee-memory-delete-confirmation';
 import { EmployeeMemorySource } from './employee-memory-source';
+import type { EmployeeMemoryPageWrites } from '../../lib/memory/employee-memory-page-writes';
 import css from './employee-memory-sidebar.module.css';
 
 export type MemorySidebarRow = MemoryRow;
@@ -28,6 +29,7 @@ type Props = {
   active?: boolean;
   loading?: boolean;
   error?: string;
+  drafts?: Pick<EmployeeMemoryPageWrites, 'readDraft' | 'writeDraft'>;
   onReload: () => void;
   onReadDetail: (
     row: MemorySidebarRow,
@@ -71,6 +73,7 @@ function Sidebar(props: Props) {
   const [selected, setSelected] = useState<MemorySidebarRow | null>(null);
   const [detail, setDetail] = useState<MemorySidebarDetail | null>(null);
   const [editing, setEditing] = useState(false);
+  const [draftConflict, setDraftConflict] = useState(false);
   const [deleting, setDeleting] = useState<MemorySidebarRow | null>(null);
   const [summary, setSummary] = useState('');
   const [details, setDetails] = useState('');
@@ -78,6 +81,7 @@ function Sidebar(props: Props) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const pendingWrite = useRef(false);
+  const restoredDraft = useRef(false);
   const readController = useRef<AbortController | null>(null);
   const detailHeader = useRef<HTMLElement | null>(null);
   const restoreDetailLayer = useRef<(() => void) | null>(null);
@@ -90,6 +94,33 @@ function Sidebar(props: Props) {
     .toSorted((a, b) => Date.parse(b.capturedAt) - Date.parse(a.capturedAt));
   const full = active.length >= 100;
   const available = !props.loading && !props.revalidating && !props.error;
+
+  useLayoutEffect(() => {
+    if (!available || props.active === false || restoredDraft.current) return;
+    restoredDraft.current = true;
+    const draft = props.drafts?.readDraft?.();
+    if (!draft) return;
+    const row = draft.row;
+    const current = row && props.rows.find((entry) => entry.id === row.id);
+    if (row && !current) {
+      props.drafts?.writeDraft?.(null);
+      return;
+    }
+    if (
+      row &&
+      current &&
+      (current.revision !== row.revision ||
+        current.pairDigest !== row.pairDigest ||
+        current.state !== row.state)
+    ) {
+      setDraftConflict(true);
+      setError('记忆已变化，请重新读取后再操作。');
+    }
+    setSelected(row);
+    setSummary(draft.summary);
+    setDetails(draft.details);
+    setEditing(true);
+  }, [available, props.active, props.drafts, props.rows]);
 
   useEffect(() => {
     alive.current = true;
@@ -126,20 +157,24 @@ function Sidebar(props: Props) {
 
   function close() {
     if (pendingWrite.current) return;
+    props.drafts?.writeDraft?.(null);
     readController.current?.abort();
     setSelected(null);
     setDetail(null);
     setEditing(false);
+    setDraftConflict(false);
     setReading(false);
     setError('');
   }
   async function read(row: MemorySidebarRow) {
+    props.drafts?.writeDraft?.(null);
     readController.current?.abort();
     const controller = new AbortController();
     readController.current = controller;
     setSelected(row);
     setDetail(null);
     setEditing(false);
+    setDraftConflict(false);
     setError('');
     setReading(true);
     try {
@@ -155,6 +190,7 @@ function Sidebar(props: Props) {
     }
   }
   function edit(value: MemorySidebarDetail | null) {
+    props.drafts?.writeDraft?.(null);
     readController.current?.abort();
     setSelected(value);
     setDetail(value);
@@ -163,6 +199,7 @@ function Sidebar(props: Props) {
     setError('');
     setReading(false);
     setEditing(true);
+    setDraftConflict(false);
   }
   async function mutate(action: () => Promise<void>) {
     if (pendingWrite.current) return;
@@ -171,6 +208,7 @@ function Sidebar(props: Props) {
     setError('');
     try {
       await action();
+      props.drafts?.writeDraft?.(null);
       if (!alive.current) return;
       setSelected(null);
       setDetail(null);
@@ -200,6 +238,7 @@ function Sidebar(props: Props) {
   }
   const canSave =
     available &&
+    !draftConflict &&
     summary.trim().length > 0 &&
     size(summary) <= 40 &&
     size(details) <= 2000 &&
@@ -393,7 +432,15 @@ function Sidebar(props: Props) {
                   value={summary}
                   disabled={busy}
                   data-modal-autofocus
-                  onChange={(event) => setSummary(event.target.value)}
+                  onChange={(event) => {
+                    const value = event.target.value;
+                    setSummary(value);
+                    props.drafts?.writeDraft?.({
+                      row: selected,
+                      summary: value,
+                      details,
+                    });
+                  }}
                   required
                 />
               </label>
@@ -405,7 +452,15 @@ function Sidebar(props: Props) {
                 <textarea
                   value={details}
                   disabled={busy}
-                  onChange={(event) => setDetails(event.target.value)}
+                  onChange={(event) => {
+                    const value = event.target.value;
+                    setDetails(value);
+                    props.drafts?.writeDraft?.({
+                      row: selected,
+                      summary,
+                      details: value,
+                    });
+                  }}
                   rows={6}
                 />
               </label>

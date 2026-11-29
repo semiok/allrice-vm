@@ -5,7 +5,11 @@ import type { Duplex } from 'node:stream';
 import type { Socket } from 'node:net';
 import WebSocket from 'ws';
 import { afterEach, expect, it, vi } from 'vitest';
-import { nativeIndexByteLimit, nativeWebTransport } from './transport.js';
+import {
+  nativeFullSessionCatalogByteLimit,
+  nativeIndexByteLimit,
+  nativeWebTransport,
+} from './transport.js';
 import { nativeSetupError } from './startup-diagnostic.js';
 
 const cleanup: (() => Promise<void>)[] = [];
@@ -115,7 +119,7 @@ it('keeps the native index exchange private and separate from API and resource r
 });
 
 it('leaves room for retained session previews while keeping bounded native reads', async () => {
-  const body = JSON.stringify({ preview: 'x'.repeat(nativeIndexByteLimit) });
+  let body = JSON.stringify({ preview: 'x'.repeat(nativeIndexByteLimit) });
   let tooLarge = false;
   const server = createServer((request, response) => {
     if (request.url?.startsWith('/connect?')) {
@@ -157,6 +161,19 @@ it('leaves room for retained session previews while keeping bounded native reads
   await expect(
     transport.readUnaryReply('session/projections', '{}', signal),
   ).rejects.toThrow('PROVIDER_FAILED');
+  tooLarge = false;
+  body = JSON.stringify({ preview: 'x'.repeat(8 * nativeIndexByteLimit) });
+  await expect(
+    transport.readUnaryReply('session/list', '{}', signal),
+  ).rejects.toThrow('PROVIDER_FAILED');
+  await expect(
+    transport.readUnaryReply(
+      'session/list',
+      '{}',
+      signal,
+      nativeFullSessionCatalogByteLimit,
+    ),
+  ).resolves.toHaveLength(body.length);
 });
 
 it.each([

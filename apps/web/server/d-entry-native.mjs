@@ -268,28 +268,35 @@ export function createDEntryNativeGateway({
             peer.once('close', stop);
             peer.on('error', stop);
             if (page && !abort.signal.aborted) {
-              // Keep the proxied browser hop alive with RFC 6455 control
-              // frames. Only the Mux closed/end exchange can prove closure.
-              let awaitingPong = false;
-              const pong = () => {
-                awaitingPong = false;
-              };
-              peer.on('pong', pong);
+              // Each WebSocket hop has its own pong deadline. Control frames
+              // never reach the native RPC stream or prove owner closure.
+              const pongs = new Map([
+                [peer, true],
+                [worker, true],
+              ]);
+              const listeners = [...pongs.keys()].map((ws) => {
+                const pong = () => pongs.set(ws, true);
+                ws.on('pong', pong);
+                return [ws, pong];
+              });
               const keepalive = setInterval(() => {
-                if (peer.readyState !== WebSocket.OPEN) return;
-                if (awaitingPong) {
-                  peer.terminate();
-                  return;
+                for (const [ws, answered] of pongs) {
+                  if (ws.readyState !== WebSocket.OPEN) continue;
+                  if (!answered) {
+                    ws.terminate();
+                    stop();
+                    return;
+                  }
+                  pongs.set(ws, false);
+                  ws.ping();
                 }
-                awaitingPong = true;
-                peer.ping();
               }, 25_000);
               keepalive.unref();
               abort.signal.addEventListener(
                 'abort',
                 () => {
                   clearInterval(keepalive);
-                  peer.off('pong', pong);
+                  for (const [ws, pong] of listeners) ws.off('pong', pong);
                 },
                 { once: true },
               );

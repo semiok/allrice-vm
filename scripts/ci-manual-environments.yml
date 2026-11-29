@@ -112,6 +112,7 @@ files:
   publicHost:
     - apps/worker/src/native-schedule-once.test.ts
   db:
+    - apps/worker/src/d-entry/entry-retirement.integration.test.ts
     - apps/worker/src/person-vm/scheduled-wake.integration.test.ts
     - apps/worker/src/person-vm/production-disk-preprovision.integration.test.ts
     - apps/web/lib/d-entry/history-authority.integration.test.ts
@@ -146,6 +147,8 @@ files:
     - tests/integration/static-browser-native-http.test.ts
     - tests/integration/static-browser-workbench-native.test.ts
 extra:
+  ALLRICE_RUN_NEXT_UPLOAD_INTEGRATION:
+    - apps/web/lib/d-entry/employee-panels-http.integration.test.ts
   ALLRICE_RUN_BRAND_CONTENT_BROWSER:
     - apps/web/app/chatflow/brand-content-panel.test.tsx
   ALLRICE_TEST_STATIC_BROWSER:

@@ -54,7 +54,14 @@ import {
   reconnectDocumentError,
   startPageReconnect,
 } from '../../../lib/d-entry/page-reconnect';
-import { createEmployeeMemoryPageWrites } from '../../../lib/memory/employee-memory-page-writes';
+import {
+  acknowledgePageNavigation,
+  sealIdlePageWrites,
+} from '../../../lib/d-entry/page-write-safety';
+import {
+  createEmployeeMemoryPageWrites,
+  type EmployeeMemoryDraftSlot,
+} from '../../../lib/memory/employee-memory-page-writes';
 import styles from './employee-native-page.module.css';
 import {
   EmployeeNativeFrameShell,
@@ -269,7 +276,9 @@ function EmployeeNativePane({
   const frameSelection = useRef<DEntrySelectionInput | undefined>(undefined);
   const [source, setSource] = useState<string>();
   const [heldSource, setHeldSource] = useState<string>();
-  const [reconnectStatus, setReconnectStatus] = useState<'trying' | 'failed'>();
+  const [reconnectStatus, setReconnectStatus] = useState<
+    'trying' | 'offline' | 'failed'
+  >();
   const retryReconnect = useRef<(() => void) | undefined>(undefined);
   const [standaloneMemoryWrites] = useState(createEmployeeMemoryPageWrites);
   const bindMemoryWrites = owner?.bindMemoryWrites ?? standaloneMemoryWrites;
@@ -339,6 +348,7 @@ function EmployeeNativePane({
     let carrier: ReturnType<typeof openNativePageCarrier> | undefined;
     let scopeId: string | undefined;
     let unbindMemoryWrites: (() => void) | undefined;
+    let memoryDraft: EmployeeMemoryDraftSlot | undefined;
     let resourceScopeId: string | undefined;
     let navigating = false;
     let navigationClosed = false;
@@ -1075,6 +1085,15 @@ function EmployeeNativePane({
         scopeId,
       );
       if (!data) return;
+      if (
+        data.type === pageNavigate ||
+        data.type === pageEmployeeArchived ||
+        data.type === pageNativeThreadSelected
+      )
+        acknowledgePageNavigation(
+          frame.current?.contentDocument,
+          data.navigationId,
+        );
       if (recovering && !retiringRecovery) {
         if (data.type === pageStartupFailed || data.type === pageClosing) {
           reconnectMount?.reject(Error('Replacement workbench did not start'));
@@ -1455,12 +1474,16 @@ function EmployeeNativePane({
         );
         unregisterArchive = () => bindings.delete(issued.scopeId);
       }
+      // A replacement for the same verified login/binding receives the old
+      // pane's draft. An ordinary mount starts with a fresh slot.
+      if (!recovering) memoryDraft = { current: null };
       unbindMemoryWrites = bindMemoryWrites(
         window,
         issued.scopeId,
         identity,
         () => !recovering && (owner?.visible() ?? true),
         () => frame.current?.contentWindow ?? null,
+        memoryDraft,
       );
       mounted = true;
       return '/chatflow/4.0/document?' + params;
@@ -1472,9 +1495,10 @@ function EmployeeNativePane({
       const oldWindow = oldFrame?.contentWindow;
       const previousSource = oldFrame?.getAttribute('src');
       const doc = oldFrame?.contentDocument;
+      const app = doc?.getElementById('app');
       const parsed = DEntryPageReconnectSchema.safeParse({
         scopeId,
-        sessionId: doc?.getElementById('app')?.dataset.loginSessionId,
+        sessionId: app?.dataset.loginSessionId,
         bindingRef,
         identity: { ...identity, threadId: target?.threadId },
       });
@@ -1486,12 +1510,23 @@ function EmployeeNativePane({
         !previousSource ||
         !oldWindow ||
         !doc ||
+        !app ||
+        !resourceScopeId ||
+        !matchesDocument(doc.URL) ||
+        app.dataset.scopeId !== scopeId ||
+        app.dataset.bindingRef !== bindingRef ||
         recovering ||
         navigating ||
+        navigationClosed ||
+        replacing ||
+        retired ||
+        switching ||
         detached ||
         superseded ||
         remoteRevoked ||
-        activeArchive
+        activeArchive ||
+        unconfirmedArchives.size ||
+        !sealIdlePageWrites(app, resourceScopeId)
       )
         return false;
 
@@ -1516,7 +1551,18 @@ function EmployeeNativePane({
       doc.documentElement.inert = true;
       setHeldSource(previousSource);
       setSource(undefined);
-      setReconnectStatus('trying');
+      const connectionState = () => (navigator.onLine ? 'trying' : 'offline');
+      const updateConnection = () =>
+        setReconnectStatus((status) =>
+          status === 'failed' ? status : connectionState(),
+        );
+      window.addEventListener('offline', updateConnection, {
+        signal: recovery.signal,
+      });
+      window.addEventListener('online', updateConnection, {
+        signal: recovery.signal,
+      });
+      setReconnectStatus(connectionState());
       scopeId = resourceScopeId = undefined;
       releaseHeld = () => {
         oldWindow.postMessage(
@@ -1636,6 +1682,7 @@ function EmployeeNativePane({
         setHeldSource(undefined);
         setReconnectStatus(undefined);
         if (outcome !== 'ready') {
+          if (memoryDraft) memoryDraft.current = null;
           setSource(undefined);
           setStatus(outcome);
           setSettled(true);
@@ -1651,7 +1698,7 @@ function EmployeeNativePane({
         if (nextQuery.current !== displayedQuery.current) applyQuery();
       });
       retryReconnect.current = () => {
-        setReconnectStatus('trying');
+        setReconnectStatus(connectionState());
         retry();
       };
       return true;
@@ -1979,11 +2026,9 @@ function EmployeeNativePane({
           }}
         />
       ))}
-      {reconnectStatus && (
+      {(reconnectStatus === 'failed' || reconnectStatus === 'offline') && (
         <div className={styles.reconnecting} role="status">
-          {reconnectStatus === 'trying'
-            ? '连接已断开，正在自动重连…'
-            : '连接暂未恢复'}
+          连接暂未恢复
           {reconnectStatus === 'failed' && (
             <button type="button" onClick={() => retryReconnect.current?.()}>
               重试连接

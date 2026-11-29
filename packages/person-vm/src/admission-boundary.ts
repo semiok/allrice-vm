@@ -16,6 +16,14 @@ export class NativeWebGuestLaunchUnacknowledged extends PersonVmError {
   }
 }
 
+/** No admitted work remains locally. Exact PG retirement is still pending
+ * and must be retried before this host issues another entry permit. */
+export class EntryPermitReleasePending extends PersonVmError {
+  constructor(cause: unknown) {
+    super('CLEANUP_INCOMPLETE', { cause });
+  }
+}
+
 /** HOST ONLY. A handle belongs to its issuing boundary/operation, not JSON.
  * The signal is canceled on caller cancellation, owner loss or revocation.
  * A deferred handle never acquires permission to run an old execution envelope. */

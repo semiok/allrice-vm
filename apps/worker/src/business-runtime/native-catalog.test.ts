@@ -256,15 +256,19 @@ it.each(['receipt', 'endpoint', 'ref', 'owner'] as const)(
 it('drops a result when current authority changes during I/O, after its actual read settles', async () => {
   const f = fixture(),
     owner = await f.resolve(),
+    catalog = ownDEntryCatalog(owner, new AbortController().signal),
     entered = deferred<void>(),
     joined = deferred<void>();
-  f.native.readSessionsFor.mockImplementationOnce(async () => {
-    entered.resolve();
-    await joined.promise;
-    return { ok: true, value: f.base.catalog };
-  });
+  f.native.readSessionsFor.mockImplementationOnce(
+    async (_context, _signal, readSettled) => {
+      entered.resolve();
+      await joined.promise;
+      readSettled?.();
+      return { ok: true, value: f.base.catalog };
+    },
+  );
   let ended = false;
-  const reading = owner
+  const reading = catalog.owner
     .readSessions(new AbortController().signal)
     .catch((error: unknown) => error)
     .finally(() => {
@@ -283,6 +287,7 @@ it('drops a result when current authority changes during I/O, after its actual r
   }
   expect(await reading).toMatchObject({ code: 'authorization_denied' });
   expect(f.native.readSessionsFor).toHaveBeenCalledTimes(1);
+  await expect(catalog.close()).resolves.toBeUndefined();
   expect(f.native.close).not.toHaveBeenCalled();
 });
 

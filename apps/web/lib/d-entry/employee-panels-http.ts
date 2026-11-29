@@ -6,6 +6,7 @@ import {
   PanelWriteReceiptQuerySchema,
   ReferencePublicationQuerySchema,
   ReferencePublishInputSchema,
+  REFERENCE_UPLOAD_MAX_BYTES,
   UuidSchema,
   supportsEmployeeFileMentionText,
   WorkbenchDeliverablesFilterSchema,
@@ -18,6 +19,7 @@ import {
   isIndexableKnowledgeTextSource,
 } from '@allrice/database';
 import { workbenchFileError, workbenchFileHeaders } from '../workbench-files';
+import { apiProblem } from '../api-error-response';
 import { readStaticArtifactPreview } from '../runtime/static-artifact-preview';
 import {
   requireEmployeePanelsContext,
@@ -39,6 +41,41 @@ export type PanelRoute = {
   }>;
 };
 type Params = Awaited<PanelRoute['params']>;
+
+// Base64 expands the file by 4/3. Leave room for the publication metadata.
+const publicationBodyLimit =
+  4 * Math.ceil(REFERENCE_UPLOAD_MAX_BYTES / 3) + 192 * 1024;
+
+async function readPublicationBody(request: Request) {
+  const body = request.body;
+  if (!body) return { json: undefined };
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let bytes = 0;
+  try {
+    if (Number(request.headers.get('content-length')) > publicationBodyLimit) {
+      await reader.cancel();
+      return;
+    }
+    while (true) {
+      const chunk = await reader.read();
+      if (chunk.done)
+        return {
+          json: JSON.parse(
+            Buffer.concat(chunks, bytes).toString('utf8'),
+          ) as unknown,
+        };
+      bytes += chunk.value.byteLength;
+      if (bytes > publicationBodyLimit) {
+        await reader.cancel();
+        return;
+      }
+      chunks.push(chunk.value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
 export function createEmployeePanelsHandlers(
   dependencies = employeePanelsDependencies,
 ) {
@@ -215,7 +252,14 @@ export function createEmployeePanelsHandlers(
     previewMaterial: preview('material'),
     downloadMaterial: download('material'),
     publish: route(true, async (scope, _params, request) => {
-      const value = ReferencePublishInputSchema.parse(await request.json());
+      const body = await readPublicationBody(request);
+      if (!body)
+        return apiProblem({
+          status: 413,
+          code: 'VALIDATION_FAILED',
+          message: '文件超过 50 MB 上限。',
+        });
+      const value = ReferencePublishInputSchema.parse(body.json);
       workspace(scope, value);
       if (value.origin === 'upload')
         return scope.materials.publishUpload(

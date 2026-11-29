@@ -998,7 +998,10 @@ export function bindEmployeePanelsHttp(
   ctx: Context,
   port: EmployeePanelsPort,
   resolve: EmployeePanelsHttpOwnerResolver = () => null,
-  options: Pick<EmployeePanelsHttpOptions, 'fetch'> = {},
+  options: Pick<
+    EmployeePanelsHttpOptions,
+    'fetch' | 'beginWrite' | 'recordWrite'
+  > = {},
 ) {
   return ctx.plugin({
     async apply(owner: Context) {

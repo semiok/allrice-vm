@@ -14,6 +14,11 @@ import {
 import { unreadKeys } from '../../../apps/web/app/chatflow/workbench-modules';
 import { createEmployeePanelsHttpClient } from '../../../apps/web/lib/chatflow/employee-panel-data-http';
 import {
+  beginEmployeePageWrite,
+  queuePageNavigation,
+  recordEmployeePageWrite,
+} from '../../../apps/web/lib/d-entry/page-write-safety';
+import {
   pageDirectoryChanged,
   pageDirectoryLoginChanged,
   pageDirectoryRefresh,
@@ -318,6 +323,7 @@ export function installEmployeeProductOwner(ctx: Context) {
       {
         type: pageNavigate,
         scopeId,
+        navigationId: queuePageNavigation(document),
         ...(reopen && { reopen }),
         ...(resumeEmployee && { resumeEmployee }),
         selection: {
@@ -382,6 +388,7 @@ export function installEmployeeProductOwner(ctx: Context) {
       {
         type: pageNativeThreadSelected,
         scopeId,
+        navigationId: queuePageNavigation(document),
         resourceScopeId,
         selection: { ...selection, threadId: thread },
       },
@@ -927,7 +934,11 @@ export function installEmployeeProductOwner(ctx: Context) {
               instance.id === selection.employeeInstanceId
             ) {
               parent.postMessage(
-                { type: pageEmployeeArchived, scopeId },
+                {
+                  type: pageEmployeeArchived,
+                  scopeId,
+                  navigationId: queuePageNavigation(document),
+                },
                 location.origin,
               );
               return;
@@ -1156,6 +1167,10 @@ export function installEmployeeProductOwner(ctx: Context) {
           subscribe: (_id, listener) => panels.subscribe(listener),
         },
         panelSelection,
+        {
+          beginWrite: (key) => beginEmployeePageWrite(document, key),
+          recordWrite: (key) => recordEmployeePageWrite(document, key),
+        },
       );
       refreshUnread();
       void memory?.refresh(undefined, { joinInitial: true });

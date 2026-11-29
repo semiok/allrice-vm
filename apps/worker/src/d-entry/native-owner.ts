@@ -77,10 +77,10 @@ export type ResolvedDEntryNativeOwner = Readonly<{
     signal: AbortSignal,
   ): Promise<ConnectionRpcResult<unknown>>;
   assertCurrent(context: RequestContext, signal: AbortSignal): Promise<void>;
-  /** The optional witness reports a settled check that never dispatched. */
+  /** The witness reports no dispatch or a fully received native read reply. */
   readSessions(
     signal: AbortSignal,
-    notDispatched?: () => void,
+    readSettled?: () => void,
   ): Promise<RemoteResult<SessionListValue>>;
   /** Actual same-Host issuer. Acquisition does not start I/O; run opens the
    * fixed generated control scope. No browser-provided principal or grants. */
@@ -105,6 +105,12 @@ export class DEntryNativeUnavailable extends Error {
 
 /** The native editor root RPC returned a verified, joined failure reply. */
 export class DEntryNativeRootRejected extends DEntryNativeUnavailable {}
+
+export class DEntryScheduleJoinUnknown extends Error {
+  constructor(cause: unknown) {
+    super('PRINCIPAL_JOIN_UNKNOWN', { cause });
+  }
+}
 
 // Composition registration only. No map of people/leases/authority, no fallback
 // provider, no new listener, and never populated by a browser request.
