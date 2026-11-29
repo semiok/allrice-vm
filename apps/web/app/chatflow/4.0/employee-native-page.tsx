@@ -346,6 +346,7 @@ function EmployeeNativePane({
     let editorMounted = false;
     let bindingRef: string | undefined;
     let recovering: AbortController | undefined;
+    let recoveryNeedsJoin = false;
     let retiringRecovery = false;
     let predecessorJoined = false;
     let replacementJoinUnknown = false;
@@ -422,7 +423,7 @@ function EmployeeNativePane({
     }
     function retire(showClosing = true) {
       if (replacing) return replacing;
-      retiringRecovery = !!recovering;
+      retiringRecovery = recoveryNeedsJoin;
       recovering?.abort();
       warmup?.stopAssetDownloads();
       warmAssetDownloads.abort();
@@ -1475,6 +1476,7 @@ function EmployeeNativePane({
       const heldScopeId = proof.scopeId;
       const recovery = new AbortController();
       recovering = recovery;
+      recoveryNeedsJoin = true;
       predecessorJoined = false;
       replacementJoinUnknown = false;
       replacementJoins.clear();
@@ -1616,6 +1618,7 @@ function EmployeeNativePane({
           return;
         }
         editorMounted = true;
+        recoveryNeedsJoin = false;
         navigationClosed = false;
         if (nextQuery.current !== displayedQuery.current) applyQuery();
       });

@@ -261,6 +261,20 @@ describe('D entry consumer preparation: outcome only after actual owner close', 
     expect(onRetired).not.toHaveBeenCalled();
   });
 
+  it('does not attest retirement of an admission without a permit receipt', async () => {
+    const f = fixture();
+    const failure = Error('admission commit acknowledgement lost');
+    f.admit.mockRejectedValueOnce(failure);
+    const onRetired = vi.fn();
+    const acquire = vi.fn();
+    await expect(
+      runDEntryAdmittedActivity({ ...f.input, onRetired }, acquire),
+    ).rejects.toBe(failure);
+    expect(acquire).not.toHaveBeenCalled();
+    expect(f.finish).not.toHaveBeenCalled();
+    expect(onRetired).not.toHaveBeenCalled();
+  });
+
   it.each(['active', 'queued'] as const)(
     'rechecks cancellation after awaiting %s current authority and before acquire',
     async (phase) => {

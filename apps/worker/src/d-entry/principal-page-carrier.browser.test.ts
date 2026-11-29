@@ -166,8 +166,10 @@ it
     'reconnect-403',
     'reconnect-archived',
     'reconnect-document-403',
+    'reconnect-document-404',
     'reconnect-document-503',
     'reconnect-foreground-probe',
+    'reconnect-exhausted',
     'cold-assets',
     'stall',
     'switch',
@@ -218,6 +220,7 @@ it
     const reconnect = scenario.startsWith('reconnect-');
     let reconnectDenied = false;
     let replacementDocumentFailed = false;
+    let unavailableSessionReads = 0;
     const holdPromptReply = deferred();
     const allowProbeRecovery = deferred();
     let promptWasAccepted = false;
@@ -1108,6 +1111,10 @@ it
         }
         if (realShell) {
           if (url.pathname === '/api/v1/auth/session') {
+            if (reconnectDenied && scenario === 'reconnect-exhausted') {
+              unavailableSessionReads++;
+              return response.writeHead(503).end();
+            }
             if (reconnectDenied && scenario === 'reconnect-foreground-probe')
               await allowProbeRecovery.promise;
             if (reconnectDenied && scenario === 'reconnect-401')
@@ -1503,20 +1510,29 @@ it
           reconnectDenied &&
           !replacementDocumentFailed &&
           (scenario === 'reconnect-document-403' ||
+            scenario === 'reconnect-document-404' ||
             scenario === 'reconnect-document-503')
         ) {
           replacementDocumentFailed = true;
+          const status =
+            scenario === 'reconnect-document-403'
+              ? 403
+              : scenario === 'reconnect-document-404'
+                ? 404
+                : 503;
           return await copy(
             Response.json(
               {
                 error: {
                   code:
-                    scenario === 'reconnect-document-403'
+                    status === 403
                       ? 'AUTHORIZATION_DENIED'
-                      : 'DEPENDENCY_UNAVAILABLE',
+                      : status === 404
+                        ? 'RESOURCE_NOT_FOUND'
+                        : 'DEPENDENCY_UNAVAILABLE',
                 },
               },
-              { status: scenario === 'reconnect-document-403' ? 403 : 503 },
+              { status },
             ),
           );
         }
@@ -2180,10 +2196,31 @@ it
         document.dispatchEvent(new Event('visibilitychange'));
       });
       allowProbeRecovery.resolve();
+      if (scenario === 'reconnect-exhausted') {
+        for (let count = 1; count <= 5; count++) {
+          await expect
+            .poll(async () => {
+              await page.evaluate(() =>
+                window.dispatchEvent(new Event('online')),
+              );
+              return unavailableSessionReads;
+            })
+            .toBeGreaterThanOrEqual(count);
+        }
+        const retry = page.getByRole('button', { name: '重试连接' });
+        await retry.waitFor();
+        expect(unavailableSessionReads).toBe(5);
+        expect(await page.locator('iframe[inert]:visible').count()).toBe(1);
+        expect({ documentLoads, socketCount }).toEqual(before);
+        reconnectDenied = false;
+        await retry.click();
+      }
       if (
         scenario === 'reconnect-background' ||
+        scenario === 'reconnect-document-404' ||
         scenario === 'reconnect-document-503' ||
-        scenario === 'reconnect-foreground-probe'
+        scenario === 'reconnect-foreground-probe' ||
+        scenario === 'reconnect-exhausted'
       ) {
         await banner.waitFor({ state: 'detached' }).catch(diagnostic);
         await editor.fill('重连后可编辑', { timeout: 15_000 });
@@ -2191,7 +2228,11 @@ it
         expect(await app.getAttribute('data-thread-id')).toBe(
           f.selection.threadId,
         );
-        const replacements = scenario === 'reconnect-document-503' ? 2 : 1;
+        const replacements =
+          scenario === 'reconnect-document-503' ||
+          scenario === 'reconnect-document-404'
+            ? 2
+            : 1;
         expect({ documentLoads, socketCount }).toEqual({
           documentLoads: before.documentLoads + replacements,
           socketCount: before.socketCount + replacements,
