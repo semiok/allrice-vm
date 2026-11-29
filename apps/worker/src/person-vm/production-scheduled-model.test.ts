@@ -9,16 +9,14 @@ import { MessageId } from '@deepseek-ai/dsh-llm/brand';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import { expect, it, vi } from 'vitest';
 // @ts-expect-error The sealed guest plugin is copied as JavaScript.
-import {
-  readPromptOrigins,
-  readScheduledMessage,
-} from '../../dsh/allrice-native-web-owner.mjs';
+import * as guest from '../../dsh/allrice-native-web-owner.mjs';
 import {
   assertScheduledDelivery,
   checkScheduledDelivery,
 } from './production-scheduled-model.js';
 
 const sessionId = SessionId('test-native-root');
+const { readPromptOrigins, readScheduledMessage } = guest;
 const messageId = MessageId('test-schedule-message');
 const occurrenceAt = '2026-11-28T22:00:00.000Z';
 const rows = ['one', 'two'].map((id) => ({
