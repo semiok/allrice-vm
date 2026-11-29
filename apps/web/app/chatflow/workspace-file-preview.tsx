@@ -27,6 +27,7 @@ import {
 } from '../../lib/chatflow/workbench-model';
 import { isToolResultFile } from '../../lib/chatflow/document-reader-model';
 import { DocumentToolbar } from './document-reader';
+import { ReferencePrepareStatus } from './reference-prepare-status';
 import reader from './document-reader.module.css';
 import styles from './workbench.module.css';
 import { WorkbenchFileToolbarActions } from './workbench-file-toolbar-actions';
@@ -515,11 +516,11 @@ export function WorkspaceFilePreview(props: {
         </p>
       )}
       {reference.pending && (
-        <p role="status">
-          正在准备“{reference.pending.reference.fileName}”…{' '}
-          <button type="button" onClick={reference.cancel}>
-            取消等待
-          </button>
+        <p>
+          <ReferencePrepareStatus
+            fileName={reference.pending.reference.fileName}
+            onCancel={reference.cancel}
+          />
         </p>
       )}
     </footer>

@@ -21,6 +21,7 @@ import {
   useEmployeePanelDownload,
 } from './use-employee-panel-data';
 import { WorkbenchIcon } from './workbench-modules';
+import { ReferencePrepareStatus } from './reference-prepare-status';
 import { useWorkbenchFileReference } from './use-workbench-file-reference';
 import { useWorkbenchFileFavorite } from './use-workbench-file-favorite';
 import css from './workbench-files-panel.module.css';
@@ -328,14 +329,6 @@ export function WorkbenchFilesPanel(props: {
           {referenceActions.notice}
         </p>
       )}
-      {referenceActions.pending && (
-        <p className={css.notice} role="status">
-          正在准备“{referenceActions.pending.reference.fileName}”…{' '}
-          <button type="button" onClick={referenceActions.cancel}>
-            取消等待
-          </button>
-        </p>
-      )}
       <div
         className={nativeFiles.body}
         ref={list}
@@ -394,40 +387,49 @@ export function WorkbenchFilesPanel(props: {
               }
               subtitleTitle={[created, scope].filter(Boolean).join(' · ')}
               actions={
-                <FileMenu
-                  file={file}
-                  disabled={
-                    !referenceActions.canUse ||
-                    referenceActions.using !== null ||
-                    !catalog?.quotableFileIds.includes(file.objectId)
-                  }
-                  onUse={() => void referenceActions.useFile(file)}
-                  onDownload={
-                    props.dataClient
-                      ? () =>
-                          void download.download(
-                            (signal) =>
-                              data.downloadDeliverable(
-                                {
-                                  workspaceId: props.workspaceId,
-                                  objectId: file.objectId,
-                                },
-                                signal,
-                              ),
-                            file.fileName,
-                          )
-                      : undefined
-                  }
-                  favoriteDisabled={favorite.disabled || !!favorite.using}
-                  onFavorite={() =>
-                    void favorite.setFavorite(file.objectId, !file.favorite)
-                  }
-                  onPublish={
-                    props.onPublish && catalog?.viewerId === props.viewerId
-                      ? () => props.onPublish?.(file)
-                      : undefined
-                  }
-                />
+                <>
+                  {referenceActions.pending?.fileId === file.objectId && (
+                    <ReferencePrepareStatus
+                      inline
+                      fileName={referenceActions.pending.reference.fileName}
+                      onCancel={referenceActions.cancel}
+                    />
+                  )}
+                  <FileMenu
+                    file={file}
+                    disabled={
+                      !referenceActions.canUse ||
+                      referenceActions.using !== null ||
+                      !catalog?.quotableFileIds.includes(file.objectId)
+                    }
+                    onUse={() => void referenceActions.useFile(file)}
+                    onDownload={
+                      props.dataClient
+                        ? () =>
+                            void download.download(
+                              (signal) =>
+                                data.downloadDeliverable(
+                                  {
+                                    workspaceId: props.workspaceId,
+                                    objectId: file.objectId,
+                                  },
+                                  signal,
+                                ),
+                              file.fileName,
+                            )
+                        : undefined
+                    }
+                    favoriteDisabled={favorite.disabled || !!favorite.using}
+                    onFavorite={() =>
+                      void favorite.setFavorite(file.objectId, !file.favorite)
+                    }
+                    onPublish={
+                      props.onPublish && catalog?.viewerId === props.viewerId
+                        ? () => props.onPublish?.(file)
+                        : undefined
+                    }
+                  />
+                </>
               }
             />
           );
