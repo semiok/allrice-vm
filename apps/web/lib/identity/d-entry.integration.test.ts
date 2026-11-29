@@ -70,6 +70,7 @@ import { POST } from '../../app/api/v1/d-entry/admission/route';
 import { POST as createNativeRoot } from '../../app/api/v1/d-entry/native-root/route';
 import { PATCH } from '../../app/api/v1/sessions/[id]/route';
 import { POST as createBusinessThread } from '../../app/api/v1/sessions/route';
+import { GET as readWorkspace } from '../../app/api/v1/workspace/route';
 import {
   findDEntryCreationWorkspace,
   findDEntryEmployee,
@@ -724,6 +725,7 @@ suite(
         employee = f.assignment,
         origin = 'https://allrice.test',
         requestSignal?: AbortSignal,
+        expectedSession?: string,
       ) =>
         PATCH(
           new Request(
@@ -738,6 +740,9 @@ suite(
                 'x-allrice-organization-id': f.org,
                 'x-allrice-workspace-id': f.workspace,
                 'x-allrice-expected-viewer-id': f.user,
+                ...(expectedSession && {
+                  'x-allrice-expected-session-id': expectedSession,
+                }),
               },
               body: JSON.stringify(change),
             },
@@ -750,6 +755,17 @@ suite(
         from allrice_chat_sessions where id=${f.thread.id}`
         )[0]!;
       try {
+        expect(
+          (
+            await patch(
+              { archived: true },
+              f.assignment,
+              undefined,
+              undefined,
+              randomUUID(),
+            )
+          ).status,
+        ).toBe(401);
         expect(
           (await patch({ archived: true }, randomUUID())).status,
         ).toBeGreaterThanOrEqual(400);
@@ -2792,6 +2808,46 @@ suite(
           },
         ]);
         expect(await readPersonNativeWebRoster(owner)).toEqual(roster);
+        const readRoster = (
+          sessionId?: string,
+          viewerId: string = ownerId,
+          employeeInstanceId = instance.id,
+        ) =>
+          readWorkspace(
+            new Request(
+              'https://allrice.test/api/v1/workspace?' +
+                new URLSearchParams({
+                  ...selection,
+                  employeeInstanceId,
+                  entry: '4.0',
+                }),
+              {
+                headers: {
+                  ...headers,
+                  'x-allrice-expected-viewer-id': viewerId,
+                  ...(sessionId && {
+                    'x-allrice-expected-session-id': sessionId,
+                  }),
+                },
+              },
+            ),
+          );
+        expect((await readRoster()).status).toBe(401);
+        expect((await readRoster(randomUUID())).status).toBe(401);
+        expect((await readRoster(owner.sessionId, f.user)).status).toBe(403);
+        expect(
+          (await readRoster(owner.sessionId, ownerId, f.assignment)).status,
+        ).toBe(404);
+        await expect(
+          readDEntryEmployeeDirectory(owner, selection, signal),
+        ).rejects.toMatchObject({ code: 'not_found' });
+        const prewarmDirectory = await readRoster(owner.sessionId);
+        expect(prewarmDirectory.status).toBe(200);
+        expect(await prewarmDirectory.json()).toMatchObject({
+          viewerId: ownerId,
+          employees: [expect.objectContaining({ instanceId: instance.id })],
+          sessions: [],
+        });
         expect(
           (
             await createBusinessThread(
@@ -2803,6 +2859,17 @@ suite(
             )
           ).status,
         ).toBe(403);
+        const staleLogin = await createBusinessThread(
+          new Request('https://allrice.test/api/v1/sessions?entry=4.0', {
+            method: 'POST',
+            headers: {
+              ...headers,
+              'x-allrice-expected-session-id': randomUUID(),
+            },
+            body: JSON.stringify({ selection }),
+          }),
+        );
+        expect(staleLogin.status).toBe(401);
         const thread = await createBusinessThread(
           new Request('https://allrice.test/api/v1/sessions?entry=4.0', {
             method: 'POST',
@@ -2824,6 +2891,9 @@ suite(
         await expect(
           readDEntryEmployeeDirectory(owner, native, signal),
         ).rejects.toMatchObject({ code: 'not_found' });
+        expect(await (await readRoster(owner.sessionId)).json()).toMatchObject({
+          sessions: [],
+        });
         const identity = await requireDEntryNativeIdentity(owner, native);
         const receipt = creation({ org: f.org, user: ownerId });
         const createRoot = vi.fn(async () => receipt);
@@ -2846,6 +2916,9 @@ suite(
         expect(directory.sessions.map(({ id }) => id)).toEqual([
           native.threadId,
         ]);
+        expect(await (await readRoster(owner.sessionId)).json()).toEqual(
+          directory,
+        );
         expect(
           await getSessionExecutionGeneration(
             f.context,
@@ -2866,6 +2939,7 @@ suite(
         ).rejects.toMatchObject({
           code: 'authorization_denied',
         });
+        expect((await readRoster(owner.sessionId)).status).toBe(403);
         expect((await create()).status).toBe(403);
         expect(
           await getSessionExecutionGeneration(

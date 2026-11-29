@@ -17,7 +17,9 @@ export async function GET(request: Request) {
   let response: Response;
   try {
     const context = await requireRequestContext(request);
-    const query = exactProfileQuery(request.url);
+    const { embed, ...query } = exactProfileQuery(request.url);
+    if (embed !== undefined && embed !== '1')
+      throw new SyntaxError('Invalid workbench layout');
     if (!('scopeId' in query)) {
       await resolveDEntryIdentity(
         context,
@@ -33,7 +35,12 @@ export async function GET(request: Request) {
       context,
       'history',
     );
-    response = await renderEmployeeDocument(request, input, scopeId);
+    response = await renderEmployeeDocument(
+      request,
+      input,
+      scopeId,
+      embed === '1',
+    );
   } catch (error) {
     response = dEntryErrorResponse(error);
   }

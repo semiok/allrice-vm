@@ -52,7 +52,9 @@ export function useSessionArchive({
   lifetime,
   archiveActiveSession,
   listRoot,
+  onAuthenticationRequired,
 }: {
+  onAuthenticationRequired?: () => void;
   listRoot?: React.RefObject<HTMLElement | null>;
   selectedSession?: Session;
   workspace: Workspace | null;
@@ -150,7 +152,9 @@ export function useSessionArchive({
         });
         // readJson can navigate on 401 before reading the response body.
         if (!current()) return;
-        const result = await readJson<Page>(response);
+        const result = await readJson<Page>(response, {
+          onAuthenticationRequired,
+        });
         if (!current()) return;
         if (!Array.isArray(result.sessions))
           throw new Error('工作记录响应无效，请重试');
@@ -181,7 +185,9 @@ export function useSessionArchive({
                     { headers, cache: 'no-store', signal: lifetime },
                   );
                   if (!current()) return null;
-                  const next = await readJson<Page>(response);
+                  const next = await readJson<Page>(response, {
+                    onAuthenticationRequired,
+                  });
                   if (!current()) return null;
                   if (
                     !Array.isArray(next.sessions) ||
@@ -390,7 +396,9 @@ export function useSessionArchive({
         signal: lifetime,
       });
       if (!current()) return;
-      const result = await readJson<Page>(response);
+      const result = await readJson<Page>(response, {
+        onAuthenticationRequired,
+      });
       if (!current()) return;
       if (
         !Array.isArray(result.sessions) ||
@@ -477,7 +485,9 @@ export function useSessionArchive({
         }
         throw new Error(body.error?.message ?? '归档失败');
       }
-      const result = await readJson<{ session: Session }>(response);
+      const result = await readJson<{ session: Session }>(response, {
+        onAuthenticationRequired,
+      });
       confirmed =
         result.session?.id === sessionId &&
         Boolean(result.session.archivedAt) === archived;
@@ -548,7 +558,9 @@ export function useSessionArchive({
         body: JSON.stringify(update),
       });
       confirmed = response.status >= 400 && response.status < 500;
-      const result = await readJson<{ session: Session }>(response);
+      const result = await readJson<{ session: Session }>(response, {
+        onAuthenticationRequired,
+      });
       confirmed =
         result.session?.id === id &&
         (update.title === undefined || result.session.title === update.title) &&
@@ -772,6 +784,7 @@ export function useSessionArchive({
     loadMore: (employeeId: string) => void loadMore(employeeId),
     restore: (id: string) => act(id, false),
     renderActions,
+    dialogOpen: rename !== null || request !== null,
     overlays: (
       <>
         {rename?.scope === scope ? (

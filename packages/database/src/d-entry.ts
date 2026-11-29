@@ -161,15 +161,17 @@ export function readDEntrySessionArchivePage(
   );
 }
 
-/** The authenticated D document owns this directory. The cursor is internal,
- * and every page comes from the same read-only PostgreSQL cut. */
+/** The document requires a pinned native root. The session-bound outer
+ * directory may read before that root exists. Every page is from one snapshot. */
 export async function readDEntryEmployeeDirectory(
   context: RequestContext,
   input: unknown,
   signal: AbortSignal,
+  options: { allowEmployeeOnly?: boolean; documentOnly?: boolean } = {},
 ) {
   const identity = await requireDEntryNativeIdentity(context, input);
-  if (!identity.threadId) throw new DataAccessError('not_found');
+  if (!identity.threadId && !options.allowEmployeeOnly)
+    throw new DataAccessError('not_found');
   signal.throwIfAborted();
   const scope = { ...context, workspaceId: identity.workspaceId };
   const result = await getDatabase().begin(
@@ -178,11 +180,9 @@ export async function readDEntryEmployeeDirectory(
       const policy = await readDEntryReleasePolicy(sql);
       if (!hasDEntryPersonRelease(policy, identity))
         throw new DataAccessError('authorization_denied');
-      const instances = await listEmployeeInstances(
-        scope,
-        identity.workspaceId,
-        sql,
-      );
+      const instances = options.documentOnly
+        ? [await getEmployeeInstance(scope, identity.employeeInstanceId, sql)]
+        : await listEmployeeInstances(scope, identity.workspaceId, sql);
       if (!instances.some(({ id }) => id === identity.employeeInstanceId))
         throw new DataAccessError('authorization_denied');
       signal.throwIfAborted();
@@ -253,11 +253,15 @@ export async function readDEntryEmployeeDirectory(
           employeeIds,
           cursor,
           sql,
+          options.documentOnly && identity.threadId
+            ? { threadId: identity.threadId }
+            : undefined,
         );
         sessions.push(...page.sessions);
         cursor = page.nextCursor ?? undefined;
       } while (cursor);
       if (
+        identity.threadId &&
         !sessions.some(
           (thread) =>
             thread.id === identity.threadId &&

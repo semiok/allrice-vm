@@ -18,10 +18,11 @@ type ErrorBody = {
  */
 export async function readJson<T>(
   response: Response,
-  options: { read?: boolean } = {},
+  options: { read?: boolean; onAuthenticationRequired?: () => void } = {},
 ): Promise<T> {
   if (response.status === 401) {
-    window.location.assign('/login?next=/chatflow');
+    if (options.onAuthenticationRequired) options.onAuthenticationRequired();
+    else window.location.assign('/login?next=/chatflow');
     throw new Error(requestFailureMessage({ status: 401 }));
   }
   if (response.ok && [204, 205].includes(response.status)) return null as T;

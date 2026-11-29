@@ -25,6 +25,11 @@ export async function GET(request: Request) {
     if (!workspaceId) throw new DataAccessError('not_found');
     const entry = query.getAll('entry');
     if (entry.length) {
+      const expectedSession = request.headers.get(
+        'x-allrice-expected-session-id',
+      );
+      if (expectedSession !== null && expectedSession !== context.sessionId)
+        throw new DataAccessError('authentication_required');
       const expected = request.headers.get('x-allrice-expected-viewer-id');
       if (expected && expected !== context.actor.id)
         throw new DataAccessError('authorization_denied');
@@ -67,6 +72,11 @@ export async function POST(request: Request) {
   if (entry.length) {
     try {
       const context = await authenticateNativeRequest(request);
+      const expectedSession = request.headers.get(
+        'x-allrice-expected-session-id',
+      );
+      if (expectedSession !== null && expectedSession !== context.sessionId)
+        throw new DataAccessError('authentication_required');
       if (entry.length !== 1 || entry[0] !== '4.0')
         throw new SyntaxError('Invalid session entry');
       const input = dEntryThreadRequest.parse(await request.json());

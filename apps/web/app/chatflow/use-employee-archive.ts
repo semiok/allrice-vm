@@ -52,7 +52,9 @@ export function useEmployeeArchive({
   headers,
   selectedInstanceId,
   onChanged,
+  onAuthenticationRequired,
 }: {
+  onAuthenticationRequired?: () => void;
   workspace: Workspace | null;
   headers: Record<string, string>;
   selectedInstanceId?: string;
@@ -108,7 +110,10 @@ export function useEmployeeArchive({
       );
       try {
         return validate(
-          field(await readJson<unknown>(response), 'instance'),
+          field(
+            await readJson<unknown>(response, { onAuthenticationRequired }),
+            'instance',
+          ),
           id,
         );
       } catch (cause) {
@@ -184,7 +189,9 @@ export function useEmployeeArchive({
         });
         let body: unknown;
         try {
-          body = await readJson<unknown>(response);
+          body = await readJson<unknown>(response, {
+            onAuthenticationRequired,
+          });
         } catch (cause) {
           throw new InstanceReadError(response.status, cause);
         }
@@ -355,7 +362,10 @@ export function useEmployeeArchive({
       knownFailure = response.status >= 400 && response.status < 500;
       denied = [401, 403, 404].includes(response.status);
       const receipt = validate(
-        field(await readJson<unknown>(response), 'instance'),
+        field(
+          await readJson<unknown>(response, { onAuthenticationRequired }),
+          'instance',
+        ),
         instanceId,
       );
       if (
@@ -434,7 +444,9 @@ export function useEmployeeArchive({
           const body = await fetch(
             `/api/v1/employee-instances/${encodeURIComponent(instanceId)}/content?workspaceId=${encodeURIComponent(workspaceId)}`,
             { headers, cache: 'no-store', signal: controller.signal },
-          ).then(readJson<unknown>);
+          ).then((response) =>
+            readJson<unknown>(response, { onAuthenticationRequired }),
+          );
           const detail = EmployeeDetailsSchema.parse(body);
           if (detail.profile.instanceId === instanceId)
             refreshedTarget = detail.profile;

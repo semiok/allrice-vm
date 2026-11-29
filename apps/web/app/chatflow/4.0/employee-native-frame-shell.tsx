@@ -10,8 +10,12 @@ import {
   useSyncExternalStore,
   type ReactNode,
 } from 'react';
-import { Modal } from '@deepseek-ai/dsh-client-ui-primitives';
-import type { DEntrySelectionInput } from '@allrice/contracts';
+import { Button, Modal } from '@deepseek-ai/dsh-client-ui-primitives';
+import {
+  defaultUserPreferences,
+  type DEntryIdentity,
+  type DEntrySelectionInput,
+} from '@allrice/contracts';
 import {
   employeeEntryQuery,
   EmployeeEntryError,
@@ -24,12 +28,29 @@ import {
   employeeFrameLimit,
 } from '../../../lib/d-entry/employee-frame-pool';
 import { createEmployeeMemoryPageWrites } from '../../../lib/memory/employee-memory-page-writes';
+import {
+  currentAppearance,
+  reloadAppearance,
+  setAppearance,
+  subscribeAppearance,
+} from '../../../lib/theme/appearance';
+import {
+  readWorkbenchAppearance,
+  type WorkbenchCommand,
+} from '../../../lib/d-entry/page-messages';
+import {
+  EmployeeOuterSidebar,
+  type DirectoryPrincipal,
+} from './employee-outer-sidebar';
 import styles from './employee-native-page.module.css';
 
 type Controller = {
   retire(): Promise<boolean>;
   refreshDirectory(): void;
   element(): HTMLIFrameElement | null;
+  command(command: WorkbenchCommand): boolean;
+  archive(id: string, stop: boolean): Promise<Response>;
+  archiveEmployee(): void;
   select(selection: DEntrySelectionInput, reopen: boolean): void;
   restore(query: string): void;
 };
@@ -39,7 +60,11 @@ export type EmployeeFrameOwner = {
   visible(): boolean;
   interactive(): boolean;
   ready(): boolean;
-  activate(query: string, loginSessionId: string | undefined): void;
+  activate(
+    query: string,
+    loginSessionId: string | undefined,
+    identity?: DEntryIdentity,
+  ): void;
   register(controller: Controller): () => void;
   navigate(
     selection: DEntrySelectionInput,
@@ -49,6 +74,9 @@ export type EmployeeFrameOwner = {
   route(query: string, push?: boolean): void;
   foregroundSelectionChanged(): void;
   directoryChanged(beforeReady?: boolean): void;
+  workbenchState(state: Record<string, unknown>): void;
+  workbenchReconnected(): void;
+  expectedLogin(): string | undefined;
   recordArchivedThread(threadId: string): void;
   wasThreadArchived(threadId: string): boolean;
   archived(path: string): void;
@@ -78,10 +106,12 @@ export function readFrameIntent(query: string): Intent | undefined {
 
 export function EmployeeNativeFrameShell({
   initial,
+  outerSidebar = false,
   renderFrame,
   fallback,
 }: {
   initial: Intent;
+  outerSidebar?: boolean;
   renderFrame(
     frame: EmployeeFrame,
     owner: EmployeeFrameOwner,
@@ -119,10 +149,35 @@ export function EmployeeNativeFrameShell({
   const loginSessionId = useRef<string | undefined>(undefined);
   const replacingLogin = useRef(false);
   const leavingWorkspace = useRef<string | undefined>(undefined);
+  const redirected = useRef(false);
   const rememberedFocus = useRef(new Map<number, HTMLElement>());
   const archivedThreads = useRef(new Set<string>());
   const selectionRevision = useRef(0);
   const directoryRevision = useRef(0);
+  const directoryAnchor = useRef(initial.selection.employeeInstanceId);
+  const [outerRevision, setOuterRevision] = useState(0);
+  const [principal, setPrincipal] = useState<DirectoryPrincipal>();
+  const principalRef = useRef<DirectoryPrincipal | undefined>(undefined);
+  const [displayed, setDisplayed] = useState(initial.selection);
+  const [drawer, setDrawer] = useState(false);
+  const [blockedByDialog, setBlockedByDialog] = useState(false);
+  const interactionBlocked = useRef(false);
+  interactionBlocked.current = drawer || blockedByDialog;
+  const [automationsOpen, setAutomationsOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [sessionCreateFailed, setSessionCreateFailed] = useState(false);
+  const [workbenchRevision, setWorkbenchRevision] = useState(0);
+  const settingsReturn = useRef<{ entry: number; target: HTMLElement } | null>(
+    null,
+  );
+  const settingsWasOpen = useRef(false);
+  const lastFocusedDocument = useRef<Document | undefined>(undefined);
+  const appearanceWrites = useRef(Promise.resolve());
+  const appearance = useSyncExternalStore(
+    subscribeAppearance,
+    currentAppearance,
+    () => null,
+  );
 
   const update = useCallback(
     (action: Parameters<typeof updateEmployeeFramePool>[1]) => {
@@ -143,49 +198,71 @@ export function EmployeeNativeFrameShell({
     else history.replaceState(history.state, '', entryPath + '?' + query);
   }
 
-  const refreshDirectory = useCallback((id: number) => {
-    const record = directory.current.get(id);
-    if (
-      record?.sessionId &&
-      record.sessionId === loginSessionId.current &&
-      !replacingLogin.current &&
-      !leavingWorkspace.current
-    ) {
-      record.directoryRevision = directoryRevision.current;
-      record.controller.refreshDirectory();
-    }
-  }, []);
+  const refreshDirectory = useCallback(
+    (id: number) => {
+      if (outerSidebar) return;
+      const record = directory.current.get(id);
+      if (
+        record?.sessionId &&
+        record.sessionId === loginSessionId.current &&
+        !replacingLogin.current &&
+        !leavingWorkspace.current
+      ) {
+        record.directoryRevision = directoryRevision.current;
+        record.controller.refreshDirectory();
+      }
+    },
+    [outerSidebar],
+  );
 
   const invalidateDirectories = useCallback(() => {
     if (replacingLogin.current || leavingWorkspace.current) return;
     ++directoryRevision.current;
-    for (const frame of current.current.frames)
-      if (frame.phase === 'ready') refreshDirectory(frame.id);
-  }, [refreshDirectory]);
-
-  const publish = useCallback((id: number, intent: Intent, push: boolean) => {
-    const record = directory.current.get(id);
-    if (!record) return;
-    if (intent.fromHistory) {
-      record.controller.restore(intent.query);
+    if (outerSidebar) {
+      setOuterRevision(directoryRevision.current);
       return;
     }
-    reportURL(record.query, push);
-    const selected = readFrameIntent(record.query);
-    if (
-      selected &&
-      !intent.resumeEmployee &&
-      (intent.selection.threadId !== selected.selection.threadId ||
-        !intent.selection.threadId)
-    )
-      record.controller.select(intent.selection, !!intent.reopen);
-  }, []);
+    for (const frame of current.current.frames)
+      if (frame.phase === 'ready') refreshDirectory(frame.id);
+  }, [outerSidebar, refreshDirectory]);
+
+  const publish = useCallback(
+    (id: number, intent: Intent, push: boolean) => {
+      const record = directory.current.get(id);
+      if (!record) return;
+      if (intent.fromHistory) {
+        record.controller.restore(intent.query);
+        return;
+      }
+      reportURL(record.query, push);
+      const selected = readFrameIntent(record.query);
+      if (outerSidebar && selected) {
+        directoryAnchor.current = selected.selection.employeeInstanceId;
+        if (intent.resumeEmployee) setDisplayed(selected.selection);
+        record.controller.command({ action: 'conversation' });
+      }
+      if (
+        selected &&
+        !intent.resumeEmployee &&
+        (outerSidebar ||
+          intent.selection.threadId !== selected.selection.threadId ||
+          !intent.selection.threadId)
+      )
+        record.controller.select(intent.selection, !!intent.reopen);
+    },
+    [outerSidebar],
+  );
 
   const resetLogin = useCallback(() => {
+    if (replacingLogin.current) return;
     replacingLogin.current = true;
+    if (outerSidebar) {
+      principalRef.current = undefined;
+      setPrincipal(undefined);
+    }
     archivedThreads.current.clear();
     update({ type: 'reset' });
-  }, [update]);
+  }, [outerSidebar, update]);
 
   const confirmLogin = useCallback(async () => {
     const signal = lifetime.current?.signal;
@@ -212,6 +289,10 @@ export function EmployeeNativeFrameShell({
       throw new EmployeeEntryError(response.status);
     return true;
   }, [resetLogin]);
+  const onLoginChanged = useCallback(
+    () => void confirmLogin().catch(() => {}),
+    [confirmLogin],
+  );
 
   const request = useCallback(
     (intent: Intent) => {
@@ -219,6 +300,10 @@ export function EmployeeNativeFrameShell({
       const revision = ++selectionRevision.current;
       const select = () => {
         lastIntent.current = intent;
+        if (outerSidebar) {
+          setDisplayed(intent.selection);
+          setDrawer(false);
+        }
         const previous = current.current.visible;
         const next = update({ type: 'select', request: intent });
         if (next.visible !== undefined && !next.wanted) {
@@ -274,7 +359,7 @@ export function EmployeeNativeFrameShell({
         },
       );
     },
-    [publish, refreshDirectory, resetLogin, update],
+    [outerSidebar, publish, refreshDirectory, resetLogin, update],
   );
 
   useEffect(() => {
@@ -307,14 +392,53 @@ export function EmployeeNativeFrameShell({
     [update],
   );
 
+  const saveAppearance = useCallback(
+    (value: NonNullable<ReturnType<typeof readWorkbenchAppearance>>) => {
+      const scope = principalRef.current;
+      const signal = lifetime.current?.signal;
+      if (!scope || !signal || signal.aborted || currentAppearance() === value)
+        return;
+      setAppearance(value);
+      appearanceWrites.current = appearanceWrites.current
+        .then(async () => {
+          if (signal.aborted || principalRef.current !== scope) return;
+          const response = await fetch('/api/v1/me/preferences', {
+            method: 'PATCH',
+            credentials: 'same-origin',
+            headers: {
+              'content-type': 'application/json',
+              'x-allrice-expected-viewer-id': scope.viewerId,
+              'x-allrice-expected-session-id': scope.loginSessionId,
+            },
+            body: JSON.stringify({ appearance: value }),
+            signal,
+          });
+          if (!response.ok) throw Error('Appearance was not saved');
+        })
+        .catch(() => {
+          if (
+            !signal.aborted &&
+            principalRef.current === scope &&
+            currentAppearance() === value
+          )
+            void reloadAppearance();
+        });
+    },
+    [],
+  );
+
   useEffect(() => {
+    if (redirected.current) return;
     if (
       replacingLogin.current &&
       !pool.frames.some((frame) => frame.phase === 'closing')
-    )
+    ) {
+      redirected.current = true;
       location.replace(entryPath);
-    else if (leavingWorkspace.current && pool.frames.length === 0)
+    } else if (leavingWorkspace.current && pool.frames.length === 0) {
+      redirected.current = true;
       location.replace(leavingWorkspace.current);
+    }
   }, [pool]);
 
   const driver = useMemo(
@@ -324,14 +448,21 @@ export function EmployeeNativeFrameShell({
       },
       interactive(id: number) {
         const pool = current.current;
-        return pool.visible === id && !pool.wanted;
+        return (
+          pool.visible === id && !pool.wanted && !interactionBlocked.current
+        );
       },
       ready(id: number) {
         return current.current.frames.some(
           (frame) => frame.id === id && frame.phase === 'ready',
         );
       },
-      activate(id: number, query: string, sessionId: string | undefined) {
+      activate(
+        id: number,
+        query: string,
+        sessionId: string | undefined,
+        identity?: DEntryIdentity,
+      ) {
         const record = directory.current.get(id);
         if (!record) return;
         if (
@@ -350,6 +481,33 @@ export function EmployeeNativeFrameShell({
         if (record.directoryRevision !== directoryRevision.current)
           refreshDirectory(id);
         if (next.visible === id && !next.wanted) {
+          if (outerSidebar) {
+            const selected = readFrameIntent(query)?.selection;
+            if (selected) {
+              directoryAnchor.current = selected.employeeInstanceId;
+              setDisplayed(selected);
+            }
+            if (identity && sessionId) {
+              const scope = principalRef.current;
+              if (
+                !scope ||
+                scope.workspaceId !== identity.workspaceId ||
+                scope.organizationId !== identity.organizationId ||
+                scope.viewerId !== identity.personId ||
+                scope.loginSessionId !== sessionId
+              ) {
+                const principal = {
+                  organizationId: identity.organizationId,
+                  workspaceId: identity.workspaceId,
+                  viewerId: identity.personId,
+                  loginSessionId: sessionId,
+                };
+                principalRef.current = principal;
+                setPrincipal(principal);
+              }
+              invalidateDirectories();
+            }
+          }
           reportURL(
             query,
             previous !== undefined &&
@@ -379,6 +537,10 @@ export function EmployeeNativeFrameShell({
           !current.current.wanted
         ) {
           ++selectionRevision.current;
+          if (outerSidebar) {
+            const selected = readFrameIntent(query)?.selection;
+            if (selected) setDisplayed(selected);
+          }
           reportURL(query, push);
         }
       },
@@ -402,6 +564,21 @@ export function EmployeeNativeFrameShell({
       recordArchivedThread(threadId: string) {
         archivedThreads.current.add(threadId);
       },
+      workbenchState(id: number, state: Record<string, unknown>) {
+        if (current.current.visible !== id || current.current.wanted) return;
+        if (typeof state.automationsOpen === 'boolean')
+          setAutomationsOpen(state.automationsOpen);
+        if (typeof state.settingsOpen === 'boolean')
+          setSettingsOpen(state.settingsOpen);
+        if (state.sessionCreateFailed === true) setSessionCreateFailed(true);
+        const appearance = readWorkbenchAppearance(state.appearance);
+        if (appearance) saveAppearance(appearance);
+      },
+      workbenchReconnected(id: number) {
+        if (current.current.visible === id && !current.current.wanted)
+          setWorkbenchRevision((value) => value + 1);
+      },
+      expectedLogin: () => loginSessionId.current,
       foregroundSelectionChanged() {
         ++selectionRevision.current;
       },
@@ -486,9 +663,11 @@ export function EmployeeNativeFrameShell({
       confirmLogin,
       invalidateDirectories,
       leaveWorkspace,
+      outerSidebar,
       refreshDirectory,
       request,
       resetLogin,
+      saveAppearance,
       update,
     ],
   );
@@ -514,10 +693,12 @@ export function EmployeeNativeFrameShell({
     for (const [id, record] of directory.current) {
       const root =
         record.controller.element()?.contentDocument?.documentElement;
-      if (root) root.inert = pending || id !== pool.visible;
+      if (root)
+        root.inert =
+          pending || drawer || blockedByDialog || id !== pool.visible;
     }
     const visible = pool.visible;
-    if (visible === undefined || pending) return;
+    if (visible === undefined || pending || drawer || blockedByDialog) return;
     const frame = directory.current.get(visible)?.controller.element();
     const doc = frame?.contentDocument;
     if (!frame || !doc) return;
@@ -533,17 +714,67 @@ export function EmployeeNativeFrameShell({
       )
         rememberedFocus.current.set(visible, element);
     };
-    if (document.activeElement !== frame) frame.focus({ preventScroll: true });
-    if (remembered?.isConnected && remembered.ownerDocument === doc)
-      remembered.focus({ preventScroll: true });
+    if (!outerSidebar || lastFocusedDocument.current !== doc) {
+      lastFocusedDocument.current = doc;
+      if (document.activeElement !== frame)
+        frame.focus({ preventScroll: true });
+      if (remembered?.isConnected && remembered.ownerDocument === doc)
+        remembered.focus({ preventScroll: true });
+    }
     rememberControl(doc.activeElement);
     const remember = (event: FocusEvent) => rememberControl(event.target);
     doc.addEventListener('focusin', remember);
     return () => doc.removeEventListener('focusin', remember);
-  }, [pool.visible, pending]);
+  }, [pool.visible, pending, drawer, blockedByDialog, outerSidebar]);
 
-  return (
-    <div className={styles.framePool}>
+  useEffect(() => {
+    if (!outerSidebar || pending || pool.visible === undefined) return;
+    const record = directory.current.get(pool.visible);
+    setAutomationsOpen(false);
+    setSettingsOpen(false);
+    record?.controller.command({
+      action: 'appearance',
+      preference:
+        readWorkbenchAppearance(currentAppearance()) ??
+        defaultUserPreferences.appearance,
+    });
+  }, [
+    outerSidebar,
+    pending,
+    pool.visible,
+    displayed.threadId,
+    workbenchRevision,
+  ]);
+
+  useEffect(() => {
+    if (!outerSidebar || !appearance) return;
+    const preference = readWorkbenchAppearance(appearance);
+    if (!preference) return;
+    for (const slot of current.current.frames) {
+      if (slot.phase === 'ready')
+        directory.current
+          .get(slot.id)
+          ?.controller.command({ action: 'appearance', preference });
+    }
+  }, [appearance, outerSidebar]);
+
+  useLayoutEffect(() => {
+    if (settingsWasOpen.current && !settingsOpen) {
+      const opener = settingsReturn.current;
+      settingsReturn.current = null;
+      if (
+        opener &&
+        opener.entry === current.current.visible &&
+        !current.current.wanted &&
+        opener.target.isConnected
+      )
+        opener.target.focus({ preventScroll: true });
+    }
+    settingsWasOpen.current = settingsOpen;
+  }, [settingsOpen]);
+
+  const workbench = (
+    <div className={outerSidebar ? styles.outerFramePool : styles.framePool}>
       {pool.frames
         .filter((frame) => frame.phase !== 'unconfirmed')
         .map((frame) => (
@@ -568,6 +799,80 @@ export function EmployeeNativeFrameShell({
         </EmployeeEntryTransition>
       )}
     </div>
+  );
+  if (!outerSidebar) return workbench;
+
+  const command = (
+    action: Exclude<
+      WorkbenchCommand['action'],
+      'appearance' | 'select-session'
+    >,
+    returnFocus?: HTMLElement | null,
+  ) => {
+    const visible = current.current.visible;
+    if (current.current.wanted || visible === undefined) return false;
+    const sent =
+      directory.current.get(visible)?.controller.command({ action }) === true;
+    if (sent && action === 'settings')
+      settingsReturn.current = returnFocus
+        ? { entry: visible, target: returnFocus }
+        : null;
+    return sent;
+  };
+  return (
+    <EmployeeOuterSidebar
+      principal={principal}
+      selection={displayed}
+      pending={pending}
+      revision={outerRevision}
+      readAnchor={() => directoryAnchor.current}
+      isCurrentDirectory={(scope, revision) =>
+        principalRef.current === scope &&
+        directoryRevision.current === revision &&
+        !replacingLogin.current &&
+        !leavingWorkspace.current
+      }
+      drawer={drawer}
+      setDrawer={setDrawer}
+      setDialogOpen={setBlockedByDialog}
+      settingsOpen={settingsOpen}
+      automationsOpen={automationsOpen}
+      command={command}
+      navigate={driver.navigate}
+      refresh={invalidateDirectories}
+      onLoginChanged={onLoginChanged}
+      onEmployeeArchived={(employeeId) => {
+        const slot = current.current.frames.find(
+          ({ selection }) => selection.employeeInstanceId === employeeId,
+        );
+        if (!slot) return;
+        if (slot.id === current.current.visible && !current.current.wanted)
+          directory.current.get(slot.id)?.controller.archiveEmployee();
+        else update({ type: 'invalidate', id: slot.id });
+      }}
+      archiveActiveSession={(id, stop) => {
+        const visible = current.current.visible;
+        const record =
+          visible === undefined ? undefined : directory.current.get(visible);
+        if (!record || readFrameIntent(record.query)?.selection.threadId !== id)
+          return;
+        return record.controller.archive(id, stop);
+      }}
+    >
+      {workbench}
+      {sessionCreateFailed && (
+        <div className={styles.reconnecting} role="alert">
+          暂时无法新建会话。
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => setSessionCreateFailed(false)}
+          >
+            关闭
+          </Button>
+        </div>
+      )}
+    </EmployeeOuterSidebar>
   );
 }
 
@@ -602,11 +907,19 @@ type Driver = {
   visible(id: number): boolean;
   interactive(id: number): boolean;
   ready(id: number): boolean;
-  activate(id: number, query: string, loginSessionId: string | undefined): void;
+  activate(
+    id: number,
+    query: string,
+    loginSessionId: string | undefined,
+    identity?: DEntryIdentity,
+  ): void;
   register(id: number, query: string, controller: Controller): () => void;
   route(id: number, query: string, push?: boolean): void;
   foregroundSelectionChanged(): void;
   directoryChanged(id: number, beforeReady?: boolean): void;
+  workbenchState(id: number, state: Record<string, unknown>): void;
+  workbenchReconnected(id: number): void;
+  expectedLogin(): string | undefined;
   recordArchivedThread(threadId: string): void;
   wasThreadArchived(threadId: string): boolean;
   archived(id: number, path: string): void;
@@ -645,8 +958,8 @@ function FrameSlot({
       visible: () => driver.visible(frame.id),
       interactive: () => driver.interactive(frame.id),
       ready: () => driver.ready(frame.id),
-      activate: (query, loginSessionId) =>
-        driver.activate(frame.id, query, loginSessionId),
+      activate: (query, loginSessionId, identity) =>
+        driver.activate(frame.id, query, loginSessionId, identity),
       register(control) {
         controller.current = control;
         const unregister = driver.register(frame.id, frame.query, control);
@@ -660,6 +973,9 @@ function FrameSlot({
       foregroundSelectionChanged: driver.foregroundSelectionChanged,
       directoryChanged: (beforeReady) =>
         driver.directoryChanged(frame.id, beforeReady),
+      workbenchState: (state) => driver.workbenchState(frame.id, state),
+      workbenchReconnected: () => driver.workbenchReconnected(frame.id),
+      expectedLogin: driver.expectedLogin,
       recordArchivedThread: driver.recordArchivedThread,
       wasThreadArchived: driver.wasThreadArchived,
       archived: (path) => driver.archived(frame.id, path),

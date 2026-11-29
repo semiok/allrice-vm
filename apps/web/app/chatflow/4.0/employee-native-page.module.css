@@ -81,6 +81,15 @@
   min-height: 100dvh;
 }
 
+.outerFramePool {
+  position: relative;
+  height: 100%;
+}
+
+.outerPane {
+  height: 100%;
+}
+
 .foregroundFrame,
 .backgroundFrame {
   position: absolute;

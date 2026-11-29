@@ -4,6 +4,12 @@ import type { SettingsLauncherOwnerProps } from '@deepseek-ai/dsh-client-ui-sett
 import { useLayoutEffect, useState, useSyncExternalStore } from 'react';
 import { AccountPasswordSettings } from '../../../apps/web/app/chatflow/account-password-settings';
 import { SidebarSettingsButton } from '../../../apps/web/app/chatflow/sidebar-settings-trigger';
+import {
+  pageWorkbenchCommand,
+  pageWorkbenchState,
+  readPageMessage,
+  sendPageMessage,
+} from '../../../apps/web/lib/d-entry/page-messages';
 import { beginEmployeePageWrite } from '../../../apps/web/lib/d-entry/page-write-safety';
 import styles from './employee-settings.module.css';
 
@@ -90,6 +96,7 @@ export function applyEmployeeWorkbenchSettings(ctx: Context) {
       const lifetime = new AbortController();
       const signal = AbortSignal.any([port.signal, lifetime.signal]);
       const right = scope.sidebarRight;
+      const outer = port.outer;
       const globalPanel = Symbol('global settings scope');
       const current = () => {
         if (signal.aborted) return null;
@@ -118,7 +125,33 @@ export function applyEmployeeWorkbenchSettings(ctx: Context) {
         settingsOpen,
         openSettings,
       }: SettingsLauncherOwnerProps) {
-        if (useSyncExternalStore(subscribe, current) === null) return null;
+        const binding = useSyncExternalStore(subscribe, current);
+        useLayoutEffect(() => {
+          if (!outer || binding === null) return;
+          const receive = (event: MessageEvent) => {
+            const message = readPageMessage(event, parent, outer.scopeId);
+            if (
+              message?.type === pageWorkbenchCommand &&
+              message.action === 'settings' &&
+              message.resourceScopeId === outer.resourceScopeId() &&
+              !document.documentElement.inert &&
+              current() === binding
+            )
+              openSettings();
+          };
+          window.addEventListener('message', receive, { signal });
+          return () => window.removeEventListener('message', receive);
+        }, [binding, openSettings]);
+        useLayoutEffect(() => {
+          if (!outer || signal.aborted) return;
+          sendPageMessage(parent, {
+            type: pageWorkbenchState,
+            scopeId: outer.scopeId,
+            resourceScopeId: outer.resourceScopeId(),
+            settingsOpen,
+          });
+        }, [binding, settingsOpen]);
+        if (outer || binding === null) return null;
         return (
           <SidebarSettingsButton
             collapsed={!wide}

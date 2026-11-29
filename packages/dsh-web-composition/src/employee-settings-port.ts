@@ -68,6 +68,10 @@ export interface EmployeeWorkbenchSettingsPort {
   readonly loginSessionId: string;
   isCurrentRoot(id: string): boolean;
   subscribe(listener: () => void): () => void;
+  outer?: {
+    scopeId: string;
+    resourceScopeId(): string;
+  };
 }
 
 export interface EmployeeSettingsOptions {

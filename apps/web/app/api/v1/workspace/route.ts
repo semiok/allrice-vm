@@ -32,6 +32,7 @@ export async function GET(request: Request) {
       // Older iframe bundles use this same authorized read after a restore.
       if (
         !context ||
+        (!selection.threadId && expectedSession === null) ||
         (expectedSession !== null && expectedSession !== context.sessionId)
       )
         throw new DataAccessError('authentication_required');
@@ -40,10 +41,19 @@ export async function GET(request: Request) {
         request.headers.get('x-allrice-expected-viewer-id') !== context.actor.id
       )
         throw new DataAccessError('authorization_denied');
-      return Response.json(
-        await readDEntryEmployeeDirectory(context, selection, request.signal),
-        { headers: { 'cache-control': 'private, no-store' } },
-      );
+      const directory = selection.threadId
+        ? await readDEntryEmployeeDirectory(context, selection, request.signal)
+        : await readDEntryEmployeeDirectory(
+            context,
+            selection,
+            request.signal,
+            {
+              allowEmployeeOnly: true,
+            },
+          );
+      return Response.json(directory, {
+        headers: { 'cache-control': 'private, no-store' },
+      });
     } catch (error) {
       return dEntryErrorResponse(error);
     }

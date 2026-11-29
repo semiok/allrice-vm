@@ -149,6 +149,7 @@ export default async function EmployeeNativeEntryPage({
           startupAssetUrls={
             selection ? await readStartupProfileAssetUrls() : []
           }
+          outerSidebar
           prepare
         />
       );
@@ -165,6 +166,7 @@ export default async function EmployeeNativeEntryPage({
       query={query.toString()}
       startupAssetUrls={startupAssetUrls}
       warmIdentity={warmIdentity}
+      outerSidebar
       prepare
     />
   );

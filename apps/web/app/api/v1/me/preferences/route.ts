@@ -22,10 +22,13 @@ async function handle(request: Request, update: boolean) {
     const expectedViewerId = request.headers.get(
       'x-allrice-expected-viewer-id',
     );
+    const expectedSessionId = request.headers.get(
+      'x-allrice-expected-session-id',
+    );
     if (
       update &&
-      expectedViewerId !== null &&
-      expectedViewerId !== context.actor.id
+      ((expectedViewerId !== null && expectedViewerId !== context.actor.id) ||
+        (expectedSessionId !== null && expectedSessionId !== context.sessionId))
     )
       return Response.json(
         { error: { message: '个人偏好暂时无法保存或读取，请重试' } },
