@@ -289,6 +289,7 @@ function isDeliveryAttempt(
   execution: DEntryNativeRunCandidate['attempt'],
 ) {
   return (
+    run.source !== 'dsh-native-schedule' &&
     execution.kind === 'assistant' &&
     execution.turn !== null &&
     execution.turn > 0 &&
@@ -488,7 +489,8 @@ export async function listDEntryNativeRunCandidates(
       and e.payload->>'source'='dsh-native-attempt'
       ${
         delivery
-          ? sql`and e.payload @> ${sql.json({
+          ? sql`and r.execution_spec->>'source'<>'dsh-native-schedule'
+            and e.payload @> ${sql.json({
               kind: 'assistant',
               sessionId: delivery.sessionId,
               turn: delivery.turn,

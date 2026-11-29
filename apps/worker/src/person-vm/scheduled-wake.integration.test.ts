@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import {
+  assertDEntryNativeDeliveryRun,
   createPostgresNativeScheduleObservationLedger,
   createPostgresPersonVmScheduledWakeStore,
   createDedicatedDatabase,
@@ -421,6 +422,13 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
       expect(
         await db`select id from allrice_sessions where user_id=${binding.personId}`,
       ).toEqual([]);
+      const journalOwner = {
+        ...binding,
+        workspaceId,
+        employeeInstanceId,
+        employeeRelease: employeeVersionId,
+        vmInstanceId: binding.instanceId,
+      };
 
       const release = new AbortController();
       const current = createProductionPersonVmAuthority(release.signal);
@@ -710,6 +718,21 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
             epoch: String(binding.leaseEpoch),
           },
         ]);
+        if (kind === 'assistant') {
+          const { candidates } =
+            await listDEntryNativeRunCandidates(journalOwner);
+          expect(candidates).toHaveLength(1);
+          await expect(
+            db.begin((tx) =>
+              assertDEntryNativeDeliveryRun(
+                tx,
+                candidates[0]!,
+                journalOwner,
+                release.signal,
+              ),
+            ),
+          ).rejects.toMatchObject({ code: 'not_found' });
+        }
         const replay = await dispatch(reference);
         expect(replay.status).toBe(403);
         await replay.body?.cancel();
@@ -736,13 +759,6 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
           }),
         ]);
         if (!retained) {
-          const journalOwner = {
-            ...binding,
-            workspaceId,
-            employeeInstanceId,
-            employeeRelease: employeeVersionId,
-            vmInstanceId: binding.instanceId,
-          };
           const { candidates } =
             await listDEntryNativeRunCandidates(journalOwner);
           const failed = candidates.find(
