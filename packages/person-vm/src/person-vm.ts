@@ -736,11 +736,21 @@ export class PersonVmService
           (await lease.hasCompletedDiskDeletion?.(previous)) === true;
         if (!audited && !verifyAbsentWithoutAudit) return 'unconfirmed';
         signal.throwIfAborted();
-        if (
-          (await this.options.disk.confirmAbsence?.(previous.vmId, signal)) !==
-          true
-        )
-          return 'unconfirmed';
+        try {
+          if (
+            (await this.options.disk.confirmAbsence?.(
+              previous.vmId,
+              signal,
+            )) !== true
+          )
+            return 'unconfirmed';
+        } catch (error) {
+          if (audited || (signal.aborted && error === signal.reason))
+            throw error;
+          // A failed new observation cannot turn an unresolved predecessor
+          // into a retryable provider failure.
+          throw new PersonVmError('CLEANUP_INCOMPLETE', { cause: error });
+        }
         return audited ? 'retired' : 'audit-missing';
       },
       allocating,

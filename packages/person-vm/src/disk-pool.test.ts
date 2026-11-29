@@ -1533,6 +1533,29 @@ it('defers only the admin replacement with a historical owner and no exact delet
   expect(bound.size).toBe(2);
 });
 
+it('fences the scanner when independent predecessor absence cannot be read', async () => {
+  const f = await fixture();
+  const rc = context();
+  await f.ledger.recordOrdinaryOwner(
+    {
+      personId: rc.actor.id,
+      organizationId: rc.organizationId,
+      vmId: randomUUID(),
+    },
+    signal(),
+    async () => {},
+  );
+  await f.pool.refill(signal());
+  const interrupted = new PersonVmError('PROVIDER_FAILED');
+  vi.spyOn(f.h.disk, 'confirmAbsence').mockRejectedValueOnce(interrupted);
+  await expect(
+    f.service.diskPreparationPort().prepare(adminTarget(rc), adminGuard()),
+  ).rejects.toMatchObject({ code: 'CLEANUP_INCOMPLETE', cause: interrupted });
+  expect((await f.ledger.read(signal())).slots[0]?.entry?.state).toBe('ready');
+  expect(await f.store.read(rc.actor.id)).toBeNull();
+  expect(f.platform.binds).toHaveLength(0);
+});
+
 it('does not defer when another predecessor still has a disk', async () => {
   const f = await fixture();
   const rc = context();
