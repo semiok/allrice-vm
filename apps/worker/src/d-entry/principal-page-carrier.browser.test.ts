@@ -4414,6 +4414,13 @@ it.skipIf(!browserExecutable)(
           if (phase === 'style') style.writeHead(503).end();
           else {
             const early = await earlyTransfer.promise;
+            // Resource requests can arrive before Playwright observes the
+            // child document's navigation commit.
+            await expect
+              .poll(() =>
+                page.frames().some((frame) => frame.url().includes(scopeId)),
+              )
+              .toBe(true);
             const child = page
               .frames()
               .find((frame) => frame.url().includes(scopeId));
