@@ -349,6 +349,7 @@ it
       ]);
     let otherThread = randomUUID();
     let outerCreated = false;
+    let automationCreatedThread: string | undefined;
     const revokeOther =
       switching || createAfterSwitch
         ? f.registerThread(otherThread)
@@ -401,10 +402,14 @@ it
               item.identity.employeeInstanceId === identity.employeeInstanceId,
           );
           const thread =
-            employee?.identity.threadId ??
-            (nativeId === 'root-' + otherThread
-              ? otherThread
-              : f.selection.threadId);
+            employee && nativeId === 'root'
+              ? employee.identity.threadId
+              : nativeId === 'root-' + otherThread
+                ? otherThread
+                : nativeId === 'root'
+                  ? f.selection.threadId
+                  : undefined;
+          if (!thread) return undefined;
           return f.selectedRoot(context, {
             workspaceId: identity.workspaceId,
             employeeInstanceId: identity.employeeInstanceId,
@@ -437,7 +442,13 @@ it
           if (endpoint === 'schedule/history')
             return {
               ok: true,
-              value: { id: request.id, deliveries: [], hasMore: false },
+              value: {
+                id: request.id,
+                records: [],
+                earlierRecordsUnavailable: false,
+                earlierRecordsPruned: false,
+                retention: { days: 7, records: 100 },
+              },
             };
           if (endpoint === 'schedule/delete') {
             tasks.delete(employeeId);
@@ -1250,13 +1261,19 @@ it
               Response.json({ state: ready ? 'ready' : 'starting' }),
             );
           }
-          if (outerCreate && url.pathname === '/api/v1/sessions') {
+          if (
+            (outerCreate || automation) &&
+            url.pathname === '/api/v1/sessions'
+          ) {
             const chunks: Buffer[] = [];
             for await (const chunk of request) chunks.push(chunk);
             const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-            otherThread = body.operationId;
-            f.registerThread(otherThread);
-            const nativeId = 'root-' + otherThread;
+            const targetThread = body.operationId;
+            if (automation) automationCreatedThread = targetThread;
+            else otherThread = targetThread;
+            f.registerThread(targetThread);
+            const nativeId = 'root-' + targetThread;
+            if (automation) nativeIdsByThread.set(targetThread, nativeId);
             const row = f.host.catalog.items.find(
               (item) => item.sessionId === nativeId,
             );
@@ -1264,7 +1281,7 @@ it
             nativeWorkspace.sessionIds.push(nativeId);
             outerCreated = true;
             return await copy(
-              Response.json({ ...f.selection, threadId: otherThread }),
+              Response.json({ ...f.selection, threadId: targetThread }),
             );
           }
           if (url.pathname === '/chatflow/4.0') {
@@ -1585,6 +1602,7 @@ it
                 f.selection.threadId,
                 ...(crossRetain ? [] : [otherThread]),
                 ...employees.map(({ identity }) => identity.threadId!),
+                ...(automationCreatedThread ? [automationCreatedThread] : []),
               ]
             : [selection.threadId]
           ).map((id) => ({
@@ -1654,6 +1672,7 @@ it
     closes.push(() => browser.close());
     const context = await browser.newContext({
       viewport: { width: 1440, height: 1000 },
+      ...(automation && { locale: 'zh-CN' }),
     });
     await context.addCookies([
       { name: 'allrice_session', value: sessionToken, url: f.origin },
@@ -1971,11 +1990,107 @@ it
       await editor.waitFor();
       await openManager();
       await taskRow('小夯哥').waitFor();
-      if (cross) await taskRow('大航哥').waitFor();
+      if (cross) {
+        await taskRow('大航哥').waitFor();
+        if (process.env.ALLRICE_RUN_AUTOMATION_SHOTS === '1') {
+          const output = await mkdtemp(
+            join(tmpdir(), 'allrice-automation-shots-'),
+          );
+          console.log('AUTOMATION_SHOTS', output);
+          for (const width of [1440, 390]) {
+            await page.setViewportSize({
+              width,
+              height: width === 390 ? 844 : 900,
+            });
+            for (const theme of ['light', 'dark'] as const) {
+              await page.emulateMedia({ colorScheme: theme });
+              await expect
+                .poll(
+                  async () =>
+                    (await currentWorkbench()
+                      .locator('body')
+                      .getAttribute('data-ds-dark-theme')) !== null,
+                )
+                .toBe(theme === 'dark');
+              await page.screenshot({
+                path: join(output, `automation-${width}-${theme}.png`),
+              });
+              await currentWorkbench()
+                .getByTestId('task-manager-page')
+                .getByRole('button', { name: /新建/ })
+                .first()
+                .click();
+              const picker = currentWorkbench().getByRole('dialog', {
+                name: '选择员工',
+              });
+              await picker
+                .getByRole('button', { name: '大航哥', exact: true })
+                .waitFor();
+              await page.screenshot({
+                path: join(output, `picker-${width}-${theme}.png`),
+              });
+              await picker
+                .getByRole('button', { name: '关闭', exact: true })
+                .click();
+            }
+          }
+          await page.emulateMedia({ colorScheme: 'light' });
+          await page.setViewportSize({ width: 1440, height: 1000 });
+        }
+        await taskRow('大航哥').click();
+        const title = currentWorkbench().getByRole('textbox', {
+          name: '自动化任务名称',
+        });
+        expect(await title.inputValue()).toBe('喝水提醒');
+        await title.fill('饭后喝水提醒');
+        await currentWorkbench()
+          .getByRole('button', { name: '保存修改' })
+          .click();
+        await expect
+          .poll(() =>
+            scheduleWrites.find(
+              ({ endpoint }) => endpoint === 'schedule/update',
+            ),
+          )
+          .toMatchObject({
+            employeeId: cross.identity.employeeInstanceId,
+            request: { title: '饭后喝水提醒', expected: { title: '喝水提醒' } },
+          });
+        await currentWorkbench()
+          .getByRole('tab', { name: '任务运行记录' })
+          .click();
+        await currentWorkbench().getByText('暂无任务运行记录').waitFor();
+        expect(scheduleWrites.at(-1)?.employeeId).toBe(
+          cross.identity.employeeInstanceId,
+        );
+        await currentWorkbench().getByRole('tab', { name: '规则' }).click();
+        await title.fill('喝水提醒');
+        await currentWorkbench()
+          .getByRole('button', { name: '保存修改' })
+          .click();
+        await taskRow('大航哥').waitFor();
+      }
       await taskRow('小夯哥').click();
-      await currentWorkbench()
-        .getByRole('button', { name: /关联会话.*打开原会话/ })
-        .click();
+      const linked = () =>
+        currentWorkbench().getByRole('button', {
+          name: /关联会话.*打开原会话|linked session.*open original session/i,
+        });
+      try {
+        await linked().click({ timeout: 5_000 });
+      } catch (cause) {
+        throw Error(
+          JSON.stringify({
+            buttons: await currentWorkbench()
+              .getByTestId('task-manager-page')
+              .locator('button[aria-label]')
+              .evaluateAll((rows) =>
+                rows.map((row) => row.getAttribute('aria-label')),
+              ),
+            errors,
+          }),
+          { cause },
+        );
+      }
       await page.waitForURL(
         (url) => url.searchParams.get('threadId') === otherThread,
       );
@@ -1987,9 +2102,7 @@ it
       await openManager();
       if (cross) {
         await taskRow('大航哥').click();
-        await currentWorkbench()
-          .getByRole('button', { name: /关联会话.*打开原会话/ })
-          .click();
+        await linked().click();
         await page.waitForURL(
           (url) => url.searchParams.get('threadId') === cross.identity.threadId,
         );
@@ -1998,7 +2111,7 @@ it
         await taskRow('大航哥').waitFor();
       }
       expect(errors.join('\n')).not.toContain('ENTRY_ACTION_UNAVAILABLE');
-      expect(scheduleWrites).toEqual([]);
+      if (!cross) expect(scheduleWrites).toEqual([]);
       const newTask = currentWorkbench()
         .getByTestId('task-manager-page')
         .getByRole('button', { name: /新建/ })

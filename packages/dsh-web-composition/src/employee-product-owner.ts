@@ -482,11 +482,11 @@ export function installEmployeeProductOwner(ctx: Context) {
     },
     open(employee, target) {
       if (signal.aborted || switchingScope) return;
+      ctx.layout.selectPanel(null);
       if (
         employee.id === selection.employeeInstanceId &&
         target === activeThreadId
       ) {
-        ctx.layout.selectPanel(null);
         return;
       }
       navigate(employee.id, target, false, false, employee.workspaceId);
