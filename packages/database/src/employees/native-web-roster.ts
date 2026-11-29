@@ -41,9 +41,15 @@ export async function readPersonNativeWebRoster(
   context: RequestContext,
   sql = getDatabase(),
 ): Promise<PersonNativeWebRoster> {
-  return sql.begin(
-    async (tx) => (await readRoster(context, tx, 'read')).roster,
-  );
+  return sql.begin((tx) => readPersonNativeWebRosterInTransaction(context, tx));
+}
+
+export async function readPersonNativeWebRosterInTransaction(
+  context: RequestContext,
+  tx: Tx,
+  signal?: AbortSignal,
+): Promise<PersonNativeWebRoster> {
+  return (await readRoster(context, tx, 'read', signal)).roster;
 }
 
 type RosterOwner = { personId: string; organizationId: string };
@@ -131,14 +137,18 @@ export async function readNativeWebEmployeeIds(
   tx: Tx,
   owner: RosterOwner,
   whenEnabled = false,
+  signal?: AbortSignal,
 ) {
+  signal?.throwIfAborted();
   const entries = new Map<string, NativeWebCapacityEntry>();
   for (const { id: workspaceId } of await rosterWorkspaces(
     tx,
     owner,
     whenEnabled,
   )) {
+    signal?.throwIfAborted();
     const assignments = await rosterAssignments(tx, owner, workspaceId);
+    signal?.throwIfAborted();
     const pending = whenEnabled
       ? await pendingAssignments(tx, owner, workspaceId)
       : [];
@@ -164,6 +174,7 @@ export async function readNativeWebEmployeeIds(
         );
     }
     if (!byId.size) continue;
+    signal?.throwIfAborted();
     const instances = await tx<{ id: string; assignment_id: string }[]>`
       select id,assignment_id from allrice_employee_instances
       where organization_id=${owner.organizationId} and workspace_id=${workspaceId}
@@ -185,6 +196,7 @@ async function readRoster(
   context: RequestContext,
   tx: Tx,
   mode: 'prepare' | 'read',
+  signal?: AbortSignal,
 ) {
   if (context.actor.type !== 'user')
     throw new DataAccessError('authentication_required');
@@ -195,6 +207,7 @@ async function readRoster(
   if (!workspaces.length) throw new DataAccessError('authorization_denied');
   const entries: PersonNativeWebRoster['entries'][number][] = [];
   for (const workspace of workspaces) {
+    signal?.throwIfAborted();
     const scope = { ...context, workspaceId: workspace.id };
     // Lock the actual session and membership before the assignment rows.
     await lockEmployeeInstanceAdmissionIdentity(tx, scope);
@@ -212,6 +225,7 @@ async function readRoster(
       tx,
     )) {
       if (!allowed.has(instance.assignmentId)) continue;
+      signal?.throwIfAborted();
       const current = await getEmployeeInstance(scope, instance.id, tx);
       entries.push(
         Object.freeze({

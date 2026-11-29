@@ -1709,7 +1709,11 @@ export async function openNativeWebOwner(input: {
         binding,
         unacknowledgedLaunch,
       );
-    if (error instanceof PersonVmError && error.code === 'CLEANUP_INCOMPLETE')
+    if (
+      error instanceof PersonVmError &&
+      (error.code === 'CLEANUP_INCOMPLETE' ||
+        (input.dispatchLaunch && error.code === 'LEASE_CONFLICT'))
+    )
       throw error;
     throw new PersonVmError('PROVIDER_FAILED');
   } finally {

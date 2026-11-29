@@ -10,6 +10,7 @@ import {
   createEmployeeInstance,
   readContentPrincipal,
   readPersonVmWakeRoster,
+  readCurrentPersonVmWakeRoster,
 } from '@allrice/database';
 import {
   createDailyScheduleRecord,
@@ -1173,6 +1174,86 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
       await f.store().settle(claim!, { state: 'ready' });
     }
   });
+
+  it.each(['idle', 'upgrade'] as const)(
+    'dispatches %s only after the complete materialized roster reports no reminders',
+    async (mode) => {
+      const f = await fixture();
+      const sibling = f.addProfile([]);
+      const temporary = f.addProfile([]);
+      await publishFixtureAuthority(f, [sibling, temporary]);
+      const activeBefore = await db.begin((tx) =>
+        readCurrentPersonVmWakeRoster(tx, f.binding),
+      );
+      expect(activeBefore?.entries).toHaveLength(3);
+      await db.begin(async (tx) => {
+        await tx`update allrice_employee_instances set archived_at=now()
+          where id=${temporary.employeeInstanceId}`;
+        await tx`update allrice_employee_assignments set active=false
+          where id=${temporary.employeeInstanceId}`;
+      });
+      const roster = await db.begin((tx) =>
+        readCurrentPersonVmWakeRoster(tx, f.binding),
+      );
+      expect(roster?.entries.map((entry) => entry.employeeInstanceId)).toEqual(
+        [f.origin.employeeInstanceId, sibling.employeeInstanceId].sort(),
+      );
+      f.reviseTime(new Date(Date.now() + 600_000).toISOString());
+      const receipt = { binding: f.binding };
+      const catalogs = [f.origin, sibling].map((entry) => ({
+        endpoint: entry,
+        owner: {
+          readScheduleCatalog: entry === f.origin ? f.catalog : async () => [],
+        },
+        receipt,
+        revoked: signal,
+        bindingRef: entry.bindingRef,
+      }));
+      const host = createProductionScheduledWake({
+        startup: { activityCatalogs: vi.fn().mockReturnValue(catalogs) },
+        database: db,
+        openedActivityOwnerForStop: () => true,
+        lifetime: signal,
+        source: { start: f.start, assertDeliverable: vi.fn() },
+      });
+      const request = {
+        binding: f.binding,
+        requestId: randomUUID(),
+        scheduledRoster: roster!,
+        assertStopCurrent: f.assertCurrent,
+      };
+      try {
+        if (mode === 'upgrade') await host.pause(signal);
+        const prepare = () =>
+          mode === 'upgrade'
+            ? host.prepareUpgradeStop(request, signal)
+            : host.prepareStopWithWake(request, signal);
+        await expect(prepare()).resolves.toMatchObject({ blocked: true });
+        expect(await f.catalog()).toHaveLength(1);
+        expect(
+          await db`select plan_id from person_vm_scheduled_wakes
+          where plan_id=${request.requestId}`,
+        ).toHaveLength(0);
+        f.setRows([]);
+        await expect(prepare()).resolves.toMatchObject({
+          ok: true,
+          nextWakeAt: null,
+        });
+        await db`update person_virtual_machines
+          set lease_owner=${randomUUID()},lease_expires_at=now()+interval '1 minute'
+          where person_id=${f.binding.personId}`;
+        const stop = vi.fn(async () => {});
+        const dispatch =
+          mode === 'upgrade'
+            ? host.dispatchUpgradeStop
+            : host.dispatchScheduledIdleStop;
+        await dispatch(f.binding, roster!, request.requestId, signal, stop);
+        expect(stop).toHaveBeenCalledOnce();
+      } finally {
+        await host.close();
+      }
+    },
+  );
 
   it('uses a durable wake handoff for the exact upgrade stop while ordinary wake work is paused', async () => {
     const f = await fixture();

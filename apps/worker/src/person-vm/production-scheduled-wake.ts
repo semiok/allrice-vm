@@ -6,7 +6,8 @@ import {
   createPostgresNativeScheduleObservationLedger,
   createPostgresPersonVmScheduledWakeStore,
   readCompletePersonVmWakeRoster,
-  readPersonNativeWebRoster,
+  withBoundedPersonVmWakeAuthorityRead,
+  readPersonNativeWebRosterInTransaction,
   readPersonVmWakeRoster,
   getDatabase,
   type ScheduledWakeClaim,
@@ -212,6 +213,9 @@ export function createProductionScheduledWake(input: {
     'activityCatalogs'
   >;
   database: ReturnType<typeof getDatabase>;
+  /** Without an existing coverage window for a newly opened owner, keep
+   * future reminders on the running VM rather than staging a new wake plan. */
+  openedActivityOwnerForStop?(binding: PersonVmBinding): boolean;
   source: ProductionScheduledWakeSource;
   lifetime: AbortSignal;
   minimumLeadMs?: number;
@@ -271,14 +275,26 @@ export function createProductionScheduledWake(input: {
           await request.assertStopCurrent(signal);
           const roster =
             'context' in request
-              ? await readPersonNativeWebRoster(request.context, input.database)
-              : await input.database.begin(
-                  'isolation level repeatable read read only',
-                  (tx) =>
+              ? await withBoundedPersonVmWakeAuthorityRead(
+                  input.database,
+                  signal,
+                  (tx, active) =>
+                    readPersonNativeWebRosterInTransaction(
+                      request.context,
+                      tx,
+                      active,
+                    ),
+                )
+              : await withBoundedPersonVmWakeAuthorityRead(
+                  input.database,
+                  signal,
+                  (tx, active) =>
                     readCompletePersonVmWakeRoster(
                       tx,
                       binding,
                       request.scheduledRoster.entries,
+                      false,
+                      active,
                     ),
                 );
           signal.throwIfAborted();
@@ -384,6 +400,8 @@ export function createProductionScheduledWake(input: {
             );
           },
           async assertDeliverable(batches, signal) {
+            if (input.openedActivityOwnerForStop?.(binding))
+              throw new PersonVmError('RUNTIME_NOT_READY');
             await input.source.assertDeliverable(
               request,
               profiles.map(({ origin }, index) => ({
@@ -404,9 +422,17 @@ export function createProductionScheduledWake(input: {
       const signal = AbortSignal.any([caller, lifetime]);
       signal.throwIfAborted();
       if (paused) throw new PersonVmError('RUNTIME_NOT_READY');
-      const roster = await input.database.begin(
-        'isolation level repeatable read read only',
-        (tx) => readCompletePersonVmWakeRoster(tx, binding, expected.entries),
+      const roster = await withBoundedPersonVmWakeAuthorityRead(
+        input.database,
+        signal,
+        (tx, active) =>
+          readCompletePersonVmWakeRoster(
+            tx,
+            binding,
+            expected.entries,
+            false,
+            active,
+          ),
       );
       signal.throwIfAborted();
       if (paused || roster?.digest !== expected.digest)

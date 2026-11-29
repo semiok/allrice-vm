@@ -100,6 +100,7 @@ export class PostgresPersonVmAdmissionStore {
     signal: AbortSignal,
     work: (tx: AdmissionTransaction) => Promise<T>,
     allowDeleted = false,
+    bounded = false,
   ): Promise<T> {
     signal.throwIfAborted();
     const session = new VmSqlSession(this.openSql());
@@ -116,6 +117,10 @@ export class PostgresPersonVmAdmissionStore {
     try {
       await session.query(() => session.client.unsafe('begin'));
       began = true;
+      if (bounded) {
+        await sql`set local lock_timeout = '250ms'`;
+        await sql`set local statement_timeout = '2s'`;
+      }
       signal.throwIfAborted();
       const [row] =
         await sql`select * from person_virtual_machines where person_id=${personId} for update`;
@@ -195,6 +200,8 @@ export class PostgresPersonVmAdmissionStore {
           );
         }
       }
+      if (bounded && (error as { code?: unknown } | null)?.code === '55P03')
+        throw new PersonVmError('LEASE_CONFLICT', { cause: error });
       throw error;
     } finally {
       await session.end();

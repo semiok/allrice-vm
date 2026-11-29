@@ -169,7 +169,11 @@ function capacityFixture(
   const bootstrap = vi.fn();
   const assertWebEndpoints = vi.fn(async () => {});
   const readRoster = vi.fn();
-  const confirmArchive = vi.fn(async () => false);
+  const confirmArchive = vi.fn<
+    NonNullable<
+      Parameters<typeof createAssignedNativeWebStartup>[0]['archive']
+    >['confirm']
+  >(async () => false);
   let notifyArchive: (id: string | null) => Promise<void> = async () => {};
   const f = fixture(undefined, undefined, {
     employeeRuntime,
@@ -1338,6 +1342,7 @@ it.each([
         personId: f.binding.personId,
         organizationId: f.binding.organizationId,
       }),
+      expect.any(AbortSignal),
     );
     expect(
       hotGuest.bootstrap.mock.calls[0]?.[2]?.files.every(({ path }) =>
@@ -1999,6 +2004,145 @@ it('scheduled bootstrap starts the native scheduler and obtains editor proof onl
     await f.service.close();
   }
 });
+it.each([
+  'notified',
+  'not yet notified',
+  'dispatch disconnected',
+  'authority lost before stale owner retirement',
+] as const)(
+  'joins archive and prepares the dormant employee’s real owner for activity sampling (%s)',
+  async (scenario) => {
+    const disconnect = scenario === 'dispatch disconnected';
+    const f = capacityFixture(createProductionEmployeeRuntime({}, 20)!);
+    const [opened, dormant] = f.web.receipt.endpoints;
+    const temporary = { ...dormant!, employeeInstanceId: randomUUID() };
+    const census = {
+      personId: f.binding.personId,
+      organizationId: f.binding.organizationId,
+      entries: [opened!, dormant!],
+      digest: f.web.receipt.rosterDigest,
+    };
+    const web = {
+      ...f.web,
+      selectedEmployee: { ...opened!, ...f.binding },
+    };
+    const owner = catalogOwner();
+    const archived = catalogOwner();
+    const readScheduleCatalog = vi.fn(async () => []);
+    const dormantOwner = { ...catalogOwner(), readScheduleCatalog };
+    const check = vi.fn(async () => {});
+    const dispatch = vi.fn(
+      (record: typeof census): PersonVmGuestLaunchDispatch => {
+        expect(record).toBe(census);
+        return async (active, start) => {
+          try {
+            return await start(active);
+          } catch (error) {
+            if (!disconnect) throw error;
+            throw new AggregateError([new Error('PG disconnected'), error]);
+          }
+        };
+      },
+    );
+    open.mockResolvedValueOnce(owner).mockResolvedValueOnce(archived);
+    open.mockImplementationOnce(async ({ context, dispatchLaunch }) => {
+      expect(context).toBeUndefined();
+      expect(dispatchLaunch).toBeTypeOf('function');
+      expect(f.service.openedActivityOwnerForStop(f.binding)).toBe(false);
+      if (disconnect) {
+        try {
+          await dispatchLaunch(signal(), async () => {
+            throw new PersonVmError('CLEANUP_INCOMPLETE');
+          });
+          throw new Error('Expected unacknowledged launch');
+        } catch (error) {
+          expect(error).toMatchObject({ code: 'CLEANUP_INCOMPLETE' });
+          throw new NativeWebGuestLaunchUnacknowledged(
+            f.binding,
+            error as PersonVmError,
+          );
+        }
+      }
+      await dispatchLaunch(signal(), async () => 'dormant-native-job');
+      return dormantOwner;
+    });
+    f.readRoster.mockResolvedValue({
+      ...census,
+      entries: [...census.entries, temporary],
+    });
+    try {
+      await f.service.memoryGuestPlan(f.binding, signal(), web);
+      await f.service.start(f.binding, signal(), f.scope, web);
+      expect(open).toHaveBeenCalledOnce();
+      await f.enroll(temporary);
+      expect(open).toHaveBeenCalledTimes(2);
+      f.confirmArchive.mockImplementation(
+        async (entry) =>
+          entry.employeeInstanceId === temporary.employeeInstanceId,
+      );
+      if (
+        scenario === 'notified' ||
+        scenario === 'authority lost before stale owner retirement'
+      )
+        await f.notifyArchive(temporary.employeeInstanceId);
+      expect(() => f.service.activityCatalogs(f.binding, signal())).toThrow(
+        'RUNTIME_NOT_READY',
+      );
+      const authority = { read: vi.fn(async () => census), dispatch };
+      const complete = () =>
+        f.service.completeActivityRoster(f.binding, authority, check, signal());
+      if (scenario === 'authority lost before stale owner retirement') {
+        authority.read.mockResolvedValueOnce({
+          ...census,
+          entries: [
+            { ...opened!, employeeRevision: opened!.employeeRevision + 1 },
+            dormant!,
+          ],
+        });
+        check
+          .mockResolvedValueOnce(undefined)
+          .mockRejectedValueOnce(new PersonVmError('AUTHORIZATION_DENIED'));
+        await expect(complete()).rejects.toMatchObject({
+          code: 'AUTHORIZATION_DENIED',
+        });
+        expect(owner.retireAfterJobExit).not.toHaveBeenCalled();
+        expect(open).toHaveBeenCalledTimes(2);
+        return;
+      }
+      if (disconnect) {
+        await expect(complete()).rejects.toBeInstanceOf(
+          NativeWebGuestLaunchUnacknowledged,
+        );
+        await expect(complete()).rejects.toMatchObject({
+          code: 'ACTIVITY_UNKNOWN',
+        });
+        expect(open).toHaveBeenCalledTimes(3);
+        await f.service.retireAfterNativeStop(f.binding, signal());
+        return;
+      }
+      await complete();
+      expect(archived.close).toHaveBeenCalledOnce();
+      expect(open).toHaveBeenCalledTimes(3);
+      expect(dispatch).toHaveBeenCalledOnce();
+      const catalogs = f.service.activityCatalogs(f.binding, signal());
+      expect(catalogs.map(({ owner }) => owner)).toEqual(
+        expect.arrayContaining([owner, dormantOwner]),
+      );
+      expect(catalogs).toHaveLength(2);
+      expect(f.service.openedActivityOwnerForStop(f.binding)).toBe(true);
+      await f.service.completeActivityRoster(
+        f.binding,
+        authority,
+        check,
+        signal(),
+      );
+      expect(open).toHaveBeenCalledTimes(3);
+    } finally {
+      await f.service.close();
+    }
+  },
+);
+
 it.each(['scheduled', 'foreground'] as const)(
   'opens only exact scheduled demand from a retained five-profile census: %s',
   async (source) => {

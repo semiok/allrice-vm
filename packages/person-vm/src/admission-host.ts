@@ -11,6 +11,7 @@ import {
 } from './contract.ts';
 import {
   NativeWebGuestLaunchUnacknowledged,
+  NATIVE_ROSTER_PREPARATION_OPERATION,
   type PersonVmAdmissionBoundary,
   type PersonVmAdmissionPermit,
 } from './admission-boundary.ts';
@@ -60,6 +61,7 @@ type OwnedPermit = {
   joined: boolean;
   unsafe?: 'entry-guest-launch' | 'unknown';
   entryLaunchListenerJoined?: true;
+  rosterIdleBefore?: number;
   detach(): void;
 };
 type Frame = { personId: string; lease: VmLease; active: boolean };
@@ -114,9 +116,9 @@ export class PersonVmAdmissionHost
   >();
   // Exact local owners only. Retain releases after a failed DB acknowledgement
   // if we never dispatched the transfer or have already joined it.
-  private readonly publicEgressReleases = new Map<
+  private readonly joinedPermitReleases = new Map<
     string,
-    Map<string, string>
+    Map<string, { participant: PersonVmAdmissionParticipant; owner: string }>
   >();
   // Only failed admit calls that never returned a handle/callback. Not TTL takeover.
   private readonly unacknowledged = new Set<string>();
@@ -140,6 +142,11 @@ export class PersonVmAdmissionHost
       nativeActivity?: PersonVmNativeActivityPort;
       activityMaxAgeMs: number;
       prepareIdleStop?: PersonVmPrepareIdleStop;
+      idleReconcileTimeoutMs?: number;
+      completeIdleActivityRoster?(
+        request: PersonVmIdleStopSource,
+        signal: AbortSignal,
+      ): Promise<void>;
       scheduledIdleAuthority?: PersonVmScheduledIdleAuthority;
       recoverIdleStop(
         binding: PersonVmBinding,
@@ -600,6 +607,75 @@ export class PersonVmAdmissionHost
     return this.admitBound(binding, input, signal, authorize);
   }
 
+  /** Trusted worker-only native roster preparation. Use the existing entry
+   * permit so a stop cannot race the launch and the gateway stays admissible.
+   * The callback owns its exact native child and reports unconfirmed cleanup. */
+  async withActivityRosterEntry(
+    binding: PersonVmBinding,
+    authorize: (signal: AbortSignal) => Promise<void>,
+    prepare: (signal: AbortSignal) => Promise<void>,
+    signal: AbortSignal,
+    idleBefore?: number,
+  ) {
+    const personId = binding.personId;
+    await authorize(signal);
+    await this.recoverJoinedPermits(personId, signal, true);
+    const permit = await this.admitBound(
+      binding,
+      {
+        participant: 'entry',
+        operationId: NATIVE_ROSTER_PREPARATION_OPERATION,
+      },
+      signal,
+      (_binding, active) => authorize(active),
+      (permitId, owner) =>
+        this.retainJoinedPermitRelease(personId, permitId, 'entry', owner),
+      idleBefore,
+    );
+    let outcome: { error: unknown } | undefined;
+    try {
+      outcome = await this.activate(
+        permit,
+        async (active) => {
+          try {
+            await prepare(active);
+            return undefined;
+          } catch (error) {
+            if (
+              error instanceof PersonVmError &&
+              error.code === 'CLEANUP_INCOMPLETE'
+            )
+              throw error;
+            return { error };
+          }
+        },
+        signal,
+      );
+    } catch (error) {
+      outcome = { error };
+    }
+    try {
+      await this.finish(permit);
+    } catch (error) {
+      if (!this.owned(permit).joined)
+        throw new PersonVmError('CLEANUP_INCOMPLETE', {
+          cause: new AggregateError(
+            outcome ? [outcome.error, error] : [error],
+            'Native roster preparation did not join',
+          ),
+        });
+      const owned = this.owned(permit);
+      this.retainJoinedPermitRelease(
+        personId,
+        permit.permitId,
+        'entry',
+        owned.owner,
+      );
+      throw error;
+    }
+    if (outcome) throw outcome.error;
+  }
+
   /** Host-only lifetime for traffic already authenticated to the exact VM
    * proxy. It can never wake a VM or authorize an actor or managed route. */
   async withPublicEgress(
@@ -608,14 +684,14 @@ export class PersonVmAdmissionHost
     transfer: (signal: AbortSignal) => Promise<void>,
   ) {
     const personId = binding.personId;
-    await this.recoverJoinedPublicEgress(personId, signal);
+    await this.recoverJoinedPermits(personId, signal);
     const permit = await this.admitBound(
       binding,
       { participant: 'gateway', operationId: randomUUID() },
       signal,
       async (_bound, active) => active.throwIfAborted(),
       (permitId, owner) =>
-        this.retainPublicEgressRelease(personId, permitId, owner),
+        this.retainJoinedPermitRelease(personId, permitId, 'gateway', owner),
     );
     let failed: { error: unknown } | undefined;
     try {
@@ -630,7 +706,12 @@ export class PersonVmAdmissionHost
     } catch (cleanup) {
       const owned = this.owned(permit);
       if (owned.joined && !owned.unsafe)
-        this.retainPublicEgressRelease(personId, permit.permitId, owned.owner);
+        this.retainJoinedPermitRelease(
+          personId,
+          permit.permitId,
+          'gateway',
+          owned.owner,
+        );
       if (failed)
         throw new AggregateError(
           [failed.error, cleanup],
@@ -644,31 +725,37 @@ export class PersonVmAdmissionHost
     if (failed) throw failed.error;
   }
 
-  private retainPublicEgressRelease(
+  private retainJoinedPermitRelease(
     personId: string,
     permitId: string,
+    participant: PersonVmAdmissionParticipant,
     owner: string,
   ) {
-    const releases = this.publicEgressReleases.get(personId) ?? new Map();
-    releases.set(permitId, owner);
-    this.publicEgressReleases.set(personId, releases);
+    const releases = this.joinedPermitReleases.get(personId) ?? new Map();
+    releases.set(permitId, { participant, owner });
+    this.joinedPermitReleases.set(personId, releases);
   }
 
-  async recoverJoinedPublicEgress(personId: string, signal: AbortSignal) {
-    const releases = this.publicEgressReleases.get(personId);
+  async recoverJoinedPermits(
+    personId: string,
+    signal: AbortSignal,
+    bounded = false,
+  ) {
+    const releases = this.joinedPermitReleases.get(personId);
     if (!releases) return;
-    for (const [permitId, owner] of [...releases]) {
+    for (const [permitId, { participant, owner }] of [...releases]) {
       await this.releasePermitRecord(
         personId,
-        'gateway',
+        participant,
         permitId,
         owner,
         signal,
+        bounded || participant === 'entry',
       );
       releases.delete(permitId);
     }
-    if (!releases.size && this.publicEgressReleases.get(personId) === releases)
-      this.publicEgressReleases.delete(personId);
+    if (!releases.size && this.joinedPermitReleases.get(personId) === releases)
+      this.joinedPermitReleases.delete(personId);
   }
 
   private async admitBound(
@@ -677,9 +764,16 @@ export class PersonVmAdmissionHost
     signal: AbortSignal,
     authorize: OwnedPermit['authorize'],
     retainUnknown?: (permitId: string, owner: string) => void,
+    rosterIdleBefore?: number,
   ) {
     const owner = randomUUID(),
       permitId = randomUUID();
+    const preparingRoster =
+      input.participant === 'entry' &&
+      input.operationId === NATIVE_ROSTER_PREPARATION_OPERATION;
+    // Keep the internal operation inaccessible to public entry callers.
+    if (preparingRoster && !retainUnknown)
+      throw new PersonVmError('AUTHORIZATION_DENIED');
     let inserting = false;
     let issued: {
       disposition: 'queued' | 'deferred';
@@ -692,6 +786,8 @@ export class PersonVmAdmissionHost
         signal,
         async (tx) => {
           this.check(tx, binding);
+          if (preparingRoster)
+            await this.assertRosterPreparationOpen(tx, rosterIdleBefore);
           const frozen =
             tx.state.round?.frozen.includes(input.participant) &&
             !released(tx.state.round);
@@ -719,6 +815,8 @@ export class PersonVmAdmissionHost
           tx.touch(input.participant, disposition === 'queued');
           return { disposition, source: tx.state.sourceId, freeze } as const;
         },
+        false,
+        preparingRoster,
       );
     } catch (error) {
       if (inserting && retainUnknown) retainUnknown(permitId, owner);
@@ -748,10 +846,38 @@ export class PersonVmAdmissionHost
       closing: false,
       activated: false,
       joined: false,
+      rosterIdleBefore,
       detach: () => signal.removeEventListener('abort', cancel),
     });
     return permit;
   }
+  private async assertRosterPreparationOpen(
+    tx: AdmissionTransaction,
+    idleBefore?: number,
+    ownPermit?: string,
+  ) {
+    if (tx.row.phase !== 'running')
+      throw new PersonVmError('RUNTIME_NOT_READY');
+    if (tx.row.lease_owner || (tx.state.round && !released(tx.state.round)))
+      throw new PersonVmError('LEASE_CONFLICT');
+    if (!Array.isArray(tx.row.holds) || tx.row.holds.length)
+      throw new PersonVmError('VM_ACTIVE');
+    if (idleBefore !== undefined) {
+      const lastActivity = tx.row.last_activity_at;
+      const lastActivityMs =
+        lastActivity instanceof Date
+          ? lastActivity.getTime()
+          : typeof lastActivity === 'string'
+            ? Date.parse(lastActivity)
+            : NaN;
+      if (!(lastActivityMs <= idleBefore)) throw new PersonVmError('VM_ACTIVE');
+    }
+    const [busy] = await tx.sql`select 1 from person_vm_admission_permits
+      where person_id=${tx.state.binding.personId} and disposition<>'deferred'
+        and permit_id is distinct from ${ownPermit ?? null}::uuid limit 1`;
+    if (busy) throw new PersonVmError('VM_ACTIVE');
+  }
+
   private owned(permit: PersonVmAdmissionPermit) {
     const owned = this.permits.get(permit);
     if (!owned) throw new PersonVmError('LEASE_LOST');
@@ -767,6 +893,9 @@ export class PersonVmAdmissionHost
     if (owned.closing || owned.activated || permit.disposition === 'deferred')
       return Promise.reject(new PersonVmError('LEASE_CONFLICT'));
     if (active) owned.activated = true;
+    const preparingRoster =
+      permit.participant === 'entry' &&
+      owned.operationId === NATIVE_ROSTER_PREPARATION_OPERATION;
     const promise = Promise.resolve().then(async () => {
       const current = AbortSignal.any([signal, permit.signal]);
       current.throwIfAborted();
@@ -784,6 +913,8 @@ export class PersonVmAdmissionHost
                 if (tx.state.sourceId !== owned.source)
                   throw new PersonVmError('LEASE_LOST');
               },
+              false,
+              preparingRoster,
             );
           })
           .catch((error) => {
@@ -817,6 +948,12 @@ export class PersonVmAdmissionHost
             this.check(tx, permit.binding);
             if (tx.state.sourceId !== owned.source)
               throw new PersonVmError('LEASE_LOST');
+            if (preparingRoster)
+              await this.assertRosterPreparationOpen(
+                tx,
+                owned.rosterIdleBefore,
+                permit.permitId,
+              );
             const [record] =
               await tx.sql`select * from person_vm_admission_permits where permit_id=${permit.permitId} and owner_ref=${owned.owner} for update`;
             if (!record || record.disposition === 'deferred')
@@ -826,6 +963,8 @@ export class PersonVmAdmissionHost
               tx.touch(permit.participant, true);
             }
           },
+          false,
+          preparingRoster,
         );
         operationSignal.throwIfAborted();
         entered = true;
@@ -907,6 +1046,8 @@ export class PersonVmAdmissionHost
       permit.permitId,
       owned.owner,
       signal,
+      permit.participant === 'entry' &&
+        owned.operationId === NATIVE_ROSTER_PREPARATION_OPERATION,
     );
   }
 
@@ -916,6 +1057,7 @@ export class PersonVmAdmissionHost
     permitId: string,
     owner: string,
     signal: AbortSignal,
+    bounded = false,
   ) {
     await this.options.shared.transaction(
       personId,
@@ -928,6 +1070,7 @@ export class PersonVmAdmissionHost
           tx.touch(participant, records[0]!.disposition !== 'deferred');
       },
       true, // Actual join may finish after an authorized VM tombstone; never admit there.
+      bounded,
     );
   }
   /** Explicit retry after same-process actual join but a lost finish write.
@@ -943,6 +1086,19 @@ export class PersonVmAdmissionHost
     return [...(this.stoppedEntryPermits.get(binding.personId) ?? [])].some(
       (permit) => sameBinding(binding, permit.binding),
     );
+  }
+  hasStoppedRosterRecovery(personId: string) {
+    return [...(this.stoppedEntryPermits.get(personId) ?? [])].some(
+      (permit) =>
+        this.owned(permit).operationId === NATIVE_ROSTER_PREPARATION_OPERATION,
+    );
+  }
+  stoppedRosterRecoveryPermit(binding: PersonVmBinding) {
+    return [...(this.stoppedEntryPermits.get(binding.personId) ?? [])].find(
+      (permit) =>
+        sameBinding(permit.binding, binding) &&
+        this.owned(permit).operationId === NATIVE_ROSTER_PREPARATION_OPERATION,
+    )?.permitId;
   }
   forgetStoppedEntryRecovery(binding: PersonVmBinding) {
     const permits = this.stoppedEntryPermits.get(binding.personId);
@@ -1006,6 +1162,7 @@ export class PersonVmAdmissionHost
           if (removed.length) tx.touch('entry', true);
         },
         true,
+        owned.operationId === NATIVE_ROSTER_PREPARATION_OPERATION,
       );
     }
     // Keep the original local witness until the lifecycle actually publishes
@@ -1388,7 +1545,7 @@ export class PersonVmAdmissionHost
       !sameBinding(bindingOf(row), binding)
     )
       return undefined;
-    await this.recoverJoinedPublicEgress(binding.personId, signal);
+    await this.recoverJoinedPermits(binding.personId, signal);
     const observations = await this.options.shared.transaction(
       binding.personId,
       signal,
@@ -1536,16 +1693,30 @@ export class PersonVmAdmissionHost
       this.idle.delete(binding.personId);
       return;
     }
-    const candidate = await this.readIdleCandidate(
-      binding,
-      await this.options.store.read(binding.personId),
-      this.idle.get(binding.personId),
-      signal,
-      'inspection',
-    ).catch((error: unknown) => {
+    let candidate: IdleCandidate | undefined;
+    try {
+      if (this.options.completeIdleActivityRoster) {
+        await this.recoverJoinedPermits(binding.personId, signal, true);
+        await this.options.completeIdleActivityRoster(request, signal);
+      }
+      // Native owner startup may use its own budget before inspection. Once
+      // sampling begins, preserve the existing stop and wake lead budget.
+      if (this.options.idleReconcileTimeoutMs !== undefined)
+        signal = AbortSignal.any([
+          signal,
+          AbortSignal.timeout(this.options.idleReconcileTimeoutMs),
+        ]);
+      candidate = await this.readIdleCandidate(
+        binding,
+        await this.options.store.read(binding.personId),
+        this.idle.get(binding.personId),
+        signal,
+        'inspection',
+      );
+    } catch (error) {
       this.idle.delete(binding.personId);
       throw error;
-    });
+    }
     if (!candidate) {
       this.idle.delete(binding.personId);
       return;
