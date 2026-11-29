@@ -19,6 +19,7 @@ import {
 import { zh } from './dsh-upstream/document/excel/locales';
 import { LoadingIndicator } from './dsh-upstream/document/LoadingIndicator';
 import styles from './document-reader.module.css';
+import detail from './workbench-files-panel.module.css';
 import { handleNativeExcelWheelCapture } from './native-excel-scroll';
 const t = previewLocale(zh);
 type Props = {
@@ -57,8 +58,8 @@ export function NativeExcelPreview({
   }, [attempt]);
   if (error)
     return (
-      <div role="alert">
-        {error}
+      <div className={detail.previewError} role="alert">
+        <span>{error}</span>
         <Button
           size="sm"
           variant="outline"

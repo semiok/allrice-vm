@@ -361,6 +361,7 @@
 }
 .input {
   width: 100%;
+  min-height: 40px;
 }
 .fileDrop {
   display: flex;
@@ -554,9 +555,12 @@
   .link.deliveryLink {
     min-height: 32px;
   }
-  .input {
-    font-size: 16px;
-    line-height: 24px;
+  .input > input {
+    font: var(--dsw-font-base-16, var(--ar-font-heading));
+    font-weight: var(--ar-font-weight-regular);
+  }
+  .tabs [role='tab'] {
+    min-height: 40px;
   }
   .iconButton {
     width: 40px;

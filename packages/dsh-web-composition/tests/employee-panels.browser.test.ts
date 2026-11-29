@@ -1112,7 +1112,7 @@ suite('installed native employee panels with synthetic business owner', () => {
       await page.route('**/api/present.host', (route) => {
         reads++;
         return reads === 1
-          ? route.fulfill({ status: 503 })
+          ? route.fulfill({ json: { name: 'missing desktop availability' } })
           : route.fulfill({
               json: {
                 name: 'isolated headless host',
@@ -1346,15 +1346,71 @@ suite('installed native employee panels with synthetic business owner', () => {
                 await settle(view);
               }
               const actual = await inspectContent(page, kind, true);
-              const expected = await inspectContent(baseline, kind, true);
               const actualPng = await body(page, kind).screenshot({
                 path: join(artifacts, `${prefix}-native.png`),
                 animations: 'disabled',
               });
-              const expectedPng = await body(baseline, kind).screenshot({
+              const referencePane = body(baseline, kind);
+              const historicalPng = await referencePane.screenshot({
                 path: join(artifacts, `${prefix}-rev2.png`),
                 animations: 'disabled',
               });
+              let expectedPng = historicalPng;
+              const nativeReloadReference =
+                value === 'denied' &&
+                (kind === 'files' || kind === 'materials');
+              const expected = await (async () => {
+                if (!nativeReloadReference)
+                  return inspectContent(baseline, kind, true);
+                // Preserve the original replay. For the approved B change,
+                // derive a second reference by replacing just its retry
+                // control with the RC.2 Button from this independent Host.
+                const original = await referencePane
+                  .getByRole('alert')
+                  .getByRole('button', {
+                    name: '重新加载',
+                    exact: true,
+                  })
+                  .elementHandle();
+                try {
+                  await original.evaluate((original) => {
+                    const probes = document.querySelectorAll(
+                      '[data-reference-native-reload]',
+                    );
+                    const native = probes[0];
+                    if (
+                      probes.length !== 1 ||
+                      !(native instanceof HTMLButtonElement) ||
+                      native.textContent !== original.textContent
+                    )
+                      throw Error(
+                        'Missing independent native reload reference',
+                      );
+                    const replacement = native.cloneNode(
+                      true,
+                    ) as HTMLButtonElement;
+                    replacement.setAttribute(
+                      'data-reference-native-reload',
+                      'comparison',
+                    );
+                    original.replaceWith(replacement);
+                  });
+                  expectedPng = await referencePane.screenshot({
+                    path: join(artifacts, `${prefix}-rev2-native-reload.png`),
+                    animations: 'disabled',
+                  });
+                  return await inspectContent(baseline, kind, true);
+                } finally {
+                  await original.evaluate((old) => {
+                    document
+                      .querySelector(
+                        '[data-reference-native-reload="comparison"]',
+                      )
+                      ?.replaceWith(old);
+                  });
+                  await original.dispose();
+                }
+              })();
               const scope = {
                 mode: 'rev2-panel',
                 viewport: page.viewportSize(),
@@ -1386,6 +1442,12 @@ suite('installed native employee panels with synthetic business owner', () => {
                 expected,
                 pixels,
                 pixelApproval,
+                ...(nativeReloadReference && {
+                  nativeReloadReference,
+                  historicalSha256: createHash('sha256')
+                    .update(historicalPng)
+                    .digest('hex'),
+                }),
                 pointer,
                 referenceCarrier: reference.metadataSha256,
                 referenceEvidence: await baseline.evaluate(() =>

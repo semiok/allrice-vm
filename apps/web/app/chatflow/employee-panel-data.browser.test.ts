@@ -687,8 +687,16 @@ suite(
           let usedCount = 0;
           for (const kind of ['files', 'materials'] as const) {
             await control(page, 'list', kind);
+            await panel
+              .getByRole('searchbox', {
+                name:
+                  kind === 'files'
+                    ? '查找文件'
+                    : '查找资料（文件名、用途、正文）',
+              })
+              .waitFor();
+            await expect.poll(() => rows.count()).toBeGreaterThan(1);
             await row.waitFor();
-            expect(await rows.count()).toBeGreaterThan(1);
             await page.evaluate(() =>
               window.__panelDataFixture.holdReferencePreparation(),
             );
@@ -800,6 +808,31 @@ suite(
             (await evidence(page)).calls
               .filter(({ method }) => method === 'selectMaterial')
               .at(-1)?.aborted,
+          ).toBe(true);
+          expect((await evidence(page)).used).toHaveLength(usedCount);
+
+          await search.clear();
+          await row
+            .getByRole('button', { name: firstFile, exact: true })
+            .click();
+          const materialToolbar = panel.locator(
+            'header[aria-label="文件操作"]',
+          );
+          await materialToolbar
+            .getByRole('button', { name: '引用到对话', exact: true })
+            .click();
+          await materialToolbar
+            .getByRole('status', { name: `正在准备“${firstFile}”…` })
+            .waitFor();
+          await screenshot('materials-preview-pending');
+          await materialToolbar
+            .getByRole('button', { name: '取消等待', exact: true })
+            .click();
+          await cancel.waitFor({ state: 'detached' });
+          expect(
+            await materialToolbar
+              .getByRole('button', { name: '引用到对话', exact: true })
+              .isEnabled(),
           ).toBe(true);
           expect((await evidence(page)).used).toHaveLength(usedCount);
 

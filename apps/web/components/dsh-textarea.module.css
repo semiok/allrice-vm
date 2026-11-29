@@ -18,5 +18,5 @@
   outline: none;
 }
 .field:disabled {
-  color: var(--dsw-alias-label-quaternary);
+  color: var(--dsw-alias-label-tertiary);
 }

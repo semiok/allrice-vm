@@ -11,8 +11,17 @@ export const traceableSource = (file) =>
     file,
   ) &&
   extensions.some((ext) => file.endsWith(ext));
-export const ownSource = (file) =>
-  traceableSource(file) && !file.includes('/dsh-upstream/');
+export function ownedSource(root) {
+  const ledger = JSON.parse(
+    readFileSync(join(root, web, 'app/dsh-upstream/upstream.json'), 'utf8'),
+  );
+  const synchronized = new Set(
+    ledger.componentSets.flatMap((component) =>
+      component.files.map((file) => file.target),
+    ),
+  );
+  return (file) => traceableSource(file) && !synchronized.has(file);
+}
 
 export function sourceFile(path, source) {
   return ts.createSourceFile(path, source, ts.ScriptTarget.Latest, true);

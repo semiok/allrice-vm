@@ -14,6 +14,7 @@ import {
 import { zh, type PdfLocaleKey } from './dsh-upstream/document/pdf/locales';
 import styles from './workbench.module.css';
 import reader from './document-reader.module.css';
+import detail from './workbench-files-panel.module.css';
 import { loadNativeDocumentModule } from './native-document-module';
 import { LoadingIndicator } from './dsh-upstream/document/LoadingIndicator';
 import { useNativePreviewGestures } from './native-preview-gestures';
@@ -97,8 +98,8 @@ export function NativePdfPreview({
   }, [lifetime]);
   const Body = module?.PdfBody;
   const body = error ? (
-    <div role="alert">
-      {error}
+    <div className={detail.previewError} role="alert">
+      <span>{error}</span>
       <Button
         size="sm"
         variant="outline"

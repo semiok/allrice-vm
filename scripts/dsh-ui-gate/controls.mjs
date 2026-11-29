@@ -1,6 +1,7 @@
 import ts from 'typescript';
 import { visitNodes } from './scope.mjs';
 import { createVisualTracker } from './css.mjs';
+import { inlineStyles, literal, member, nameOf, unwrapped } from './inline.mjs';
 
 const controls = new Set(['button', 'input', 'select', 'textarea']);
 const factoryNames = new Set(['createElement', 'h', 'jsx', 'jsxs', 'jsxDEV']);
@@ -10,30 +11,6 @@ const factories = new Set([
   'react/jsx-dev-runtime',
 ]);
 
-function unwrapped(node) {
-  while (
-    node &&
-    (ts.isParenthesizedExpression(node) ||
-      ts.isAsExpression(node) ||
-      ts.isSatisfiesExpression(node))
-  ) {
-    node = node.expression;
-  }
-  return node;
-}
-
-function literal(node) {
-  return node && ts.isStringLiteralLike(node) ? node.text : undefined;
-}
-
-function member(node) {
-  if (ts.isPropertyAccessExpression(node))
-    return [node.expression, node.name.text];
-  if (ts.isElementAccessExpression(node))
-    return [node.expression, literal(node.argumentExpression)];
-  return [];
-}
-
 function attributesOf(node) {
   if (!node) return [];
   if (ts.isJsxAttributes(node))
@@ -41,12 +18,6 @@ function attributesOf(node) {
   if (ts.isObjectLiteralExpression(node))
     return node.properties.filter(ts.isPropertyAssignment);
   return [];
-}
-
-function nameOf(node, source) {
-  if (ts.isComputedPropertyName(node))
-    return literal(unwrapped(node.expression));
-  return literal(node) ?? node.getText(source);
 }
 
 function attributeValue(node) {
@@ -94,6 +65,7 @@ export function scanControls(
   { tracker, cssOnly = false } = {},
 ) {
   const visuals = tracker ?? createVisualTracker();
+  const readInlineStyles = inlineStyles(source);
   const aliases = new Map();
   const render = new Set(factoryNames);
   for (const node of source.statements) {
@@ -124,25 +96,10 @@ export function scanControls(
     const inline = unwrapped(
       value && ts.isJsxExpression(value) ? value.expression : value,
     );
-    for (const style of attributesOf(inline)) {
-      const property = nameOf(style.name, source)?.replace(
-        /[A-Z]/g,
-        (char) => '-' + char.toLowerCase(),
+    for (const { node, name, text } of readInlineStyles(inline)) {
+      visuals.inspect(name, text, () =>
+        emit('visual-token', node, [name, text], `${name}: ${text}`),
       );
-      const initial = unwrapped(style.initializer);
-      const text =
-        literal(initial) ??
-        (initial &&
-        (ts.isNumericLiteral(initial) ||
-          (ts.isPrefixUnaryExpression(initial) &&
-            ts.isNumericLiteral(initial.operand)))
-          ? initial.getText(source)
-          : undefined);
-      if (property && text !== undefined) {
-        visuals.inspect(property, text, () =>
-          emit('visual-token', style, [property, text], `${property}: ${text}`),
-        );
-      }
     }
   }
 

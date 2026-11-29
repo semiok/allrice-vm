@@ -285,6 +285,7 @@ export function EnterpriseMaterialsPanel(props: {
           r.publication,
       )
     : undefined;
+  const preparingReference = activeAction?.quoting ? activeAction.busy : null;
   const canManage = (r: ReferenceRevision) =>
     r.canMaintain &&
     r.publication?.publisherId === props.viewerId &&
@@ -537,11 +538,23 @@ export function EnterpriseMaterialsPanel(props: {
             scopedDownload={scopedDownload}
             material={{
               purpose: reference.purpose,
-              quickActions: iconAction(
-                '引用到对话',
-                <IconPlusOutlineRegular size={20} />,
-                () => void quote(reference),
-                quoteDisabled(reference),
+              quickActions: (
+                <>
+                  {!props.readOnly &&
+                    preparingReference === reference.revisionId && (
+                      <ReferencePrepareStatus
+                        inline
+                        fileName={reference.fileName}
+                        onCancel={cancelQuote}
+                      />
+                    )}
+                  {iconAction(
+                    '引用到对话',
+                    <IconPlusOutlineRegular size={20} />,
+                    () => void quote(reference),
+                    quoteDisabled(reference),
+                  )}
+                </>
               ),
               trailingActions: (
                 <>
@@ -716,9 +729,7 @@ export function EnterpriseMaterialsPanel(props: {
                         (match) => match.revisionId === r.revisionId,
                       )
                     : [];
-                  const preparing =
-                    !!activeAction?.quoting &&
-                    activeAction.busy === r.revisionId;
+                  const preparing = preparingReference === r.revisionId;
                   const reservePreparation = searchMatches.length > 0;
                   return (
                     <FileRow

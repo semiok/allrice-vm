@@ -8,7 +8,7 @@ import { createVisualTracker, scanCss } from './dsh-ui-gate/css.mjs';
 import {
   createResolver,
   importsOf,
-  ownSource,
+  ownedSource,
   productionRoots,
   sourceFile,
   traceableSource,
@@ -23,6 +23,7 @@ export function inspectUi(root) {
   const css = new Map();
   const tracker = createVisualTracker();
   const resolveLocal = createResolver(root);
+  const ownSource = ownedSource(root);
   function reportFor(file) {
     return (rule, identity, line, detail) => {
       const fingerprint = createHash('sha256')

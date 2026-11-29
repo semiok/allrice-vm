@@ -1,5 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis';
 import { useMemo, useSyncExternalStore } from 'react';
+import { Button } from '@deepseek-ai/dsh-client-ui-primitives';
 import type {
   PropsRuntime,
   SessionIdOf,
@@ -178,11 +179,28 @@ function installReference(ctx: Context) {
             [key, state, active],
           );
           if (!active || !enabled) return null;
-          return renderReferenceSurface(
-            content,
-            theme as 'light' | 'dark',
-            width,
-            height,
+          return (
+            <>
+              {renderReferenceSurface(
+                content,
+                theme as 'light' | 'dark',
+                width,
+                height,
+              )}
+              {state === 'denied' &&
+                (key === 'files' || key === 'materials') && (
+                  <div hidden>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      data-reference-native-reload
+                    >
+                      重新加载
+                    </Button>
+                  </div>
+                )}
+            </>
           );
         },
       ),

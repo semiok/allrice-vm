@@ -184,9 +184,10 @@ export function scanCss(css, report = () => {}, tracker) {
         node.nodes?.[0]?.source.startOffset ?? node.source.endOffset,
       );
       if (node.name === 'import') {
-        const specifier = prelude.match(
-          /^@import\s+(?:url\(\s*)?["']([^"']+)["']/i,
-        )?.[1];
+        const location = prelude.match(
+          /^@import\s+(?:url\(\s*)?(?:"([^"]+)"|'([^']+)'|([^\s;)]+))/i,
+        );
+        const specifier = location?.[1] ?? location?.[2] ?? location?.[3];
         if (specifier) imports.push(specifier);
       }
       scope = [...scope, prelude.split('{', 1)[0].trim().replace(/\s+/g, ' ')];

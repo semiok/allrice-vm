@@ -1,7 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { scanControls } from './controls.mjs';
 import { createVisualTracker, scanCss } from './css.mjs';
-import { createResolver, importsOf, ownSource, sourceFile } from './scope.mjs';
+import {
+  createResolver,
+  importsOf,
+  ownedSource,
+  sourceFile,
+} from './scope.mjs';
 import { newExceptions, unapproved } from '../dsh-ui-style-gate.mjs';
 
 const css = scanCss(String.raw`
@@ -53,6 +58,10 @@ describe('DSH UI gate', () => {
   it('resolves local and escaped CSS keys, excludes global names, and sees missing keys', () => {
     expect([...css.classes].sort()).toEqual(['1row', 'box', 'form', 'native']);
     expect(css.imports).toEqual(['./palette.module.css']);
+    expect(
+      scanCss(`@import url(./more.css); @import "./quoted.css" layer(layout);`)
+        .imports,
+    ).toEqual(['./more.css', './quoted.css']);
     const issues = audit(`
       import style from './view.module.css';
       const a = <div className={style.form + style.box + style['1row'] + style.native}/>;
@@ -93,6 +102,35 @@ describe('DSH UI gate', () => {
       'border-radius: 6px',
       'background-color: var(--custom)',
     ]);
+  });
+
+  it('follows local const styles, including direct JSX spreads and conditional values', () => {
+    expect(
+      audit(`
+      const ink = '#aabbcc';
+      const foreground = { color: ink };
+      const palette = { normal: 'var(--ar-text)', alert: 'rebeccapurple' } as const;
+      const style = { ...foreground, fontSize: 17, borderColor: working ? palette.normal : palette.alert };
+      const view = <div style={style}/>;
+    `).map(({ detail }) => detail),
+    ).toEqual([
+      'color: #aabbcc',
+      'font-size: 17',
+      'border-color: rebeccapurple',
+    ]);
+    expect(
+      audit(`
+      const color = 'red';
+      function View(color: string) { return <div style={{ color }} /> }
+      function Native() { const color = 'var(--ar-text)'; return <div style={{ color }} /> }
+    `),
+    ).toEqual([]);
+    expect(
+      audit(`
+      const a = { ...b }; const b = { ...a };
+      const view = <div style={a} />;
+    `),
+    ).toEqual([]);
   });
 
   it('rejects a raw value passed through custom token chains across files and JSX', () => {
@@ -178,10 +216,17 @@ describe('DSH UI gate', () => {
         '@allrice/ui/tokens.css',
       ),
     ).toBe('packages/ui/src/tokens.css');
+    const ownSource = ownedSource(process.cwd());
     expect(ownSource('apps/web/app/chatflow/4.0/page.tsx')).toBe(true);
-    expect(ownSource('apps/web/app/chatflow/dsh-upstream/FileRow.tsx')).toBe(
-      false,
+    expect(ownSource('apps/web/app/chatflow/dsh-upstream/Dialog.tsx')).toBe(
+      true,
     );
+    expect(
+      ownSource('apps/web/app/chatflow/dsh-upstream/Dialog.module.css'),
+    ).toBe(true);
+    expect(
+      ownSource('apps/web/app/chatflow/dsh-upstream/files/FileRow.tsx'),
+    ).toBe(false);
     expect(ownSource('apps/web/app/chatflow/panels.browser.test.ts')).toBe(
       false,
     );
