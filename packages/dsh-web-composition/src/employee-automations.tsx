@@ -91,7 +91,7 @@ function wrapSchedule(
       subscribeScheduleDirectory,
       getScheduleDirectory,
     );
-    const [choices, setChoices] = useState<Employee[] | null>(null);
+    const [choosing, setChoosing] = useState(false);
     const [failure, setFailure] = useState(false);
     const container = useRef<HTMLDivElement>(null);
     const newTaskPending = useRef<AbortController | null>(null);
@@ -143,7 +143,7 @@ function wrapSchedule(
           const people = getScheduleDirectory()?.employees ?? [];
           setFailure(people.length === 0);
           if (people.length === 1) navigation.create(people[0]!);
-          else if (people.length > 1) setChoices(people);
+          else if (people.length > 1) setChoosing(true);
         },
         () => {
           if (!intent.signal.aborted) setFailure(true);
@@ -204,21 +204,21 @@ function wrapSchedule(
         ) : (
           native
         )}
-        {choices && (
+        {choosing && (
           <Modal
             open
             title="选择员工"
             closeLabel="关闭"
-            onClose={() => setChoices(null)}
+            onClose={() => setChoosing(false)}
           >
             <div className={styles.choices}>
-              {choices.map((employee, index) => (
+              {directory?.employees.map((employee, index) => (
                 <Button
                   key={employee.id}
                   variant="outline"
                   data-modal-autofocus={index === 0 ? '' : undefined}
                   onClick={() => {
-                    setChoices(null);
+                    setChoosing(false);
                     navigation.create(employee);
                   }}
                 >

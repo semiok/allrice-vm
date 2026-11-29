@@ -414,11 +414,17 @@ it
                   ? f.selection.threadId
                   : undefined;
           if (!thread) return undefined;
-          return f.selectedRoot(context, {
+          const root = await f.selectedRoot(context, {
             workspaceId: identity.workspaceId,
             employeeInstanceId: identity.employeeInstanceId,
             threadId: thread,
           });
+          return (
+            root && {
+              ...root,
+              sessionTitle: employee ? '另一个员工的对话' : '第二条已存在对话',
+            }
+          );
         },
       );
       f.setFixtureSchedules(

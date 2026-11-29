@@ -367,9 +367,6 @@ export function createAssignedNativeWebStartup(input: {
       group.binding,
       async (id) => {
         if (!group.ready || signal.aborted) return;
-        // The committed directory change can remove even an employee whose
-        // native owner was never started. Lists recheck their own authority.
-        notifyScheduleChange(group.binding, id ?? '');
         await update(group, async () => {
           for (const [employeeId, owner] of group.owners) {
             if (id !== null && id !== employeeId) continue;
@@ -389,6 +386,11 @@ export function createAssignedNativeWebStartup(input: {
         });
       },
       signal,
+      () => {
+        // The hint can change both roster visibility and linked thread access.
+        if (group.ready && !signal.aborted)
+          notifyScheduleChange(group.binding, '');
+      },
     );
   }
   async function prepareEmployee(
