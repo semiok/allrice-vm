@@ -53,19 +53,22 @@ export type ActiveSessionArchiveHost = Window & {
   __ALLRICE_ARCHIVE_ACTIVE_SESSIONS__?: Map<string, ActiveSessionArchive>;
 };
 
-// A wrapper owned by the receiving Window can change the sender attribution
-// when it forwards. Invoke the local method against the exact peer instead.
 export function sendPageMessage(
   peer: Window,
   data: object,
   transfer?: Transferable[],
 ) {
   const args = [data, location.origin];
-  Reflect.apply(
-    window.postMessage,
-    peer,
-    transfer ? [...args, transfer] : args,
-  );
+  const destination = peer.postMessage;
+  // Use a native peer method when present. A peer-owned wrapper can change
+  // sender attribution, so fall back to the local method for wrapped peers.
+  const method =
+    typeof destination === 'function' &&
+    Function.prototype.toString.call(destination) ===
+      'function postMessage() { [native code] }'
+      ? destination
+      : window.postMessage;
+  Reflect.apply(method, peer, transfer ? [...args, transfer] : args);
 }
 
 export function readPageMessage(

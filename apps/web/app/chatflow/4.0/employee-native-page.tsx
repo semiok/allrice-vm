@@ -1108,7 +1108,7 @@ function EmployeeNativePane({
           void owner.confirmLogin().catch(() => {});
       }
       if (data.type === pageMuxAttach) {
-        const { resourceScopeId: requestedScope, portId } = data;
+        const { resourceScopeId: requestedScope, portId, muxGeneration } = data;
         if (
           !carrier ||
           !scopeId ||
@@ -1116,6 +1116,7 @@ function EmployeeNativePane({
           data.bindingRef !== bindingRef ||
           typeof requestedScope !== 'string' ||
           typeof portId !== 'string' ||
+          typeof muxGeneration !== 'number' ||
           event.ports.length !== 0 ||
           !mounted ||
           detached ||
@@ -1135,10 +1136,12 @@ function EmployeeNativePane({
             scopeId,
             resourceScopeId: requestedScope,
             bindingRef,
+            muxGeneration,
           };
           carrier.attachMux(
             () => takePageMuxPort(current, portId, address),
             requestedScope,
+            muxGeneration,
           );
         } catch (error) {
           if (recovering && !retiringRecovery) reconnectMount?.reject(error);
@@ -1789,7 +1792,7 @@ function EmployeeNativePane({
             )
               owner?.directoryChanged(true);
           },
-          onSkillsRefreshed(refreshedScopeId) {
+          onSkillsRefreshed(refreshedScopeId, muxGeneration) {
             if (
               !mounted ||
               navigating ||
@@ -1803,6 +1806,7 @@ function EmployeeNativePane({
               type: pageSkillsRefreshed,
               scopeId,
               resourceScopeId: refreshedScopeId,
+              muxGeneration,
             });
           },
         },

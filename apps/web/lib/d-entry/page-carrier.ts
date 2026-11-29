@@ -68,7 +68,7 @@ export function openNativePageCarrier(
     warm?: boolean;
     reconnect?: DEntryPageReconnect;
     onDisconnected?: () => boolean;
-    onSkillsRefreshed?: (scopeId: string) => void;
+    onSkillsRefreshed?: (scopeId: string, muxGeneration: number) => void;
     onDirectoryChanged?: (scopeId: string) => void;
   } = {},
 ) {
@@ -97,6 +97,7 @@ export function openNativePageCarrier(
   let scopeId: string | undefined;
   let carrierSelection = selection;
   let nativeMux: MessagePort | undefined;
+  let muxGeneration = 0;
   let refreshingSkills: string | undefined;
   let deferredSkills: string | undefined;
   let probeTimer: number | undefined;
@@ -303,7 +304,7 @@ export function openNativePageCarrier(
             refreshingSkills === scopeId
           ) {
             refreshingSkills = undefined;
-            onSkillsRefreshed?.(scopeId);
+            onSkillsRefreshed?.(scopeId, ++muxGeneration);
           }
           return;
         }
@@ -457,10 +458,12 @@ export function openNativePageCarrier(
     attachMux(
       endpoint: MessagePort | (() => MessagePort | undefined),
       requestedScope = scopeId,
+      requestedGeneration = muxGeneration,
     ) {
       if (
         !scopeId ||
         scopeId !== requestedScope ||
+        muxGeneration !== requestedGeneration ||
         nativeMux ||
         refreshingSkills ||
         requested ||

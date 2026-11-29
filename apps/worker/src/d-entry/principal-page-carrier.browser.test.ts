@@ -195,6 +195,10 @@ const iframeSocketInterference = String.raw`<script>(() => {
   };
 })();</script>`;
 
+const iframeBoundPostMessage =
+  '<script>window.postMessage = window.postMessage.bind(window);</script>';
+
+const mismatchedMuxOfferId = 'older-port';
 // Hold notices from the real iframe before the application listener handles
 // them. Leave invalid coordinates unblocked so the actual listener sees them.
 const holdFirstMuxAttach = String.raw`(() => {
@@ -208,7 +212,8 @@ const holdFirstMuxAttach = String.raw`(() => {
       event.source === node?.contentWindow &&
       offer.scopeId === app?.dataset.scopeId &&
       offer.resourceScopeId === app?.dataset.scopeId &&
-      offer.bindingRef === app?.dataset.bindingRef
+      offer.bindingRef === app?.dataset.bindingRef &&
+      offer.portId !== '${mismatchedMuxOfferId}'
     ) {
       window.__firstMuxOffer = offer;
       window.__muxOfferAttempts = (window.__muxOfferAttempts ?? 0) + 1;
@@ -259,6 +264,7 @@ it
     'wallet-attach-retry',
     'wallet-switch',
     'iframe-socket-wrapper',
+    'iframe-bound-post-message',
     'wallet-port-clone-failure',
     'wallet-skills-refresh',
     'wallet-owned-error',
@@ -298,6 +304,7 @@ it
     const wallet = scenario.startsWith('wallet-');
     const losesFirstAttach = scenario === 'wallet-attach-retry';
     const wrapsChildSocket = scenario === 'iframe-socket-wrapper';
+    const bindsChildPostMessage = scenario === 'iframe-bound-post-message';
     const rejectsClone = scenario === 'wallet-port-clone-failure';
     const dropsPorts =
       scenario === 'wallet-port-transfer' ||
@@ -331,6 +338,7 @@ it
       usePublicFiles ||
       wallet ||
       wrapsChildSocket ||
+      bindsChildPostMessage ||
       skillsRefresh ||
       reconnect ||
       automationsReturn ||
@@ -1973,6 +1981,7 @@ it
         const lifecycle = `<script data-scope-id="${scopeId}" data-public-startup-bundles='${JSON.stringify(earlyUrls)}'>${initialDocumentLifecycle}</script>`;
         const html = `<!doctype html>
           ${wrapsChildSocket ? iframeSocketInterference : ''}
+          ${bindsChildPostMessage ? iframeBoundPostMessage : ''}
           ${wallet ? '<script>' + walletInterference(true, scenario === 'wallet-storage' || scenario === 'wallet-port-transfer' || losesFirstAttach, scenario === 'wallet-owned-error', scenario === 'wallet-write', dropsPorts) + '</script>' : ''}
           ${refreshBenchmark ? lifecycle : ''}
           ${usePublicFiles ? managedPreloads : ''}
@@ -2347,7 +2356,7 @@ it
           { scopeId: 'older-document' },
           { bindingRef: 'older-binding' },
           { resourceScopeId: 'older-thread' },
-          { portId: 'older-port' },
+          { portId: mismatchedMuxOfferId },
         ])
           Reflect.apply(window.postMessage, parent, [
             { ...offer, ...changed },
@@ -2920,7 +2929,13 @@ it
       await context.close();
       return;
     }
-    if (wrapsChildSocket) {
+    if (wrapsChildSocket || bindsChildPostMessage) {
+      if (bindsChildPostMessage)
+        expect(
+          await workbench
+            .locator('html')
+            .evaluate(() => window.postMessage.name),
+        ).toBe('bound postMessage');
       expect(nativeEventOpens).toBe(1);
       expect(socketCount).toBe(1);
       await context.close();

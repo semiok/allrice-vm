@@ -4,6 +4,7 @@ export type PageMuxAddress = {
   scopeId: string;
   resourceScopeId: string;
   bindingRef: string;
+  muxGeneration: number;
 };
 
 type Offer = PageMuxAddress & { portId: string; port: MessagePort };
@@ -40,7 +41,8 @@ export function takePageMuxPort(
     offer.portId !== portId ||
     offer.scopeId !== address.scopeId ||
     offer.resourceScopeId !== address.resourceScopeId ||
-    offer.bindingRef !== address.bindingRef
+    offer.bindingRef !== address.bindingRef ||
+    offer.muxGeneration !== address.muxGeneration
   )
     return;
   // Give the parent an endpoint in its own realm, without relying on the

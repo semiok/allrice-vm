@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
+import { openNativePageCarrier } from './page-carrier';
 import { borrowPageMux } from './page-mux-client';
 import { offerPageMuxPort, takePageMuxPort } from './page-mux-handoff';
 
@@ -6,6 +7,7 @@ const address = {
   scopeId: 'document-scope',
   resourceScopeId: 'resource-scope',
   bindingRef: 'employee-binding',
+  muxGeneration: 0,
 };
 
 afterEach(() => {
@@ -26,7 +28,10 @@ it('joins one endpoint only for its exact document, offer, scopes and binding', 
     expect(takePageMuxPort(child, 'old-offer', address)).toBeUndefined();
     for (const key of Object.keys(address) as (keyof typeof address)[])
       expect(
-        takePageMuxPort(child, offer.portId, { ...address, [key]: 'old' }),
+        takePageMuxPort(child, offer.portId, {
+          ...address,
+          [key]: key === 'muxGeneration' ? 1 : 'old',
+        }),
       ).toBeUndefined();
     borrowed = takePageMuxPort(child, offer.portId, address);
     expect(borrowed).toBeInstanceOf(MessagePort);
@@ -118,5 +123,79 @@ it('closes a pending socket on abort even if its open receipt is already queued'
   } finally {
     socket.close();
     port?.close();
+  }
+});
+
+it('leaves an old offer unclaimed when a second skills refresh completes on the same carrier', async () => {
+  const send = vi.fn<(data: string) => void>();
+  const wire = Object.assign(new EventTarget(), {
+    readyState: 1,
+    send,
+    close: vi.fn(),
+  });
+  vi.stubGlobal(
+    'WebSocket',
+    Object.assign(
+      function () {
+        return wire;
+      },
+      { OPEN: 1 },
+    ),
+  );
+  vi.stubGlobal('location', { origin: 'https://workbench.test' });
+  vi.stubGlobal('document', new EventTarget());
+  vi.stubGlobal('window', Object.assign(new EventTarget(), { clearTimeout }));
+  const identity = {
+    organizationId: crypto.randomUUID(),
+    workspaceId: crypto.randomUUID(),
+    personId: crypto.randomUUID(),
+    employeeInstanceId: crypto.randomUUID(),
+    employeeVersionId: crypto.randomUUID(),
+    employeeRevision: 1,
+    threadId: crypto.randomUUID(),
+  };
+  const onRevoked = vi.fn();
+  const onSkillsRefreshed = vi.fn();
+  const carrier = openNativePageCarrier(identity, identity, onRevoked, {
+    onSkillsRefreshed,
+  });
+  const scopeId = crypto.randomUUID();
+  const channel = new MessageChannel();
+  try {
+    wire.dispatchEvent(new Event('open'));
+    const { streamId } = JSON.parse(send.mock.calls[0]![0]);
+    const receive = (value: object) =>
+      wire.dispatchEvent(
+        new MessageEvent('message', {
+          data: JSON.stringify({ type: 'item', streamId, value }),
+        }),
+      );
+    receive({
+      type: 'opened',
+      scopeReference: { scopeId },
+      bindingRef: address.bindingRef,
+    });
+    await carrier.ready;
+    for (let generation = 1; generation <= 2; generation++) {
+      receive({ type: 'skills-changed', scopeId });
+      receive({ type: 'skills-refreshed', scopeId });
+      expect(onSkillsRefreshed).toHaveBeenLastCalledWith(scopeId, generation);
+    }
+    const stale = vi.fn(() => channel.port2);
+    carrier.attachMux(stale, scopeId, 1);
+    expect(stale).not.toHaveBeenCalled();
+    const current = vi.fn(() => channel.port2);
+    const opened = new Promise((resolve) => {
+      channel.port1.onmessage = ({ data }) => resolve(data);
+    });
+    carrier.attachMux(current, scopeId, 2);
+    expect(current).toHaveBeenCalledOnce();
+    await expect(opened).resolves.toEqual({ type: 'open' });
+    expect(onRevoked).not.toHaveBeenCalled();
+    expect(wire.close).not.toHaveBeenCalled();
+  } finally {
+    carrier.abandon();
+    channel.port1.close();
+    channel.port2.close();
   }
 });
