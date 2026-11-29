@@ -1556,6 +1556,51 @@ it('fences the scanner when independent predecessor absence cannot be read', asy
   expect(f.platform.binds).toHaveLength(0);
 });
 
+it('joins the read-only predecessor probe when the scanner is cancelled', async () => {
+  const f = await fixture();
+  const rc = context();
+  await f.ledger.recordOrdinaryOwner(
+    {
+      personId: rc.actor.id,
+      organizationId: rc.organizationId,
+      vmId: randomUUID(),
+    },
+    signal(),
+    async () => {},
+  );
+  await f.pool.refill(signal());
+  const entered = gate();
+  const finish = gate();
+  const cancel = new AbortController();
+  const reason = Error('scanner closing');
+  const inspect = vi
+    .spyOn(f.h.disk, 'confirmAbsence')
+    .mockImplementationOnce(async (_id, probeSignal) => {
+      entered.release();
+      await finish.promise;
+      // The real runner would fail if it had to interrupt its child here.
+      if (probeSignal.aborted) throw new PersonVmError('PROVIDER_FAILED');
+      return true;
+    });
+  const request = f.service.diskPreparationPort().prepare(adminTarget(rc), {
+    ...adminGuard(),
+    signal: cancel.signal,
+  });
+  const closed = request.catch((error: unknown) => error);
+  try {
+    expect(
+      await Promise.race([entered.promise.then(() => 'entered'), closed]),
+    ).toBe('entered');
+    cancel.abort(reason);
+    expect(inspect.mock.calls[0]?.[1].aborted).toBe(false);
+  } finally {
+    finish.release();
+    await closed;
+  }
+  expect(await closed).toBe(reason);
+  expect(f.platform.binds).toHaveLength(0);
+});
+
 it('does not defer when another predecessor still has a disk', async () => {
   const f = await fixture();
   const rc = context();

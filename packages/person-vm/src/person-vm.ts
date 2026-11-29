@@ -736,21 +736,22 @@ export class PersonVmService
           (await lease.hasCompletedDiskDeletion?.(previous)) === true;
         if (!audited && !verifyAbsentWithoutAudit) return 'unconfirmed';
         signal.throwIfAborted();
+        // Join this extra read-only proof even if the scan is cancelled.
+        // hdiutil reports an interrupted inspection as a provider error.
+        const proofSignal = audited ? signal : AbortSignal.timeout(6_000);
         try {
           if (
             (await this.options.disk.confirmAbsence?.(
               previous.vmId,
-              signal,
+              proofSignal,
             )) !== true
           )
             return 'unconfirmed';
         } catch (error) {
-          if (audited || (signal.aborted && error === signal.reason))
-            throw error;
-          // A failed new observation cannot turn an unresolved predecessor
-          // into a retryable provider failure.
+          if (audited) throw error;
           throw new PersonVmError('CLEANUP_INCOMPLETE', { cause: error });
         }
+        signal.throwIfAborted();
         return audited ? 'retired' : 'audit-missing';
       },
       allocating,
