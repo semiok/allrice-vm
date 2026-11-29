@@ -439,6 +439,8 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
       );
       const store = createPostgresModelGatewayStore(db);
       const upstream = await upstreamFixture();
+      let upstreamHeaders = 0;
+      upstream.server.on('request', () => upstreamHeaders++);
       const spy = vi.spyOn(databaseClient, 'getDatabase').mockReturnValue(db);
       const native = await nativeProviderFixture(upstream.url);
       const route = { provider: 'openai', model: native.route.model };
@@ -696,6 +698,7 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
           });
         const stream = await dispatch(reference);
         expect(await stream.text()).toContain('"kind":"stop"');
+        expect(upstreamHeaders).toBe(1);
         expect(upstream.requests).toHaveLength(1);
         const usage = () => db`select attempt.receipt->>'outcome' as outcome,
           (attempt.receipt->>'dispatchObserved')::boolean as dispatch_observed,
@@ -749,6 +752,7 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
         };
         const late = await dispatch(pendingReference);
         expect(await late.text()).not.toContain('"kind":"stop"');
+        expect(upstreamHeaders).toBe(1);
         expect(upstream.requests).toHaveLength(1);
         const afterRevoke = await usage();
         expect(afterRevoke).toEqual([
