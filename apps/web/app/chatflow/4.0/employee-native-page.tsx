@@ -1013,11 +1013,16 @@ function EmployeeNativePane({
       const node = frame.current;
       const document = node?.contentDocument;
       if (!document) return;
-      const visibleControl = (element: HTMLElement | null | undefined) =>
-        !!element?.getClientRects().length &&
-        !element.closest('[hidden]') &&
-        document.defaultView?.getComputedStyle(element).visibility ===
-          'visible';
+      const visibleControl = (element: HTMLElement | null | undefined) => {
+        if (!element || element.closest('[hidden]')) return false;
+        const { width, height } = element.getBoundingClientRect();
+        return (
+          width > 0 &&
+          height > 0 &&
+          document.defaultView?.getComputedStyle(element).visibility ===
+            'visible'
+        );
+      };
       const verify = () => {
         if (
           lifetime.signal.aborted ||
@@ -1042,8 +1047,8 @@ function EmployeeNativePane({
         const editable = editor?.matches(
           '[contenteditable="true"],input:not(:disabled):not([readonly]),textarea:not(:disabled):not([readonly])',
         );
-        // An existing conversation can show a native continuation question in
-        // place of the editor, or keep its editor read-only by design.
+        // The active composer seat also owns native questions, plan reviews,
+        // and approvals. Its elected surface can replace the text editor.
         const ready =
           phase === 'hero'
             ? editable &&
@@ -1053,12 +1058,9 @@ function EmployeeNativePane({
                 conversation?.querySelector('[data-allrice-hero-brand]'),
               )
             : phase === 'active' &&
-              (visibleControl(editor) ||
-                visibleControl(
-                  conversation?.querySelector(
-                    '[data-composer-seat] [data-question-key]',
-                  ),
-                ));
+              visibleControl(
+                conversation?.querySelector('[data-composer-seat]'),
+              );
         if (!ready || !document.getElementById('chat-sidebar')) return;
         mountObserver?.disconnect();
         window.clearTimeout(timer);
@@ -1090,7 +1092,6 @@ function EmployeeNativePane({
           'data-content-phase',
           'data-composer-input',
           'data-allrice-hero-brand',
-          'data-question-key',
           'style',
         ],
       });

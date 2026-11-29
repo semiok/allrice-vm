@@ -562,7 +562,7 @@ suite('4.0 browser cold entry', () => {
                 {snapshot.error && <p role="alert">{snapshot.error}</p>}
                 <button onClick={() => setCreating(true)}>创建员工</button>
                 {creating && <EmployeeCreateDialog {...port.createEmployee} personal onClose={() => setCreating(false)}/>}
-                <div data-conversation-region="chat" data-conversation-content data-content-phase="active"><span data-allrice-hero-brand>AllRice</span><div data-composer-seat>{question && <div data-question-key="continued"><button onClick={() => setQuestion(false)}>回答已有问题</button></div>}<label hidden={question}>消息<input data-composer-input={!window.__waitForEditor || undefined} value={draft} onChange={e => {
+                <div data-conversation-region="chat" data-conversation-content data-content-phase="active"><span data-allrice-hero-brand>AllRice</span><div data-composer-seat>{question && <div data-plan-review-key="continued"><button onClick={() => setQuestion(false)}>回答已有问题</button></div>}<label hidden={question}>消息<input data-composer-input={!window.__waitForEditor || undefined} value={draft} onChange={e => {
                   setDraft(e.target.value); localStorage.setItem(storageKey, e.target.value);
                 }}/></label></div></div></>;
             }
@@ -686,7 +686,7 @@ suite('4.0 browser cold entry', () => {
           const scopeId = address.searchParams.get('scopeId')!;
           documents.push(address.searchParams.get('threadId')!);
           return html(`<!doctype html><head><script data-scope-id="${scopeId}">${initialDocumentLifecycle}</script></head>
-          <body><div id="chat-sidebar"></div><button id="new">新建对话</button><div data-conversation-content data-content-phase="active"><label>消息<textarea data-composer-input></textarea></label></div>
+          <body><div id="chat-sidebar"></div><button id="new">新建对话</button><div data-conversation-content data-content-phase="active"><div data-composer-seat><label>消息<textarea data-composer-input></textarea></label></div></div>
           <script>
             window.publishMount = () => parent.postMessage(${JSON.stringify({ type: pageEditorMounted, scopeId })}, location.origin);
             document.querySelector('#new').onclick = () => parent.postMessage(${JSON.stringify({ type: pageNavigate, scopeId, selection: employee })}, location.origin);

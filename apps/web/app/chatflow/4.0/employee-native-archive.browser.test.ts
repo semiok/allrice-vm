@@ -137,7 +137,7 @@ suite('4.0 archive while viewing a session', () => {
                     <button onClick={management.openArchive}>查看归档</button>
                     {management.overlays}
                     {management.archive.error && <p role="alert">{management.archive.error}</p>}
-                    <div data-conversation-content data-content-phase="active"><label>消息<input data-composer-input /></label></div>
+                    <div data-conversation-content data-content-phase="active"><div data-composer-seat><label>消息<input data-composer-input /></label></div></div>
                   </>;
                 }
                 installEmployeeProductOwner({ effect() {}, inject() {}, provide(name, port) {
