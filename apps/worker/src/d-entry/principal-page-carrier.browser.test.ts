@@ -3700,6 +3700,44 @@ it
           }
         }
         await page.setViewportSize({ width: 1440, height: 900 });
+
+        // A busy current conversation may be archived only after the user
+        // acknowledges the existing native stop confirmation.
+        const activeThread = second!.identity.threadId!;
+        const archivePath = `/api/v1/sessions/${activeThread}`;
+        let attempted = 0;
+        await page.route(
+          (url) => url.pathname === archivePath,
+          async (route) => {
+            expect(route.request().method()).toBe('PATCH');
+            expect(route.request().postDataJSON()).toEqual({ archived: true });
+            attempted++;
+            await route.fulfill({
+              status: 409,
+              json: {
+                error: { code: 'SESSION_ACTIVE', activity: [{ kind: 'run' }] },
+              },
+            });
+          },
+        );
+        const activeRow = page.locator(
+          `[data-row-key="session:${activeThread}"]`,
+        );
+        await activeRow.hover();
+        await activeRow.locator('button[aria-label]').last().click();
+        await page.getByText('归档会话', { exact: true }).click();
+        const confirmation = page.getByRole('dialog', {
+          name: '停止并归档此会话？',
+        });
+        await confirmation
+          .getByRole('button', { name: '取消', exact: true })
+          .click();
+        expect(attempted).toBe(1);
+        expect(new URL(page.url()).searchParams.get('threadId')).toBe(
+          activeThread,
+        );
+        expect(await scope()).toBe(secondScope);
+        expect(await editor.innerText()).toBe('第二位员工的独立草稿');
       }
 
       await open(c);

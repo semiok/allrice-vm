@@ -283,9 +283,13 @@ export function EmployeeOuterSidebar({
   function workbenchAction(action: 'settings' | 'automations') {
     if (pending || dialogOpen || !principal) return;
     if (drawer) {
+      const employee = readAnchor();
       setDrawer(false);
       requestAnimationFrame(() => {
-        if (latest.current.principal === principal)
+        if (
+          latest.current.principal === principal &&
+          latest.current.readAnchor() === employee
+        )
           latest.current.command(action, menu.current);
       });
     } else

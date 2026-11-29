@@ -163,6 +163,7 @@ export function EmployeeNativeFrameShell({
   const [automationsOpen, setAutomationsOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const settingsReturn = useRef<HTMLElement | null>(null);
+  const settingsWasOpen = useRef(false);
   const lastFocusedDocument = useRef<Document | undefined>(undefined);
   const appearanceWrites = useRef(Promise.resolve());
   const appearance = useSyncExternalStore(
@@ -549,14 +550,8 @@ export function EmployeeNativeFrameShell({
         if (current.current.visible !== id || current.current.wanted) return;
         if (typeof state.automationsOpen === 'boolean')
           setAutomationsOpen(state.automationsOpen);
-        if (typeof state.settingsOpen === 'boolean') {
+        if (typeof state.settingsOpen === 'boolean')
           setSettingsOpen(state.settingsOpen);
-          if (!state.settingsOpen && settingsReturn.current) {
-            const target = settingsReturn.current;
-            settingsReturn.current = null;
-            if (target.isConnected) target.focus({ preventScroll: true });
-          }
-        }
         const appearance = readWorkbenchAppearance(state.appearance);
         if (appearance) saveAppearance(appearance);
       },
@@ -733,6 +728,15 @@ export function EmployeeNativeFrameShell({
           ?.controller.command({ action: 'appearance', preference });
     }
   }, [appearance, outerSidebar]);
+
+  useLayoutEffect(() => {
+    if (settingsWasOpen.current && !settingsOpen) {
+      const target = settingsReturn.current;
+      settingsReturn.current = null;
+      if (target?.isConnected) target.focus({ preventScroll: true });
+    }
+    settingsWasOpen.current = settingsOpen;
+  }, [settingsOpen]);
 
   const workbench = (
     <div className={outerSidebar ? styles.outerFramePool : styles.framePool}>

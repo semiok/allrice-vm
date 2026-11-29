@@ -180,14 +180,9 @@ export async function readDEntryEmployeeDirectory(
       const policy = await readDEntryReleasePolicy(sql);
       if (!hasDEntryPersonRelease(policy, identity))
         throw new DataAccessError('authorization_denied');
-      const owned = await listEmployeeInstances(
-        scope,
-        identity.workspaceId,
-        sql,
-      );
       const instances = options.documentOnly
-        ? owned.filter(({ id }) => id === identity.employeeInstanceId)
-        : owned;
+        ? [await getEmployeeInstance(scope, identity.employeeInstanceId, sql)]
+        : await listEmployeeInstances(scope, identity.workspaceId, sql);
       if (!instances.some(({ id }) => id === identity.employeeInstanceId))
         throw new DataAccessError('authorization_denied');
       signal.throwIfAborted();
