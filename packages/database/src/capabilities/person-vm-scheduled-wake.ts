@@ -119,7 +119,7 @@ async function readWakeRosterEntries(
   tx: TransactionSql,
   binding: PersonVmBinding,
   ids: readonly string[],
-  lock: boolean,
+  lock: boolean | 'dispatch',
 ): Promise<PersonVmWebRoster | null> {
   const { personId, organizationId } = binding;
   if (!ids.length) return null;
@@ -150,12 +150,19 @@ async function readWakeRosterEntries(
       and i.organization_id=${organizationId} and i.owner_id=${personId} and i.archived_at is null
       and not exists(select 1 from allrice_platform_employee_tenant_assignments d
         where d.organization_id=o.id and d.workspace_id=ws.id and d.tenant_employee_id=e.id and not d.active)
-    ${lock ? tx`for share of i,a,u,o,ws nowait for update of e nowait` : tx``}`;
+    ${
+      lock === 'dispatch'
+        ? tx`for share of i,a,u,o,ws,e nowait`
+        : lock
+          ? tx`for share of i,a,u,o,ws nowait for update of e nowait`
+          : tx``
+    }`;
   if (rows.length !== ids.length) return null;
   if (lock) {
-    // The employee key lock also excludes new matching deployments through
-    // the foreign key. Tenant withdrawal locks the deployment before the
-    // employee and assignment; back off instead of waiting in reverse order.
+    // The dispatch share lock allows other current deliveries. The production
+    // deployment writer upserts the same employee before inserting a deployment.
+    // Wake/stop also fence new rows through the foreign key with FOR UPDATE.
+    // Withdrawal locks existing deployments first, so use NOWAIT here.
     const deployments = await tx<{ active: boolean }[]>`
       select d.active from allrice_platform_employee_tenant_assignments d
       join allrice_employee_assignments a on a.employee_id=d.tenant_employee_id
@@ -165,7 +172,7 @@ async function readWakeRosterEntries(
       order by d.id for share of d nowait`;
     if (deployments.some(({ active }) => !active)) return null;
   }
-  const policy = await readDEntryReleasePolicy(tx, lock);
+  const policy = await readDEntryReleasePolicy(tx, Boolean(lock));
   const entries = rows
     .map((row) => ({
       workspaceId: row.workspace_id,
@@ -204,7 +211,7 @@ export async function readPersonVmWakeRoster(
     | 'employeeVersionId'
     | 'employeeRevision'
   >[],
-  lock = false,
+  lock: boolean | 'dispatch' = false,
 ): Promise<PersonVmWebRoster | null> {
   const wanted = new Map(
     expected.map((entry) => [entry.employeeInstanceId, entry]),

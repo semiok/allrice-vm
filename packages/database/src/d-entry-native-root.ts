@@ -166,7 +166,7 @@ async function readScheduledPin(
       tx as TransactionSql,
       binding,
       [employee],
-      lock,
+      lock ? 'dispatch' : false,
     ))
   )
     return deny();
@@ -221,14 +221,34 @@ export function withDEntryScheduledRootAuthority(
   employee: PersonVmWebRoster['entries'][number],
   nativeSessionId: string,
   signal: AbortSignal,
-  send: (pin: DEntryHistoryRootPin) => Promise<void>,
-  transaction?: Sql,
+  send: (pin: DEntryHistoryRootPin, active: AbortSignal) => Promise<void>,
+  {
+    transaction,
+    loginSessionId,
+  }: { transaction?: Sql; loginSessionId?: string } = {},
 ) {
   async function run(tx: Sql) {
     signal.throwIfAborted();
     if (!transaction) {
       await tx`set local statement_timeout = '2s'`;
       await tx`set local lock_timeout = '500ms'`;
+    }
+    let active = signal;
+    if (loginSessionId) {
+      // Only a mixed human/scheduled delivery owns a real login. A logout
+      // must either precede the fence or wait for the bounded first write.
+      const started = performance.now();
+      const [login] = await tx<{ remaining_ms: number }[]>`
+        select least(5000, floor(extract(epoch from (expires_at-clock_timestamp()))*1000))::int as remaining_ms
+        from allrice_sessions where id=${loginSessionId} and user_id=${binding.personId}
+          and revoked_at is null and expires_at > clock_timestamp()
+        for share nowait`;
+      if (!login) return deny();
+      const remaining = Math.floor(
+        login.remaining_ms - (performance.now() - started),
+      );
+      if (remaining <= 0) return deny();
+      active = AbortSignal.any([signal, AbortSignal.timeout(remaining)]);
     }
     const pin = await readScheduledPin(
       tx,
@@ -238,8 +258,8 @@ export function withDEntryScheduledRootAuthority(
       true,
     );
     if (!pin) return deny();
-    signal.throwIfAborted();
-    await send(pin);
+    active.throwIfAborted();
+    await send(pin, active);
   }
   return transaction
     ? run(transaction)

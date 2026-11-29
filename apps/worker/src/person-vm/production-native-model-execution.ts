@@ -1768,7 +1768,7 @@ export function createProductionNativeModelExecution(
             profile.endpoint,
             call.native.rootSessionId,
             locked,
-            async (pin) => {
+            async (pin, current) => {
               if (
                 !sameDEntryIdentity(pin.identity, owned.scope.identity) ||
                 (owned.scope.scheduled &&
@@ -1781,12 +1781,17 @@ export function createProductionNativeModelExecution(
                 verify,
                 call.native.sessionId,
                 owned.scheduled!,
-                locked,
+                current,
               );
-              await verify(locked);
-              await dispatch(locked);
+              await verify(current);
+              await dispatch(current);
             },
-            transaction,
+            {
+              transaction,
+              loginSessionId: owned.scope.scheduled
+                ? undefined
+                : owned.scope.context.sessionId,
+            },
           );
         });
 
