@@ -330,6 +330,7 @@ it
             projectedThreads.push(pin.identity.threadId);
             return true;
           }
+          return false;
         });
       closes.push(async () => {
         sync.mockRestore();

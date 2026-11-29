@@ -254,14 +254,14 @@ export function syncDEntryNativeRootTitle(
   );
 }
 
-export function syncDEntryNativeRootArchive(
+export async function syncDEntryNativeRootArchive(
   context: RequestContext,
   root: DEntryHistoryRootPin,
   binding: MetadataBinding,
   readArchived: (signal: AbortSignal) => Promise<boolean>,
   signal: AbortSignal,
 ) {
-  return syncDEntryNativeRootMetadata(
+  await syncDEntryNativeRootMetadata(
     context,
     root,
     binding,
@@ -336,7 +336,7 @@ async function syncDEntryNativeRootMetadata(
     ensureRoot(before.d_entry_native_root);
     const metadata = await readMetadata(signal);
     signal.throwIfAborted();
-    if (!metadata) return;
+    if (!metadata) return false;
 
     const applied = await employeeAccessTransaction(
       sql,
@@ -388,7 +388,7 @@ async function syncDEntryNativeRootMetadata(
       signal.throwIfAborted();
       throw error;
     });
-    if (applied) return applied.titleChanged || undefined;
+    if (applied) return applied.titleChanged;
   }
 }
 

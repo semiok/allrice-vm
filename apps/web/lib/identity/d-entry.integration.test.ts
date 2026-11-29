@@ -861,7 +861,7 @@ suite(
       const signal = new AbortController().signal;
       const observed = deferred<void>();
       const release = deferred<void>();
-      let pending: Promise<true | undefined> | undefined;
+      let pending: Promise<boolean> | undefined;
       try {
         const pin = await ensureDEntryNativeRoot(
           f.context,
@@ -900,7 +900,7 @@ suite(
         void pending.catch(() => {});
         await Promise.race([observed.promise, pending]);
         // Renaming back to the stored title still fences older observations.
-        expect(await sync(async () => '自动生成标题')).toBeUndefined();
+        expect(await sync(async () => '自动生成标题')).toBe(false);
         release.resolve();
         await pending;
         expect(delayed).toHaveBeenCalledTimes(2);
@@ -947,7 +947,7 @@ suite(
           await unlock.promise;
         });
         let writeFailure: unknown;
-        let blocked: Promise<void> | undefined;
+        let blocked: Promise<boolean | void> | undefined;
         try {
           await Promise.race([locked.promise, holder]);
           blocked = sync(async () => '遇到行锁的标题').catch(
