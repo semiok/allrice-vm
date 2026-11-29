@@ -1124,7 +1124,10 @@ suite('installed native employee panels with synthetic business owner', () => {
       });
       await command('openSession', sessions[1]!);
       const card = page.locator('[data-presented-files-row]').first();
-      const action = card.getByRole('button', { name: '查看此版本详情' });
+      const action = card.getByRole('button', {
+        name: '查看详情',
+        exact: true,
+      });
       await action.waitFor();
       const group = card.locator('..');
       const error = group.getByText('无法读取主机桌面信息', { exact: true });
@@ -1159,6 +1162,17 @@ suite('installed native employee panels with synthetic business owner', () => {
       await page.screenshot({
         path: join(artifacts, `b-${width}-${theme}-delivery-headless.png`),
       });
+      if (width === 1440 && theme === 'light') {
+        await command('setLocale', 'en-x-allrice');
+        await card
+          .getByRole('button', { name: 'View details', exact: true })
+          .waitFor();
+        await page.screenshot({
+          path: join(artifacts, 'b-1440-light-delivery-english.png'),
+        });
+        await command('setLocale', 'zh-x-allrice');
+        await action.waitFor();
+      }
       await card.evaluate((node) => {
         document.addEventListener(
           'click',
@@ -1171,6 +1185,12 @@ suite('installed native employee panels with synthetic business owner', () => {
       });
       await action.click();
       expect(await card.getAttribute('data-fixture-bubbled')).toBeNull();
+      // The native history fixture presents its first file at event 14.
+      await expect
+        .poll(async () => (await evidence()).activeContent)
+        .toBe(
+          `dsh-resource://allrice-delivery-version/${encodeURIComponent(sessions[1]!)}/14/0`,
+        );
     },
   );
 

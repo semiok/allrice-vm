@@ -46,11 +46,35 @@ function tokens(node, source) {
 function contextOf(node, source) {
   const context = [];
   for (
-    let cursor = node.parent;
+    let child = node, cursor = node.parent;
     cursor && !ts.isSourceFile(cursor);
-    cursor = cursor.parent
+    child = cursor, cursor = cursor.parent
   ) {
-    if (ts.isJsxElement(cursor)) {
+    if (ts.isConditionalExpression(cursor) || ts.isIfStatement(cursor)) {
+      const conditional = ts.isConditionalExpression(cursor);
+      const condition = conditional ? cursor.condition : cursor.expression;
+      const consequent = conditional ? cursor.whenTrue : cursor.thenStatement;
+      const alternate = conditional ? cursor.whenFalse : cursor.elseStatement;
+      if (child === consequent || child === alternate)
+        context.push([
+          'branch',
+          tokens(condition, source),
+          child === consequent ? 'then' : 'else',
+        ]);
+    } else if (
+      ts.isBinaryExpression(cursor) &&
+      child === cursor.right &&
+      [
+        ts.SyntaxKind.AmpersandAmpersandToken,
+        ts.SyntaxKind.BarBarToken,
+        ts.SyntaxKind.QuestionQuestionToken,
+      ].includes(cursor.operatorToken.kind)
+    ) {
+      context.push([
+        cursor.operatorToken.getText(source),
+        tokens(cursor.left, source),
+      ]);
+    } else if (ts.isJsxElement(cursor)) {
       context.push(tokens(cursor.openingElement, source));
     } else if (
       ts.isFunctionDeclaration(cursor) ||
@@ -91,36 +115,43 @@ export function scanControls(
       }
     }
   }
-  function emit(rule, node, identity, detail) {
+  function emit(rule, node, identity, detail, consumer = node) {
     const line =
       source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
-    report(rule, [contextOf(node, source), identity], line, detail);
+    report(rule, [contextOf(consumer, source), identity], line, detail);
   }
-  function inspectStyleObject(value) {
+  function inspectStyleObject(value, consumer) {
     for (const { node, name, text } of expressions.styles(value)) {
-      visuals.inspect(name, text, () =>
-        emit('visual-token', node, [name, text], `${name}: ${text}`),
+      visuals.inspect(name, text, (unknown) =>
+        emit(
+          'visual-token',
+          node,
+          [tokens(consumer, source), name, text],
+          `${name}: ${text}${unknown ? ` uses undefined token ${unknown}` : ''}`,
+          consumer,
+        ),
       );
     }
   }
 
-  function inspectProps(props) {
+  function inspectProps(props, consumer) {
     if (!props) return;
     if (ts.isJsxAttributes(props)) {
       for (const attribute of props.properties) {
         if (ts.isJsxSpreadAttribute(attribute))
-          inspectProps(attribute.expression);
+          inspectProps(attribute.expression, consumer);
         else if (nameOf(attribute.name, source) === 'style') {
           const value = attribute.initializer;
           inspectStyleObject(
             value && ts.isJsxExpression(value) ? value.expression : value,
+            consumer,
           );
         }
       }
     } else {
       for (const [property, value] of expressions.properties(props)) {
         if (nameOf(property.name, source) === 'style')
-          inspectStyleObject(value);
+          inspectStyleObject(value, consumer);
       }
     }
   }
@@ -196,7 +227,7 @@ export function scanControls(
         attributes = unwrapped(node.arguments[1]);
       }
     }
-    inspectProps(attributes);
+    inspectProps(attributes, node);
     const raw = [...new Set(tags.filter((tag) => controls.has(tag)))];
     if (!raw.length) return;
     const props = attributesOf(attributes);

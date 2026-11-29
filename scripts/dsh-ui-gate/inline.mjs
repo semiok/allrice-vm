@@ -93,21 +93,54 @@ export function staticExpressions(source) {
         }
     } else yield node;
   }
-  function* properties(input, visited) {
+  function* propertyTables(input, visited) {
     for (const candidate of values(input, visited)) {
-      if (!ts.isObjectLiteralExpression(candidate)) continue;
-      for (const property of candidate.properties) {
-        if (ts.isSpreadAssignment(property))
-          yield* properties(
-            property.expression,
-            new Set([...(visited ?? []), candidate]),
-          );
-        if (ts.isPropertyAssignment(property))
-          yield [property, property.initializer];
-        if (ts.isShorthandPropertyAssignment(property))
-          yield [property, property.name];
+      const table = new Map();
+      if (ts.isObjectLiteralExpression(candidate)) {
+        const ancestors = new Set([...(visited ?? []), candidate]);
+        for (const property of candidate.properties) {
+          if (ts.isSpreadAssignment(property)) {
+            const options = [...propertyTables(property.expression, ancestors)];
+            const keys = new Set(
+              options.flatMap((option) => [...option.keys()]),
+            );
+            for (const key of keys) {
+              const replacements = options.map((option) => option.get(key));
+              const survives = replacements.some(
+                (entry) => !entry || entry.optional,
+              );
+              const prior = table.get(key);
+              table.set(key, {
+                optional: survives && (!prior || prior.optional),
+                assignments: [
+                  ...(survives && prior ? prior.assignments : []),
+                  ...replacements.flatMap((entry) => entry?.assignments ?? []),
+                ],
+              });
+            }
+            continue;
+          }
+          const key = property.name && nameOf(property.name, source);
+          if (key === undefined) continue;
+          // Last own property wins. Accessors and methods have a known key
+          // but do not expose a static data value.
+          const value = ts.isPropertyAssignment(property)
+            ? property.initializer
+            : ts.isShorthandPropertyAssignment(property)
+              ? property.name
+              : undefined;
+          table.set(key, {
+            optional: false,
+            assignments: value ? [[property, value]] : [],
+          });
+        }
       }
+      yield table;
     }
+  }
+  function* properties(input, visited) {
+    for (const table of propertyTables(input, visited))
+      for (const entry of table.values()) yield* entry.assignments;
   }
   function* styles(object) {
     for (const [property, initializer] of properties(object)) {

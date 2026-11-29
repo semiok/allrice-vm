@@ -72,9 +72,19 @@ export function hardcodedVisual(property, value) {
 
 /** Follow authored custom properties across the reachable stylesheets and
  * inline declarations. An alias must not hide a literal visual value. */
-export function createVisualTracker() {
+export function createVisualTracker(knownTokens) {
   const definitions = new Map();
   const references = [];
+  const reported = new Set();
+  function fail(report, unknown) {
+    if (reported.has(report)) return;
+    reported.add(report);
+    report(unknown);
+  }
+  function readTokens(property, value, report) {
+    for (const name of tokenNames(value))
+      references.push({ property, name, report });
+  }
   return {
     inspect(property, value, report) {
       if (property.startsWith('--')) {
@@ -82,27 +92,27 @@ export function createVisualTracker() {
         declarations.push({ value, report });
         definitions.set(property, declarations);
       } else if (visualProperty(property)) {
-        if (hardcodedVisual(property, value)) report();
-        for (const name of tokenNames(value)) references.push([property, name]);
+        if (hardcodedVisual(property, value)) fail(report);
+        readTokens(property, value, report);
       }
     },
     finish() {
       const seen = new Set();
-      const reported = new Set();
-      for (const [property, name] of references) {
+      for (const { property, name, report } of references) {
+        if (
+          knownTokens &&
+          allowedToken.test(name) &&
+          !knownTokens.has(name) &&
+          !definitions.has(name)
+        )
+          fail(report, name);
         const key = property + ':' + name;
         if (seen.has(key)) continue;
         seen.add(key);
         for (const definition of definitions.get(name) ?? []) {
-          if (
-            !reported.has(definition) &&
-            hardcodedVisual(property, definition.value)
-          ) {
-            reported.add(definition);
-            definition.report();
-          }
-          for (const alias of tokenNames(definition.value))
-            references.push([property, alias]);
+          if (hardcodedVisual(property, definition.value))
+            fail(definition.report);
+          readTokens(property, definition.value, definition.report);
         }
       }
     },
@@ -198,12 +208,12 @@ export function scanCss(css, report = () => {}, tracker) {
     }
     if (node.type === 'css-decl') {
       const value = node.value?.text?.trim() ?? '';
-      visuals.inspect(node.prop, value, () =>
+      visuals.inspect(node.prop, value, (unknown) =>
         report(
           'visual-token',
           [...scope, node.prop, value],
           node.source.start.line,
-          `${node.prop}: ${value}`,
+          `${node.prop}: ${value}${unknown ? ` uses undefined token ${unknown}` : ''}`,
         ),
       );
       if (node.prop === 'composes' || node.prop === 'compose-with') {

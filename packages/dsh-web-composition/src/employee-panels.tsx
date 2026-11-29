@@ -17,6 +17,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-sidebar-right/client';
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client';
 import type {} from '@deepseek-ai/dsh-client-ui-chat/client';
 import type {} from '@deepseek-ai/dsh-client-ui-deliverables/client';
+import type {} from '@deepseek-ai/dsh-client-locale/client';
 import type {} from '@deepseek-ai/dsh-api-remotes/client';
 import type {} from '@deepseek-ai/dsh-api-session-controller/client';
 import { parseFileAddress } from '@deepseek-ai/dsh-util-workspace-path';
@@ -555,6 +556,10 @@ function NativeDeliveryVersionAction({
 }) {
   const snapshot = useOwner(binding, sessionId);
   const coords = presentedCoordinates(actionUrl, sessionId);
+  const label = useSyncExternalStore(
+    (listener) => ctx.locale.subscribe(listener),
+    () => ctx.locale.resolveText({ zh: '查看详情', en: 'View details' }),
+  );
   if (!coords || !snapshot?.files.dataClient) return null;
   return (
     <Button
@@ -578,7 +583,7 @@ function NativeDeliveryVersionAction({
         );
       }}
     >
-      查看此版本详情
+      {label}
     </Button>
   );
 }
@@ -840,7 +845,7 @@ export function apply(ctx: Context) {
     (scope) => {
       const binding = scope.allriceEmployeePanels;
       scope.inject(
-        ['uiConversation', 'sessions', 'remote', 'remote.session'],
+        ['uiConversation', 'sessions', 'remote', 'remote.session', 'locale'],
         (deliveryScope) => {
           deliveryScope.effect(() =>
             deliveryScope.sidebarRightTabs.register({

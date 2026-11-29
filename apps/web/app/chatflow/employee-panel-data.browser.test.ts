@@ -811,6 +811,8 @@ suite(
           await cancel.click();
           expect(await cancel.count()).toBe(0);
           expect(await quoteSearchResult.isEnabled()).toBe(true);
+          expect(await layout()).toEqual(searchIdle);
+          expect(await excerptWidth()).toBe(idleExcerptWidth);
           expect(
             (await evidence(page)).calls
               .filter(({ method }) => method === 'selectMaterial')
@@ -818,6 +820,21 @@ suite(
           ).toBe(true);
           expect((await evidence(page)).used).toHaveLength(usedCount);
 
+          await quoteSearchResult.click();
+          await cancel.waitFor();
+          expect(await layout()).toEqual(searchIdle);
+          await page.evaluate(() =>
+            window.__panelDataFixture.finishReferencePreparation(),
+          );
+          await cancel.waitFor({ state: 'detached' });
+          expect(await layout()).toEqual(searchIdle);
+          expect(await excerptWidth()).toBe(idleExcerptWidth);
+          expect((await evidence(page)).used).toHaveLength(++usedCount);
+          await screenshot('materials-search-complete');
+
+          await page.evaluate(() =>
+            window.__panelDataFixture.holdReferencePreparation(),
+          );
           await search.clear();
           await row
             .getByRole('button', { name: firstFile, exact: true })

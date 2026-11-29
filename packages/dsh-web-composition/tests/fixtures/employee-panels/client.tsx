@@ -9,6 +9,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-input-trigger/client';
 import type {} from '@deepseek-ai/dsh-client-ui-workspace/client';
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar-right/client';
 import type {} from '@deepseek-ai/dsh-client-ui-theme/client';
+import type {} from '@deepseek-ai/dsh-client-locale/client';
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client';
 import type {
   EmployeePanelsBinding,
@@ -45,6 +46,7 @@ export function createFixture(require: (name: string) => unknown) {
       'slots',
       'layout',
       'theme',
+      'locale',
       'sessions',
       'workspaces',
       'uiWorkspace',
@@ -274,6 +276,7 @@ function installSyntheticPanelsOwner(ctx: Context, product: Product) {
       nativeInputReady: bindings.has(ctx.sidebarRight.mounted.getSnapshot()!),
       expanded: ctx.sidebarRight.isExpanded(),
       activeKind: ctx.sidebarRight.active()?.kind ?? null,
+      activeContent: ctx.sidebarRight.active()?.contentId ?? null,
       ownerBound: !!ownerBinding && !ownerBinding.signal.aborted,
       scopeKey: ctx.sidebarRight.mounted.getSnapshot()
         ? (port.getSnapshot(ctx.sidebarRight.mounted.getSnapshot()!)
@@ -324,6 +327,8 @@ function installSyntheticPanelsOwner(ctx: Context, product: Product) {
       ctx.conversation.input.for(binding.ctx).setDraft('');
     },
     setTheme: (theme: 'light' | 'dark') => ctx.theme.setTheme(theme),
+    setLocale: (locale: 'zh-x-allrice' | 'en-x-allrice') =>
+      ctx.locale.setLocale(locale),
     renameSession: (title: string) => {
       const id = ctx.sidebarRight.mounted.getSnapshot();
       const binding = id && bindings.get(id);

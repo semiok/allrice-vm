@@ -174,6 +174,30 @@ describe('DSH UI gate', () => {
     ]);
   });
 
+  it('uses the final static object property and preserves viable conditional alternatives', () => {
+    expect(
+      audit(`
+      import styles from './view.module.css';
+      import { Button } from '@deepseek-ai/dsh-client-ui-primitives';
+      const defaults = { Submit: 'button' as const, classes: styles };
+      const kit = { ...defaults, Submit: Button, classes: { nameInput: '' } };
+      const order = { Submit: 'button' as const, ...{Submit: Button} };
+      const replaced = { ...{ style: {color: 'red'} }, style: { color: 'var(--ar-text)' } };
+      const view = <><kit.Submit className={kit.classes.nameInput} /><order.Submit {...replaced}/></>;
+    `),
+    ).toEqual([]);
+    expect(
+      audit(`
+      const extra = enabled ? { Submit: 'input' as const } : {};
+      const kit = { Submit: 'button' as const, ...extra };
+      const view = <kit.Submit />;
+    `).map(({ detail }) => detail),
+    ).toEqual([
+      '<button> needs a DSH primitive or a reviewed styled exception',
+      '<input> needs a DSH primitive or a reviewed styled exception',
+    ]);
+  });
+
   it('rejects a raw value passed through custom token chains across files and JSX', () => {
     const tracker = createVisualTracker();
     const diagnostics: string[] = [];
@@ -214,6 +238,27 @@ describe('DSH UI gate', () => {
     expect(diagnostics.sort()).toEqual([
       '--ar-TestType: 16px Arial',
       '--ar-row-ink: #a00',
+    ]);
+  });
+
+  it('rejects misspelled theme tokens directly or behind an authored alias', () => {
+    const tracker = createVisualTracker(new Set(['--dsw-alias-bg-layer-1']));
+    const diagnostics: string[] = [];
+    scanCss(
+      `
+      :root { --ar-good: var(--dsw-alias-bg-layer-1); --ar-bad: var(--dsw-alias-bg-l1); }
+      .good { background: var(--ar-good); }
+      .typo { background: var(--dsw-alias-bg-l1); }
+      .alias { background: var(--ar-bad); }
+      `,
+      (_rule: string, _identity: unknown, _line: number, detail: string) =>
+        diagnostics.push(detail),
+      tracker,
+    );
+    tracker.finish();
+    expect(diagnostics).toEqual([
+      'background: var(--dsw-alias-bg-l1) uses undefined token --dsw-alias-bg-l1',
+      '--ar-bad: var(--dsw-alias-bg-l1) uses undefined token --dsw-alias-bg-l1',
     ]);
   });
 
@@ -299,6 +344,20 @@ describe('DSH UI gate', () => {
     ).not.toEqual(
       audit('function A() { return <main><button>OK</button></main> }')[0]
         ?.identity,
+    );
+  });
+
+  it('requires an existing exception to stay in its branch and on its JSX consumer', () => {
+    const branch = (expression: string) =>
+      audit(`const View = () => <main>{${expression}}</main>`)[0]?.identity;
+    const original = branch('ready ? <button>OK</button> : null');
+    expect(branch('ready ? null : <button>OK</button>')).not.toEqual(original);
+    expect(branch('ready ?\n<button>OK</button>\n: null')).toEqual(original);
+    const foreground = (markup: string) =>
+      audit(`const style = { color: '#123456' }; const view = ${markup}`)[0]
+        ?.identity;
+    expect(foreground('<main><aside style={style}/></main>')).not.toEqual(
+      foreground('<main><section style={style}/></main>'),
     );
   });
 });

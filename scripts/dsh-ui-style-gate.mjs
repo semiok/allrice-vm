@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { createRequire } from 'node:module';
 import { scanControls } from './dsh-ui-gate/controls.mjs';
 import { createVisualTracker, scanCss } from './dsh-ui-gate/css.mjs';
 import {
@@ -16,12 +17,32 @@ import {
 
 const baselinePath = 'scripts/dsh-ui-gate/baseline.json';
 const repository = fileURLToPath(new URL('../', import.meta.url));
+const resolveNative = createRequire(
+  join(repository, 'packages/dsh-web-composition/package.json'),
+).resolve;
+
+function nativeVisualTokens() {
+  const tokens = new Set();
+  for (const entry of [
+    '@deepseek-ai/dsh-client-ui-theme/client',
+    '@deepseek-ai/dsh-client-ui-primitives',
+  ]) {
+    const source = readFileSync(resolveNative(entry), 'utf8');
+    for (const match of source.matchAll(/(--[\w-]+)["']?\s*:/g))
+      tokens.add(match[1]);
+    for (const match of source.matchAll(
+      /\.setProperty\(\s*["'](--[\w-]+)["']/g,
+    ))
+      tokens.add(match[1]);
+  }
+  return tokens;
+}
 
 export function inspectUi(root) {
   const issues = [];
   const visited = new Set();
   const css = new Map();
-  const tracker = createVisualTracker();
+  const tracker = createVisualTracker(nativeVisualTokens());
   const resolveLocal = createResolver(root);
   const ownSource = ownedSource(root);
   function reportFor(file) {
