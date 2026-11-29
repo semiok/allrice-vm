@@ -127,7 +127,7 @@ export function createProductionEgressAuthority(input: {
           employeeInstanceId: endpoint.employeeInstanceId,
           threadId: call.allriceThreadRef,
         };
-        if (!call.native.scheduledMessageIds) {
+        if (!call.native.scheduledOnly) {
           const pin = await getDEntryNativeRootPin(context, selection);
           active.throwIfAborted();
           if (
@@ -147,7 +147,7 @@ export function createProductionEgressAuthority(input: {
         // Both paths must still prove the actual attempt and configured route.
         await input.modelAuthority.assertCall(call, active);
         active.throwIfAborted();
-        if (!call.native.scheduledMessageIds) {
+        if (!call.native.scheduledOnly) {
           await requireCurrentWorkspaceWriteAuthority(
             context,
             selection.workspaceId,

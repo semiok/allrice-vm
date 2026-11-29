@@ -382,7 +382,8 @@ export function readPromptOrigins(
       continue;
     }
     if (!nativeOriginInput(event.data.source)) {
-      unclassified = true;
+      const kind = event.data.source?.kind;
+      unclassified ||= kind !== 'runtime-context' && kind !== 'time-context';
       continue;
     }
     if (isNativeRpcPrompt(event.data.source)) {
@@ -399,7 +400,7 @@ export function readPromptOrigins(
       collectPrompt(prompts, occurrence);
     }
   }
-  if (scheduled.length && (prompts.size || delegated || unclassified))
+  if (scheduled.length && (inherited.size || delegated || unclassified))
     return null;
   return {
     turn,
@@ -454,10 +455,11 @@ async function observePromptOrigins(
         nativePromptOccurrence(live, event.data, sourceTurn),
     );
     return origin &&
-      ((origin.prompts.length > 0 && origin.prompts.length <= 64) ||
-        (origin.scheduled?.length &&
-          isNativeOrdinaryRoot(header) &&
-          root.id === id))
+      (origin.scheduled
+        ? isNativeOrdinaryRoot(header) &&
+          root.id === id &&
+          origin.prompts.length <= 64
+        : origin.prompts.length > 0 && origin.prompts.length <= 64)
       ? {
           ...origin,
           rootSessionId: root.id,

@@ -1212,6 +1212,55 @@ export async function openNativeWebOwner(input: {
           return parsed;
         });
       },
+      readScheduleDelivery(
+        sessionId: string,
+        id: string,
+        messageId: string,
+        assertCurrent: (signal: AbortSignal) => Promise<void>,
+        caller: AbortSignal,
+      ) {
+        const method = SCHEDULE_REMOTE.methods['schedule/history'];
+        const current = AbortSignal.any([
+          caller,
+          AbortSignal.timeout(input.launch.auth.timeoutMs),
+        ]);
+        return readCurrent(current, assertCurrent, async (active) => {
+          const seen = new Set<string>();
+          let before: string | undefined;
+          do {
+            active.throwIfAborted();
+            const args = method
+              .input({ strict: true })
+              .create()
+              .parse({
+                request: {
+                  sessionId,
+                  id,
+                  limit: 16,
+                  ...(before && { before }),
+                },
+              });
+            const result = await readUnaryReply(
+              'schedule/history',
+              args,
+              active,
+            );
+            const value = replyValue(result);
+            const page = method.result.create().parse(value);
+            if (page.id !== id || !isDeepStrictEqual(value, page))
+              throw new PersonVmError('PROVIDER_FAILED');
+            if (!('records' in page)) return;
+            const receipt = page.records.find(
+              (row) => row.messageId === messageId,
+            );
+            if (receipt) return receipt;
+            before = page.nextBefore;
+            if (before && seen.has(before))
+              throw new PersonVmError('PROVIDER_FAILED');
+            if (before) seen.add(before);
+          } while (before);
+        });
+      },
       /** The existing native index supplies the running Host's own graph.
        * The release publisher independently verifies its complete code graph and
        * new document bytes. The native index is never forwarded or executed. */
@@ -1472,8 +1521,7 @@ export async function openNativeWebOwner(input: {
               (scheduled.data
                 ? kind !== 'assistant' ||
                   address.kind !== 'session' ||
-                  value.delegated ||
-                  prompts.data.length !== 0
+                  value.delegated
                 : !prompts.data.length) ||
               !inherited.success ||
               (value.delegated &&
@@ -1488,6 +1536,7 @@ export async function openNativeWebOwner(input: {
             const references = new Set(inherited.data);
             if (
               references.size !== inherited.data.length ||
+              (scheduled.data && inherited.data.length !== 0) ||
               inherited.data.some((index) => index >= prompts.data.length) ||
               prompts.data.some((prompt, index) => {
                 if (references.has(index))

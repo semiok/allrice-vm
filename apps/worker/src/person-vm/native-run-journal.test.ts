@@ -147,7 +147,9 @@ it('replays the committed DSH Web journal through the rc.2 read handle', async (
       expect(findDEntryNativeRunTerminal(selection, journal)).toEqual(end);
       const scheduleId = randomUUID();
       const scheduledEvents = durableEvents.map((event) =>
-        event.type === 'user/message' && event.seq <= selection.cursor
+        event.type === 'user/message' &&
+        event.seq <= selection.cursor &&
+        event.data.source?.kind === 'user'
           ? {
               ...event,
               data: {

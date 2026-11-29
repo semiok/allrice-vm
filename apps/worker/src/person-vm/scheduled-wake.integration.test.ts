@@ -388,8 +388,8 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
       const sessionId = SessionId('scheduled-native-root');
       await db.begin(async (tx) => {
         await tx`insert into allrice_chat_sessions
-          (id,organization_id,workspace_id,owner_id,title,employee_instance_id,execution_generation)
-          values (${threadId},${f.binding.organizationId},${workspaceId},${f.binding.personId},'Scheduled reminder',${employeeInstanceId},'4.0')`;
+          (id,organization_id,workspace_id,owner_id,title,employee_instance_id,employee_version_id,execution_generation)
+          values (${threadId},${f.binding.organizationId},${workspaceId},${f.binding.personId},'Scheduled reminder',${employeeInstanceId},${employeeVersionId},'4.0')`;
         await tx`update allrice_chat_sessions set d_entry_native_root_claim=${tx.json(original)} where id=${threadId}`;
         await tx`update allrice_chat_sessions set d_entry_native_root=${tx.json({ ...original, nativeSessionId: sessionId })} where id=${threadId}`;
       });
@@ -429,6 +429,7 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
       const native = await nativeProviderFixture(upstream.url);
       const route = native.route;
       const transport = createOwnedModelTransport('scheduled-model-fixture');
+      let revokeBeforeDispatch: (() => Promise<void>) | undefined;
       const gateway = createModelGateway({
         ownerId: randomUUID(),
         authority: model.authority,
@@ -437,6 +438,9 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
         provider: {
           ...native.provider,
           fetchOwned: transport.fetchOwned,
+          async assertDispatchCurrent() {
+            await revokeBeforeDispatch?.();
+          },
         },
       });
       const occurrenceAt = new Date(Date.now() - 1000).toISOString();
@@ -505,6 +509,7 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
           await verify(caller);
           return catalog;
         },
+        readScheduleDelivery: async () => undefined,
       };
       const endpoint = {
         workspaceId,
@@ -633,20 +638,24 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
           errors: [],
         });
         const { reference } = await response.json();
-        const stream = await fetch(url + '/v1/stream', {
-          method: 'POST',
-          headers: {
-            'content-type': 'application/json',
-            'x-allrice-model-contract': String(MODEL_GATEWAY_CONTRACT_VERSION),
-            'x-allrice-model-call-reference': reference,
-            'x-allrice-model-call-recipient': recipient,
-          },
-          body: JSON.stringify({
-            messages: [
-              { role: 'user', content: [{ type: 'text', text: 'Fixture' }] },
-            ],
-          }),
-        });
+        const dispatch = (ref: string) =>
+          fetch(url + '/v1/stream', {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              'x-allrice-model-contract': String(
+                MODEL_GATEWAY_CONTRACT_VERSION,
+              ),
+              'x-allrice-model-call-reference': ref,
+              'x-allrice-model-call-recipient': recipient,
+            },
+            body: JSON.stringify({
+              messages: [
+                { role: 'user', content: [{ type: 'text', text: 'Fixture' }] },
+              ],
+            }),
+          });
+        const stream = await dispatch(reference);
         expect(await stream.text()).toContain('"kind":"stop"');
         expect(upstream.requests).toHaveLength(1);
         const usage = () => db`select attempt.receipt->>'outcome' as outcome,
@@ -656,7 +665,7 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
           call.binding->'native'->'scheduledMessageIds' as scheduled,
           call.binding->'vm'->>'leaseEpoch' as epoch
           from allrice_model_gateway_attempts attempt join allrice_model_gateway_calls call on call.id=attempt.call_id
-          where call.person_id=${binding.personId}`;
+          where call.person_id=${binding.personId} order by attempt.intent_at`;
         const metered = await usage();
         expect(metered).toEqual([
           {
@@ -668,6 +677,34 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
             epoch: String(binding.leaseEpoch),
           },
         ]);
+        const replay = await dispatch(reference);
+        expect(replay.status).toBe(403);
+        await replay.body?.cancel();
+
+        attemptId = randomUUID();
+        turn++;
+        const pending = await issue();
+        expect(pending.status).toBe(200);
+        const { reference: pendingReference } = await pending.json();
+        revokeBeforeDispatch = async () => {
+          if (retained) catalog = [];
+          else
+            await db`update allrice_memberships set active=false where user_id=${binding.personId}`;
+        };
+        const late = await dispatch(pendingReference);
+        expect(await late.text()).not.toContain('"kind":"stop"');
+        expect(upstream.requests).toHaveLength(1);
+        const afterRevoke = await usage();
+        expect(afterRevoke).toEqual([
+          ...metered,
+          expect.objectContaining({
+            outcome: 'failed',
+            dispatch_observed: false,
+          }),
+        ]);
+        revokeBeforeDispatch = undefined;
+        if (!retained)
+          await db`update allrice_memberships set active=true where user_id=${binding.personId}`;
         for (const denial of [
           'forged',
           'inactive',
@@ -698,7 +735,7 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
           await rejected.body?.cancel();
         }
         expect(upstream.requests).toHaveLength(1);
-        expect(await usage()).toEqual(metered);
+        expect(await usage()).toEqual(afterRevoke);
       } finally {
         release.abort();
         await closeServer(server);

@@ -568,6 +568,15 @@ it.skipIf(!cli).each([
         },
       ]);
       expect(
+        await owner.readScheduleDelivery(
+          sessionId,
+          task.id,
+          messages[0]!.messageId,
+          async (active) => active.throwIfAborted(),
+          signal,
+        ),
+      ).toMatchObject({ messageId: messages[0]!.messageId });
+      expect(
         await invoke('schedule/delete', { request: selector }),
       ).toMatchObject({ deleted: true });
       await expect(

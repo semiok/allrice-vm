@@ -50,7 +50,6 @@ it('requires a matching delivery from every active native schedule and binds its
     rows.slice(1),
     [{ ...rows[0]!, status: 'inactive' as const }, rows[1]!],
     [{ ...rows[0]!, sessionId: SessionId('other-root') }, rows[1]!],
-    [{ ...rows[0]!, prompt: 'changed instruction' }, rows[1]!],
   ])
     expect(() => checkScheduledDelivery(catalog, sessionId, [proof])).toThrow(
       'AUTHORIZATION_DENIED',
@@ -60,11 +59,18 @@ it('requires a matching delivery from every active native schedule and binds its
       { ...proof, messageId: 'forged-message' },
     ]),
   ).toBe(false);
-  expect(() =>
+  expect(
+    checkScheduledDelivery(
+      [{ ...rows[0]!, prompt: 'changed instruction' }, rows[1]!],
+      sessionId,
+      [proof],
+    ),
+  ).toBe(false);
+  expect(
     checkScheduledDelivery(rows, sessionId, [
       { ...proof, scheduleIds: [rows[0]!.id] },
     ]),
-  ).toThrow('AUTHORIZATION_DENIED');
+  ).toBe(false);
 });
 
 it('waits for the real delivery commit while issuing and denies superseded receipts at dispatch', async () => {
@@ -76,5 +82,33 @@ it('waits for the real delivery commit while issuing and denies superseded recei
   read.mockResolvedValue(pending);
   await expect(
     assertScheduledDelivery(read, sessionId, [proof], signal, false),
+  ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+});
+
+it('verifies an older adopted message against its retained delivery, with a fresh active catalog', async () => {
+  const next = rows.map((row) => ({
+    ...row,
+    prompt: 'Next occurrence changed prompt',
+    lastDelivery: { ...row.lastDelivery, messageId: MessageId('newer') },
+  }));
+  const history = vi.fn(async (id: string) => {
+    const original = rows.find((row) => row.id === id)!;
+    return { ...original.lastDelivery, prompt: original.prompt };
+  });
+  const read = vi.fn().mockResolvedValue(next);
+  const signal = AbortSignal.timeout(1000);
+  await assertScheduledDelivery(
+    read,
+    sessionId,
+    [proof],
+    signal,
+    false,
+    history,
+  );
+  expect(history).toHaveBeenCalledTimes(2);
+  expect(read).toHaveBeenCalledTimes(2);
+  read.mockResolvedValueOnce(next).mockResolvedValue([]);
+  await expect(
+    assertScheduledDelivery(read, sessionId, [proof], signal, false, history),
   ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
 });

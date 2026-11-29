@@ -51,7 +51,7 @@ import type {
 } from '../native-web/owner.js';
 import type { AssignedNativeWebCatalog } from '../native-web/composition.js';
 import {
-  assertScheduledDelivery,
+  assertOwnerSchedule,
   scheduledRunId,
 } from './production-scheduled-model.js';
 import {
@@ -500,6 +500,7 @@ export function createProductionNativeModelExecution(
           memoryAuthor?: PromptOwner;
           delegated: boolean;
           prompts: readonly NativePromptOccurrence[];
+          scheduled?: readonly NativeScheduledMessage[];
           inheritedPromptIndexes: readonly number[];
         }
       >();
@@ -1356,12 +1357,12 @@ export function createProductionNativeModelExecution(
           JSON.stringify(attempt.scheduled) !== JSON.stringify(messages)
         )
           return reject();
-        await assertScheduledDelivery(
-          () => profile.owner.readScheduleCatalog(verify, active),
+        await assertOwnerSchedule(
+          profile.owner,
+          verify,
           sessionId,
           messages,
           active,
-          false,
         );
         return {
           profile,
@@ -1471,6 +1472,7 @@ export function createProductionNativeModelExecution(
         );
         if (
           !attempt?.scheduled ||
+          attempt.prompts.length !== 0 ||
           attempt.sourceTurn === null ||
           attempt.rootSessionId !== wanted.sessionId ||
           !attempt.recipient ||
@@ -1481,14 +1483,17 @@ export function createProductionNativeModelExecution(
         )
           return reject();
         const messages = attempt.scheduled;
-        await assertScheduledDelivery(
-          () => profile.owner.readScheduleCatalog(verify, current),
+        await assertOwnerSchedule(
+          profile.owner,
+          verify,
           wanted.sessionId,
           messages,
           current,
           true,
         );
-        const messageIds = messages.map(({ messageId }) => messageId);
+        const messageIds = Object.freeze(
+          messages.map(({ messageId }) => messageId),
+        );
         const runId = scheduledRunId([
           binding.vmId,
           binding.instanceId,
@@ -1514,12 +1519,12 @@ export function createProductionNativeModelExecution(
           scheduled: { profile, messages, readPin },
           async assertObserved(signal) {
             const guard = AbortSignal.any([signal, profile.revoked]);
-            await assertScheduledDelivery(
-              () => profile.owner.readScheduleCatalog(verify, guard),
+            await assertOwnerSchedule(
+              profile.owner,
+              verify,
               wanted.sessionId,
               messages,
               guard,
-              false,
             );
           },
           assertObservedNow: () => profile.revoked.throwIfAborted(),
@@ -1540,6 +1545,7 @@ export function createProductionNativeModelExecution(
           attemptTurn: attempt.turn,
           attemptCursor: attempt.cursor,
           scheduledMessageIds: messageIds,
+          scheduledOnly: true as const,
         };
         const selectedRoute =
           input.scoped?.select(binding, native) ?? input.route;
@@ -1553,6 +1559,7 @@ export function createProductionNativeModelExecution(
           coalesced: [],
           delegated: false,
           prompts: [],
+          scheduled: messages,
           inheritedPromptIndexes: [],
           call: {
             context: structuredClone(context),
@@ -1661,7 +1668,7 @@ export function createProductionNativeModelExecution(
             attempt.rootSessionId !== call.native.rootSessionId ||
             attempt.delegated !== owned.delegated ||
             JSON.stringify(attempt.scheduled) !==
-              JSON.stringify(owned.scope.scheduled?.messages) ||
+              JSON.stringify(owned.scheduled) ||
             JSON.stringify(attempt.prompts) !== JSON.stringify(owned.prompts) ||
             JSON.stringify(attempt.inheritedPromptIndexes) !==
               JSON.stringify(owned.inheritedPromptIndexes) ||
@@ -1673,6 +1680,14 @@ export function createProductionNativeModelExecution(
             profile.owner.modelAdapterId !== call.native.profile
           )
             return reject();
+          if (owned.scheduled && !owned.scope.scheduled)
+            await assertOwnerSchedule(
+              profile.owner,
+              (current) => owned.scope.assertCurrent(current),
+              call.native.sessionId,
+              owned.scheduled,
+              active,
+            );
           await assertCallRoute(call, active);
           return { owner: profile.owner, attempt };
         });
@@ -1844,6 +1859,7 @@ export function createProductionNativeModelExecution(
                   coalesced: readonly PromptOwner[];
                   delegated: boolean;
                   prompts: readonly NativePromptOccurrence[];
+                  scheduled?: readonly NativeScheduledMessage[];
                   inheritedPromptIndexes: readonly number[];
                   recoveredOriginalRequestId?: string;
                 }
@@ -1920,7 +1936,7 @@ export function createProductionNativeModelExecution(
                 )
               )
                 continue;
-              if (attempt.scheduled) continue;
+              if (attempt.scheduled && !attempt.prompts.length) continue;
               let proven = await findPromptContributors(
                 wanted.adapterId,
                 probe.root,
@@ -2014,6 +2030,15 @@ export function createProductionNativeModelExecution(
                   ),
                 ),
               );
+              if (attempt.scheduled)
+                await assertOwnerSchedule(
+                  profile.owner,
+                  (current) => scope.assertCurrent(current),
+                  resource.nativeSessionId,
+                  attempt.scheduled,
+                  active,
+                  true,
+                );
               let scopeExecutions = executions.get(scope);
               if (!scopeExecutions) {
                 scopeExecutions = new Map();
@@ -2039,6 +2064,11 @@ export function createProductionNativeModelExecution(
                 attemptId: attempt.id,
                 attemptTurn: attempt.turn,
                 attemptCursor: attempt.cursor,
+                ...(attempt.scheduled && {
+                  scheduledMessageIds: Object.freeze(
+                    attempt.scheduled.map(({ messageId }) => messageId),
+                  ),
+                }),
               };
               const selectedRoute =
                 input.scoped?.select(binding, native) ?? input.route;
@@ -2051,6 +2081,7 @@ export function createProductionNativeModelExecution(
                 observation: attempt.observation ?? null,
                 coalesced,
                 prompts: attempt.prompts,
+                scheduled: attempt.scheduled,
                 delegated: attempt.delegated,
                 inheritedPromptIndexes: attempt.inheritedPromptIndexes,
                 recoveredOriginalRequestId,
@@ -2083,6 +2114,7 @@ export function createProductionNativeModelExecution(
               observation,
               coalesced,
               prompts,
+              scheduled,
               delegated,
               inheritedPromptIndexes,
               recoveredOriginalRequestId,
@@ -2117,6 +2149,7 @@ export function createProductionNativeModelExecution(
               route,
               delegated,
               prompts,
+              scheduled,
               inheritedPromptIndexes,
             };
             calls.set(callId, entry);

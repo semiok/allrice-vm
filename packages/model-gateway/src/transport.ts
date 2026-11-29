@@ -390,6 +390,9 @@ export function createMeteredTransport(options: {
         };
         const authority =
           await options.provider.assertDispatchCurrent?.(requestSignal);
+        const scheduled =
+          classification.kind === 'model' &&
+          options.binding.native.scheduledMessageIds !== undefined;
         const send = (init: RequestInit) =>
           // Disable redirects and hidden 421 replay. Each later SDK fetch
           // gets its own durable attempt.
@@ -449,6 +452,7 @@ export function createMeteredTransport(options: {
               requestSignal,
               authority,
               async () => {
+                if (scheduled) await options.assertCurrent(requestSignal);
                 requestSignal.throwIfAborted();
                 authority?.assertCurrent();
                 if (authorized)
@@ -482,6 +486,7 @@ export function createMeteredTransport(options: {
           }
           response = await sending;
         } else {
+          if (scheduled) await options.assertCurrent(requestSignal);
           requestSignal.throwIfAborted();
           authority?.assertCurrent();
           dispatched = true;

@@ -4,9 +4,13 @@ import {
   isRecurringScheduleRecord,
   renderRecurringReminderBatchFraming,
   type ScheduleCatalogEntry,
+  type ScheduleDeliveryRecord,
 } from '@deepseek-ai/dsh-schedule';
 import { ModelGatewayError } from '@allrice/model-gateway';
-import type { NativeScheduledMessage } from '../native-web/owner.js';
+import type {
+  NativeScheduledMessage,
+  NativeWebOwner,
+} from '../native-web/owner.js';
 
 function deny(): never {
   throw new ModelGatewayError('AUTHORIZATION_DENIED');
@@ -19,6 +23,7 @@ export function checkScheduledDelivery(
   catalog: readonly ScheduleCatalogEntry[],
   sessionId: string,
   messages: readonly NativeScheduledMessage[],
+  history = new Map<string, ScheduleDeliveryRecord>(),
 ) {
   const tasks = new Map(catalog.map((entry) => [String(entry.id), entry]));
   if (tasks.size !== catalog.length || messages.length === 0) return deny();
@@ -36,17 +41,29 @@ export function checkScheduledDelivery(
         !isRecurringScheduleRecord(record)
       )
         return deny();
-      if (record.lastDelivery?.messageId !== message.messageId) {
+      const saved = history.get(JSON.stringify([id, message.messageId]));
+      const occurrenceAt =
+        saved?.scheduledAt ??
+        (record.lastDelivery?.messageId === message.messageId
+          ? record.lastDelivery.scheduledAt
+          : undefined);
+      if (!occurrenceAt) {
         pending = true;
         continue;
       }
-      reminders.push({ record, occurrenceAt: record.lastDelivery.scheduledAt });
+      reminders.push({
+        record:
+          saved?.prompt === undefined
+            ? record
+            : { ...record, prompt: saved.prompt },
+        occurrenceAt,
+      });
     }
     if (reminders.length !== message.scheduleIds.length) continue;
     const digest = createHash('sha256')
       .update(renderRecurringReminderBatchFraming(reminders))
       .digest('hex');
-    if (digest !== message.digest) return deny();
+    if (digest !== message.digest) pending = true;
   }
   return !pending;
 }
@@ -57,6 +74,10 @@ export async function assertScheduledDelivery(
   messages: readonly NativeScheduledMessage[],
   signal: AbortSignal,
   issuing: boolean,
+  readHistory?: (
+    id: string,
+    messageId: string,
+  ) => Promise<ScheduleDeliveryRecord | undefined>,
 ) {
   // Native followup adopts the message before the scheduler persists its
   // receipt. Bound just this readback wait, never replay the native message.
@@ -66,8 +87,43 @@ export async function assertScheduledDelivery(
     const catalog = await read();
     signal.throwIfAborted();
     if (checkScheduledDelivery(catalog, sessionId, messages)) return;
+    if (readHistory) {
+      const history = new Map<string, ScheduleDeliveryRecord>();
+      for (const { messageId, scheduleIds } of messages)
+        for (const id of scheduleIds) {
+          const record = await readHistory(id, messageId);
+          signal.throwIfAborted();
+          if (record?.messageId === messageId)
+            history.set(JSON.stringify([id, messageId]), record);
+        }
+      if (history.size) {
+        const current = await read();
+        signal.throwIfAborted();
+        if (checkScheduledDelivery(current, sessionId, messages, history))
+          return;
+      }
+    }
   }
   return deny();
+}
+
+export function assertOwnerSchedule(
+  owner: Pick<NativeWebOwner, 'readScheduleCatalog' | 'readScheduleDelivery'>,
+  verify: (active: AbortSignal) => Promise<void>,
+  sessionId: string,
+  messages: readonly NativeScheduledMessage[],
+  signal: AbortSignal,
+  issuing = false,
+) {
+  return assertScheduledDelivery(
+    () => owner.readScheduleCatalog(verify, signal),
+    sessionId,
+    messages,
+    signal,
+    issuing,
+    (id, messageId) =>
+      owner.readScheduleDelivery(sessionId, id, messageId, verify, signal),
+  );
 }
 
 /** Stable correlation for all sequential model attempts in one exact turn. */

@@ -44,6 +44,7 @@ export type ModelCallBinding = ModelRouteKey &
       attemptCursor?: number;
       /** Host-attested native schedule message IDs for this root turn. */
       scheduledMessageIds?: readonly string[];
+      scheduledOnly?: true;
     }>;
     executionGeneration: string;
     gatewayRelease: string;

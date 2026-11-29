@@ -172,11 +172,9 @@ export function findDEntryNativeRunTerminal(
     }
     if (scheduled && event.type === 'user/message') {
       const message = record(event.data);
-      if (
-        record(message.source).kind !== 'schedule' ||
-        !scheduled.delete(message.id)
-      )
-        return null;
+      const kind = record(message.source).kind;
+      if (kind === 'runtime-context' || kind === 'time-context') continue;
+      if (kind !== 'schedule' || !scheduled.delete(message.id)) return null;
     } else if (!scheduled && !hasInput)
       hasInput = delegated
         ? isWakeMessage(event, sessionId)
