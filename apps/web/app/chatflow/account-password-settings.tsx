@@ -5,6 +5,7 @@ import {
   Button,
   DisclosureRow,
   IconShieldOutlineRegular,
+  Input,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import styles from './sidebar-settings.module.css';
 
@@ -21,7 +22,8 @@ type AccountPasswordScope = {
 
 export function AccountPasswordSettings({
   scope,
-}: { scope?: AccountPasswordScope } = {}) {
+  nativeSettings = false,
+}: { scope?: AccountPasswordScope; nativeSettings?: boolean } = {}) {
   const [open, setOpen] = useState(false);
   // Kept here so folding the section does not clear what was typed.
   const [values, setValues] = useState(empty);
@@ -74,8 +76,13 @@ export function AccountPasswordSettings({
       if (!scope?.signal.aborted) setPending(false);
     }
   }
+  const PasswordInput = nativeSettings ? Input : 'input';
   return (
-    <div className={styles.settingsFold}>
+    <div
+      className={
+        nativeSettings ? styles.nativePasswordRow : styles.settingsFold
+      }
+    >
       <DisclosureRow
         icon={<IconShieldOutlineRegular size={14} />}
         title="修改登录密码"
@@ -83,15 +90,28 @@ export function AccountPasswordSettings({
         expandable
         expandOnRowClick
         onToggle={() => setOpen((value) => !value)}
-        titleClassName={styles.settingsFoldTitle}
+        titleClassName={
+          nativeSettings ? styles.nativePasswordTitle : styles.settingsFoldTitle
+        }
       >
         {open && (
-          <div className={styles.settingsFoldBody}>
+          <div
+            className={
+              nativeSettings
+                ? styles.nativePasswordBody
+                : styles.settingsFoldBody
+            }
+          >
             <p>修改后，请在各设备上使用新密码重新登录。</p>
-            <form className={styles.passwordForm} onSubmit={submit}>
+            <form
+              className={
+                nativeSettings ? styles.nativePasswordForm : styles.passwordForm
+              }
+              onSubmit={submit}
+            >
               <label>
                 当前密码
-                <input
+                <PasswordInput
                   {...field('currentPassword')}
                   type="password"
                   autoComplete="current-password"
@@ -100,7 +120,7 @@ export function AccountPasswordSettings({
               </label>
               <label>
                 新密码
-                <input
+                <PasswordInput
                   {...field('newPassword')}
                   type="password"
                   autoComplete="new-password"
@@ -111,7 +131,7 @@ export function AccountPasswordSettings({
               </label>
               <label>
                 确认新密码
-                <input
+                <PasswordInput
                   {...field('confirmPassword')}
                   type="password"
                   autoComplete="new-password"

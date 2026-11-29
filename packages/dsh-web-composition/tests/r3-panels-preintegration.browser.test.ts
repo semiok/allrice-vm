@@ -343,7 +343,7 @@ suite('R3 preintegration through the installed workbench', () => {
   );
 
   it.each([1440, 390])(
-    'opens five real panes and keeps both native references at %ipx',
+    'opens four data panes and native settings, and keeps both references at %ipx',
     async (width) => {
       const mobile = width === 390;
       const context = await browser.newContext({
@@ -480,55 +480,6 @@ suite('R3 preintegration through the installed workbench', () => {
           .waitFor();
         await shot('capability');
 
-        if (mobile) await hideRight.click();
-        const settingsTrigger = page
-          .locator('#chat-sidebar')
-          .getByRole('button', { name: '设置', exact: true });
-        if (!(await settingsTrigger.isVisible()))
-          await page
-            .getByRole('button', { name: '打开侧边栏', exact: true })
-            .click();
-        await page
-          .locator('#chat-sidebar')
-          .getByRole('button', { name: '自动化任务', exact: true })
-          .click();
-        await page
-          .getByText('还没有自动化任务，在会话中创建的任务会显示在这里', {
-            exact: true,
-          })
-          .waitFor();
-        await shot('schedule');
-        if (!(await settingsTrigger.isVisible()))
-          await page
-            .getByRole('button', { name: '打开侧边栏', exact: true })
-            .click();
-        await settingsTrigger.click();
-        const settings = page.getByRole('region', {
-          name: '设置',
-          exact: true,
-        });
-        await settings.waitFor();
-        expect(await settings.getByRole('button').allTextContents()).toEqual([
-          'AllRice 账号',
-          '通用设置 ↗',
-        ]);
-        await shot('settings');
-        await settings
-          .getByRole('button', { name: 'AllRice 账号', exact: true })
-          .click();
-        await settings.getByText('修改登录密码', { exact: true }).waitFor();
-        await settings
-          .getByRole('button', { name: '退出登录', exact: true })
-          .waitFor();
-        await settings
-          .getByRole('button', { name: '通用设置 ↗', exact: true })
-          .click();
-        const native = page.locator('[data-shortcut-modal="settings"]');
-        await native
-          .getByRole('button', { name: '通用设置', exact: true })
-          .waitFor();
-        await page.keyboard.press('Escape');
-        await native.waitFor({ state: 'hidden' });
         await open('企业资料');
         await materials.getByText(material.fileName, { exact: true }).waitFor();
         if (mobile) await hideRight.click();
@@ -552,6 +503,58 @@ suite('R3 preintegration through the installed workbench', () => {
           ]),
         );
         await shot('references');
+        const settingsTrigger = page
+          .locator('#chat-sidebar')
+          .getByRole('button', { name: '设置', exact: true });
+        if (!(await settingsTrigger.isVisible()))
+          await page
+            .getByRole('button', { name: '打开侧边栏', exact: true })
+            .click();
+        const settings = page.getByRole('dialog', {
+          name: '设置',
+          exact: true,
+        });
+        await settingsTrigger.click();
+        await settings.waitFor();
+        await page.keyboard.press('Escape');
+        await settings.waitFor({ state: 'hidden' });
+        await page
+          .locator('#chat-sidebar')
+          .getByRole('button', { name: '自动化任务', exact: true })
+          .click();
+        await page
+          .getByText('还没有自动化任务，在会话中创建的任务会显示在这里', {
+            exact: true,
+          })
+          .waitFor();
+        await shot('schedule');
+        if (!(await settingsTrigger.isVisible()))
+          await page
+            .getByRole('button', { name: '打开侧边栏', exact: true })
+            .click();
+        await settingsTrigger.click();
+        await settings.waitFor();
+        expect(
+          await settings.locator('nav').getByRole('button').allTextContents(),
+        ).toEqual(['通用设置', '账号管理']);
+        expect(
+          await page.getByRole('tab', { name: '设置', exact: true }).count(),
+        ).toBe(0);
+        await shot('settings');
+        await settings
+          .getByRole('button', { name: '账号管理', exact: true })
+          .click();
+        await settings.getByText('修改登录密码', { exact: true }).waitFor();
+        await settings
+          .getByRole('button', { name: '退出登录', exact: true })
+          .waitFor();
+        await page.keyboard.press('Escape');
+        await settings.waitFor({ state: 'hidden' });
+        await page
+          .getByText('还没有自动化任务，在会话中创建的任务会显示在这里', {
+            exact: true,
+          })
+          .waitFor();
         expect(errors).toEqual([]);
       } catch (error) {
         await shot('first-failure');

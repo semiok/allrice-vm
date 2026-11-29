@@ -1,0 +1,179 @@
+import type { Context } from '@deepseek-ai/cordis';
+import { Button } from '@deepseek-ai/dsh-client-ui-primitives';
+import type { SettingsLauncherOwnerProps } from '@deepseek-ai/dsh-client-ui-settings/client';
+import { useLayoutEffect, useState, useSyncExternalStore } from 'react';
+import { AccountPasswordSettings } from '../../../apps/web/app/chatflow/account-password-settings';
+import { SidebarSettingsButton } from '../../../apps/web/app/chatflow/sidebar-settings-trigger';
+import styles from './employee-settings.module.css';
+
+async function goToLogin(signal: AbortSignal) {
+  const response = await fetch('/api/v1/auth/session', {
+    credentials: 'same-origin',
+    cache: 'no-store',
+    signal,
+  });
+  if (!signal.aborted && response.status === 401)
+    window.top?.location.replace('/chatflow/4.0');
+  else if (!signal.aborted && !response.ok) throw Error('Login check failed');
+}
+
+function AccountActions({
+  loginSessionId,
+  signal,
+}: {
+  loginSessionId: string;
+  signal: AbortSignal;
+}) {
+  const [pending, setPending] = useState(false);
+  const [failed, setFailed] = useState(false);
+  async function logout() {
+    if (pending || signal.aborted) return;
+    setPending(true);
+    setFailed(false);
+    try {
+      const response = await fetch('/api/v1/auth/logout', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'x-allrice-expected-session-id': loginSessionId },
+        signal,
+      });
+      if (signal.aborted) return;
+      if (!response.ok) throw Error('Logout failed');
+      await goToLogin(signal);
+    } catch {
+      if (signal.aborted) return;
+      setFailed(true);
+      setPending(false);
+    }
+  }
+  return (
+    <section aria-label="账号管理">
+      <AccountPasswordSettings
+        nativeSettings
+        scope={{
+          sessionId: loginSessionId,
+          signal,
+          onChanged: () => goToLogin(signal),
+        }}
+      />
+      <div className={styles.logoutRow}>
+        <Button
+          variant="outline"
+          size="sm"
+          disabled={pending}
+          onClick={() => void logout()}
+        >
+          {pending ? '正在退出…' : '退出登录'}
+        </Button>
+        {failed && <p role="alert">退出登录失败，请重试。</p>}
+      </div>
+    </section>
+  );
+}
+
+/** SettingsRoot owns the dialog, navigation and the native account glyph. */
+export function applyEmployeeWorkbenchSettings(ctx: Context) {
+  ctx.inject(
+    ['allriceEmployeeWorkbenchSettings', 'sidebarRight', 'layout'],
+    (scope) => {
+      const port = scope.allriceEmployeeWorkbenchSettings;
+      const lifetime = new AbortController();
+      const signal = AbortSignal.any([port.signal, lifetime.signal]);
+      const right = scope.sidebarRight;
+      const globalPanel = Symbol('global settings scope');
+      const current = () => {
+        if (signal.aborted) return null;
+        const mounted = right.mounted.getSnapshot();
+        if (mounted && port.isCurrentRoot(mounted)) return mounted;
+        return scope.layout.panelInfo.getSnapshot().activePanelId !== null
+          ? globalPanel
+          : null;
+      };
+      const subscribe = (listener: () => void) => {
+        const disposeRight = right.mounted.subscribe(listener);
+        const disposeLayout = scope.layout.panelInfo.subscribe(listener);
+        const disposeOwner = port.subscribe(listener);
+        signal.addEventListener('abort', listener, { once: true });
+        return () => {
+          disposeRight();
+          disposeLayout();
+          disposeOwner();
+          signal.removeEventListener('abort', listener);
+        };
+      };
+      scope.effect(() => () => lifetime.abort());
+
+      function Launcher({
+        wide,
+        settingsOpen,
+        openSettings,
+      }: SettingsLauncherOwnerProps) {
+        if (useSyncExternalStore(subscribe, current) === null) return null;
+        return (
+          <SidebarSettingsButton
+            collapsed={!wide}
+            expanded={settingsOpen}
+            onOpen={() => {
+              if (current() !== null) openSettings();
+            }}
+          />
+        );
+      }
+
+      function AccountSection() {
+        const binding = useSyncExternalStore(subscribe, current);
+        const [operation, setOperation] = useState<{
+          binding: NonNullable<ReturnType<typeof current>>;
+          signal: AbortSignal;
+        }>();
+        useLayoutEffect(() => {
+          if (binding === null || binding !== current()) return;
+          const section = new AbortController();
+          const off = subscribe(() => {
+            if (current() !== binding) section.abort();
+          });
+          setOperation({
+            binding,
+            signal: AbortSignal.any([signal, section.signal]),
+          });
+          return () => {
+            off();
+            section.abort();
+          };
+        }, [binding]);
+
+        if (
+          !operation ||
+          operation.binding !== binding ||
+          operation.signal.aborted
+        )
+          return null;
+        return (
+          <AccountActions
+            key={typeof binding === 'string' ? binding : 'global'}
+            loginSessionId={port.loginSessionId}
+            signal={operation.signal}
+          />
+        );
+      }
+
+      scope.slots.inject('settings.launcher', () =>
+        scope.slots.register(
+          { name: 'settings.launcher', priority: -100 },
+          Launcher,
+        ),
+      );
+      scope.slots.inject('settings.section', () =>
+        scope.slots.register(
+          {
+            name: 'settings.section',
+            id: 'account',
+            order: 10,
+            label: '账号管理',
+          },
+          AccountSection,
+        ),
+      );
+    },
+  );
+}

@@ -463,7 +463,7 @@ suite('production settings owner in the installed rc.2 workbench', () => {
     }
   });
 
-  it('opens the two approved settings entries, calls native General and sends account actions for the exact login', async () => {
+  it('opens the native dialog directly and fences account actions to the exact login and section lifetime', async () => {
     const context = await browser.newContext({
       reducedMotion: 'reduce',
       viewport: { width: 1440, height: 1000 },
@@ -507,23 +507,35 @@ suite('production settings owner in the installed rc.2 workbench', () => {
       await page.route('**/api/v1/d-entry/panels/**', (route) =>
         route.fulfill({ status: 403, json: {} }),
       );
-      await page.route('**/api/v1/auth/password', (route) => {
+      let passwordRequests = 0;
+      let sessionChecks = 0;
+      let logoutRequests = 0;
+      const pendingPassword = Promise.withResolvers<void>();
+      await page.route('**/api/v1/auth/password', async (route) => {
         expect(route.request().method()).toBe('POST');
         expect(route.request().headers()['x-allrice-expected-session-id']).toBe(
           loginSessionId,
         );
-        return route.fulfill({ status: 401 });
+        expect(route.request().postDataJSON()).toEqual({
+          currentPassword: 'old-test-password',
+          newPassword: 'new-test-password',
+        });
+        if (++passwordRequests === 1) return route.fulfill({ status: 401 });
+        await pendingPassword.promise;
+        await route.fulfill({ status: 204 }).catch(() => {});
       });
       await page.route('**/api/v1/auth/logout', (route) => {
         expect(route.request().method()).toBe('POST');
         expect(route.request().headers()['x-allrice-expected-session-id']).toBe(
           loginSessionId,
         );
+        logoutRequests++;
         return route.fulfill({ status: 204 });
       });
-      await page.route('**/api/v1/auth/session', (route) =>
-        route.fulfill({ status: 401 }),
-      );
+      await page.route('**/api/v1/auth/session', (route) => {
+        sessionChecks++;
+        return route.fulfill({ status: 401 });
+      });
       const entryUrl = host.origin + '/chatflow/4.0';
       await page.route(entryUrl, (route) =>
         route.fulfill({ body: 'synthetic 4.0 entry' }),
@@ -543,150 +555,131 @@ suite('production settings owner in the installed rc.2 workbench', () => {
           ).__allriceSettingsWorkbench.mount(markup),
         documentOwner,
       );
-      const workbench = page;
-      const conversation = workbench.getByText(
+      const sidebar = page.locator('#chat-sidebar');
+      const conversation = page.getByText(
         '请核对三条销售记录，计算合计，并简要说明结果。',
         { exact: true },
       );
       await conversation.waitFor();
-      await workbench
-        .locator('#chat-sidebar')
-        .getByRole('button', { name: '自动化任务', exact: true })
-        .click();
+      const schedule = sidebar.getByRole('button', {
+        name: '自动化任务',
+        exact: true,
+      });
+      await schedule.click();
       await conversation.waitFor({ state: 'hidden' });
-      const trigger = workbench.locator('#chat-sidebar').getByRole('button', {
+      const trigger = sidebar.getByRole('button', {
         name: '设置',
         exact: true,
       });
-      await trigger.click({ timeout: 12_000 }).catch(async (error) => {
-        await page.screenshot({
-          path: join(artifacts, 'production-settings-first-failure.png'),
-        });
-        throw new Error(
-          'Settings launcher was not visible: ' +
-            JSON.stringify({
-              errors,
-              artifacts,
-              frames: page
-                .frames()
-                .map((frame) => new URL(frame.url()).pathname),
-            }),
-          { cause: error },
-        );
-      });
-      const pane = workbench.getByRole('region', { name: '设置', exact: true });
-      await pane.waitFor();
-      await conversation.waitFor();
-      expect(await pane.getByRole('button').allTextContents()).toEqual([
-        'AllRice 账号',
-        '通用设置 ↗',
-      ]);
-      console.info('Production settings screenshots: ' + artifacts);
-      const capture = async (width: number) => {
-        await page.setViewportSize({
-          width,
-          height: width === 1440 ? 1000 : 844,
-        });
-        for (const theme of ['light', 'dark'] as const) {
-          await workbench.locator('body').evaluate((_, theme) => {
-            const fixture = window as unknown as {
-              __allriceSettingsWorkbench: { setTheme: (theme: string) => void };
-            };
-            fixture.__allriceSettingsWorkbench.setTheme(theme);
-          }, theme);
-          await workbench
-            .locator('body')
-            .evaluate(
-              () =>
-                new Promise<void>((resolve) =>
-                  requestAnimationFrame(() =>
-                    requestAnimationFrame(() => resolve()),
-                  ),
-                ),
-            );
-          await pane.waitFor();
-          expect(
-            await pane.evaluate(
-              (node) =>
-                node.getBoundingClientRect().right <=
-                document.documentElement.clientWidth,
-            ),
-          ).toBe(true);
-          await page.screenshot({
-            path: join(artifacts, `production-settings-${width}-${theme}.png`),
-            animations: 'disabled',
-          });
-        }
-      };
-      await capture(1440);
-      await pane
-        .getByRole('button', { name: '通用设置 ↗', exact: true })
-        .click();
-      const native = workbench.locator('[data-shortcut-modal="settings"]');
-      await native.waitFor({ state: 'visible' });
+      const dialog = page.getByRole('dialog', { name: '设置', exact: true });
+      await trigger.click();
+      await dialog.waitFor();
+      expect(await trigger.getAttribute('aria-expanded')).toBe('true');
       expect(
-        await native
-          .getByRole('button', { name: '通用设置', exact: true })
-          .count(),
-      ).toBe(1);
-      for (const name of ['我的电脑', '工作方式', '已链接应用', 'Agent 预设'])
-        expect(
-          await native.getByRole('button', { name, exact: true }).count(),
-        ).toBe(0);
-      expect(await native.getByText(/当前版本|0\.2\.1-rc\.2/).count()).toBe(0);
+        await dialog.locator('nav').getByRole('button').allTextContents(),
+      ).toEqual(['通用设置', '账号管理']);
+      expect(
+        await page.getByRole('tab', { name: '设置', exact: true }).count(),
+      ).toBe(0);
+      const general = dialog.getByRole('button', {
+        name: '通用设置',
+        exact: true,
+      });
+      const account = dialog.getByRole('button', {
+        name: '账号管理',
+        exact: true,
+      });
+      const appearance = dialog.getByText('外观', { exact: true });
+      const password = dialog.getByText('修改登录密码', { exact: true });
+      const logout = dialog.getByRole('button', {
+        name: '退出登录',
+        exact: true,
+      });
+      const currentPassword = dialog.getByLabel('当前密码', { exact: true });
+      await appearance.waitFor();
+      expect(await general.getAttribute('aria-current')).toBe('true');
+      expect(await dialog.getByText('语言', { exact: true }).count()).toBe(0);
+      expect(await dialog.getByText(/当前版本|0\.2\.1-rc\.2/).count()).toBe(0);
+
       const evidence = process.env.ALLRICE_RUN_BRAND_EVIDENCE;
-      if (evidence) {
-        const target = resolve(process.env.HOME!, '..', 'evidence', evidence);
-        await mkdir(target, { recursive: true });
-        for (const width of [1440, 390])
-          for (const mode of ['light', 'dark'] as const) {
-            await page.setViewportSize({
-              width,
-              height: width === 1440 ? 1000 : 844,
-            });
-            await workbench.locator('body').evaluate((body, mode) => {
-              const fixture = body.ownerDocument.defaultView as unknown as {
-                __allriceSettingsWorkbench: { setTheme(theme: string): void };
-              };
-              fixture.__allriceSettingsWorkbench.setTheme(mode);
-            }, mode);
-            await native.waitFor({ state: 'visible' });
-            await page.screenshot({
-              path: join(target, `general-${width}-${mode}.png`),
-              animations: 'disabled',
-            });
-          }
+      const target = evidence
+        ? resolve(process.env.HOME!, '..', 'evidence', evidence)
+        : artifacts;
+      await mkdir(target, { recursive: true });
+      console.info('Production settings screenshots: ' + target);
+      for (const mode of ['light', 'dark'] as const) {
+        await page.evaluate((theme) => {
+          const fixture = window as unknown as {
+            __allriceSettingsWorkbench: { setTheme(theme: string): void };
+          };
+          fixture.__allriceSettingsWorkbench.setTheme(theme);
+        }, mode);
+        await general.click();
+        await appearance.waitFor();
+        await settle(page);
+        await page.screenshot({
+          path: join(target, `general-1440-${mode}.png`),
+          animations: 'disabled',
+        });
+        await account.click();
+        await password.click();
+        await currentPassword.waitFor();
+        await logout.waitFor();
+        await page.screenshot({
+          path: join(target, `account-1440-${mode}.png`),
+          animations: 'disabled',
+        });
       }
 
-      await page.keyboard.press('Escape');
-      await native.waitFor({ state: 'hidden' });
-      await capture(390);
-      await pane
-        .getByRole('button', { name: 'AllRice 账号', exact: true })
-        .click();
-      await pane.getByText('修改登录密码', { exact: true }).click();
-      await page.setViewportSize({ width: 390, height: 395 });
-      await expect
-        .poll(() =>
-          pane.evaluate((node) => node.scrollHeight > node.clientHeight),
-        )
-        .toBe(true);
-      await pane
-        .getByLabel('当前密码', { exact: true })
-        .fill('old-test-password');
-      await pane
-        .getByLabel('新密码', { exact: true })
-        .fill('new-test-password');
-      await pane
-        .getByLabel('确认新密码', { exact: true })
-        .fill('new-test-password');
-      await pane.getByRole('button', { name: '修改密码并重新登录' }).click();
-      await pane
+      const submit = dialog.getByRole('button', { name: '修改密码并重新登录' });
+      const enterPasswords = async () => {
+        await currentPassword.fill('old-test-password');
+        await dialog
+          .getByLabel('新密码', { exact: true })
+          .fill('new-test-password');
+        await dialog
+          .getByLabel('确认新密码', { exact: true })
+          .fill('new-test-password');
+        await submit.click();
+      };
+      await enterPasswords();
+      await dialog
         .getByRole('alert')
         .getByText('当前密码不正确，或登录已过期。')
         .waitFor();
-      await pane.getByRole('button', { name: '退出登录', exact: true }).click();
+
+      try {
+        const dispatched = page.waitForRequest((request) =>
+          request.url().endsWith('/api/v1/auth/password'),
+        );
+        await enterPasswords();
+        await dispatched;
+        // Leaving the native tab must abort the same in-flight account request.
+        const aborted = page.waitForEvent('requestfailed', (request) =>
+          request.url().endsWith('/api/v1/auth/password'),
+        );
+        await general.click();
+        await aborted;
+        expect(sessionChecks).toBe(0);
+      } finally {
+        pendingPassword.resolve();
+      }
+      await account.click();
+      await password.click();
+      expect(await currentPassword.inputValue()).toBe('');
+      await page.keyboard.press('Escape');
+      await dialog.waitFor({ state: 'hidden' });
+      expect(await schedule.getAttribute('aria-current')).toBe('page');
+      expect(await trigger.getAttribute('aria-expanded')).toBe('false');
+      await trigger.click();
+      await dialog.waitFor();
+      await account.click();
+      await logout.click();
       await page.waitForURL(entryUrl);
+      expect(passwordRequests).toBe(2);
+      expect(logoutRequests).toBe(1);
+      expect(sessionChecks).toBe(1);
+      expect(errors).toEqual([]);
     } finally {
       await context.close();
     }
