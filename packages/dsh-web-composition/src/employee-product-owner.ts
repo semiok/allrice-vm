@@ -94,10 +94,7 @@ export function installEmployeeProductOwner(ctx: Context) {
   let resourceScopeId = scopeId;
   let switchingScope = false;
   const sidebar = position<EmployeeSidebarSnapshot>();
-  const pendingNativeTitles = new Map<
-    string,
-    { title: string; previous: string }
-  >();
+  const pendingNativeTitles = new Map<string, string>();
   const panels = position<EmployeePanelsSnapshot>();
   const panelSelection = (nativeId: string) => {
     if (signal.aborted || switchingScope || nativeId !== activeNativeSession)
@@ -154,7 +151,6 @@ export function installEmployeeProductOwner(ctx: Context) {
     directoryRead = read;
     const active = AbortSignal.any([directorySignal, read.signal]);
     const restoring = employeeToRestore;
-    const nativeTitlesAtRequest = new Map(pendingNativeTitles);
     let restored = false;
     const query = new URLSearchParams({
       ...selection,
@@ -195,18 +191,14 @@ export function installEmployeeProductOwner(ctx: Context) {
           (session) => session.ownerId === viewerId && !session.archivedAt,
         )
         .map((session) => {
-          const pending = pendingNativeTitles.get(session.id);
-          if (!pending) return session;
-          if (
-            session.title === pending.title ||
-            (pending === nativeTitlesAtRequest.get(session.id) &&
-              session.title !== pending.previous)
-          ) {
+          const title = pendingNativeTitles.get(session.id);
+          if (!title) return session;
+          if (session.title === title) {
             pendingNativeTitles.delete(session.id);
             return session;
           }
-          // A snapshot of the old stored title can race the native projection.
-          return { ...session, title: pending.title };
+          // A refresh can observe any earlier title until projection catches up.
+          return { ...session, title };
         });
       const workspace = {
         ...current.tree.workspace,
@@ -368,10 +360,7 @@ export function installEmployeeProductOwner(ctx: Context) {
             return session;
           seenTitles.set(session.id, title);
           if (title === session.title) return session;
-          const previous =
-            pendingNativeTitles.get(session.id)?.previous ?? session.title;
-          if (title === previous) pendingNativeTitles.delete(session.id);
-          else pendingNativeTitles.set(session.id, { title, previous });
+          pendingNativeTitles.set(session.id, title);
           changed = true;
           return { ...session, title };
         });

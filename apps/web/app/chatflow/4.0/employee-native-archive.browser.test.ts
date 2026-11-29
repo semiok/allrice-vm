@@ -1,7 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
-import type { Browser } from '../../../../worker/node_modules/playwright-core/index.js';
+import type {
+  Browser,
+  Request as BrowserRequest,
+} from '../../../../worker/node_modules/playwright-core/index.js';
 import { describe, expect, it } from 'vitest';
 import {
   closes,
@@ -120,6 +123,8 @@ suite('4.0 archive while viewing a session', () => {
       const withdrawEmployees = new Map<string, () => Promise<void>>();
       const directoryRequests: string[] = [];
       let holdOriginalRead = false;
+      let heldOriginalRead: BrowserRequest | undefined;
+      const originalReadCancelled = deferred<void>();
       const originalReadStarted = deferred<void>();
       const releaseOriginalRead = deferred<void>();
       const closedThreads: (string | null)[] = [];
@@ -350,6 +355,7 @@ suite('4.0 archive while viewing a session', () => {
         const patchFailures: string[] = [];
         const archivePath = '/api/v1/sessions/' + current;
         page.on('requestfailed', (request) => {
+          if (request === heldOriginalRead) originalReadCancelled.resolve();
           if (
             new URL(request.url()).pathname === archivePath &&
             request.method() === 'PATCH'
@@ -550,6 +556,7 @@ suite('4.0 archive while viewing a session', () => {
             const directory = readDirectory();
             if (holdOriginalRead && id === employee.employeeInstanceId) {
               holdOriginalRead = false;
+              heldOriginalRead = route.request();
               originalReadStarted.resolve();
               await releaseOriginalRead.promise;
               // A later invalidation may already have cancelled this request.
@@ -782,6 +789,7 @@ suite('4.0 archive while viewing a session', () => {
           });
           await switchEmployee('文案助手', originalId);
           await freshRead;
+          await originalReadCancelled.promise;
           await switchEmployee(reviewer.name, reviewer.employeeInstanceId);
           await frame.getByRole('button', { name: '夹具归档新员工' }).click();
           await originalEmployee.waitFor({ state: 'detached' });
