@@ -137,13 +137,30 @@ async function coldProfile() {
   const graphEntries = [];
   for (const row of entries) {
     if (row.disabled === true || !row.name) continue;
-    // Reuse the released Host scanner's public bare-package boundary. Plugin
-    // subpaths are not independent client module graph entries.
-    const name = modules.exactPackageSpecifier(row.name);
-    if (!name) continue;
-    const resolve = name.startsWith('@allrice/') ? localRequire : hostRequire;
-    const manifestFile = resolve.resolve(name + '/package.json');
+    // Test the same approved relative loader row as the real Host. Other
+    // plugin subpaths are not independent client module graph entries.
+    let manifestFile: string;
+    if (row.id === 'allrice-controlled-ui-layout') {
+      expect(await realpath(fileURLToPath(row.name))).toBe(
+        await realpath(
+          fileURLToPath(
+            new URL('../dist/native-layout/lib/index.js', import.meta.url),
+          ),
+        ),
+      );
+      manifestFile = fileURLToPath(
+        new URL('../dist/native-layout/package.json', import.meta.url),
+      );
+    } else {
+      const packageName = modules.exactPackageSpecifier(row.name);
+      if (!packageName) continue;
+      const resolve = packageName.startsWith('@allrice/')
+        ? localRequire
+        : hostRequire;
+      manifestFile = resolve.resolve(packageName + '/package.json');
+    }
     const metadata = JSON.parse(readFileSync(manifestFile, 'utf8'));
+    const name = metadata.name;
     const client = modules.parseDshClient(name, metadata.dsh?.client);
     if (client?.platform !== 'web') continue;
     // The native Host serves the declared ./client default. Node's `node`

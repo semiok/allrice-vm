@@ -15,6 +15,7 @@ import {
   pageSkillsRefreshed,
   pageStartupFailed,
   pageThreadScope,
+  sendPageMessage,
 } from '../../../apps/web/lib/d-entry/page-messages';
 
 const container = document.getElementById('app');
@@ -32,16 +33,13 @@ const scope = globalThis as typeof globalThis & {
 const initial = scope.__ALLRICE_EMPLOYEE_DOCUMENT__;
 const scopeId = initial?.scopeId ?? container?.dataset.scopeId;
 const fail = (reason?: unknown) =>
-  parent.postMessage(
-    {
-      type: pageStartupFailed,
-      scopeId,
-      ...(reason instanceof EmployeeProfileBundleTimeout && {
-        reason: 'asset-timeout',
-      }),
-    },
-    location.origin,
-  );
+  sendPageMessage(parent, {
+    type: pageStartupFailed,
+    scopeId,
+    ...(reason instanceof EmployeeProfileBundleTimeout && {
+      reason: 'asset-timeout',
+    }),
+  });
 if (initial && !initial.claim()) initial.finish('closed');
 else if (initial && container) boot(container, initial);
 else {
@@ -117,10 +115,7 @@ function boot(
     documentOwner.signal.addEventListener('abort', close, { once: true });
     void entry.started.then((result) => {
       if (result.state === 'ready' && !document.signal.aborted && !closing)
-        parent.postMessage(
-          { type: pageEditorMounted, scopeId },
-          location.origin,
-        );
+        sendPageMessage(parent, { type: pageEditorMounted, scopeId });
       if (result.state !== 'failed' || closing) return;
       fail(result.reason);
       close();

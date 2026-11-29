@@ -53,6 +53,24 @@ export type ActiveSessionArchiveHost = Window & {
   __ALLRICE_ARCHIVE_ACTIVE_SESSIONS__?: Map<string, ActiveSessionArchive>;
 };
 
+export function sendPageMessage(
+  peer: Window,
+  data: object,
+  transfer?: Transferable[],
+) {
+  const args = [data, location.origin];
+  const destination = peer.postMessage;
+  // Use a native peer method when present. A peer-owned wrapper can change
+  // sender attribution, so fall back to the local method for wrapped peers.
+  const method =
+    typeof destination === 'function' &&
+    Function.prototype.toString.call(destination) ===
+      'function postMessage() { [native code] }'
+      ? destination
+      : window.postMessage;
+  Reflect.apply(method, peer, transfer ? [...args, transfer] : args);
+}
+
 export function readPageMessage(
   event: MessageEvent,
   peer: Window | null | undefined,

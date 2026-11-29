@@ -38,6 +38,7 @@ import {
   pageThreadSwitchPrepare,
   pageThreadSwitchPrepared,
   readPageMessage,
+  sendPageMessage,
   type PageNativeThreadRegistration,
   type PageThreadScope,
 } from './page-messages';
@@ -305,6 +306,7 @@ export function nativeProfileDocument(
     ReturnType<typeof DEntryProfileBootstrapSchema.parse> | undefined;
   let closing: Promise<void> | undefined;
   let peer: NativePageSocket | undefined;
+  let muxGeneration = 0;
   let scheduleRead = 0;
   const receive = (event: MessageEvent) => {
     const data = readPageMessage(event, parent, scopeId);
@@ -320,6 +322,13 @@ export function nativeProfileDocument(
       authority.scopeId === data.resourceScopeId &&
       container.dataset.sharedMux === '1'
     ) {
+      const next = data.muxGeneration;
+      if (typeof next === 'number') {
+        if (!Number.isSafeInteger(next) || next <= muxGeneration) return;
+        muxGeneration = next;
+      } else if (window.frameElement?.hasAttribute('data-page-mux-offer')) {
+        return;
+      }
       const old = peer;
       peer = undefined;
       old?.close();
@@ -345,10 +354,11 @@ export function nativeProfileDocument(
       void Promise.allSettled(threadWrites).then(() => {
         if (switching !== handoff || lifetime.signal.aborted) return;
         handoff.drainsComplete = true;
-        parent.postMessage(
-          { type: pageThreadSwitchPrepared, scopeId, requestId },
-          location.origin,
-        );
+        sendPageMessage(parent, {
+          type: pageThreadSwitchPrepared,
+          scopeId,
+          requestId,
+        });
       });
     }
     if (
@@ -397,7 +407,7 @@ export function nativeProfileDocument(
     if (closing) return closing;
     cancel();
     preloaded.clear();
-    parent.postMessage({ type: pageClosing, scopeId }, location.origin);
+    sendPageMessage(parent, { type: pageClosing, scopeId });
     closing = (async () => {
       const [remote] = await Promise.allSettled([done.promise]);
       // The owner fences the page before this borrowed carrier is discarded.
@@ -596,8 +606,13 @@ export function nativeProfileDocument(
           container.dataset.sharedMux === '1' &&
           window.frameElement?.getAttribute('data-page-mux') === 'v1'
             ? borrowPageMux(
-                scopeId,
-                authority.scopeId,
+                {
+                  scopeId,
+                  resourceScopeId: authority.scopeId,
+                  bindingRef,
+                  muxGeneration,
+                },
+                lifetime.signal,
                 () => !switching?.drainsComplete,
                 () => authority.scopeId,
                 applyThreadScope,

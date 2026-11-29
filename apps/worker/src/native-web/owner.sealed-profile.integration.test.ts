@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   access,
   mkdir,
@@ -213,6 +213,25 @@ it(
         ({ id }) => id === '@deepseek-ai/dsh-client-hmr',
       ),
     ).toBe(false);
+    const layoutId = '@deepseek-ai/dsh-client-ui-layout';
+    expect(ids.filter((id) => id === layoutId)).toEqual([layoutId]);
+    const layoutPath = '/dist/native-layout/lib/client.js';
+    const sealedLayout = f.launch.files.find(({ path }) =>
+      path.endsWith(layoutPath),
+    );
+    expect(sealedLayout).toBeDefined();
+    const layoutPatch = JSON.parse(
+      await readFile(
+        new URL(
+          '../../../../patches/dsh-custom/manifest.json',
+          import.meta.url,
+        ),
+        'utf8',
+      ),
+    );
+    expect(
+      createHash('sha256').update(sealedLayout!.contents).digest('hex'),
+    ).toBe(layoutPatch.files['lib/client.js']);
     expect(proof.graph).toEqual(native);
     const guestManifest = f.launch.files.find(({ path }) =>
       path.endsWith('/profiles/allrice-web/package.json'),

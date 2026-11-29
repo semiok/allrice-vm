@@ -34,6 +34,7 @@ import {
   pageThreadSelected,
   type PageThreadScope,
   readPageMessage,
+  sendPageMessage,
 } from '../../../apps/web/lib/d-entry/page-messages';
 import { readEmployeeDocument } from '../../../apps/web/lib/d-entry/profile-browser';
 import { readEmployeeMemoryPageWrites } from '../../../apps/web/lib/memory/employee-memory-page-writes';
@@ -170,10 +171,7 @@ export function installEmployeeProductOwner(ctx: Context) {
     // ignores the notice and another local mutation supersedes the read.
     if (employeeToRestore || window === parent) void refreshDirectory();
     if (window === parent) return;
-    parent.postMessage(
-      { type: pageDirectoryChanged, scopeId },
-      location.origin,
-    );
+    sendPageMessage(parent, { type: pageDirectoryChanged, scopeId });
   }
 
   async function refreshDirectory() {
@@ -209,10 +207,7 @@ export function installEmployeeProductOwner(ctx: Context) {
       });
       if (active.aborted) return;
       if (response.status === 401)
-        parent.postMessage(
-          { type: pageDirectoryLoginChanged, scopeId },
-          location.origin,
-        );
+        sendPageMessage(parent, { type: pageDirectoryLoginChanged, scopeId });
       if (!response.ok) return;
       const fresh = (await response.json()) as Pick<
         Workspace,
@@ -319,21 +314,19 @@ export function installEmployeeProductOwner(ctx: Context) {
   ) {
     signal!.throwIfAborted();
     beginNativeNavigation?.();
-    parent.postMessage(
-      {
-        type: pageNavigate,
-        scopeId,
-        navigationId: queuePageNavigation(document),
-        ...(reopen && { reopen }),
-        ...(resumeEmployee && { resumeEmployee }),
-        selection: {
-          workspaceId,
-          employeeInstanceId,
-          threadId: target,
-        },
+    sendPageMessage(parent, {
+      type: pageNavigate,
+      scopeId,
+      navigationId: queuePageNavigation(document),
+      ...(reopen && { reopen }),
+      ...(resumeEmployee && { resumeEmployee }),
+      selection: {
+        workspaceId,
+        employeeInstanceId,
+        threadId: target,
       },
-      location.origin,
-    );
+      },
+    });
   }
   function selectThread(thread: string) {
     activeThreadId = thread;
@@ -384,16 +377,13 @@ export function installEmployeeProductOwner(ctx: Context) {
     )
       return;
     selectThread(thread);
-    parent.postMessage(
-      {
-        type: pageNativeThreadSelected,
-        scopeId,
-        navigationId: queuePageNavigation(document),
-        resourceScopeId,
-        selection: { ...selection, threadId: thread },
-      },
-      location.origin,
-    );
+    sendPageMessage(parent, {
+      type: pageNativeThreadSelected,
+      scopeId,
+      navigationId: queuePageNavigation(document),
+      resourceScopeId,
+      selection: { ...selection, threadId: thread },
+    });
   }
 
   // rc.2 publishes the Session displayed by the Conversation through its
@@ -622,14 +612,11 @@ export function installEmployeeProductOwner(ctx: Context) {
           selectThread(next.threadId);
           void refreshDirectory();
           observeMemoryTurn?.();
-          parent.postMessage(
-            {
-              type: pageThreadSelected,
-              scopeId,
-              resourceScopeId: next.scopeId,
-            },
-            location.origin,
-          );
+          sendPageMessage(parent, {
+            type: pageThreadSelected,
+            scopeId,
+            resourceScopeId: next.scopeId,
+          });
         };
         const onScope = (event: Event) => {
           if (signal.aborted) return;
@@ -662,7 +649,7 @@ export function installEmployeeProductOwner(ctx: Context) {
           native.sessions.list.subscribe(update),
           native.sidebarRight.mounted.subscribe(update),
         ];
-        parent.postMessage({ type: pageSwitchReady, scopeId }, location.origin);
+        sendPageMessage(parent, { type: pageSwitchReady, scopeId });
         return () => {
           document.removeEventListener(pageThreadScope, onScope);
           document.removeEventListener(pageSkillsRefreshed, onSkills);
@@ -933,14 +920,11 @@ export function installEmployeeProductOwner(ctx: Context) {
               instance.archivedAt &&
               instance.id === selection.employeeInstanceId
             ) {
-              parent.postMessage(
-                {
-                  type: pageEmployeeArchived,
-                  scopeId,
-                  navigationId: queuePageNavigation(document),
-                },
-                location.origin,
-              );
+              sendPageMessage(parent, {
+                type: pageEmployeeArchived,
+                scopeId,
+                navigationId: queuePageNavigation(document),
+              });
               return;
             }
             const employees = workspace.employees.flatMap((employee) => {
