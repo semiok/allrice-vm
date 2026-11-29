@@ -166,6 +166,7 @@ it
     'reconnect-403',
     'reconnect-document-403',
     'reconnect-document-503',
+    'reconnect-foreground-probe',
     'cold-assets',
     'stall',
     'switch',
@@ -217,6 +218,7 @@ it
     let reconnectDenied = false;
     let replacementDocumentFailed = false;
     const holdPromptReply = deferred();
+    const allowProbeRecovery = deferred();
     let promptWasAccepted = false;
     const refreshBenchmark =
       warmRefresh && process.env.ALLRICE_RUN_HOT_REFRESH_WATERFALL === '1';
@@ -268,6 +270,7 @@ it
       });
       f.host.catalog.onPrompt = () => {};
       closes.push(async () => holdPromptReply.resolve());
+      closes.push(async () => allowProbeRecovery.resolve());
     }
     const titleChanges = new EventEmitter();
     let projectionSeq = 0;
@@ -1104,6 +1107,8 @@ it
         }
         if (realShell) {
           if (url.pathname === '/api/v1/auth/session') {
+            if (reconnectDenied && scenario === 'reconnect-foreground-probe')
+              await allowProbeRecovery.promise;
             if (reconnectDenied && scenario === 'reconnect-401')
               return response.writeHead(401).end();
             const token =
@@ -1613,6 +1618,18 @@ it
       { name: 'allrice_session', value: sessionToken, url: f.origin },
     ]);
     const page = await context.newPage();
+    if (scenario === 'reconnect-foreground-probe') {
+      await page.addInitScript(() => {
+        const BrowserWebSocket = WebSocket;
+        window.WebSocket = class extends BrowserWebSocket {
+          override send(data: Parameters<WebSocket['send']>[0]) {
+            if (typeof data === 'string' && JSON.parse(data).value === 'ping')
+              return; // leave the socket OPEN while losing the liveness probe
+            super.send(data);
+          }
+        };
+      });
+    }
     if (holdOldOpening) {
       // Keep the parent on the original thread until the first native follow
       // is in flight. Then browser Back can select the newly registered root.
@@ -2101,14 +2118,18 @@ it
         await editor.press('Enter');
         await expect.poll(() => promptWasAccepted).toBe(true);
       }
-      await page.evaluate(() =>
-        Object.defineProperty(document, 'hidden', {
-          configurable: true,
-          value: true,
-        }),
-      );
       reconnectDenied = true;
-      dropTransport!();
+      if (scenario === 'reconnect-foreground-probe') {
+        await page.evaluate(() => window.dispatchEvent(new Event('online')));
+      } else {
+        await page.evaluate(() =>
+          Object.defineProperty(document, 'hidden', {
+            configurable: true,
+            value: true,
+          }),
+        );
+        dropTransport!();
+      }
       const banner = page.getByText('连接已断开，正在自动重连…', {
         exact: true,
       });
@@ -2128,9 +2149,11 @@ it
         Reflect.deleteProperty(document, 'hidden');
         document.dispatchEvent(new Event('visibilitychange'));
       });
+      allowProbeRecovery.resolve();
       if (
         scenario === 'reconnect-background' ||
-        scenario === 'reconnect-document-503'
+        scenario === 'reconnect-document-503' ||
+        scenario === 'reconnect-foreground-probe'
       ) {
         await banner.waitFor({ state: 'detached' });
         await editor.fill('重连后可编辑', { timeout: 15_000 });

@@ -636,6 +636,13 @@ async function runOwner(
         const reason = new DOMException('Page closed', 'AbortError');
         stopPages(reason);
       } else if (frame.type === 'item' && !requestedClose) {
+        if (frame.value === 'ping') {
+          const page = current?.page;
+          if (!page) throw denied();
+          await page.assertCurrent(connected);
+          await send({ type: 'item', streamId: frame.streamId, value: 'pong' });
+          continue;
+        }
         const refresh = DEntryPageSkillRefreshSchema.safeParse(frame.value);
         if (refresh.success && refresh.data.type === 'refresh-skills') {
           const generation = current;

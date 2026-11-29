@@ -90,6 +90,7 @@ export function openNativePageCarrier(
   let nativeMux: MessagePort | undefined;
   let refreshingSkills: string | undefined;
   let deferredSkills: string | undefined;
+  let probeTimer: number | undefined;
   let switching:
     | {
         id: string;
@@ -111,6 +112,35 @@ export function openNativePageCarrier(
   function end() {
     send({ type: 'item', value: 'close' });
     send({ type: 'end' });
+  }
+  function stopProbing() {
+    window.clearTimeout(probeTimer);
+    probeTimer = undefined;
+    document.removeEventListener('visibilitychange', probe);
+    window.removeEventListener('online', probe);
+  }
+  function probe() {
+    if (
+      document.hidden ||
+      !navigator.onLine ||
+      !scopeId ||
+      switching ||
+      complete ||
+      requested ||
+      probeTimer !== undefined ||
+      socket.readyState !== WebSocket.OPEN
+    )
+      return;
+    try {
+      send({ type: 'item', value: 'ping' });
+      probeTimer = window.setTimeout(() => {
+        failure =
+          fail(Error('Native page foreground probe timed out'), true) ??
+          failure;
+      }, 8_000);
+    } catch (error) {
+      failure = fail(error, true) ?? failure;
+    }
   }
   function closeMux(type: 'close' | 'suspend' = 'close') {
     if (!nativeMux) return;
@@ -138,6 +168,7 @@ export function openNativePageCarrier(
   function fail(reason: unknown, transportLost = false) {
     if (complete) return;
     complete = true;
+    stopProbing();
     const suspended =
       transportLost &&
       !requested &&
@@ -213,12 +244,18 @@ export function openNativePageCarrier(
       if (frame.type !== 'item' || gotClosed)
         throw Error('Unexpected native page terminal');
       if (scopeId) {
+        if (frame.value === 'pong') {
+          window.clearTimeout(probeTimer);
+          probeTimer = undefined;
+          return;
+        }
         const withdrawal = DEntryPageRevokedSchema.safeParse(frame.value);
         if (withdrawal.success) {
           if (revoked || withdrawal.data.scopeId !== scopeId)
             throw Error('Unexpected native page withdrawal');
           revoked = true;
           requested = true;
+          stopProbing();
           closeMux();
           const reason = Error('Native page authority withdrawn');
           switching?.proof.abort(reason);
@@ -281,7 +318,11 @@ export function openNativePageCarrier(
       } else {
         const value = DEntryPageOpenedSchema.parse(frame.value);
         scopeId = value.scopeReference.scopeId;
-        if (!requested) ready.resolve(value);
+        if (!requested) {
+          document.addEventListener('visibilitychange', probe);
+          window.addEventListener('online', probe);
+          ready.resolve(value);
+        }
       }
     } catch (error) {
       failure = fail(error);
@@ -324,6 +365,7 @@ export function openNativePageCarrier(
   function close() {
     if (!requested && !complete) {
       requested = true;
+      stopProbing();
       const reason = new DOMException('Page closed', 'AbortError');
       switching?.proof.abort(reason);
       switching?.result.reject(reason);

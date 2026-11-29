@@ -140,6 +140,21 @@ it('drops a half-open browser transport and fences the old Worker scope', async 
   }
 });
 
+it('answers a foreground round-trip only on the active owner stream', async () => {
+  const f = await fixture();
+  const { peer, receive, scopeId } = await open(f);
+  send(peer, { type: 'item', streamId: 'life', value: 'ping' });
+  expect(await receive()).toEqual({
+    type: 'item',
+    streamId: 'life',
+    value: 'pong',
+  });
+  expect((await f.invoke(scopeId)).status).toBe(200);
+  closePage(peer);
+  await receive();
+  await receive();
+});
+
 it('requires the old scope to retire and rejects recovery with a changed login or VM binding', async () => {
   const f = await fixture();
   const old = await open(f);
