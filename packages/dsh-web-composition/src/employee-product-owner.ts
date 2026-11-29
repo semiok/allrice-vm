@@ -43,7 +43,11 @@ import {
 } from './employee-panels';
 import { bindEmployeeSettings } from './employee-settings-port';
 
-const nativeTitleProjectionGraceMs = 2_000;
+import {
+  rememberNativeTitle,
+  retainNativeTitle,
+  type PendingNativeTitle,
+} from './employee-directory-title';
 
 function position<T>() {
   let snapshot: T | null = null;
@@ -96,10 +100,7 @@ export function installEmployeeProductOwner(ctx: Context) {
   let resourceScopeId = scopeId;
   let switchingScope = false;
   const sidebar = position<EmployeeSidebarSnapshot>();
-  const pendingNativeTitles = new Map<
-    string,
-    { title: string; until: number }
-  >();
+  const pendingNativeTitles = new Map<string, PendingNativeTitle>();
   const panels = position<EmployeePanelsSnapshot>();
   const panelSelection = (nativeId: string) => {
     if (signal.aborted || switchingScope || nativeId !== activeNativeSession)
@@ -164,6 +165,7 @@ export function installEmployeeProductOwner(ctx: Context) {
     directoryRead = read;
     const active = AbortSignal.any([directorySignal, read.signal]);
     const restoring = employeeToRestore;
+    const nativeTitlesAtRequest = new Map(pendingNativeTitles);
     let restored = false;
     const query = new URLSearchParams({
       ...selection,
@@ -208,13 +210,18 @@ export function installEmployeeProductOwner(ctx: Context) {
         .map((session) => {
           const pending = pendingNativeTitles.get(session.id);
           if (!pending) return session;
-          if (pending.until <= now) {
+          if (
+            !retainNativeTitle(
+              pending,
+              nativeTitlesAtRequest.get(session.id),
+              session.title,
+              now,
+            )
+          ) {
             pendingNativeTitles.delete(session.id);
             return session;
           }
           if (session.title === pending.title) return session;
-          // Any older title may precede the pending projection. Recheck once
-          // its grace ends so the local observation cannot mask SQL forever.
           retryAt = Math.min(retryAt, pending.until);
           return { ...session, title: pending.title };
         });
@@ -382,10 +389,15 @@ export function installEmployeeProductOwner(ctx: Context) {
             return session;
           seenTitles.set(session.id, title);
           if (title === session.title) return session;
-          pendingNativeTitles.set(session.id, {
-            title,
-            until: performance.now() + nativeTitleProjectionGraceMs,
-          });
+          pendingNativeTitles.set(
+            session.id,
+            rememberNativeTitle(
+              title,
+              session.title,
+              pendingNativeTitles.get(session.id),
+              performance.now(),
+            ),
+          );
           changed = true;
           return { ...session, title };
         });

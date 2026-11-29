@@ -1,0 +1,25 @@
+import { expect, it } from 'vitest';
+import {
+  rememberNativeTitle,
+  retainNativeTitle,
+} from './employee-directory-title';
+
+it('preserves the newest native title across a pending read and an intermediate projection', () => {
+  const intermediate = rememberNativeTitle('B', 'A', undefined, 10);
+  const latest = rememberNativeTitle('C', 'B', intermediate, 20);
+
+  expect(retainNativeTitle(latest, intermediate, 'A', 30)).toBe(true);
+  expect(retainNativeTitle(latest, latest, 'B', 30)).toBe(true);
+  expect(retainNativeTitle(latest, latest, 'C', 30)).toBe(false);
+  expect(retainNativeTitle(latest, latest, '独立改名', 30)).toBe(false);
+});
+
+it('handles a rename back while bounding how long it can hold a stored title', () => {
+  const intermediate = rememberNativeTitle('B', 'A', undefined, 10);
+  const latest = rememberNativeTitle('A', 'B', intermediate, 20);
+
+  expect(retainNativeTitle(latest, latest, 'A', 30)).toBe(true);
+  expect(retainNativeTitle(latest, latest, 'B', 30)).toBe(true);
+  expect(retainNativeTitle(latest, latest, '独立改名', 30)).toBe(false);
+  expect(retainNativeTitle(latest, latest, 'B', latest.until)).toBe(false);
+});
