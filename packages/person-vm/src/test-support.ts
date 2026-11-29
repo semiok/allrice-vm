@@ -264,7 +264,13 @@ export function harness(store: PersonVmStore = new MemoryStore()) {
       log.push('native:start');
       states.set(binding.vmId, 'running');
     },
-    stop: async (binding) => {
+    stop: async (binding, _signal, options) => {
+      if (options?.verifyPredecessorNames) {
+        const status = states.get(binding.vmId) ?? 'absent';
+        if (status === 'absent' && !options.requirePresent) return;
+        if (status !== 'stopped') throw new PersonVmError('ACTIVITY_UNKNOWN');
+        await options.beforeDispatch?.();
+      }
       log.push('native:stop');
       if (states.has(binding.vmId)) states.set(binding.vmId, 'stopped');
     },

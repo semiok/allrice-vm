@@ -1264,7 +1264,35 @@ export class PersonVmAdmissionHost
     if (!token) throw new PersonVmError('LEASE_LOST');
     const active = AbortSignal.any([signal, lease.signal]);
     const guard = () => lease.assertPhysicalOwner?.() ?? lease.guard();
+    const permits = [...this.stoppedEntryPermits.get(binding.personId)!].filter(
+      (permit) => sameBinding(permit.binding, binding),
+    );
     await guard();
+    await this.options.shared.transaction(
+      binding.personId,
+      active,
+      async (tx) => {
+        if (
+          tx.row.lease_owner !== token ||
+          !sameBinding(rowBinding(tx.row), binding)
+        )
+          throw new PersonVmError('LEASE_LOST');
+        const round = tx.state.round;
+        if (
+          round &&
+          !released(round) &&
+          (!round.frozen.includes('entry') || !round.frozen.includes('gateway'))
+        )
+          throw new PersonVmError('LEASE_CONFLICT');
+        const [busy] = await tx.sql`select 1 from person_vm_admission_permits
+          where person_id=${binding.personId} and disposition<>'deferred'
+            and not (permit_id=any(${permits.map(({ permitId }) => permitId)}::uuid[]))
+          limit 1`;
+        if (busy) throw new PersonVmError('VM_ACTIVE');
+      },
+      true,
+      true,
+    );
     try {
       await this.options.joinStoppedEntry(lease, active);
     } catch (error) {
@@ -1273,9 +1301,7 @@ export class PersonVmAdmissionHost
       throw error;
     }
     await guard();
-    const permits = this.stoppedEntryPermits.get(binding.personId)!;
     for (const permit of permits) {
-      if (!sameBinding(permit.binding, binding)) continue;
       const owned = this.owned(permit);
       if (
         !owned.finish ||

@@ -368,7 +368,8 @@ export class PersonVmService
         if (row.holds.length) throw new PersonVmError('VM_ACTIVE');
         const binding = bindingOf(row);
         const native = this.options.native;
-        if ((await native.status(binding, active)) !== 'stopped')
+        const before = await native.status(binding, active);
+        if (before !== 'stopped' && before !== 'absent')
           throw new PersonVmError('ACTIVITY_UNKNOWN');
         await native.stop(
           binding,
@@ -376,7 +377,7 @@ export class PersonVmService
           {
             requireStopped: true,
             verifyPredecessorNames: true,
-            requirePresent: true,
+            ...(before === 'stopped' && { requirePresent: true }),
             beforeDispatch: async () => {
               await (lease.assertPhysicalOwner?.() ?? lease.guard());
               active.throwIfAborted();

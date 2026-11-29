@@ -4553,7 +4553,7 @@ suite(
             }
 
             await expect(prepare()).rejects.toHaveProperty('code', 'VM_ACTIVE');
-            expect(await owners()).toEqual(expectedOther);
+            expect(await owners()).toEqual(retained);
             await expect(h.store.read(f.user)).resolves.toMatchObject({
               phase: 'running',
               leaseEpoch: binding.leaseEpoch,
