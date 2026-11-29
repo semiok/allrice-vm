@@ -6,7 +6,8 @@ AllRice product customizations in upstream packages.
 
 **One generation (MET-221, 2026-10-25).** The workspace depends on exactly one
 DSH version. An upgrade moves every `@deepseek-ai/dsh-*` package at once; no
-older package, patched package or separately versioned DSH service is kept.
+older package or separately versioned DSH service is kept. The sole
+approved browser layout patch is pinned in [the controlled patch area](../../patches/dsh-custom/README.md).
 `pnpm dsh:verify` enforces this in CI. Historical journals either move forward
 through DSH's own format migrators or are not carried over; old data that would
 need an older generation is test data and is deleted (owner decision,
@@ -27,7 +28,7 @@ need an older generation is test data and is deleted (owner decision,
 The pointers select the sole record in `apps/worker/dsh/distribution.json`.
 `pnpm dsh:generate` derives the committed shared constants; `pnpm dsh:verify`
 rejects drift, a second DSH version anywhere in the manifests or lockfile, any
-DSH source patch, and private DSH subpath imports missing from
+unregistered DSH package patch, and private DSH subpath imports missing from
 `compatibility.json`.
 The Worker guard and new employee publications consume those constants. The
 native adapter reports actual public package metadata for its loaded boot,

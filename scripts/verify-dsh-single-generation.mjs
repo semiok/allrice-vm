@@ -1,9 +1,10 @@
 import { readFile, readdir, stat } from 'node:fs/promises';
 import { resolve } from 'node:path';
+import { verifyDshControlledPatch } from './verify-dsh-controlled-patches.mjs';
 
 // AllRice runs exactly one DSH generation. An upgrade replaces every
-// @deepseek-ai/dsh package at once; nothing keeps an older copy alive, and no
-// DSH package is patched in place (extensions go through public seams).
+// @deepseek-ai/dsh package at once; nothing keeps an older copy alive.
+// The only controlled patch is independently pinned by its review manifest.
 // The gate catches drift that ordinary dependency work produces: a second
 // version, a range, an alias, a local copy or a patch. It reads the manifests
 // and the parsed lockfile; a deliberately forged lockfile is a review matter.
@@ -235,19 +236,14 @@ export async function verifyDshSingleGeneration({
   checkOverrides(workspace.overrides, 'override');
   checkOverrides(lock.overrides, 'lockfile override');
 
-  for (const [label, patched] of [
-    ['workspace', workspace.patchedDependencies],
-    ['lockfile', lock.patchedDependencies],
-  ])
-    for (const key of Object.keys(patched ?? {}))
-      check(!isDsh(reference(key).name), `${label} patches ${key}`);
+  await verifyDshControlledPatch({ root, version, workspace, lock });
   const files = await patchFiles(root);
   check(files.length === 0, `patch files remain: ${files.join(', ')}`);
 
   if (problems.length)
     throw new Error(
       `DSH single generation: every @deepseek-ai/dsh package must be exactly ${version} ` +
-        '(apps/worker/dsh/upstream.json), declared under its own name, with no DSH patch. ' +
+        '(apps/worker/dsh/upstream.json), declared under its own name, with no unregistered DSH patch. ' +
         'An upgrade bumps all of them in one change; see docs/operations/dsh-upstream-governance.md.\n- ' +
         problems.join('\n- '),
     );

@@ -23,6 +23,7 @@
   "files": [
     "index.mjs",
     "dist/client.js",
+    "dist/native-layout",
     "src/employee-client.mjs",
     "src/employee-client.d.mts",
     "src/employee-settings-port.ts",

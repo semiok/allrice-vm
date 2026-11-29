@@ -23,6 +23,8 @@ COPY packages/database/package.json packages/database/package.json
 COPY packages/storage/package.json packages/storage/package.json
 COPY packages/vm-memory/package.json packages/vm-memory/package.json
 COPY patches patches
+COPY scripts/verify-dsh-controlled-patches.mjs scripts/verify-dsh-controlled-patches.mjs
+COPY apps/worker/dsh/upstream.json apps/worker/dsh/upstream.json
 RUN pnpm install --frozen-lockfile
 COPY . .
 RUN pnpm --filter @allrice/worker... build \
