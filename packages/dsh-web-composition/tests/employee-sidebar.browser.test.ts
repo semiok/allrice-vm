@@ -746,6 +746,24 @@ suite('real AllRice sidebar in installed native profiles', () => {
     });
     expect(first).not.toHaveProperty('assignmentId');
     expect(retries.slice(0, 2)).toEqual([first, first]);
+
+    await page.setViewportSize({ width: 390, height: 900 });
+    try {
+      await sidebar
+        .getByRole('button', { name: '收起侧边栏', exact: true })
+        .click();
+      await create.click();
+      const name = dialog.locator('[data-employee-name]');
+      await expect
+        .poll(() => name.evaluate((field) => field === document.activeElement))
+        .toBe(true);
+      await page.keyboard.press('Escape');
+      await dialog.waitFor({ state: 'detached' });
+      expect(await sidebar.getAttribute('aria-modal')).toBe('true');
+      expect(createRequests).toHaveLength(4);
+    } finally {
+      await page.setViewportSize({ width: 1440, height: 1000 });
+    }
   });
   it('preserves the real brand, employee cards, pagination and command entrypoints without any 3.x reader', async () => {
     const sidebar = page.locator('#chat-sidebar');

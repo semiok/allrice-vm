@@ -57,6 +57,13 @@ export function ChatSidebarFrame({
       document.activeElement instanceof HTMLElement
         ? document.activeElement
         : null;
+    // Expanding the mobile rail can mount the create dialog in the same
+    // commit. The newly opened dialog owns focus before this effect runs.
+    if (
+      previous?.closest('[aria-modal="true"]') &&
+      !sidebar.current?.contains(previous)
+    )
+      return;
     sidebar.current?.focus();
     return () => {
       if (previous?.isConnected) previous.focus();

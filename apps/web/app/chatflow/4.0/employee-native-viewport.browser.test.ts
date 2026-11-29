@@ -417,17 +417,24 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
     const directory = evidence
       ? resolve(process.env.HOME!, '..', 'evidence', evidence, 'native-handoff')
       : undefined;
-    async function capture(stage: string) {
+    async function capture(stage: string, includeFrame = false) {
       if (!directory) return;
       await mkdir(directory, { recursive: true });
       for (const width of [1440, 390]) {
         await page.setViewportSize({ width, height: 900 });
         for (const colorScheme of ['light', 'dark'] as const) {
           await page.emulateMedia({ colorScheme });
-          for (const frame of page.frames())
-            await frame.evaluate((dark) => {
-              document.body.toggleAttribute('data-ds-dark-theme', dark);
-            }, colorScheme === 'dark');
+          await page.evaluate((dark) => {
+            document.body.toggleAttribute('data-ds-dark-theme', dark);
+          }, colorScheme === 'dark');
+          // The held target navigation deliberately has no execution context.
+          if (includeFrame)
+            await page
+              .frameLocator('iframe:visible')
+              .locator('body')
+              .evaluate((body, dark) => {
+                body.toggleAttribute('data-ds-dark-theme', dark);
+              }, colorScheme === 'dark');
           await page.screenshot({
             path: join(directory, `${stage}-${width}-${colorScheme}.png`),
             animations: 'disabled',
@@ -445,7 +452,7 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       await create.locator('[data-employee-name]').fill(createdName);
       await create.getByRole('button', { name: '确认创建' }).click();
       await expect.poll(() => createPosts).toBe(1);
-      await capture('create-submitting');
+      await capture('create-submitting', true);
       allowCreate.resolve();
       await expect
         .poll(() => ({ createPosts, sessionPosts, documentRequested }))
@@ -518,7 +525,7 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         .waitFor();
       expect(createPosts).toBe(1);
       expect(sessionPosts).toBe(1);
-      await capture('native-brand-hero-ready');
+      await capture('native-brand-hero-ready', true);
       if (directory)
         await writeFile(
           join(directory, 'browser.json'),
