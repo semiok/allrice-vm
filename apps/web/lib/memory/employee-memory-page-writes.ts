@@ -127,7 +127,20 @@ export function createEmployeeMemoryPageWrites() {
       }),
       async mutate(intent, assertTab, source) {
         const client = employeeMemoryClient(target, state.writes, {
-          beginWrite: (key) => beginEmployeePageWrite(frame?.()?.document, key),
+          beginWrite(key) {
+            const settle = beginEmployeePageWrite(frame?.()?.document, key);
+            const savedDraft = draft?.current;
+            return (outcome) => {
+              if (
+                outcome === 'recorded' &&
+                intent.action === 'save' &&
+                draft &&
+                draft.current === savedDraft
+              )
+                draft.current = null;
+              settle?.(outcome);
+            };
+          },
           assertCurrent() {
             if (!isCurrent() || !visible())
               throw new DOMException('Employee page is closed', 'AbortError');

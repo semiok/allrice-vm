@@ -1,4 +1,5 @@
-import { expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
+import { borrowPageMux } from './page-mux-client';
 import {
   acknowledgePageNavigation,
   beginEmployeePageWrite,
@@ -14,6 +15,8 @@ function fixture() {
   const writes = installPageWriteFence(app, (scope) => scope === 'owned');
   return { app, doc, writes };
 }
+
+afterEach(() => vi.unstubAllGlobals());
 
 it('requires current authority and confirms every concurrent native and HTTP write before sealing', () => {
   const { app, doc, writes } = fixture();
@@ -59,5 +62,52 @@ it('keeps a posted selection pending until the parent receives that exact intent
   acknowledgePageNavigation(doc, previous);
   expect(sealIdlePageWrites(app, 'owned')).toBe(false);
   acknowledgePageNavigation(doc, latest);
+  expect(sealIdlePageWrites(app, 'owned')).toBe(true);
+});
+
+it('fences a native uplink before the parent consumes the MessagePort task', () => {
+  const { app, writes } = fixture();
+  const child = {
+    postMessage: vi.fn(),
+    close: vi.fn(),
+    onmessage: undefined as ((event: { data: unknown }) => void) | undefined,
+  };
+  vi.stubGlobal(
+    'MessageChannel',
+    class {
+      port1 = child;
+      port2 = {};
+    },
+  );
+  vi.stubGlobal('parent', { postMessage: vi.fn() });
+  vi.stubGlobal('location', { origin: 'https://example.test' });
+  const socket = borrowPageMux(
+    'owned',
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    writes.begin,
+  );
+  child.onmessage?.({ data: { type: 'open' } });
+  socket.send(
+    JSON.stringify({
+      type: 'open',
+      endpoint: 'job/list',
+      streamId: 'watch',
+      payload: { args: {} },
+    }),
+  );
+  socket.send(
+    JSON.stringify({ type: 'item', streamId: 'watch', value: 'input' }),
+  );
+  expect(child.postMessage).toHaveBeenCalledTimes(2);
+  expect(sealIdlePageWrites(app, 'owned')).toBe(false);
+  child.onmessage?.({
+    data: {
+      type: 'frame',
+      data: JSON.stringify({ type: 'end', streamId: 'watch' }),
+    },
+  });
   expect(sealIdlePageWrites(app, 'owned')).toBe(true);
 });

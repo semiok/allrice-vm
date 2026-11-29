@@ -64,6 +64,7 @@ const readOnlyMethods = new Set([
   'schedule/list',
   'schedule/catalog',
   'schedule/history',
+  'terminal/list',
 ]);
 const settledReply = z.object({
   type: z.literal('server-response'),
@@ -600,6 +601,7 @@ export function nativeProfileDocument(
                 () => !switching?.drainsComplete,
                 () => authority.scopeId,
                 applyThreadScope,
+                writes.begin,
               )
             : new WebSocket(
                 nativeMuxUrl(

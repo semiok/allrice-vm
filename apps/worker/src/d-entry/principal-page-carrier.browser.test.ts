@@ -651,7 +651,7 @@ it
       ['root', 'root-' + otherThread].includes(String(row.sessionId))
         ? {
             ...row,
-            blank: !nativeCreate && !memoryRefresh,
+            blank: !nativeCreate && !memoryRefresh && !memoryDraftReconnect,
             cwd: '/work',
             ...(outerCreate && { agentAvailable: true }),
           }
@@ -2643,6 +2643,24 @@ it
         (await f.invoke(oldScope, sessionToken, { selection: f.selection }))
           .status,
       ).toBe(404);
+      if (memoryDraftReconnect) {
+        await page.evaluate(() => {
+          Object.defineProperty(navigator, 'onLine', {
+            configurable: true,
+            value: false,
+          });
+          window.dispatchEvent(new Event('offline'));
+        });
+        await page
+          .getByRole('status')
+          .filter({ hasText: '连接暂未恢复' })
+          .waitFor();
+        expect(await held.count()).toBe(1);
+        await page.evaluate(() => {
+          Reflect.deleteProperty(navigator, 'onLine');
+          window.dispatchEvent(new Event('online'));
+        });
+      }
       await page.evaluate(() => {
         Reflect.deleteProperty(document, 'hidden');
         document.dispatchEvent(new Event('visibilitychange'));

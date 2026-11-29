@@ -17,15 +17,7 @@ import {
   parseRemoteStreamServerMessage,
 } from '@deepseek-ai/dsh-api-gateway/stream-protocol';
 
-// Opens on these lanes subscribe to native state. Any uplink item still
-// counts as a possible write until its Worker stream ends successfully.
-const readOnlyStreams = new Set([
-  '$events',
-  'remoteAccess/follow',
-  'session/control',
-  'session/follow',
-  'workspace/follow',
-]);
+import { pageMuxMayWrite } from './page-mux-client';
 
 type SwitchedPage = Extract<
   ReturnType<typeof DEntryPageSwitchResultSchema.parse>,
@@ -496,11 +488,7 @@ export function openNativePageCarrier(
             (frame.type === 'open' && frame.endpoint === '$d-entry/page')
           )
             throw Error('A borrowed mux cannot control its page');
-          if (
-            frame.type === 'item' ||
-            (frame.type === 'open' && !readOnlyStreams.has(frame.endpoint))
-          )
-            unconfirmedStreams.add(frame.streamId);
+          if (pageMuxMayWrite(frame)) unconfirmedStreams.add(frame.streamId);
           if (frame.type === 'open')
             socket.send(
               JSON.stringify({

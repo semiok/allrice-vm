@@ -232,7 +232,32 @@ suite('Worker page disconnect with PostgreSQL admission', () => {
       await request;
       await finished.promise;
       expect(await read()).toEqual(outcome === 'matched' ? [] : before);
-      if (outcome === 'missing') await f.checkUnknownControlClose();
+      if (outcome === 'missing') {
+        const peer = f.connect();
+        await once(peer, 'open');
+        const receive = messages(peer);
+        try {
+          send(peer, {
+            type: 'open',
+            streamId: 'life',
+            endpoint: '$d-entry/page',
+            payload: {
+              args: {
+                reconnect: {
+                  scopeId: life.scopeId,
+                  sessionId: f.context.sessionId,
+                  identity: f.identity,
+                  bindingRef: f.owner.bindingRef,
+                },
+              },
+            },
+          });
+          expect(await receive()).toMatchObject({ type: 'error' });
+          expect(await read()).toEqual(before);
+        } finally {
+          peer.terminate();
+        }
+      }
     },
     25_000,
   );

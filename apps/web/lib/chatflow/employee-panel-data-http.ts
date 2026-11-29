@@ -545,7 +545,9 @@ export async function readEmployeePanelsWriteReceipt(
   if (
     result.status === 'recorded' &&
     result.result &&
-    (value.operation !== 'publish-upload' ||
+    (!['publish-file', 'publish-upload', 'upload', 'capture'].includes(
+      value.operation,
+    ) ||
       result.ready === true ||
       result.archived === true)
   )

@@ -398,9 +398,12 @@ function EmployeeDetailsReader(
     setEditor({ ...editor, error: undefined });
     let responseStatus = 0;
     let settle: ReturnType<typeof beginEmployeePageWrite>;
-    let confirmed = false;
+    let confirmed: boolean | 'recorded' = false;
     try {
-      settle = beginEmployeePageWrite(document);
+      settle = beginEmployeePageWrite(
+        document,
+        'employee:' + writeRequest.current.id,
+      );
       const response = await fetch(instanceUrl, {
         method: 'PATCH',
         headers: { ...props.headers, 'content-type': 'application/json' },
@@ -423,7 +426,7 @@ function EmployeeDetailsReader(
         instance.revision !== current.revision + 1
       )
         throw Error('员工设置回执不匹配，请重新读取详情。');
-      confirmed = true;
+      confirmed = 'recorded';
       if (!controller.signal.aborted) {
         props.onProfileUpdated?.(instance);
         refresh();

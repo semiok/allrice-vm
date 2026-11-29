@@ -276,7 +276,9 @@ function EmployeeNativePane({
   const frameSelection = useRef<DEntrySelectionInput | undefined>(undefined);
   const [source, setSource] = useState<string>();
   const [heldSource, setHeldSource] = useState<string>();
-  const [reconnectStatus, setReconnectStatus] = useState<'trying' | 'failed'>();
+  const [reconnectStatus, setReconnectStatus] = useState<
+    'trying' | 'offline' | 'failed'
+  >();
   const retryReconnect = useRef<(() => void) | undefined>(undefined);
   const [standaloneMemoryWrites] = useState(createEmployeeMemoryPageWrites);
   const bindMemoryWrites = owner?.bindMemoryWrites ?? standaloneMemoryWrites;
@@ -1549,7 +1551,18 @@ function EmployeeNativePane({
       doc.documentElement.inert = true;
       setHeldSource(previousSource);
       setSource(undefined);
-      setReconnectStatus('trying');
+      const connectionState = () => (navigator.onLine ? 'trying' : 'offline');
+      const updateConnection = () =>
+        setReconnectStatus((status) =>
+          status === 'failed' ? status : connectionState(),
+        );
+      window.addEventListener('offline', updateConnection, {
+        signal: recovery.signal,
+      });
+      window.addEventListener('online', updateConnection, {
+        signal: recovery.signal,
+      });
+      setReconnectStatus(connectionState());
       scopeId = resourceScopeId = undefined;
       releaseHeld = () => {
         oldWindow.postMessage(
@@ -1685,7 +1698,7 @@ function EmployeeNativePane({
         if (nextQuery.current !== displayedQuery.current) applyQuery();
       });
       retryReconnect.current = () => {
-        setReconnectStatus('trying');
+        setReconnectStatus(connectionState());
         retry();
       };
       return true;
@@ -2013,12 +2026,14 @@ function EmployeeNativePane({
           }}
         />
       ))}
-      {reconnectStatus === 'failed' && (
+      {(reconnectStatus === 'failed' || reconnectStatus === 'offline') && (
         <div className={styles.reconnecting} role="status">
           连接暂未恢复
-          <button type="button" onClick={() => retryReconnect.current?.()}>
-            重试连接
-          </button>
+          {reconnectStatus === 'failed' && (
+            <button type="button" onClick={() => retryReconnect.current?.()}>
+              重试连接
+            </button>
+          )}
         </div>
       )}
       {entryStatus}
