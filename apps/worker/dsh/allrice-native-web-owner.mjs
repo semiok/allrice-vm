@@ -2348,7 +2348,9 @@ export function applyNativeWebOwner(
     if (modelAdapter !== undefined) {
       // A retained profile can have overdue work. Only the native scheduler
       // delivers it, after the managed adapter, route and session hooks exist.
-      await managed.mountSchedule(ctx, modelAdapter.cliPath);
+      ctx.provide('allriceManagedScheduleReady', true);
+      await ctx.loader.await();
+      if (!ctx.get('schedule')) throw Error('Native schedule did not start');
     }
     if (!current()) return;
     publicationStage = 'mux';

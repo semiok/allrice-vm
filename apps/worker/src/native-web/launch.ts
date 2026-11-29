@@ -295,11 +295,6 @@ import { apply as applyManagedSearch, observeManagedSearchCalls } from './allric
 export { inject, name } from './owner.mjs';
 export function apply(ctx, config) {
   return applyNativeWebOwner(ctx, config, registerManagedGatewayAdapter, {
-    async mountSchedule(scope, cliPath) {
-      const require = createRequire(cliPath);
-      const native = await import(pathToFileURL(require.resolve('@deepseek-ai/dsh-schedule')).href);
-      await scope.plugin(native.default, {});
-    },
     async applyManagedSearch(scope, settings) {
       const require = createRequire(settings.cliPath);
       const { WebError } = await import(pathToFileURL(require.resolve('@deepseek-ai/dsh-web')).href);
@@ -390,7 +385,7 @@ export function apply(ctx, config) {
           ...(modelAdapter
             ? [
                 { id: 'llm-pi-ai', disabled: true },
-                { id: 'schedule', disabled: true },
+                { id: 'schedule', inject: ['allriceManagedScheduleReady'] },
                 { id: 'web-search-deepseek', disabled: true },
                 {
                   id: 'agent-default-model',

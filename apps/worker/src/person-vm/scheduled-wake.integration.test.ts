@@ -9,6 +9,8 @@ import {
   createPostgresPersonVmScheduledWakeStore,
   createDedicatedDatabase,
   createEmployeeInstance,
+  listDEntryNativeRunCandidates,
+  publishDEntryNativeRunTerminal,
   readContentPrincipal,
   readPersonVmWakeRoster,
 } from '@allrice/database';
@@ -20,6 +22,7 @@ import {
 } from '@deepseek-ai/dsh-schedule';
 import { MessageId } from '@deepseek-ai/dsh-llm/brand';
 import { SessionId } from '@deepseek-ai/dsh-session';
+import { EgressError } from '@allrice/egress-gateway';
 import {
   createModelGateway,
   createNativeModelCallReferences,
@@ -351,10 +354,13 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
     return { f, h, vmStore, planId, store, user, makeDue, runDue, planStatus };
   }
 
-  it.each(['running', 'scheduled-wake'] as const)(
+  it.each(['running', 'scheduled-wake', 'compaction'] as const)(
     'meters an exact native reminder without a login in the %s VM',
     { timeout: 30000 },
     async (origin) => {
+      const kind = origin === 'compaction' ? 'compaction' : 'assistant';
+      const referencePath =
+        kind === 'compaction' ? '/v1/reference/compaction' : '/v1/reference';
       const retained =
         origin === 'scheduled-wake' ? await retainedFixture() : undefined;
       const f = retained?.f ?? (await fixture());
@@ -437,16 +443,16 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
         admission: new FixtureAdmission().injection,
         provider: {
           ...native.provider,
-          fetchOwned: transport.fetchOwned,
+          async fetchOwned(fetch, request, init) {
+            await revokeBeforeDispatch?.();
+            return transport.fetchOwned(fetch, request, init);
+          },
           stream(call, modelInput, active) {
             return native.provider.stream(
               { ...call, provider: native.route.provider },
               modelInput,
               active,
             );
-          },
-          async assertDispatchCurrent() {
-            await revokeBeforeDispatch?.();
           },
         },
       });
@@ -489,12 +495,13 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
           _context: unknown,
           _address: unknown,
           caller: AbortSignal,
-          _kind: unknown,
+          requestedKind: unknown,
           verify: (signal: AbortSignal) => Promise<void>,
         ) {
           await verify(caller);
+          expect(requestedKind).toBe(kind);
           return {
-            kind: 'assistant',
+            kind,
             id: attemptId,
             turn,
             cursor: turn + 10,
@@ -579,8 +586,11 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
         const active = new AbortController();
         res.once('close', () => active.abort());
         void (async () => {
-          if (req.url === '/v1/reference') {
-            const resolved = await installed.references![0]!.resolve!(
+          if (req.url === referencePath) {
+            const referenceService = installed.references!.find(
+              (service) => service.path === referencePath,
+            )!;
+            const resolved = await referenceService.resolve!(
               req,
               binding,
               active.signal,
@@ -621,14 +631,22 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
           await gateway.handle(req, res, call, active.signal);
         })().catch((error: unknown) => {
           errors.push(error);
-          if (!res.headersSent) res.writeHead(403).end();
+          if (!res.headersSent)
+            res
+              .writeHead(
+                req.url !== referencePath ||
+                  (error instanceof EgressError && error.code === 'DENIED')
+                  ? 403
+                  : 502,
+              )
+              .end();
           else res.destroy();
         });
       });
       try {
         const url = await listen(server);
         const issue = () =>
-          fetch(url + '/v1/reference', {
+          fetch(url + referencePath, {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ sessionId, adapterId, recipient, ...route }),
@@ -714,6 +732,35 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
             dispatch_observed: false,
           }),
         ]);
+        if (!retained) {
+          const journalOwner = {
+            ...binding,
+            workspaceId,
+            employeeInstanceId,
+            employeeRelease: employeeVersionId,
+            vmInstanceId: binding.instanceId,
+          };
+          const { candidates } =
+            await listDEntryNativeRunCandidates(journalOwner);
+          const failed = candidates.find(
+            ({ attempt }) => attempt.turn === turn,
+          );
+          expect(failed?.prompt.source).toBe('dsh-native-schedule');
+          expect(
+            await publishDEntryNativeRunTerminal(
+              failed!,
+              {
+                sessionId,
+                turn,
+                sequence: turn + 20,
+                occurredAt: new Date().toISOString(),
+                reason: 'error',
+              },
+              release.signal,
+              { owner: journalOwner },
+            ),
+          ).toBe(true);
+        }
         revokeBeforeDispatch = undefined;
         if (!retained)
           await db`update allrice_memberships set active=true where user_id=${binding.personId}`;
