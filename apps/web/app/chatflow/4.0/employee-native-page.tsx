@@ -1108,12 +1108,15 @@ function EmployeeNativePane({
           void owner.confirmLogin().catch(() => {});
       }
       if (data.type === pageMuxAttach) {
-        const requestedScope = data.resourceScopeId ?? scopeId;
+        const { resourceScopeId: requestedScope, portId } = data;
         if (
           !carrier ||
           !scopeId ||
           !bindingRef ||
+          data.bindingRef !== bindingRef ||
           typeof requestedScope !== 'string' ||
+          typeof portId !== 'string' ||
+          event.ports.length !== 0 ||
           !mounted ||
           detached ||
           navigating ||
@@ -1128,29 +1131,15 @@ function EmployeeNativePane({
             current.getElementById('app')?.dataset.bindingRef !== bindingRef
           )
             return;
-          const { portId } = data;
-          if (
-            typeof portId === 'string' &&
-            event.ports.length === 0 &&
-            data.bindingRef === bindingRef &&
-            data.resourceScopeId === requestedScope
-          ) {
-            const address = {
-              scopeId,
-              resourceScopeId: requestedScope,
-              bindingRef,
-            };
-            carrier.attachMux(
-              () => takePageMuxPort(current, portId, address),
-              requestedScope,
-            );
-          } else if (
-            !Object.hasOwn(data, 'portId') &&
-            event.ports.length === 1 &&
-            (data.bindingRef === undefined || data.bindingRef === bindingRef)
-          ) {
-            carrier.attachMux(event.ports[0]!, requestedScope);
-          }
+          const address = {
+            scopeId,
+            resourceScopeId: requestedScope,
+            bindingRef,
+          };
+          carrier.attachMux(
+            () => takePageMuxPort(current, portId, address),
+            requestedScope,
+          );
         } catch (error) {
           if (recovering && !retiringRecovery) reconnectMount?.reject(error);
           else if (prepare) finish('failed');
