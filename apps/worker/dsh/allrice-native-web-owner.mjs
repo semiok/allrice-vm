@@ -285,8 +285,7 @@ export function readScheduledMessage(message) {
   if (lines.length !== 3 || !lines[2].startsWith(payload)) return null;
   try {
     const batch = JSON.parse(lines[2].slice(payload.length));
-    if (!Array.isArray(batch) || !batch.length || batch.length > 64)
-      return null;
+    if (!Array.isArray(batch) || !batch.length) return null;
     const ids = batch.map((row) => row?.schedule_id);
     if (
       ids.some((id) => typeof id !== 'string' || !id || id.length > 256) ||

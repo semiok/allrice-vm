@@ -186,7 +186,11 @@ export function createMeteredTransport(options: {
   store: ModelGatewayStore;
   provider: GatewayProvider;
   signal: AbortSignal;
-  assertCurrent(signal: AbortSignal, checkpoint?: 'before-wire'): Promise<void>;
+  assertCurrent(signal: AbortSignal): Promise<void>;
+  withScheduledDispatch?(
+    signal: AbortSignal,
+    dispatch: (signal: AbortSignal) => Promise<void>,
+  ): Promise<void>;
   withContextCurrent?(
     signal: AbortSignal,
     authority: ModelDispatchAuthority | void,
@@ -448,13 +452,9 @@ export function createMeteredTransport(options: {
             // after obtaining the socket. It writes neither headers nor body
             // while the first nonempty chunk is withheld.
             await waitForWire(nativeClose.headersReady, sending, requestSignal);
-            await options.withContextCurrent(
-              requestSignal,
-              authority,
-              async () => {
-                if (scheduled)
-                  await options.assertCurrent(requestSignal, 'before-wire');
-                requestSignal.throwIfAborted();
+            await options.withContextCurrent(requestSignal, authority, () => {
+              const writeFirst = async (active: AbortSignal) => {
+                active.throwIfAborted();
                 authority?.assertCurrent();
                 if (authorized)
                   throw new ModelGatewayError('AUTHORIZATION_DENIED');
@@ -464,15 +464,19 @@ export function createMeteredTransport(options: {
                   await waitForWire(
                     nativeClose.bodyWritten,
                     sending,
-                    AbortSignal.any([requestSignal, AbortSignal.timeout(3000)]),
+                    AbortSignal.any([active, AbortSignal.timeout(3000)]),
                   );
                 } catch (error) {
                   // Stop the wire before unwinding the SQL locks.
                   contextStop.abort(error);
                   throw error;
                 }
-              },
-            );
+              };
+              if (!scheduled) return writeFirst(requestSignal);
+              if (!options.withScheduledDispatch)
+                throw new ModelGatewayError('AUTHORIZATION_DENIED');
+              return options.withScheduledDispatch(requestSignal, writeFirst);
+            });
             if (!nativeClose.wroteBody)
               throw new ModelGatewayError('AUTHORIZATION_DENIED');
             dispatched = true;

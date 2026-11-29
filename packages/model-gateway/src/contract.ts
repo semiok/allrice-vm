@@ -65,10 +65,12 @@ export type ResolveModelRoute = (
 export interface ModelGatewayAuthority {
   /** Current membership, managed VM epoch, employee release, root/child tree,
    * Run/call and exact route. Never authorize by parsing this shape alone. */
-  assertCall(
+  assertCall(binding: ModelCallBinding, signal: AbortSignal): Promise<void>;
+  /** Holds scheduled authority only until the verified first upstream write. */
+  withScheduledDispatch?(
     binding: ModelCallBinding,
     signal: AbortSignal,
-    checkpoint?: 'before-wire',
+    dispatch: (signal: AbortSignal) => Promise<void>,
   ): Promise<void>;
   /** Trusted continuously watched exact call evidence, established at redeem.
    * A caller without a watcher retains the full authority check on delivery. */

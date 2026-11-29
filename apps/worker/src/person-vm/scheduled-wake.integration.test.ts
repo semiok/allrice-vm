@@ -486,6 +486,7 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
         },
       } satisfies ScheduleCatalogEntry;
       let catalog: ScheduleCatalogEntry[] = [schedule];
+      let duringFirstWireRead: (() => Promise<void>) | undefined;
       const digest = createHash('sha256')
         .update(
           renderRecurringReminderBatchFraming([
@@ -532,6 +533,11 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
           caller: AbortSignal,
         ) {
           await verify(caller);
+          if (duringFirstWireRead) {
+            const race = duringFirstWireRead;
+            duringFirstWireRead = undefined;
+            await race();
+          }
           return catalog;
         },
         readScheduleDelivery: async () => undefined,
@@ -747,7 +753,19 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
         expect(pending.status).toBe(200);
         const { reference: pendingReference } = await pending.json();
         revokeBeforeDispatch = async () => {
-          if (retained) catalog = [];
+          if (origin === 'running') {
+            // This callback runs inside the final native read after wire
+            // readiness. The original root must not be archivable here.
+            duringFirstWireRead = async () => {
+              await expect(
+                db.begin(async (tx) => {
+                  await tx`set local lock_timeout = '100ms'`;
+                  await tx`update allrice_chat_sessions set archived_at=now() where id=${threadId}`;
+                }),
+              ).rejects.toMatchObject({ code: '55P03' });
+              catalog = [];
+            };
+          } else if (retained) catalog = [];
           else
             await db`update allrice_memberships set active=false where user_id=${binding.personId}`;
         };
@@ -788,6 +806,7 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
         revokeBeforeDispatch = undefined;
         if (!retained)
           await db`update allrice_memberships set active=true where user_id=${binding.personId}`;
+        catalog = [schedule];
         for (const denial of [
           'forged',
           'inactive',

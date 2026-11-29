@@ -16,6 +16,7 @@ import {
   IdentityError,
   getDEntryNativeRootPin,
   getDEntryScheduledRootPin,
+  withDEntryScheduledRootAuthority,
   type DEntryHistoryRootPin,
   getDatabase,
   watchDEntryNativeRosterAuthority,
@@ -96,6 +97,7 @@ type NativeModelSelection = Readonly<{
   scheduled?: Readonly<{
     profile: AssignedNativeWebCatalog;
     messages: readonly NativeScheduledMessage[];
+    rootOriginDigest: string;
     readPin(signal: AbortSignal): Promise<DEntryHistoryRootPin>;
   }>;
 }>;
@@ -419,6 +421,9 @@ type Installed = Awaited<
   ReturnType<ProductionNativeModelExecution['attach']>
 > & {
   assertCall: ModelGatewayAuthority['assertCall'];
+  withScheduledDispatch: NonNullable<
+    ModelGatewayAuthority['withScheduledDispatch']
+  >;
   deliverySignal(call: ModelCallBinding): AbortSignal;
   assertDeliveryObserved(
     call: ModelCallBinding,
@@ -447,9 +452,13 @@ export function createProductionNativeModelExecution(
 
   return {
     authority: {
-      async assertCall(call, signal, checkpoint) {
+      async assertCall(call, signal) {
         if (!installed) return reject();
-        await installed.assertCall(call, signal, checkpoint);
+        await installed.assertCall(call, signal);
+      },
+      async withScheduledDispatch(call, signal, dispatch) {
+        if (!installed) return reject();
+        await installed.withScheduledDispatch(call, signal, dispatch);
       },
       deliverySignal(call) {
         if (!installed) return reject();
@@ -1527,7 +1536,12 @@ export function createProductionNativeModelExecution(
           sessionId: wanted.sessionId,
           forkedFromNativeSessionId: pin.forkedFromNativeSessionId,
           authorityKey: operationId,
-          scheduled: { profile, messages, readPin },
+          scheduled: {
+            profile,
+            messages,
+            readPin,
+            rootOriginDigest: publishedPin.rootOriginDigest,
+          },
           async assertObserved(signal) {
             const guard = AbortSignal.any([signal, profile.revoked]);
             await assertOwnerSchedule(
@@ -1694,46 +1708,80 @@ export function createProductionNativeModelExecution(
           )
             return reject();
           const route = await assertCallRoute(call, active);
-          if (owned.scheduled) {
+          if (owned.scheduled && checkpoint !== 'before-wire') {
             const final = AbortSignal.any([active, route, profile.revoked]);
-            // Keep async SQL and route work ahead of the final native read.
-            // The wire fence still owns the unreleased request body here.
-            if (checkpoint === 'before-wire')
-              await owned.scope.assertCurrent(final);
             await assertOwnerSchedule(
               profile.owner,
-              async (current) => {
-                if (checkpoint !== 'before-wire')
-                  return owned.scope.assertCurrent(current);
-                current.throwIfAborted();
-                const now = host.startup.catalog(
-                  call.vm,
-                  call.employeeInstanceId,
-                );
-                now.revoked.throwIfAborted();
-                if (
-                  now.owner !== profile.owner ||
-                  now.bindingRef !== profile.bindingRef ||
-                  calls.get(call.native.callId) !== owned
-                )
-                  return reject();
-              },
+              (current) => owned.scope.assertCurrent(current),
               call.native.sessionId,
               owned.scheduled,
               final,
             );
             final.throwIfAborted();
           }
-          return { owner: profile.owner, attempt };
+          return { owner: profile.owner, attempt, profile, owned, route };
         });
       }
-      async function assertCall(
-        call: ModelCallBinding,
-        signal: AbortSignal,
-        checkpoint?: 'before-wire',
-      ) {
-        await readAuthorizedCall(call, signal, checkpoint);
+      async function assertCall(call: ModelCallBinding, signal: AbortSignal) {
+        await readAuthorizedCall(call, signal);
       }
+
+      const withScheduledDispatch: Installed['withScheduledDispatch'] = (
+        call,
+        signal,
+        dispatch,
+      ) =>
+        run(signal, async (active) => {
+          const { profile, owned, route } = await readAuthorizedCall(
+            call,
+            active,
+            'before-wire',
+          );
+          if (!owned.scheduled || !owned.delivery) return reject();
+          const locked = AbortSignal.any([
+            active,
+            route,
+            profile.revoked,
+            owned.delivery,
+            AbortSignal.timeout(5000),
+          ]);
+          const verify = async (current: AbortSignal) => {
+            current.throwIfAborted();
+            owned.scope.assertObservedNow();
+            const now = host.startup.catalog(call.vm, call.employeeInstanceId);
+            now.revoked.throwIfAborted();
+            if (
+              now.owner !== profile.owner ||
+              now.bindingRef !== profile.bindingRef ||
+              calls.get(call.native.callId) !== owned
+            )
+              return reject();
+          };
+          await withDEntryScheduledRootAuthority(
+            call.vm,
+            profile.endpoint,
+            call.native.rootSessionId,
+            locked,
+            async (pin) => {
+              if (
+                !sameDEntryIdentity(pin.identity, owned.scope.identity) ||
+                (owned.scope.scheduled &&
+                  pin.rootOriginDigest !==
+                    owned.scope.scheduled.rootOriginDigest)
+              )
+                return reject();
+              await assertOwnerSchedule(
+                profile.owner,
+                verify,
+                call.native.sessionId,
+                owned.scheduled!,
+                locked,
+              );
+              await verify(locked);
+              await dispatch(locked);
+            },
+          );
+        });
 
       const webSearch = input.webSearch;
       function searchService(): ManagedHostService[] {
@@ -2418,6 +2466,7 @@ export function createProductionNativeModelExecution(
       let closing: Promise<void> | undefined;
       const owner: Installed = {
         assertCall,
+        withScheduledDispatch,
         confirmStopped: input.confirmTransportStopped,
         deliverySignal(call) {
           const entry = calls.get(call.native.callId);
@@ -2437,6 +2486,34 @@ export function createProductionNativeModelExecution(
             return reject();
           entry.delivery.throwIfAborted();
           await entry.scope.assertObserved(signal);
+          // A human watcher does not observe removal of a coalesced reminder.
+          if (entry.scheduled && !entry.scope.scheduled) {
+            const profile = host.startup.catalog(
+              call.vm,
+              call.employeeInstanceId,
+            );
+            if (
+              !sameVmBinding(profile.receipt.binding, call.vm) ||
+              profile.owner.nativeInstanceId !== call.native.instanceId ||
+              profile.owner.modelAdapterId !== call.native.profile
+            )
+              return reject();
+            const active = AbortSignal.any([
+              signal,
+              entry.delivery,
+              profile.revoked,
+            ]);
+            await assertOwnerSchedule(
+              profile.owner,
+              async (current) => {
+                current.throwIfAborted();
+                entry.scope.assertObservedNow();
+              },
+              call.native.sessionId,
+              entry.scheduled,
+              active,
+            );
+          }
           entry.delivery.throwIfAborted();
         },
         readModelImage(call, ref, target, signal) {

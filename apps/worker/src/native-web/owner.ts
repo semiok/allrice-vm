@@ -109,7 +109,6 @@ const scheduledMessages = z
         scheduleIds: z
           .array(z.string().min(1).max(256))
           .min(1)
-          .max(64)
           .refine((ids) => new Set(ids).size === ids.length),
         digest: z.string().regex(/^[a-f0-9]{64}$/),
       })

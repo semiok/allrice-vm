@@ -144,6 +144,45 @@ export function readLockedDEntryNativeRootPin(
   return readPin(tx, identity, false, true);
 }
 
+async function readScheduledPin(
+  tx: TransactionSql,
+  binding: PersonVmBinding,
+  employee: PersonVmWebRoster['entries'][number],
+  nativeSessionId: string,
+  lock: boolean,
+) {
+  const [vm] = await tx<{ published: boolean }[]>`
+    select (phase='running' and lease_owner is null) as published
+    from person_virtual_machines
+    where person_id=${binding.personId} and organization_id=${binding.organizationId}
+      and vm_id=${binding.vmId} and instance_id=${binding.instanceId}
+      and lease_epoch=${binding.leaseEpoch} and phase in ('starting','running')
+      and disk_retained and egress_receipt is not null
+    ${lock ? tx`for share nowait` : tx``}`;
+  if (!vm || !(await readPersonVmWakeRoster(tx, binding, [employee], lock)))
+    return deny();
+  const rows = await tx<{ id: string; root: unknown }[]>`
+    select id, d_entry_native_root as root from allrice_chat_sessions
+    where organization_id=${binding.organizationId} and workspace_id=${employee.workspaceId}
+      and owner_id=${binding.personId} and execution_generation='4.0'
+      and visibility='private' and archived_at is null
+      and coalesce(employee_instance_id, employee_assignment_id)=${employee.employeeInstanceId}
+      and d_entry_native_root->>'nativeSessionId'=${nativeSessionId}
+    limit 2 ${lock ? tx`for share nowait` : tx``}`;
+  if (rows.length !== 1) return deny();
+  const pin = projectPin(rows[0]!.root, {
+    workspaceId: employee.workspaceId,
+    employeeInstanceId: employee.employeeInstanceId,
+    employeeRevision: employee.employeeRevision,
+    employeeVersionId: employee.employeeVersionId,
+    organizationId: binding.organizationId,
+    personId: binding.personId,
+    threadId: rows[0]!.id,
+  });
+  if (pin.vmId !== binding.vmId) return deny();
+  return vm.published ? pin : null;
+}
+
 /** Host-side resource gate for a proven DSH schedule delivery. The current
  * roster check is the same session-independent authority used by scheduled
  * wake. The immutable root pin belongs to the disk, not its original epoch. */
@@ -159,39 +198,39 @@ export async function getDEntryScheduledRootPin(
     'isolation level repeatable read read only',
     async (tx) => {
       await tx`set local statement_timeout = '2s'`;
-      const [vm] = await tx<{ published: boolean }[]>`
-      select (phase='running' and lease_owner is null) as published
-      from person_virtual_machines
-      where person_id=${binding.personId} and organization_id=${binding.organizationId}
-        and vm_id=${binding.vmId} and instance_id=${binding.instanceId}
-        and lease_epoch=${binding.leaseEpoch} and phase in ('starting','running')
-        and disk_retained and egress_receipt is not null`;
-      if (!vm || !(await readPersonVmWakeRoster(tx, binding, [employee])))
-        return deny();
-      const rows = await tx<{ id: string; root: unknown }[]>`
-      select id, d_entry_native_root as root from allrice_chat_sessions
-      where organization_id=${binding.organizationId} and workspace_id=${employee.workspaceId}
-        and owner_id=${binding.personId} and execution_generation='4.0'
-        and visibility='private' and archived_at is null
-        and coalesce(employee_instance_id, employee_assignment_id)=${employee.employeeInstanceId}
-        and d_entry_native_root->>'nativeSessionId'=${nativeSessionId}
-      limit 2`;
-      if (rows.length !== 1) return deny();
-      const pin = projectPin(rows[0]!.root, {
-        workspaceId: employee.workspaceId,
-        employeeInstanceId: employee.employeeInstanceId,
-        employeeRevision: employee.employeeRevision,
-        employeeVersionId: employee.employeeVersionId,
-        organizationId: binding.organizationId,
-        personId: binding.personId,
-        threadId: rows[0]!.id,
-      });
-      if (pin.vmId !== binding.vmId) return deny();
-      return vm.published ? pin : null;
+      return readScheduledPin(tx, binding, employee, nativeSessionId, false);
     },
   );
   signal.throwIfAborted();
   return pin;
+}
+
+/** Retain the current roster, running epoch and exact root through the bounded
+ * first-write callback. A concurrent authority writer wins or waits. */
+export function withDEntryScheduledRootAuthority(
+  binding: PersonVmBinding,
+  employee: PersonVmWebRoster['entries'][number],
+  nativeSessionId: string,
+  signal: AbortSignal,
+  send: (pin: DEntryHistoryRootPin) => Promise<void>,
+  sql = getDatabase(),
+) {
+  signal.throwIfAborted();
+  return sql.begin(async (tx) => {
+    signal.throwIfAborted();
+    await tx`set local statement_timeout = '2s'`;
+    await tx`set local lock_timeout = '500ms'`;
+    const pin = await readScheduledPin(
+      tx,
+      binding,
+      employee,
+      nativeSessionId,
+      true,
+    );
+    if (!pin) return deny();
+    signal.throwIfAborted();
+    await send(pin);
+  });
 }
 
 /** Cold, owner-only persistent read. Missing/claim-only never creates or wakes. */

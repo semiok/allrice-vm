@@ -9,7 +9,10 @@ import { MessageId } from '@deepseek-ai/dsh-llm/brand';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import { expect, it, vi } from 'vitest';
 // @ts-expect-error The sealed guest plugin is copied as JavaScript.
-import { readPromptOrigins } from '../../dsh/allrice-native-web-owner.mjs';
+import {
+  readPromptOrigins,
+  readScheduledMessage,
+} from '../../dsh/allrice-native-web-owner.mjs';
 import {
   assertScheduledDelivery,
   checkScheduledDelivery,
@@ -45,6 +48,23 @@ const proof = {
     )
     .digest('hex'),
 };
+
+it('accepts the complete native batch of 65 due reminders on the same session', () => {
+  const batch = Array.from({ length: 65 }, (_, index) => ({
+    ...rows[0]!,
+    id: ScheduleId('reminder-' + index),
+  }));
+  const content = renderRecurringReminderBatchFraming(
+    batch.map((record) => ({ record, occurrenceAt })),
+  );
+  const observed = readScheduledMessage({
+    id: messageId,
+    source: { kind: 'schedule' },
+    content: [{ type: 'text', text: content }],
+  });
+  expect(observed).toMatchObject({ scheduleIds: batch.map(({ id }) => id) });
+  expect(checkScheduledDelivery(batch, sessionId, [observed])).toBe(true);
+});
 
 it('requires a matching delivery from every active native schedule and binds its full content', () => {
   expect(checkScheduledDelivery(rows, sessionId, [proof])).toBe(true);
