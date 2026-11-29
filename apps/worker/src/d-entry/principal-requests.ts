@@ -140,6 +140,7 @@ export type DEntryPageHandle = Readonly<{
   assertCurrent(signal: AbortSignal): Promise<void>;
   requestNativeTitle(nativeSessionId: string): void;
   syncNativeTitle(nativeSessionId: string, signal: AbortSignal): Promise<void>;
+  subscribeDirectoryChanges?(notify: () => void): () => void;
   watchFollow(
     signal: AbortSignal,
   ): Promise<Awaited<ReturnType<typeof openFollowAuthority>> | undefined>;
@@ -682,6 +683,7 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
                 );
                 runningSignal.throwIfAborted();
                 const titleRequests = new Map<string, boolean>();
+                const directoryChanges = new Set<() => void>();
                 let titleJob: Promise<void> | undefined;
                 const page: DEntryPageHandle = {
                   scope,
@@ -772,6 +774,10 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
                       titleJob = undefined;
                     });
                   },
+                  subscribeDirectoryChanges(notify) {
+                    directoryChanges.add(notify);
+                    return () => directoryChanges.delete(notify);
+                  },
                   async syncNativeTitle(nativeSessionId, active) {
                     if (!pin) return;
                     await page.assertCurrent(active);
@@ -796,7 +802,7 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
                       })
                     )
                       return;
-                    await syncDEntryNativeRootTitle(
+                    const titleChanged = await syncDEntryNativeRootTitle(
                       auth.context,
                       root,
                       page.vmBinding,
@@ -827,6 +833,8 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
                       },
                       active,
                     );
+                    if (titleChanged && !lifetime.aborted && !active.aborted)
+                      directoryChanges.forEach((notify) => notify());
                   },
                   async authorizeFollow(nativeSessionId, active) {
                     // Drain dispatched catalog work before retiring this page.

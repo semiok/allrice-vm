@@ -328,7 +328,9 @@ it
           if (title) {
             projectedTitles.push(title);
             projectedThreads.push(pin.identity.threadId);
+            return true;
           }
+          return false;
         });
       closes.push(async () => {
         sync.mockRestore();
@@ -1407,7 +1409,8 @@ it
                 <script>
                   const frame = document.querySelector('iframe');
                   const carrier = DEntryCarrier.openNativePageCarrier(
-                    ${JSON.stringify(f.identity)}, ${JSON.stringify(f.selection)}, () => {}
+                    ${JSON.stringify(f.identity)}, ${JSON.stringify(f.selection)}, () => {},
+                    ${scenario === 'native-title' ? '{ onDirectoryChanged() {} }' : '{}'}
                   );
                   carrier.ready.then(({scopeReference}) => {
                     const scopeId = scopeReference.scopeId;
@@ -1686,6 +1689,7 @@ it
     const joinedScopes = new Set<string>();
     const closedSockets = new Set<string>();
     let lastScopeId: string | undefined;
+    const directoryNotices: string[] = [];
     const firstItems: string[] = [];
     const followed = new Set<string>();
     const followAddresses = new Map<
@@ -1728,6 +1732,8 @@ it
       });
       socket.on('framereceived', ({ payload }) => {
         const frame = JSON.parse(payload.toString());
+        if (frame.type === 'item' && frame.value.type === 'directory-changed')
+          directoryNotices.push(frame.value.scopeId);
         if (frame.type === 'item' && frame.value.type === 'opened')
           lastScopeId = attachedScope = frame.value.scopeReference.scopeId;
         if (frame.type === 'item' && frame.value.type === 'switched') {
@@ -2091,6 +2097,8 @@ it
           registered.thread.id,
           registered.thread.id,
         ]);
+        // A baseline shell does not offer the directory subprotocol.
+        expect(directoryNotices).toEqual([]);
         await context.close();
         return;
       }
@@ -2121,10 +2129,14 @@ it
           if (index === 0) await titleRead.promise;
         }
         expect(projectedTitles).toEqual([]);
+        expect(directoryNotices).toEqual([]);
       } finally {
         allowTitleWrite.resolve();
       }
       await vi.waitFor(() => expect(projectedTitles).toEqual(titles));
+      await vi.waitFor(() =>
+        expect(directoryNotices).toEqual([lastScopeId, lastScopeId]),
+      );
       expect(projectedThreads).toEqual([
         f.selection.threadId,
         f.selection.threadId,
@@ -2144,6 +2156,13 @@ it
       await row.getByText(observedTitle, { exact: true }).waitFor();
       await vi.waitFor(() =>
         expect(projectedTitles).toEqual([...titles, currentTitle]),
+      );
+      await vi.waitFor(() =>
+        expect(directoryNotices).toEqual([
+          lastScopeId,
+          lastScopeId,
+          lastScopeId,
+        ]),
       );
       expect(titleReads.slice(readsBeforeTimeout)).toEqual([
         observedTitle,

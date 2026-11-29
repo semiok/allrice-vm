@@ -17,6 +17,9 @@ import {
 import {
   pageClosing,
   pageCompletion,
+  pageDirectoryChanged,
+  pageDirectoryLoginChanged,
+  pageDirectoryRefresh,
   pageDocumentReady,
   pageEditorMounted,
   pageMuxAttach,
@@ -456,6 +459,12 @@ function EmployeeNativePane({
         const [remote, entry] = await Promise.all([close(), local.promise]);
         return remote === 'closed' && entry === 'closed';
       })()
+        .then((closed) => {
+          // The closing carrier can suppress a title notice whose write made
+          // it into the directory just before the Worker joined.
+          if (closed) owner?.directoryChanged();
+          return closed;
+        })
         .catch(() => false)
         .finally(() => {
           window.clearTimeout(closingNotice);
@@ -907,6 +916,7 @@ function EmployeeNativePane({
           throw Error('Invalid archived session receipt');
         unconfirmedArchives.delete(archivedThread);
         owner?.recordArchivedThread(archivedThread);
+        owner?.directoryChanged();
         return response;
       }
       return writeArchive()
@@ -957,6 +967,9 @@ function EmployeeNativePane({
             return;
           }
           target.scopeId = issued.scopeId;
+          // The Worker has joined the previous scope, including any title
+          // commit whose notification was fenced during the handoff.
+          owner?.directoryChanged();
         })
         .catch((error: unknown) => {
           if (switching !== target) return;
@@ -1018,6 +1031,11 @@ function EmployeeNativePane({
         scopeId,
       );
       if (!data) return;
+      if (owner?.ready() && !detached && !navigationClosed && !remoteRevoked) {
+        if (data.type === pageDirectoryChanged) owner.directoryChanged();
+        if (data.type === pageDirectoryLoginChanged)
+          void owner.confirmLogin().catch(() => {});
+      }
       if (
         data.type === pageMuxAttach &&
         event.ports.length === 1 &&
@@ -1405,6 +1423,16 @@ function EmployeeNativePane({
         },
         {
           warm,
+          onDirectoryChanged(changedScopeId) {
+            if (
+              !detached &&
+              !navigationClosed &&
+              !remoteRevoked &&
+              (changedScopeId === resourceScopeId ||
+                changedScopeId === switching?.scopeId)
+            )
+              owner?.directoryChanged(true);
+          },
           onSkillsRefreshed(refreshedScopeId) {
             if (
               !mounted ||
@@ -1494,6 +1522,8 @@ function EmployeeNativePane({
       const issued = opened.scopeReference;
       scopeId = resourceScopeId = issued.scopeId;
       lifetime.signal.throwIfAborted();
+      if (prepare && selection.threadId && !entry.selection.threadId)
+        owner?.directoryChanged(true);
       if (navigating) return;
       selectedEmployee = selection;
       frameSelection.current = selection;
@@ -1543,6 +1573,16 @@ function EmployeeNativePane({
     });
     const unregister = owner?.register({
       element: () => frame.current,
+      refreshDirectory() {
+        if (
+          scopeId &&
+          !detached &&
+          !navigating &&
+          !navigationClosed &&
+          !remoteRevoked
+        )
+          send(pageDirectoryRefresh);
+      },
       select: requestNavigation,
       restore,
       async retire() {

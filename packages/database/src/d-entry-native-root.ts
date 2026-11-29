@@ -254,14 +254,14 @@ export function syncDEntryNativeRootTitle(
   );
 }
 
-export function syncDEntryNativeRootArchive(
+export async function syncDEntryNativeRootArchive(
   context: RequestContext,
   root: DEntryHistoryRootPin,
   binding: MetadataBinding,
   readArchived: (signal: AbortSignal) => Promise<boolean>,
   signal: AbortSignal,
 ) {
-  return syncDEntryNativeRootMetadata(
+  await syncDEntryNativeRootMetadata(
     context,
     root,
     binding,
@@ -300,10 +300,11 @@ async function syncDEntryNativeRootMetadata(
   const row = (db: Sql | TransactionSql, lock = false) => db<
     {
       version: string;
+      title: string;
       employee_assignment_id: string;
       d_entry_native_root: unknown;
     }[]
-  >`select xmin::text as version, employee_assignment_id, d_entry_native_root
+  >`select xmin::text as version, title, employee_assignment_id, d_entry_native_root
     from allrice_chat_sessions where id=${identity.threadId}
       and organization_id=${identity.organizationId} and workspace_id=${identity.workspaceId}
       and owner_id=${identity.personId}
@@ -335,7 +336,7 @@ async function syncDEntryNativeRootMetadata(
     ensureRoot(before.d_entry_native_root);
     const metadata = await readMetadata(signal);
     signal.throwIfAborted();
-    if (!metadata) return;
+    if (!metadata) return false;
 
     const applied = await employeeAccessTransaction(
       sql,
@@ -373,7 +374,9 @@ async function syncDEntryNativeRootMetadata(
           where id=${identity.threadId} returning id`;
         if (!written) return deny();
         signal.throwIfAborted();
-        return true;
+        return {
+          titleChanged: 'title' in metadata && metadata.title !== before.title,
+        };
       },
       {
         retryLockBusy: () => !signal.aborted,
@@ -385,7 +388,7 @@ async function syncDEntryNativeRootMetadata(
       signal.throwIfAborted();
       throw error;
     });
-    if (applied) return;
+    if (applied) return applied.titleChanged;
   }
 }
 

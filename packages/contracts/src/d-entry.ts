@@ -152,6 +152,12 @@ export const DEntryPageRevokedSchema = z.strictObject({
 export const DEntryPageClosedSchema = z
   .object({ type: z.literal('closed'), scopeId: UuidSchema })
   .strict();
+export const dEntryDirectoryProtocol = 'allrice-directory-v1';
+export const dEntryDirectoryProtocolHeader = 'x-allrice-d-entry-directory';
+export const DEntryPageDirectoryChangedSchema = z.strictObject({
+  type: z.literal('directory-changed'),
+  scopeId: UuidSchema,
+});
 export const DEntryPageSkillRefreshSchema = z.strictObject({
   type: z.enum(['skills-changed', 'refresh-skills', 'skills-refreshed']),
   scopeId: UuidSchema,

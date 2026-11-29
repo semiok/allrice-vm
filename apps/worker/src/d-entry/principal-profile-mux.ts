@@ -15,6 +15,8 @@ import {
 } from '@deepseek-ai/dsh-typert-protocol';
 import {
   DEntryPageMuxQuerySchema,
+  dEntryDirectoryProtocol,
+  dEntryDirectoryProtocolHeader,
   DEntryPageRpcRequestSchema,
   DEntryPageUnarySchema,
   DEntryPageSwitchSchema,
@@ -141,6 +143,7 @@ type OwnedPage = {
   page?: DEntryPageHandle;
   resources?: ReturnType<typeof pageStreams>;
   stopSkillChanges?: () => void;
+  stopDirectoryChanges?: () => void;
   skillsChanged?: boolean;
   withdrawal?: { reason: unknown };
   operation: Promise<void>;
@@ -164,6 +167,7 @@ async function runOwner(
   },
   peer: WebSocket,
   connected: AbortSignal,
+  directoryUpdates: boolean,
 ) {
   const send = sendTo(peer);
   let streamId: string | undefined;
@@ -264,6 +268,7 @@ async function runOwner(
 
   function endPage(generation: OwnedPage | undefined, reason?: unknown) {
     generation?.stopSkillChanges?.();
+    generation?.stopDirectoryChanges?.();
     generation?.stop.abort(reason);
     if (!generation?.page) generation?.setup.abort(reason);
   }
@@ -304,6 +309,24 @@ async function runOwner(
       Boolean(shared),
     );
     current = generation;
+    if (directoryUpdates)
+      generation.stopDirectoryChanges = page.subscribeDirectoryChanges?.(() => {
+        const scopeId = page.scope.opened.scopeId;
+        if (
+          !streamId ||
+          generation !== current ||
+          scopeId !== publishedScopeId ||
+          requestedClose ||
+          generation.stop.signal.aborted
+        )
+          return;
+        // Directory refresh is advisory and never tears down the page carrier.
+        void send({
+          type: 'item',
+          streamId,
+          value: { type: 'directory-changed', scopeId },
+        }).catch(() => {});
+      });
     generation.stopSkillChanges = page.scope.subscribeSkillChanges?.(() => {
       if (
         !streamId ||
@@ -1037,7 +1060,15 @@ export function createDEntryPageMux(
             );
           } else {
             await pages.authorizeUpgrade(token, input, connected, warm === '1');
-            await runOwner(pages, token, input, await accept(), connected);
+            await runOwner(
+              pages,
+              token,
+              input,
+              await accept(),
+              connected,
+              request.headers[dEntryDirectoryProtocolHeader] ===
+                dEntryDirectoryProtocol,
+            );
           }
         })
         .catch(async (error) => {
