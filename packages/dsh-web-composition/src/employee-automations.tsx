@@ -15,11 +15,10 @@ import {
 } from '../../../apps/web/lib/d-entry/schedule-directory';
 import styles from './employee-automations.module.css';
 
-type Employee = { id: string; name: string };
+type Employee = { id: string; name: string; workspaceId: string };
 type Navigation = {
-  employees(): Promise<Employee[]>;
-  create(employeeId: string): void;
-  open(employeeId: string, threadId: string): void;
+  create(employee: Employee): void;
+  open(employee: Employee, threadId: string): void;
 };
 type Sessions = {
   ids: readonly string[];
@@ -31,6 +30,7 @@ type NativeProps = {
   useCatalog: <T>(select: (value: Catalog) => T) => T;
   onOpenSession(sessionId: string): void;
   onNewTask?(): void;
+  onRetry(): Promise<void>;
 };
 
 function showEmployeeLabels(
@@ -97,7 +97,7 @@ function wrapSchedule(
     const sessions = props.useSessions((value) => value);
     const catalog = props.useCatalog((value) => value);
     const employees = new Map(
-      directory?.employees.map(({ id, name }) => [id, name]),
+      directory?.employees.map((employee) => [employee.id, employee]),
     );
     const tasks = new Map(directory?.tasks.map((row) => [row.id, row]));
     const links = new Map(directory?.tasks.map((row) => [row.sessionId, row]));
@@ -115,7 +115,9 @@ function wrapSchedule(
       const title = projected.byId[sessionId]?.title;
       projected.byId[sessionId] = {
         ...projected.byId[sessionId],
-        title: [employees.get(employeeId), title].filter(Boolean).join(' · '),
+        title: [employees.get(employeeId)?.name, title]
+          .filter(Boolean)
+          .join(' · '),
       };
     }
     useEffect(() => {
@@ -124,9 +126,12 @@ function wrapSchedule(
     }, [directory]);
 
     function start() {
-      void navigation.employees().then(
-        (people) => {
-          if (people.length === 1) navigation.create(people[0]!.id);
+      const ready = directory ? Promise.resolve() : props.onRetry();
+      void ready.then(
+        () => {
+          const people = getScheduleDirectory()?.employees ?? [];
+          setFailure(people.length === 0);
+          if (people.length === 1) navigation.create(people[0]!);
           else if (people.length > 1) setChoices(people);
         },
         () => setFailure(true),
@@ -152,7 +157,9 @@ function wrapSchedule(
         }
         onOpenSession={(id) => {
           const link = links.get(id);
-          if (link?.threadId) navigation.open(link.employeeId, link.threadId);
+          const employee = link && employees.get(link.employeeId);
+          if (link?.threadId && employee)
+            navigation.open(employee, link.threadId);
           else setFailure(true);
         }}
         {...(manager && { onNewTask: start })}
@@ -183,17 +190,17 @@ function wrapSchedule(
             onClose={() => setChoices(null)}
           >
             <div className={styles.choices}>
-              {choices.map(({ id, name }, index) => (
+              {choices.map((employee, index) => (
                 <Button
-                  key={id}
+                  key={employee.id}
                   variant="outline"
                   data-modal-autofocus={index === 0 ? '' : undefined}
                   onClick={() => {
                     setChoices(null);
-                    navigation.create(id);
+                    navigation.create(employee);
                   }}
                 >
-                  {name}
+                  {employee.name}
                 </Button>
               ))}
             </div>

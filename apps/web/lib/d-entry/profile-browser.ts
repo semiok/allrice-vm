@@ -428,7 +428,10 @@ export function nativeProfileDocument(
     transport: {
       fetch(input: string | URL, init: RequestInit) {
         const isThreadWrite =
-          input === 'api/session/create' || input === 'api/session/fork';
+          input === 'api/session/create' ||
+          input === 'api/session/fork' ||
+          input === 'api/schedule/update' ||
+          input === 'api/schedule/delete';
         if (isThreadWrite && switching)
           return Promise.reject(
             new DOMException(
@@ -475,11 +478,15 @@ export function nativeProfileDocument(
               const bytes = await reply.arrayBuffer();
               signal.throwIfAborted();
               if (request.method === 'schedule/catalog') {
-                const decoded = JSON.parse(new TextDecoder().decode(bytes));
-                const { scheduleDirectory, ...native } = decoded;
-                publishScheduleDirectory(scheduleDirectory);
-                if (scheduleDirectory)
-                  return Response.json(native, { status: reply.status });
+                try {
+                  const decoded = JSON.parse(new TextDecoder().decode(bytes));
+                  const { scheduleDirectory, ...native } = decoded;
+                  publishScheduleDirectory(scheduleDirectory);
+                  if (scheduleDirectory)
+                    return Response.json(native, { status: reply.status });
+                } catch {
+                  publishScheduleDirectory(null);
+                }
               }
               if (
                 request.method === 'session/create' ||

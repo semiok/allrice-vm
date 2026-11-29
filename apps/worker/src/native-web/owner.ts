@@ -70,6 +70,12 @@ import {
   type NativeToolObservation,
   type PublishNativeMemoryCall,
 } from './prompt-observation.js';
+
+declare module '@deepseek-ai/dsh-typert-protocol' {
+  interface TypertRemoteEventSelection {
+    'schedule/changed': true;
+  }
+}
 import type { DEntryFixedProfileSource } from '../d-entry/released-profile.js';
 import { nativeWebSkillSource } from './skill-source.js';
 import { DEntryNativeRootRejected } from '../d-entry/native-owner.js';

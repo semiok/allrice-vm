@@ -5,6 +5,7 @@ export * from './employeehub.ts';
 export * from './employee-instances.ts';
 export {
   preparePersonNativeWebRoster,
+  readPersonAutomationRoster,
   readPersonNativeWebRoster,
   type PersonNativeWebRoster,
 } from './native-web-roster.ts';

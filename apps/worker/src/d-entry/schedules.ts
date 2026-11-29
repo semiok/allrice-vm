@@ -7,11 +7,11 @@ import {
   DataAccessError,
   EmployeeInstanceError,
   getDEntryPageNativeRoot,
-  readDEntryEmployeeDirectory,
+  readPersonAutomationRoster,
 } from '@allrice/database';
 import { PersonVmError } from '@allrice/person-vm';
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-schedule/remote';
-import type { ScheduleCatalogEntry } from '@deepseek-ai/dsh-schedule';
+import type { ConnectionRpcResult } from '@deepseek-ai/dsh-client-connection';
 import { z } from 'zod';
 import {
   DEntryNativeUnavailable,
@@ -31,12 +31,20 @@ export type NativeScheduleAction = (typeof scheduleEndpoints)[number];
 type Binding = Awaited<
   ReturnType<typeof currentDEntryNativeOwner>
 >['view']['receipt']['binding'];
-
-const selectionFor = (identity: DEntryIdentity) => ({
-  workspaceId: identity.workspaceId,
-  employeeInstanceId: identity.employeeInstanceId,
-  ...(identity.threadId && { threadId: identity.threadId }),
-});
+type Employee = Awaited<ReturnType<typeof readPersonAutomationRoster>>[number];
+type ScheduleReply = {
+  result: ConnectionRpcResult<unknown>;
+  directory?: {
+    employees: (Employee & { available: boolean })[];
+    tasks: {
+      id: string;
+      sessionId: string;
+      employeeId: string;
+      threadId?: string;
+    }[];
+  };
+  authorize(active: AbortSignal): Promise<void>;
+};
 
 const unavailable = (error: unknown) =>
   error instanceof DEntryNativeUnavailable ||
@@ -53,9 +61,8 @@ const unavailable = (error: unknown) =>
     ['not_found', 'authorization_denied'].includes(error.code));
 
 const aliasPrefix = 'allrice-schedule:';
-function alias(employee: string, value: string) {
-  return aliasPrefix + employee + ':' + value;
-}
+const alias = (employee: Employee, value: string) =>
+  aliasPrefix + employee.id + ':' + value;
 
 function unalias(value: string, local: string) {
   if (!value.startsWith(aliasPrefix)) return { employee: local, value };
@@ -70,6 +77,13 @@ function unalias(value: string, local: string) {
   };
 }
 
+async function joinAll<T>(work: Promise<T>[]) {
+  return (await Promise.allSettled(work)).map((item) => {
+    if (item.status === 'rejected') throw item.reason;
+    return item.value;
+  });
+}
+
 export function createDEntryScheduleReader(
   deps: Pick<DEntryHttpDependencies, 'identity' | 'owners'>,
   source: {
@@ -78,195 +92,192 @@ export function createDEntryScheduleReader(
     binding: Binding;
     assertCurrent(signal: AbortSignal): Promise<void>;
   },
-  directory = readDEntryEmployeeDirectory,
+  directory = readPersonAutomationRoster,
   findRoot = getDEntryPageNativeRoot,
 ) {
   const local = source.identity.employeeInstanceId;
-  const selection = selectionFor(source.identity);
-  async function getTarget(employeeInstanceId: string, signal: AbortSignal) {
-    const identity = await deps.identity(source.context, {
-      workspaceId: source.identity.workspaceId,
-      employeeInstanceId,
+  const readDirectory = (signal: AbortSignal) =>
+    directory(source.context, signal);
+  async function getTarget(employee: Employee, signal: AbortSignal) {
+    const context = { ...source.context, workspaceId: employee.workspaceId };
+    const identity = await deps.identity(context, {
+      workspaceId: employee.workspaceId,
+      employeeInstanceId: employee.id,
     });
     if (
       identity.personId !== source.identity.personId ||
       identity.organizationId !== source.identity.organizationId ||
-      identity.workspaceId !== source.identity.workspaceId ||
-      identity.employeeInstanceId !== employeeInstanceId ||
+      identity.workspaceId !== employee.workspaceId ||
+      identity.employeeInstanceId !== employee.id ||
       identity.threadId !== null
     )
       throw new DataAccessError('authorization_denied');
     const target = await currentDEntryNativeOwner(
       deps.owners,
-      source.context,
+      context,
       identity,
       signal,
     );
-    if (!sameDEntryVmBinding(source.binding, target.view.receipt.binding))
-      throw new DEntryNativeUnavailable();
-    return { ...target, identity };
-  }
-
-  async function getRoster(signal: AbortSignal) {
-    const roster = await directory(source.context, selection, signal);
-    return roster.employees.map(({ instanceId, currentVersion }) => ({
-      id: instanceId,
-      name: currentVersion.manifest.name,
-    }));
-  }
-
-  async function assertTarget(
-    target: Awaited<ReturnType<typeof getTarget>>,
-    signal: AbortSignal,
-  ) {
-    await source.assertCurrent(signal);
-    await target.owner.assertCurrent(source.context, signal);
-    signal.throwIfAborted();
-  }
-
-  async function findThread(
-    identity: DEntryIdentity,
-    nativeSessionId: string,
-    signal: AbortSignal,
-  ) {
-    const root = await findRoot(
-      source.context,
-      identity,
-      source.binding.vmId,
-      nativeSessionId,
-    );
-    signal.throwIfAborted();
     if (
-      !root ||
-      root.rootNativeSessionId !== nativeSessionId ||
-      root.vmId !== source.binding.vmId ||
-      !sameDEntryIdentity(root.identity, {
-        ...identity,
-        threadId: root.identity.threadId,
-      })
+      !target.view.controlReady ||
+      !target.owner.runSchedule ||
+      !sameDEntryVmBinding(source.binding, target.view.receipt.binding)
     )
-      return undefined;
-    return root.identity.threadId ?? undefined;
+      throw new DEntryNativeUnavailable();
+    const run = target.owner.runSchedule.bind(target.owner);
+    return {
+      identity,
+      context,
+      signal: target.signal,
+      run,
+      async authorize(caller: AbortSignal) {
+        const active = AbortSignal.any([caller, target.signal]);
+        await source.assertCurrent(active);
+        await target.owner.assertCurrent(context, active);
+        active.throwIfAborted();
+      },
+    };
+  }
+
+  async function readCatalog(employee: Employee, signal: AbortSignal) {
+    try {
+      const target = await getTarget(employee, signal);
+      const result = await target.run('schedule/catalog', {}, target.signal);
+      if (!result.ok) throw new DEntryNativeUnavailable();
+      const records = TYPERT_REMOTE.methods['schedule/catalog'].result
+        .create()
+        .parse(result.value);
+      const ids = [...new Set(records.map(({ sessionId }) => sessionId))];
+      const links = new Map(
+        await joinAll(
+          ids.map(async (nativeId) => {
+            try {
+              const root = await findRoot(
+                target.context,
+                target.identity,
+                source.binding.vmId,
+                nativeId,
+              );
+              target.signal.throwIfAborted();
+              return [
+                nativeId,
+                root &&
+                root.rootNativeSessionId === nativeId &&
+                root.vmId === source.binding.vmId &&
+                sameDEntryIdentity(root.identity, {
+                  ...target.identity,
+                  threadId: root.identity.threadId,
+                })
+                  ? (root.identity.threadId ?? undefined)
+                  : undefined,
+              ] as const;
+            } catch (error) {
+              target.signal.throwIfAborted();
+              if (!unavailable(error)) throw error;
+              return [nativeId, undefined] as const;
+            }
+          }),
+        ),
+      );
+      await target.authorize(signal);
+      return {
+        employee: { ...employee, available: true },
+        authorize: target.authorize,
+        rows: records.map((record) => {
+          // Reserve the adapter namespace, even for local IDs that require
+          // no translation. Never let a guest create a cross-owner alias.
+          if (
+            record.id.startsWith(aliasPrefix) ||
+            record.sessionId.startsWith(aliasPrefix)
+          )
+            throw new DEntryNativeUnavailable();
+          const translated =
+            employee.id === local
+              ? record
+              : {
+                  ...record,
+                  id: alias(employee, record.id),
+                  sessionId: alias(employee, record.sessionId),
+                };
+          return {
+            record: translated,
+            fact: {
+              id: translated.id,
+              sessionId: translated.sessionId,
+              employeeId: employee.id,
+              threadId: links.get(record.sessionId),
+            },
+          };
+        }),
+      };
+    } catch (error) {
+      signal.throwIfAborted();
+      if (!unavailable(error)) throw error;
+      return {
+        employee: { ...employee, available: false },
+        rows: [],
+        authorize: undefined,
+      };
+    }
   }
 
   return async (
     endpoint: NativeScheduleAction,
     args: Record<string, unknown>,
     signal: AbortSignal,
-  ) => {
+  ): Promise<ScheduleReply> => {
     await source.assertCurrent(signal);
     if (endpoint === 'schedule/catalog') {
       TYPERT_REMOTE.methods[endpoint]
         .input({ strict: true })
         .create()
         .parse(args);
-      const roster = await getRoster(signal);
-      const catalogs = await Promise.all(
-        roster.map(async (employee) => {
-          try {
-            const target = await getTarget(employee.id, signal);
-            if (!target.owner.runSchedule) throw new DEntryNativeUnavailable();
-            const result = await target.owner.runSchedule(
-              endpoint,
-              {},
-              target.signal,
-            );
-            if (!result.ok) throw new DEntryNativeUnavailable();
-            const records = TYPERT_REMOTE.methods[endpoint].result
-              .create()
-              .parse(result.value);
-            const foreign = employee.id !== local;
-            const ids = [...new Set(records.map((record) => record.sessionId))];
-            const links = new Map(
-              await Promise.all(
-                ids.map(
-                  async (id) =>
-                    [
-                      id,
-                      await findThread(
-                        target.identity,
-                        id,
-                        target.signal,
-                      ).catch((error: unknown) => {
-                        target.signal.throwIfAborted();
-                        if (!unavailable(error)) throw error;
-                        return undefined;
-                      }),
-                    ] as const,
-                ),
-              ),
-            );
-            await assertTarget(target, target.signal);
-            return {
-              ...employee,
-              target,
-              records: records.map((record) => {
-                if (
-                  record.id.startsWith(aliasPrefix) ||
-                  record.sessionId.startsWith(aliasPrefix)
-                )
-                  throw new DEntryNativeUnavailable();
-                return {
-                  record: foreign
-                    ? {
-                        ...record,
-                        id: alias(employee.id, record.id),
-                        sessionId: alias(employee.id, record.sessionId),
-                      }
-                    : record,
-                  threadId: links.get(record.sessionId),
-                };
-              }),
-            };
-          } catch (error) {
-            signal.throwIfAborted();
-            if (!unavailable(error)) throw error;
-            return { ...employee, target: undefined, records: [] };
-          }
-        }),
+      const roster = await readDirectory(signal);
+      const catalogs = await joinAll(
+        roster.map((employee) => readCatalog(employee, signal)),
       );
-      const currentIds = new Set((await getRoster(signal)).map(({ id }) => id));
-      const records = [];
-      const employees = [];
-      for (const employee of catalogs) {
-        if (!currentIds.has(employee.id)) continue;
-        if (employee.target)
-          await assertTarget(employee.target, employee.target.signal);
-        employees.push({
-          id: employee.id,
-          name: employee.name,
-          available: !!employee.target,
-        });
-        for (const { record, threadId } of employee.records) {
-          records.push({
-            record,
-            fact: {
-              id: record.id,
-              sessionId: record.sessionId,
-              employeeId: employee.id,
-              threadId,
-            },
-          });
-        }
-      }
+      const rows = catalogs.flatMap(({ rows }) => rows);
+      if (new Set(rows.map(({ fact }) => fact.id)).size !== rows.length)
+        throw new DEntryNativeUnavailable();
       return {
-        result: {
-          ok: true as const,
-          value: records.map(({ record }) => record),
+        result: { ok: true, value: rows.map(({ record }) => record) },
+        directory: {
+          employees: catalogs.map(({ employee }) => employee),
+          tasks: rows.map(({ fact }) => fact),
         },
-        directory: { employees, tasks: records.map(({ fact }) => fact) },
+        async authorize(active) {
+          await joinAll(
+            catalogs.flatMap(({ authorize }) =>
+              authorize ? [authorize(active)] : [],
+            ),
+          );
+          const current = await readDirectory(active);
+          if (
+            roster.length !== current.length ||
+            roster.some(
+              (employee, index) =>
+                employee.id !== current[index]?.id ||
+                employee.workspaceId !== current[index]?.workspaceId ||
+                employee.name !== current[index]?.name,
+            )
+          )
+            throw new DataAccessError('authorization_denied');
+        },
       };
     }
+
     const method = TYPERT_REMOTE.methods[endpoint];
     const { request } = method.input({ strict: true }).create().parse(args);
     const id = unalias(request.id, local);
     const session = unalias(request.sessionId, local);
     if (id.employee !== session.employee)
       throw new DataAccessError('authorization_denied');
-    const target = await getTarget(id.employee, signal);
-    if (!target.owner.runSchedule) throw new DEntryNativeUnavailable();
-    await assertTarget(target, target.signal);
-    const nativeRequest: Record<string, unknown> = {
+    const employee = (await readDirectory(signal)).find(
+      ({ id: employeeId }) => employeeId === id.employee,
+    );
+    if (!employee) throw new DataAccessError('authorization_denied');
+    const target = await getTarget(employee, signal);
+    const native: Record<string, unknown> = {
       ...request,
       id: id.value,
       sessionId: session.value,
@@ -280,29 +291,32 @@ export function createDEntryScheduleReader(
         .parse(args);
       if (expected.id !== request.id)
         throw new DataAccessError('authorization_denied');
-      nativeRequest.expected = {
-        ...expected,
-        id: id.value as ScheduleCatalogEntry['id'],
-      };
+      native.expected = { ...expected, id: id.value };
     }
-    const result = await target.owner.runSchedule(
+    await target.authorize(signal);
+    const result = await target.run(
       endpoint,
-      { request: nativeRequest },
+      { request: native },
       target.signal,
     );
-    await assertTarget(target, target.signal);
-    if (!result.ok || id.employee === local) return { result };
-    const native = method.result.create().parse(result.value);
-    const value =
-      'id' in native
-        ? {
-            ...native,
-            id: request.id,
-            ...('record' in native && {
-              record: { ...native.record, id: request.id },
-            }),
-          }
-        : native;
-    return { result: { ok: true as const, value } };
+    if (!result.ok || id.employee === local)
+      return { result, authorize: target.authorize };
+    const value = method.result.create().parse(result.value);
+    return {
+      result: {
+        ok: true,
+        value:
+          'id' in value
+            ? {
+                ...value,
+                id: request.id,
+                ...('record' in value && {
+                  record: { ...value.record, id: request.id },
+                }),
+              }
+            : value,
+      },
+      authorize: target.authorize,
+    };
   };
 }

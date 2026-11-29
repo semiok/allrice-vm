@@ -190,16 +190,16 @@ export function createDEntryPageRpc(
                 await page.assertCurrent(active);
                 let native: Response;
                 let created: string | undefined;
+                let authorizeSchedule:
+                  ((signal: AbortSignal) => Promise<void>) | undefined;
                 try {
                   const schedule = scheduleEndpoints.find(
                     (name) => name === endpoint,
                   );
                   if (schedule && page.schedule && page.root) {
-                    const { result, directory } = await page.schedule(
-                      schedule,
-                      args,
-                      active,
-                    );
+                    const { result, directory, authorize } =
+                      await page.schedule(schedule, args, active);
+                    authorizeSchedule = authorize;
                     native = Response.json({
                       ...reply(rpcId, result),
                       ...(directory && { scheduleDirectory: directory }),
@@ -298,6 +298,7 @@ export function createDEntryPageRpc(
                       .end(bytes),
                   async () => {
                     await page.assertCurrent(active);
+                    await authorizeSchedule?.(active);
                     if (!attachment) return;
                     const next = await authorizeAttachment();
                     if (
@@ -313,7 +314,9 @@ export function createDEntryPageRpc(
               if (
                 endpoint === 'session/create' ||
                 endpoint === 'session/fork' ||
-                endpoint === 'session/rename'
+                endpoint === 'session/rename' ||
+                endpoint === 'schedule/update' ||
+                endpoint === 'schedule/delete'
               )
                 await page.runThreadWrite(invoke);
               else await invoke();

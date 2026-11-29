@@ -428,12 +428,7 @@ export async function fixture(
     scheduleDirectory(...args) {
       return scheduleDirectory
         ? scheduleDirectory(...args)
-        : Promise.resolve({
-            ...f.identity,
-            viewerId: f.identity.personId,
-            employees: [],
-            sessions: [],
-          });
+        : Promise.resolve([]);
     },
     watchTerminal,
     historyRoot: (...args) =>

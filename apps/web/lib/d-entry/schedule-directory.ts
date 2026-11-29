@@ -4,6 +4,7 @@ const schema = z.object({
   employees: z.array(
     z.object({
       id: z.uuid(),
+      workspaceId: z.uuid(),
       name: z.string(),
       available: z.boolean(),
     }),

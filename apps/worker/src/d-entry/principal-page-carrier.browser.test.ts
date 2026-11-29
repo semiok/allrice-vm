@@ -413,25 +413,12 @@ it
         },
       );
       f.setFixtureSchedules(
-        async () => ({
-          ...f.identity,
-          viewerId: f.identity.personId,
-          employees: [...employeeNames].map(([id, name]) => {
-            const currentVersion = {
-              id: f.identity.employeeVersionId,
-              manifest: { name, description: undefined, appearance: undefined },
-            };
-            return {
-              id,
-              instanceId: id,
-              employeeId: id,
-              isDefault: id === f.identity.employeeInstanceId,
-              currentVersion,
-              versions: [currentVersion],
-            };
-          }),
-          sessions: [],
-        }),
+        async () =>
+          [...employeeNames].map(([id, name]) => ({
+            id,
+            name,
+            workspaceId: f.identity.workspaceId,
+          })),
         async (employeeId, endpoint, args, signal) => {
           signal.throwIfAborted();
           const task = tasks.get(employeeId);
@@ -456,7 +443,14 @@ it
             tasks.delete(employeeId);
             return { ok: true, value: { id: request.id, deleted: true } };
           }
-          const { sessionId, status, ...record } = task!;
+          const record = {
+            id: task!.id,
+            kind: task!.kind,
+            title: request.title,
+            prompt: task!.prompt,
+            everySeconds: task!.everySeconds,
+            scheduledAt: task!.scheduledAt,
+          };
           tasks = new Map(tasks).set(employeeId, {
             ...task!,
             title: request.title!,
@@ -466,7 +460,7 @@ it
             value: {
               id: record.id,
               updated: true,
-              record: { ...record, title: request.title },
+              record,
             },
           };
         },
