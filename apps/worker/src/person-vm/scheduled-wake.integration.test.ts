@@ -680,6 +680,7 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
               'x-allrice-model-call-recipient': recipient,
             },
             body: JSON.stringify({
+              ...(kind === 'compaction' && { purpose: kind }),
               messages: [
                 { role: 'user', content: [{ type: 'text', text: 'Fixture' }] },
               ],
@@ -693,6 +694,7 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
           attempt.receipt->'usage'->>'inputTokens' as input_tokens,
           attempt.receipt->'usage'->>'outputTokens' as output_tokens,
           call.binding->'native'->'scheduledMessageIds' as scheduled,
+          call.binding->'native'->>'attemptKind' as attempt_kind,
           call.binding->'vm'->>'leaseEpoch' as epoch
           from allrice_model_gateway_attempts attempt join allrice_model_gateway_calls call on call.id=attempt.call_id
           where call.person_id=${binding.personId} order by attempt.intent_at`;
@@ -704,6 +706,7 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
             input_tokens: '12',
             output_tokens: '3',
             scheduled: [messageId],
+            attempt_kind: kind,
             epoch: String(binding.leaseEpoch),
           },
         ]);
