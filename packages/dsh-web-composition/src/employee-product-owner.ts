@@ -703,11 +703,12 @@ export function installEmployeeProductOwner(ctx: Context) {
               stopActivity,
             );
           },
-          onSessionChanged(session) {
+          onSessionChanged(receipt) {
             const current = sidebar.getSnapshot();
+            const parsed = ChatSessionSchema.safeParse(receipt);
+            if (!current || signal.aborted || !parsed.success) return;
+            const session = parsed.data;
             if (
-              !current ||
-              signal.aborted ||
               session.ownerId !== viewerId ||
               session.organizationId !== organizationId ||
               session.workspaceId !== selection.workspaceId
