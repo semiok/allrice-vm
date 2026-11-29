@@ -485,46 +485,80 @@ suite(
       },
     );
 
-    it('drains an ordinary entry whose guest launch remained unacknowledged until native stop', async () => {
-      const f = await setup();
-      const item = await permit(f, 'entry');
-      await expect(
-        f.host.activate(
-          item,
-          async () => {
-            throw new NativeWebGuestLaunchUnacknowledged(
+    it.each([false, true])(
+      'drains an ordinary entry after exact native stop (lease lost %s)',
+      async (loseLease) => {
+        const f = await setup();
+        const item = await permit(f, 'entry');
+        await expect(
+          f.host.activate(
+            item,
+            async () => {
+              throw new NativeWebGuestLaunchUnacknowledged(
+                f.binding,
+                new PersonVmError('CLEANUP_INCOMPLETE'),
+              );
+            },
+            signal(),
+          ),
+        ).rejects.toMatchObject({ code: 'CLEANUP_INCOMPLETE' });
+        await expect(f.host.finish(item)).rejects.toMatchObject({
+          code: 'CLEANUP_INCOMPLETE',
+        });
+        f.states.set(f.binding.vmId, 'stopped');
+        f.disk.verifyAttachedMount = async ({ vmId }) =>
+          f.mounts.has(vmId) ? '/synthetic/' + vmId : null;
+        f.native.readAttachedStatus = (binding, _mount, active) =>
+          f.native.status(binding, active);
+        const restore = f.service.fenceWorkerStartup();
+        try {
+          const drain = () =>
+            f.service.stopRunningForUpgrade(
               f.binding,
-              new PersonVmError('CLEANUP_INCOMPLETE'),
+              randomUUID(),
+              signal(),
+              async (active) => active.throwIfAborted(),
+              async () => {
+                throw Error(
+                  'ordinary stopped recovery must not reopen the guest',
+                );
+              },
             );
-          },
-          signal(),
-        ),
-      ).rejects.toMatchObject({ code: 'CLEANUP_INCOMPLETE' });
-      await expect(f.host.finish(item)).rejects.toMatchObject({
-        code: 'CLEANUP_INCOMPLETE',
-      });
-      f.states.set(f.binding.vmId, 'stopped');
-      f.disk.verifyAttachedMount = async ({ vmId }) =>
-        f.mounts.has(vmId) ? '/synthetic/' + vmId : null;
-      f.native.readAttachedStatus = (binding, _mount, active) =>
-        f.native.status(binding, active);
-      const restore = f.service.fenceWorkerStartup();
-      try {
-        await f.service.stopRunningForUpgrade(
-          f.binding,
-          randomUUID(),
-          signal(),
-          async (active) => active.throwIfAborted(),
-          async () => {
-            throw Error('ordinary stopped recovery must not reopen the guest');
-          },
-        );
-        expect(await counts(f.binding.personId)).toEqual([]);
-        expect((await f.store.read(f.binding.personId))?.phase).toBe('stopped');
-      } finally {
-        restore();
-      }
-    });
+          if (loseLease) {
+            const stop = f.native.stop;
+            f.native.stop = vi
+              .fn(stop)
+              .mockImplementationOnce(async (...args) => {
+                await stop(...args);
+                const backends = await admin`select a.pid, a.application_name
+              from pg_stat_activity a join pg_locks l on l.pid=a.pid
+              where a.application_name like ${prefix + '-physicalA-%'}
+                and l.locktype='advisory' and l.granted`;
+                expect(backends).toHaveLength(1);
+                const backend = backends[0]!;
+                await admin`select pg_terminate_backend(${backend.pid})`;
+                await expect
+                  .poll(() => f.physical.events)
+                  .toContain(backend.application_name + ':close');
+              });
+            await expect(drain()).rejects.toBeDefined();
+            expect(await counts(f.binding.personId)).toEqual([
+              { count: 1, disposition: 'active' },
+            ]);
+            expect(
+              (await f.store.read(f.binding.personId))?.leaseOwner,
+            ).toEqual(expect.any(String));
+          }
+          await drain();
+          expect(await counts(f.binding.personId)).toEqual([]);
+          expect((await f.store.read(f.binding.personId))?.phase).toBe(
+            'stopped',
+          );
+        } finally {
+          restore();
+        }
+      },
+    );
 
     it('bounds roster SQL lock waits and recovers only the joined permit', async () => {
       const f = await setup();

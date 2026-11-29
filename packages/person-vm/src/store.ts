@@ -107,6 +107,9 @@ type VmLeaseOptions = {
   }>;
   /** Exact binding under the still-held predecessor ingress fence. */
   fencedPredecessor?: PersonVmBinding;
+  /** Exact original local entry witness. Can join only this store's
+   * settled lease owner, never a token left by another Worker. */
+  localEntryRecovery?: PersonVmBinding;
   offlinePreparation?: Readonly<{
     mode: 'prepare' | 'join';
     organizationId: string;
@@ -893,16 +896,18 @@ export class PostgresPersonVmStore implements PersonVmStore {
       // Expiry is NOT proof the previous owner/operation is fenced. Never steal on TTL alone.
       if (row?.leaseOwner) {
         const oldOwner = row.leaseOwner;
-        const predecessor = options.fencedPredecessor;
-        const exactPredecessor =
-          predecessor &&
-          predecessor.personId === row.personId &&
-          predecessor.organizationId === row.organizationId &&
-          predecessor.vmId === row.vmId &&
-          predecessor.instanceId === row.instanceId &&
-          predecessor.leaseEpoch === row.leaseEpoch;
+        const matches = (binding?: PersonVmBinding) =>
+          binding &&
+          binding.personId === row.personId &&
+          binding.organizationId === row.organizationId &&
+          binding.vmId === row.vmId &&
+          binding.instanceId === row.instanceId &&
+          binding.leaseEpoch === row.leaseEpoch;
+        const exactPredecessor = matches(options.fencedPredecessor);
         const settledLocally =
-          (options.deletionAction || exactPredecessor) &&
+          (options.deletionAction ||
+            exactPredecessor ||
+            matches(options.localEntryRecovery)) &&
           this.settledOrphans.get(oldOwner) === personId;
         // A prior Worker can die after joining the exact detach and before
         // publishing the terminal row. Only the same durable lease token

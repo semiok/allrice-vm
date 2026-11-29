@@ -2497,6 +2497,7 @@ export class PersonVmService
       {
         now: this.now,
         ttlMs: this.options.leaseTtlMs,
+        localEntryRecovery: binding,
         ...(permitId && {
           stoppedRosterRecovery: { binding, permitId, signal },
         }),
@@ -3219,6 +3220,7 @@ export class PersonVmService
             stoppedRosterRecovery: { binding, permitId, signal },
           }),
           ...(heldPredecessorFence && { fencedPredecessor: binding }),
+          ...(recoveredEntryStop && { localEntryRecovery: binding }),
         },
         async (lease) => {
           const active = AbortSignal.any([signal, lease.signal]);
