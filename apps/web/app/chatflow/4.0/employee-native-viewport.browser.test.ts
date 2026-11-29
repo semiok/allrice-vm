@@ -49,47 +49,84 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         appearance: undefined,
       },
     };
-    vi.spyOn(database, 'readDEntryEmployeeDirectory').mockResolvedValue({
-      organizationId: identity.organizationId,
-      workspaceId: identity.workspaceId,
-      viewerId: identity.personId,
-      employees: [
-        {
-          id: identity.employeeInstanceId,
-          instanceId: identity.employeeInstanceId,
-          employeeId: identity.employeeInstanceId,
-          isDefault: false,
-          currentVersion: version,
-          versions: [version],
-        },
-      ],
-      sessions: [
-        {
-          id: selection.threadId,
-          employeeInstanceId: identity.employeeInstanceId,
-          organizationId: identity.organizationId,
-          workspaceId: identity.workspaceId,
-          employeeAssignmentId: identity.employeeInstanceId,
-          employeeVersionId: identity.employeeVersionId,
-          ownerId: identity.personId,
-          visibility: 'private',
+    const created = await f.registerOtherEmployee();
+    const createdName = '新建的资料整理员工';
+    let createPosts = 0;
+    let sessionPosts = 0;
+    let createdVisible = false;
+    const allowCreate = deferred<void>();
+    const allowCreatedDocument = deferred<void>();
+    const documentRequested = deferred<void>();
+    const newSelection = {
+      workspaceId: selection.workspaceId,
+      employeeInstanceId: created.identity.employeeInstanceId,
+      threadId: created.identity.threadId,
+    };
+    const visibleDirectory = () => {
+      const entries = createdVisible
+        ? [
+            {
+              address: identity,
+              threadId: selection.threadId,
+              name: version.manifest.name,
+            },
+            {
+              address: created.identity,
+              threadId: created.identity.threadId,
+              name: createdName,
+            },
+          ]
+        : [
+            {
+              address: identity,
+              threadId: selection.threadId,
+              name: version.manifest.name,
+            },
+          ];
+      return {
+        organizationId: identity.organizationId,
+        workspaceId: identity.workspaceId,
+        viewerId: identity.personId,
+        employees: entries.map(({ address, name }) => {
+          const named = { ...version, manifest: { ...version.manifest, name } };
+          return {
+            id: address.employeeInstanceId,
+            instanceId: address.employeeInstanceId,
+            employeeId: address.employeeInstanceId,
+            isDefault: false,
+            currentVersion: named,
+            versions: [named],
+          };
+        }),
+        sessions: entries.map(({ address, name, threadId }) => ({
+          id: threadId,
+          employeeInstanceId: address.employeeInstanceId,
+          organizationId: address.organizationId,
+          workspaceId: address.workspaceId,
+          employeeAssignmentId: address.employeeInstanceId,
+          employeeVersionId: address.employeeVersionId,
+          ownerId: address.personId,
+          visibility: 'private' as const,
           archivedAt: null,
-          employeeName: version.manifest.name,
+          employeeName: name,
           activeRunIds: [],
           running: false,
           pendingInteraction: undefined,
           updatedAt: '2026-01-01T00:00:00.000Z',
           createdAt: '2026-01-01T00:00:00.000Z',
           title: '工作台布局验收',
-        },
-      ],
-    });
+        })),
+      };
+    };
+    vi.spyOn(database, 'readDEntryEmployeeDirectory').mockImplementation(
+      async () => visibleDirectory(),
+    );
     vi.spyOn(authorization, 'requireRequestContext').mockResolvedValue(
       f.context,
     );
     vi.spyOn(nativeRequest, 'currentNativeRequest').mockImplementation(
       async (request, selected, context) => ({
-        identity,
+        identity: f.selectionIdentity(selected),
         selection: selected,
         context,
         token: sessionToken,
@@ -124,7 +161,10 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
     const bundle: { outputFiles: { path: string; contents: Uint8Array }[] } =
       await require('esbuild').build({
         stdin: {
-          contents: `import './app/styles/base.css';
+          contents: `import './app/dsh-upstream/design-platform.css';
+        import './app/dsh-upstream/base.css';
+        import '@allrice/ui/tokens.css';
+        import './app/styles/base.css';
         import { createRoot } from 'react-dom/client';
         import { EmployeeNativePage } from './app/chatflow/4.0/employee-native-page';
         createRoot(document.getElementById('root')).render(<EmployeeNativePage prepare query={location.search.slice(1)} />);`,
@@ -163,7 +203,66 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         if (url.pathname === '/api/v1/d-entry/native-prewarm')
           return response.writeHead(204).end();
         if (url.pathname === '/api/v1/d-entry/identity')
-          return send('application/json', JSON.stringify({ identity }));
+          return send(
+            'application/json',
+            JSON.stringify({
+              identity: f.selectionIdentity({
+                workspaceId: url.searchParams.get('workspaceId'),
+                employeeInstanceId: url.searchParams.get('employeeInstanceId'),
+                ...(url.searchParams.get('threadId') && {
+                  threadId: url.searchParams.get('threadId'),
+                }),
+              }),
+            }),
+          );
+        if (
+          url.pathname === '/api/v1/employee-instances' &&
+          request.method === 'POST'
+        ) {
+          createPosts++;
+          const chunks: Buffer[] = [];
+          for await (const chunk of request) chunks.push(Buffer.from(chunk));
+          const input = JSON.parse(Buffer.concat(chunks).toString());
+          expect(input.expectedOwnerId).toBe(identity.personId);
+          expect(input.profile.name).toBe(createdName);
+          await allowCreate.promise;
+          createdVisible = true;
+          const source = {
+            kind: 'tenant_version',
+            employeeVersionId: identity.employeeVersionId,
+          };
+          return send(
+            'application/json',
+            JSON.stringify({
+              instance: {
+                id: newSelection.employeeInstanceId,
+                assignmentId: newSelection.employeeInstanceId,
+                organizationId: identity.organizationId,
+                workspaceId: identity.workspaceId,
+                ownerId: identity.personId,
+                kind: 'custom',
+                revision: 1,
+                profile: input.profile,
+                source,
+                creationSource: source,
+                createdAt: '2026-11-28T00:00:00.000Z',
+                updatedAt: '2026-11-28T00:00:00.000Z',
+              },
+            }),
+          );
+        }
+        if (url.pathname === '/api/v1/sessions' && request.method === 'POST') {
+          sessionPosts++;
+          return send('application/json', JSON.stringify(newSelection));
+        }
+        if (url.pathname === '/api/v1/sessions')
+          return send(
+            'application/json',
+            JSON.stringify({
+              sessions: visibleDirectory().sessions,
+              nextCursor: null,
+            }),
+          );
         if (url.pathname === '/api/v1/d-entry/native-rpc') {
           const chunks: Buffer[] = [];
           for await (const chunk of request) chunks.push(Buffer.from(chunk));
@@ -184,6 +283,13 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         }
         if (url.pathname === '/chatflow/4.0/document') {
           await loadDocument.promise;
+          if (
+            url.searchParams.get('employeeInstanceId') ===
+            newSelection.employeeInstanceId
+          ) {
+            documentRequested.resolve();
+            await allowCreatedDocument.promise;
+          }
           return await relay(await documentRedirect(new Request(url)));
         }
         const documentPrefix = '/chatflow/4.0/document/';
@@ -263,51 +369,6 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
     } catch (error) {
       throw Error(JSON.stringify(errors), { cause: error });
     }
-    const evidence = process.env.ALLRICE_RUN_PASS_A_EVIDENCE;
-    if (evidence) {
-      await workbench.locator('[data-allrice-hero-brand]').waitFor();
-      const directory = resolve(
-        process.env.HOME!,
-        '..',
-        'evidence',
-        evidence,
-        'native-ready',
-      );
-      await mkdir(directory, { recursive: true });
-      await writeFile(
-        join(directory, 'browser.json'),
-        JSON.stringify(
-          {
-            chromium: browser.version(),
-            node: process.version,
-            platform: process.platform,
-            profile: 'locked rc.2',
-            deviceScaleFactor: 1,
-            reducedMotion: 'reduce',
-          },
-          null,
-          2,
-        ),
-      );
-      for (const width of [1440, 390]) {
-        await page.setViewportSize({ width, height: 900 });
-        for (const colorScheme of ['light', 'dark'] as const) {
-          await page.emulateMedia({ colorScheme });
-          await iframe.evaluate((node, dark) => {
-            (node as HTMLIFrameElement).contentDocument!.body.toggleAttribute(
-              'data-ds-dark-theme',
-              dark,
-            );
-          }, colorScheme === 'dark');
-          expect(await editor.isEditable()).toBe(true);
-          await page.screenshot({
-            path: join(directory, `ready-${width}-${colorScheme}.png`),
-            animations: 'disabled',
-          });
-        }
-      }
-      await page.emulateMedia({ colorScheme: 'light' });
-    }
     await editor.fill('你好，帮我检查工作台布局。');
     for (const [width, height] of [
       [1440, 900],
@@ -350,6 +411,91 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       expect(inner.scrollHeight).toBe(height);
       expect(inner.overflowY).not.toContain('scroll');
       expect(outer.overflowY).not.toBe('scroll');
+    }
+    const evidence = process.env.ALLRICE_RUN_PASS_A_EVIDENCE;
+    const directory = evidence
+      ? resolve(process.env.HOME!, '..', 'evidence', evidence, 'native-handoff')
+      : undefined;
+    async function capture(stage: string) {
+      if (!directory) return;
+      await mkdir(directory, { recursive: true });
+      for (const width of [1440, 390]) {
+        await page.setViewportSize({ width, height: 900 });
+        for (const colorScheme of ['light', 'dark'] as const) {
+          await page.emulateMedia({ colorScheme });
+          for (const frame of page.frames())
+            await frame.evaluate((dark) => {
+              document.body.toggleAttribute('data-ds-dark-theme', dark);
+            }, colorScheme === 'dark');
+          await page.screenshot({
+            path: join(directory, `${stage}-${width}-${colorScheme}.png`),
+            animations: 'disabled',
+          });
+        }
+      }
+      await page.setViewportSize({ width: 1440, height: 900 });
+    }
+    await page.setViewportSize({ width: 1440, height: 900 });
+    try {
+      await workbench
+        .getByRole('button', { name: '创建员工', exact: true })
+        .click();
+      const create = workbench.getByRole('dialog', { name: '创建 AI 员工' });
+      await create.locator('[data-employee-name]').fill(createdName);
+      await create.getByRole('button', { name: '确认创建' }).click();
+      await expect.poll(() => createPosts).toBe(1);
+      await capture('create-submitting');
+      allowCreate.resolve();
+      await documentRequested.promise;
+      const waiting = page.getByRole('dialog', { name: '打开员工工作台' });
+      await waiting.waitFor();
+      expect(await page.locator('iframe:visible').count()).toBe(0);
+      expect(await waiting.boundingBox()).toEqual({
+        x: 0,
+        y: 0,
+        width: 1440,
+        height: 900,
+      });
+      await capture('awaiting-native-editor');
+      allowCreatedDocument.resolve();
+      const target = page.frameLocator('iframe:visible');
+      await target.locator('[data-allrice-hero-brand]').waitFor();
+      const next = target.locator('[role="textbox"][data-composer-input]');
+      expect(await next.isEditable()).toBe(true);
+      expect(await waiting.count()).toBe(0);
+      expect(new URL(page.url()).searchParams.get('employeeInstanceId')).toBe(
+        newSelection.employeeInstanceId,
+      );
+      await target
+        .locator('#chat-sidebar')
+        .getByText(createdName, { exact: true })
+        .waitFor();
+      expect(createPosts).toBe(1);
+      expect(sessionPosts).toBe(1);
+      await capture('native-brand-hero-ready');
+      if (directory)
+        await writeFile(
+          join(directory, 'browser.json'),
+          JSON.stringify(
+            {
+              chromium: browser.version(),
+              node: process.version,
+              platform: process.platform,
+              profile: 'locked rc.2',
+              deviceScaleFactor: 1,
+              reducedMotion: 'reduce',
+              createPosts,
+              sessionPosts,
+            },
+            null,
+            2,
+          ),
+        );
+    } catch (error) {
+      throw Error(JSON.stringify(errors), { cause: error });
+    } finally {
+      allowCreate.resolve();
+      allowCreatedDocument.resolve();
     }
     await context.close();
   },

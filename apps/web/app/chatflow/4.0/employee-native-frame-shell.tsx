@@ -332,7 +332,11 @@ export function EmployeeNativeFrameShell({
       route(id: number, query: string, push?: boolean) {
         const record = directory.current.get(id);
         if (record) record.query = query;
-        if (push !== undefined && current.current.visible === id) {
+        if (
+          push !== undefined &&
+          current.current.visible === id &&
+          !current.current.wanted
+        ) {
           ++selectionRevision.current;
           reportURL(query, push);
         }

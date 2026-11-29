@@ -19,6 +19,7 @@ import {
   pageClosing,
   pageEditorMounted,
   pageNavigate,
+  pageNativeThreadSelected,
 } from '../../../lib/d-entry/page-messages';
 
 const suite =
@@ -41,7 +42,7 @@ async function exerciseMultiEmployeeNavigation(
   const employees = names.map((name) => ({
     id: randomUUID(),
     isDefault: false,
-    currentVersion: { id: randomUUID(), manifest: { name } },
+    currentVersion: { id: String(randomUUID()), manifest: { name } },
   }));
   const [a, b, c, d, e] = employees.map((employee) => employee.id) as [
     string,
@@ -448,9 +449,29 @@ async function exerciseMultiEmployeeNavigation(
       const scopeId = document.getElementById('app')!.dataset.scopeId;
       parent.postMessage({ type, scopeId }, location.origin);
     }, pageEditorMounted);
+    const retainedURL = page.url();
+    const retainedHistory = await page.evaluate(() => history.length);
+    await previous!.evaluate(
+      ({ type, selection }) => {
+        const scopeId = document.getElementById('app')!.dataset.scopeId;
+        parent.postMessage(
+          { type, scopeId, resourceScopeId: scopeId, selection },
+          location.origin,
+        );
+      },
+      {
+        type: pageNativeThreadSelected,
+        selection: {
+          workspaceId: identity.workspaceId,
+          employeeInstanceId: c,
+          threadId: randomUUID(),
+        },
+      },
+    );
     await capture('created-opening');
     expect(await layer.isVisible()).toBe(true);
-    expect(currentEmployee()).toBe(c);
+    expect(page.url()).toBe(retainedURL);
+    expect(await page.evaluate(() => history.length)).toBe(retainedHistory);
     await pendingFrame.evaluate(() =>
       window.dispatchEvent(new Event('release-editor')),
     );
