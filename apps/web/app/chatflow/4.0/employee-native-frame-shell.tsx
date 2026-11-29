@@ -10,7 +10,7 @@ import {
   useSyncExternalStore,
   type ReactNode,
 } from 'react';
-import { Modal, Toast } from '@deepseek-ai/dsh-client-ui-primitives';
+import { Button, Modal } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
   defaultUserPreferences,
   type DEntryIdentity,
@@ -76,6 +76,7 @@ export type EmployeeFrameOwner = {
   directoryChanged(beforeReady?: boolean): void;
   workbenchState(state: Record<string, unknown>): void;
   workbenchReconnected(): void;
+  expectedLogin(): string | undefined;
   recordArchivedThread(threadId: string): void;
   wasThreadArchived(threadId: string): boolean;
   archived(path: string): void;
@@ -166,7 +167,9 @@ export function EmployeeNativeFrameShell({
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [sessionCreateFailed, setSessionCreateFailed] = useState(false);
   const [workbenchRevision, setWorkbenchRevision] = useState(0);
-  const settingsReturn = useRef<HTMLElement | null>(null);
+  const settingsReturn = useRef<{ entry: number; target: HTMLElement } | null>(
+    null,
+  );
   const settingsWasOpen = useRef(false);
   const lastFocusedDocument = useRef<Document | undefined>(undefined);
   const appearanceWrites = useRef(Promise.resolve());
@@ -286,6 +289,10 @@ export function EmployeeNativeFrameShell({
       throw new EmployeeEntryError(response.status);
     return true;
   }, [resetLogin]);
+  const onLoginChanged = useCallback(
+    () => void confirmLogin().catch(() => {}),
+    [confirmLogin],
+  );
 
   const request = useCallback(
     (intent: Intent) => {
@@ -571,6 +578,7 @@ export function EmployeeNativeFrameShell({
         if (current.current.visible === id && !current.current.wanted)
           setWorkbenchRevision((value) => value + 1);
       },
+      expectedLogin: () => loginSessionId.current,
       foregroundSelectionChanged() {
         ++selectionRevision.current;
       },
@@ -724,7 +732,6 @@ export function EmployeeNativeFrameShell({
     const record = directory.current.get(pool.visible);
     setAutomationsOpen(false);
     setSettingsOpen(false);
-    settingsReturn.current = null;
     record?.controller.command({
       action: 'appearance',
       preference:
@@ -753,9 +760,15 @@ export function EmployeeNativeFrameShell({
 
   useLayoutEffect(() => {
     if (settingsWasOpen.current && !settingsOpen) {
-      const target = settingsReturn.current;
+      const opener = settingsReturn.current;
       settingsReturn.current = null;
-      if (target?.isConnected) target.focus({ preventScroll: true });
+      if (
+        opener &&
+        opener.entry === current.current.visible &&
+        !current.current.wanted &&
+        opener.target.isConnected
+      )
+        opener.target.focus({ preventScroll: true });
     }
     settingsWasOpen.current = settingsOpen;
   }, [settingsOpen]);
@@ -801,7 +814,9 @@ export function EmployeeNativeFrameShell({
     const sent =
       directory.current.get(visible)?.controller.command({ action }) === true;
     if (sent && action === 'settings')
-      settingsReturn.current = returnFocus ?? null;
+      settingsReturn.current = returnFocus
+        ? { entry: visible, target: returnFocus }
+        : null;
     return sent;
   };
   return (
@@ -825,7 +840,7 @@ export function EmployeeNativeFrameShell({
       command={command}
       navigate={driver.navigate}
       refresh={invalidateDirectories}
-      onLoginChanged={() => void confirmLogin().catch(() => {})}
+      onLoginChanged={onLoginChanged}
       onEmployeeArchived={(employeeId) => {
         const slot = current.current.frames.find(
           ({ selection }) => selection.employeeInstanceId === employeeId,
@@ -846,11 +861,16 @@ export function EmployeeNativeFrameShell({
     >
       {workbench}
       {sessionCreateFailed && (
-        <Toast
-          text="暂时无法新建会话。"
-          tone="error"
-          onDone={() => setSessionCreateFailed(false)}
-        />
+        <div className={styles.reconnecting} role="alert">
+          暂时无法新建会话。
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => setSessionCreateFailed(false)}
+          >
+            关闭
+          </Button>
+        </div>
       )}
     </EmployeeOuterSidebar>
   );
@@ -886,6 +906,7 @@ type Driver = {
   directoryChanged(id: number, beforeReady?: boolean): void;
   workbenchState(id: number, state: Record<string, unknown>): void;
   workbenchReconnected(id: number): void;
+  expectedLogin(): string | undefined;
   recordArchivedThread(threadId: string): void;
   wasThreadArchived(threadId: string): boolean;
   archived(id: number, path: string): void;
@@ -941,6 +962,7 @@ function FrameSlot({
         driver.directoryChanged(frame.id, beforeReady),
       workbenchState: (state) => driver.workbenchState(frame.id, state),
       workbenchReconnected: () => driver.workbenchReconnected(frame.id),
+      expectedLogin: driver.expectedLogin,
       recordArchivedThread: driver.recordArchivedThread,
       wasThreadArchived: driver.wasThreadArchived,
       archived: (path) => driver.archived(frame.id, path),

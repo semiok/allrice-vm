@@ -44,6 +44,7 @@ async function personalEmployeeCapacityMessage(response: Response) {
 
 type EmployeeCreateDialogProps = {
   onClose: () => void;
+  onAuthenticationRequired?: () => void;
   onCreated: (instance: EmployeeInstance) => void;
   headers: Record<string, string>;
 } & (
@@ -64,6 +65,7 @@ export function EmployeeCreateDialog({
   onCreated,
   headers,
   personal,
+  onAuthenticationRequired,
 }: EmployeeCreateDialogProps) {
   const assignmentId = personal
     ? undefined
@@ -127,7 +129,9 @@ export function EmployeeCreateDialog({
           return;
         }
       }
-      const result = await readJson<{ instance: EmployeeInstance }>(response);
+      const result = await readJson<{ instance: EmployeeInstance }>(response, {
+        onAuthenticationRequired,
+      });
       if (controller.signal.aborted) return;
       const instance = EmployeeInstanceSchema.parse(result.instance);
       if (

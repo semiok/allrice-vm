@@ -2859,6 +2859,17 @@ suite(
             )
           ).status,
         ).toBe(403);
+        const staleLogin = await createBusinessThread(
+          new Request('https://allrice.test/api/v1/sessions?entry=4.0', {
+            method: 'POST',
+            headers: {
+              ...headers,
+              'x-allrice-expected-session-id': randomUUID(),
+            },
+            body: JSON.stringify({ selection }),
+          }),
+        );
+        expect(staleLogin.status).toBe(401);
         const thread = await createBusinessThread(
           new Request('https://allrice.test/api/v1/sessions?entry=4.0', {
             method: 'POST',

@@ -68,6 +68,7 @@ interface EmployeeDetailsDialogProps {
   onClose: () => void;
   onPrepare?: (text: string, instanceId: string) => void;
   onProfileUpdated?: (instance: EmployeeInstance) => void;
+  onAuthenticationRequired?: () => void;
   onOpenMemory?: (instanceId: string) => void;
   onArchive?: (profile: EmployeeDetailsProfile) => void;
   organizationView?: { organizationId: string; userId: string };
@@ -322,7 +323,9 @@ function EmployeeDetailsReader(
         },
       );
       responseStatus = response.status;
-      const value = await readJson<{ instance: unknown }>(response);
+      const value = await readJson<{ instance: unknown }>(response, {
+        onAuthenticationRequired: props.onAuthenticationRequired,
+      });
       const instance = EmployeeInstanceSchema.parse(value.instance);
       if (
         instance.id !== props.instanceId ||
@@ -405,7 +408,9 @@ function EmployeeDetailsReader(
         signal: controller.signal,
       });
       responseStatus = response.status;
-      const value = await readJson<{ instance: unknown }>(response);
+      const value = await readJson<{ instance: unknown }>(response, {
+        onAuthenticationRequired: props.onAuthenticationRequired,
+      });
       const instance = EmployeeInstanceSchema.parse(value.instance);
       if (
         instance.id !== current.id ||

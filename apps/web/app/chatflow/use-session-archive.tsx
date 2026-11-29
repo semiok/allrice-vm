@@ -51,7 +51,9 @@ export function useSessionArchive({
   lifetime,
   archiveActiveSession,
   listRoot,
+  onAuthenticationRequired,
 }: {
+  onAuthenticationRequired?: () => void;
   listRoot?: React.RefObject<HTMLElement | null>;
   selectedSession?: Session;
   workspace: Workspace | null;
@@ -149,7 +151,9 @@ export function useSessionArchive({
         });
         // readJson can navigate on 401 before reading the response body.
         if (!current()) return;
-        const result = await readJson<Page>(response);
+        const result = await readJson<Page>(response, {
+          onAuthenticationRequired,
+        });
         if (!current()) return;
         if (!Array.isArray(result.sessions))
           throw new Error('工作记录响应无效，请重试');
@@ -180,7 +184,9 @@ export function useSessionArchive({
                     { headers, cache: 'no-store', signal: lifetime },
                   );
                   if (!current()) return null;
-                  const next = await readJson<Page>(response);
+                  const next = await readJson<Page>(response, {
+                    onAuthenticationRequired,
+                  });
                   if (!current()) return null;
                   if (
                     !Array.isArray(next.sessions) ||
@@ -389,7 +395,9 @@ export function useSessionArchive({
         signal: lifetime,
       });
       if (!current()) return;
-      const result = await readJson<Page>(response);
+      const result = await readJson<Page>(response, {
+        onAuthenticationRequired,
+      });
       if (!current()) return;
       if (
         !Array.isArray(result.sessions) ||
@@ -471,7 +479,9 @@ export function useSessionArchive({
         }
         throw new Error(body.error?.message ?? '归档失败');
       }
-      const result = await readJson<{ session: Session }>(response);
+      const result = await readJson<{ session: Session }>(response, {
+        onAuthenticationRequired,
+      });
       if (handedOff || lifetime?.aborted || currentScope.current !== scope)
         return;
       generation.current++;
@@ -532,7 +542,9 @@ export function useSessionArchive({
         headers: { ...headers, 'content-type': 'application/json' },
         signal: lifetime,
         body: JSON.stringify(update),
-      }).then(readJson<{ session: Session }>);
+      }).then((response) =>
+        readJson<{ session: Session }>(response, { onAuthenticationRequired }),
+      );
       if (lifetime?.aborted || currentScope.current !== scope) return false;
       generation.current++;
       onUpdated(result.session);

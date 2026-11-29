@@ -3133,6 +3133,46 @@ it
           .getByRole('button', { name: '喝水提醒', exact: true })
           .filter({ hasText: name });
       await editor.waitFor();
+      if (outerSidebar) {
+        const initialThread = f.selection.threadId;
+        const sidebar = page.locator('#chat-sidebar');
+        const row = (id: string) =>
+          sidebar.locator(`[data-row-key="session:${id}"]`);
+        await row(initialThread).waitFor();
+        await page.evaluate(() => {
+          const hold = (event: MessageEvent) => {
+            if (event.data?.type !== 'allrice:d-entry:thread-selected') return;
+            event.stopImmediatePropagation();
+            window.removeEventListener('message', hold, true);
+            document.documentElement.dataset.pausedSelection = JSON.stringify(
+              event.data,
+            );
+          };
+          window.addEventListener('message', hold, true);
+        });
+        const originalDocument = documentLoads;
+        await row(otherThread).click();
+        await page.locator('html[data-paused-selection]').waitFor();
+        // The native document has reached B but its parent receipt has not.
+        // A second explicit row choice must win without closing the document.
+        await row(initialThread).click();
+        const receipt = JSON.parse(
+          (await page.locator('html').getAttribute('data-paused-selection'))!,
+        );
+        await currentWorkbench()
+          .locator('#app')
+          .evaluate(
+            (_node, receipt) => parent.postMessage(receipt, location.origin),
+            receipt,
+          );
+        await expect
+          .poll(() => row(initialThread).getAttribute('aria-selected'))
+          .toBe('true');
+        await expect
+          .poll(() => new URL(page.url()).searchParams.get('threadId'))
+          .toBe(initialThread);
+        expect(documentLoads).toBe(originalDocument);
+      }
       await openManager();
       await taskRow('小夯哥').waitFor();
       if (cross) {
@@ -3607,8 +3647,10 @@ it
         const setFixtureAppearance = (value: 'light' | 'dark' | 'system') =>
           page.evaluate((value) => {
             const parent = window as Window & {
-              setFixtureAppearance(value: string): void;
+              setFixtureAppearance?(value: string): void;
             };
+            if (!parent.setFixtureAppearance)
+              throw Error('Missing fixture appearance writer');
             parent.setFixtureAppearance(value);
           }, value);
         const theme = async (value: 'light' | 'dark') => {

@@ -217,6 +217,7 @@ export function EmployeeOuterSidebar({
           scopeId: principal.loginSessionId,
           headers,
           lifetime: lifetime.signal,
+          onAuthenticationRequired: onLoginChanged,
           archiveActiveSession,
           onEmployeeChanged(instance) {
             if (
@@ -480,6 +481,7 @@ export function EmployeeOuterSidebar({
           personal
           workspace={principal}
           headers={headers}
+          onAuthenticationRequired={onLoginChanged}
           onClose={() => setCreating(false)}
           onCreated={(instance) => {
             if (lifetime.signal.aborted) return;

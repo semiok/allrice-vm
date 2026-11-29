@@ -345,6 +345,8 @@ function EmployeeNativePane({
     let nativeSelection:
       | { requestId: string; selection: DEntrySelectionInput; reopen: boolean }
       | undefined;
+    let queuedRowSelection:
+      { selection: DEntrySelectionInput; reopen: boolean } | undefined;
     let documentIdentity: DEntryIdentity | undefined;
     let archiveForOuter:
       ((id: string, stop: boolean) => Promise<Response>) | undefined;
@@ -1009,6 +1011,15 @@ function EmployeeNativePane({
         location.origin,
       );
     }
+    function navigateQueuedRow() {
+      const queued = queuedRowSelection;
+      if (!queued) return false;
+      queuedRowSelection = undefined;
+      if (stillSelected(queued.selection) && selectedQuery)
+        commitRoute(selectedQuery, true);
+      else requestNavigation(queued.selection, queued.reopen, true);
+      return true;
+    }
     function submitSwitch(target: ThreadHandoff) {
       if (!carrier) return;
       target.submitted = true;
@@ -1023,6 +1034,7 @@ function EmployeeNativePane({
             return;
           if (!issued) {
             cancelSwitch(target);
+            if (navigateQueuedRow()) return;
             if (target.restored) restoreUnavailable();
             else navigate(target.selection);
             return;
@@ -1078,6 +1090,7 @@ function EmployeeNativePane({
       switchTimer = window.setTimeout(() => {
         if (switching !== target) return;
         cancelSwitch(target);
+        if (navigateQueuedRow()) return;
         if (target.restored) restoreUnavailable();
       }, liveSwitchWaitMs);
       frame.current?.contentWindow?.postMessage(
@@ -1298,6 +1311,12 @@ function EmployeeNativePane({
         frameSelection.current = selection;
         selectedQuery = query;
         nextQuery.current = displayedQuery.current = query;
+        if (outerSidebar) owner?.workbenchReconnected();
+        if (queuedRowSelection) {
+          commitRoute(query);
+          navigateQueuedRow();
+          return;
+        }
         if (!restored) {
           commitRoute(query, true);
         } else {
@@ -1467,7 +1486,8 @@ function EmployeeNativePane({
       if (outerSidebar && preferNative) {
         const target = selection.threadId;
         if (switching && target) {
-          restore(new URLSearchParams({ ...selection }).toString());
+          queuedRowSelection = { selection, reopen };
+          switching.restored = false;
           return;
         }
         const peer = frame.current?.contentWindow;
@@ -1532,6 +1552,7 @@ function EmployeeNativePane({
     };
     window.addEventListener('pagehide', leaving);
     const restore = (query: string) => {
+      queuedRowSelection = undefined;
       restoredQuery = query;
       if (recovering) {
         nextQuery.current = query;
@@ -2037,6 +2058,7 @@ function EmployeeNativePane({
               lifetime.signal,
               opening,
               prewarming,
+              outerSidebar ? owner?.expectedLogin() : undefined,
             )
           : entry.selection;
         if (selection.threadId && !entry.selection.threadId)
