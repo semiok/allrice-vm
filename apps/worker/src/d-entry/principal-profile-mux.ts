@@ -17,19 +17,21 @@ import {
   DEntryPageMuxQuerySchema,
   dEntryDirectoryProtocol,
   dEntryDirectoryProtocolHeader,
+  DEntryPageReconnectSchema,
   DEntryPageRpcRequestSchema,
   DEntryPageUnarySchema,
   DEntryPageSwitchSchema,
   DEntryPageSkillRefreshSchema,
   sameDEntryIdentity,
   type DEntrySelectionInput,
+  type DEntryPageReconnect,
 } from '@allrice/contracts';
 import type { JsonValue } from '@deepseek-ai/dsh-util-values';
 import {
   D_ENTRY_PAGE_UPLINK_BYTES,
   type DEntryPageInput,
 } from '@allrice/d-entry-principal/types';
-import { DataAccessError } from '@allrice/database';
+import { DataAccessError, EmployeeInstanceError } from '@allrice/database';
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
 import { dEntryBearer, dEntryHttpProblem } from './http.js';
 import { controlTitleTargets, snapshotTitleTarget } from './native-title.js';
@@ -48,7 +50,10 @@ import {
 
 const emptyPayload = z.object({ args: z.strictObject({}) }).strict();
 const pageOpenPayload = z.strictObject({
-  args: z.strictObject({ reuseEmployee: z.literal(true).optional() }),
+  args: z.strictObject({
+    reuseEmployee: z.literal(true).optional(),
+    reconnect: DEntryPageReconnectSchema.optional(),
+  }),
 });
 const denied = () => new DataAccessError('authorization_denied');
 type Frame = ReturnType<typeof parseRemoteStreamClientMessage>;
@@ -145,6 +150,7 @@ type OwnedPage = {
   stopSkillChanges?: () => void;
   stopDirectoryChanges?: () => void;
   skillsChanged?: boolean;
+  retired?: boolean;
   withdrawal?: { reason: unknown };
   operation: Promise<void>;
 };
@@ -168,10 +174,15 @@ async function runOwner(
   peer: WebSocket,
   connected: AbortSignal,
   directoryUpdates: boolean,
+  ownerScopes: Set<string>,
+  reconnectingOwners: Set<string>,
 ) {
   const send = sendTo(peer);
   let streamId: string | undefined;
   let publishedScopeId: string | undefined;
+  let firstScopeId: string | undefined;
+  let reconnect: DEntryPageReconnect | undefined;
+  let reconnectKey: string | undefined;
   let current: OwnedPage | undefined;
   let staged: OwnedPage | undefined;
   let transport: OwnedPage | undefined;
@@ -184,12 +195,28 @@ async function runOwner(
   let requestedClose = false;
   const withdrawal = new AbortController();
   let revokedScopeId: string | undefined;
+  let revokedStatus: 401 | 403 | undefined;
   const notify = (error: unknown) => {
     if (!streamId || terminal || connected.aborted) return;
+    const reason =
+      error instanceof DEntryPageAuthorityDenied ? error.reason : error;
     terminal = send({
       type: 'error',
       streamId,
-      error: pageRemoteFailure(error),
+      error:
+        reconnect &&
+        (dEntryHttpProblem(reason).status === 401 ||
+          (reason instanceof EmployeeInstanceError &&
+            reason.code === 'instance_archived'))
+          ? {
+              code: 'gateway/forbidden',
+              message:
+                dEntryHttpProblem(reason).status === 401
+                  ? 'ENTRY_LOGIN_REQUIRED'
+                  : 'ENTRY_ACTION_UNAVAILABLE',
+              details: {},
+            }
+          : pageRemoteFailure(error),
     });
     return terminal;
   };
@@ -214,6 +241,16 @@ async function runOwner(
     generation.withdrawal = { reason };
     if (!revokedScopeId) {
       revokedScopeId = scopeId;
+      const cause =
+        reason instanceof DEntryPageAuthorityDenied ? reason.reason : reason;
+      const status = dEntryHttpProblem(cause).status;
+      if (
+        status === 401 ||
+        status === 404 ||
+        (cause instanceof EmployeeInstanceError &&
+          cause.code === 'instance_archived')
+      )
+        revokedStatus = status === 401 ? 401 : 403;
       stopPages(reason);
       if (!requestedClose) withdrawal.abort();
     }
@@ -261,6 +298,26 @@ async function runOwner(
             .catch(fail);
         },
         borrowable,
+        reconnect && {
+          ...reconnect,
+          priorScopeIsActive: () => {
+            if (!reconnect || reconnectKey) return false;
+            const key = reconnect.sessionId + '/' + reconnect.scopeId;
+            if (
+              ownerScopes.has(reconnect.scopeId) ||
+              reconnectingOwners.has(key)
+            )
+              return true;
+            // Keep owning the attempt even if its opened reply never got to
+            // the browser. The sibling employee/root opens share this claim.
+            reconnectKey = key;
+            reconnectingOwners.add(key);
+            return false;
+          },
+        },
+        () => {
+          generation.retired = true;
+        },
       ),
     };
     return generation;
@@ -279,7 +336,7 @@ async function runOwner(
     endPage(transport, reason);
   }
 
-  async function join(generation: OwnedPage | undefined) {
+  async function join(generation: OwnedPage | undefined, retiring = false) {
     if (!generation) return;
     const [streams, scope] = await Promise.allSettled([
       generation.resources?.close(),
@@ -297,7 +354,8 @@ async function runOwner(
           scope.reason === generation.withdrawal.reason) ||
         (generation.stop.signal.aborted &&
           scope.reason instanceof DEntryPageAuthorityDenied);
-      if (!intentional && !revoked) throw scope.reason;
+      if (!intentional && !revoked && !(retiring && generation.retired))
+        throw scope.reason;
     }
   }
 
@@ -468,11 +526,11 @@ async function runOwner(
     // rejection listener until the generation itself terminates.
   }
 
-  async function joinPages() {
+  async function joinPages(retiring = false) {
     const generations = new Set([transport, current, staged]);
     const results = await Promise.allSettled([
       shared?.close(),
-      ...[...generations].map(join),
+      ...[...generations].map((generation) => join(generation, retiring)),
     ]);
     for (const result of results)
       if (result.status === 'rejected') throw result.reason;
@@ -501,6 +559,14 @@ async function runOwner(
       ) {
         const { args } = pageOpenPayload.parse(frame.payload);
         const id = (streamId = frame.streamId);
+        reconnect = args.reconnect;
+        if (reconnect) {
+          if (
+            !input.selection.threadId ||
+            reconnect.identity.threadId !== input.selection.threadId
+          )
+            throw denied();
+        }
         const sharedPage = args.reuseEmployee
           ? new Promise<DEntryPageHandle>((resolve, reject) => {
               transport = begin(
@@ -538,6 +604,8 @@ async function runOwner(
           generation.stop.signal.throwIfAborted();
           page.signal.throwIfAborted();
           mount(generation, page);
+          firstScopeId = page.scope.opened.scopeId;
+          ownerScopes.add(firstScopeId);
           const opened = send({
             type: 'item',
             streamId: id,
@@ -607,6 +675,13 @@ async function runOwner(
         const reason = new DOMException('Page closed', 'AbortError');
         stopPages(reason);
       } else if (frame.type === 'item' && !requestedClose) {
+        if (frame.value === 'ping') {
+          if (!current?.page) throw denied();
+          // This is only a transport round-trip. All data and writes still
+          // go through the current page's authority checks.
+          await send({ type: 'item', streamId: frame.streamId, value: 'pong' });
+          continue;
+        }
         const refresh = DEntryPageSkillRefreshSchema.safeParse(frame.value);
         if (refresh.success && refresh.data.type === 'refresh-skills') {
           const generation = current;
@@ -692,7 +767,11 @@ async function runOwner(
         await send({
           type: 'item',
           streamId,
-          value: { type: 'revoked', scopeId },
+          value: {
+            type: 'revoked',
+            scopeId,
+            ...(revokedStatus && { status: revokedStatus }),
+          },
         });
         await joinPages();
         connected.throwIfAborted();
@@ -711,7 +790,15 @@ async function runOwner(
     }
   } finally {
     stopPages(connected.reason);
-    await Promise.allSettled([joinPages(), handoff, terminal]);
+    const [retired] = await Promise.allSettled([
+      joinPages(true),
+      handoff,
+      terminal,
+    ]);
+    if (retired.status === 'fulfilled') {
+      if (firstScopeId) ownerScopes.delete(firstScopeId);
+      if (reconnectKey) reconnectingOwners.delete(reconnectKey);
+    }
   }
 }
 
@@ -979,6 +1066,8 @@ export function createDEntryPageMux(
   const wss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
   const lifetime = new AbortController();
   const pending = new Set<Promise<void>>();
+  const ownerScopes = new Set<string>();
+  const reconnectingOwners = new Set<string>();
   let closing: Promise<void> | undefined;
   const matches = (request: IncomingMessage) =>
     request.url?.split('?')[0] === '/internal/d-entry/native-mux' &&
@@ -1068,6 +1157,8 @@ export function createDEntryPageMux(
               connected,
               request.headers[dEntryDirectoryProtocolHeader] ===
                 dEntryDirectoryProtocol,
+              ownerScopes,
+              reconnectingOwners,
             );
           }
         })

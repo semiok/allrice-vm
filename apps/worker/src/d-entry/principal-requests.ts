@@ -346,6 +346,13 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
     previous?: DEntryPageHandle,
     dispatchSwitch?: (requestId: string, threadId: string) => void,
     borrowable = true,
+    reconnect?: {
+      sessionId: string;
+      identity: DEntryIdentity;
+      bindingRef: string;
+      priorScopeIsActive(): boolean;
+    },
+    onRetired?: () => void,
   ) {
     if (!borrowable && (previous || input.selection.threadId)) throw denied();
     // The explicit editor open may bind a new root on an existing Host.
@@ -361,6 +368,18 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
           ),
         )
       : null;
+    if (reconnect) {
+      if (original.context.sessionId !== reconnect.sessionId)
+        throw new DataAccessError('authentication_required');
+      if (
+        !sameDEntryIdentity(original.identity, {
+          ...reconnect.identity,
+          threadId: input.selection.threadId ?? null,
+        }) ||
+        (input.selection.threadId && !existing)
+      )
+        throw denied();
+    }
     if (
       previous &&
       (!input.selection.threadId ||
@@ -395,6 +414,7 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
       ),
     );
     let failure: { error: unknown } | undefined;
+    let admissionSettled = true;
     try {
       const active = AbortSignal.any([signal, authority.revoked]);
       const current = await timing.run('host-owner-and-roster', () =>
@@ -408,6 +428,12 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
         ),
       );
       if (!current.owner.controlReady()) throw new DEntryNativeUnavailable();
+      if (reconnect) {
+        if (current.view.bindingRef !== reconnect.bindingRef) throw denied();
+        // The client may name an old scope only as a waiting condition,
+        // after its own session, selection and VM binding are verified.
+        if (reconnect.priorScopeIsActive()) throw new DEntryNativeUnavailable();
+      }
       if (
         previous &&
         (previous.signal.aborted ||
@@ -486,11 +512,15 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
       )
         throw denied();
       const finishAdmission = timing.begin('admission-activation');
+      admissionSettled = false;
       await runDEntryAdmittedActivity(
         {
           ports: data.admission,
           signal: current.signal,
           mapSettledFailure: pageAuthorityFailure,
+          onRetired() {
+            admissionSettled = true;
+          },
           owner: {
             ...owner,
             async assertCurrent(caller) {
@@ -1016,6 +1046,7 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
         { cause: cleanupError },
       );
     }
+    if (admissionSettled) onRetired?.();
     if (failure) throw failure.error;
   }
 

@@ -148,7 +148,15 @@ export const DEntryPageOpenedSchema = z
 export const DEntryPageRevokedSchema = z.strictObject({
   type: z.literal('revoked'),
   scopeId: UuidSchema,
+  status: z.union([z.literal(401), z.literal(403)]).optional(),
 });
+export const DEntryPageReconnectSchema = z.strictObject({
+  scopeId: UuidSchema,
+  sessionId: UuidSchema,
+  bindingRef: z.string().min(1).max(512),
+  identity: DEntryIdentitySchema,
+});
+export type DEntryPageReconnect = z.infer<typeof DEntryPageReconnectSchema>;
 export const DEntryPageClosedSchema = z
   .object({ type: z.literal('closed'), scopeId: UuidSchema })
   .strict();

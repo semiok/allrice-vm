@@ -78,15 +78,16 @@ it.each(['close', 'error', 'shutdown'] as const)(
       const pong = once(serverPeer, 'pong');
       expect(await control).toEqual([Buffer.alloc(0)]);
       expect(await pong).toEqual([Buffer.alloc(0)]);
-      // Advance past the reported idle period with no application traffic.
-      for (let tick = 0; tick < 4; tick++) {
+      const idlePings = (30 * 60_000) / 25_000;
+      // Advance through the reported idle period with no application traffic.
+      for (let tick = 1; tick < idlePings; tick++) {
         const nextPing = once(peer, 'ping');
         const nextPong = once(serverPeer, 'pong');
         vi.advanceTimersByTime(25_000);
         expect(await nextPing).toEqual([Buffer.alloc(0)]);
         expect(await nextPong).toEqual([Buffer.alloc(0)]);
       }
-      expect(ping).toHaveBeenCalledTimes(5);
+      expect(ping).toHaveBeenCalledTimes(idlePings);
       expect(messages).not.toHaveBeenCalled();
 
       const closed = once(peer, 'close');
@@ -109,7 +110,7 @@ it.each(['close', 'error', 'shutdown'] as const)(
       await closed;
       expect(cleared).toHaveBeenCalledWith(timer);
       vi.advanceTimersByTime(50_000);
-      expect(ping).toHaveBeenCalledTimes(5);
+      expect(ping).toHaveBeenCalledTimes(idlePings);
     } finally {
       ping.mockRestore();
       intervals.mockRestore();
@@ -118,6 +119,105 @@ it.each(['close', 'error', 'shutdown'] as const)(
     }
   },
 );
+
+it('drops a half-open browser transport and fences the old Worker scope', async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  try {
+    const f = await fixture();
+    const { peer, scopeId, revoked } = await open(f);
+    const pong = vi.spyOn(peer, 'pong').mockImplementation(() => {});
+    const ping = once(peer, 'ping');
+    const closed = once(peer, 'close');
+    vi.advanceTimersByTime(25_000);
+    await ping;
+    expect(pong).toHaveBeenCalledOnce();
+    vi.advanceTimersByTime(25_000);
+    expect((await closed)[0]).toBe(1006);
+    await vi.waitFor(() => expect(revoked.aborted).toBe(true));
+    expect((await f.invoke(scopeId)).status).toBe(404);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('answers a foreground round-trip only on the active owner stream', async () => {
+  const f = await fixture();
+  const { peer, receive, scopeId } = await open(f);
+  send(peer, { type: 'item', streamId: 'life', value: 'ping' });
+  expect(await receive()).toEqual({
+    type: 'item',
+    streamId: 'life',
+    value: 'pong',
+  });
+  expect((await f.invoke(scopeId)).status).toBe(200);
+  closePage(peer);
+  await receive();
+  await receive();
+});
+
+it('requires the old scope to retire and rejects recovery with a changed login or VM binding', async () => {
+  const f = await fixture();
+  const old = await open(f);
+  const proof = {
+    scopeId: old.scopeId,
+    sessionId: f.context.sessionId,
+    identity: f.identity,
+    bindingRef: f.owner.bindingRef,
+  };
+  const reconnect = async (
+    changes: Partial<typeof proof> = {},
+    token = sessionToken,
+  ) => {
+    const socket = f.connect(undefined, token);
+    await once(socket, 'open');
+    const joined = once(socket, 'close');
+    const next = messages(socket);
+    send(socket, {
+      type: 'open',
+      streamId: 'life',
+      endpoint: '$d-entry/page',
+      payload: {
+        args: { reuseEmployee: true, reconnect: { ...proof, ...changes } },
+      },
+    });
+    return { socket, next, joined, result: await next() };
+  };
+  const pending = await reconnect();
+  expect(pending.result).toMatchObject({ type: 'error' });
+  expect((await f.invoke(old.scopeId)).status).toBe(200);
+  closePage(old.peer);
+  await old.receive();
+  await old.receive();
+  await once(old.peer, 'close');
+  expect((await reconnect({}, otherToken)).result).toMatchObject({
+    type: 'error',
+    error: { message: 'ENTRY_LOGIN_REQUIRED' },
+  });
+  expect((await reconnect({ bindingRef: 'other-epoch' })).result).toMatchObject(
+    {
+      type: 'error',
+      error: { code: 'gateway/forbidden' },
+    },
+  );
+  vi.mocked(f.data.resolveAdmissionOwner).mockRejectedValueOnce(
+    Error('temporary admission dependency failure'),
+  );
+  const unavailable = await reconnect();
+  expect(unavailable.result).toMatchObject({ type: 'error' });
+  await unavailable.joined;
+  const recovered = await reconnect();
+  expect(recovered.result).toMatchObject({
+    type: 'item',
+    value: { type: 'opened' },
+  });
+  expect(recovered.result.value.scopeReference.scopeId).not.toBe(old.scopeId);
+  // A browser that never got the opened frame still retries the original
+  // scope. It must wait for this replacement to finish, too.
+  expect((await reconnect()).result).toMatchObject({ type: 'error' });
+  closePage(recovered.socket);
+  await recovered.next();
+  await recovered.next();
+});
 
 it('reads the sealed language default and persists a native language preference without opening platform settings', async () => {
   const f = await fixture();

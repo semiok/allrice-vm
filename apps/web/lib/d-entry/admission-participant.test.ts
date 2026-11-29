@@ -231,6 +231,50 @@ describe('D entry consumer preparation: outcome only after actual owner close', 
     expect(f.finish).toHaveBeenCalledTimes(1);
   });
 
+  it('reports retirement after a failed activation whose permit was released', async () => {
+    const f = fixture();
+    const failure = Error('admission temporarily unavailable');
+    vi.spyOn(f.input.ports.boundary, 'activate').mockRejectedValueOnce(failure);
+    const onRetired = vi.fn(() => expect(f.finish).toHaveBeenCalledOnce());
+    const acquire = vi.fn();
+    await expect(
+      runDEntryAdmittedActivity({ ...f.input, onRetired }, acquire),
+    ).rejects.toBe(failure);
+    expect(acquire).not.toHaveBeenCalled();
+    expect(onRetired).toHaveBeenCalledOnce();
+  });
+
+  it('never reports retirement when a started owner failed to join', async () => {
+    const f = fixture();
+    const failure = Error('owner retirement unconfirmed');
+    const onRetired = vi.fn();
+    const owned = activity(
+      async () => undefined,
+      async () => {
+        throw failure;
+      },
+    );
+    await expect(
+      runDEntryAdmittedActivity({ ...f.input, onRetired }, () => owned),
+    ).rejects.toBe(failure);
+    expect(f.finish).toHaveBeenCalledOnce();
+    expect(onRetired).not.toHaveBeenCalled();
+  });
+
+  it('does not attest retirement of an admission without a permit receipt', async () => {
+    const f = fixture();
+    const failure = Error('admission commit acknowledgement lost');
+    f.admit.mockRejectedValueOnce(failure);
+    const onRetired = vi.fn();
+    const acquire = vi.fn();
+    await expect(
+      runDEntryAdmittedActivity({ ...f.input, onRetired }, acquire),
+    ).rejects.toBe(failure);
+    expect(acquire).not.toHaveBeenCalled();
+    expect(f.finish).not.toHaveBeenCalled();
+    expect(onRetired).not.toHaveBeenCalled();
+  });
+
   it.each(['active', 'queued'] as const)(
     'rechecks cancellation after awaiting %s current authority and before acquire',
     async (phase) => {

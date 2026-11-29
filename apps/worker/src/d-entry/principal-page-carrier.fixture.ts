@@ -421,6 +421,8 @@ export async function fixture(
         previous,
         dispatch,
         borrowable,
+        reconnect,
+        onRetired,
       ) {
         return pages.own(
           token,
@@ -435,6 +437,8 @@ export async function fixture(
           previous,
           dispatch,
           borrowable,
+          reconnect,
+          onRetired,
         );
       },
     },

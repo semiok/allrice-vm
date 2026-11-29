@@ -1156,14 +1156,14 @@ suite('4.0 browser cold entry', () => {
       await page.route('**/login', (route) =>
         route.fulfill({ body: 'synthetic login' }),
       );
-      // The same carrier invalidation can precede the response to archiving
-      // the selected employee. Verify the outer shell looks up the current
-      // selection and returns to the zero-employee page after both closes.
+      // An external withdrawal can coincide with an expired login in
+      // another page. The still-signed-in page must stop on the denial
+      // without automatically opening a different employee or thread.
       const archivedSelection = await context.newPage();
       archivedSelection.setDefaultTimeout(8_000);
       try {
         await archivedSelection.route('**/api/v1/auth/session', (route) =>
-          route.fulfill({ json: { user: { id: f.identity.personId } } }),
+          route.fulfill({ json: { context: f.context } }),
         );
         await archivedSelection.route(
           '**/api/v1/d-entry/native-prewarm',
@@ -1184,12 +1184,15 @@ suite('4.0 browser cold entry', () => {
         );
         f.identityRevoked.abort(new DataAccessError('authorization_denied'));
         await page.waitForURL(f.origin + '/login', { timeout: 8_000 });
-        await archivedSelection.waitForURL(
-          f.origin + '/chatflow/4.0?' + new URLSearchParams({ workspaceId }),
-        );
         await archivedSelection
-          .getByRole('button', { name: '查看归档' })
+          .getByRole('heading', { name: '当前请求未获授权' })
           .waitFor();
+        expect(new URL(archivedSelection.url()).searchParams.toString()).toBe(
+          target.toString(),
+        );
+        expect(await archivedSelection.locator('iframe:visible').count()).toBe(
+          0,
+        );
       } finally {
         await archivedSelection.close();
       }

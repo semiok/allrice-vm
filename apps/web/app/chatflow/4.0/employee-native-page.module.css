@@ -3,6 +3,23 @@
   visibility: hidden;
 }
 
+.reconnecting {
+  position: fixed;
+  inset-block-start: var(--ar-space-3, 12px);
+  inset-inline-start: 50%;
+  transform: translateX(-50%);
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: var(--ar-space-2, 8px);
+  max-inline-size: calc(100% - 24px);
+  padding: var(--ar-space-2, 8px) var(--ar-space-3, 12px);
+  border: 1px solid var(--ar-border);
+  border-radius: var(--ar-radius-md);
+  color: var(--ar-text);
+  background: var(--ar-surface);
+}
+
 /* An open workbench keeps scrolling inside the native frame. */
 :global(html):has(main[data-employee-selection] > iframe:not(.startingFrame)) {
   overflow-y: auto;
