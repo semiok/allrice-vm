@@ -41,6 +41,7 @@ import {
   compareApprovedPanelPixels,
   readPanelPixelBrowser,
 } from './employee-panels-pixel-approvals';
+import { projectPanelReferenceAlert } from './employee-panels-reference-origin';
 import {
   createSyntheticPanelsData,
   panelsClock,
@@ -1359,14 +1360,21 @@ suite('installed native employee panels with synthetic business owner', () => {
               const nativeReloadReference =
                 value === 'denied' &&
                 (kind === 'files' || kind === 'materials');
+              let reloadAlert:
+                | { x: number; y: number; width: number; height: number }
+                | undefined;
               const expected = await (async () => {
                 if (!nativeReloadReference)
                   return inspectContent(baseline, kind, true);
                 // Preserve the original replay. For the approved B change,
                 // derive a second reference by replacing just its retry
                 // control with the RC.2 Button from this independent Host.
-                const original = await referencePane
-                  .getByRole('alert')
+                const alert = referencePane.getByRole('alert');
+                const [paneBox, before] = await Promise.all([
+                  referencePane.boundingBox(),
+                  alert.boundingBox(),
+                ]);
+                const original = await alert
                   .getByRole('button', {
                     name: '重新加载',
                     exact: true,
@@ -1395,10 +1403,44 @@ suite('installed native employee panels with synthetic business owner', () => {
                     );
                     original.replaceWith(replacement);
                   });
-                  expectedPng = await referencePane.screenshot({
+                  const updated = await referencePane.screenshot({
                     path: join(artifacts, `${prefix}-rev2-native-reload.png`),
                     animations: 'disabled',
                   });
+                  const after = await alert.boundingBox();
+                  if (!paneBox || !before || !after)
+                    throw Error('Missing reference alert geometry');
+                  const left = Math.floor(Math.min(before.x, after.x));
+                  const top = Math.floor(Math.min(before.y, after.y));
+                  reloadAlert = {
+                    x: left - paneBox.x,
+                    y: top - paneBox.y,
+                    width:
+                      Math.ceil(
+                        Math.max(
+                          before.x + before.width,
+                          after.x + after.width,
+                        ),
+                      ) - left,
+                    height:
+                      Math.ceil(
+                        Math.max(
+                          before.y + before.height,
+                          after.y + after.height,
+                        ),
+                      ) - top,
+                  };
+                  // Repainting the old Host's alert can also rerasterize its
+                  // untouched toolbar. Compare those areas to the original.
+                  expectedPng = projectPanelReferenceAlert(
+                    historicalPng,
+                    updated,
+                    reloadAlert,
+                  );
+                  await writeFile(
+                    join(artifacts, `${prefix}-rev2-with-native-alert.png`),
+                    expectedPng,
+                  );
                   return await inspectContent(baseline, kind, true);
                 } finally {
                   await original.evaluate((old) => {
@@ -1444,6 +1486,7 @@ suite('installed native employee panels with synthetic business owner', () => {
                 pixelApproval,
                 ...(nativeReloadReference && {
                   nativeReloadReference,
+                  reloadAlert,
                   historicalSha256: createHash('sha256')
                     .update(historicalPng)
                     .digest('hex'),
@@ -1681,6 +1724,16 @@ suite('installed native employee panels with synthetic business owner', () => {
                   `${prefix} visual parity (${pixels.changedPixels} differing pixels)`,
                 )
                 .toBe(true);
+              if (nativeReloadReference) {
+                const oldReload = compareApprovedPanelPixels(
+                  pixelBrowser,
+                  scope,
+                  expectedPng,
+                  historicalPng,
+                  rasterControls,
+                );
+                expect(oldReload.accepted).toBe(false);
+              }
               if (prefix === '1440-light-denied-materials') {
                 expect(rasterControls?.actual.searchIcon).toBeTruthy();
                 expect(rasterControls?.actual.searchIcon).toEqual(

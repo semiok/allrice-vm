@@ -17,7 +17,9 @@ export function ownedSource(root) {
   );
   const synchronized = new Set(
     ledger.componentSets.flatMap((component) =>
-      component.files.map((file) => file.target),
+      [...component.files, ...(component.excerpts ?? [])].map(
+        (file) => file.target,
+      ),
     ),
   );
   return (file) => traceableSource(file) && !synchronized.has(file);
@@ -96,13 +98,18 @@ export function createResolver(root) {
     }
   }
   return (path, specifier) => {
-    const candidates = specifier.startsWith('.')
-      ? [resolve(root, dirname(path), specifier)]
-      : (
-          config.compilerOptions.paths[specifier] ??
-          workspaceExports.get(specifier) ??
-          []
-        ).map((name) => resolve(root, name));
+    const cssRelative =
+      path.endsWith('.css') && !/^(?:[a-z][a-z\d+.-]*:|[/#])/i.test(specifier);
+    const workspace =
+      config.compilerOptions.paths[specifier] ??
+      workspaceExports.get(specifier) ??
+      [];
+    const candidates = [
+      ...workspace.map((name) => resolve(root, name)),
+      ...(specifier.startsWith('.') || cssRelative
+        ? [resolve(root, dirname(path), specifier)]
+        : []),
+    ];
     for (const candidate of candidates) {
       const implicit = extensions.flatMap((ext) => [
         candidate + ext,

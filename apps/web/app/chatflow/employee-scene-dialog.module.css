@@ -360,8 +360,16 @@
   font-weight: 500;
 }
 .input {
+  box-sizing: border-box;
   width: 100%;
+  height: auto;
   min-height: 40px;
+  padding-inline: 0;
+}
+.input > input {
+  align-self: stretch;
+  min-height: 40px;
+  padding-inline: var(--ar-space-2);
 }
 .fileDrop {
   display: flex;

@@ -671,6 +671,7 @@ suite(
             return {
               list: box(list),
               scrollHeight: list.scrollHeight,
+              scrollTop: list.scrollTop,
               rows: entries.map((entry) => ({
                 box: box(entry),
                 actions: [
@@ -766,7 +767,13 @@ suite(
           const search = panel.getByRole('searchbox');
           await search.fill('销售正文');
           await row.locator('mark').first().waitFor();
+          if (width === 390) {
+            await row.evaluate((node) => {
+              node.parentElement!.scrollTop = 16;
+            });
+          }
           const searchIdle = await layout();
+          if (width === 390) expect(searchIdle.scrollTop).toBe(16);
           const excerptWidth = () =>
             row
               .locator('mark')

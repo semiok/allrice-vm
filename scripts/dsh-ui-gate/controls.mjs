@@ -1,7 +1,13 @@
 import ts from 'typescript';
 import { visitNodes } from './scope.mjs';
 import { createVisualTracker } from './css.mjs';
-import { inlineStyles, literal, member, nameOf, unwrapped } from './inline.mjs';
+import {
+  staticExpressions,
+  literal,
+  member,
+  nameOf,
+  unwrapped,
+} from './inline.mjs';
 
 const controls = new Set(['button', 'input', 'select', 'textarea']);
 const factoryNames = new Set(['createElement', 'h', 'jsx', 'jsxs', 'jsxDEV']);
@@ -65,7 +71,7 @@ export function scanControls(
   { tracker, cssOnly = false } = {},
 ) {
   const visuals = tracker ?? createVisualTracker();
-  const readInlineStyles = inlineStyles(source);
+  const expressions = staticExpressions(source);
   const aliases = new Map();
   const render = new Set(factoryNames);
   for (const node of source.statements) {
@@ -90,22 +96,43 @@ export function scanControls(
       source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
     report(rule, [contextOf(node, source), identity], line, detail);
   }
-  function inspectVisual(attribute) {
-    if (nameOf(attribute.name, source) !== 'style') return;
-    const value = attribute.initializer;
-    const inline = unwrapped(
-      value && ts.isJsxExpression(value) ? value.expression : value,
-    );
-    for (const { node, name, text } of readInlineStyles(inline)) {
+  function inspectStyleObject(value) {
+    for (const { node, name, text } of expressions.styles(value)) {
       visuals.inspect(name, text, () =>
         emit('visual-token', node, [name, text], `${name}: ${text}`),
       );
     }
   }
 
-  function inspectMember(node, object, key) {
-    const alias =
-      object && ts.isIdentifier(object) ? aliases.get(object.text) : undefined;
+  function inspectProps(props) {
+    if (!props) return;
+    if (ts.isJsxAttributes(props)) {
+      for (const attribute of props.properties) {
+        if (ts.isJsxSpreadAttribute(attribute))
+          inspectProps(attribute.expression);
+        else if (nameOf(attribute.name, source) === 'style') {
+          const value = attribute.initializer;
+          inspectStyleObject(
+            value && ts.isJsxExpression(value) ? value.expression : value,
+          );
+        }
+      }
+    } else {
+      for (const [property, value] of expressions.properties(props)) {
+        if (nameOf(property.name, source) === 'style')
+          inspectStyleObject(value);
+      }
+    }
+  }
+
+  function cssAlias(object) {
+    const expression = unwrapped(object);
+    return expression && ts.isIdentifier(expression)
+      ? aliases.get(expression.text)
+      : undefined;
+  }
+
+  function inspectMember(node, alias, key) {
     const css = alias && key !== undefined && cssFor(alias);
     if (css && !css.classes.has(key)) {
       emit(
@@ -119,12 +146,16 @@ export function scanControls(
 
   visitNodes(source, (node) => {
     const [object, key] = member(node);
-    if (object) inspectMember(node, unwrapped(object), key);
+    const alias = cssAlias(object);
+    if (alias && key === undefined && ts.isElementAccessExpression(node)) {
+      for (const value of expressions.values(node.argumentExpression))
+        inspectMember(node, alias, literal(value));
+    } else if (alias) inspectMember(node, alias, key);
     if (
       ts.isVariableDeclaration(node) &&
       ts.isObjectBindingPattern(node.name)
     ) {
-      const owner = unwrapped(node.initializer);
+      const owner = cssAlias(node.initializer);
       for (const name of node.name.elements) {
         if (
           !name.dotDotDotToken &&
@@ -140,10 +171,15 @@ export function scanControls(
     }
 
     if (cssOnly) return;
-    let tag;
+    let tags = [];
     let attributes;
     if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
-      tag = node.tagName.getText(source);
+      tags = [
+        node.tagName.getText(source),
+        ...(/^[a-z]/.test(node.tagName.getText(source))
+          ? []
+          : [...expressions.values(node.tagName)].map(literal)),
+      ];
       attributes = node.attributes;
     } else if (ts.isCallExpression(node)) {
       const [, name] = member(node.expression);
@@ -152,13 +188,14 @@ export function scanControls(
           render.has(node.expression.text)) ||
         factoryNames.has(name)
       ) {
-        tag = literal(node.arguments[0]);
+        tags = [...expressions.values(node.arguments[0])].map(literal);
         attributes = unwrapped(node.arguments[1]);
       }
     }
+    inspectProps(attributes);
+    const raw = [...new Set(tags.filter((tag) => controls.has(tag)))];
+    if (!raw.length) return;
     const props = attributesOf(attributes);
-    for (const prop of props) inspectVisual(prop);
-    if (!controls.has(tag)) return;
     const type = props.find((prop) => nameOf(prop.name, source) === 'type');
     const hidden = props.find((prop) => nameOf(prop.name, source) === 'hidden');
     const unknownProps =
@@ -168,7 +205,7 @@ export function scanControls(
         : ts.isObjectLiteralExpression(attributes) &&
           attributes.properties.length !== props.length);
     if (
-      tag === 'input' &&
+      raw.every((tag) => tag === 'input') &&
       !unknownProps &&
       type &&
       (attributeValue(type) === 'hidden' ||
@@ -181,12 +218,14 @@ export function scanControls(
       ts.isJsxOpeningElement(node) && ts.isJsxElement(node.parent)
         ? node.parent
         : node;
-    emit(
-      'raw-control',
-      node,
-      tokens(control, source),
-      `<${tag}> needs a DSH primitive or a reviewed styled exception`,
-    );
+    for (const tag of raw) {
+      emit(
+        'raw-control',
+        node,
+        tokens(control, source),
+        `<${tag}> needs a DSH primitive or a reviewed styled exception`,
+      );
+    }
   });
   if (!tracker) visuals.finish();
 }

@@ -59,15 +59,17 @@ describe('DSH UI gate', () => {
     expect([...css.classes].sort()).toEqual(['1row', 'box', 'form', 'native']);
     expect(css.imports).toEqual(['./palette.module.css']);
     expect(
-      scanCss(`@import url(./more.css); @import "./quoted.css" layer(layout);`)
-        .imports,
-    ).toEqual(['./more.css', './quoted.css']);
+      scanCss(
+        `@import url(more.css); @import"./quoted.css" layer(layout); @import /* note */ url(./other.css);`,
+      ).imports,
+    ).toEqual(['more.css', './quoted.css', './other.css']);
     const issues = audit(`
       import style from './view.module.css';
       const a = <div className={style.form + style.box + style['1row'] + style.native}/>;
       const b = [style.nameInput, style['procedureItem'], style.excluded, style.external];
+      const key = 'wrongClass' as const; const c = style[key];
     `);
-    expect(issues.map(({ rule }) => rule)).toEqual(Array(4).fill('css-member'));
+    expect(issues.map(({ rule }) => rule)).toEqual(Array(5).fill('css-member'));
     expect(issues[0]?.detail).toContain('style.nameInput');
     expect(
       audit(`
@@ -133,6 +135,24 @@ describe('DSH UI gate', () => {
     ).toEqual([]);
   });
 
+  it('checks static factory tags and props spread onto JSX or passed to a factory', () => {
+    const issues = audit(`
+      import { createElement } from 'react';
+      const Tag = 'button' as const;
+      const data = { style: { color: '#123456' } };
+      const a = createElement(Tag, {});
+      const alias = <Tag>OK</Tag>;
+      const b = <div {...data} />;
+      const c = createElement('aside', { style: { fontSize: 17 } });
+    `);
+    expect(issues.map(({ detail }) => detail)).toEqual([
+      '<button> needs a DSH primitive or a reviewed styled exception',
+      '<button> needs a DSH primitive or a reviewed styled exception',
+      'color: #123456',
+      'font-size: 17',
+    ]);
+  });
+
   it('rejects a raw value passed through custom token chains across files and JSX', () => {
     const tracker = createVisualTracker();
     const diagnostics: string[] = [];
@@ -160,7 +180,7 @@ describe('DSH UI gate', () => {
         'face.tsx',
         `
       const node = <div style={{color:'var(--ar-row-tone)',
-        borderRadius:'var(--ar-row-trim)', '--ar-test-type': '16px Arial',
+        borderRadius:'var(--ar-row-trim)', '--ar-TestType': '16px Arial',
       }} />;
     `,
       ),
@@ -168,11 +188,11 @@ describe('DSH UI gate', () => {
       report,
       { tracker },
     );
-    scanCss('.row {font: var(--ar-test-type)}', report, tracker);
+    scanCss('.row {font: var(--ar-TestType)}', report, tracker);
     tracker.finish();
     expect(diagnostics.sort()).toEqual([
+      '--ar-TestType: 16px Arial',
       '--ar-row-ink: #a00',
-      '--ar-test-type: 16px Arial',
     ]);
   });
 
@@ -216,6 +236,12 @@ describe('DSH UI gate', () => {
         '@allrice/ui/tokens.css',
       ),
     ).toBe('packages/ui/src/tokens.css');
+    expect(
+      createResolver(process.cwd())(
+        'apps/web/app/chatflow/reference-prepare-status.module.css',
+        'workbench-files-panel.module.css',
+      ),
+    ).toBe('apps/web/app/chatflow/workbench-files-panel.module.css');
     const ownSource = ownedSource(process.cwd());
     expect(ownSource('apps/web/app/chatflow/4.0/page.tsx')).toBe(true);
     expect(ownSource('apps/web/app/chatflow/dsh-upstream/Dialog.tsx')).toBe(

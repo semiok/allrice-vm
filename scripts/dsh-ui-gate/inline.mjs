@@ -46,7 +46,7 @@ function checkerFor(source) {
 /** Follow only statically identifiable values in this source file. The public
  * compiler binder keeps a local parameter or mutable variable from borrowing
  * a same-named outer const's style. */
-export function inlineStyles(source) {
+export function staticExpressions(source) {
   let checker;
   function declarationOf(node) {
     checker ??= checkerFor(source);
@@ -110,13 +110,13 @@ export function inlineStyles(source) {
       }
     }
   }
-  return function* styles(object) {
+  function* styles(object) {
     for (const [property, initializer] of properties(object)) {
-      const name = nameOf(property.name, source)?.replace(
-        /[A-Z]/g,
-        (char) => '-' + char.toLowerCase(),
-      );
-      if (!name) continue;
+      const key = nameOf(property.name, source);
+      if (!key) continue;
+      const name = key.startsWith('--')
+        ? key
+        : key.replace(/[A-Z]/g, (char) => '-' + char.toLowerCase());
       for (const value of values(initializer)) {
         const text =
           literal(value) ??
@@ -128,5 +128,6 @@ export function inlineStyles(source) {
         if (text !== undefined) yield { node: property, name, text };
       }
     }
-  };
+  }
+  return { values, properties, styles };
 }
