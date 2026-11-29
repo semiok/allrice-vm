@@ -881,25 +881,8 @@ suite(
     it.each(['prewarm', 'upgrade'] as const)(
       'releases a foreground entry stop whose terminal write committed before PG loss: %s',
       async (route) => {
-        let armedPerson: string | undefined;
+        const f = await setup();
         let interrupted = false;
-        const physical = factory('terminal', async (name) => {
-          if (!armedPerson) return;
-          const [joined] = await db`select 1 from person_virtual_machines vm
-            join person_vm_audit a on a.person_id=vm.person_id and a.xmin=vm.xmin
-            where vm.person_id=${armedPerson} and vm.phase='stopped'
-              and vm.lease_owner is not null and a.action='stop.entry-recovery'
-              and a.result='succeeded'`;
-          if (!joined) return;
-          armedPerson = undefined;
-          const [backend] = await admin`select pid from pg_stat_activity
-            where application_name=${name}`;
-          expect(backend?.pid).toEqual(expect.any(Number));
-          await admin`select pg_terminate_backend(${backend!.pid})`;
-          await expect.poll(() => physical.events).toContain(name + ':close');
-          interrupted = true;
-        });
-        const f = await setup(physical.open);
         const item = await permit(f, 'entry');
         await expect(
           f.host.activate(
@@ -917,7 +900,29 @@ suite(
           code: 'CLEANUP_INCOMPLETE',
         });
         f.states.set(f.binding.vmId, 'stopped');
-        armedPerson = f.binding.personId;
+        const withLease = f.store.withLease.bind(f.store);
+        vi.spyOn(f.store, 'withLease').mockImplementationOnce(
+          (personId, options, work) =>
+            withLease(personId, options, async (lease) => {
+              const save = lease.save.bind(lease);
+              lease.save = async (row, details) => {
+                await save(row, details);
+                if (row.phase !== 'stopped') return;
+                const backends = await admin`select a.pid, a.application_name
+                  from pg_stat_activity a join pg_locks l on l.pid=a.pid
+                  where a.application_name like ${prefix + '-physicalA-%'}
+                    and l.locktype='advisory' and l.granted`;
+                expect(backends).toHaveLength(1);
+                const backend = backends[0]!;
+                await admin`select pg_terminate_backend(${backend.pid})`;
+                await expect
+                  .poll(() => f.physical.events)
+                  .toContain(backend.application_name + ':close');
+                interrupted = true;
+              };
+              return work(lease);
+            }),
+        );
         const reconcile = (retained: boolean) =>
           f.service.reconcileStoppedEntryForPrewarm(
             f.rc,
