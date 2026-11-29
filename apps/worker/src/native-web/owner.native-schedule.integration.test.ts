@@ -12,6 +12,8 @@ import {
   closeServer,
   listen,
 } from '../../../../packages/model-gateway/src/gateway.fixture.js';
+import { assertScheduledDelivery } from '../person-vm/production-scheduled-model.js';
+import type { NativeScheduledMessage } from './owner.js';
 import { setupNativeWebFixture } from './owner.native.fixture.js';
 import {
   deferredPromptFact,
@@ -40,13 +42,19 @@ afterEach(async () => {
     throw new AggregateError(failures, 'Fixture cleanup failed');
 });
 
-it.skipIf(!cli).each([false, true])(
-  'shares a native reminder with the Host wake reader and fences a fixture memory handler %s',
+it.skipIf(!cli).each([
+  { fixtureMemory: false, realDelivery: false },
+  { fixtureMemory: true, realDelivery: false },
+  { fixtureMemory: false, realDelivery: true },
+])(
+  'shares a native reminder with the Host wake reader (memory=$fixtureMemory, delivery=$realDelivery)',
   { tags: ['manual:ALLRICE_NATIVE_WEB_TEST_CLI'], timeout: 30000 },
-  async (fixtureMemory) => {
+  async ({ fixtureMemory, realDelivery }) => {
     const references = new Map<string, boolean>();
     const capability = 'a'.repeat(43);
     let assistantRequests = 0;
+    let scheduledArmed = false;
+    const delivered = deferredPromptFact<readonly NativeScheduledMessage[]>();
     const proofs = deferredPromptFact<NativeToolObservation>();
     const seen: NativeToolObservation[] = [];
     const opened = deferredPromptFact<NativePromptObservation>();
@@ -99,6 +107,31 @@ it.skipIf(!cli).each([false, true])(
             } catch (error) {
               if (assistantRequests === 0) selected.reject(error);
               else steered.reject(error);
+              throw error;
+            }
+          }
+          if (scheduledArmed && request.url === '/v1/reference') {
+            const wanted = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+            try {
+              const attempt = await owner.readNativeAttemptFor(
+                context,
+                { kind: 'session', sessionId: SessionId(wanted.sessionId) },
+                signal,
+              );
+              expect(attempt?.prompts).toEqual([]);
+              expect(attempt?.recipient).toBe(wanted.recipient);
+              if (!attempt?.scheduled)
+                throw Error('Native schedule input was not proven');
+              await assertScheduledDelivery(
+                hostCatalog,
+                wanted.sessionId,
+                attempt.scheduled,
+                signal,
+                true,
+              );
+              delivered.resolve(attempt.scheduled);
+            } catch (error) {
+              delivered.reject(error);
               throw error;
             }
           }
@@ -511,6 +544,46 @@ it.skipIf(!cli).each([false, true])(
     expect(
       await invoke('schedule/history', { request: { ...selector, limit: 10 } }),
     ).toMatchObject({ id: task.id, records: [] });
+    if (realDelivery) {
+      const time = new Date(Date.now() + 2000).toISOString().slice(11, 23);
+      scheduledArmed = true;
+      expect(
+        await invoke('schedule/update', {
+          request: {
+            ...selector,
+            expected,
+            change: { kind: 'daily', daily: { time, time_zone: 'UTC' } },
+          },
+        }),
+      ).toMatchObject({ id: task.id, updated: true });
+      const messages = await waitForPromptFact(delivered.promise, signal);
+      expect(messages).toHaveLength(1);
+      expect(messages[0]?.scheduleIds).toEqual([task.id]);
+      expect(await hostCatalog()).toMatchObject([
+        {
+          sessionId,
+          id: task.id,
+          status: 'active',
+          lastDelivery: { messageId: messages[0]?.messageId },
+        },
+      ]);
+      expect(
+        await invoke('schedule/delete', { request: selector }),
+      ).toMatchObject({ deleted: true });
+      await expect(
+        assertScheduledDelivery(
+          hostCatalog,
+          sessionId,
+          messages,
+          signal,
+          false,
+        ),
+      ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+      await notifications.close();
+      await events.return?.();
+      await page.close();
+      return;
+    }
     const at = new Date(Date.now() + 1_200_000).toISOString();
     expect(
       await invoke('schedule/update', {

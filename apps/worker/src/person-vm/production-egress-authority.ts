@@ -142,17 +142,18 @@ export function createProductionEgressAuthority(input: {
             })
           )
             throw denied();
-
+        }
+        // Scheduled calls prove the same exact pin without a browser login.
+        // Both paths must still prove the actual attempt and configured route.
+        await input.modelAuthority.assertCall(call, active);
+        active.throwIfAborted();
+        if (!call.native.scheduledMessageIds) {
           await requireCurrentWorkspaceWriteAuthority(
             context,
             selection.workspaceId,
           );
           active.throwIfAborted();
         }
-        // Scheduled calls prove the same exact pin without a browser login.
-        // Both paths must still prove the actual attempt and configured route.
-        await input.modelAuthority.assertCall(call, active);
-        active.throwIfAborted();
         const current = input.startup.catalog(binding, call.employeeInstanceId);
         current.revoked.throwIfAborted();
         if (

@@ -1,4 +1,5 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { createServer } from 'node:http';
 import { mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -13,10 +14,27 @@ import {
 } from '@allrice/database';
 import {
   createDailyScheduleRecord,
+  renderRecurringReminderBatchFraming,
   ScheduleId,
   type ScheduleCatalogEntry,
 } from '@deepseek-ai/dsh-schedule';
+import { MessageId } from '@deepseek-ai/dsh-llm/brand';
 import { SessionId } from '@deepseek-ai/dsh-session';
+import {
+  createModelGateway,
+  createNativeModelCallReferences,
+  createPostgresModelGatewayStore,
+  MODEL_GATEWAY_CONTRACT_VERSION,
+} from '@allrice/model-gateway';
+import {
+  closeServer,
+  FixtureAdmission,
+  listen,
+  upstreamFixture,
+} from '../../../../packages/model-gateway/src/gateway.fixture.ts';
+import { createProductionNativeModelExecution } from './production-native-model-execution.js';
+import { createProductionPersonVmAuthority } from './production-authority.js';
+import { createProductionEgressAuthority } from './production-egress-authority.js';
 import {
   PersonVmError,
   PersonVmService,
@@ -328,6 +346,363 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
       )[0];
     return { f, h, vmStore, planId, store, user, makeDue, runDue, planStatus };
   }
+
+  it.each(['running', 'scheduled-wake'] as const)(
+    'meters an exact native reminder without a login in the %s VM',
+    { timeout: 30000 },
+    async (origin) => {
+      const retained =
+        origin === 'scheduled-wake' ? await retainedFixture() : undefined;
+      const f = retained?.f ?? (await fixture());
+      if (!retained) await publishFixtureAuthority(f);
+      const threadId = randomUUID();
+      const {
+        workspaceId,
+        employeeInstanceId,
+        employeeVersionId,
+        employeeRevision,
+      } = f.origin;
+      const original = {
+        schemaVersion: 1,
+        identity: {
+          organizationId: f.binding.organizationId,
+          personId: f.binding.personId,
+          workspaceId,
+          employeeInstanceId,
+          employeeVersionId,
+          employeeRevision,
+          threadId,
+        },
+        host: {
+          binding: f.binding,
+          bindingRef: 'original-root',
+          rosterDigest: 'original-roster',
+        },
+        operationId: randomUUID(),
+        releaseRevision: 'test-release',
+      };
+      const sessionId = SessionId('scheduled-native-root');
+      await db.begin(async (tx) => {
+        await tx`insert into allrice_chat_sessions
+          (id,organization_id,workspace_id,owner_id,title,employee_instance_id,execution_generation,d_entry_native_root_claim)
+          values (${threadId},${f.binding.organizationId},${workspaceId},${f.binding.personId},'Scheduled reminder',${employeeInstanceId},'4.0',${tx.json(original)})`;
+        await tx`update allrice_chat_sessions set d_entry_native_root=${tx.json({ ...original, nativeSessionId: sessionId })} where id=${threadId}`;
+      });
+      let binding = f.binding;
+      if (retained) {
+        await retained.makeDue();
+        expect(await retained.runDue()).toBe(true);
+        expect(await retained.planStatus()).toEqual({
+          state: 'ready',
+          reason: null,
+        });
+        const row = await retained.vmStore.read(f.binding.personId);
+        expect(row).toMatchObject({
+          phase: 'running',
+          leaseEpoch: f.binding.leaseEpoch + 1,
+        });
+        binding = {
+          ...binding,
+          instanceId: row!.instanceId!,
+          leaseEpoch: row!.leaseEpoch,
+        };
+      }
+      expect(
+        await db`select id from allrice_sessions where user_id=${binding.personId}`,
+      ).toEqual([]);
+
+      const release = new AbortController();
+      const current = createProductionPersonVmAuthority(release.signal);
+      const model = createProductionNativeModelExecution();
+      const refs = createNativeModelCallReferences(
+        model.authority,
+        release.signal,
+      );
+      const store = createPostgresModelGatewayStore(db);
+      const upstream = await upstreamFixture();
+      const spy = vi.spyOn(databaseClient, 'getDatabase').mockReturnValue(db);
+      const route = { provider: 'openai', model: 'fixture-model' };
+      const gateway = createModelGateway({
+        ownerId: randomUUID(),
+        authority: model.authority,
+        store,
+        admission: new FixtureAdmission().injection,
+        provider: {
+          classify: () => ({
+            kind: 'model',
+            protocol: 'openai-chat-completions',
+          }),
+          async *stream(_call, _input, currentSignal) {
+            const reply = await fetch(upstream.url + '/v1/chat/completions', {
+              method: 'POST',
+              body: '{}',
+              signal: currentSignal,
+            });
+            await reply.text();
+            yield { type: 'text-delta', text: 'Reminder delivered.', index: 0 };
+            yield { type: 'finish', reason: { kind: 'stop' } };
+          },
+        },
+      });
+      const occurrenceAt = new Date(Date.now() - 1000).toISOString();
+      const messageId = MessageId(randomUUID());
+      const schedule = {
+        ...createDailyScheduleRecord(
+          ScheduleId('active-reminder'),
+          'Reminder',
+          { time: '00:00:00', time_zone: 'UTC' },
+          Date.now(),
+          'Fixture',
+        ),
+        status: 'active',
+        sessionId,
+        lastDelivery: {
+          messageId,
+          scheduledAt: occurrenceAt,
+          deliveredAt: occurrenceAt,
+        },
+      } satisfies ScheduleCatalogEntry;
+      let catalog: ScheduleCatalogEntry[] = [schedule];
+      const digest = createHash('sha256')
+        .update(
+          renderRecurringReminderBatchFraming([
+            { record: schedule, occurrenceAt },
+          ]),
+        )
+        .digest('hex');
+      let prove = true;
+      let turn = 2;
+      let attemptId = randomUUID();
+      const recipient = 'r'.repeat(43);
+      const adapterId = 'a'.repeat(64);
+      const owner = {
+        modelAdapterId: adapterId,
+        nativeInstanceId: randomUUID(),
+        controlReady: () => true,
+        async readNativeAttemptFor(
+          _context: unknown,
+          _address: unknown,
+          caller: AbortSignal,
+          _kind: unknown,
+          verify: (signal: AbortSignal) => Promise<void>,
+        ) {
+          await verify(caller);
+          return {
+            kind: 'assistant',
+            id: attemptId,
+            turn,
+            cursor: turn + 10,
+            recipient,
+            sourceTurn: turn,
+            rootSessionId: sessionId,
+            prompts: [],
+            delegated: false,
+            inheritedPromptIndexes: [],
+            scheduled: prove
+              ? [{ messageId, scheduleIds: [schedule.id], digest }]
+              : undefined,
+          };
+        },
+        async readScheduleCatalog(
+          verify: (signal: AbortSignal) => Promise<void>,
+          caller: AbortSignal,
+        ) {
+          await verify(caller);
+          return catalog;
+        },
+      };
+      const endpoint = {
+        workspaceId,
+        employeeInstanceId,
+        employeeVersionId,
+        employeeRevision,
+        hostPort: 32001,
+        guestPort: 32001,
+      };
+      const profile = {
+        owner,
+        endpoint,
+        bindingRef: 'current-profile',
+        revoked: release.signal,
+        receipt: {
+          binding,
+          rosterDigest: 'current-roster',
+          endpoints: [endpoint],
+        },
+      };
+      const startup = {
+        catalog: () => profile,
+        runJournalOwners: () => [profile],
+        installModelAdapter: () => () => {},
+        installModelPromptObserver: () => () => {},
+      };
+      const egress = createProductionEgressAuthority({
+        startup,
+        modelAuthority: model.authority,
+        modelRoute: route,
+        lifetime: release.signal,
+      });
+      type Attach = typeof model.attach;
+      const installed = await model.attach(
+        {
+          lifetime: release.signal,
+          current,
+          startup,
+          providers: { applicationBuild: { manifestDigest: 'fixture-build' } },
+          issueReference: gateway.issueReference!.bind(gateway),
+          reserveNativeModelCall: store.reserveNativeCall,
+        } as unknown as Parameters<Attach>[0],
+        {
+          route,
+          routeRevoked: release.signal,
+          assertRouteCurrent: async () => release.signal,
+          bindReference: (call, active) =>
+            egress.bindModelCall(call, active, 'model-reference'),
+          issueCall: refs.issue,
+        } as unknown as Parameters<Attach>[1],
+      );
+      const errors: unknown[] = [];
+      const server = createServer((req, res) => {
+        const active = new AbortController();
+        res.once('close', () => active.abort());
+        void (async () => {
+          if (req.url === '/v1/reference') {
+            const resolved = await installed.references![0]!.resolve!(
+              req,
+              binding,
+              active.signal,
+              () => {},
+            );
+            await current.authority.authorize(
+              resolved.context,
+              'read',
+              active.signal,
+            );
+            await egress.authority.allow(
+              resolved.context,
+              binding,
+              'model-reference',
+              active.signal,
+            );
+            await resolved.dispatch(res, active.signal);
+            return;
+          }
+          const call = await refs.resolveCall(
+            req.headers,
+            binding,
+            active.signal,
+          );
+          installed.redeem!(call, active.signal);
+          egress.bindModelCall(call, active.signal);
+          await current.authority.authorize(
+            call.context,
+            'read',
+            active.signal,
+          );
+          await egress.authority.allow(
+            call.context,
+            binding,
+            'model',
+            active.signal,
+          );
+          await gateway.handle(req, res, call, active.signal);
+        })().catch((error: unknown) => {
+          errors.push(error);
+          if (!res.headersSent) res.writeHead(403).end();
+          else res.destroy();
+        });
+      });
+      try {
+        const url = await listen(server);
+        const issue = () =>
+          fetch(url + '/v1/reference', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ sessionId, adapterId, recipient, ...route }),
+          });
+        const response = await issue();
+        expect({ status: response.status, errors }).toEqual({
+          status: 200,
+          errors: [],
+        });
+        const { reference } = await response.json();
+        const stream = await fetch(url + '/v1/stream', {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'x-allrice-model-contract': String(MODEL_GATEWAY_CONTRACT_VERSION),
+            'x-allrice-model-call-reference': reference,
+            'x-allrice-model-call-recipient': recipient,
+          },
+          body: JSON.stringify({
+            messages: [
+              { role: 'user', content: [{ type: 'text', text: 'Fixture' }] },
+            ],
+          }),
+        });
+        expect(await stream.text()).toContain('Reminder delivered.');
+        expect(upstream.requests).toHaveLength(1);
+        const usage = () => db`select attempt.receipt->>'outcome' as outcome,
+          (attempt.receipt->>'dispatchObserved')::boolean as dispatch_observed,
+          attempt.receipt->'usage'->>'inputTokens' as input_tokens,
+          attempt.receipt->'usage'->>'outputTokens' as output_tokens,
+          call.binding->'native'->'scheduledMessageIds' as scheduled,
+          call.binding->'vm'->>'leaseEpoch' as epoch
+          from allrice_model_gateway_attempts attempt join allrice_model_gateway_calls call on call.id=attempt.call_id
+          where call.person_id=${binding.personId}`;
+        const metered = await usage();
+        expect(metered).toEqual([
+          {
+            outcome: 'succeeded',
+            dispatch_observed: true,
+            input_tokens: '12',
+            output_tokens: '3',
+            scheduled: [messageId],
+            epoch: String(binding.leaseEpoch),
+          },
+        ]);
+        for (const denial of [
+          'forged',
+          'inactive',
+          'deleted',
+          'archived',
+          'disabled',
+        ]) {
+          attemptId = randomUUID();
+          turn++;
+          prove = denial !== 'forged';
+          catalog =
+            denial === 'deleted'
+              ? []
+              : [
+                  {
+                    ...schedule,
+                    status: denial === 'inactive' ? 'inactive' : 'active',
+                  },
+                ];
+          if (denial === 'archived')
+            await db`update allrice_employee_instances set archived_at=now() where id=${employeeInstanceId}`;
+          if (denial === 'disabled') {
+            await db`update allrice_employee_instances set archived_at=null where id=${employeeInstanceId}`;
+            await db`update allrice_users set status='disabled' where id=${binding.personId}`;
+          }
+          const rejected = await issue();
+          expect(rejected.status, denial).toBe(403);
+          await rejected.body?.cancel();
+        }
+        expect(upstream.requests).toHaveLength(1);
+        expect(await usage()).toEqual(metered);
+      } finally {
+        release.abort();
+        await closeServer(server);
+        await gateway.close();
+        await installed.close();
+        await current.close();
+        await upstream.close();
+        spy.mockRestore();
+      }
+    },
+  );
 
   it.each(['egress preflight', 'native preflight', 'native started'] as const)(
     'keeps foreground startup failure grounded in its stopped native evidence: %s',
