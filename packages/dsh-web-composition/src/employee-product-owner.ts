@@ -43,6 +43,8 @@ import {
 } from './employee-panels';
 import { bindEmployeeSettings } from './employee-settings-port';
 
+const nativeTitleProjectionGraceMs = 2_000;
+
 function position<T>() {
   let snapshot: T | null = null;
   const listeners = new Set<() => void>();
@@ -94,7 +96,10 @@ export function installEmployeeProductOwner(ctx: Context) {
   let resourceScopeId = scopeId;
   let switchingScope = false;
   const sidebar = position<EmployeeSidebarSnapshot>();
-  const pendingNativeTitles = new Map<string, string>();
+  const pendingNativeTitles = new Map<
+    string,
+    { title: string; until: number }
+  >();
   const panels = position<EmployeePanelsSnapshot>();
   const panelSelection = (nativeId: string) => {
     if (signal.aborted || switchingScope || nativeId !== activeNativeSession)
@@ -127,16 +132,24 @@ export function installEmployeeProductOwner(ctx: Context) {
   const directorySignal = AbortSignal.any([signal, directoryLifetime.signal]);
   let directoryRead: AbortController | undefined;
   let employeeToRestore: string | undefined;
+  let nativeTitleRecheck: number | undefined;
+  directorySignal.addEventListener(
+    'abort',
+    () => window.clearTimeout(nativeTitleRecheck),
+    { once: true },
+  );
 
   function notice(error: string) {
     const current = sidebar.getSnapshot();
     if (!signal!.aborted && current) sidebar.update({ ...current, error });
   }
 
-  function directoryChanged(refreshLocally = false) {
+  function directoryChanged() {
     if (directorySignal.aborted || !loginSessionId) return;
     directoryRead?.abort();
-    if (refreshLocally || window === parent) void refreshDirectory();
+    // Keep a successful restore visible even when a previous-version shell
+    // ignores the notice and another local mutation supersedes the read.
+    if (employeeToRestore || window === parent) void refreshDirectory();
     if (window === parent) return;
     parent.postMessage(
       { type: pageDirectoryChanged, scopeId },
@@ -186,20 +199,29 @@ export function installEmployeeProductOwner(ctx: Context) {
         fresh.workspaceId !== selection.workspaceId
       )
         return;
+      const now = performance.now();
+      let retryAt = Infinity;
       const sessions = fresh.sessions
         .filter(
           (session) => session.ownerId === viewerId && !session.archivedAt,
         )
         .map((session) => {
-          const title = pendingNativeTitles.get(session.id);
-          if (!title) return session;
-          if (session.title === title) {
+          const pending = pendingNativeTitles.get(session.id);
+          if (!pending) return session;
+          if (pending.until <= now) {
             pendingNativeTitles.delete(session.id);
             return session;
           }
-          // A refresh can observe any earlier title until projection catches up.
-          return { ...session, title };
+          if (session.title === pending.title) return session;
+          // Any older title may precede the pending projection. Recheck once
+          // its grace ends so the local observation cannot mask SQL forever.
+          retryAt = Math.min(retryAt, pending.until);
+          return { ...session, title: pending.title };
         });
+      window.clearTimeout(nativeTitleRecheck);
+      nativeTitleRecheck = Number.isFinite(retryAt)
+        ? window.setTimeout(() => void refreshDirectory(), retryAt - now)
+        : undefined;
       const workspace = {
         ...current.tree.workspace,
         employees: fresh.employees,
@@ -360,7 +382,10 @@ export function installEmployeeProductOwner(ctx: Context) {
             return session;
           seenTitles.set(session.id, title);
           if (title === session.title) return session;
-          pendingNativeTitles.set(session.id, title);
+          pendingNativeTitles.set(session.id, {
+            title,
+            until: performance.now() + nativeTitleProjectionGraceMs,
+          });
           changed = true;
           return { ...session, title };
         });
@@ -771,8 +796,7 @@ export function installEmployeeProductOwner(ctx: Context) {
             const restoring =
               !instance.archivedAt && !employeeChoice(workspace, instance.id);
             if (restoring) employeeToRestore = instance.id;
-            // A still-loaded shell from the previous version may ignore the notice.
-            directoryChanged(restoring);
+            directoryChanged();
             if (
               instance.archivedAt &&
               instance.id === selection.employeeInstanceId
