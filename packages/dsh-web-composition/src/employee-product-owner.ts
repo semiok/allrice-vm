@@ -94,6 +94,10 @@ export function installEmployeeProductOwner(ctx: Context) {
   let resourceScopeId = scopeId;
   let switchingScope = false;
   const sidebar = position<EmployeeSidebarSnapshot>();
+  const pendingNativeTitles = new Map<
+    string,
+    { title: string; previous: string }
+  >();
   const panels = position<EmployeePanelsSnapshot>();
   const panelSelection = (nativeId: string) => {
     if (signal.aborted || switchingScope || nativeId !== activeNativeSession)
@@ -146,7 +150,7 @@ export function installEmployeeProductOwner(ctx: Context) {
   }
 
   async function refreshDirectory() {
-    if (directorySignal.aborted || !loginSessionId) return;
+    if (directorySignal.aborted || !loginSessionId || switchingScope) return;
     directoryRead?.abort();
     const read = new AbortController();
     directoryRead = read;
@@ -187,9 +191,20 @@ export function installEmployeeProductOwner(ctx: Context) {
         fresh.workspaceId !== selection.workspaceId
       )
         return;
-      const sessions = fresh.sessions.filter(
-        (session) => session.ownerId === viewerId && !session.archivedAt,
-      );
+      const sessions = fresh.sessions
+        .filter(
+          (session) => session.ownerId === viewerId && !session.archivedAt,
+        )
+        .map((session) => {
+          const pending = pendingNativeTitles.get(session.id);
+          if (!pending) return session;
+          if (session.title !== pending.previous) {
+            pendingNativeTitles.delete(session.id);
+            return session;
+          }
+          // A snapshot of the old stored title can race the native projection.
+          return { ...session, title: pending.title };
+        });
       const workspace = {
         ...current.tree.workspace,
         employees: fresh.employees,
@@ -323,6 +338,7 @@ export function installEmployeeProductOwner(ctx: Context) {
   ctx.inject(['uiWorkspace', 'sessions', 'workspaces', 'layout'], (native) => {
     native.effect(() => {
       const list = native.sessions.list;
+      const seenTitles = new Map<string, string>();
       const beginNavigation = () => native.layout.beginNavigation();
       beginNativeNavigation = beginNavigation;
       const reflect = () => {
@@ -342,16 +358,21 @@ export function installEmployeeProductOwner(ctx: Context) {
           const title = titles.get(session.id);
           if (
             !title ||
-            title === session.title ||
+            seenTitles.get(session.id) === title ||
             sessionEmployeeKey(session) !== selection.employeeInstanceId ||
             session.ownerId !== viewerId
           )
             return session;
+          seenTitles.set(session.id, title);
+          if (title === session.title) return session;
+          const previous =
+            pendingNativeTitles.get(session.id)?.previous ?? session.title;
+          if (title === previous) pendingNativeTitles.delete(session.id);
+          else pendingNativeTitles.set(session.id, { title, previous });
           changed = true;
           return { ...session, title };
         });
         if (!changed) return;
-        directoryRead?.abort();
         sidebar.update({
           ...current,
           tree: {
@@ -481,6 +502,7 @@ export function installEmployeeProductOwner(ctx: Context) {
           switchingScope = false;
           activeNativeSession = next.nativeSessionId;
           selectThread(next.threadId);
+          void refreshDirectory();
           parent.postMessage(
             {
               type: pageThreadSelected,
@@ -500,6 +522,7 @@ export function installEmployeeProductOwner(ctx: Context) {
             scopeId: next.scopeId,
           });
           switchingScope = true;
+          directoryRead?.abort();
           pending = {
             scope: next,
             opened: false,
@@ -713,6 +736,7 @@ export function installEmployeeProductOwner(ctx: Context) {
               session.workspaceId !== selection.workspaceId
             )
               return;
+            pendingNativeTitles.delete(session.id);
             directoryChanged();
             const sessions = current.tree.sessions.filter(
               (row) => row.id !== session.id,

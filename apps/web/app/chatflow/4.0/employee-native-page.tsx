@@ -338,7 +338,6 @@ function EmployeeNativePane({
     let retired = false;
     let mounted = false;
     let documentStarted = false;
-    let createdDirectoryThread = false;
     let discardingPendingDocument = false;
     let remoteRevoked = false;
     let activeArchive: ActiveArchive | undefined;
@@ -1140,10 +1139,6 @@ function EmployeeNativePane({
           if (owner) {
             const app = frame.current?.contentDocument?.getElementById('app');
             owner.activate(selectedQuery, app?.dataset.loginSessionId);
-            if (createdDirectoryThread) {
-              createdDirectoryThread = false;
-              owner.directoryChanged();
-            }
           } else commitRoute(selectedQuery, false);
         }
       }
@@ -1427,7 +1422,7 @@ function EmployeeNativePane({
               (changedScopeId === resourceScopeId ||
                 changedScopeId === switching?.scopeId)
             )
-              owner?.directoryChanged();
+              owner?.directoryChanged(true);
           },
           onSkillsRefreshed(refreshedScopeId) {
             if (
@@ -1505,10 +1500,8 @@ function EmployeeNativePane({
               prewarming,
             )
           : entry.selection;
-        if (selection.threadId && !entry.selection.threadId) {
+        if (selection.threadId && !entry.selection.threadId)
           params.set('threadId', selection.threadId);
-          createdDirectoryThread = true;
-        }
         if (prepare && selection.threadId) selectedQuery = params.toString();
         identity =
           warmup?.readIdentity() ??
@@ -1520,6 +1513,8 @@ function EmployeeNativePane({
       const issued = opened.scopeReference;
       scopeId = resourceScopeId = issued.scopeId;
       lifetime.signal.throwIfAborted();
+      if (prepare && selection.threadId && !entry.selection.threadId)
+        owner?.directoryChanged(true);
       if (navigating) return;
       selectedEmployee = selection;
       frameSelection.current = selection;

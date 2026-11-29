@@ -110,10 +110,14 @@ suite('4.0 archive while viewing a session', () => {
       const firstNewSession = forNewEmployee('新员工首条会话');
       let newSession = forNewEmployee('待改名会话');
       let employeeCreated = false;
+      let firstThreadRegistered = false;
+      const allowFirstRoot = deferred<void>();
+      const allowNewDocument = deferred<void>();
       let sessionCreated = false;
       let currentLogin = loginSessionId;
       const sockets: (string | null)[] = [];
       const directoryNotices = new Map<string, () => void>();
+      const withdrawEmployees = new Map<string, () => Promise<void>>();
       const directoryRequests: string[] = [];
       let holdOriginalRead = false;
       const originalReadStarted = deferred<void>();
@@ -273,13 +277,20 @@ suite('4.0 archive while viewing a session', () => {
               const packet = JSON.parse(raw.toString());
               if (packet.type === 'open') {
                 streamId = packet.streamId;
-                if (threadId)
+                if (threadId === firstNewSession.id)
+                  firstThreadRegistered = true;
+                if (threadId) {
                   directoryNotices.set(threadId, () =>
                     send({
                       type: 'item',
                       value: { type: 'directory-changed', scopeId },
                     }),
                   );
+                  withdrawEmployees.set(threadId, async () => {
+                    send({ type: 'item', value: { type: 'revoked', scopeId } });
+                    await close();
+                  });
+                }
                 send({
                   type: 'item',
                   value: {
@@ -405,6 +416,7 @@ suite('4.0 archive while viewing a session', () => {
             if (directorySync) {
               const selection = route.request().postDataJSON().selection;
               expect(selection.employeeInstanceId).toBe(newEmployee.id);
+              await allowFirstRoot.promise;
               return route.fulfill({
                 json: { ...selection, threadId: firstNewSession.id },
               });
@@ -501,7 +513,7 @@ suite('4.0 archive while viewing a session', () => {
             })),
             ...(!archived ? [original] : []),
             ...(remaining || created ? [successor] : []),
-            ...(employeeCreated && !newEmployee.archivedAt
+            ...(firstThreadRegistered && !newEmployee.archivedAt
               ? [firstNewSession]
               : []),
             ...(sessionCreated &&
@@ -549,8 +561,9 @@ suite('4.0 archive while viewing a session', () => {
               json: { thread: newSession, nativeSessionId: randomUUID() },
             });
           });
-          await page.route('**/fixture/archive-employee', (route) => {
+          await page.route('**/fixture/archive-employee', async (route) => {
             newEmployee.archivedAt = stamp;
+            await withdrawEmployees.get(firstNewSession.id)!();
             return route.fulfill({ json: { instance: newEmployee } });
           });
           await page.route(
@@ -571,12 +584,13 @@ suite('4.0 archive while viewing a session', () => {
             },
           );
         }
-        await page.route('**/chatflow/4.0/document?**', (route) => {
+        await page.route('**/chatflow/4.0/document?**', async (route) => {
           const query = new URL(route.request().url()).searchParams;
           const scopeId = query.get('scopeId')!;
           const threadId = query.get('threadId')!;
           const employeeInstanceId = query.get('employeeInstanceId')!;
           documents.push(threadId);
+          if (threadId === firstNewSession.id) await allowNewDocument.promise;
           return route.fulfill({
             contentType: 'text/html',
             body: `<!doctype html><meta charset="utf-8">
@@ -656,13 +670,21 @@ suite('4.0 archive while viewing a session', () => {
             .getByRole('textbox', { name: '员工名字' })
             .fill(newEmployeeName);
           await create.locator('button[type=submit]').click();
-          await frame
-            .locator('#app[data-employee-instance-id="' + newEmployee.id + '"]')
-            .waitFor();
           const originalEmployee = originalFrame.getByText(newEmployeeName, {
             exact: true,
           });
           await originalEmployee.waitFor({ state: 'attached' });
+          const firstRow = originalFrame.locator(
+            '[data-row-key="session:' + firstNewSession.id + '"]',
+          );
+          expect(await firstRow.count()).toBe(0);
+          allowFirstRoot.resolve();
+          // The admitted root is listable before the employee editor mounts.
+          await firstRow.waitFor({ state: 'attached' });
+          allowNewDocument.resolve();
+          await frame
+            .locator('#app[data-employee-instance-id="' + newEmployee.id + '"]')
+            .waitFor();
 
           const rowSelector = '[data-row-key="session:' + newSession.id + '"]';
           const newRow = frame.locator(rowSelector);
@@ -754,6 +776,11 @@ suite('4.0 archive while viewing a session', () => {
           releaseOriginalRead.resolve();
           await switchEmployee('文案助手', originalId);
           expect(await originalEditor.inputValue()).toBe('保留输入');
+          expect(
+            await originalEditor.evaluate(
+              (node) => node === document.activeElement,
+            ),
+          ).toBe(true);
           expect(await originalEmployee.count()).toBe(0);
           expect(await originalRow.count()).toBe(0);
           expect(await originalApp.getAttribute('data-scope-id')).toBe(
@@ -761,7 +788,7 @@ suite('4.0 archive while viewing a session', () => {
           );
           expect(documents).toEqual([...initialDocuments, firstNewSession.id]);
           expect(sockets).toEqual(documents);
-          expect(closedThreads).toEqual([]);
+          expect(closedThreads).toEqual([firstNewSession.id]);
           expect(browserErrors).toEqual([]);
           expect(
             await page
@@ -1039,6 +1066,8 @@ suite('4.0 archive while viewing a session', () => {
           .locator('#app')
           .evaluate(() => Reflect.get(window, 'finishFixtureClose')());
       } finally {
+        allowFirstRoot.resolve();
+        allowNewDocument.resolve();
         releaseOriginalRead.resolve();
         allowPatchReply.resolve();
         allowFinalLogin.resolve();

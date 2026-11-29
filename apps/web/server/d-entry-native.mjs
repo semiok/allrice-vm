@@ -7,6 +7,8 @@ import {
   DEntryMountSchema,
   DEntryIdentityResultSchema,
   DEntryPageMuxQuerySchema,
+  dEntryDirectoryProtocol,
+  dEntryDirectoryProtocolHeader,
   DEntryNativeOwnerRequestSchema,
 } from '@allrice/contracts';
 import { createPendingWork } from './pending-work.mjs';
@@ -171,7 +173,14 @@ export function createDEntryNativeGateway({
           }).toString();
           abort.signal.throwIfAborted();
           worker = connect(target, {
-            headers: { authorization: `Bearer ${token}` },
+            headers: {
+              authorization: `Bearer ${token}`,
+              ...(page &&
+                request.headers['sec-websocket-protocol'] ===
+                  dEntryDirectoryProtocol && {
+                  [dEntryDirectoryProtocolHeader]: dEntryDirectoryProtocol,
+                }),
+            },
             followRedirects: false,
           });
           workerClosed = new Promise((resolve) =>

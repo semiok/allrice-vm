@@ -46,7 +46,7 @@ export type EmployeeFrameOwner = {
   ): void;
   route(query: string, push?: boolean): void;
   foregroundSelectionChanged(): void;
-  directoryChanged(): void;
+  directoryChanged(beforeReady?: boolean): void;
   recordArchivedThread(threadId: string): void;
   wasThreadArchived(threadId: string): boolean;
   archived(path: string): void;
@@ -154,6 +154,13 @@ export function EmployeeNativeFrameShell({
       record.controller.refreshDirectory();
     }
   }, []);
+
+  const invalidateDirectories = useCallback(() => {
+    if (replacingLogin.current || leavingWorkspace.current) return;
+    ++directoryRevision.current;
+    for (const frame of current.current.frames)
+      if (frame.phase === 'ready') refreshDirectory(frame.id);
+  }, [refreshDirectory]);
 
   const publish = useCallback((id: number, intent: Intent, push: boolean) => {
     const record = directory.current.get(id);
@@ -366,18 +373,22 @@ export function EmployeeNativeFrameShell({
           reportURL(query, push);
         }
       },
-      directoryChanged(id: number) {
+      directoryChanged(id: number, beforeReady?: boolean) {
         const source = directory.current.get(id);
-        if (
-          !source?.sessionId ||
-          source.sessionId !== loginSessionId.current ||
-          replacingLogin.current ||
-          leavingWorkspace.current
-        )
-          return;
-        ++directoryRevision.current;
-        for (const frame of current.current.frames)
-          if (frame.phase === 'ready') refreshDirectory(frame.id);
+        const sessionId = loginSessionId.current;
+        if (!source || !sessionId) return;
+        if (source.sessionId === sessionId) {
+          invalidateDirectories();
+        } else if (beforeReady && !source.sessionId) {
+          // A carrier can pin a thread before its iframe loads. Check the
+          // original login before notifying the existing authenticated slots.
+          void confirmLogin()
+            .then((confirmed) => {
+              if (confirmed && sessionId === loginSessionId.current)
+                invalidateDirectories();
+            })
+            .catch(() => {});
+        }
       },
       recordArchivedThread(threadId: string) {
         archivedThreads.current.add(threadId);
@@ -458,6 +469,7 @@ export function EmployeeNativeFrameShell({
     [
       bindMemoryWrites,
       confirmLogin,
+      invalidateDirectories,
       leaveWorkspace,
       refreshDirectory,
       request,
@@ -602,7 +614,7 @@ type Driver = {
   register(id: number, query: string, controller: Controller): () => void;
   route(id: number, query: string, push?: boolean): void;
   foregroundSelectionChanged(): void;
-  directoryChanged(id: number): void;
+  directoryChanged(id: number, beforeReady?: boolean): void;
   recordArchivedThread(threadId: string): void;
   wasThreadArchived(threadId: string): boolean;
   archived(id: number, path: string): void;
@@ -653,7 +665,8 @@ function FrameSlot({
       navigate: driver.navigate,
       route: (query, push) => driver.route(frame.id, query, push),
       foregroundSelectionChanged: driver.foregroundSelectionChanged,
-      directoryChanged: () => driver.directoryChanged(frame.id),
+      directoryChanged: (beforeReady) =>
+        driver.directoryChanged(frame.id, beforeReady),
       recordArchivedThread: driver.recordArchivedThread,
       wasThreadArchived: driver.wasThreadArchived,
       archived: (path) => driver.archived(frame.id, path),

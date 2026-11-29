@@ -1409,7 +1409,8 @@ it
                 <script>
                   const frame = document.querySelector('iframe');
                   const carrier = DEntryCarrier.openNativePageCarrier(
-                    ${JSON.stringify(f.identity)}, ${JSON.stringify(f.selection)}, () => {}
+                    ${JSON.stringify(f.identity)}, ${JSON.stringify(f.selection)}, () => {},
+                    ${scenario === 'native-title' ? '{ onDirectoryChanged() {} }' : '{}'}
                   );
                   carrier.ready.then(({scopeReference}) => {
                     const scopeId = scopeReference.scopeId;
@@ -2096,6 +2097,8 @@ it
           registered.thread.id,
           registered.thread.id,
         ]);
+        // A baseline shell does not offer the directory subprotocol.
+        expect(directoryNotices).toEqual([]);
         await context.close();
         return;
       }

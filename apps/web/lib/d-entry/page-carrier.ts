@@ -2,6 +2,7 @@ import { EmployeeEntryError } from './entry-client';
 import {
   DEntryPageClosedSchema,
   DEntryPageDirectoryChangedSchema,
+  dEntryDirectoryProtocol,
   DEntryPageOpenedSchema,
   DEntryPageRevokedSchema,
   DEntryPageSkillRefreshSchema,
@@ -83,6 +84,7 @@ export function openNativePageCarrier(
       undefined,
       warm,
     ),
+    onDirectoryChanged ? dEntryDirectoryProtocol : undefined,
   );
   let scopeId: string | undefined;
   let carrierSelection = selection;
