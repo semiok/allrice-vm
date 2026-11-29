@@ -122,9 +122,9 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
     [client, clearPrivate, available],
   );
   const load = useCallback(
-    (signal?: AbortSignal) => {
+    (signal?: AbortSignal, options?: { silent: boolean }) => {
       if (available() && !signal?.aborted)
-        return list.refresh(props.listSource ? undefined : signal);
+        return list.refresh(props.listSource ? undefined : signal, options);
     },
     [list, available, props.listSource],
   );
@@ -138,12 +138,12 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
     if (props.listSource) return;
     if (props.pageWrites)
       return props.pageWrites.subscribe((origin) => {
-        if (source.current !== origin) void load();
+        if (source.current !== origin) void load(undefined, { silent: false });
       });
     const listener = (event: Event) => {
       const detail = (event as CustomEvent).detail;
       if (detail?.scopeId === props.scopeId && detail.source !== source.current)
-        void load();
+        void load(undefined, { silent: false });
     };
     window.addEventListener('allrice:memory-changed', listener);
     return () => window.removeEventListener('allrice:memory-changed', listener);
@@ -177,7 +177,7 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
           cause.reason ?? '',
         )
       )
-        await load();
+        await load(undefined, { silent: false });
       throw cause;
     }
     // The document owns write receipts across tab visits. A newer tab in the
@@ -197,7 +197,8 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
         }),
       );
     // A failed read after acknowledged success is a read error, never a new write.
-    if (available() && !props.listSource) await load();
+    if (available() && !props.listSource)
+      await load(undefined, { silent: false });
   }
   return (
     <div
@@ -212,7 +213,7 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
         rows={page ? [...page.pending, ...page.active] : []}
         loading={loading}
         error={error}
-        onReload={() => void load()}
+        onReload={() => void load(undefined, { silent: false })}
         onReadSource={readSource}
         onReadDetail={async (row, signal) => {
           try {

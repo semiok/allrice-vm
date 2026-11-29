@@ -68,6 +68,34 @@ it('discards an older in-flight response after a new receipt or revoked access',
   });
 });
 
+it('joins a superseding background read and still reports failure after a write receipt', async () => {
+  let reject!: (error: Error) => void;
+  const latest = new Promise<MemoryList>((_, fail) => {
+    reject = fail;
+  });
+  const list = vi
+    .fn()
+    .mockResolvedValueOnce(pending)
+    .mockImplementationOnce(async (signal: AbortSignal) => {
+      await new Promise<void>((done) =>
+        signal.addEventListener('abort', () => done(), { once: true }),
+      );
+      return pending;
+    })
+    .mockReturnValueOnce(latest);
+  const source = createEmployeeMemoryList(list);
+  await source.refresh();
+  const released = vi.fn();
+  const receipt = source.refresh(undefined, { silent: false })?.then(released);
+  const background = source.refresh();
+  await Promise.resolve();
+  expect(released).not.toHaveBeenCalled();
+  reject(Error('Refresh failed'));
+  await Promise.all([receipt, background]);
+  expect(released).toHaveBeenCalledOnce();
+  expect(source.getSnapshot().error).not.toBe('');
+});
+
 it('publishes pending, confirmed and cleared states through the same snapshot', async () => {
   const source = createEmployeeMemoryList(
     vi.fn().mockResolvedValueOnce(pending).mockResolvedValueOnce(empty),

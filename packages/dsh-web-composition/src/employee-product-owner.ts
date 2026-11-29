@@ -93,6 +93,7 @@ export function installEmployeeProductOwner(ctx: Context) {
   let openRegisteredSession: ((thread: string) => boolean) | undefined;
   let startNativeSession: ((onError: () => void) => boolean) | undefined;
   let reflectNativeTitle: (() => void) | undefined;
+  let observeMemoryTurn: (() => void) | undefined;
   let beginNativeNavigation: (() => AbortSignal) | undefined;
   let activeNativeSession: string | undefined;
   let resourceScopeId = scopeId;
@@ -141,10 +142,14 @@ export function installEmployeeProductOwner(ctx: Context) {
       : undefined;
   if (memory)
     ctx.effect(() => {
-      if (pageWrites) return pageWrites.subscribe(() => void memory.refresh());
+      if (pageWrites)
+        return pageWrites.subscribe(() =>
+          memory.refresh(undefined, { silent: false }),
+        );
       const onChanged = (event: Event) => {
         const detail = (event as CustomEvent).detail;
-        if (detail?.scopeId === ownerKey) void memory.refresh();
+        if (detail?.scopeId === ownerKey)
+          void memory.refresh(undefined, { silent: false });
       };
       window.addEventListener('allrice:memory-changed', onChanged, { signal });
       return () =>
@@ -241,6 +246,7 @@ export function installEmployeeProductOwner(ctx: Context) {
         activeNativeSession = native.sidebarRight.mounted.getSnapshot();
         followSelection();
         reflectNativeTitle?.();
+        observeMemoryTurn?.();
       };
       const unsubscribe = native.sidebarRight.mounted.subscribe(update);
       update();
@@ -277,6 +283,10 @@ export function installEmployeeProductOwner(ctx: Context) {
       const unsubscribeMemoryTurn = memory
         ? list.subscribe(observeTurn)
         : undefined;
+      if (memory) {
+        observeMemoryTurn = observeTurn;
+        observeTurn();
+      }
       const beginNavigation = () => native.layout.beginNavigation();
       beginNativeNavigation = beginNavigation;
       const reflect = () => {
@@ -403,6 +413,7 @@ export function installEmployeeProductOwner(ctx: Context) {
           beginNativeNavigation = undefined;
         unsubscribeTitle();
         unsubscribeMemoryTurn?.();
+        if (observeMemoryTurn === observeTurn) observeMemoryTurn = undefined;
         unsubscribe();
       };
     }, 'AllRice employee native root');
@@ -435,6 +446,7 @@ export function installEmployeeProductOwner(ctx: Context) {
           switchingScope = false;
           activeNativeSession = next.nativeSessionId;
           selectThread(next.threadId);
+          observeMemoryTurn?.();
           parent.postMessage(
             {
               type: pageThreadSelected,
@@ -454,6 +466,7 @@ export function installEmployeeProductOwner(ctx: Context) {
             scopeId: next.scopeId,
           });
           switchingScope = true;
+          observeMemoryTurn?.();
           pending = {
             scope: next,
             opened: false,

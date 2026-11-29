@@ -446,7 +446,7 @@ it
       ['root', 'root-' + otherThread].includes(String(row.sessionId))
         ? {
             ...row,
-            blank: !nativeCreate,
+            blank: !nativeCreate && !memoryRefresh,
             cwd: '/work',
             ...(outerCreate && { agentAvailable: true }),
           }
@@ -2178,6 +2178,15 @@ it
       await noPending.click();
       await draft.waitFor();
       await expect.poll(() => memoryReads).toBe(readsBeforeActivation + 1);
+      expect(await draft.inputValue()).toBe('原样保留的编辑草稿');
+      await workbench
+        .locator('button[aria-label="交付成果"]')
+        .dispatchEvent('click');
+      await draft.waitFor({ state: 'hidden' });
+      const readsBeforeSwitch = memoryReads;
+      await noPending.click();
+      await draft.waitFor();
+      await expect.poll(() => memoryReads).toBe(readsBeforeSwitch + 1);
       expect(await draft.inputValue()).toBe('原样保留的编辑草稿');
       await context.close();
       return;

@@ -22,14 +22,20 @@ export function createEmployeeMemoryList(
     error: '',
     accessRevision: 0,
   };
-  let pending: AbortController | undefined;
+  let pending:
+    | {
+        controller: AbortController;
+        done: Promise<void>;
+        reportErrors: boolean;
+      }
+    | undefined;
   const listeners = new Set<() => void>();
   function update(state: Partial<Snapshot>) {
     snapshot = { ...snapshot, ...state };
     listeners.forEach((listener) => listener());
   }
   function clear() {
-    pending?.abort();
+    pending?.controller.abort();
     update({
       page: null,
       loading: false,
@@ -44,27 +50,34 @@ export function createEmployeeMemoryList(
       return () => listeners.delete(listener);
     },
     clear,
-    async refresh(caller?: AbortSignal) {
+    refresh(caller?: AbortSignal, { silent = true } = {}) {
       if (caller?.aborted || owner?.aborted) return;
-      pending?.abort();
-      const request = (pending = new AbortController());
+      const reportErrors = !silent || pending?.reportErrors === true;
+      pending?.controller.abort();
+      const controller = new AbortController();
       const signal = AbortSignal.any([
-        request.signal,
+        controller.signal,
         ...(owner ? [owner] : []),
         ...(caller ? [caller] : []),
       ]);
-      if (!snapshot.page && !snapshot.error) update({ loading: true });
-      try {
-        const page = await list(signal);
-        if (!signal.aborted) update({ page, loading: false, error: '' });
-      } catch (cause) {
-        if (signal.aborted) return;
-        if (cause instanceof MemoryAccessLost) clear();
-        else if (!snapshot.page)
-          update({ loading: false, error: memoryReadFailed });
-      } finally {
-        if (pending === request) pending = undefined;
-      }
+      const done = (async () => {
+        try {
+          const page = await list(signal);
+          if (!signal.aborted) update({ page, loading: false, error: '' });
+        } catch (cause) {
+          if (signal.aborted) return;
+          if (cause instanceof MemoryAccessLost) clear();
+          else if (!snapshot.page || reportErrors)
+            update({ loading: false, error: memoryReadFailed });
+        }
+      })().finally(() => {
+        if (pending?.controller === controller) pending = undefined;
+        // A write receipt still waits for the current list if another refresh
+        // supersedes its own request.
+        else return pending?.done;
+      });
+      pending = { controller, done, reportErrors };
+      return done;
     },
   };
 }

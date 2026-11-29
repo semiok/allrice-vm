@@ -922,6 +922,7 @@ export function apply(ctx: Context) {
             id,
             kind: id,
             title: () => moduleLabels[kind],
+            ...(kind === 'experience' && { keepMounted: true }),
           }),
         );
         scope.slots.inject('sidebar.right.pane.tab', () =>
