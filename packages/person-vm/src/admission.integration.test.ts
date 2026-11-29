@@ -556,6 +556,7 @@ suite(
         let fenced = false;
         let stopCalls = 0;
         let detachFailed = false;
+        let interruptedRemount = false;
         const joining = latch();
         const joined = latch();
         const disconnect = new AbortController();
@@ -578,9 +579,11 @@ suite(
           },
           native: {
             ...h.native,
-            async readAttachedStatus(binding, _mount, active) {
+            async readAttachedStatus(binding, _mount, active, options) {
               expect(fenced).toBe(true);
               expect(binding).toEqual(h.binding);
+              if (interruptedRemount)
+                expect(options?.restoreSocketAlias).toBe(true);
               return h.native.status(binding, active);
             },
             async stop(...args) {
@@ -712,6 +715,10 @@ suite(
                 'drop trigger reject_upgrade_save on person_virtual_machines',
               );
             }
+            // A prior recovery can attach the original disk and then lose
+            // its request before the native socket alias is restored.
+            h.mounts.add(vmId);
+            interruptedRemount = true;
             await drain();
           } else if (mode === 'roster') {
             await drain();

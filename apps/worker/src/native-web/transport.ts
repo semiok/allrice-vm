@@ -1,3 +1,4 @@
+import { constants as bufferLimits } from 'node:buffer';
 import {
   request,
   Agent,
@@ -390,13 +391,19 @@ export function nativeWebTransport(
       method: NativeOwnedUnary,
       body: string,
       caller: AbortSignal,
+      options?: Readonly<{ fullSessionCatalog: true }>,
     ) {
       if (!cookie) throw new PersonVmError('PROVIDER_FAILED');
       const { data } = await readOwned(
         new URL('api/' + method, origin),
         caller,
         {
-          maxBytes: nativeUnaryByteLimits[method] ?? nativeIndexByteLimit,
+          // Ordinary DSH catalogs may include every session's previews.
+          // Preserve the public catalog limit when asking for a wire receipt.
+          maxBytes:
+            options?.fullSessionCatalog && method === 'session/list'
+              ? bufferLimits.MAX_LENGTH
+              : (nativeUnaryByteLimits[method] ?? nativeIndexByteLimit),
           credential: 'api',
           body,
           accepts: ({ statusCode, headers }) =>

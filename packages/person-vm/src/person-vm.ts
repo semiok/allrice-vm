@@ -2904,16 +2904,16 @@ export class PersonVmService
         { vmId: row.vmId, tier: row.diskTier },
         signal,
       );
-      const retryDetached =
-        !mount &&
+      const joinedPredecessor =
         recoverPredecessor &&
         (await lease.hasPreviousUpgradeStop?.(binding, true)) === true;
-      if (retryDetached) {
+      if (!mount && joinedPredecessor) {
         // Retry a lost detach acknowledgement against the original disk.
         // Do not prepare or rewrite the native config before reading it.
         if ((await this.reconcileDisk(row, signal, lease)).state !== 'ready')
           throw new PersonVmError('PROVIDER_FAILED');
         await lease.guard();
+        this.options.observeOwnedMount?.(binding);
         mount = await this.options.disk.attach(
           { vmId: row.vmId, tier: row.diskTier },
           signal,
@@ -2929,7 +2929,7 @@ export class PersonVmService
         recoverPredecessor
           ? {
               requireUnambiguousName: true,
-              ...(retryDetached && { restoreSocketAlias: true }),
+              ...(joinedPredecessor && { restoreSocketAlias: true }),
             }
           : undefined,
       );

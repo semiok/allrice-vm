@@ -158,8 +158,8 @@ suite('Worker page disconnect with PostgreSQL admission', () => {
     25_000,
   );
 
-  it.each(['missing', 'mismatched'] as const)(
-    'retains the permit when the real child preflight cannot prove its native reply: %s',
+  it.each(['matched', 'missing', 'mismatched'] as const)(
+    'settles a disconnected child preflight according to its real native reply: %s',
     async (fault) => {
       const roots: string[] = [];
       const nativeCloses: (() => Promise<void>)[] = [];
@@ -191,13 +191,20 @@ suite('Worker page disconnect with PostgreSQL admission', () => {
           const transport = makeTransport(...args);
           return {
             ...transport,
-            async readUnaryReply(method, body, active) {
-              if (method !== 'session/list' || !armed)
-                return transport.readUnaryReply(method, body, active);
+            async readUnaryReply(method, body, active, options) {
+              const response = transport.readUnaryReply(
+                method,
+                body,
+                active,
+                options,
+              );
+              if (method !== 'session/list' || !armed) return response;
+              void response.catch(() => {});
               readStarted.resolve();
               await replyAllowed.promise;
               active.throwIfAborted();
-              const wire = await transport.readUnaryReply(method, body, active);
+              const wire = await response;
+              if (fault === 'matched') return wire;
               if (fault === 'missing')
                 throw Error('native reply did not reach the Worker');
               return JSON.stringify({
@@ -258,6 +265,7 @@ suite('Worker page disconnect with PostgreSQL admission', () => {
             current,
             f.context,
           );
+          let cancelled: unknown;
           try {
             const page = await activity.run(current);
             armed = true;
@@ -279,9 +287,12 @@ suite('Worker page disconnect with PostgreSQL admission', () => {
               },
               current,
             );
+          } catch (error) {
+            cancelled = error;
           } finally {
             await activity.close();
           }
+          return { cancelled };
         },
         controller.signal,
       );
@@ -295,12 +306,19 @@ suite('Worker page disconnect with PostgreSQL admission', () => {
       } finally {
         replyAllowed.resolve();
       }
-      expect(await outcome).toMatchObject({ code: 'CLEANUP_INCOMPLETE' });
+      const retirement = await outcome;
       expect(beforePrompt).not.toHaveBeenCalled();
-      await expect(boundary.finish(permit)).rejects.toMatchObject({
-        code: 'CLEANUP_INCOMPLETE',
-      });
-      expect(await rows()).toEqual([{ disposition: 'active' }]);
+      if (fault === 'matched') {
+        expect(retirement).toMatchObject({ cancelled: expect.any(Error) });
+        await boundary.finish(permit);
+        expect(await rows()).toEqual([]);
+      } else {
+        expect(retirement).toMatchObject({ code: 'CLEANUP_INCOMPLETE' });
+        await expect(boundary.finish(permit)).rejects.toMatchObject({
+          code: 'CLEANUP_INCOMPLETE',
+        });
+        expect(await rows()).toEqual([{ disposition: 'active' }]);
+      }
     },
     40_000,
   );

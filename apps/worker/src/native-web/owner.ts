@@ -614,6 +614,7 @@ export async function openNativeWebOwner(input: {
     method: NativeOwnedUnary,
     args: object,
     signal: AbortSignal,
+    options?: Readonly<{ fullSessionCatalog: true }>,
   ) {
     const rpcId = randomUUID();
     const body = JSON.stringify(
@@ -624,7 +625,7 @@ export async function openNativeWebOwner(input: {
         payload: { args },
       }),
     );
-    const wire = await transport.readUnaryReply(method, body, signal);
+    const wire = await transport.readUnaryReply(method, body, signal, options);
     const reply = serverResponseSchema.parse(JSON.parse(wire));
     if (reply.rpcId !== rpcId) throw new PersonVmError('PROVIDER_FAILED');
     return reply.result;
@@ -649,6 +650,7 @@ export async function openNativeWebOwner(input: {
         signal,
         AbortSignal.timeout(input.launch.auth.timeoutMs),
       ]),
+      { fullSessionCatalog: true },
     );
     readSettled();
     if (!result.ok) {

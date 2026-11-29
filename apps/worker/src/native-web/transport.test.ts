@@ -115,7 +115,7 @@ it('keeps the native index exchange private and separate from API and resource r
 });
 
 it('leaves room for retained session previews while keeping bounded native reads', async () => {
-  const body = JSON.stringify({ preview: 'x'.repeat(nativeIndexByteLimit) });
+  let body = JSON.stringify({ preview: 'x'.repeat(nativeIndexByteLimit) });
   let tooLarge = false;
   const server = createServer((request, response) => {
     if (request.url?.startsWith('/connect?')) {
@@ -157,6 +157,16 @@ it('leaves room for retained session previews while keeping bounded native reads
   await expect(
     transport.readUnaryReply('session/projections', '{}', signal),
   ).rejects.toThrow('PROVIDER_FAILED');
+  tooLarge = false;
+  body = JSON.stringify({ preview: 'x'.repeat(8 * nativeIndexByteLimit) });
+  await expect(
+    transport.readUnaryReply('session/list', '{}', signal),
+  ).rejects.toThrow('PROVIDER_FAILED');
+  await expect(
+    transport.readUnaryReply('session/list', '{}', signal, {
+      fullSessionCatalog: true,
+    }),
+  ).resolves.toHaveLength(body.length);
 });
 
 it.each([
