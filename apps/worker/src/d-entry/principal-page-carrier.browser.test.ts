@@ -783,7 +783,7 @@ it
         automation && f.findRoot.getMockImplementation();
       f.findRoot.mockImplementation(
         async (request, identity, vm, id) =>
-          nativeRoots.get(id) ||
+          nativeRoots.get(identity.employeeInstanceId + '/' + id) ||
           (findAutomationLink
             ? findAutomationLink(request, identity, vm, id)
             : undefined),
@@ -812,7 +812,7 @@ it
           registered = true;
           if (automation) automationCreatedThread = threadId;
           f.rememberRoot(root);
-          nativeRoots.set(nativeId, root);
+          nativeRoots.set(identity.employeeInstanceId + '/' + nativeId, root);
           nativeIdsByThread.set(threadId, nativeId);
           const created = f.host.catalog.items.find(
             ({ sessionId }) => sessionId === nativeId,

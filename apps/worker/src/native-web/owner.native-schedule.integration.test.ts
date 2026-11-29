@@ -509,7 +509,7 @@ it.skipIf(!cli).each([false, true])(
     expect(expected).toMatchObject({ id: task.id, title, prompt });
     const selector = { sessionId, id: task.id };
     let scheduleNotifications = 0;
-    await owner.watchScheduleChanges(identity, () => {
+    await owner.watchScheduleChanges({ ...identity, threadId: null }, () => {
       scheduleNotifications++;
     });
     const assertCurrent = async (active: AbortSignal) => {

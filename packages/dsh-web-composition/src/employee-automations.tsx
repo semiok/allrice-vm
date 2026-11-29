@@ -118,7 +118,7 @@ function wrapSchedule(
         continue;
       }
       if (!projected.ids.includes(sessionId)) projected.ids.push(sessionId);
-      const title = sessionTitle ?? projected.byId[sessionId]?.title;
+      const title = projected.byId[sessionId]?.title ?? sessionTitle;
       projected.byId[sessionId] = {
         ...projected.byId[sessionId],
         title: title
