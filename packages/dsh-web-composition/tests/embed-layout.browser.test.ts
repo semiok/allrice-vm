@@ -236,6 +236,17 @@ return fixture;
                     name: '设置',
                     exact: true,
                   });
+                  if (embed) {
+                    const launcher = await button.boundingBox();
+                    const composer = await workbench
+                      .locator('[data-conversation-region="composer"]')
+                      .boundingBox();
+                    expect(launcher).not.toBeNull();
+                    expect(composer).not.toBeNull();
+                    expect(launcher!.y).toBeGreaterThanOrEqual(
+                      composer!.y + composer!.height,
+                    );
+                  }
                   await button.click();
                   const dialog = workbench.getByRole('dialog');
                   await dialog.waitFor();

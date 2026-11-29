@@ -8,7 +8,7 @@ export function applyEmbedLayout(ctx: Context): boolean {
   if (!document.documentElement?.hasAttribute('data-allrice-embed-no-sidebar'))
     return false;
 
-  ctx.slots.inject('shell.overlay', () => {
+  ctx.slots.inject('shell.bottom', () => {
     const lifetime = new AbortController();
     const live = () => !lifetime.signal.aborted;
     const subscribe = (changed: () => void) => {
@@ -20,15 +20,14 @@ export function applyEmbedLayout(ctx: Context): boolean {
     }: PropsRenderSlots<'sidebar.settings'>) {
       const visible = useSyncExternalStore(subscribe, live);
       return visible ? (
-        <div style={{ position: 'absolute', insetInlineStart: 8, bottom: 8 }}>
+        <div style={{ paddingInline: 8 }}>
           {renderSlot('sidebar.settings', { wide: false })}
         </div>
       ) : null;
     }
     const remove = ctx.slots.register(
       {
-        name: 'shell.overlay',
-        id: 'allrice-embedded-settings',
+        name: 'shell.bottom',
         children: { 'sidebar.settings': { kind: 'single', scope: 'root' } },
       },
       SettingsSeat,

@@ -359,7 +359,7 @@ integration work. No private browser Context is read or passed across frames.
 Put `data-allrice-embed-no-sidebar` on the embedding Web document's `<html>`
 before boot. It is a document-level presentation opt-in. The normal employee
 document leaves it absent. The installed composition mounts the same native
-settings shell under `shell.overlay` in embed mode. Its existing launcher and
+settings shell under `shell.bottom` in embed mode, clear of the composer. Its existing launcher and
 native settings shortcut are available in that document.
 
 The release copies the exact pnpm-verified browser layout contribution into

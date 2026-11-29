@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { lstat, readFile, readdir } from 'node:fs/promises';
+import { lstat, readFile, readdir, realpath } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -169,10 +169,9 @@ export async function readPatchedDshLayout(root, ledger) {
   return content;
 }
 
-if (
-  process.argv[1] &&
-  fileURLToPath(import.meta.url) === resolve(process.argv[1])
-) {
+const entry =
+  process.argv[1] && (await realpath(process.argv[1]).catch(() => null));
+if (fileURLToPath(import.meta.url) === entry) {
   const root = resolve(import.meta.dirname, '..');
   const { version } = JSON.parse(
     await readFile(join(root, 'apps/worker/dsh/upstream.json'), 'utf8'),
