@@ -11,6 +11,7 @@ import {
 } from './contract.ts';
 import {
   NativeWebGuestLaunchUnacknowledged,
+  NATIVE_ROSTER_PREPARATION_OPERATION,
   type PersonVmAdmissionBoundary,
   type PersonVmAdmissionPermit,
 } from './admission-boundary.ts';
@@ -63,7 +64,6 @@ type OwnedPermit = {
   rosterIdleBefore?: number;
   detach(): void;
 };
-const ROSTER_PREPARATION = 'native-roster-preparation';
 type Frame = { personId: string; lease: VmLease; active: boolean };
 const cursorEqual = (
   a: PersonVmActivityCursor | null,
@@ -266,12 +266,6 @@ export class PersonVmAdmissionHost
             this.check(tx, binding);
             if (tx.state.round && !released(tx.state.round))
               return tx.state.round.lease;
-            const [preparing] =
-              await tx.sql`select 1 from person_vm_admission_permits
-              where person_id=${binding.personId} and instance_id=${binding.instanceId}
-                and lease_epoch=${binding.leaseEpoch} and participant='entry'
-                and operation_id=${ROSTER_PREPARATION} limit 1`;
-            if (preparing) throw new PersonVmError('VM_ACTIVE');
             if (
               tx.state.round &&
               !['none', 'confirmed'].includes(tx.state.round.stop)
@@ -625,10 +619,13 @@ export class PersonVmAdmissionHost
   ) {
     const personId = binding.personId;
     await authorize(signal);
-    await this.recoverJoinedPermits(personId, signal);
+    await this.recoverJoinedPermits(personId, signal, true);
     const permit = await this.admitBound(
       binding,
-      { participant: 'entry', operationId: ROSTER_PREPARATION },
+      {
+        participant: 'entry',
+        operationId: NATIVE_ROSTER_PREPARATION_OPERATION,
+      },
       signal,
       (_binding, active) => authorize(active),
       (permitId, owner) =>
@@ -739,7 +736,11 @@ export class PersonVmAdmissionHost
     this.joinedPermitReleases.set(personId, releases);
   }
 
-  async recoverJoinedPermits(personId: string, signal: AbortSignal) {
+  async recoverJoinedPermits(
+    personId: string,
+    signal: AbortSignal,
+    bounded = false,
+  ) {
     const releases = this.joinedPermitReleases.get(personId);
     if (!releases) return;
     for (const [permitId, { participant, owner }] of [...releases]) {
@@ -749,7 +750,7 @@ export class PersonVmAdmissionHost
         permitId,
         owner,
         signal,
-        participant === 'entry',
+        bounded || participant === 'entry',
       );
       releases.delete(permitId);
     }
@@ -768,7 +769,8 @@ export class PersonVmAdmissionHost
     const owner = randomUUID(),
       permitId = randomUUID();
     const preparingRoster =
-      input.participant === 'entry' && input.operationId === ROSTER_PREPARATION;
+      input.participant === 'entry' &&
+      input.operationId === NATIVE_ROSTER_PREPARATION_OPERATION;
     // Keep the internal operation inaccessible to public entry callers.
     if (preparingRoster && !retainUnknown)
       throw new PersonVmError('AUTHORIZATION_DENIED');
@@ -784,13 +786,8 @@ export class PersonVmAdmissionHost
         signal,
         async (tx) => {
           this.check(tx, binding);
-          if (preparingRoster) {
-            this.assertRosterPreparationOpen(tx, rosterIdleBefore);
-            const [busy] =
-              await tx.sql`select 1 from person_vm_admission_permits
-              where person_id=${binding.personId} and disposition<>'deferred' limit 1`;
-            if (busy) throw new PersonVmError('VM_ACTIVE');
-          }
+          if (preparingRoster)
+            await this.assertRosterPreparationOpen(tx, rosterIdleBefore);
           const frozen =
             tx.state.round?.frozen.includes(input.participant) &&
             !released(tx.state.round);
@@ -854,9 +851,10 @@ export class PersonVmAdmissionHost
     });
     return permit;
   }
-  private assertRosterPreparationOpen(
+  private async assertRosterPreparationOpen(
     tx: AdmissionTransaction,
     idleBefore?: number,
+    ownPermit?: string,
   ) {
     if (tx.row.phase !== 'running')
       throw new PersonVmError('RUNTIME_NOT_READY');
@@ -893,7 +891,7 @@ export class PersonVmAdmissionHost
     if (active) owned.activated = true;
     const preparingRoster =
       permit.participant === 'entry' &&
-      owned.operationId === ROSTER_PREPARATION;
+      owned.operationId === NATIVE_ROSTER_PREPARATION_OPERATION;
     const promise = Promise.resolve().then(async () => {
       const current = AbortSignal.any([signal, permit.signal]);
       current.throwIfAborted();
@@ -947,7 +945,11 @@ export class PersonVmAdmissionHost
             if (tx.state.sourceId !== owned.source)
               throw new PersonVmError('LEASE_LOST');
             if (preparingRoster)
-              this.assertRosterPreparationOpen(tx, owned.rosterIdleBefore);
+              await this.assertRosterPreparationOpen(
+                tx,
+                owned.rosterIdleBefore,
+                permit.permitId,
+              );
             const [record] =
               await tx.sql`select * from person_vm_admission_permits where permit_id=${permit.permitId} and owner_ref=${owned.owner} for update`;
             if (!record || record.disposition === 'deferred')
@@ -1041,7 +1043,7 @@ export class PersonVmAdmissionHost
       owned.owner,
       signal,
       permit.participant === 'entry' &&
-        owned.operationId === ROSTER_PREPARATION,
+        owned.operationId === NATIVE_ROSTER_PREPARATION_OPERATION,
     );
   }
 
@@ -1080,6 +1082,13 @@ export class PersonVmAdmissionHost
     return [...(this.stoppedEntryPermits.get(binding.personId) ?? [])].some(
       (permit) => sameBinding(binding, permit.binding),
     );
+  }
+  stoppedRosterRecoveryPermit(binding: PersonVmBinding) {
+    return [...(this.stoppedEntryPermits.get(binding.personId) ?? [])].find(
+      (permit) =>
+        sameBinding(permit.binding, binding) &&
+        this.owned(permit).operationId === NATIVE_ROSTER_PREPARATION_OPERATION,
+    )?.permitId;
   }
   forgetStoppedEntryRecovery(binding: PersonVmBinding) {
     const permits = this.stoppedEntryPermits.get(binding.personId);
@@ -1143,6 +1152,7 @@ export class PersonVmAdmissionHost
           if (removed.length) tx.touch('entry', true);
         },
         true,
+        owned.operationId === NATIVE_ROSTER_PREPARATION_OPERATION,
       );
     }
     // Keep the original local witness until the lifecycle actually publishes

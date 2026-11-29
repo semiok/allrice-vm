@@ -2,6 +2,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { isIPv4 } from 'node:net';
 import { dirname, isAbsolute, join, posix } from 'node:path';
 import { PersonVmError } from './contract.ts';
+import { NativeWebGuestLaunchUnacknowledged } from './admission-boundary.ts';
 import {
   DSH_SANDBOX_ROOT,
   launchDshPublicProxy,
@@ -572,7 +573,14 @@ export async function bootstrapMicrosandbox(input: {
           executable: '/usr/local/bin/node',
           args: ['-e', readEthernetAddresses],
         },
-      );
+      ).catch((error: unknown) => {
+        if (
+          error instanceof PersonVmError &&
+          error.code === 'CLEANUP_INCOMPLETE'
+        )
+          throw new NativeWebGuestLaunchUnacknowledged(scope.binding, error);
+        throw error;
+      });
       let joined = false;
       try {
         const result = await job.wait(active);
@@ -587,9 +595,12 @@ export async function bootstrapMicrosandbox(input: {
               AbortSignal.timeout(input.cleanupTimeoutMs),
             );
           } catch (cleanup) {
-            throw new PersonVmError('CLEANUP_INCOMPLETE', {
-              cause: new AggregateError([cause, cleanup]),
-            });
+            throw new NativeWebGuestLaunchUnacknowledged(
+              scope.binding,
+              new PersonVmError('CLEANUP_INCOMPLETE', {
+                cause: new AggregateError([cause, cleanup]),
+              }),
+            );
           }
         }
         throw cause;

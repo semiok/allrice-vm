@@ -2395,9 +2395,14 @@ export class PersonVmService
     if (!host?.hasStoppedEntryRecovery(binding)) return;
     const state = await this.options.native.status(binding, signal);
     if (state !== 'stopped' && state !== 'absent') return;
+    const permitId = host.stoppedRosterRecoveryPermit(binding);
     await this.options.store.withLease(
       binding.personId,
-      { now: this.now, ttlMs: this.options.leaseTtlMs },
+      {
+        now: this.now,
+        ttlMs: this.options.leaseTtlMs,
+        ...(permitId && { stoppedRosterRecovery: { binding, permitId } }),
+      },
       (lease) => host.recoverStoppedEntryPermits(lease, signal, binding),
     );
   }
@@ -2939,6 +2944,10 @@ export class PersonVmService
       (await this.recoverIdleStop(binding, assertAuthority, signal))
     )
       return;
+    if (this.admissionHost?.stoppedRosterRecoveryPermit(binding)) {
+      await assertAuthority?.(signal);
+      await this.recoverStoppedEntryWork(binding, signal);
+    }
     await preflight?.(signal);
     return this.options.store.withLease(
       binding.personId,

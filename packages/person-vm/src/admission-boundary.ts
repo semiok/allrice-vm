@@ -2,6 +2,8 @@ import type { RequestContext } from '@allrice/contracts';
 import { PersonVmError, type PersonVmBinding } from './contract.ts';
 import type { PersonVmAdmissionParticipant } from './admission-contract.ts';
 
+export const NATIVE_ROSTER_PREPARATION_OPERATION = 'native-roster-preparation';
+
 export const PERSON_VM_ADMISSION_BOUNDARY_VERSION = 1 as const;
 
 /** Trusted Host startup reached local join without obtaining a guest job ID. */

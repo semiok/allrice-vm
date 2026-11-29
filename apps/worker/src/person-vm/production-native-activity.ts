@@ -1,5 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { getDatabase, readCompletePersonVmWakeRoster } from '@allrice/database';
+import {
+  getDatabase,
+  readCompletePersonVmWakeRoster,
+  withBoundedPersonVmWakeAuthorityRead,
+} from '@allrice/database';
 import {
   PersonVmError,
   sameVmBinding,
@@ -70,13 +74,16 @@ export async function assertCompleteNativeActivityCensus(
 ) {
   signal.throwIfAborted();
   const catalogs = startup.activityCatalogs(binding, signal);
-  const current = await db.begin(
-    'isolation level repeatable read read only',
-    (tx) =>
+  const current = await withBoundedPersonVmWakeAuthorityRead(
+    db,
+    signal,
+    (tx, active) =>
       readCompletePersonVmWakeRoster(
         tx,
         binding,
         catalogs.map(({ endpoint }) => endpoint),
+        false,
+        active,
       ),
   );
   signal.throwIfAborted();

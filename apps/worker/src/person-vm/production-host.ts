@@ -1382,7 +1382,15 @@ export function createProductionPersonVmHost(input: {
                   // Roster writers take the user's row before changing its
                   // census. Read the census after taking the same lock.
                   const [person] = await tx`select id from allrice_users
-                    where id=${binding.personId} for share nowait`;
+                    where id=${binding.personId} for share nowait`.catch(
+                    (cause: unknown) => {
+                      if (
+                        (cause as { code?: unknown } | null)?.code === '55P03'
+                      )
+                        throw new PersonVmError('LEASE_CONFLICT', { cause });
+                      throw cause;
+                    },
+                  );
                   if (!person) throw new PersonVmError('AUTHORIZATION_DENIED');
                   const current = await readCompletePersonVmWakeRoster(
                     tx,
