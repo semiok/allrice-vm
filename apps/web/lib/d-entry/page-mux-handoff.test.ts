@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
+import { borrowPageMux } from './page-mux-client';
 import { offerPageMuxPort, takePageMuxPort } from './page-mux-handoff';
 
 const address = {
@@ -79,5 +80,43 @@ it('closes an untransferable endpoint and consumes its offer', () => {
   } finally {
     offer.release();
     port1.close();
+  }
+});
+
+it('closes a pending socket on abort even if its open receipt is already queued', async () => {
+  const child = {} as Document;
+  const publish = vi.fn();
+  const start = vi.fn(() => 42);
+  const stop = vi.fn();
+  vi.stubGlobal('document', child);
+  vi.stubGlobal('window', {
+    frameElement: { hasAttribute: () => true },
+    postMessage: publish,
+    setInterval: start,
+    clearInterval: stop,
+  });
+  vi.stubGlobal('parent', {});
+  vi.stubGlobal('location', { origin: 'https://workbench.test' });
+  vi.stubGlobal('CloseEvent', class extends Event {});
+  const lifetime = new AbortController();
+  const socket = borrowPageMux(address, lifetime.signal);
+  const open = vi.fn();
+  const closed = vi.fn();
+  socket.addEventListener('open', open);
+  socket.addEventListener('close', closed);
+  const offer = publish.mock.calls[0]?.[0];
+  const port = takePageMuxPort(child, offer.portId, address);
+  try {
+    expect(port).toBeInstanceOf(MessagePort);
+    port!.postMessage({ type: 'open' });
+    lifetime.abort();
+    await new Promise((settle) => setImmediate(settle));
+    expect(socket.readyState).toBe(3);
+    expect(open).not.toHaveBeenCalled();
+    expect(closed).toHaveBeenCalledOnce();
+    expect(stop).toHaveBeenCalledExactlyOnceWith(42);
+  } finally {
+    socket.close();
+    port?.close();
   }
 });

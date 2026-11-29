@@ -33,7 +33,7 @@ export function borrowPageMux(
   let retry: number | undefined;
   function stopOffering() {
     window.clearInterval(retry);
-    signal.removeEventListener('abort', stopOffering);
+    signal.removeEventListener('abort', abortOpening);
     offer?.release();
   }
   function finish(suspended = false) {
@@ -47,6 +47,9 @@ export function borrowPageMux(
         code: suspended ? 1012 : 1000,
       }),
     );
+  }
+  function abortOpening() {
+    if (readyState === connecting) finish();
   }
   port1.onmessage = ({ data }) => {
     if (data?.type === 'close' || data?.type === 'suspend') {
@@ -68,6 +71,7 @@ export function borrowPageMux(
   port1.onmessageerror = () => finish();
   try {
     signal.throwIfAborted();
+    signal.addEventListener('abort', abortOpening, { once: true });
     if (window.frameElement?.hasAttribute('data-page-mux-offer')) {
       offer = offerPageMuxPort(port2, address);
       const notice = { type: pageMuxAttach, ...address, portId: offer.portId };
@@ -78,7 +82,6 @@ export function borrowPageMux(
           // The same document offer remains available for the next notice.
         }
       };
-      signal.addEventListener('abort', stopOffering, { once: true });
       retry = window.setInterval(announce, attachRetryMs);
       announce();
     } else {
