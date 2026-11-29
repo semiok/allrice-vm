@@ -36,6 +36,7 @@ export function EmployeeSidebarView({
   workspace,
   sessions,
   activeId,
+  showSelection = true,
   pendingEmployeeAssignmentId,
   onNewSession,
   nativeReads = {},
@@ -55,6 +56,7 @@ export function EmployeeSidebarView({
   workspace: Workspace;
   sessions: Session[];
   activeId: string | null;
+  showSelection?: boolean;
   pendingEmployeeAssignmentId?: string | null;
   onNewSession?: (assignmentId: string) => void;
   nativeReads?: Record<string, NativeSubagentRead>;
@@ -288,8 +290,10 @@ export function EmployeeSidebarView({
               data-accent={accent}
               style={employeeAccentStyle(group.label, color)}
               data-active={
-                group.containsCurrent ||
-                (!activeId && pendingEmployeeAssignmentId === group.key) ||
+                (showSelection &&
+                  (group.containsCurrent ||
+                    (!activeId &&
+                      pendingEmployeeAssignmentId === group.key))) ||
                 undefined
               }
             >
@@ -370,7 +374,7 @@ export function EmployeeSidebarView({
                   <div
                     className={css.draftSession}
                     role="treeitem"
-                    aria-selected="true"
+                    aria-selected={showSelection}
                   >
                     <span>新会话</span>
                     <span className={css.draftTime}>现在</span>
@@ -390,7 +394,9 @@ export function EmployeeSidebarView({
                         </span>
                       ) : undefined
                     }
-                    currentId={activeId ?? undefined}
+                    currentId={
+                      showSelection ? (activeId ?? undefined) : undefined
+                    }
                     now={Date.now()}
                     onOpen={onSelectSession}
                     renderSlot={
