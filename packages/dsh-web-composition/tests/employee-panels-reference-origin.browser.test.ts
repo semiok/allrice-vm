@@ -422,6 +422,9 @@ suite('diagnostic-only reverse reference origin; no acceptance claim', () => {
         .getByRole('button', { name: /^记忆(?:，|$)/ })
         .click();
       await memory(native).waitFor({ state: 'visible' });
+      // Let the actual composer leave its initial model-catalog loading state
+      // before taking the full-document control image.
+      await native.getByText('请选择模型', { exact: true }).waitFor();
       await native.mouse.move(720, 0);
       await native.evaluate(async () => {
         if (document.activeElement instanceof HTMLElement)

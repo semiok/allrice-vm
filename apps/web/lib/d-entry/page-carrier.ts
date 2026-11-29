@@ -70,7 +70,7 @@ export function openNativePageCarrier(
     warm?: boolean;
     reconnect?: DEntryPageReconnect;
     onDisconnected?: () => boolean;
-    onSkillsRefreshed?: (scopeId: string) => void;
+    onSkillsRefreshed?: (scopeId: string, muxGeneration: number) => void;
     onDirectoryChanged?: (scopeId: string) => void;
   } = {},
 ) {
@@ -100,6 +100,7 @@ export function openNativePageCarrier(
   let scopeId: string | undefined;
   let carrierSelection = selection;
   let nativeMux: MessagePort | undefined;
+  let muxGeneration = 0;
   let refreshingSkills: string | undefined;
   let deferredSkills: string | undefined;
   let probeTimer: number | undefined;
@@ -309,7 +310,7 @@ export function openNativePageCarrier(
             refreshingSkills === scopeId
           ) {
             refreshingSkills = undefined;
-            onSkillsRefreshed?.(scopeId);
+            onSkillsRefreshed?.(scopeId, ++muxGeneration);
           }
           return;
         }
@@ -457,7 +458,11 @@ export function openNativePageCarrier(
         });
       return result.promise;
     },
-    attachMux(port: MessagePort, requestedScope = scopeId) {
+    attachMux(
+      endpoint: MessagePort | (() => MessagePort | undefined),
+      requestedScope = scopeId,
+      requestedGeneration = muxGeneration,
+    ) {
       if (
         !scopeId ||
         scopeId !== requestedScope ||
@@ -467,10 +472,22 @@ export function openNativePageCarrier(
         complete ||
         socket.readyState !== WebSocket.OPEN
       ) {
-        port.postMessage({ type: 'close' });
-        port.close();
+        if (typeof endpoint !== 'function') {
+          endpoint.postMessage({ type: 'close' });
+          endpoint.close();
+        }
         return;
       }
+      if (requestedGeneration !== muxGeneration) {
+        // A refreshed notice can precede the iframe listener on startup.
+        // Its next authenticated offer proves it can now receive the notice.
+        if (requestedGeneration < muxGeneration)
+          onSkillsRefreshed?.(scopeId, muxGeneration);
+        return;
+      }
+      // Leave the offer in its original document until the carrier can own it.
+      const port = typeof endpoint === 'function' ? endpoint() : endpoint;
+      if (!port) return;
       nativeMux = port;
       port.onmessage = (event) => {
         if (nativeMux !== port || requested || complete) return;

@@ -16,6 +16,15 @@ export interface PanelDataFixture {
   refusePreview(status: number, code?: string): void;
   losePublicationReply(): void;
   rejectNextPublication(status?: number): void;
+  setReferenceExcerpt(value: string): void;
+  setReferenceReadOnly(value: boolean): void;
+  holdReferencePreparation(): void;
+  finishReferencePreparation(): void;
+  holdPreview(
+    method: 'listDeliverables' | 'previewDeliverable' | 'previewMaterial',
+  ): void;
+  finishPreview(): void;
+  setLegacyPanel(enabled: boolean): void;
   holdPublication(): void;
   finishPublication(): void;
   finishReceipt(): void;

@@ -40,6 +40,10 @@ import {
 } from '../../../web/lib/d-entry/initial-document.js';
 import { publicProfileBundles } from '../../../web/lib/d-entry/public-profile-bundles.js';
 import { headlessPresentedHost } from '../../../web/lib/d-entry/presented-host.js';
+import {
+  pageWorkbenchCommand,
+  pageWorkbenchState,
+} from '../../../web/lib/d-entry/page-messages.js';
 import { publicProfileModules } from '../../../web/lib/d-entry/public-profile-warmup.js';
 import { recordRefreshWaterfall } from './refresh-waterfall.fixture.js';
 import { notifyScheduleChange } from './schedule-changes.js';
@@ -58,14 +62,37 @@ function walletInterference(
   denied: boolean,
   ownedError: boolean,
   writeDenied = false,
+  dropsPorts = false,
+  rejectsClone = false,
 ) {
   return String.raw`(() => {
     if ((window !== parent) !== ${child}) return;
+    if (${dropsPorts}) {
+      const native = window.postMessage;
+      window.postMessage = function (message, target) {
+        return native.call(this, message, typeof target === 'object' ? target.targetOrigin : target);
+      };
+      if (!${child}) window.addEventListener('message', (event) => {
+        if (event.data?.type !== 'allrice:d-entry:mux-attach') return;
+        const peer = document.querySelector('iframe')?.contentWindow;
+        document.documentElement.dataset.walletAttach = [
+          event.isTrusted, event.source === peer, event.ports.length,
+        ].join(':');
+      }, { capture: true });
+    }
+    if (${rejectsClone}) {
+      const clone = window.structuredClone;
+      window.structuredClone = function (value, options) {
+        if (options?.transfer?.length)
+          throw new DOMException('Synthetic port transfer rejected', 'DataCloneError');
+        return clone.call(this, value, options);
+      };
+    }
     if (${denied}) {
       const blocked = () => {
         throw new DOMException('Access to storage is not allowed from this context', 'SecurityError');
       };
-      for (const name of ['localStorage', 'caches', 'indexedDB'])
+      for (const name of ['localStorage', 'sessionStorage', 'caches', 'indexedDB'])
         Object.defineProperty(window, name, { get: blocked });
       Object.defineProperty(Storage.prototype, 'getItem', { value: blocked });
     }
@@ -157,6 +184,53 @@ function walletInterference(
   })();`;
 }
 
+// Model asynchronous iframe-only injection between socket allocation and the
+// queued open acknowledgement. The wrapper forwards native construction but
+// does not copy the static readyState values.
+const iframeSocketInterference = String.raw`<script>(() => {
+  const Socket = window.WebSocket;
+  const Channel = window.MessageChannel;
+  window.MessageChannel = function () {
+    const channel = new Channel();
+    channel.port1.addEventListener('message', ({ data }) => {
+      if (data?.type !== 'open') return;
+      window.WebSocket = function (...args) { return new Socket(...args); };
+      document.documentElement.dataset.testMuxOpen = 'yes';
+    });
+    return channel;
+  };
+})();</script>`;
+
+const iframeBoundPostMessage =
+  '<script>window.postMessage = window.postMessage.bind(window);</script>';
+
+const mismatchedMuxOfferId = 'older-port';
+// Hold notices from the real iframe before the application listener handles
+// them. Leave invalid coordinates unblocked so the actual listener sees them.
+const holdFirstMuxAttach = String.raw`(() => {
+  if (window !== parent) return;
+  window.addEventListener('message', (event) => {
+    const offer = event.data;
+    if (offer?.type !== 'allrice:d-entry:mux-attach') return;
+    const node = document.querySelector('iframe[data-page-mux]');
+    const app = node?.contentDocument?.getElementById('app');
+    if (
+      event.isTrusted &&
+      event.origin === location.origin &&
+      event.source === node?.contentWindow &&
+      offer.scopeId === app?.dataset.scopeId &&
+      offer.resourceScopeId === app?.dataset.scopeId &&
+      offer.bindingRef === app?.dataset.bindingRef &&
+      offer.portId !== '${mismatchedMuxOfferId}'
+    ) {
+      window.__firstMuxOffer = offer;
+      window.__muxOfferAttempts = (window.__muxOfferAttempts ?? 0) + 1;
+      document.documentElement.dataset.muxOfferObserved = '';
+      if (!window.__acceptMuxOffer) event.stopImmediatePropagation();
+    }
+  }, true);
+})();`;
+
 const browserExecutable =
   process.env.ALLRICE_BROWSER_EXECUTABLE ??
   process.env.ALLRICE_MANAGED_BROWSER_EXECUTABLE;
@@ -184,6 +258,8 @@ it
     'memory-refresh',
     'cross-retain',
     'cross-retain-reconnect-login',
+    'outer-sidebar-retain',
+    'outer-sidebar-automations',
     'baseline',
     'attached',
     'unattached',
@@ -197,6 +273,13 @@ it
     'wallet-storage',
     'wallet-write',
     'wallet-messages',
+    'wallet-port-transfer',
+    'wallet-attach-retry',
+    'wallet-switch',
+    'iframe-socket-wrapper',
+    'iframe-bound-post-message',
+    'wallet-port-clone-failure',
+    'wallet-skills-refresh',
     'wallet-owned-error',
     ...(process.platform === 'darwin'
       ? (['native-create-linux'] as const)
@@ -214,10 +297,17 @@ it
     const coldAssets = scenario === 'cold-assets';
     const bench = coldAssets && process.env.ALLRICE_RUN_ASSET_BENCH;
     const stall = scenario === 'stall';
-    const automation = scenario.startsWith('native-automations');
+    const outerSidebar = scenario.startsWith('outer-sidebar');
+    const automation =
+      scenario.startsWith('native-automations') ||
+      scenario === 'outer-sidebar-automations';
     const oneEmployee = scenario === 'native-automations-single';
+    const wrappedSwitch = scenario === 'wallet-switch';
     const switching =
-      scenario === 'switch' || scenario === 'baseline' || automation;
+      scenario === 'switch' ||
+      scenario === 'baseline' ||
+      automation ||
+      wrappedSwitch;
     const outerCreate = scenario === 'outer-create';
     const sidebarCreate = scenario === 'sidebar-create-after-switch';
     const nativeCreate =
@@ -228,12 +318,26 @@ it
       (nativeCreate && !outerCreate && process.platform !== 'darwin');
     const holdOldOpening = scenario === 'native-create' && !createAfterSwitch;
     const wallet = scenario.startsWith('wallet-');
-    const skillsRefresh = scenario === 'skills-refresh';
+    const losesFirstAttach = scenario === 'wallet-attach-retry';
+    const wrapsChildSocket = scenario === 'iframe-socket-wrapper';
+    const bindsChildPostMessage = scenario === 'iframe-bound-post-message';
+    const rejectsClone = scenario === 'wallet-port-clone-failure';
+    const dropsPorts =
+      scenario === 'wallet-port-transfer' ||
+      losesFirstAttach ||
+      wrappedSwitch ||
+      scenario === 'wallet-skills-refresh' ||
+      rejectsClone;
+    const skillsRefresh =
+      scenario === 'skills-refresh' || scenario === 'wallet-skills-refresh';
     const memoryRefresh = scenario === 'memory-refresh';
     const memoryDraftReconnect = scenario === 'reconnect-background';
     const automationsReturn = scenario === 'automations-return';
     const parkedLoginChange = scenario === 'cross-retain-reconnect-login';
-    const crossRetain = scenario === 'cross-retain' || parkedLoginChange;
+    const crossRetain =
+      scenario === 'cross-retain' ||
+      parkedLoginChange ||
+      scenario === 'outer-sidebar-retain';
     const warmRefresh = scenario === 'refresh';
     const reconnect = scenario.startsWith('reconnect-');
     let reconnectDenied = false;
@@ -250,9 +354,12 @@ it
     const usePublicFiles = coldAssets || initialWarmIdentity;
     const realShell =
       switching ||
+      outerSidebar ||
       nativeCreate ||
       usePublicFiles ||
       wallet ||
+      wrapsChildSocket ||
+      bindsChildPostMessage ||
       skillsRefresh ||
       reconnect ||
       automationsReturn ||
@@ -308,7 +415,7 @@ it
     );
     let dropTransport: (() => void) | undefined;
     const pageSockets = new Map<string, Duplex>();
-    if (parkedLoginChange)
+    if (parkedLoginChange || outerSidebar)
       f.web.on('upgrade', (request, socket) => {
         const query = new URL(request.url!, f.origin).searchParams;
         const employee = query.get('employeeInstanceId');
@@ -434,7 +541,7 @@ it
       ]);
     let otherThread = randomUUID();
     let outerCreated = false;
-    let automationCreatedThread: string | undefined;
+    const automationCreatedThreads = new Set<string>();
     let automationMissingLink = false;
     const revokeOther =
       switching || createAfterSwitch
@@ -456,6 +563,73 @@ it
         ...employees.map(({ identity }) => identity.employeeInstanceId),
       ].map((id, index) => [id, index === 0 ? '小夯哥' : '大航哥']),
     );
+    let appearance = 'light';
+    const appearanceWrites: string[] = [];
+    let launchedEmployee:
+      Awaited<ReturnType<typeof f.registerOtherEmployee>> | undefined;
+    const catalogStamp = '2026-01-01T00:00:00.000Z';
+    const outerDirectory = () => {
+      const people = [
+        f.identity,
+        ...employees
+          .filter((employee) => !employee.revoked.signal.aborted)
+          .map((employee) => employee.identity),
+      ];
+      const threads = [
+        ...people,
+        ...(switching ? [{ ...f.identity, threadId: otherThread }] : []),
+        ...Array.from(automationCreatedThreads, (threadId) => ({
+          ...f.identity,
+          threadId,
+        })),
+      ];
+      const roster =
+        launchedEmployee &&
+        !people.some(
+          (item) =>
+            item.employeeInstanceId ===
+            launchedEmployee!.identity.employeeInstanceId,
+        )
+          ? [...people, launchedEmployee.identity]
+          : people;
+      return {
+        organizationId: f.identity.organizationId,
+        workspaceId: f.identity.workspaceId,
+        viewerId: f.identity.personId,
+        employees: roster.map((item) => {
+          const id = item.employeeInstanceId;
+          const version = {
+            id: item.employeeVersionId,
+            manifest: { name: employeeNames.get(id) ?? '新员工' },
+          };
+          return {
+            id,
+            instanceId: id,
+            employeeId: id,
+            isDefault: id === f.identity.employeeInstanceId,
+            currentVersion: version,
+            versions: [version],
+          };
+        }),
+        sessions: threads.map((item) => ({
+          id: item.threadId!,
+          organizationId: item.organizationId,
+          workspaceId: item.workspaceId,
+          employeeAssignmentId: item.employeeInstanceId,
+          employeeInstanceId: item.employeeInstanceId,
+          employeeVersionId: item.employeeVersionId,
+          ownerId: item.personId,
+          title:
+            item.threadId === otherThread
+              ? '第二条已存在对话'
+              : '第一条已存在对话',
+          updatedAt: catalogStamp,
+          createdAt: catalogStamp,
+          archivedAt: null,
+          visibility: 'private',
+        })),
+      };
+    };
     const scheduleWrites: {
       employeeId: string;
       endpoint: string;
@@ -653,7 +827,7 @@ it
             ...row,
             blank: !nativeCreate && !memoryRefresh && !memoryDraftReconnect,
             cwd: '/work',
-            ...(outerCreate && { agentAvailable: true }),
+            ...((outerCreate || memoryRefresh) && { agentAvailable: true }),
           }
         : row,
     );
@@ -678,10 +852,12 @@ it
           stdin: {
             contents: `import { createRoot } from 'react-dom/client';
               import { EmployeeNativePage } from './app/chatflow/4.0/employee-native-page';
+              ${outerSidebar ? "import { setAppearance } from './lib/theme/appearance'; import './app/dsh-upstream/design-platform.css'; import './app/dsh-upstream/base.css'; import '@allrice/ui/tokens.css'; import './app/styles/base.css'; window.setFixtureAppearance = setAppearance;" : ''}
               createRoot(document.getElementById('root')).render(
                 <EmployeeNativePage prepare query={location.search.slice(1)}
                   warmIdentity={JSON.parse(document.getElementById('warm-identity')?.textContent ?? 'null') ?? undefined}
-                  startupAssetUrls={JSON.parse(document.getElementById('startup-assets')?.textContent ?? '[]')} />);`,
+                  startupAssetUrls={JSON.parse(document.getElementById('startup-assets')?.textContent ?? '[]')}
+                  outerSidebar={${outerSidebar}} />);`,
             loader: 'tsx',
             resolveDir: join(process.cwd(), 'apps/web'),
           },
@@ -706,6 +882,7 @@ it
     const deliveryObjectId = randomUUID();
     const earlierDeliveryId = randomUUID();
     let deliveryReads = 0;
+    const releaseDetailLookup = deferred();
     if (outerCreate) {
       f.host.catalog.items = f.host.catalog.items.map((item) =>
         item.sessionId === 'root' ? { ...item, cwd: '/work/team' } : item,
@@ -713,9 +890,29 @@ it
     }
     let finishSkillTurn: (() => void) | undefined;
     let ongoingSkillPromptCount = 0;
-    if (outerCreate || skillsRefresh) {
+    let memoryPromptCount = 0;
+    const memoryTurn = deferred<readonly SessionHistoryRecord[]>();
+    const completeMemoryTurn = deferred();
+    const memoryRoot = summary('root').sessionId;
+    const setMemoryRunning = (running: boolean) => {
+      f.host.catalog.items = f.host.catalog.items.map((row) =>
+        row.sessionId === memoryRoot ? { ...row, running } : row,
+      );
+      f.host.host.emit('api-session/status', memoryRoot, running);
+    };
+    if (memoryRefresh) {
+      f.host.catalog.followFrames = async function* (sessionId) {
+        if (sessionId !== memoryRoot) return;
+        const records = await memoryTurn.promise;
+        yield* records.slice(0, 4);
+        await completeMemoryTurn.promise;
+        yield* records.slice(4);
+      };
+    }
+    if (outerCreate || skillsRefresh || memoryRefresh) {
       let records: readonly SessionHistoryRecord[] = [];
-      f.host.catalog.snapshotRecords = (id) => (id === 'root' ? records : []);
+      if (!memoryRefresh)
+        f.host.catalog.snapshotRecords = (id) => (id === 'root' ? records : []);
       f.host.catalog.onPrompt = ({ sessionId, content, requestId }) => {
         expect(sessionId).toBe('root');
         expect(content).toEqual([{ type: 'text', text: '你好' }]);
@@ -781,9 +978,18 @@ it
           );
         const answer = events.map((event, index): SessionHistoryRecord => ({
           type: 'event',
-          event: { ...event, seq: index + 1, time: Date.now() },
+          // The live memory follow starts at the empty journal cursor (-1).
+          event: {
+            ...event,
+            seq: memoryRefresh ? index : index + 1,
+            time: Date.now(),
+          },
         }));
-        if (skillsRefresh) {
+        if (memoryRefresh) {
+          memoryPromptCount++;
+          memoryTurn.resolve(answer);
+          setMemoryRunning(true);
+        } else if (skillsRefresh) {
           records = answer.slice(0, 3);
           finishSkillTurn = () => {
             records = answer;
@@ -894,7 +1100,7 @@ it
             thread: { ...registeredFixture.thread, id: threadId },
           };
           registered = true;
-          if (automation) automationCreatedThread = threadId;
+          if (automation) automationCreatedThreads.add(threadId);
           f.rememberRoot(root);
           nativeRoots.set(identity.employeeInstanceId + '/' + nativeId, root);
           nativeIdsByThread.set(threadId, nativeId);
@@ -923,8 +1129,8 @@ it
     const unary: string[] = [];
     const startupReplies = new Map<string, unknown>();
     let nativeEventOpens = 0;
-    const nativeStatusFrames: boolean[] = [];
-    let readyNativeEvents = 0;
+    let memoryStatusDelivered: boolean | undefined;
+    let nativeEventsReady = false;
     const startupMethods = new Set([
       'session/list',
       'dynamicCordisRunner/inventory',
@@ -1250,12 +1456,14 @@ it
               .digest('hex'),
           );
           const exact = url.searchParams.get('occurrence');
-          if (exact)
+          if (exact) {
             expect(exact).toBe(
               createHash('sha256')
                 .update(JSON.stringify([1, 4, 'present-file-fixture', 0]))
                 .digest('hex'),
             );
+            await releaseDetailLookup.promise;
+          }
           return await copy(
             Response.json({
               objectId: exact ? earlierDeliveryId : deliveryObjectId,
@@ -1386,6 +1594,120 @@ it
           );
         }
         if (realShell) {
+          if (outerSidebar && url.pathname === '/api/v1/workspace') {
+            if (
+              request.headers['x-allrice-expected-session-id'] !==
+                f.context.sessionId ||
+              request.headers['x-allrice-expected-viewer-id'] !==
+                f.identity.personId ||
+              request.headers['x-allrice-organization-id'] !==
+                f.identity.organizationId ||
+              url.searchParams.get('threadId') !== null ||
+              url.searchParams.get('entry') !== '4.0'
+            )
+              return response.writeHead(403).end();
+            return await copy(Response.json(outerDirectory()));
+          }
+          if (
+            outerSidebar &&
+            url.pathname === '/api/v1/employee-instances' &&
+            request.method === 'POST'
+          ) {
+            const chunks: Buffer[] = [];
+            for await (const chunk of request) chunks.push(chunk);
+            const body = JSON.parse(Buffer.concat(chunks).toString());
+            launchedEmployee = await f.registerOtherEmployee();
+            const id = launchedEmployee.identity.employeeInstanceId;
+            const source = {
+              kind: 'tenant_version',
+              employeeVersionId: launchedEmployee.identity.employeeVersionId,
+            };
+            employeeNames.set(id, body.profile.name);
+            return await copy(
+              Response.json(
+                {
+                  instance: {
+                    id,
+                    assignmentId: id,
+                    organizationId: f.identity.organizationId,
+                    workspaceId: f.identity.workspaceId,
+                    ownerId: f.identity.personId,
+                    kind: 'custom',
+                    revision: 1,
+                    profile: body.profile,
+                    source,
+                    creationSource: source,
+                    createdAt: catalogStamp,
+                    updatedAt: catalogStamp,
+                    archivedAt: null,
+                  },
+                },
+                { status: 201 },
+              ),
+            );
+          }
+          if (outerSidebar && url.pathname === '/api/v1/sessions') {
+            if (request.method === 'GET')
+              return await copy(
+                Response.json({
+                  sessions:
+                    url.searchParams.get('archived') === 'only'
+                      ? []
+                      : outerDirectory().sessions,
+                  nextCursor: null,
+                }),
+              );
+            if (launchedEmployee && request.method === 'POST') {
+              const chunks: Buffer[] = [];
+              for await (const chunk of request) chunks.push(chunk);
+              const { selection } = JSON.parse(
+                Buffer.concat(chunks).toString(),
+              );
+              if (
+                selection.employeeInstanceId ===
+                launchedEmployee.identity.employeeInstanceId
+              ) {
+                employees.push(launchedEmployee);
+                return await copy(
+                  Response.json({
+                    workspaceId: selection.workspaceId,
+                    employeeInstanceId: selection.employeeInstanceId,
+                    threadId: launchedEmployee.identity.threadId,
+                  }),
+                );
+              }
+            }
+          }
+          if (outerSidebar && url.pathname === '/api/v1/me/preferences') {
+            if (request.method === 'PATCH') {
+              const token =
+                request.headers.cookie
+                  ?.split('; ')
+                  .find((part) => part.startsWith('allrice_session='))
+                  ?.slice('allrice_session='.length) ?? '';
+              const current = await f.authenticate(token);
+              if (!current) return response.writeHead(401).end();
+              if (
+                request.headers['x-allrice-expected-viewer-id'] !==
+                  current.actor.id ||
+                request.headers['x-allrice-expected-session-id'] !==
+                  current.sessionId
+              )
+                return response.writeHead(409).end();
+              const chunks: Buffer[] = [];
+              for await (const chunk of request) chunks.push(chunk);
+              appearance = JSON.parse(
+                Buffer.concat(chunks).toString(),
+              ).appearance;
+              appearanceWrites.push(appearance);
+            }
+            return await copy(
+              Response.json({
+                viewerId: f.identity.personId,
+                preferences: { appearance },
+              }),
+            );
+          }
           if (reconnect && url.pathname === '/api/v1/workspace') {
             if (
               request.headers['x-allrice-expected-session-id'] !==
@@ -1504,7 +1826,7 @@ it
             for await (const chunk of request) chunks.push(chunk);
             const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
             const targetThread = body.operationId;
-            if (automation) automationCreatedThread = targetThread;
+            if (automation) automationCreatedThreads.add(targetThread);
             else otherThread = targetThread;
             f.registerThread(targetThread);
             const nativeId = 'root-' + targetThread;
@@ -1853,43 +2175,55 @@ it
           id: identity.employeeVersionId,
           manifest: { name: 'Fixture employee' },
         };
-        const directory = {
-          ...identity,
-          viewerId: identity.personId,
-          employees: [
-            f.selection.employeeInstanceId,
-            ...employees.map(({ identity }) => identity.employeeInstanceId),
-          ].map((id) => ({
-            id,
-            employeeId: id,
-            isDefault: id === f.selection.employeeInstanceId,
-            currentVersion: automation
-              ? { ...version, manifest: { name: employeeNames.get(id)! } }
-              : version,
-            versions: [version],
-          })),
-          sessions: (switching ||
-          createAfterSwitch ||
-          outerCreated ||
-          crossRetain
-            ? [
-                f.selection.threadId,
-                ...(crossRetain ? [] : [otherThread]),
-                ...employees.map(({ identity }) => identity.threadId!),
-                ...(automationCreatedThread ? [automationCreatedThread] : []),
-              ]
-            : [selection.threadId]
-          ).map((id) => ({
-            id,
-            employeeInstanceId:
-              employees.find(({ identity }) => identity.threadId === id)
-                ?.identity.employeeInstanceId ?? f.selection.employeeInstanceId,
-            ownerId: identity.personId,
-            updatedAt: '2026-01-01T00:00:00.000Z',
-            createdAt: '2026-01-01T00:00:00.000Z',
-            title: id === otherThread ? '第二条已存在对话' : '第一条已存在对话',
-          })),
-        };
+        const directory = outerSidebar
+          ? {
+              ...outerDirectory(),
+              employees: outerDirectory().employees.filter(
+                ({ instanceId }) => instanceId === selection.employeeInstanceId,
+              ),
+              sessions: outerDirectory().sessions.filter(
+                ({ id }) => id === selection.threadId,
+              ),
+            }
+          : {
+              ...identity,
+              viewerId: identity.personId,
+              employees: [
+                f.selection.employeeInstanceId,
+                ...employees.map(({ identity }) => identity.employeeInstanceId),
+              ].map((id) => ({
+                id,
+                employeeId: id,
+                isDefault: id === f.selection.employeeInstanceId,
+                currentVersion: automation
+                  ? { ...version, manifest: { name: employeeNames.get(id)! } }
+                  : version,
+                versions: [version],
+              })),
+              sessions: (switching ||
+              createAfterSwitch ||
+              outerCreated ||
+              crossRetain
+                ? [
+                    f.selection.threadId,
+                    ...(crossRetain ? [] : [otherThread]),
+                    ...employees.map(({ identity }) => identity.threadId!),
+                    ...automationCreatedThreads,
+                  ]
+                : [selection.threadId]
+              ).map((id) => ({
+                id,
+                employeeInstanceId:
+                  employees.find(({ identity }) => identity.threadId === id)
+                    ?.identity.employeeInstanceId ??
+                  f.selection.employeeInstanceId,
+                ownerId: identity.personId,
+                updatedAt: '2026-01-01T00:00:00.000Z',
+                createdAt: '2026-01-01T00:00:00.000Z',
+                title:
+                  id === otherThread ? '第二条已存在对话' : '第一条已存在对话',
+              })),
+            };
         if (!scopeId) return response.writeHead(404).end();
         if (reconnect)
           readReconnectDirectory = () =>
@@ -1919,8 +2253,37 @@ it
             });
         const bootJson = JSON.stringify(published).replaceAll('<', '\\u003c');
         const lifecycle = `<script data-scope-id="${scopeId}" data-public-startup-bundles='${JSON.stringify(earlyUrls)}'>${initialDocumentLifecycle}</script>`;
+        const interruptOuterSelection =
+          outerSidebar && automation
+            ? `<script>window.addEventListener('message', (event) => {
+                const frame = window.frameElement;
+                const threadId = frame?.dataset.selectionToInterrupt;
+                if (!threadId || event.source !== parent ||
+                    event.origin !== location.origin ||
+                    event.data?.type !== ${JSON.stringify(pageWorkbenchCommand)})
+                  return;
+                if (event.data.action === 'conversation')
+                  event.stopImmediatePropagation();
+                if (event.data.action === 'select-session' && event.data.threadId === threadId) {
+                  event.stopImmediatePropagation();
+                  frame.dataset.interruptedRequest = event.data.requestId;
+                  // Deliver the child acknowledgment while withholding a
+                  // conversation change, then let the test cut the carrier.
+                  parent.postMessage({
+                    type: ${JSON.stringify(pageWorkbenchState)},
+                    scopeId: event.data.scopeId,
+                    resourceScopeId: event.data.resourceScopeId,
+                    nativeSelectionSettled: event.data.requestId,
+                  }, location.origin);
+                }
+              }, true);</script>`
+            : '';
         const html = `<!doctype html>
-          ${wallet ? '<script>' + walletInterference(true, scenario === 'wallet-storage', scenario === 'wallet-owned-error', scenario === 'wallet-write') + '</script>' : ''}
+          ${outerSidebar && url.searchParams.get('embed') === '1' ? '<html data-allrice-embed-no-sidebar data-allrice-outer-sidebar>' : ''}
+          ${interruptOuterSelection}
+          ${wrapsChildSocket ? iframeSocketInterference : ''}
+          ${bindsChildPostMessage ? iframeBoundPostMessage : ''}
+          ${wallet ? '<script>' + walletInterference(true, scenario === 'wallet-storage' || scenario === 'wallet-port-transfer' || losesFirstAttach, scenario === 'wallet-owned-error', scenario === 'wallet-write', dropsPorts) + '</script>' : ''}
           ${refreshBenchmark ? lifecycle : ''}
           ${usePublicFiles ? managedPreloads : ''}
           ${usePublicFiles ? nativeStyles : ''}
@@ -1962,6 +2325,11 @@ it
       executablePath: browserExecutable,
     });
     closes.push(() => browser.close());
+    if (memoryRefresh)
+      closes.push(async () => {
+        memoryTurn.resolve([]);
+        completeMemoryTurn.resolve();
+      });
     const context = await browser.newContext({
       viewport: { width: 1440, height: 1000 },
       ...(automation && { locale: 'zh-CN' }),
@@ -2029,9 +2397,20 @@ it
         );
       });
     }
+    if (losesFirstAttach) {
+      await page.clock.install();
+      await page.addInitScript({ content: holdFirstMuxAttach });
+    }
     if (wallet)
       await page.addInitScript({
-        content: walletInterference(false, false, false),
+        content: walletInterference(
+          false,
+          losesFirstAttach,
+          false,
+          false,
+          dropsPorts,
+          rejectsClone,
+        ),
       });
     if (bench === 'overlap') {
       const href = f.origin + applicationPath;
@@ -2140,6 +2519,7 @@ it
     page.on('websocket', (socket) => {
       socketCount++;
       let attachedScope: string | undefined;
+      let nativeEventStreamId: string | undefined;
       let acknowledged = false;
       let joined = false;
       socket.on('close', () => {
@@ -2150,8 +2530,10 @@ it
       socket.on('framesent', ({ payload }) => {
         const frame = JSON.parse(payload.toString());
         if (frame.type === 'open') streams.set(frame.streamId, frame.endpoint);
-        if (frame.type === 'open' && frame.endpoint === '$events')
+        if (frame.type === 'open' && frame.endpoint === '$events') {
           nativeEventOpens++;
+          nativeEventStreamId = frame.streamId;
+        }
         if (frame.type === 'open' && frame.endpoint === 'session/follow') {
           const address = frame.payload.args.request.address;
           followAddresses.set(frame.streamId, {
@@ -2163,18 +2545,24 @@ it
       socket.on('framereceived', ({ payload }) => {
         const frame = JSON.parse(payload.toString());
         if (
+          memoryRefresh &&
+          attachedScope !== undefined &&
+          attachedScope === lastScopeId &&
           streams.get(frame.streamId) === '$events' &&
-          frame.type === 'item'
-        ) {
-          if (frame.value.type === 'ready') readyNativeEvents++;
-          if (
-            memoryRefresh &&
-            frame.value.type === 'emit' &&
-            frame.value.event === 'api-session/status' &&
-            frame.value.args[0] === 'root'
-          )
-            nativeStatusFrames.push(frame.value.args[1]);
-        }
+          frame.type === 'item' &&
+          frame.value.type === 'emit' &&
+          frame.value.event === 'api-session/status' &&
+          frame.value.args[0] === memoryRoot &&
+          typeof frame.value.args[1] === 'boolean'
+        )
+          memoryStatusDelivered = frame.value.args[1];
+        if (
+          frame.type === 'item' &&
+          frame.value.type === 'ready' &&
+          typeof frame.value.clientId === 'string' &&
+          nativeEventStreamId === frame.streamId
+        )
+          nativeEventsReady = true;
         if (frame.type === 'item' && frame.value.type === 'directory-changed')
           directoryNotices.push(frame.value.scopeId);
         if (
@@ -2279,6 +2667,138 @@ it
     const editor = workbench.locator(
       '[role="textbox"][data-composer-input][contenteditable="true"]',
     );
+    if (losesFirstAttach) {
+      const getAttempts = () =>
+        page.evaluate(() =>
+          Number(Reflect.get(window, '__muxOfferAttempts') ?? 0),
+        );
+      // The outer page can finish loading before the iframe offers its port.
+      await page.locator('html[data-mux-offer-observed]').waitFor({
+        state: 'attached',
+        timeout: 15_000,
+      });
+      await page.clock.runFor(250);
+      await expect.poll(getAttempts).toBeGreaterThanOrEqual(2);
+      expect(lastScopeId).toBeDefined();
+      expect(nativeEventOpens).toBe(0);
+      const offer = await page.evaluate(
+        () => Reflect.get(window, '__firstMuxOffer') as Record<string, unknown>,
+      );
+      expect(offer.portId).toEqual(expect.any(String));
+      // Exercise wrong scope, resource generation, binding and offered token
+      // from the exact owned WindowProxy before the good retry is released.
+      await workbench.locator('html').evaluate(
+        (_, { offer, invalidPortId }) => {
+          for (const changed of [
+            { scopeId: 'older-document' },
+            { bindingRef: 'older-binding' },
+            { resourceScopeId: 'older-thread' },
+            { portId: invalidPortId },
+          ])
+            Reflect.apply(window.postMessage, parent, [
+              { ...offer, ...changed },
+              location.origin,
+            ]);
+        },
+        { offer, invalidPortId: mismatchedMuxOfferId },
+      );
+      const foreignOffers = await page.evaluate(async (offer) => {
+        const offered = new Set<string>();
+        const entries = ['same-origin-sibling', 'opaque-origin-sibling'];
+        let resolve!: (value: string[]) => void;
+        const done = new Promise<string[]>((finish) => {
+          resolve = finish;
+        });
+        const receive = (event: MessageEvent) => {
+          if (!entries.includes(event.data?.probe)) return;
+          offered.add(
+            event.origin === location.origin ? 'same-origin' : 'opaque-origin',
+          );
+          if (offered.size === entries.length) resolve([...offered].sort());
+        };
+        window.addEventListener('message', receive);
+        const frames = entries.map((probe) => {
+          const node = document.createElement('iframe');
+          node.hidden = true;
+          if (probe.startsWith('opaque')) node.sandbox.add('allow-scripts');
+          const payload = JSON.stringify({ ...offer, probe }).replaceAll(
+            '<',
+            '\\u003c',
+          );
+          node.srcdoc =
+            '<script>Reflect.apply(window.postMessage,parent,[' +
+            payload +
+            ', ' +
+            JSON.stringify(location.origin) +
+            '])<' +
+            '/script>';
+          document.body.appendChild(node);
+          return node;
+        });
+        try {
+          return await done;
+        } finally {
+          window.removeEventListener('message', receive);
+          for (const node of frames) node.remove();
+        }
+      }, offer);
+      expect(foreignOffers).toEqual(['opaque-origin', 'same-origin']);
+      expect(nativeEventOpens).toBe(0);
+      await page.evaluate(() => Reflect.set(window, '__acceptMuxOffer', true));
+      await page.clock.runFor(250);
+      await expect.poll(() => nativeEventOpens).toBe(1);
+      const attempts = await getAttempts();
+      expect(attempts).toBeGreaterThanOrEqual(3);
+      await editor.waitFor();
+      await workbench.locator('html').evaluate((_, offer) => {
+        Reflect.apply(window.postMessage, parent, [offer, location.origin]);
+      }, offer);
+      await expect.poll(getAttempts).toBe(attempts + 1);
+      expect(nativeEventOpens).toBe(1);
+      expect(socketCount).toBe(1);
+    }
+    if (wrapsChildSocket) {
+      await page
+        .locator('iframe')
+        .waitFor({ state: 'attached', timeout: 15_000 });
+      expect(
+        await page.evaluate(() => {
+          const original = Function.prototype.toString;
+          return {
+            intrinsics: [window.postMessage, MessageChannel, WebSocket].map(
+              (fn) => original.call(fn).includes('[native code]'),
+            ),
+            iframes: document.querySelectorAll('iframe').length,
+          };
+        }),
+      ).toEqual({ intrinsics: [true, true, true], iframes: 1 });
+      await workbench.locator('html[data-test-mux-open=yes]').waitFor();
+      expect(
+        await workbench
+          .locator('html')
+          .evaluate(() =>
+            [WebSocket.CONNECTING, WebSocket.OPEN, WebSocket.CLOSED].map(
+              (value) => typeof value,
+            ),
+          ),
+      ).toEqual(['undefined', 'undefined', 'undefined']);
+      await expect.poll(() => Boolean(lastScopeId)).toBe(true);
+    }
+    if (rejectsClone) {
+      await page
+        .getByRole('heading', { name: '暂时打不开工作台' })
+        .waitFor({ timeout: 12_000 });
+      expect(lastScopeId).toBeDefined();
+      await expect.poll(() => joinedScopes.has(lastScopeId!)).toBe(true);
+      await expect.poll(() => page.locator('iframe').count()).toBe(0);
+      expect(
+        await page.locator('html').getAttribute('data-wallet-attach'),
+      ).toBe('true:true:0');
+      expect(nativeEventOpens).toBe(0);
+      expect(errors).not.toContain('Synthetic port transfer rejected');
+      await context.close();
+      return;
+    }
     if (scenario === 'wallet-owned-error') {
       try {
         await page.getByRole('alert').waitFor({ timeout: 12_000 });
@@ -2506,7 +3026,9 @@ it
         await context.close();
         return;
       }
-      await editor.fill('未发送的原生草稿', { timeout: 15_000 });
+      // A running root shows Stop only when its native composer is empty.
+      if (memoryRefresh) await editor.waitFor({ timeout: 15_000 });
+      else await editor.fill('未发送的原生草稿', { timeout: 15_000 });
     } catch (error) {
       throw Error(
         JSON.stringify({
@@ -2514,6 +3036,17 @@ it
           streamEndpoints: [...streams.values()],
           firstItems,
           workspaceBaselines,
+          carrierOpened: Boolean(lastScopeId),
+          ...(wrapsChildSocket && {
+            iframePortOpened: await workbench
+              .locator('html')
+              .getAttribute('data-test-mux-open'),
+          }),
+          ...(dropsPorts && {
+            attach: await page
+              .locator('html')
+              .getAttribute('data-wallet-attach'),
+          }),
           startupReplies: Object.fromEntries(startupReplies),
           errors,
           text: (
@@ -2773,61 +3306,59 @@ it
       const panel = workbench.getByRole('region', { name: '个人记忆' });
       const empty = panel.getByText('还没有记忆', { exact: true });
       await empty.waitFor();
-      await editor.fill('');
-      await expect.poll(() => readyNativeEvents).toBeGreaterThan(0);
-      const root = summary('root').sessionId;
+      const composer = workbench.locator(
+        `[data-conversation-session="${memoryRoot}"]`,
+      );
+      const send = composer.getByRole('button', {
+        name: /^(发送消息|Send message)$/,
+      });
+      await expect.poll(() => send.isDisabled()).toBe(true);
+      // The native Gateway registers this event consumer before sending ready.
+      // An outbound open only shows that the browser asked to subscribe.
+      await expect.poll(() => nativeEventsReady).toBe(true);
       await expect
-        .poll(() => followed.has(root + '/' + lastScopeId))
+        .poll(() => followed.has(`${memoryRoot}/${lastScopeId}`), {
+          timeout: 15_000,
+        })
         .toBe(true);
-      function publishRunning(running: boolean) {
-        // The simulated host's catalog and event source describe the same
-        // turn, including if the native client refreshes the list mid-turn.
-        f.host.catalog.items = f.host.catalog.items.map((row) =>
-          row.sessionId === root
-            ? { ...row, agentAvailable: true, running }
-            : row,
-        );
-        f.host.host.emit('api-session/status', root, running);
-      }
-      publishRunning(true);
-      await expect.poll(() => nativeStatusFrames).toEqual([true]);
-      try {
-        await workbench
-          .getByRole('button', { name: /停止生成|Stop generating/ })
-          .first()
-          .waitFor();
-      } catch (cause) {
-        const composer = await editor
-          .evaluate(
-            (node) => ({
-              contents: node.textContent,
-              controls: [
-                ...(node
-                  .closest('[data-conversation-input]')
-                  ?.querySelectorAll('button[aria-label]') ?? []),
-              ].map((control) => control.getAttribute('aria-label')),
-            }),
-            undefined,
-            { timeout: 1_000 },
-          )
-          .catch(() => undefined);
-        throw Error(
-          JSON.stringify({
-            composer,
-            errors,
-            nativeStatusFrames,
-            firstItems,
-            unary,
-          }),
-          { cause },
-        );
-      }
-      // The synthetic API now observes a committed candidate. A real DSH
-      // status event ends the turn through the existing browser carrier.
+      // Prove the native remote-event stream is forwarding this root before
+      // sending a real prompt. The first active status belongs to that turn.
+      await expect
+        .poll(
+          () => {
+            if (memoryStatusDelivered === undefined) setMemoryRunning(false);
+            return memoryStatusDelivered;
+          },
+          { timeout: 15_000 },
+        )
+        .toBe(false);
+      await editor.fill('你好');
+      await editor.press('Enter');
+      await expect.poll(() => memoryPromptCount, { timeout: 15_000 }).toBe(1);
+      await expect
+        .poll(() => memoryStatusDelivered, { timeout: 15_000 })
+        .toBe(true);
+      const running = workbench.locator('[data-chat-running]');
+      await running.waitFor();
+      await workbench
+        .getByText('隔离会话的首条回复', { exact: true })
+        .waitFor();
+      // Make the candidate readable before the transcript settles. A turn
+      // footer without an idle status must not trigger a memory read.
+      const readsWhileRunning = memoryReads;
       memoryRow = candidate;
-      publishRunning(false);
-      await expect.poll(() => nativeStatusFrames).toEqual([true, false]);
-      await expect.poll(() => candidateReads).toBe(1);
+      completeMemoryTurn.resolve();
+      await workbench
+        .locator('[data-turn-tail="1"][data-actions-reveal]')
+        .waitFor();
+      expect(await running.isVisible()).toBe(true);
+      expect(memoryReads).toBe(readsWhileRunning);
+      setMemoryRunning(false);
+      await expect
+        .poll(() => memoryStatusDelivered, { timeout: 15_000 })
+        .toBe(false);
+      await running.waitFor({ state: 'detached' });
+      await expect.poll(() => candidateReads, { timeout: 15_000 }).toBe(1);
       expect(await empty.isVisible()).toBe(true);
       expect(await panel.getByText('正在读取记忆…').count()).toBe(0);
       releaseCandidate.resolve();
@@ -2893,6 +3424,19 @@ it
       await draft.waitFor();
       await expect.poll(() => memoryReads).toBe(readsBeforeSwitch + 1);
       expect(await draft.inputValue()).toBe('原样保留的编辑草稿');
+      expect(memoryPromptCount).toBe(1);
+      await context.close();
+      return;
+    }
+    if (wrapsChildSocket || bindsChildPostMessage) {
+      if (bindsChildPostMessage)
+        expect(
+          await workbench
+            .locator('html')
+            .evaluate(() => window.postMessage.name),
+        ).toBe('bound postMessage');
+      expect(nativeEventOpens).toBe(1);
+      expect(socketCount).toBe(1);
       await context.close();
       return;
     }
@@ -3035,6 +3579,24 @@ it
       return;
     }
     if (wallet) {
+      if (dropsPorts) {
+        const root = page.locator('html');
+        await expect
+          .poll(async () => root.getAttribute('data-wallet-attach'), {
+            timeout: 15_000,
+          })
+          .not.toBeNull();
+        expect(
+          await root.getAttribute('data-wallet-attach'),
+          JSON.stringify({
+            carrierOpened: Boolean(lastScopeId),
+            nativeEventOpens,
+            errors,
+          }),
+        ).toBe('true:true:0');
+        expect(nativeEventOpens).toBe(1);
+        expect(socketCount).toBe(1);
+      }
       expect(await editor.innerText()).toContain('未发送的原生草稿');
       await expect.poll(() => page.locator('iframe').isVisible()).toBe(true);
       expect(
@@ -3059,6 +3621,27 @@ it
       await expect
         .poll(() => errors.includes('404 /wallet-extension-chunk.js'))
         .toBe(true);
+      if (wrappedSwitch) {
+        const id = 'root-' + otherThread;
+        const row = workbench.locator(
+          '[data-row-key="session:' + otherThread + '"]',
+        );
+        await row.press('Enter');
+        await page.waitForURL(
+          (url) => url.searchParams.get('threadId') === otherThread,
+        );
+        await workbench
+          .locator(
+            '[data-conversation-session="' +
+              id +
+              '"] [data-composer-input][contenteditable="true"]',
+          )
+          .waitFor();
+        expect(await row.getAttribute('aria-selected')).toBe('true');
+        expect(nativeEventOpens).toBe(1);
+        expect(socketCount).toBe(1);
+        expect(documentLoads).toBe(1);
+      }
       if (scenario === 'wallet-write') {
         const persisted = await workbench
           .locator('#app')
@@ -3125,7 +3708,7 @@ it
       const currentWorkbench = () =>
         page.locator('iframe:visible').contentFrame();
       const openManager = async () => {
-        await currentWorkbench()
+        await (outerSidebar ? page : currentWorkbench())
           .locator('#chat-sidebar')
           .getByRole('button', { name: '自动化任务', exact: true })
           .click();
@@ -3136,6 +3719,46 @@ it
           .getByRole('button', { name: '喝水提醒', exact: true })
           .filter({ hasText: name });
       await editor.waitFor();
+      if (outerSidebar) {
+        const initialThread = f.selection.threadId;
+        const sidebar = page.locator('#chat-sidebar');
+        const row = (id: string) =>
+          sidebar.locator(`[data-row-key="session:${id}"]`);
+        await row(initialThread).waitFor();
+        await page.evaluate(() => {
+          const hold = (event: MessageEvent) => {
+            if (event.data?.type !== 'allrice:d-entry:thread-selected') return;
+            event.stopImmediatePropagation();
+            window.removeEventListener('message', hold, true);
+            document.documentElement.dataset.pausedSelection = JSON.stringify(
+              event.data,
+            );
+          };
+          window.addEventListener('message', hold, true);
+        });
+        const originalDocument = documentLoads;
+        await row(otherThread).click();
+        await page.locator('html[data-paused-selection]').waitFor();
+        // The native document has reached B but its parent receipt has not.
+        // A second explicit row choice must win without closing the document.
+        await row(initialThread).click();
+        const receipt = JSON.parse(
+          (await page.locator('html').getAttribute('data-paused-selection'))!,
+        );
+        await currentWorkbench()
+          .locator('#app')
+          .evaluate(
+            (_node, receipt) => parent.postMessage(receipt, location.origin),
+            receipt,
+          );
+        await expect
+          .poll(() => row(initialThread).getAttribute('aria-selected'))
+          .toBe('true');
+        await expect
+          .poll(() => new URL(page.url()).searchParams.get('threadId'))
+          .toBe(initialThread);
+        expect(documentLoads).toBe(originalDocument);
+      }
       await openManager();
       await taskRow('小夯哥').waitFor();
       if (cross) {
@@ -3250,6 +3873,16 @@ it
         .first()
         .waitFor();
       await openManager();
+      if (outerSidebar) {
+        await page.locator(`[data-row-key="session:${otherThread}"]`).click();
+        await currentWorkbench()
+          .getByTestId('task-manager-page')
+          .waitFor({ state: 'hidden' });
+        expect(new URL(page.url()).searchParams.get('threadId')).toBe(
+          otherThread,
+        );
+        await openManager();
+      }
       if (cross) {
         await taskRow('大航哥').click();
         await linked().click();
@@ -3258,7 +3891,7 @@ it
         );
         await expect
           .poll(() =>
-            currentWorkbench()
+            (outerSidebar ? page : currentWorkbench())
               .locator(`[data-row-key="session:${cross.identity.threadId}"]`)
               .getAttribute('aria-selected'),
           )
@@ -3321,6 +3954,115 @@ it
           '[role="textbox"][data-composer-input][contenteditable="true"]',
         )
         .waitFor();
+      if (outerSidebar) {
+        const url = new URL(page.url());
+        const previousThread = url.searchParams.get('threadId')!;
+        const employee = url.searchParams.get('employeeInstanceId')!;
+        const frame = page.locator('iframe:visible');
+        const app = currentWorkbench().locator('#app');
+        const originalScope = await app.getAttribute('data-scope-id');
+        await page.getByRole('button', { name: '和 小夯哥 开新会话' }).click();
+        await page.waitForURL(
+          (next) => next.searchParams.get('threadId') !== previousThread,
+        );
+        const currentThread = new URL(page.url()).searchParams.get('threadId')!;
+        expect(await app.getAttribute('data-scope-id')).toBe(originalScope);
+        await page.getByRole('button', { name: '展开其余 1 个会话' }).click();
+        await frame.evaluate(
+          (element, { type, threadId }) => {
+            const iframe = element as HTMLIFrameElement;
+            iframe.dataset.selectionToInterrupt = threadId;
+            const settled = (event: MessageEvent) => {
+              if (
+                event.source !== iframe.contentWindow ||
+                event.origin !== location.origin ||
+                event.data?.type !== type ||
+                !iframe.dataset.interruptedRequest ||
+                event.data.nativeSelectionSettled !==
+                  iframe.dataset.interruptedRequest
+              )
+                return;
+              iframe.dataset.interruptedSelection = threadId;
+              window.removeEventListener('message', settled);
+            };
+            window.addEventListener('message', settled);
+          },
+          { type: pageWorkbenchState, threadId: previousThread },
+        );
+        const row = (id: string) =>
+          page.locator(`[data-row-key="session:${id}"]`);
+        await row(previousThread).click();
+        await expect
+          .poll(() => frame.getAttribute('data-interrupted-selection'))
+          .toBe(previousThread);
+        expect(await row(previousThread).getAttribute('aria-selected')).toBe(
+          'true',
+        );
+        expect(new URL(page.url()).searchParams.get('threadId')).toBe(
+          currentThread,
+        );
+        pageSockets.get(employee)!.destroy();
+        try {
+          await expect
+            .poll(
+              async () => {
+                const restored = await app
+                  .getAttribute('data-scope-id', { timeout: 200 })
+                  .catch(() => null);
+                return !!restored && restored !== originalScope;
+              },
+              { timeout: 20_000 },
+            )
+            .toBe(true);
+          await expect
+            .poll(() =>
+              row(currentThread)
+                .getAttribute('aria-selected', { timeout: 200 })
+                .catch(() => null),
+            )
+            .toBe('true');
+        } catch (cause) {
+          throw Error(
+            JSON.stringify({
+              search: new URL(page.url()).search,
+              errors,
+              visible: (await page.locator('body').innerText()).slice(0, 500),
+              scope: await app
+                .getAttribute('data-scope-id', { timeout: 200 })
+                .catch(() => null),
+              originalScope,
+              documentLoads,
+              socketCount,
+            }),
+            { cause },
+          );
+        }
+        expect(new URL(page.url()).searchParams.get('threadId')).toBe(
+          currentThread,
+        );
+
+        await page.getByRole('button', { name: '设置', exact: true }).click();
+        const appearance = currentWorkbench()
+          .getByRole('dialog')
+          .getByRole('button', { name: '深色', exact: true });
+        await appearance.waitFor();
+        await context.addCookies([
+          { name: 'allrice_session', value: otherToken, url: f.origin },
+        ]);
+        const refused = page.waitForResponse(
+          (response) =>
+            new URL(response.url()).pathname === '/api/v1/me/preferences' &&
+            response.request().method() === 'PATCH' &&
+            response.status() === 409,
+        );
+        await appearance.click();
+        await refused;
+        await page.waitForURL(
+          (url) => url.pathname === '/chatflow/4.0' && !url.search,
+        );
+        expect(await page.locator('iframe').count()).toBe(0);
+        expect(appearanceWrites).toEqual([]);
+      }
       await context.close();
       return;
     }
@@ -3346,6 +4088,33 @@ it
         });
       const scope = async () => (await app.getAttribute('data-scope-id'))!;
       const firstScope = await scope();
+      let outerSidebarNode:
+        Awaited<ReturnType<typeof page.locator>> | undefined;
+      if (outerSidebar) {
+        outerSidebarNode = page.locator('#chat-sidebar');
+        await outerSidebarNode.waitFor();
+        await outerSidebarNode.evaluate((node) => {
+          node.setAttribute('data-original-sidebar', 'true');
+        });
+        expect(await workbench.locator('#chat-sidebar').count()).toBe(0);
+        expect(
+          await workbench
+            .locator('[data-conversation-region="chat"]')
+            .evaluate((node) => {
+              const layout = document.querySelector(
+                '[data-shell-bottom]',
+              )?.parentElement;
+              if (!layout) throw Error('Missing native AppFrame grid');
+              let column = node;
+              while (column.parentElement && column.parentElement !== layout)
+                column = column.parentElement;
+              return (
+                column.getBoundingClientRect().left -
+                layout.getBoundingClientRect().left
+              );
+            }),
+        ).toBe(0);
+      }
       const scroll = workbench.locator('[data-conversation-scroll]');
       await workbench.getByText('供滚动验收的第14个回答').waitFor();
       const readingTop = await scroll.evaluate((node) => {
@@ -3378,8 +4147,9 @@ it
         });
         update();
       });
+      const sidebarRoot = outerSidebar ? page : workbench;
       const choose = async (employeeInstanceId: string) => {
-        const row = workbench.locator(
+        const row = sidebarRoot.locator(
           '[data-row-key="workspace:' + employeeInstanceId + '"]',
         );
         await row.evaluate((node) => {
@@ -3433,21 +4203,23 @@ it
         },
         { times: 1 },
       );
+      // Browser history remains a way to withdraw the selection. The old
+      // employee sidebar is inaccessible while the new document is opening.
+      await page.evaluate(() =>
+        history.pushState(history.state, '', location.href),
+      );
       await choose(b);
       const cancelledScope = await reachDocument.promise;
-      const pending = workbench.locator('[data-employee-transition]');
-      await pending.getByText('正在打开工作台', { exact: true }).waitFor();
-      expect(await workbench.locator('#chat-sidebar').isVisible()).toBe(true);
-      const header = await workbench
-        .locator('header:has(> [data-conversation-header-leading])')
-        .boundingBox();
-      const transition = await pending.boundingBox();
-      expect(header?.height).toBeGreaterThan(0);
-      expect(transition?.y).toBeGreaterThanOrEqual(
-        header!.y + header!.height - 0.5,
-      );
+      const pending = page.getByRole('dialog', { name: '打开员工工作台' });
+      await pending.getByRole('heading', { name: '工作台已就绪' }).waitFor();
+      expect(await page.locator('iframe:visible').count()).toBe(0);
+      expect(await pending.boundingBox()).toEqual({
+        x: 0,
+        y: 0,
+        ...page.viewportSize(),
+      });
       try {
-        await choose(a);
+        await page.goBack();
         await pending.waitFor({ state: 'detached' });
         await expect.poll(() => page.locator('iframe').count()).toBe(1);
         await expect.poll(() => joinedScopes.has(cancelledScope)).toBe(true);
@@ -3472,6 +4244,7 @@ it
             {
               type: 'allrice:d-entry:navigate',
               scopeId: node.dataset.scopeId,
+              resourceScopeId: node.dataset.scopeId,
               selection,
             },
             location.origin,
@@ -3519,6 +4292,12 @@ it
         expect(await editor.innerText()).toBe('第二位员工的独立草稿');
       }
       expect(await pending.count()).toBe(0);
+      if (outerSidebarNode) {
+        expect(
+          await outerSidebarNode.getAttribute('data-original-sidebar'),
+        ).toBe('true');
+        expect(await page.locator('#chat-sidebar').count()).toBe(1);
+      }
       expect({ documentLoads, socketCount }).toEqual(network);
       expect(closedSockets.has(firstScope)).toBe(false);
       expect(closedSockets.has(secondScope)).toBe(false);
@@ -3531,6 +4310,186 @@ it
             socketCount,
           }),
       );
+
+      if (outerSidebar) {
+        const launcher = page.getByRole('button', {
+          name: '设置',
+          exact: true,
+        });
+        const automationButton = page.getByRole('button', {
+          name: '自动化任务',
+          exact: true,
+        });
+        expect((await launcher.boundingBox())?.x).toBe(
+          (await automationButton.boundingBox())?.x,
+        );
+        await launcher.click();
+        const dialog = workbench.getByRole('dialog');
+        await dialog.getByText('通用设置', { exact: true }).first().waitFor();
+        await dialog.getByText('账号管理', { exact: true }).first().waitFor();
+        await page.keyboard.press('Escape');
+        await dialog.waitFor({ state: 'hidden' });
+        await expect
+          .poll(() =>
+            launcher.evaluate((node) => node === document.activeElement),
+          )
+          .toBe(true);
+        await page.keyboard.press('Alt+Meta+Comma');
+        await dialog.waitFor();
+        await page.keyboard.press('Escape');
+        await dialog.waitFor({ state: 'hidden' });
+        expect(appearanceWrites).toEqual([]);
+        const setFixtureAppearance = (value: 'light' | 'dark' | 'system') =>
+          page.evaluate((value) => {
+            const parent = window as Window & {
+              setFixtureAppearance?(value: string): void;
+            };
+            if (!parent.setFixtureAppearance)
+              throw Error('Missing fixture appearance writer');
+            parent.setFixtureAppearance(value);
+          }, value);
+        const theme = async (value: 'light' | 'dark') => {
+          await expect
+            .poll(() => page.locator('html').getAttribute('data-theme'))
+            .toBe(value);
+          await expect
+            .poll(
+              async () =>
+                (await workbench
+                  .locator('body')
+                  .getAttribute('data-ds-dark-theme')) !== null,
+            )
+            .toBe(value === 'dark');
+        };
+        await launcher.click();
+        await dialog.getByRole('button', { name: '深色', exact: true }).click();
+        await theme('dark');
+        await expect.poll(() => appearanceWrites).toEqual(['dark']);
+        await page.keyboard.press('Escape');
+        await dialog.waitFor({ state: 'hidden' });
+        await setFixtureAppearance('light');
+        await theme('light');
+        expect(appearanceWrites).toEqual(['dark']);
+        await setFixtureAppearance('system');
+        await page.emulateMedia({ colorScheme: 'dark' });
+        await expect
+          .poll(
+            async () =>
+              (await workbench
+                .locator('body')
+                .getAttribute('data-ds-dark-theme')) !== null,
+          )
+          .toBe(true);
+        expect(await page.locator('html').getAttribute('data-appearance')).toBe(
+          'system',
+        );
+        expect(appearanceWrites).toEqual(['dark']);
+        await page.emulateMedia({ colorScheme: 'light' });
+        const shots =
+          process.env.ALLRICE_RUN_OUTER_SIDEBAR_SHOTS === '1'
+            ? await mkdtemp(join(tmpdir(), 'allrice-outer-sidebar-shots-'))
+            : undefined;
+        if (shots) console.info('OUTER_SIDEBAR_SHOTS', shots);
+        for (const width of [1440, 390]) {
+          await page.setViewportSize({
+            width,
+            height: width === 1440 ? 900 : 844,
+          });
+          const toggle = page.getByRole('button', { name: '展开侧边栏' });
+          for (const value of ['light', 'dark'] as const) {
+            await setFixtureAppearance(value);
+            await theme(value);
+            if (width === 390) {
+              await toggle.click();
+              const drawer = page.getByRole('dialog', { name: '任务与历史' });
+              await drawer.waitFor();
+              await page.keyboard.press('Shift+Tab');
+              expect(
+                await drawer.evaluate((node) =>
+                  node.contains(document.activeElement),
+                ),
+              ).toBe(true);
+              expect(
+                await workbench.locator('html').getAttribute('inert'),
+              ).not.toBeNull();
+            }
+            expect((await launcher.boundingBox())?.x).toBe(
+              (await automationButton.boundingBox())?.x,
+            );
+            if (shots)
+              await page.screenshot({
+                path: join(shots, width + '-' + value + '-sidebar.png'),
+                animations: 'disabled',
+              });
+            await launcher.click();
+            await dialog.waitFor();
+            if (shots)
+              await page.screenshot({
+                path: join(shots, width + '-' + value + '-settings.png'),
+                animations: 'disabled',
+              });
+            await page.keyboard.press('Escape');
+            await dialog.waitFor({ state: 'hidden' });
+            const refocus = width === 390 ? toggle : launcher;
+            await expect
+              .poll(() =>
+                refocus.evaluate((node) => node === document.activeElement),
+              )
+              .toBe(true);
+            if (width === 390) {
+              await toggle.click();
+              await page.keyboard.press('Escape');
+              await expect
+                .poll(() =>
+                  toggle.evaluate((node) => node === document.activeElement),
+                )
+                .toBe(true);
+            }
+          }
+        }
+        await page.setViewportSize({ width: 1440, height: 900 });
+
+        // A busy current conversation may be archived only after the user
+        // acknowledges the existing native stop confirmation.
+        const activeThread = second!.identity.threadId!;
+        const archivePath = `/api/v1/sessions/${activeThread}`;
+        let attempted = 0;
+        await page.route(
+          (url) => url.pathname === archivePath,
+          async (route) => {
+            expect(route.request().method()).toBe('PATCH');
+            expect(
+              route.request().headers()['x-allrice-expected-session-id'],
+            ).toBe(f.context.sessionId);
+            expect(route.request().postDataJSON()).toEqual({ archived: true });
+            attempted++;
+            await route.fulfill({
+              status: 409,
+              json: {
+                error: { code: 'SESSION_ACTIVE', activity: [{ kind: 'run' }] },
+              },
+            });
+          },
+        );
+        const activeRow = page.locator(
+          `[data-row-key="session:${activeThread}"]`,
+        );
+        await activeRow.hover();
+        await activeRow.locator('button[aria-label]').last().click();
+        await page.getByText('归档会话', { exact: true }).click();
+        const confirmation = page.getByRole('dialog', {
+          name: '停止并归档此会话？',
+        });
+        await confirmation
+          .getByRole('button', { name: '取消', exact: true })
+          .click();
+        expect(attempted).toBe(1);
+        expect(new URL(page.url()).searchParams.get('threadId')).toBe(
+          activeThread,
+        );
+        expect(await scope()).toBe(secondScope);
+        expect(await editor.innerText()).toBe('第二位员工的独立草稿');
+      }
 
       await open(c);
       const thirdScope = await scope();
@@ -3557,22 +4516,89 @@ it
       expect(await scope()).toBe(fourthScope);
       expect(await editor.isEditable()).toBe(true);
 
+      if (outerSidebar) {
+        await page
+          .getByRole('button', { name: '创建员工', exact: true })
+          .click();
+        const create = page.getByRole('dialog', { name: '创建 AI 员工' });
+        await create
+          .getByPlaceholder('例如：文案专家、财务专员')
+          .fill('运营专员');
+        const seen = deferred<void>();
+        const allowDocument = deferred<void>();
+        await page.route(
+          (url) =>
+            url.pathname === '/chatflow/4.0/document' &&
+            url.searchParams.get('employeeInstanceId') ===
+              launchedEmployee?.identity.employeeInstanceId,
+          async (route) => {
+            seen.resolve();
+            await allowDocument.promise;
+            await route.continue();
+          },
+          { times: 1 },
+        );
+        try {
+          await create.getByRole('button', { name: '确认创建' }).click();
+          await Promise.race([
+            seen.promise,
+            delay(8_000).then(() => {
+              throw Error('No document for created employee');
+            }),
+          ]);
+          await pending.waitFor();
+          expect(await page.locator('iframe:visible').count()).toBe(0);
+        } finally {
+          allowDocument.resolve();
+        }
+        await pending.waitFor({ state: 'hidden' });
+        await workbench.locator('[data-allrice-hero-brand]').waitFor();
+        const created = page.locator(
+          '[data-row-key="workspace:' +
+            launchedEmployee!.identity.employeeInstanceId +
+            '"]',
+        );
+        await created.waitFor();
+        await open(d);
+        await created.waitFor();
+      }
+
       await context.addCookies([
         { name: 'allrice_session', value: otherToken, url: f.origin },
       ]);
-      // The background slot is the first and only owner to notice the new
-      // login during recovery. The visible slot must also be withdrawn.
       const parkedSocket = pageSockets.get(a);
       const visibleSocket = pageSockets.get(d);
-      if (parkedLoginChange) {
+      if (outerSidebar) {
+        const refused = deferred<void>();
+        await page.route(
+          (url) => url.pathname === '/api/v1/sessions',
+          async (route) => {
+            if (route.request().method() !== 'POST') return route.fallback();
+            expect(
+              route.request().headers()['x-allrice-expected-session-id'],
+            ).toBe(f.context.sessionId);
+            await route.fulfill({ status: 401 });
+            refused.resolve();
+          },
+        );
+        await page.getByRole('button', { name: '和 小夯哥 开新会话' }).click();
+        await Promise.race([
+          refused.promise,
+          delay(8_000).then(() => {
+            throw Error('Expected old-login thread creation to be refused');
+          }),
+        ]);
+      } else if (parkedLoginChange) {
+        // The background slot sees the new login first during recovery.
         expect(parkedSocket?.destroyed).toBe(false);
         expect(visibleSocket?.destroyed).toBe(false);
         parkedSocket!.destroy();
       } else f.loginRevoked.abort();
+
       await page.waitForURL(
         (url) => url.pathname === '/chatflow/4.0' && !url.search,
       );
-      if (parkedLoginChange) f.loginRevoked.abort();
+      if (parkedLoginChange || outerSidebar) f.loginRevoked.abort();
       await expect.poll(() => page.locator('iframe').count()).toBe(0);
       expect(f.pageSignals.get(firstScope)?.aborted).toBe(true);
       expect(f.pageSignals.get(fourthScope)?.aborted).toBe(true);
@@ -4069,8 +5095,19 @@ it
           .count(),
       ).toBe(0);
       await closeWorkbenchPane('root', 'hello-word.md');
-      const detail = workbench.getByRole('button', { name: '查看此版本详情' });
-      await detail.first().click();
+      const detail = workbench.getByRole('button', {
+        name: '查看详情',
+        exact: true,
+      });
+      try {
+        await detail.first().click();
+        await workbench
+          .locator('[data-document-preview-loading]')
+          .getByRole('status', { name: '正在读取交付成果…' })
+          .waitFor();
+      } finally {
+        releaseDetailLookup.resolve();
+      }
       await workbench.getByText('该次交付固定版本', { exact: true }).waitFor();
       await closeWorkbenchPane('root', '交付成果');
       expect(deliveryReads).toBe(2);

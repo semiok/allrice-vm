@@ -1,6 +1,7 @@
 'use client';
 import { documentPreviewPresentation } from './document-preview-presentation';
 import { useCallback, useEffect, useState, type ReactNode } from 'react';
+import { Button } from '@deepseek-ai/dsh-client-ui-primitives';
 import type { EmployeePanelDataClient } from '../../lib/chatflow/employee-panel-data';
 import {
   useEmployeePanelData,
@@ -17,6 +18,7 @@ import {
   hasSourcePreview,
 } from './native-document-preview';
 import { DocumentToolbar } from './document-reader';
+import { DocumentPreviewLoading } from './document-preview-controls';
 import css from './document-reader.module.css';
 import detail from './workbench-files-panel.module.css';
 export function ReferenceSnapshotPreview(props: {
@@ -106,9 +108,14 @@ export function ReferenceSnapshotPreview(props: {
       ) : error ? (
         <div className={detail.previewError} role="alert">
           <span>预览加载失败</span>
-          <button type="button" onClick={() => setAttempt((n) => n + 1)}>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => setAttempt((n) => n + 1)}
+          >
             重新加载
-          </button>
+          </Button>
         </div>
       ) : preview ? (
         <NativeDocumentPreview
@@ -122,9 +129,9 @@ export function ReferenceSnapshotPreview(props: {
           footer={pdfFooter ? props.material?.footer : undefined}
         />
       ) : (
-        <p role="status">
-          {props.material ? '正在加载文件预览…' : '正在读取资料版本…'}
-        </p>
+        <DocumentPreviewLoading
+          label={props.material ? undefined : '正在读取资料版本…'}
+        />
       )}
     </div>
   );

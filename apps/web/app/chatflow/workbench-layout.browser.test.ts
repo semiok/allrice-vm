@@ -8923,9 +8923,9 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
               .borderTopWidth,
           };
         });
-        expect(createLayout.titleSize).toBe('20px');
-        expect(createLayout.titleLineHeight).toBe('28px');
-        expect(createLayout.titleWeight).toBe('600');
+        expect(createLayout.titleSize).toBe('16px');
+        expect(createLayout.titleLineHeight).toBe('24px');
+        expect(createLayout.titleWeight).toBe('500');
         expect(createLayout.identityPadding).toBe('0px');
         expect(createLayout.identityBackground).toBe('rgba(0, 0, 0, 0)');
         // The approved create form groups all five fields in one bordered
@@ -9385,9 +9385,17 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
           expect(box.y + box.height).toBeLessThanOrEqual(height);
           expect(box.y).toBeGreaterThanOrEqual(dimensions!.bottom - 1);
           const dialogBox = (await dialog.boundingBox())!;
+          const modalInset = await dialog.evaluate((node) =>
+            parseFloat(getComputedStyle(node).paddingBottom),
+          );
+          expect(modalInset).toBe(24);
           expect(
-            Math.abs(box.y + box.height - (dialogBox.y + dialogBox.height)),
-            'the creation footer reaches the dialog bottom without a form margin',
+            Math.abs(
+              box.y +
+                box.height -
+                (dialogBox.y + dialogBox.height - modalInset),
+            ),
+            'the creation footer reaches the native Modal content edge without a form margin',
           ).toBeLessThanOrEqual(1);
           return dimensions;
         };
@@ -24866,6 +24874,14 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
           await detail
             .getByText('Delivery original preview', { exact: true })
             .waitFor();
+        }
+        if (kind === 'image-tall') {
+          // Keep the fractional edge beyond the geometry matcher's tolerance,
+          // even when platform metrics give the reading area an integer height.
+          await reading.evaluate((node) => {
+            if (node.getBoundingClientRect().height % 1 === 0)
+              (node as HTMLElement).style.marginBlockEnd = '0.25px';
+          });
         }
         const inner = detail.locator('[data-document-zoom-scrollport]');
         diagnostics = await observeScrollDiagnostics(inner);

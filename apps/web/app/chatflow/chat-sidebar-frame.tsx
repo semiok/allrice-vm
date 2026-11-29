@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, type CSSProperties, type ReactNode } from 'react';
 import {
+  Button,
   IconArchiveOutlineRegular,
   IconClockOutlineRegular,
   IconChevronRightOutlineRegular,
@@ -57,6 +58,13 @@ export function ChatSidebarFrame({
       document.activeElement instanceof HTMLElement
         ? document.activeElement
         : null;
+    // Expanding the mobile rail can mount the create dialog in the same
+    // commit. The newly opened dialog owns focus before this effect runs.
+    if (
+      previous?.closest('[aria-modal="true"]') &&
+      !sidebar.current?.contains(previous)
+    )
+      return;
     sidebar.current?.focus();
     return () => {
       if (previous?.isConnected) previous.focus();
@@ -124,7 +132,8 @@ export function ChatSidebarFrame({
               <AllriceBrand />
             </div>
           ) : null}
-          <button
+          <Button
+            size="sm"
             aria-label={collapsed ? '展开侧边栏' : '收起侧边栏'}
             className={`${sidebarUi.iconButton} ${sidebarUi.toggle}`}
             onClick={() => onCollapsedChange(!collapsed)}
@@ -147,21 +156,24 @@ export function ChatSidebarFrame({
                 ‹
               </span>
             )}
-          </button>
+          </Button>
         </div>
 
         <div className={!collapsed ? archiveCss.newWorkActions : undefined}>
-          <button
+          <Button
+            size="sm"
             className={`${sidebarUi.newSession} ${!collapsed ? archiveCss.newWorkButton : ''}`}
             onClick={onCreateEmployee}
             type="button"
+            aria-label="创建员工"
           >
             <span aria-hidden="true">＋</span>
             <span className={sidebarUi.newSessionLabel}>创建员工</span>
-          </button>
+          </Button>
           {archive && !collapsed && (
             <Tooltip label="查看归档" side="bottom" align="end">
-              <button
+              <Button
+                size="sm"
                 className={archiveCss.archiveButton}
                 type="button"
                 aria-label="查看归档"
@@ -173,12 +185,13 @@ export function ChatSidebarFrame({
                 }
               >
                 <IconArchiveOutlineRegular size={18} />
-              </button>
+              </Button>
             </Tooltip>
           )}
         </div>
         {onOpenAutomations && (
-          <button
+          <Button
+            size="sm"
             className={styles.automationNavigation}
             type="button"
             aria-label="自动化任务"
@@ -188,30 +201,35 @@ export function ChatSidebarFrame({
           >
             <IconClockOutlineRegular size={18} />
             <span className={sidebarUi.newSessionLabel}>自动化任务</span>
-          </button>
+          </Button>
         )}
         {showingArchive && !collapsed && (
           <div className={archiveCss.archiveHeader}>
-            <button type="button" onClick={() => archive?.setFilter('default')}>
+            <Button
+              size="sm"
+              type="button"
+              onClick={() => archive?.setFilter('default')}
+            >
               <IconChevronRightOutlineRegular
                 size={14}
                 className={archiveCss.backIcon}
               />
               返回当前工作
-            </button>
+            </Button>
             <span>已归档</span>
           </div>
         )}
         {archive?.error && !collapsed && (
           <p className={archiveCss.error} role="alert">
             {archive.error}
-            <button
+            <Button
+              size="sm"
               type="button"
               onClick={archive.reload}
               disabled={archive.loading}
             >
               重新加载会话
-            </button>
+            </Button>
           </p>
         )}
         {archive?.loadError && !collapsed && (
@@ -229,7 +247,8 @@ export function ChatSidebarFrame({
                 {archive.sessions.length ? '已保留最近会话' : '请稍后重试'}
               </span>
             </div>
-            <button
+            <Button
+              size="sm"
               className={archiveCss.loadRetry}
               type="button"
               aria-label="重新加载会话列表"
@@ -241,7 +260,7 @@ export function ChatSidebarFrame({
                 className={archive.loading ? archiveCss.retrying : undefined}
               />
               <span>{archive.loading ? '更新中' : '重试'}</span>
-            </button>
+            </Button>
           </div>
         )}
         <div className={sidebarUi.regionArea}>

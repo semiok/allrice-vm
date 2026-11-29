@@ -80,10 +80,16 @@ it('fences a native uplink before the parent consumes the MessagePort task', () 
     },
   );
   vi.stubGlobal('parent', { postMessage: vi.fn() });
+  vi.stubGlobal('window', { postMessage: vi.fn(), clearInterval });
   vi.stubGlobal('location', { origin: 'https://example.test' });
   const socket = borrowPageMux(
-    'owned',
-    undefined,
+    {
+      scopeId: 'owned',
+      resourceScopeId: 'owned',
+      bindingRef: 'binding',
+      muxGeneration: 0,
+    },
+    new AbortController().signal,
     undefined,
     undefined,
     undefined,

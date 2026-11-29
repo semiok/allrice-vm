@@ -274,6 +274,7 @@ function installSyntheticPanelsOwner(ctx: Context, product: Product) {
       nativeInputReady: bindings.has(ctx.sidebarRight.mounted.getSnapshot()!),
       expanded: ctx.sidebarRight.isExpanded(),
       activeKind: ctx.sidebarRight.active()?.kind ?? null,
+      activeContent: ctx.sidebarRight.active()?.contentId ?? null,
       ownerBound: !!ownerBinding && !ownerBinding.signal.aborted,
       scopeKey: ctx.sidebarRight.mounted.getSnapshot()
         ? (port.getSnapshot(ctx.sidebarRight.mounted.getSnapshot()!)

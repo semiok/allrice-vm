@@ -20,6 +20,7 @@ export interface EmployeeSidebarManagement {
   scopeId: string;
   headers: Record<string, string>;
   lifetime?: AbortSignal;
+  onAuthenticationRequired?: () => void;
   archiveActiveSession?: (
     id: string,
     stopActivity: boolean,
@@ -41,6 +42,7 @@ export function OpenEmployeeArchive({
     workspace,
     headers: management.headers,
     onChanged: management.onEmployeeChanged,
+    onAuthenticationRequired: management.onAuthenticationRequired,
   });
   return (
     <EmployeeArchiveDialog
@@ -49,6 +51,7 @@ export function OpenEmployeeArchive({
       headers={management.headers}
       entry="4.0"
       lifetime={management.lifetime}
+      onAuthenticationRequired={management.onAuthenticationRequired}
       activeId={null}
       onSessionUpdated={management.onSessionChanged}
       onSessionActivities={noop}
@@ -72,6 +75,7 @@ export function useEmployeeSidebarManagement(
     headers,
     entry: '4.0',
     lifetime: management?.lifetime,
+    onAuthenticationRequired: management?.onAuthenticationRequired,
     archiveActiveSession: management?.archiveActiveSession,
     onUpdated: management?.onSessionChanged ?? noop,
     onActivities: noop,
@@ -81,11 +85,14 @@ export function useEmployeeSidebarManagement(
     workspace: confirmation ? workspace : null,
     headers,
     onChanged: management?.onEmployeeChanged ?? noop,
+    onAuthenticationRequired: management?.onAuthenticationRequired,
   });
   if (!workspace || !management) return;
   return {
     archive,
     showArchive,
+    dialogOpen:
+      showArchive || !!details || !!confirmation || archive.dialogOpen,
     openArchive: () => setShowArchive(true),
     openDetails: setDetails,
     overlays: (
@@ -106,6 +113,7 @@ export function useEmployeeSidebarManagement(
             workspaceId={workspace.workspaceId}
             instanceId={details}
             headers={headers}
+            onAuthenticationRequired={management.onAuthenticationRequired}
             onProfileUpdated={management.onEmployeeChanged}
             onArchive={setConfirmation}
             onClose={() => setDetails(undefined)}

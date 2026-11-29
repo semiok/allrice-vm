@@ -51,7 +51,11 @@ export function useSessionArchive({
   entry,
   lifetime,
   archiveActiveSession,
+  listRoot,
+  onAuthenticationRequired,
 }: {
+  onAuthenticationRequired?: () => void;
+  listRoot?: React.RefObject<HTMLElement | null>;
   selectedSession?: Session;
   workspace: Workspace | null;
   headers: Record<string, string>;
@@ -84,6 +88,7 @@ export function useSessionArchive({
     scope: string;
     sessionId: string;
     title: string;
+    returnFocus?: () => void;
   } | null>(null);
   const [copied, setCopied] = useState(false);
   const [loadError, setLoadError] = useState<{
@@ -147,7 +152,9 @@ export function useSessionArchive({
         });
         // readJson can navigate on 401 before reading the response body.
         if (!current()) return;
-        const result = await readJson<Page>(response);
+        const result = await readJson<Page>(response, {
+          onAuthenticationRequired,
+        });
         if (!current()) return;
         if (!Array.isArray(result.sessions))
           throw new Error('工作记录响应无效，请重试');
@@ -178,7 +185,9 @@ export function useSessionArchive({
                     { headers, cache: 'no-store', signal: lifetime },
                   );
                   if (!current()) return null;
-                  const next = await readJson<Page>(response);
+                  const next = await readJson<Page>(response, {
+                    onAuthenticationRequired,
+                  });
                   if (!current()) return null;
                   if (
                     !Array.isArray(next.sessions) ||
@@ -387,7 +396,9 @@ export function useSessionArchive({
         signal: lifetime,
       });
       if (!current()) return;
-      const result = await readJson<Page>(response);
+      const result = await readJson<Page>(response, {
+        onAuthenticationRequired,
+      });
       if (!current()) return;
       if (
         !Array.isArray(result.sessions) ||
@@ -474,7 +485,9 @@ export function useSessionArchive({
         }
         throw new Error(body.error?.message ?? '归档失败');
       }
-      const result = await readJson<{ session: Session }>(response);
+      const result = await readJson<{ session: Session }>(response, {
+        onAuthenticationRequired,
+      });
       confirmed =
         result.session?.id === sessionId &&
         Boolean(result.session.archivedAt) === archived;
@@ -545,7 +558,9 @@ export function useSessionArchive({
         body: JSON.stringify(update),
       });
       confirmed = response.status >= 400 && response.status < 500;
-      const result = await readJson<{ session: Session }>(response);
+      const result = await readJson<{ session: Session }>(response, {
+        onAuthenticationRequired,
+      });
       confirmed =
         result.session?.id === id &&
         (update.title === undefined || result.session.title === update.title) &&
@@ -646,9 +661,36 @@ export function useSessionArchive({
             icon={<IconEditOutlineRegular size={14} />}
             disabled={editing === session.id}
             onSelect={() => {
+              const root =
+                listRoot?.current ??
+                document.getElementById('chat-sidebar') ??
+                document;
+              const row = root.querySelector<HTMLElement>(
+                `[data-row-key="session:${CSS.escape(session.id)}"]`,
+              );
+              const label = employeeTranslate('actions.session.aria', {
+                name: props.displayTitle,
+              });
+              const trigger = Array.from(
+                row?.querySelectorAll('button') ?? [],
+              ).find((button) => button.getAttribute('aria-label') === label);
               closeMenu();
               setError('');
-              setRename({ scope, sessionId: session.id, title: session.title });
+              setRename({
+                scope,
+                sessionId: session.id,
+                title: session.title,
+                returnFocus: () => {
+                  if (!row?.isConnected) return;
+                  const newer = row.ownerDocument.activeElement?.closest(
+                    '[aria-modal="true"]',
+                  );
+                  if (newer && !newer.contains(row)) return;
+                  // The trailing menu is hidden until its row has hover or focus.
+                  row.focus({ preventScroll: true });
+                  trigger?.focus({ preventScroll: true });
+                },
+              });
             }}
           >
             重命名
@@ -726,7 +768,6 @@ export function useSessionArchive({
       },
       [scope, filter, onActivities],
     ),
-    legacyOverlayOpen: rename?.scope === scope,
     filter,
     setFilter,
     loading,
@@ -743,12 +784,14 @@ export function useSessionArchive({
     loadMore: (employeeId: string) => void loadMore(employeeId),
     restore: (id: string) => act(id, false),
     renderActions,
+    dialogOpen: rename !== null || request !== null,
     overlays: (
       <>
         {rename?.scope === scope ? (
           <SessionRenameDialog
             key={rename.sessionId}
             title={rename.title}
+            returnFocus={rename.returnFocus}
             busy={editing === rename.sessionId}
             error={error}
             onClose={() => setRename(null)}

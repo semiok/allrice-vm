@@ -82,11 +82,19 @@ function validateEntryIdentity(body: unknown, selection: DEntrySelectionInput) {
   return identity;
 }
 
-function postEmployeeEntry(path: string, data: object, signal: AbortSignal) {
+function postEmployeeEntry(
+  path: string,
+  data: object,
+  signal: AbortSignal,
+  expectedLogin?: string,
+) {
   signal.throwIfAborted();
   return fetch(path, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: {
+      'content-type': 'application/json',
+      ...(expectedLogin && { 'x-allrice-expected-session-id': expectedLogin }),
+    },
     body: JSON.stringify(data),
     signal,
     cache: 'no-store',
@@ -259,6 +267,7 @@ export async function prepareEmployeeEntry(
   signal: AbortSignal,
   opening: () => void,
   prewarming?: Promise<void>,
+  expectedLogin?: string,
 ) {
   const { selection, operationId } = input;
   await (prewarming ?? prewarmEmployeeEntry(selection, signal));
@@ -270,6 +279,7 @@ export async function prepareEmployeeEntry(
     '/api/v1/sessions?entry=4.0',
     { selection, operationId },
     signal,
+    expectedLogin,
   );
   if (!response.ok) throw new EmployeeEntryError(response.status);
   const next: DEntrySelectionInput = DEntrySelectionInputSchema.parse(

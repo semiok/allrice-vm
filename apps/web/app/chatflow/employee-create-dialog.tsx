@@ -1,12 +1,16 @@
 'use client';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { beginEmployeePageWrite } from '../../lib/d-entry/page-write-safety';
-import { useEffect, useRef, useState } from 'react';
 import {
   EmployeeInstanceSchema,
   type EmployeeInstance,
 } from '@allrice/contracts';
 import type { Workspace } from './chatflow-types';
-import { DshDialog } from './dsh-upstream/Dialog';
+import {
+  Button,
+  IconCloseOutlineRegular,
+  Modal,
+} from '@deepseek-ai/dsh-client-ui-primitives';
 import createCss from './employee-create.module.css';
 import {
   EmployeeProfileForm,
@@ -41,6 +45,7 @@ async function personalEmployeeCapacityMessage(response: Response) {
 
 type EmployeeCreateDialogProps = {
   onClose: () => void;
+  onAuthenticationRequired?: () => void;
   onCreated: (instance: EmployeeInstance) => void;
   headers: Record<string, string>;
 } & (
@@ -61,6 +66,7 @@ export function EmployeeCreateDialog({
   onCreated,
   headers,
   personal,
+  onAuthenticationRequired,
 }: EmployeeCreateDialogProps) {
   const assignmentId = personal
     ? undefined
@@ -74,6 +80,16 @@ export function EmployeeCreateDialog({
   const request = useRef<{ payload: string; id: string } | null>(null);
   const active = useRef<AbortController | null>(null);
   useEffect(() => () => active.current?.abort(), []);
+  useLayoutEffect(() => {
+    if (!busy) return;
+    const workbench = document.querySelector<HTMLElement>('[data-slot="root"]');
+    if (!workbench) return;
+    const wasInert = workbench.inert;
+    workbench.inert = true;
+    return () => {
+      workbench.inert = wasInert;
+    };
+  }, [busy]);
   async function createEmployee(values: EmployeeProfileFormValues) {
     if (active.current || !canCreate || !values.name.trim()) return;
     const input = {
@@ -92,6 +108,7 @@ export function EmployeeCreateDialog({
     setError('');
     let settle: ReturnType<typeof beginEmployeePageWrite>;
     let confirmed = false;
+    let created = false;
     try {
       settle = beginEmployeePageWrite(document);
       const response = await fetch('/api/v1/employee-instances', {
@@ -118,7 +135,9 @@ export function EmployeeCreateDialog({
           return;
         }
       }
-      const result = await readJson<{ instance: EmployeeInstance }>(response);
+      const result = await readJson<{ instance: EmployeeInstance }>(response, {
+        onAuthenticationRequired,
+      });
       if (controller.signal.aborted) return;
       const instance = EmployeeInstanceSchema.parse(result.instance);
       if (
@@ -131,6 +150,7 @@ export function EmployeeCreateDialog({
         throw new Error('创建未完成，请重试。');
       confirmed = true;
       onCreated(instance);
+      created = true;
     } catch (cause) {
       if (!controller.signal.aborted)
         setError(
@@ -138,56 +158,52 @@ export function EmployeeCreateDialog({
         );
     } finally {
       settle?.(confirmed);
-      if (!controller.signal.aborted) {
+      if (!created && !controller.signal.aborted) {
         active.current = null;
         setBusy(false);
       }
     }
   }
+  const close = () => {
+    if (!active.current) onClose();
+  };
   return (
-    <DshDialog
-      ariaLabel="创建 AI 员工"
-      title={
-        <>
-          创建 AI 员工{' '}
-          <span className={createCss.titleDescription}>
-            员工由人设、技能、工作场景、插件、记忆五部分组成
-          </span>
-        </>
-      }
+    <Modal
+      open
+      headless
+      title="创建 AI 员工"
       className={createCss.dialog}
-      bodyClassName={createCss.body}
-      closeDisabled={busy}
-      closeIcon={
-        <svg
-          width="18"
-          height="18"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="1.6"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          aria-hidden="true"
-        >
-          <path d="m6 6 12 12M18 6 6 18" />
-        </svg>
-      }
-      onClose={() => {
-        if (!active.current) onClose();
-      }}
-      initialFocusSelector="[data-employee-name]"
+      onClose={close}
     >
-      <EmployeeProfileForm
-        mode="create"
-        initialValue={defaultEmployeeProfileFormValues}
-        busy={busy}
-        disabled={!canCreate}
-        namePlaceholder={personal ? '例如：文案专家、财务专员' : undefined}
-        error={error}
-        onSubmit={createEmployee}
-        onCancel={onClose}
-      />
-    </DshDialog>
+      <header>
+        <div>
+          <h2>创建 AI 员工</h2>
+          <p className={createCss.titleDescription}>
+            员工由人设、技能、工作场景、插件、记忆五部分组成
+          </p>
+        </div>
+        <Button
+          variant="ghost"
+          size="sm"
+          aria-label="关闭"
+          disabled={busy}
+          onClick={close}
+        >
+          <IconCloseOutlineRegular size={14} />
+        </Button>
+      </header>
+      <div className={createCss.body}>
+        <EmployeeProfileForm
+          mode="create"
+          initialValue={defaultEmployeeProfileFormValues}
+          busy={busy}
+          disabled={!canCreate}
+          namePlaceholder={personal ? '例如：文案专家、财务专员' : undefined}
+          error={error}
+          onSubmit={createEmployee}
+          onCancel={close}
+        />
+      </div>
+    </Modal>
   );
 }

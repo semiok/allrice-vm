@@ -1,8 +1,8 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { StateDot } from '@deepseek-ai/dsh-client-ui-primitives';
+import { Button, StateDot } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
   ChatSessionSchema,
   DEntryPageReconnectSchema,
@@ -34,11 +34,16 @@ import {
   pageThreadSwitchPrepared,
   pageThreadSelected,
   pageNativeThreadSelected,
+  pageNativeThreadRegistered,
+  pageWorkbenchCommand,
+  pageWorkbenchState,
   pageRevoked,
   pageStartupFailed,
   readPageMessage,
+  sendPageMessage,
   type ActiveSessionArchiveHost,
 } from '../../../lib/d-entry/page-messages';
+import { takePageMuxPort } from '../../../lib/d-entry/page-mux-handoff';
 import {
   cancelEmployeeCapacityWait,
   EmployeeEntryError,
@@ -227,6 +232,7 @@ type EmployeeNativePageProps = {
   initialUnavailable?: boolean;
   startupAssetUrls?: readonly string[];
   warmIdentity?: DEntryIdentity;
+  outerSidebar?: boolean;
 };
 
 export function EmployeeNativePage(props: EmployeeNativePageProps) {
@@ -236,6 +242,7 @@ export function EmployeeNativePage(props: EmployeeNativePageProps) {
   return (
     <EmployeeNativeFrameShell
       initial={initial}
+      outerSidebar={props.outerSidebar}
       renderFrame={(frame, owner, pendingArea) => (
         <EmployeeNativePane
           {...props}
@@ -248,12 +255,7 @@ export function EmployeeNativePage(props: EmployeeNativePageProps) {
         />
       )}
       fallback={(status) => (
-        <EntryStatus
-          status={status}
-          settled
-          stop={() => {}}
-          retry={() => location.reload()}
-        />
+        <EntryStatus status={status} settled retry={() => location.reload()} />
       )}
     />
   );
@@ -265,6 +267,7 @@ function EmployeeNativePane({
   initialUnavailable = false,
   startupAssetUrls = noStartupAssets,
   warmIdentity,
+  outerSidebar = false,
   owner,
   pendingArea,
 }: EmployeeNativePageProps & {
@@ -350,6 +353,15 @@ function EmployeeNativePane({
     let unbindMemoryWrites: (() => void) | undefined;
     let memoryDraft: EmployeeMemoryDraftSlot | undefined;
     let resourceScopeId: string | undefined;
+    const nativeRegisteredThreads = new Set<string>();
+    let nativeSelection:
+      | { requestId: string; selection: DEntrySelectionInput; reopen: boolean }
+      | undefined;
+    let queuedRowSelection:
+      { selection: DEntrySelectionInput; reopen: boolean } | undefined;
+    let documentIdentity: DEntryIdentity | undefined;
+    let archiveForOuter:
+      ((id: string, stop: boolean) => Promise<Response>) | undefined;
     let navigating = false;
     let navigationClosed = false;
     let pendingNavigation:
@@ -368,6 +380,7 @@ function EmployeeNativePane({
     let releaseHeld: (() => void) | undefined;
     let unregisterArchive: (() => void) | undefined;
     let documentStarted = false;
+    let mountObserver: MutationObserver | undefined;
     let discardingPendingDocument = false;
     let remoteRevoked = false;
     let activeArchive: ActiveArchive | undefined;
@@ -404,12 +417,12 @@ function EmployeeNativePane({
     setFailed(false);
     setStatus('warming');
     setSettled(false);
+    function sendToFrame(data: object) {
+      const peer = frame.current?.contentWindow;
+      if (peer) sendPageMessage(peer, data);
+    }
     const send = (type: string, state?: 'closed' | 'unknown') => {
-      if (scopeId)
-        frame.current?.contentWindow?.postMessage(
-          { type, scopeId, state },
-          location.origin,
-        );
+      if (scopeId) sendToFrame({ type, scopeId, state });
     };
     function close() {
       return carrier?.close().then(
@@ -534,6 +547,7 @@ function EmployeeNativePane({
       if (switching?.restored && restoredQuery !== undefined)
         nextQuery.current = restoredQuery;
       navigating = true;
+      mountObserver?.disconnect();
       resumable = retainTicket;
       const authorityLost = status === 'sign-in' || status === 'forbidden';
       if (authorityLost) setSettled(true);
@@ -588,7 +602,7 @@ function EmployeeNativePane({
           child?.__ALLRICE_EMPLOYEE_DOCUMENT__?.scopeId === scopeId
         ) {
           if (owner && doc.documentElement)
-            doc.documentElement.inert = !owner.visible();
+            doc.documentElement.inert = !owner.interactive();
           documentStarted = true;
           return;
         }
@@ -838,8 +852,12 @@ function EmployeeNativePane({
       stopActivity: boolean,
     ) {
       const source = selectedEmployee;
+      const attachedLogin =
+        frame.current?.contentDocument?.getElementById('app')?.dataset
+          .loginSessionId;
       if (
         (owner && !owner.visible()) ||
+        (outerSidebar && !attachedLogin) ||
         sender !== frame.current?.contentWindow ||
         documentScope !== scopeId ||
         threadScope !== resourceScopeId ||
@@ -933,6 +951,10 @@ function EmployeeNativePane({
               'x-allrice-workspace-id': employee.workspaceId,
               'x-allrice-organization-id': identity.organizationId,
               'x-allrice-expected-viewer-id': identity.personId,
+              ...(outerSidebar &&
+                attachedLogin && {
+                  'x-allrice-expected-session-id': attachedLogin,
+                }),
             },
             signal,
             body: JSON.stringify({
@@ -996,10 +1018,20 @@ function EmployeeNativePane({
     function cancelSwitch(target: ThreadHandoff) {
       switching = undefined;
       window.clearTimeout(switchTimer);
-      frame.current?.contentWindow?.postMessage(
-        { type: pageThreadSwitchCancel, scopeId, requestId: target.requestId },
-        location.origin,
-      );
+      sendToFrame({
+        type: pageThreadSwitchCancel,
+        scopeId,
+        requestId: target.requestId,
+      });
+    }
+    function navigateQueuedRow() {
+      const queued = queuedRowSelection;
+      if (!queued) return false;
+      queuedRowSelection = undefined;
+      if (stillSelected(queued.selection) && selectedQuery)
+        commitRoute(selectedQuery, true);
+      else requestNavigation(queued.selection, queued.reopen, true);
+      return true;
     }
     function submitSwitch(target: ThreadHandoff) {
       if (!carrier) return;
@@ -1015,6 +1047,7 @@ function EmployeeNativePane({
             return;
           if (!issued) {
             cancelSwitch(target);
+            if (navigateQueuedRow()) return;
             if (target.restored) restoreUnavailable();
             else navigate(target.selection);
             return;
@@ -1070,13 +1103,117 @@ function EmployeeNativePane({
       switchTimer = window.setTimeout(() => {
         if (switching !== target) return;
         cancelSwitch(target);
+        if (navigateQueuedRow()) return;
         if (target.restored) restoreUnavailable();
       }, liveSwitchWaitMs);
-      frame.current?.contentWindow?.postMessage(
-        { type: pageThreadSwitchPrepare, scopeId, requestId: target.requestId },
-        location.origin,
-      );
+      sendToFrame({
+        type: pageThreadSwitchPrepare,
+        scopeId,
+        requestId: target.requestId,
+      });
       return true;
+    }
+    function verifyMountedEditor() {
+      if (mountObserver) return;
+      const node = frame.current;
+      const document = node?.contentDocument;
+      if (!document) return;
+      const visibleControl = (element: HTMLElement | null | undefined) => {
+        if (!element || element.closest('[hidden]')) return false;
+        const { width, height } = element.getBoundingClientRect();
+        return (
+          width > 0 &&
+          height > 0 &&
+          document.defaultView?.getComputedStyle(element).visibility ===
+            'visible'
+        );
+      };
+      const verify = () => {
+        if (
+          lifetime.signal.aborted ||
+          navigating ||
+          detached ||
+          remoteRevoked ||
+          frame.current !== node ||
+          node.contentDocument !== document
+        ) {
+          mountObserver?.disconnect();
+          return;
+        }
+        const conversation = document.querySelector<HTMLElement>(
+          '[data-conversation-content]',
+        );
+        const editor = conversation?.querySelector<HTMLElement>(
+          '[data-composer-input]',
+        );
+        // A route without a thread may reopen a populated conversation. The
+        // native view, not the launch URL, decides whether it has a Hero.
+        const phase = conversation?.dataset.contentPhase;
+        const editable = editor?.matches(
+          '[contenteditable="true"],input:not(:disabled):not([readonly]),textarea:not(:disabled):not([readonly])',
+        );
+        // The active composer seat also owns native questions, plan reviews,
+        // and approvals. Its elected surface can replace the text editor.
+        const ready =
+          phase === 'hero'
+            ? editable &&
+              visibleControl(editor) &&
+              !editor?.closest('[aria-disabled="true"]') &&
+              visibleControl(
+                conversation?.querySelector('[data-allrice-hero-brand]'),
+              )
+            : phase === 'active' &&
+              visibleControl(
+                conversation?.querySelector('[data-composer-seat]'),
+              );
+        if (
+          !ready ||
+          (outerSidebar
+            ? !document.documentElement.hasAttribute(
+                'data-allrice-outer-sidebar',
+              )
+            : !document.getElementById('chat-sidebar'))
+        )
+          return;
+        mountObserver?.disconnect();
+        window.clearTimeout(timer);
+        editorMounted = true;
+        setStatus('ready');
+        if (
+          selectedQuery &&
+          location.pathname === '/chatflow/4.0' &&
+          nextQuery.current === displayedQuery.current
+        ) {
+          nextQuery.current = displayedQuery.current = selectedQuery;
+          if (owner) {
+            const app = document.getElementById('app');
+            owner.activate(
+              selectedQuery,
+              app?.dataset.loginSessionId,
+              documentIdentity,
+            );
+          } else commitRoute(selectedQuery, false);
+        }
+      };
+      // The issued page message proves native boot completed. React can still
+      // be hydrating its composer and the managed sidebar in the same document.
+      mountObserver = new MutationObserver(verify);
+      mountObserver.observe(document, {
+        childList: true,
+        subtree: true,
+        attributeFilter: [
+          'contenteditable',
+          'disabled',
+          'readonly',
+          'hidden',
+          'aria-disabled',
+          'data-content-phase',
+          'data-composer-input',
+          'data-allrice-hero-brand',
+          'style',
+        ],
+      });
+      verify();
     }
     const receive = (event: MessageEvent) => {
       const data = readPageMessage(
@@ -1118,17 +1255,91 @@ function EmployeeNativePane({
         !navigationClosed &&
         !remoteRevoked
       ) {
-        if (data.type === pageDirectoryChanged) owner.directoryChanged();
+        if (
+          data.type === pageDirectoryChanged &&
+          (!outerSidebar || data.resourceScopeId === resourceScopeId)
+        )
+          owner.directoryChanged();
+        if (
+          outerSidebar &&
+          data.type === pageNativeThreadRegistered &&
+          data.resourceScopeId === resourceScopeId &&
+          typeof data.threadId === 'string'
+        )
+          nativeRegisteredThreads.add(data.threadId);
+        if (
+          outerSidebar &&
+          data.type === pageWorkbenchState &&
+          owner.interactive() &&
+          !switching &&
+          !navigating &&
+          data.resourceScopeId === resourceScopeId
+        ) {
+          if (
+            nativeSelection &&
+            data.nativeSelectionFallback === nativeSelection.requestId
+          ) {
+            const intent = nativeSelection;
+            nativeSelection = undefined;
+            requestNavigation(intent.selection, intent.reopen);
+          } else if (
+            nativeSelection &&
+            data.nativeSelectionSettled === nativeSelection.requestId
+          ) {
+            nativeSelection = undefined;
+          } else owner.workbenchState(data);
+        }
         if (data.type === pageDirectoryLoginChanged)
           void owner.confirmLogin().catch(() => {});
       }
-      if (
-        data.type === pageMuxAttach &&
-        event.ports.length === 1 &&
-        (data.resourceScopeId === undefined ||
-          typeof data.resourceScopeId === 'string')
-      )
-        carrier?.attachMux(event.ports[0]!, data.resourceScopeId ?? scopeId);
+      if (data.type === pageMuxAttach) {
+        const { resourceScopeId: requestedScope, portId, muxGeneration } = data;
+        if (
+          !carrier ||
+          !scopeId ||
+          !bindingRef ||
+          data.bindingRef !== bindingRef ||
+          typeof requestedScope !== 'string' ||
+          typeof portId !== 'string' ||
+          typeof muxGeneration !== 'number' ||
+          !Number.isSafeInteger(muxGeneration) ||
+          muxGeneration < 0 ||
+          event.ports.length !== 0 ||
+          !mounted ||
+          detached ||
+          navigating ||
+          remoteRevoked
+        )
+          return;
+        try {
+          const current = frame.current?.contentDocument;
+          if (
+            !current ||
+            !matchesDocument(current.URL) ||
+            current.getElementById('app')?.dataset.bindingRef !== bindingRef
+          )
+            return;
+          const address = {
+            scopeId,
+            resourceScopeId: requestedScope,
+            bindingRef,
+            muxGeneration,
+          };
+          carrier.attachMux(
+            () => takePageMuxPort(current, portId, address),
+            requestedScope,
+            muxGeneration,
+          );
+        } catch (error) {
+          if (recovering && !retiringRecovery) reconnectMount?.reject(error);
+          else if (prepare) finish('failed');
+          else {
+            setFailed(true);
+            void close();
+          }
+        }
+        return;
+      }
       if (data.type === pageSwitchReady) switchReady = true;
       if (
         data.type === pageThreadSwitchPrepared &&
@@ -1150,6 +1361,8 @@ function EmployeeNativePane({
       ) {
         const { selection, restored } = switching;
         resourceScopeId = switching.scopeId;
+        nativeRegisteredThreads.clear();
+        nativeRegisteredThreads.add(selection.threadId!);
         const query = new URLSearchParams({
           workspaceId: selection.workspaceId,
           employeeInstanceId: selection.employeeInstanceId,
@@ -1162,6 +1375,12 @@ function EmployeeNativePane({
         frameSelection.current = selection;
         selectedQuery = query;
         nextQuery.current = displayedQuery.current = query;
+        if (outerSidebar) owner?.workbenchReconnected();
+        if (queuedRowSelection) {
+          commitRoute(query);
+          navigateQueuedRow();
+          return;
+        }
         if (!restored) {
           commitRoute(query, true);
         } else {
@@ -1213,7 +1432,7 @@ function EmployeeNativePane({
       }
       if (data.type === pageDocumentReady) {
         const root = frame.current?.contentDocument?.documentElement;
-        if (owner && root) root.inert = !owner.visible();
+        if (owner && root) root.inert = !owner.interactive();
         documentStarted = true;
         if (replacing || remoteRevoked) send(pageRevoked);
       }
@@ -1222,22 +1441,8 @@ function EmployeeNativePane({
         prepare &&
         !navigating &&
         !remoteRevoked
-      ) {
-        window.clearTimeout(timer);
-        editorMounted = true;
-        setStatus('ready');
-        if (
-          selectedQuery &&
-          location.pathname === '/chatflow/4.0' &&
-          nextQuery.current === displayedQuery.current
-        ) {
-          nextQuery.current = displayedQuery.current = selectedQuery;
-          if (owner) {
-            const app = frame.current?.contentDocument?.getElementById('app');
-            owner.activate(selectedQuery, app?.dataset.loginSessionId);
-          } else commitRoute(selectedQuery, false);
-        }
-      }
+      )
+        verifyMountedEditor();
       if (
         data.type === pageCompletion &&
         (data.state === 'closed' || data.state === 'unknown')
@@ -1250,7 +1455,7 @@ function EmployeeNativePane({
         if (
           !prepare ||
           !carrier ||
-          switching?.submitted ||
+          (outerSidebar ? !!switching : switching?.submitted) ||
           data.resourceScopeId !== resourceScopeId ||
           !next.success ||
           !next.data.threadId ||
@@ -1276,7 +1481,15 @@ function EmployeeNativePane({
         selectedEmployee = next.data;
         frameSelection.current = next.data;
         nextQuery.current = displayedQuery.current = selectedQuery = query;
-        commitRoute(query, false);
+        if (
+          nativeSelection &&
+          nativeSelection.selection.threadId !== next.data.threadId
+        )
+          commitRoute(query);
+        else {
+          nativeSelection = undefined;
+          commitRoute(query, false);
+        }
       }
       if (
         data.type === pageEmployeeArchived &&
@@ -1293,7 +1506,8 @@ function EmployeeNativePane({
         if (
           !next.success ||
           !carrier ||
-          (owner && !owner.visible()) ||
+          (outerSidebar && data.resourceScopeId !== resourceScopeId) ||
+          (owner && !owner.interactive()) ||
           detached ||
           navigationClosed ||
           remoteRevoked ||
@@ -1324,6 +1538,7 @@ function EmployeeNativePane({
     function requestNavigation(
       selection: DEntrySelectionInput,
       reopen: boolean,
+      preferNative = false,
     ) {
       if (recovering) {
         const params = new URLSearchParams({ ...selection });
@@ -1331,6 +1546,38 @@ function EmployeeNativePane({
           params.set('new', crypto.randomUUID());
         nextQuery.current = params.toString();
         return;
+      }
+      if (outerSidebar && preferNative) {
+        const target = selection.threadId;
+        if (switching && target) {
+          queuedRowSelection = { selection, reopen };
+          switching.restored = false;
+          return;
+        }
+        const peer = frame.current?.contentWindow;
+        if (
+          peer &&
+          scopeId &&
+          resourceScopeId &&
+          editorMounted &&
+          !navigating &&
+          !activeArchive &&
+          target &&
+          nativeRegisteredThreads.has(target)
+        ) {
+          const requestId = crypto.randomUUID();
+          nativeSelection = { requestId, selection, reopen };
+          sendPageMessage(peer, {
+            type: pageWorkbenchCommand,
+            scopeId,
+            resourceScopeId,
+            action: 'select-session',
+            threadId: target,
+            requestId,
+          });
+          return;
+        }
+        nativeSelection = undefined;
       }
       if (selection.threadId && owner?.wasThreadArchived(selection.threadId)) {
         owner.navigate(selection, reopen, false);
@@ -1366,6 +1613,7 @@ function EmployeeNativePane({
     };
     window.addEventListener('pagehide', leaving);
     const restore = (query: string) => {
+      queuedRowSelection = undefined;
       restoredQuery = query;
       if (recovering) {
         nextQuery.current = query;
@@ -1461,10 +1709,15 @@ function EmployeeNativePane({
     ) {
       const issued = opened.scopeReference;
       scopeId = resourceScopeId = issued.scopeId;
+      documentIdentity = identity;
+      nativeRegisteredThreads.clear();
+      if (selection.threadId) nativeRegisteredThreads.add(selection.threadId);
+      nativeSelection = undefined;
       bindingRef = opened.bindingRef;
       selectedEmployee = selection;
       frameSelection.current = selection;
       params.set('scopeId', issued.scopeId);
+      if (outerSidebar) params.set('embed', '1');
       if (prepare) {
         const bindings: NonNullable<
           ActiveSessionArchiveHost['__ALLRICE_ARCHIVE_ACTIVE_SESSIONS__']
@@ -1472,6 +1725,21 @@ function EmployeeNativePane({
         bindings.set(issued.scopeId, (...args) =>
           archiveActiveSession(identity, ...args),
         );
+        archiveForOuter = (id, stop) => {
+          const sender = frame.current?.contentWindow;
+          if (!sender || scopeId !== issued.scopeId || !resourceScopeId)
+            return Promise.reject(
+              new DOMException('Employee page is closed', 'AbortError'),
+            );
+          return archiveActiveSession(
+            identity,
+            sender,
+            issued.scopeId,
+            resourceScopeId,
+            id,
+            stop,
+          );
+        };
         unregisterArchive = () => bindings.delete(issued.scopeId);
       }
       // A replacement for the same verified login/binding receives the old
@@ -1532,6 +1800,11 @@ function EmployeeNativePane({
 
       const selection = target;
       const proof = parsed.data;
+      // A child acknowledgement can clear its local command while the outer
+      // sidebar still displays the optimistic selection.
+      const interrupted = outerSidebar
+        ? owner?.reconnectSelection()
+        : undefined;
       const heldScopeId = proof.scopeId;
       const recovery = new AbortController();
       recovering = recovery;
@@ -1565,18 +1838,12 @@ function EmployeeNativePane({
       setReconnectStatus(connectionState());
       scopeId = resourceScopeId = undefined;
       releaseHeld = () => {
-        oldWindow.postMessage(
-          { type: pageRevoked, scopeId: heldScopeId },
-          location.origin,
-        );
-        oldWindow.postMessage(
-          {
-            type: pageCompletion,
-            scopeId: heldScopeId,
-            state: 'unknown',
-          },
-          location.origin,
-        );
+        sendPageMessage(oldWindow, { type: pageRevoked, scopeId: heldScopeId });
+        sendPageMessage(oldWindow, {
+          type: pageCompletion,
+          scopeId: heldScopeId,
+          state: 'unknown',
+        });
       };
 
       async function attempt(signal: AbortSignal) {
@@ -1695,7 +1962,14 @@ function EmployeeNativePane({
         // The replacement can now refresh against the same verified login.
         // Its joined predecessor may have missed a directory notification.
         owner?.directoryChanged();
-        if (nextQuery.current !== displayedQuery.current) applyQuery();
+        const hasNextQuery = nextQuery.current !== displayedQuery.current;
+        if (outerSidebar)
+          owner?.workbenchReconnected(
+            !hasNextQuery && selectedQuery && interrupted
+              ? { query: selectedQuery, interrupted }
+              : undefined,
+          );
+        if (hasNextQuery) applyQuery();
       });
       retryReconnect.current = () => {
         setReconnectStatus(connectionState());
@@ -1802,8 +2076,9 @@ function EmployeeNativePane({
             )
               owner?.directoryChanged(true);
           },
-          onSkillsRefreshed(refreshedScopeId) {
+          onSkillsRefreshed(refreshedScopeId, muxGeneration) {
             if (
+              carrier !== connection ||
               !mounted ||
               navigating ||
               detached ||
@@ -1812,14 +2087,12 @@ function EmployeeNativePane({
                 refreshedScopeId !== switching?.scopeId)
             )
               return;
-            frame.current?.contentWindow?.postMessage(
-              {
-                type: pageSkillsRefreshed,
-                scopeId,
-                resourceScopeId: refreshedScopeId,
-              },
-              location.origin,
-            );
+            sendToFrame({
+              type: pageSkillsRefreshed,
+              scopeId,
+              resourceScopeId: refreshedScopeId,
+              muxGeneration,
+            });
           },
         },
       );
@@ -1878,6 +2151,7 @@ function EmployeeNativePane({
               lifetime.signal,
               opening,
               prewarming,
+              outerSidebar ? owner?.expectedLogin() : undefined,
             )
           : entry.selection;
         if (selection.threadId && !entry.selection.threadId)
@@ -1913,14 +2187,51 @@ function EmployeeNativePane({
       if (error.reason === 'UPGRADE_OPEN_REQUIRED')
         return finish('restart-confirmation');
       const responseMismatch = error.reason === 'response-mismatch';
-      if (error.status === 401) finish('sign-in');
-      else if (error.status === 403 && !responseMismatch) finish('forbidden');
+      if (error.status === 401) {
+        if (outerSidebar && owner?.expectedLogin())
+          void owner.confirmLogin().then(
+            (current) => {
+              if (current) finish('sign-in');
+            },
+            () => finish('sign-in'),
+          );
+        else finish('sign-in');
+      } else if (error.status === 403 && !responseMismatch) finish('forbidden');
       else if (responseMismatch || [400, 404].includes(error.status))
         finish('selection-unavailable');
       else finish('failed', error.status === 408);
     });
     const unregister = owner?.register({
       element: () => frame.current,
+      command(command) {
+        const peer = frame.current?.contentWindow;
+        if (
+          !peer ||
+          !scopeId ||
+          !resourceScopeId ||
+          !editorMounted ||
+          detached ||
+          navigating ||
+          navigationClosed ||
+          remoteRevoked ||
+          switching ||
+          (command.action !== 'appearance' && !owner.interactive())
+        )
+          return false;
+        sendPageMessage(peer, {
+          type: pageWorkbenchCommand,
+          scopeId,
+          resourceScopeId,
+          ...command,
+        });
+        return true;
+      },
+      archive: (id, stop) =>
+        archiveForOuter?.(id, stop) ??
+        Promise.reject(
+          new DOMException('Employee page is closed', 'AbortError'),
+        ),
+      archiveEmployee: () => leaveEmployeePage(selectedEmployee?.workspaceId),
       refreshDirectory() {
         if (
           scopeId &&
@@ -1931,10 +2242,12 @@ function EmployeeNativePane({
         )
           send(pageDirectoryRefresh);
       },
-      select: requestNavigation,
+      select: (selection, reopen) =>
+        requestNavigation(selection, reopen, outerSidebar),
       restore,
       async retire() {
         navigating = true;
+        mountObserver?.disconnect();
         unbindMemoryWrites?.();
         window.clearTimeout(timer);
         window.clearTimeout(switchTimer);
@@ -1954,6 +2267,7 @@ function EmployeeNativePane({
     });
     return () => {
       unregister?.();
+      mountObserver?.disconnect();
       window.clearTimeout(timer);
       window.clearTimeout(closingNotice);
       window.clearTimeout(closingConfirmation);
@@ -1976,6 +2290,7 @@ function EmployeeNativePane({
     prepare,
     initialUnavailable,
     owner,
+    outerSidebar,
   ]);
 
   useEffect(() => {
@@ -1988,7 +2303,6 @@ function EmployeeNativePane({
       activeLimit={activeLimit}
       settled={initialUnavailable || settled}
       stop={() => cancel.current?.()}
-      inFrameTransition={!!pendingArea}
       retry={() => {
         if (initialUnavailable) location.reload();
         else resume.current?.(status === 'restart-confirmation');
@@ -1996,7 +2310,10 @@ function EmployeeNativePane({
     />
   );
   return (
-    <main data-employee-selection={activeQuery}>
+    <main
+      data-employee-selection={activeQuery}
+      className={outerSidebar ? styles.outerPane : undefined}
+    >
       {[
         ...new Set([heldSource, source].filter((url): url is string => !!url)),
       ].map((url) => (
@@ -2005,6 +2322,7 @@ function EmployeeNativePane({
           ref={url === heldSource ? undefined : frame}
           title="员工工作区"
           data-page-mux="v1"
+          data-page-mux-offer=""
           src={url}
           inert={url === heldSource}
           onLoad={(event) => {
@@ -2021,7 +2339,7 @@ function EmployeeNativePane({
           style={{
             display: 'block',
             width: '100%',
-            height: '100dvh',
+            height: outerSidebar ? '100%' : '100dvh',
             border: 0,
           }}
         />
@@ -2030,31 +2348,17 @@ function EmployeeNativePane({
         <div className={styles.reconnecting} role="status">
           连接暂未恢复
           {reconnectStatus === 'failed' && (
-            <button type="button" onClick={() => retryReconnect.current?.()}>
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => retryReconnect.current?.()}
+            >
               重试连接
-            </button>
+            </Button>
           )}
         </div>
       )}
-      {entryStatus}
-      {pendingArea &&
-        status !== 'ready' &&
-        createPortal(
-          ['warming', 'accepted', 'starting', 'restarting', 'opening'].includes(
-            status,
-          ) ? (
-            <div
-              role="status"
-              style={{ display: 'flex', alignItems: 'center', gap: 8 }}
-            >
-              <StateDot state="ongoing" size={16} />
-              正在打开工作台
-            </div>
-          ) : (
-            entryStatus
-          ),
-          pendingArea,
-        )}
+      {pendingArea ? createPortal(entryStatus, pendingArea) : entryStatus}
       {!prepare && failed && <p role="alert">当前入口暂不可用</p>}
     </main>
   );
@@ -2085,21 +2389,28 @@ const messages = {
   unknown: ['暂时无法打开工作台', '无法确认旧连接已关闭。'],
 } as const;
 
-function EntryStatus({
+export function EntryStatus({
   status,
-  inFrameTransition = false,
   activeLimit,
   settled,
   stop,
   retry,
 }: {
   status: Exclude<Status, 'ready'>;
-  inFrameTransition?: boolean;
   activeLimit?: number;
   settled: boolean;
-  stop(): void;
+  stop?(): void;
   retry(): void;
 }) {
+  const surface = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const node = surface.current;
+    const dialog = node
+      ?.closest('[data-employee-transition]')
+      ?.closest<HTMLElement>('[role="dialog"]');
+    if (node && dialog && !dialog.contains(node.ownerDocument.activeElement))
+      dialog.focus({ preventScroll: true });
+  }, [status]);
   const [title, description] = messages[status];
   const starting = [
     'warming',
@@ -2125,7 +2436,7 @@ function EntryStatus({
       'unknown',
     ].includes(status);
   return (
-    <div className={styles.status}>
+    <div className={styles.status} ref={surface}>
       <section>
         <div role={attention ? 'alert' : 'status'} aria-atomic="true">
           {starting && <StateDot state="ongoing" size={28} />}
@@ -2140,40 +2451,37 @@ function EntryStatus({
             <p>如果一直打不开，请关闭浏览器扩展或者用无痕窗口再试</p>
           )}
         </div>
-        {starting && (
-          <button type="button" onClick={stop}>
+        {starting && stop && (
+          <Button variant="outline" className={styles.action} onClick={stop}>
             取消等待
-          </button>
+          </Button>
         )}
         {resumable && (
-          <button type="button" disabled={!settled} onClick={retry}>
+          <Button
+            variant="primary"
+            className={styles.action}
+            disabled={!settled}
+            onClick={retry}
+          >
             {status === 'restart-confirmation'
               ? '打开员工'
               : status === 'cancelled'
                 ? '继续'
                 : '重试'}
-          </button>
+          </Button>
         )}
         {status === 'unknown' && (
-          <button type="button" onClick={() => location.reload()}>
+          <Button
+            variant="outline"
+            className={styles.action}
+            onClick={() => location.reload()}
+          >
             刷新页面
-          </button>
+          </Button>
         )}
-        {canReturn && settled && (
-          <a
-            href="/chatflow/4.0"
-            target={inFrameTransition ? '_top' : undefined}
-          >
-            返回员工页
-          </a>
-        )}
+        {canReturn && settled && <a href="/chatflow/4.0">返回员工页</a>}
         {status === 'sign-in' && settled && (
-          <a
-            href="/login?next=%2Fchatflow%2F4.0"
-            target={inFrameTransition ? '_top' : undefined}
-          >
-            重新登录
-          </a>
+          <a href="/login?next=%2Fchatflow%2F4.0">重新登录</a>
         )}
       </section>
     </div>

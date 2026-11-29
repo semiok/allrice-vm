@@ -1,4 +1,5 @@
 import type {
+  Appearance,
   ChatSessionSchema,
   DEntryPageSwitchResultSchema,
 } from '@allrice/contracts';
@@ -41,6 +42,20 @@ export type PageNativeThreadRegistration = {
 
 export const pageSkillsRefreshed = 'allrice:d-entry:skills-refreshed';
 
+export const pageWorkbenchCommand = 'allrice:d-entry:workbench-command';
+export const pageWorkbenchState = 'allrice:d-entry:workbench-state';
+
+export type WorkbenchCommand =
+  | { action: 'settings' | 'automations' | 'conversation' | 'new-session' }
+  | { action: 'select-session'; threadId: string; requestId: string }
+  | { action: 'appearance'; preference: Appearance };
+
+export function readWorkbenchAppearance(
+  value: unknown,
+): Appearance | undefined {
+  if (value === 'light' || value === 'dark' || value === 'system') return value;
+}
+
 type ActiveSessionArchive = (
   sender: Window,
   scopeId: string,
@@ -52,6 +67,24 @@ type ActiveSessionArchive = (
 export type ActiveSessionArchiveHost = Window & {
   __ALLRICE_ARCHIVE_ACTIVE_SESSIONS__?: Map<string, ActiveSessionArchive>;
 };
+
+export function sendPageMessage(
+  peer: Window,
+  data: object,
+  transfer?: Transferable[],
+) {
+  const args = [data, location.origin];
+  const destination = peer.postMessage;
+  // Use a native peer method when present. A peer-owned wrapper can change
+  // sender attribution, so fall back to the local method for wrapped peers.
+  const method =
+    typeof destination === 'function' &&
+    Function.prototype.toString.call(destination) ===
+      'function postMessage() { [native code] }'
+      ? destination
+      : window.postMessage;
+  Reflect.apply(method, peer, transfer ? [...args, transfer] : args);
+}
 
 export function readPageMessage(
   event: MessageEvent,

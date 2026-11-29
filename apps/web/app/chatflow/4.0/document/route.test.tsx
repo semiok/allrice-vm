@@ -122,6 +122,7 @@ it('the Next product page preserves selection before the client opens its long-l
     },
   });
   expect(html).toContain('data-employee-selection=');
+  expect(html).toContain('正在打开对话');
   expect(html).not.toContain('<iframe');
   expect(html).toContain('workspaceId=');
   expect(html).not.toContain('native-owner');
@@ -330,12 +331,12 @@ it('requires the issued scope in the document address and leaves the two exact n
       },
     ],
   });
-  const doc = await GET(
-    request(query + '&scopeId=' + scopeId + '&threadId=' + threadId),
-  );
+  const documentQuery = query + '&scopeId=' + scopeId + '&threadId=' + threadId;
+  const doc = await GET(request(documentQuery));
   expect(doc.status).toBe(200);
   expect(doc.headers.get('location')).toBeNull();
   const html = await doc.text();
+  expect(html).toContain('<html lang="zh-CN">');
   expect(html).toContain(
     'data-public-startup-bundles="[&quot;' +
       assetRoot +
@@ -392,6 +393,7 @@ it('requires the issued scope in the document address and leaves the two exact n
     }),
     { ...selection, threadId },
     expect.any(AbortSignal),
+    { documentOnly: false },
   );
   expect((await call('api/file?path=%2Ftest')).status).toBe(403);
   expect((await call('api/session/uploadFileBinary', 'POST')).status).toBe(403);
@@ -426,9 +428,7 @@ it('requires the issued scope in the document address and leaves the two exact n
     startup: ['managed/employee-web-entry.js'],
     bundles: [{ reference: bundle, revision: 'r1', sha256: '2'.repeat(64) }],
   });
-  const withoutLocalSeal = await GET(
-    request(query + '&scopeId=' + scopeId + '&threadId=' + threadId),
-  );
+  const withoutLocalSeal = await GET(request(documentQuery));
   expect(withoutLocalSeal.status).toBe(200);
   expect(withoutLocalSeal.headers.get('cache-control')).toBe(
     'private, no-store',
@@ -437,6 +437,21 @@ it('requires the issued scope in the document address and leaves the two exact n
   expect(scopedHtml).not.toContain(oldRoot);
   expect(scopedHtml).not.toContain('rel="modulepreload"');
   expect(scopedHtml).toContain('id="allrice-employee-bootstrap"');
+
+  directory.mockClear();
+  const embedded = await GET(request(documentQuery + '&embed=1'));
+  expect(embedded.status).toBe(200);
+  expect(await embedded.text()).toContain(
+    '<html lang="zh-CN" data-allrice-embed-no-sidebar data-allrice-outer-sidebar>',
+  );
+  expect(directory).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({
+      actor: expect.objectContaining({ type: 'user' }),
+    }),
+    { ...selection, threadId },
+    expect.any(AbortSignal),
+    { documentOnly: true },
+  );
 });
 
 it(

@@ -1,0 +1,2 @@
+# Unified-diff context preserves upstream tabs and the approved patch digest.
+patches/dsh-custom/*.patch text eol=lf whitespace=-space-before-tab

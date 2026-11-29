@@ -1,4 +1,9 @@
-import { useState, useSyncExternalStore, type ComponentProps } from 'react';
+import {
+  useEffect,
+  useState,
+  useSyncExternalStore,
+  type ComponentProps,
+} from 'react';
 import { flushSync } from 'react-dom';
 import type { Context } from '@deepseek-ai/cordis';
 import type { SidebarOwnerProps } from '@deepseek-ai/dsh-client-ui-layout/client';
@@ -81,6 +86,21 @@ export function EmployeeSidebar({
     () => false,
   );
   const [creating, setCreating] = useState(false);
+  const [created, setCreated] = useState(false);
+  useEffect(() => {
+    if (!created) return;
+    const root = document.documentElement;
+    const close = () => {
+      if (window === window.parent || root.inert) {
+        setCreating(false);
+        setCreated(false);
+      }
+    };
+    const observer = new MutationObserver(close);
+    observer.observe(root, { attributes: true, attributeFilter: ['inert'] });
+    close();
+    return () => observer.disconnect();
+  }, [created]);
   const management = useEmployeeSidebarManagement(
     snapshot?.tree.workspace ?? null,
     port.management,
@@ -163,8 +183,8 @@ export function EmployeeSidebar({
           onClose={() => setCreating(false)}
           onCreated={(instance) => {
             closePanel();
-            setCreating(false);
             creation.onCreated(instance);
+            setCreated(true);
           }}
         />
       )}

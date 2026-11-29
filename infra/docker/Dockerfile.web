@@ -18,6 +18,8 @@ COPY packages/skill-import/package.json packages/skill-import/package.json
 COPY packages/storage/package.json packages/storage/package.json
 COPY packages/ui/package.json packages/ui/package.json
 COPY patches patches
+COPY scripts/verify-dsh-controlled-patches.mjs scripts/verify-dsh-controlled-patches.mjs
+COPY apps/worker/dsh/upstream.json apps/worker/dsh/upstream.json
 RUN pnpm install --frozen-lockfile
 COPY . .
 RUN pnpm --filter @allrice/web... build

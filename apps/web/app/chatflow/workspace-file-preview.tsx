@@ -11,6 +11,7 @@ import type {
   EmployeeAccentColor,
 } from '@allrice/contracts';
 import {
+  Button,
   IconPlusOutlineRegular,
   IconDownloadOutlineRegular,
   Tooltip,
@@ -27,6 +28,12 @@ import {
 } from '../../lib/chatflow/workbench-model';
 import { isToolResultFile } from '../../lib/chatflow/document-reader-model';
 import { DocumentToolbar } from './document-reader';
+import {
+  DocumentBackButton,
+  DocumentPreviewLoading,
+  DocumentToolbarButton,
+} from './document-preview-controls';
+import { ReferencePrepareStatus } from './reference-prepare-status';
 import reader from './document-reader.module.css';
 import styles from './workbench.module.css';
 import { WorkbenchFileToolbarActions } from './workbench-file-toolbar-actions';
@@ -165,13 +172,18 @@ export function WorkbenchDeliverablePreview(props: {
     ) : (
       <p className={detail.error} role="alert">
         预览加载失败{' '}
-        <button type="button" onClick={() => setAttempt((n) => n + 1)}>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          onClick={() => setAttempt((n) => n + 1)}
+        >
           重新加载
-        </button>
+        </Button>
       </p>
     );
   if (snapshot?.key !== key || snapshot.client !== data)
-    return <p role="status">正在加载文件预览…</p>;
+    return <DocumentPreviewLoading />;
   return (
     <div
       className={reader.reader}
@@ -504,22 +516,23 @@ export function WorkspaceFilePreview(props: {
             (props.metadataError ? '预览加载失败' : '') ||
             reference.notice}
           {props.metadataError && (
-            <button
+            <Button
               type="button"
-              className={detail.sourceLink}
+              size="sm"
+              variant="outline"
               onClick={props.onReloadMetadata}
             >
               重新加载
-            </button>
+            </Button>
           )}
         </p>
       )}
       {reference.pending && (
-        <p role="status">
-          正在准备“{reference.pending.reference.fileName}”…{' '}
-          <button type="button" onClick={reference.cancel}>
-            取消等待
-          </button>
+        <p>
+          <ReferencePrepareStatus
+            fileName={reference.pending.reference.fileName}
+            onCancel={reference.cancel}
+          />
         </p>
       )}
     </footer>
@@ -538,9 +551,14 @@ export function WorkspaceFilePreview(props: {
         >
           {props.deliverable ? '预览加载失败' : error}
           {props.deliverable && (
-            <button type="button" onClick={() => setAttempt((n) => n + 1)}>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => setAttempt((n) => n + 1)}
+            >
               重新加载
-            </button>
+            </Button>
           )}
         </p>
       ) : preview ? (
@@ -561,13 +579,18 @@ export function WorkspaceFilePreview(props: {
           {props.deliverable &&
             preview.kind === 'download_only' &&
             preview.retryable === true && (
-              <button type="button" onClick={() => setAttempt((n) => n + 1)}>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => setAttempt((n) => n + 1)}
+              >
                 重新加载
-              </button>
+              </Button>
             )}
         </>
       ) : (
-        <p role="status">正在加载文件预览…</p>
+        <DocumentPreviewLoading />
       )}
     </div>
   );
@@ -575,10 +598,8 @@ export function WorkspaceFilePreview(props: {
     <div
       className={`${reader.reader} ${props.deliverable ? detail.deliveryDetail : ''}`}
     >
-      {props.deliverable && (
-        <button type="button" className={detail.back} onClick={props.onBack}>
-          ‹ 交付成果
-        </button>
+      {props.deliverable && props.onBack && (
+        <DocumentBackButton label="交付成果" onClick={props.onBack} />
       )}
       <DocumentToolbar
         key={
@@ -618,15 +639,13 @@ export function WorkspaceFilePreview(props: {
           props.deliverable ? (
             <Tooltip label="引用到对话" side="bottom" portal>
               <span>
-                <button
-                  type="button"
-                  className={reader.iconButton}
+                <DocumentToolbarButton
                   aria-label="引用到对话"
                   disabled={quoteDisabled}
                   onClick={quote}
                 >
-                  <IconPlusOutlineRegular size={20} />
-                </button>
+                  <IconPlusOutlineRegular size={16} />
+                </DocumentToolbarButton>
               </span>
             </Tooltip>
           ) : props.fileActions ? (
@@ -645,9 +664,8 @@ export function WorkspaceFilePreview(props: {
           props.deliverable ? (
             <>
               <Tooltip label={favoriteLabel} side="bottom" portal>
-                <button
-                  type="button"
-                  className={`${reader.iconButton} ${detail.favoriteButton}`}
+                <DocumentToolbarButton
+                  className={detail.favoriteButton}
                   aria-label={favoriteLabel}
                   aria-pressed={props.deliverable.favorite}
                   disabled={favoriteDisabled}
@@ -656,21 +674,25 @@ export function WorkspaceFilePreview(props: {
                   <WorkbenchIcon
                     kind="star"
                     filled={props.deliverable.favorite}
+                    size={16}
+                    strokeWidth={1.5}
                   />
-                </button>
+                </DocumentToolbarButton>
               </Tooltip>
               {props.onPublish && (
                 <Tooltip label={publicationLabel} side="bottom" portal>
                   <span>
-                    <button
-                      type="button"
-                      className={reader.iconButton}
+                    <DocumentToolbarButton
                       aria-label={publicationLabel}
                       disabled={publishDisabled}
                       onClick={publish}
                     >
-                      <WorkbenchIcon kind="materials" />
-                    </button>
+                      <WorkbenchIcon
+                        kind="materials"
+                        size={16}
+                        strokeWidth={1.5}
+                      />
+                    </DocumentToolbarButton>
                   </span>
                 </Tooltip>
               )}

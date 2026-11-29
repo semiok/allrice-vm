@@ -990,7 +990,12 @@ suite('U1 Rice full persona from the real employee entry', () => {
           lineHeight: width < 700 ? '24px' : '22px',
           weight: '400',
         });
-        expect(layout.textarea).toEqual(layout.value);
+        // The tokenized textarea and native Input have separate desktop line heights.
+        expect(layout.textarea).toEqual({
+          size: width < 700 ? '16px' : '14px',
+          lineHeight: width < 700 ? '24px' : '22.4px',
+          weight: '400',
+        });
         expect(layout.textareaMinHeight).toBe('88px');
         expect(layout.colorLabel).toEqual({
           size: '12px',
@@ -1012,8 +1017,8 @@ suite('U1 Rice full persona from the real employee entry', () => {
         );
         expect(layout.button).toEqual({
           size: '14px',
-          lineHeight: '20px',
-          weight: '500',
+          lineHeight: '22px',
+          weight: '400',
           height: width < 700 ? 44 : 36,
           radius: '12px',
         });

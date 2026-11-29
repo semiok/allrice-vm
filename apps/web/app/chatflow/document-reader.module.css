@@ -67,6 +67,23 @@
 .controls > * {
   flex: none;
 }
+.back.back {
+  flex: none;
+  align-self: flex-start;
+  margin: 12px 12px 4px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--dsw-radius-sm);
+  color: var(--dsw-alias-label-secondary);
+  background: transparent;
+  font: var(--dsw-font-xxs-12, var(--ar-font-caption));
+}
+.back.back:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+.back.back:active:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-active);
+}
 .toolbar .download,
 .toolbar .iconButton {
   display: inline-flex;
@@ -89,21 +106,25 @@
 }
 .toolbar .download,
 .toolbar .iconButton,
-.controls [data-office-font-warning] button {
+.toolbar:not(.deliveryToolbar) .controls [data-office-font-warning] button {
   width: 32px;
   height: 32px;
   padding: 6px;
 }
-.controls svg {
+.deliveryToolbar.toolbar .download,
+.deliveryToolbar.toolbar .iconButton {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+}
+.deliveryToolbar.toolbar .iconButton:disabled {
+  opacity: 0.4;
+}
+.toolbar:not(.deliveryToolbar) .controls svg {
   width: 20px;
   height: 20px;
 }
-.controls svg.opticalIcon {
-  flex: none;
-  width: 22px;
-  height: 22px;
-}
-.controls svg > * {
+.toolbar:not(.deliveryToolbar) .controls svg > * {
   stroke-width: 1.75;
   vector-effect: non-scaling-stroke;
 }
@@ -113,10 +134,19 @@
   color: var(--dsw-alias-label-primary, #20242b);
   background: var(--dsw-alias-interactive-bg-hover, #edf0f4);
 }
+.deliveryToolbar .download:active,
+.deliveryToolbar.toolbar .iconButton:active:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-active);
+}
 .toolbar a:focus-visible,
 .toolbar button:focus-visible {
   outline: 2px solid var(--dsw-alias-brand-primary, #3970d9);
   outline-offset: 2px;
+}
+.previewLoading {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
 }
 .content {
   flex: 1;

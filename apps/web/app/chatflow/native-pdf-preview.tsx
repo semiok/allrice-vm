@@ -1,4 +1,5 @@
 'use client';
+import { Button } from '@deepseek-ai/dsh-client-ui-primitives';
 import * as React from 'react';
 import type { TabId } from '@deepseek-ai/dsh-client-ui-dockkit';
 import {
@@ -13,8 +14,9 @@ import {
 import { zh, type PdfLocaleKey } from './dsh-upstream/document/pdf/locales';
 import styles from './workbench.module.css';
 import reader from './document-reader.module.css';
+import detail from './workbench-files-panel.module.css';
 import { loadNativeDocumentModule } from './native-document-module';
-import { LoadingIndicator } from './dsh-upstream/document/LoadingIndicator';
+import { DocumentPreviewLoading } from './document-preview-controls';
 import { useNativePreviewGestures } from './native-preview-gestures';
 
 type NativePdfProps = {
@@ -96,9 +98,11 @@ export function NativePdfPreview({
   }, [lifetime]);
   const Body = module?.PdfBody;
   const body = error ? (
-    <div role="alert">
-      {error}
-      <button
+    <div className={detail.previewError} role="alert">
+      <span>{error}</span>
+      <Button
+        size="sm"
+        variant="outline"
         type="button"
         onClick={() => {
           setError('');
@@ -106,11 +110,11 @@ export function NativePdfPreview({
         }}
       >
         重新加载
-      </button>
+      </Button>
     </div>
   ) : Body ? (
     <Body
-      loading={<LoadingIndicator label={zh.loading} />}
+      loading={<DocumentPreviewLoading label={zh.loading} />}
       content={{ kind: 'bytes', data }}
       useTabInfo={() => ({
         tab: { id: 'tab1' as TabId, signal: lifetime.signal },
@@ -129,7 +133,7 @@ export function NativePdfPreview({
       }
     />
   ) : (
-    <p role="status">正在加载 PDF 预览…</p>
+    <DocumentPreviewLoading label="正在加载 PDF 预览…" />
   );
   if (!footer && (!Body || error)) return body;
   return footer ? (

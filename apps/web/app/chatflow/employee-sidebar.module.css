@@ -111,6 +111,7 @@
   cursor: pointer;
   font-family: inherit;
   font-size: 12px;
+  line-height: normal;
   min-height: 36px;
   transition:
     background-color 140ms ease,
@@ -130,6 +131,9 @@
   background: transparent;
   color: var(--dsw-alias-label-secondary);
   cursor: pointer;
+  display: inline-block;
+  height: auto;
+  line-height: normal;
 }
 .sessions {
   /* Keep native status/title spacing inside the same visible bounds as the
@@ -263,6 +267,7 @@
   background: transparent;
   color: var(--dsw-alias-label-secondary);
   cursor: pointer;
+  font: inherit;
 }
 .newChat:hover {
   background: var(--ar-surface-hover);

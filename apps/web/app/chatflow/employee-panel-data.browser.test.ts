@@ -83,9 +83,12 @@ suite(
   'MET-282 bound contract -> real materials and deliverables components',
   () => {
     let browser: Browser, server: Server, origin: string;
+    const evidenceName = process.env.ALLRICE_RUN_DSH_UI_DETAIL_EVIDENCE;
     const output = resolve(
       process.env.ALLRICE_PANEL_DATA_ARTIFACT_DIR ??
-        '.local/employee-panel-data-browser',
+        (evidenceName
+          ? join(process.env.HOME!, '..', 'evidence', evidenceName, 'details')
+          : '.local/employee-panel-data-browser'),
     );
     beforeAll(async () => {
       await mkdir(output, { recursive: true });
@@ -186,6 +189,187 @@ suite(
       server?.closeAllConnections();
       if (server) await new Promise<void>((done) => server.close(() => done()));
     });
+
+    it.each(environments)(
+      '$width/$theme: shares native detail controls and centers a held preview',
+      async ({ width, theme }) => {
+        const page = await browser.newPage({
+          viewport: { width, height: 900 },
+          deviceScaleFactor: 1,
+          reducedMotion: 'reduce',
+        });
+        const panel = root(page);
+        const toolbar = panel.locator('header[aria-label="文件操作"]');
+        const openFile = (name: string) =>
+          panel.getByRole('button', { name, exact: true }).click();
+        const capture = (name: string) =>
+          panel.screenshot({
+            path: join(output, `${width}-${theme}-${name}.png`),
+            animations: 'disabled',
+          });
+        const loading = panel.getByRole('status', {
+          name: '正在加载文件预览…',
+          exact: true,
+        });
+        const expectCenteredLoading = async () => {
+          await loading.waitFor();
+          const metrics = await loading.evaluate((node) => {
+            const rect = node.getBoundingClientRect();
+            const label = node.lastElementChild!.getBoundingClientRect();
+            const spinner = node.querySelector('svg')!.getBoundingClientRect();
+            const style = getComputedStyle(node);
+            return {
+              height: rect.height,
+              font: style.fontSize,
+              xOffset: Math.abs(
+                label.x + label.width / 2 - rect.x - rect.width / 2,
+              ),
+              yOffset: Math.abs(
+                (spinner.y + label.bottom) / 2 - rect.y - rect.height / 2,
+              ),
+              spinnerWidth: spinner.width,
+            };
+          });
+          expect(metrics.height).toBeGreaterThan(300);
+          expect(['13px', '14px']).toContain(metrics.font);
+          expect(metrics.xOffset).toBeLessThanOrEqual(0.5);
+          expect(metrics.yOffset).toBeLessThanOrEqual(0.5);
+          expect(metrics.spinnerWidth).toBe(28);
+        };
+        const back = (label: string) =>
+          panel.getByRole('button', { name: `‹ ${label}`, exact: true });
+        const backStyle = (label: string) =>
+          back(label).evaluate((button) => {
+            const style = getComputedStyle(button);
+            const icon = button.querySelector('svg')!;
+            return {
+              font: style.font,
+              margin: style.margin,
+              padding: style.padding,
+              gap: style.gap,
+              color: style.color,
+              background: style.backgroundColor,
+              border: style.borderWidth,
+              radius: style.borderRadius,
+              icon: icon.outerHTML,
+            };
+          });
+        const expectToolbar = async (names: string[]) => {
+          for (const name of names) {
+            const button = toolbar.getByRole('button', { name, exact: true });
+            await button.waitFor();
+            expect(
+              await button.evaluate((node) => {
+                const rect = node.getBoundingClientRect();
+                const svg = node.querySelector('svg')!.getBoundingClientRect();
+                return [
+                  rect.width,
+                  rect.height,
+                  getComputedStyle(node).borderRadius,
+                  svg.width,
+                  svg.height,
+                ];
+              }),
+            ).toEqual([28, 28, '8px', 16, 16]);
+            if (name === '收藏' || name === '添加为企业资料') {
+              expect(
+                await button
+                  .locator('svg path')
+                  .first()
+                  .evaluate((path) => {
+                    const style = getComputedStyle(path);
+                    return [style.strokeWidth, style.vectorEffect];
+                  }),
+              ).toEqual(['1.5px', 'none']);
+            }
+          }
+        };
+        try {
+          await page.goto(origin + '/?theme=' + theme);
+          await panel
+            .getByRole('button', { name: firstFile, exact: true })
+            .waitFor();
+          await page.evaluate(() =>
+            window.__panelDataFixture.holdPreview('listDeliverables'),
+          );
+          await openFile(firstFile);
+          await expectCenteredLoading();
+          await page.evaluate(() => {
+            window.__panelDataFixture.finishPreview();
+            window.__panelDataFixture.holdPreview('previewDeliverable');
+          });
+          await toolbar.waitFor();
+          await expectCenteredLoading();
+          await capture('detail-preview-loading');
+          await page.evaluate(() => window.__panelDataFixture.finishPreview());
+          await panel
+            .getByText('这是固定文件第一页。', { exact: false })
+            .waitFor();
+          await expectToolbar([
+            '引用到对话',
+            '下载',
+            '收藏',
+            '添加为企业资料',
+            '更多文件操作',
+          ]);
+          const filesBack = await backStyle('交付成果');
+          expect(filesBack).toMatchObject({
+            background: 'rgba(0, 0, 0, 0)',
+            border: '0px',
+            radius: '8px',
+          });
+          await capture('deliverables-detail');
+          await page.evaluate(() =>
+            window.__panelDataFixture.setLegacyPanel(true),
+          );
+          await expect.poll(() => backStyle('交付成果')).toEqual(filesBack);
+          await page.evaluate(() =>
+            window.__panelDataFixture.setLegacyPanel(false),
+          );
+          await toolbar.getByRole('button', { name: '更多文件操作' }).click();
+          await page.getByRole('menuitem', { name: '查看源文本' }).waitFor();
+          await page.keyboard.press('Escape');
+          await page
+            .getByRole('menuitem', { name: '查看源文本' })
+            .waitFor({ state: 'hidden' });
+          await back('交付成果').click();
+          await panel.getByRole('searchbox', { name: '查找文件' }).waitFor();
+
+          await control(page, 'list', 'materials');
+          await panel
+            .getByRole('button', { name: firstFile, exact: true })
+            .waitFor();
+          await page.evaluate(() =>
+            window.__panelDataFixture.holdPreview('previewMaterial'),
+          );
+          await openFile(firstFile);
+          await expectCenteredLoading();
+          await page.evaluate(() => window.__panelDataFixture.finishPreview());
+          await panel
+            .getByText('这是固定文件第一页。', { exact: false })
+            .waitFor();
+          await expectToolbar([
+            '引用到对话',
+            '下载',
+            '复制链接',
+            '编辑资料',
+            '撤销资料',
+          ]);
+          expect(await backStyle('企业资料')).toEqual(filesBack);
+          await capture('materials-detail');
+          await page.evaluate(() =>
+            window.__panelDataFixture.setLegacyPanel(true),
+          );
+          await expect.poll(() => backStyle('企业资料')).toEqual(filesBack);
+          await back('企业资料').click();
+          await panel
+            .getByRole('searchbox', { name: '查找资料（文件名、用途、正文）' })
+            .waitFor();
+        } finally {
+          await page.close();
+        }
+      },
+    );
 
     it.each([
       { status: 403 },
@@ -643,6 +827,308 @@ suite(
       }
     });
 
+    it.each(environments)(
+      '$width/$theme: prepares file references inline without moving the list',
+      async ({ width, theme }) => {
+        const page = await browser.newPage({
+          viewport: { width, height: 900 },
+          deviceScaleFactor: 1,
+          reducedMotion: 'reduce',
+        });
+        const panel = root(page);
+        const rows = panel.locator('[data-native-file-row]');
+        const row = rows.filter({ hasText: firstFile }).first();
+        const cancel = panel.getByRole('button', {
+          name: '取消等待',
+          exact: true,
+        });
+        const screenshot = (state: string) =>
+          panel.screenshot({
+            path: join(output, `${width}-${theme}-reference-${state}.png`),
+            animations: 'disabled',
+          });
+        const layout = () =>
+          rows.evaluateAll((entries) => {
+            const box = (element: Element) =>
+              element.getBoundingClientRect().toJSON();
+            const list = entries[0]!.parentElement!;
+            return {
+              list: box(list),
+              scrollHeight: list.scrollHeight,
+              scrollTop: list.scrollTop,
+              rows: entries.map((entry) => ({
+                box: box(entry),
+                actions: [
+                  ...entry.querySelectorAll(
+                    '[data-file-row-actions] button:not([aria-label="取消等待"])',
+                  ),
+                ].map(box),
+              })),
+            };
+          });
+        try {
+          await page.goto(origin + '/?theme=' + theme);
+          await row.waitFor();
+          let usedCount = 0;
+          for (const kind of ['files', 'materials'] as const) {
+            await control(page, 'list', kind);
+            await panel
+              .getByRole('searchbox', {
+                name:
+                  kind === 'files'
+                    ? '查找文件'
+                    : '查找资料（文件名、用途、正文）',
+              })
+              .waitFor();
+            await expect.poll(() => rows.count()).toBeGreaterThan(1);
+            await row.waitFor();
+            await page.evaluate(() =>
+              window.__panelDataFixture.holdReferencePreparation(),
+            );
+            const baseline = await layout();
+            const quote = row.getByRole('button', { name: /^引用到对话/ });
+            await screenshot(kind + '-before');
+            await quote.click();
+            const status = row.getByRole('status', {
+              name: `正在准备“${firstFile}”…`,
+            });
+            await status.waitFor();
+            await cancel.waitFor();
+            expect(await cancel.textContent()).toBe('取消');
+            expect(await quote.isDisabled()).toBe(true);
+            expect(await layout()).toEqual(baseline);
+            expect(
+              await cancel.evaluate((button) => ({
+                height: button.getBoundingClientRect().height,
+                radius: getComputedStyle(button).borderTopLeftRadius,
+              })),
+            ).toEqual({ height: 28, radius: '8px' });
+            await screenshot(kind + '-pending');
+
+            const search = panel.getByRole('searchbox');
+            await search.fill('fixture-no-matching-reference');
+            await row.waitFor({ state: 'hidden' });
+            expect(await cancel.count()).toBe(0);
+            await search.clear();
+            await cancel.waitFor();
+            await cancel.focus();
+            await page.keyboard.press('Enter');
+            await cancel.waitFor({ state: 'detached' });
+            expect(await quote.isEnabled()).toBe(true);
+            await expect
+              .poll(() =>
+                quote.evaluate((node) => node === document.activeElement),
+              )
+              .toBe(true);
+            expect(await layout()).toEqual(baseline);
+            expect(
+              (await evidence(page)).calls
+                .filter(
+                  (call) =>
+                    call.method ===
+                    (kind === 'files' ? 'captureReference' : 'selectMaterial'),
+                )
+                .at(-1)?.aborted,
+            ).toBe(true);
+            expect((await evidence(page)).used).toHaveLength(usedCount);
+
+            await quote.click();
+            await status.waitFor();
+            await cancel.focus();
+            expect(await layout()).toEqual(baseline);
+            await page.evaluate(() =>
+              window.__panelDataFixture.finishReferencePreparation(),
+            );
+            await cancel.waitFor({ state: 'detached' });
+            await expect
+              .poll(() =>
+                quote.evaluate((node) => node === document.activeElement),
+              )
+              .toBe(true);
+            expect(await layout()).toEqual(baseline);
+            expect((await evidence(page)).used).toHaveLength(++usedCount);
+            await screenshot(kind + '-complete');
+          }
+
+          await control(page, 'list', 'materials');
+          await page
+            .context()
+            .grantPermissions(['clipboard-read', 'clipboard-write']);
+          await page.evaluate(() => {
+            window.__panelDataFixture.setReferenceExcerpt(
+              '销售正文与统计口径对齐，确认每季项目和经营数据。'.repeat(5),
+            );
+            window.__panelDataFixture.holdReferencePreparation();
+          });
+          const search = panel.getByRole('searchbox');
+          await search.fill('销售正文');
+          await row.locator('mark').first().waitFor();
+          if (width === 390) {
+            await row.evaluate((node) => {
+              node.parentElement!.scrollTop = 16;
+            });
+          }
+          const searchIdle = await layout();
+          if (width === 390) expect(searchIdle.scrollTop).toBe(16);
+          const excerptWidth = () =>
+            row
+              .locator('mark')
+              .first()
+              .evaluate(
+                (node) =>
+                  node.parentElement!.parentElement!.getBoundingClientRect()
+                    .width,
+              );
+          const idleExcerptWidth = await excerptWidth();
+          const quoteSearchResult = row.getByRole('button', {
+            name: '引用到对话',
+            exact: true,
+          });
+          await quoteSearchResult.click();
+          await cancel.waitFor();
+          expect(await layout()).toEqual(searchIdle);
+          expect(await excerptWidth()).toBe(idleExcerptWidth);
+          await screenshot('materials-search-pending');
+
+          await row
+            .getByRole('button', { name: '资料选项 ' + firstFile })
+            .click();
+          await page
+            .getByRole('menuitem', { name: '复制链接', exact: true })
+            .click();
+          await expect
+            .poll(
+              async () =>
+                await page.evaluate(() => navigator.clipboard.readText()),
+            )
+            .toContain('reference');
+          expect(await cancel.isVisible()).toBe(true);
+          expect(await quoteSearchResult.isDisabled()).toBe(true);
+          await cancel.evaluate((button) =>
+            button.focus({ preventScroll: true }),
+          );
+          await page.keyboard.press('Enter');
+          expect(await cancel.count()).toBe(0);
+          expect(await quoteSearchResult.isEnabled()).toBe(true);
+          await expect
+            .poll(() =>
+              quoteSearchResult.evaluate(
+                (node) => node === document.activeElement,
+              ),
+            )
+            .toBe(true);
+          expect(await layout()).toEqual(searchIdle);
+          expect(await excerptWidth()).toBe(idleExcerptWidth);
+          expect(
+            (await evidence(page)).calls
+              .filter(({ method }) => method === 'selectMaterial')
+              .at(-1)?.aborted,
+          ).toBe(true);
+          expect((await evidence(page)).used).toHaveLength(usedCount);
+
+          await quoteSearchResult.click();
+          await cancel.waitFor();
+          expect(await layout()).toEqual(searchIdle);
+          await page.evaluate(() =>
+            window.__panelDataFixture.finishReferencePreparation(),
+          );
+          await cancel.waitFor({ state: 'detached' });
+          expect(await layout()).toEqual(searchIdle);
+          expect(await excerptWidth()).toBe(idleExcerptWidth);
+          expect((await evidence(page)).used).toHaveLength(++usedCount);
+          await screenshot('materials-search-complete');
+
+          await page.evaluate(() =>
+            window.__panelDataFixture.holdReferencePreparation(),
+          );
+          await quoteSearchResult.click();
+          await cancel.waitFor();
+          await cancel.evaluate((button) =>
+            button.focus({ preventScroll: true }),
+          );
+          await page.evaluate(() =>
+            window.__panelDataFixture.setReferenceReadOnly(true),
+          );
+          await cancel.waitFor({ state: 'detached' });
+          expect(await quoteSearchResult.isDisabled()).toBe(true);
+          const more = row.getByRole('button', {
+            name: '资料选项 ' + firstFile,
+          });
+          await expect
+            .poll(() =>
+              more.evaluate((node) => node === document.activeElement),
+            )
+            .toBe(true);
+          await expect
+            .poll(
+              async () =>
+                (await evidence(page)).calls
+                  .filter(({ method }) => method === 'selectMaterial')
+                  .at(-1)?.aborted,
+            )
+            .toBe(true);
+          expect((await evidence(page)).used).toHaveLength(usedCount);
+          await page.evaluate(() =>
+            window.__panelDataFixture.setReferenceReadOnly(false),
+          );
+
+          await page.evaluate(() =>
+            window.__panelDataFixture.holdReferencePreparation(),
+          );
+          await search.clear();
+          await row
+            .getByRole('button', { name: firstFile, exact: true })
+            .click();
+          const materialToolbar = panel.locator(
+            'header[aria-label="文件操作"]',
+          );
+          await materialToolbar
+            .getByRole('button', { name: '引用到对话', exact: true })
+            .click();
+          await materialToolbar
+            .getByRole('status', { name: `正在准备“${firstFile}”…` })
+            .waitFor();
+          await screenshot('materials-preview-pending');
+          await materialToolbar
+            .getByRole('button', { name: '取消等待', exact: true })
+            .click();
+          await cancel.waitFor({ state: 'detached' });
+          expect(
+            await materialToolbar
+              .getByRole('button', { name: '引用到对话', exact: true })
+              .isEnabled(),
+          ).toBe(true);
+          expect((await evidence(page)).used).toHaveLength(usedCount);
+
+          await page.evaluate(() =>
+            window.__panelDataFixture.holdReferencePreparation(),
+          );
+          await control(page, 'list', 'files');
+          await row
+            .getByRole('button', { name: firstFile, exact: true })
+            .click();
+          await panel
+            .getByRole('button', { name: '引用到对话', exact: true })
+            .first()
+            .click();
+          await cancel.waitFor();
+          expect(await cancel.textContent()).toBe('取消等待');
+          expect(
+            await cancel.evaluate(
+              (button) => getComputedStyle(button).borderTopLeftRadius,
+            ),
+          ).toBe('8px');
+          await screenshot('preview-pending');
+          await cancel.click();
+          await cancel.waitFor({ state: 'detached' });
+          expect((await evidence(page)).used).toHaveLength(usedCount);
+        } finally {
+          await page.close();
+        }
+      },
+      30_000,
+    );
+
     for (const env of environments)
       it(`${env.width}/${env.theme}: search, cross-employee favorites, exact quote, preview, download, fixed copy, upload and failure states`, async () => {
         const context = await browser.newContext({
@@ -847,6 +1333,38 @@ suite(
             .waitFor();
           await checkSearch('materials');
           await root(page)
+            .getByRole('button', { name: '上传', exact: true })
+            .click();
+          const upload = page.getByRole('dialog', { name: '上传企业资料' });
+          await upload.getByRole('radio', { name: '指定部门' }).check();
+          await upload.getByRole('checkbox', { name: '销售部' }).check();
+          await screenshot('upload-dialog');
+          await upload
+            .getByRole('button', { name: '取消', exact: true })
+            .click();
+          await upload.waitFor({ state: 'hidden' });
+          await root(page)
+            .getByRole('button', { name: '资料选项 客户周报模板.docx' })
+            .click();
+          await page.getByRole('menuitem', { name: '删除资料' }).click();
+          const removal = page.getByRole('dialog', {
+            name: '删除这份企业资料？',
+          });
+          const downloadButton = removal.getByRole('button', {
+            name: '先下载',
+          });
+          await downloadButton.waitFor();
+          expect(
+            await downloadButton.evaluate(
+              (button) => getComputedStyle(button).backgroundColor,
+            ),
+          ).toBe('rgba(0, 0, 0, 0)');
+          await screenshot('remove-material-dialog');
+          await removal
+            .getByRole('button', { name: '取消', exact: true })
+            .click();
+          await removal.waitFor({ state: 'hidden' });
+          await root(page)
             .getByRole('searchbox', { name: '查找资料（文件名、用途、正文）' })
             .fill('销售');
           await root(page).locator('mark').first().waitFor();
@@ -889,7 +1407,16 @@ suite(
                   )
                   .waitFor();
               else {
-                await root(page).getByRole('alert').waitFor();
+                const alert = root(page).getByRole('alert');
+                await alert.waitFor();
+                if (state === 'error') {
+                  const retry = alert.getByRole('button', { name: '重新加载' });
+                  expect(
+                    await retry.evaluate(
+                      (button) => button.getBoundingClientRect().height,
+                    ),
+                  ).toBe(28);
+                }
                 expect(
                   await root(page)
                     .getByText(firstFile, { exact: true })
