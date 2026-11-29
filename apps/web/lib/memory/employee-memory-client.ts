@@ -298,8 +298,8 @@ export function employeeMemoryClient(
         '?workspaceId=' +
         encodeURIComponent(target.workspaceId)
       : '/api/v1/memories';
-    const settle = options.beginWrite?.();
-    let confirmed = false;
+    const settle = options.beginWrite?.('memory:' + operation.key);
+    let confirmed: boolean | 'recorded' = false;
     operation.inFlight += 1;
     try {
       const response = await fetch(url, {
@@ -312,7 +312,7 @@ export function employeeMemoryClient(
       if (action === 'delete') {
         if (response.status !== 204) throw new MemoryClientError(memoryUnknown);
         if (writes.get(slot) === operation) writes.delete(slot);
-        confirmed = true;
+        confirmed = 'recorded';
         return null;
       }
       if (response.status !== (action === 'create' ? 201 : 200))
@@ -337,7 +337,7 @@ export function employeeMemoryClient(
       )
         throw new MemoryClientError(memoryUnknown);
       if (writes.get(slot) === operation) writes.delete(slot);
-      confirmed = true;
+      confirmed = 'recorded';
       return result;
     } catch (error) {
       if (error instanceof MemoryClientError && error.definitive) {

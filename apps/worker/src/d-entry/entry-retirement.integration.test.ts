@@ -14,6 +14,7 @@ import {
 } from '@allrice/person-vm';
 import * as NativeTransport from '../native-web/transport.js';
 import { setupNativeWebFixture } from '../native-web/owner.native.fixture.js';
+import { DEntryScheduleJoinUnknown } from './native-owner.js';
 import {
   closePage,
   closes,
@@ -154,6 +155,84 @@ suite('Worker page disconnect with PostgreSQL admission', () => {
           .toBe(true);
       }
       expect(await read()).toEqual([]);
+    },
+    25_000,
+  );
+
+  it.each(['matched', 'missing'] as const)(
+    'does not release a disconnected schedule write before join: %s',
+    async (outcome) => {
+      const f = await fixture();
+      const { db, boundary } = await entryBoundary(f.binding);
+      f.data.admission = {
+        boundary,
+        participant: boundary.participant('entry'),
+      };
+      const entered = deferred();
+      const reply = deferred();
+      const finished = deferred();
+      const id = randomUUID();
+      f.setFixtureSchedules(
+        async () => [
+          {
+            id: f.identity.employeeInstanceId,
+            workspaceId: f.identity.workspaceId,
+            name: 'fixture',
+          },
+        ],
+        async (_employee, method) => {
+          expect(method).toBe('schedule/delete');
+          entered.resolve();
+          await reply.promise;
+          if (outcome === 'missing')
+            throw new DEntryScheduleJoinUnknown(
+              Error('fixture lost native reply'),
+            );
+          return { ok: true, value: { id, deleted: true } };
+        },
+      );
+      const finish = boundary.finish.bind(boundary);
+      vi.spyOn(boundary, 'finish').mockImplementation(async (permit) => {
+        try {
+          await finish(permit);
+        } finally {
+          finished.resolve();
+        }
+      });
+      const life = await open(f);
+      const read =
+        () => db`select permit_id, disposition from person_vm_admission_permits
+        where person_id=${f.binding.personId}`;
+      const before = await read();
+      expect(before).toEqual([
+        { permit_id: expect.any(String), disposition: 'active' },
+      ]);
+      const request = f.invoke(life.scopeId, undefined, {
+        selection: f.selection,
+        rpcId: randomUUID(),
+        endpoint: 'schedule/delete',
+        payload: { args: { request: { id, sessionId: 'root' } } },
+      });
+      try {
+        await Promise.race([
+          entered.promise,
+          request.then(() => {
+            throw Error('Schedule write did not reach the native owner');
+          }),
+        ]);
+        const disconnected = once(life.peer, 'close');
+        life.peer.terminate();
+        await disconnected;
+        await expect.poll(() => life.revoked.aborted).toBe(true);
+        expect(await read()).toEqual(before);
+        expect(boundary.finish).not.toHaveBeenCalled();
+      } finally {
+        reply.resolve();
+      }
+      await request;
+      await finished.promise;
+      expect(await read()).toEqual(outcome === 'matched' ? [] : before);
+      if (outcome === 'missing') await f.checkUnknownControlClose();
     },
     25_000,
   );

@@ -15,6 +15,12 @@ type Intent =
   | { action: 'save'; pair: MemoryPair; row: MemoryRow | null }
   | { action: 'confirm' | 'remove'; row: MemoryRow };
 type Listener = (source: object) => void | Promise<void>;
+export type EmployeeMemoryDraft = {
+  row: MemoryRow | null;
+  summary: string;
+  details: string;
+};
+export type EmployeeMemoryDraftSlot = { current: EmployeeMemoryDraft | null };
 export type EmployeeMemoryPageWrites = {
   mutate(
     intent: Intent,
@@ -22,6 +28,8 @@ export type EmployeeMemoryPageWrites = {
     source: object,
   ): Promise<unknown>;
   subscribe(listener: Listener): () => void;
+  readDraft?(): EmployeeMemoryDraft | null;
+  writeDraft?(draft: EmployeeMemoryDraft | null): void;
 };
 type PageState = {
   scopeId: string;
@@ -70,6 +78,7 @@ export function createEmployeeMemoryPageWrites() {
     employee: Employee,
     visible = () => true,
     frame?: () => Window | null,
+    draft?: EmployeeMemoryDraftSlot,
   ) => {
     const actor = JSON.stringify([employee.organizationId, employee.personId]);
     if (principal !== actor || owner !== host) {
@@ -110,9 +119,15 @@ export function createEmployeeMemoryPageWrites() {
       host.__ALLRICE_EMPLOYEE_MEMORY_WRITES__ === read &&
       bindings.get(scopeId) === binding;
     const bridge: EmployeeMemoryPageWrites = {
+      ...(draft && {
+        readDraft: () => (isCurrent() ? draft.current : null),
+        writeDraft(next: EmployeeMemoryDraft | null) {
+          if (isCurrent() && visible()) draft.current = next;
+        },
+      }),
       async mutate(intent, assertTab, source) {
         const client = employeeMemoryClient(target, state.writes, {
-          beginWrite: () => beginEmployeePageWrite(frame?.()?.document),
+          beginWrite: (key) => beginEmployeePageWrite(frame?.()?.document, key),
           assertCurrent() {
             if (!isCurrent() || !visible())
               throw new DOMException('Employee page is closed', 'AbortError');

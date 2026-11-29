@@ -1504,7 +1504,7 @@ suite(
       process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1' ||
         process.env.ALLRICE_RUN_NEXT_UPLOAD_INTEGRATION !== '1',
     )(
-      'publishes a browser upload above 10 MiB through production Next and rejects a file above 50 MiB',
+      'publishes a 50 MiB browser upload through production Next and rejects one byte more',
       { timeout: 60_000 },
       async () => {
         const p = await person();
@@ -1580,7 +1580,7 @@ suite(
                 },
               },
             );
-          const size = 12 * 1024 * 1024;
+          const size = REFERENCE_UPLOAD_MAX_BYTES;
           const saved = await publish(size);
           expect(saved).toMatchObject({
             status: 200,

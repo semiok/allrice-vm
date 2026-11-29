@@ -4,6 +4,7 @@ import {
   beginEmployeePageWrite,
   installPageWriteFence,
   queuePageNavigation,
+  recordEmployeePageWrite,
   sealIdlePageWrites,
 } from './page-write-safety';
 
@@ -35,6 +36,20 @@ it('keeps an ambiguous outcome fenced after a later unrelated success', () => {
   writes.begin()(true);
   expect(sealIdlePageWrites(app, 'owned')).toBe(false);
   expect(sealIdlePageWrites({} as HTMLElement, 'owned')).toBe(false);
+});
+
+it('unfences an exact recorded write after all its in-flight attempts join', () => {
+  const { app, doc, writes } = fixture();
+  const lost = writes.begin('same');
+  lost(false);
+  writes.begin('same')(true);
+  writes.begin('other')('recorded');
+  expect(sealIdlePageWrites(app, 'owned')).toBe(false);
+  const retry = writes.begin('same');
+  recordEmployeePageWrite(doc, 'same');
+  expect(sealIdlePageWrites(app, 'owned')).toBe(false);
+  retry(false);
+  expect(sealIdlePageWrites(app, 'owned')).toBe(true);
 });
 
 it('keeps a posted selection pending until the parent receives that exact intent', () => {

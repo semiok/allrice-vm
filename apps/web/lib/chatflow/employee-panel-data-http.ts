@@ -81,7 +81,14 @@ export interface EmployeePanelsHttpOptions {
   expectedViewerId?: string;
   lifetimeSignal?: AbortSignal;
   beginWrite?: BeginPageWrite;
+  recordWrite?: (key: string) => void;
 }
+const panelWriteKey = (
+  employeeId: string,
+  workspaceId: string,
+  operation: string,
+  requestId: string,
+) => JSON.stringify(['panels', employeeId, workspaceId, operation, requestId]);
 const workspace = z.object({ workspaceId: UuidSchema }).strict();
 const material = workspace.extend({ revisionId: UuidSchema });
 const file = workspace.extend({ objectId: UuidSchema });
@@ -135,8 +142,17 @@ export function createEmployeePanelsHttpClient(
           key,
           typeof value === 'object' ? JSON.stringify(value) : String(value),
         );
-    const settle = config.method && options.beginWrite?.();
-    let confirmed = false;
+    const key =
+      config.operation &&
+      config.requestId &&
+      panelWriteKey(
+        selection.employeeInstanceId,
+        input.workspaceId,
+        config.operation,
+        config.requestId,
+      );
+    const settle = config.method && options.beginWrite?.(key);
+    let confirmed: boolean | 'recorded' = false;
     try {
       const response = await fetcher(`${root}${path}?${query}`, {
         method: config.method ?? 'GET',
@@ -174,8 +190,8 @@ export function createEmployeePanelsHttpClient(
       const result: unknown = config.blob
         ? await response.blob()
         : await response.json();
-      if (settle)
-        confirmed = config.writeReceipt?.safeParse(result).success === true;
+      if (settle && config.writeReceipt?.safeParse(result).success)
+        confirmed = 'recorded';
       active.throwIfAborted();
       return result;
     } catch (error) {
@@ -526,6 +542,21 @@ export async function readEmployeePanelsWriteReceipt(
     result.requestId !== value.requestId
   )
     throw Error('文件请求对账不匹配。');
+  if (
+    result.status === 'recorded' &&
+    result.result &&
+    (value.operation !== 'publish-upload' ||
+      result.ready === true ||
+      result.archived === true)
+  )
+    options.recordWrite?.(
+      panelWriteKey(
+        selection.employeeInstanceId,
+        value.workspaceId,
+        value.operation,
+        value.requestId,
+      ),
+    );
   return result;
 }
 
@@ -535,7 +566,10 @@ export function createEmployeePanelsHttpResolver<T>(
     snapshot: T,
   ) => { selection: DEntrySelectionInput; viewerId: string } | null,
   lifetimeSignal: AbortSignal,
-  options: Pick<EmployeePanelsHttpOptions, 'fetch' | 'beginWrite'> = {},
+  options: Pick<
+    EmployeePanelsHttpOptions,
+    'fetch' | 'beginWrite' | 'recordWrite'
+  > = {},
 ) {
   return (nativeSessionId: string, snapshot: T) => {
     lifetimeSignal.throwIfAborted();

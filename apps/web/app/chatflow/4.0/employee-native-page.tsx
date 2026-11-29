@@ -58,7 +58,10 @@ import {
   acknowledgePageNavigation,
   sealIdlePageWrites,
 } from '../../../lib/d-entry/page-write-safety';
-import { createEmployeeMemoryPageWrites } from '../../../lib/memory/employee-memory-page-writes';
+import {
+  createEmployeeMemoryPageWrites,
+  type EmployeeMemoryDraftSlot,
+} from '../../../lib/memory/employee-memory-page-writes';
 import styles from './employee-native-page.module.css';
 import {
   EmployeeNativeFrameShell,
@@ -343,6 +346,7 @@ function EmployeeNativePane({
     let carrier: ReturnType<typeof openNativePageCarrier> | undefined;
     let scopeId: string | undefined;
     let unbindMemoryWrites: (() => void) | undefined;
+    let memoryDraft: EmployeeMemoryDraftSlot | undefined;
     let resourceScopeId: string | undefined;
     let navigating = false;
     let navigationClosed = false;
@@ -1468,12 +1472,16 @@ function EmployeeNativePane({
         );
         unregisterArchive = () => bindings.delete(issued.scopeId);
       }
+      // A replacement for the same verified login/binding receives the old
+      // pane's draft. An ordinary mount starts with a fresh slot.
+      if (!recovering) memoryDraft = { current: null };
       unbindMemoryWrites = bindMemoryWrites(
         window,
         issued.scopeId,
         identity,
         () => !recovering && (owner?.visible() ?? true),
         () => frame.current?.contentWindow ?? null,
+        memoryDraft,
       );
       mounted = true;
       return '/chatflow/4.0/document?' + params;
@@ -1661,6 +1669,7 @@ function EmployeeNativePane({
         setHeldSource(undefined);
         setReconnectStatus(undefined);
         if (outcome !== 'ready') {
+          if (memoryDraft) memoryDraft.current = null;
           setSource(undefined);
           setStatus(outcome);
           setSettled(true);
@@ -2004,16 +2013,12 @@ function EmployeeNativePane({
           }}
         />
       ))}
-      {reconnectStatus && (
+      {reconnectStatus === 'failed' && (
         <div className={styles.reconnecting} role="status">
-          {reconnectStatus === 'trying'
-            ? '连接已断开，正在自动重连…'
-            : '连接暂未恢复'}
-          {reconnectStatus === 'failed' && (
-            <button type="button" onClick={() => retryReconnect.current?.()}>
-              重试连接
-            </button>
-          )}
+          连接暂未恢复
+          <button type="button" onClick={() => retryReconnect.current?.()}>
+            重试连接
+          </button>
         </div>
       )}
       {entryStatus}

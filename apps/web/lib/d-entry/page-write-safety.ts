@@ -1,14 +1,19 @@
 // The parent and same-origin child can check and fence writes synchronously.
 // An asynchronous message could report idle after a new write was sent.
 const reconnectFence = Symbol.for('allrice:d-entry:reconnect-fence');
-export type BeginPageWrite = () => ((confirmed: boolean) => void) | undefined;
+type WriteOutcome = boolean | 'recorded';
+export type BeginPageWrite = (
+  key?: string,
+) => ((outcome: WriteOutcome) => void) | undefined;
 
 export function installPageWriteFence(
   container: HTMLElement,
   isCurrent: (resourceScopeId: string) => boolean,
 ) {
-  let pending = 0;
-  let unknown = false;
+  const writes = new Map<
+    string | symbol,
+    { pending: number; unknown: boolean; recorded: boolean }
+  >();
   let sealed = false;
   const navigation = new Set<string>();
   function assertWritable() {
@@ -16,13 +21,31 @@ export function installPageWriteFence(
       throw new DOMException('Native page disconnected', 'AbortError');
   }
   const fence = {
-    begin() {
+    begin(key: string | symbol = Symbol()) {
       assertWritable();
-      pending++;
-      return (confirmed: boolean) => {
-        pending--;
-        if (!confirmed) unknown = true;
+      const state = writes.get(key) ?? {
+        pending: 0,
+        unknown: false,
+        recorded: false,
       };
+      writes.set(key, state);
+      state.pending++;
+      let finished = false;
+      return (outcome: WriteOutcome) => {
+        if (finished) return;
+        finished = true;
+        state.pending--;
+        state.unknown ||= outcome === false;
+        state.recorded ||= outcome === 'recorded';
+        if (!state.pending && (state.recorded || !state.unknown))
+          writes.delete(key);
+      };
+    },
+    recorded(key: string) {
+      const state = writes.get(key);
+      if (!state) return;
+      state.recorded = true;
+      if (!state.pending) writes.delete(key);
     },
     queueNavigation() {
       assertWritable();
@@ -36,8 +59,7 @@ export function installPageWriteFence(
     seal(resourceScopeId: string) {
       if (
         sealed ||
-        pending ||
-        unknown ||
+        writes.size ||
         navigation.size ||
         !isCurrent(resourceScopeId)
       )
@@ -55,6 +77,7 @@ function readFence(container: HTMLElement | null | undefined) {
   return Reflect.get(container, reconnectFence) as
     | {
         begin: BeginPageWrite;
+        recorded(key: string): void;
         queueNavigation(): string;
         acknowledgeNavigation(id: string): void;
         seal(resourceScopeId: string): boolean;
@@ -62,8 +85,15 @@ function readFence(container: HTMLElement | null | undefined) {
     | undefined;
 }
 
-export function beginEmployeePageWrite(doc: Document | null | undefined) {
-  return readFence(doc?.getElementById('app'))?.begin();
+export function beginEmployeePageWrite(
+  doc: Document | null | undefined,
+  key?: string,
+) {
+  return readFence(doc?.getElementById('app'))?.begin(key);
+}
+
+export function recordEmployeePageWrite(doc: Document, key: string) {
+  readFence(doc.getElementById('app'))?.recorded(key);
 }
 
 export function sealIdlePageWrites(

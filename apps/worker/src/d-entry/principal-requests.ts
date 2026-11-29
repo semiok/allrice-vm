@@ -39,6 +39,7 @@ import { ownDEntryCatalog } from './native-data.js';
 import {
   currentDEntryNativeOwner,
   DEntryNativeUnavailable,
+  DEntryScheduleJoinUnknown,
   resolveDEntryNativeResource,
   sameDEntryVmBinding,
   type ResolvedDEntryNativeOwner,
@@ -574,6 +575,17 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
           let principal: DEntryPrincipalActivity | undefined;
           let scope: DEntryPrincipalControlScope | undefined;
           let closing: Promise<void> | undefined;
+          let scheduleJoinFailure: DEntryScheduleJoinUnknown | undefined;
+          const readSchedule = createDEntryScheduleReader(
+            deps,
+            {
+              ...auth,
+              binding: current.view.receipt.binding,
+              assertCurrent,
+            },
+            deps.scheduleDirectory,
+            deps.findRoot,
+          );
           const lost = () => invalidate(admitted.reason);
           const principalLost = () => invalidate(scope?.revoked.reason);
           function fence(reason?: unknown) {
@@ -609,6 +621,7 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
                 .flatMap((result) =>
                   result.status === 'rejected' ? [result.reason] : [],
                 );
+              if (scheduleJoinFailure) failures.push(scheduleJoinFailure);
               if (failures.length)
                 throw new AggregateError(failures, 'PRINCIPAL_JOIN_UNKNOWN');
             });
@@ -1024,16 +1037,15 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
                   },
                   authorize,
                   invalidate,
-                  schedule: createDEntryScheduleReader(
-                    deps,
-                    {
-                      ...auth,
-                      binding: current.view.receipt.binding,
-                      assertCurrent,
-                    },
-                    deps.scheduleDirectory,
-                    deps.findRoot,
-                  ),
+                  schedule(endpoint, args, active) {
+                    return readSchedule(endpoint, args, active).catch(
+                      (error: unknown) => {
+                        if (error instanceof DEntryScheduleJoinUnknown)
+                          scheduleJoinFailure = error;
+                        throw error;
+                      },
+                    );
+                  },
                   use(signal, operation) {
                     const active = AbortSignal.any([signal, lifetime]);
                     active.throwIfAborted();

@@ -54,6 +54,8 @@ const readOnlyMethods = new Set([
   'dynamicCordisRunner/inventory',
   'session/list',
   'session/modelCatalog',
+  'session/attachment',
+  'session/page',
   'session/projections',
   'commands/list',
   'skills/list',
@@ -61,7 +63,7 @@ const readOnlyMethods = new Set([
   'permissionPresets/catalog',
   'schedule/list',
   'schedule/catalog',
-  'schedule/deliveryHistory',
+  'schedule/history',
 ]);
 const settledReply = z.object({
   type: z.literal('server-response'),

@@ -90,7 +90,10 @@ import {
 
 import type { DEntryFixedProfileSource } from '../d-entry/released-profile.js';
 import { nativeWebSkillSource } from './skill-source.js';
-import { DEntryNativeRootRejected } from '../d-entry/native-owner.js';
+import {
+  DEntryNativeRootRejected,
+  DEntryScheduleJoinUnknown,
+} from '../d-entry/native-owner.js';
 
 export class NativeRootJoinUnknown extends Error {
   constructor(cause: unknown) {
@@ -1464,6 +1467,8 @@ export async function openNativeWebOwner(input: {
       ) {
         const method = SCHEDULE_REMOTE.methods[endpoint];
         const parsed = method.input({ strict: true }).create().parse(args);
+        const write =
+          endpoint === 'schedule/update' || endpoint === 'schedule/delete';
         const current = AbortSignal.any([
           caller,
           AbortSignal.timeout(input.launch.auth.timeoutMs),
@@ -1472,9 +1477,13 @@ export async function openNativeWebOwner(input: {
           const result = await readUnaryReply(
             endpoint,
             parsed,
-            active,
+            // An already-dispatched write owns its reply even when the page leaves.
+            write ? AbortSignal.timeout(input.cleanupTimeoutMs) : active,
             nativePageRpcByteLimit,
-          );
+          ).catch((error: unknown) => {
+            if (write) throw new DEntryScheduleJoinUnknown(error);
+            throw error;
+          });
           return result.ok
             ? {
                 ok: true as const,

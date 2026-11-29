@@ -230,6 +230,7 @@ it
     const wallet = scenario.startsWith('wallet-');
     const skillsRefresh = scenario === 'skills-refresh';
     const memoryRefresh = scenario === 'memory-refresh';
+    const memoryDraftReconnect = scenario === 'reconnect-background';
     const automationsReturn = scenario === 'automations-return';
     const parkedLoginChange = scenario === 'cross-retain-reconnect-login';
     const crossRetain = scenario === 'cross-retain' || parkedLoginChange;
@@ -1170,7 +1171,10 @@ it
       };
       try {
         const scopeId = url.searchParams.get('scopeId');
-        if (memoryRefresh && url.pathname === '/api/v1/memories/manage') {
+        if (
+          (memoryRefresh || memoryDraftReconnect) &&
+          url.pathname === '/api/v1/memories/manage'
+        ) {
           expect(url.searchParams.get('workspaceId')).toBe(
             f.identity.workspaceId,
           );
@@ -2526,6 +2530,18 @@ it
         expect({ documentLoads, socketCount }).toEqual(before);
         expect(await editor.isEditable()).toBe(true);
         expect(await sidebar.textContent()).toContain('第一条已存在对话');
+        await workbench
+          .getByLabel('工作台入口')
+          .getByRole('button', { name: '记忆', exact: true })
+          .click();
+        await workbench
+          .getByRole('region', { name: '个人记忆' })
+          .getByRole('button', { name: /新增/ })
+          .click();
+        await workbench
+          .getByRole('dialog', { name: /新增记忆/ })
+          .getByLabel(/一句话/)
+          .fill('掉线前尚未保存的记忆');
       }
       let logoutRequests = 0;
       if (scenario === 'reconnect-pending-logout') {
@@ -2599,10 +2615,8 @@ it
         await context.close();
         return;
       }
-      const banner = page.getByText('连接已断开，正在自动重连…', {
-        exact: true,
-      });
-      await banner.waitFor({ timeout: 15_000 }).catch(async (cause) => {
+      const held = page.locator('iframe[inert]:visible');
+      await held.waitFor({ timeout: 15_000 }).catch(async (cause) => {
         throw Error(
           JSON.stringify({
             errors,
@@ -2616,7 +2630,10 @@ it
       expect(
         await page.getByText('无法确认旧连接已关闭。', { exact: true }).count(),
       ).toBe(0);
-      expect(await page.locator('iframe[inert]:visible').count()).toBe(1);
+      expect(await held.count()).toBe(1);
+      expect(
+        await page.getByText('连接暂未恢复', { exact: true }).count(),
+      ).toBe(0);
       expect(await app.getAttribute('data-scope-id')).toBe(oldScope);
       if (scenario === 'reconnect-background')
         expect(await sidebar.textContent()).toContain('第一条已存在对话');
@@ -2657,7 +2674,7 @@ it
         scenario === 'reconnect-foreground-probe' ||
         scenario === 'reconnect-exhausted'
       ) {
-        await banner.waitFor({ state: 'detached' }).catch(diagnostic);
+        await held.waitFor({ state: 'detached' }).catch(diagnostic);
         await editor.fill('重连后可编辑', { timeout: 15_000 });
         await workbench
           .getByText(reconnectedEmployee, { exact: true })
@@ -2676,6 +2693,18 @@ it
           documentLoads: before.documentLoads + replacements,
           socketCount: before.socketCount + replacements,
         });
+        if (memoryDraftReconnect) {
+          await workbench
+            .getByLabel('工作台入口')
+            .getByRole('button', { name: '记忆', exact: true })
+            .click();
+          const draft = workbench
+            .getByRole('dialog', { name: /新增记忆/ })
+            .getByLabel(/一句话/);
+          await expect
+            .poll(() => draft.inputValue())
+            .toBe('掉线前尚未保存的记忆');
+        }
         holdPromptReply.resolve();
         expect(
           unary.filter((method) => method === 'session/prompt'),

@@ -208,6 +208,7 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
     >
       <EmployeeMemorySidebar
         targetKey={`${props.scopeId}/${props.workspaceId}/${props.instanceId}/${accessRevision}`}
+        drafts={props.pageWrites}
         active={props.active}
         employeeName={props.employeeName ?? 'AI 员工'}
         rows={page ? [...page.pending, ...page.active] : []}

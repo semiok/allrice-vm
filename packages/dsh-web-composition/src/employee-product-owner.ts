@@ -16,6 +16,7 @@ import { createEmployeePanelsHttpClient } from '../../../apps/web/lib/chatflow/e
 import {
   beginEmployeePageWrite,
   queuePageNavigation,
+  recordEmployeePageWrite,
 } from '../../../apps/web/lib/d-entry/page-write-safety';
 import {
   pageDirectoryChanged,
@@ -1166,7 +1167,10 @@ export function installEmployeeProductOwner(ctx: Context) {
           subscribe: (_id, listener) => panels.subscribe(listener),
         },
         panelSelection,
-        { beginWrite: () => beginEmployeePageWrite(document) },
+        {
+          beginWrite: (key) => beginEmployeePageWrite(document, key),
+          recordWrite: (key) => recordEmployeePageWrite(document, key),
+        },
       );
       refreshUnread();
       void memory?.refresh(undefined, { joinInitial: true });
