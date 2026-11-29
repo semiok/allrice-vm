@@ -37,6 +37,13 @@ declare global {
       evidence: () => SettingsEvidence;
       markStage: (name: string) => void;
       diagnostics: () => unknown;
+      selectLegacyLocale: (preference: string) => Promise<boolean>;
+      localeEvidence: () => {
+        preference?: string;
+        active: string;
+        catalog: string[];
+        thinking: string;
+      };
       closeAccount: () => void;
       setTheme: (theme: 'light' | 'dark') => void;
       toggleSidebar: () => void;
@@ -147,6 +154,7 @@ suite(
         deviceScaleFactor: 1,
         reducedMotion: 'reduce',
         timezoneId: 'UTC',
+        locale: 'en-US',
       });
       await context.addInitScript(() => {
         Date.now = () => Date.parse('2026-11-21T12:00:00.000Z');
@@ -291,6 +299,66 @@ suite(
         );
       },
       ownerEvidence: evidence,
+    });
+
+    it.each(['en', 'en-x-allrice', 'zh'])(
+      'restores AllRice Chinese when the native settings deliver the former %s preference',
+      async (preference) => {
+        expect(await page.evaluate(() => navigator.language)).toBe('en-US');
+        expect(
+          await page.evaluate(
+            (legacy) =>
+              window.__allriceSettingsIntegration!.selectLegacyLocale(legacy),
+            preference,
+          ),
+        ).toBe(true);
+        await page.waitForFunction(() => {
+          const locale = window.__allriceSettingsIntegration!.localeEvidence();
+          return (
+            locale.preference === 'zh-x-allrice' &&
+            locale.active === 'zh-x-allrice' &&
+            document.documentElement.lang === 'zh-x-allrice'
+          );
+        });
+        const locale = await page.evaluate(() =>
+          window.__allriceSettingsIntegration!.localeEvidence(),
+        );
+        expect(locale.catalog).not.toContain('en-x-allrice');
+        expect(locale.thinking).toBe('思考中');
+      },
+    );
+
+    it('starts General settings with native Appearance and no language row or leading divider', async () => {
+      await openSettings();
+      await nativePanel()
+        .getByRole('button', { name: '通用设置', exact: true })
+        .click();
+      const general = nativePanel().locator(
+        '[data-slot="settings.general.item"]',
+      );
+      const appearance = general.getByText('外观', { exact: true });
+      await appearance.waitFor();
+      for (const mode of ['浅色', '深色', '跟随系统'])
+        await general
+          .getByRole('button', { name: mode, exact: true })
+          .waitFor();
+      expect(await general.getByText('语言', { exact: true }).count()).toBe(0);
+      expect(
+        await general.getByText('当前版本', { exact: false }).count(),
+      ).toBe(0);
+      expect(
+        await general.evaluate((slot) => {
+          const firstRow = slot.firstElementChild;
+          return {
+            title: firstRow?.firstElementChild?.textContent,
+            borderTop: firstRow && getComputedStyle(firstRow).borderTopWidth,
+          };
+        }),
+      ).toEqual({ title: '外观', borderTop: '0px' });
+      await page.screenshot({
+        path: join(artifacts, 'general-settings-allrice-zh.png'),
+        animations: 'disabled',
+      });
     });
 
     it('clicks the only AllRice trigger in the real native shell and feeds native open state back', async () => {
