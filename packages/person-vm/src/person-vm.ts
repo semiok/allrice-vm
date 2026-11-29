@@ -2823,28 +2823,34 @@ export class PersonVmService
     const binding = bindingOf(row);
     if (row.holds.length) throw new PersonVmError('VM_ACTIVE');
     await this.admissionHost?.recoverJoinedPermits(binding.personId, signal);
-    await lease.assertAdmissionOpen(true);
+    const admission = this.admissionShared;
     if (
-      !this.admissionShared ||
+      !admission ||
       (!row.egressReceipt && !recoveredRosterStop) ||
       this.options.hasUnconfirmedEgress?.(binding)
     )
       throw new PersonVmError('CLEANUP_INCOMPLETE');
-    // The exclusive physical lease makes the running binding unavailable
-    // for new admission. An unresolved participant remains a blocker.
-    await this.admissionShared.transaction(
-      row.personId,
-      signal,
-      async (tx) => {
-        checkAdmissionBinding(tx, binding);
-        for (const participant of ['entry', 'gateway'] as const) {
-          const counts = await this.admissionShared!.counts(tx, participant);
-          if (counts.active || counts.queued || counts.deferred)
-            throw new PersonVmError('VM_ACTIVE');
-        }
-      },
-      true,
-    );
+    // The physical lease excludes fresh admissions. Keep the usual
+    // count gate, with one recovery path for an independently fenced,
+    // already stopped predecessor during an explicit Worker drain.
+    const recoverPredecessor = previousWorker && this.workerDrain;
+    const assertNoPermits = async () => {
+      await lease.assertAdmissionOpen(true);
+      await admission.transaction(
+        row.personId,
+        signal,
+        async (tx) => {
+          checkAdmissionBinding(tx, binding);
+          for (const participant of ['entry', 'gateway'] as const) {
+            const counts = await admission.counts(tx, participant);
+            if (counts.active || counts.queued || counts.deferred)
+              throw new PersonVmError('VM_ACTIVE');
+          }
+        },
+        true,
+      );
+    };
+    if (!recoverPredecessor) await assertNoPermits();
     signal.throwIfAborted();
     const stop = async () => {
       await assertAuthority?.(signal);
@@ -2870,6 +2876,17 @@ export class PersonVmService
         !(dispatchUpgradeStop && state === 'running')
       )
         throw new PersonVmError('ACTIVITY_UNKNOWN');
+      if (recoverPredecessor) {
+        if (state === 'stopped' || state === 'absent') {
+          await assertAuthority?.(signal);
+          await this.admissionHost?.recoverPreviousStoppedEntries(
+            lease,
+            binding,
+            signal,
+          );
+        }
+        await assertNoPermits();
+      }
       const assertCurrent = async (active: AbortSignal) => {
         await lease.guard();
         await assertAuthority?.(active);

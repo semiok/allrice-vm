@@ -521,6 +521,124 @@ suite(
       ).resolves.toHaveLength(0);
     });
 
+    it.each([
+      'stopped',
+      'running',
+      'unfenced',
+      'wrong epoch',
+      'local activity',
+      'gateway',
+    ] as const)(
+      'upgrade reconciles only fenced, stopped and exact predecessor entry rows: %s',
+      async (mode) => {
+        const h = await setup();
+        const store = new PostgresPersonVmStore(h.physical.open);
+        let fenced = false;
+        const vm = new PersonVmService({
+          ...h.options,
+          store,
+          disk: {
+            ...h.options.disk,
+            async verifyAttachedMount({ vmId }) {
+              return h.mounts.has(vmId) ? '/synthetic/' + vmId : null;
+            },
+          },
+          native: {
+            ...h.native,
+            async readAttachedStatus(binding, _mount, active) {
+              expect(fenced).toBe(true);
+              expect(binding).toEqual(h.binding);
+              return h.native.status(binding, active);
+            },
+          },
+          ownsEgressReceipt: () => false,
+          async withPreviousGatewayFenced(binding, _ports, active, stop) {
+            expect(binding).toEqual(h.binding);
+            active.throwIfAborted();
+            if (mode === 'unfenced') throw new PersonVmError('LEASE_CONFLICT');
+            fenced = true;
+            return stop();
+          },
+        });
+        const next = vm.createAdmissionHost({ openSql: h.physical.open });
+        const { personId, vmId, organizationId, instanceId, leaseEpoch } =
+          h.binding;
+        if (mode === 'local activity') {
+          const item = await next.admit(
+            h.rc,
+            h.binding,
+            {
+              participant: 'entry',
+              operationId: randomUUID(),
+            },
+            signal(),
+          );
+          handles.push([next, item]);
+          await expect(
+            next.activate(
+              item,
+              async () => {
+                throw new Error('current owner cannot confirm its join');
+              },
+              signal(),
+            ),
+          ).rejects.toThrow('cannot confirm its join');
+          await expect(next.finish(item)).rejects.toMatchObject({
+            code: 'CLEANUP_INCOMPLETE',
+          });
+        } else {
+          // The predecessor format has no process witness. Only the exact
+          // stopped instance plus the independent old Worker fence can qualify it.
+          await db`insert into person_vm_admission_permits
+            (permit_id,person_id,vm_id,organization_id,instance_id,lease_epoch,
+            participant,operation_id,owner_ref,disposition)
+            values (${randomUUID()},${personId},${vmId},${organizationId},${instanceId},
+               ${mode === 'wrong epoch' ? leaseEpoch - 1 : leaseEpoch},
+               ${mode === 'gateway' ? 'gateway' : 'entry'},${randomUUID()},${randomUUID()},'active')`;
+        }
+        const originals = await counts(personId);
+        const nextState = mode === 'running' ? 'running' : 'stopped';
+        h.states.set(vmId, nextState);
+        const restore = vm.fenceWorkerStartup();
+        try {
+          const drain = vm.stopRunningForUpgrade(
+            h.binding,
+            randomUUID(),
+            signal(),
+            async (active) => active.throwIfAborted(),
+            async () => {
+              throw new Error('must not adopt the old running Host');
+            },
+          );
+          if (mode !== 'stopped') {
+            await expect(drain).rejects.toMatchObject({
+              code:
+                mode === 'unfenced'
+                  ? 'LEASE_CONFLICT'
+                  : mode === 'running'
+                    ? 'ACTIVITY_UNKNOWN'
+                    : 'VM_ACTIVE',
+            });
+            expect(await counts(personId)).toEqual(originals);
+            expect(h.mounts.has(vmId)).toBe(true);
+            expect(h.states.get(vmId)).toBe(nextState);
+            return;
+          }
+          await drain;
+          expect(await counts(personId)).toEqual([]);
+          expect(await store.read(personId)).toMatchObject({
+            phase: 'stopped',
+            diskRetained: true,
+            leaseEpoch,
+          });
+          expect(h.mounts.has(vmId)).toBe(false);
+          expect(h.disks.has(vmId)).toBe(true);
+        } finally {
+          restore();
+        }
+      },
+    );
+
     it('restarts an orphan only for the current foreground open and keeps the original disk', async () => {
       const h = await setup();
       const store = new PostgresPersonVmStore(h.physical.open);

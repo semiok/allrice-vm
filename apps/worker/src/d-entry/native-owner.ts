@@ -70,10 +70,10 @@ export type ResolvedDEntryNativeOwner = Readonly<{
   revoked: AbortSignal;
   controlReady(): boolean;
   assertCurrent(context: RequestContext, signal: AbortSignal): Promise<void>;
-  /** The optional witness reports a settled check that never dispatched. */
+  /** The witness reports no dispatch or a fully received native read reply. */
   readSessions(
     signal: AbortSignal,
-    notDispatched?: () => void,
+    readSettled?: () => void,
   ): Promise<RemoteResult<SessionListValue>>;
   /** Actual same-Host issuer. Acquisition does not start I/O; run opens the
    * fixed generated control scope. No browser-provided principal or grants. */

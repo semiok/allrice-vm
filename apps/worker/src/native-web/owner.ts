@@ -494,11 +494,11 @@ export async function openNativeWebOwner(input: {
   function readCurrentSessions(
     requestSignal: AbortSignal,
     assertCurrent: (signal: AbortSignal) => Promise<void>,
-    notDispatched?: () => void,
+    readSettled?: () => void,
   ) {
     const current = AbortSignal.any([signal, requestSignal]);
     if (current.aborted) {
-      notDispatched?.();
+      readSettled?.();
       return Promise.reject(current.reason);
     }
     // Register before entering either asynchronous guard, including reentrant close.
@@ -509,10 +509,11 @@ export async function openNativeWebOwner(input: {
           await assertCurrent(current);
           current.throwIfAborted();
         } catch (error) {
-          notDispatched?.();
+          readSettled?.();
           throw error;
         }
         const result = await root.remote.session.list({}, current);
+        readSettled?.();
         await assertCurrent(current);
         current.throwIfAborted();
         return result;
@@ -1088,12 +1089,12 @@ export async function openNativeWebOwner(input: {
       readSessionsFor(
         context: RequestContext,
         requestSignal: AbortSignal,
-        notDispatched?: () => void,
+        readSettled?: () => void,
       ) {
         return readCurrentSessions(
           requestSignal,
           (current) => input.vm.assertCurrentBinding(context, binding, current),
-          notDispatched,
+          readSettled,
         );
       },
       nativeActivityRevision: () => activityRevision,

@@ -48,7 +48,7 @@ export type PublishedNativeCatalog = Readonly<{
     readSessionsFor(
       context: RequestContext,
       signal: AbortSignal,
-      notDispatched?: () => void,
+      readSettled?: () => void,
     ): ReturnType<ResolvedDEntryNativeOwner['readSessions']>;
   }>;
 }>;
@@ -219,20 +219,20 @@ export function createDEntryNativeCatalogPort(input: {
                 owner.owner.acquirePrincipal(issue, active, who),
             });
           },
-          readSessions(reading: AbortSignal, notDispatched?: () => void) {
+          readSessions(reading: AbortSignal, readSettled?: () => void) {
             return own(async () => {
               const who = context;
               const active = AbortSignal.any([reading, revoked]);
               try {
                 await current(who, active);
               } catch (error) {
-                notDispatched?.();
+                readSettled?.();
                 throw error;
               }
               const result = await owner.owner.readSessionsFor(
                 who,
                 active,
-                notDispatched,
+                readSettled,
               );
               await current(who, active);
               return result;

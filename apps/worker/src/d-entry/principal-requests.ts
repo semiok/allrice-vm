@@ -536,7 +536,7 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
       await runDEntryAdmittedActivity(
         {
           ports: data.admission,
-          signal: current.signal,
+          signal: AbortSignal.any([current.signal, stop]),
           mapSettledFailure: pageAuthorityFailure,
           onRetired() {
             admissionSettled = true;
@@ -619,6 +619,11 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
             }
           }
           function stopPage() {
+            if (!ended.signal.aborted)
+              console.info('[d-entry.page-retirement]', {
+                scopeId,
+                operationId,
+              });
             fence(stop.reason);
           }
           admitted.addEventListener('abort', lost, { once: true });
