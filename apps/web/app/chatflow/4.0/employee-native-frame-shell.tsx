@@ -364,6 +364,12 @@ export function EmployeeNativeFrameShell({
           (currentFrame.phase !== 'ready' && currentFrame.phase !== 'opening')
         )
           return;
+        if (currentFrame.phase === 'opening') {
+          // The leaf owns its failed-open status and close proof. Keep the
+          // requested target mounted so its original retry can finish safely.
+          void confirmLogin().catch(() => {});
+          return;
+        }
         const recoverVisible =
           !preserveSlot &&
           current.current.visible === id &&
@@ -460,7 +466,9 @@ export function EmployeeNativeFrameShell({
       if (
         element?.nodeType === 1 &&
         element !== doc.body &&
-        !element.closest('[data-row-key^="workspace:"]')
+        !element.closest(
+          '[data-row-key^="workspace:"], [role="dialog"], [role="menu"]',
+        )
       )
         rememberedFocus.current.set(visible, element);
     };

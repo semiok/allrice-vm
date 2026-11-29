@@ -85,7 +85,7 @@ export function useSessionArchive({
     scope: string;
     sessionId: string;
     title: string;
-    returnFocus?: HTMLElement;
+    returnFocus?: () => void;
   } | null>(null);
   const [copied, setCopied] = useState(false);
   const [loadError, setLoadError] = useState<{
@@ -646,7 +646,16 @@ export function useSessionArchive({
                 scope,
                 sessionId: session.id,
                 title: session.title,
-                returnFocus: trigger ?? row ?? undefined,
+                returnFocus: () => {
+                  if (!row?.isConnected) return;
+                  const newer = row.ownerDocument.activeElement?.closest(
+                    '[aria-modal="true"]',
+                  );
+                  if (newer && !newer.contains(row)) return;
+                  // The trailing menu is hidden until its row has hover or focus.
+                  row.focus({ preventScroll: true });
+                  trigger?.focus({ preventScroll: true });
+                },
               });
             }}
           >

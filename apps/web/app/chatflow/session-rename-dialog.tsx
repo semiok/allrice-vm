@@ -15,7 +15,7 @@ export function SessionRenameDialog({
   title: string;
   busy: boolean;
   error: string;
-  returnFocus?: HTMLElement;
+  returnFocus?: () => void;
   onClose: () => void;
   onSubmit: (title: string) => Promise<void>;
 }) {
@@ -28,11 +28,7 @@ export function SessionRenameDialog({
     // The row menu's dismissal may restore focus during the same commit.
     input.current?.focus({ preventScroll: true });
     return () => {
-      if (returnFocus)
-        queueMicrotask(() => {
-          if (returnFocus.isConnected)
-            returnFocus.focus({ preventScroll: true });
-        });
+      if (returnFocus) queueMicrotask(returnFocus);
     };
   }, [returnFocus]);
 

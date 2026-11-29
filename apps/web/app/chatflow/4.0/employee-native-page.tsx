@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Button, StateDot } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
@@ -330,6 +330,8 @@ function EmployeeNativePane({
     let retired = false;
     let mounted = false;
     let documentStarted = false;
+    let mountObserver: MutationObserver | undefined;
+    let needsBrandHero = false;
     let discardingPendingDocument = false;
     let remoteRevoked = false;
     let activeArchive: ActiveArchive | undefined;
@@ -481,6 +483,7 @@ function EmployeeNativePane({
       if (switching?.restored && restoredQuery !== undefined)
         nextQuery.current = restoredQuery;
       navigating = true;
+      mountObserver?.disconnect();
       resumable = retainTicket;
       window.clearTimeout(timer);
       setStatus(status);
@@ -1006,6 +1009,67 @@ function EmployeeNativePane({
       );
       return true;
     }
+    function verifyMountedEditor() {
+      if (mountObserver) return;
+      const node = frame.current;
+      const document = node?.contentDocument;
+      if (!document) return;
+      const verify = () => {
+        if (
+          lifetime.signal.aborted ||
+          navigating ||
+          detached ||
+          remoteRevoked ||
+          frame.current !== node ||
+          node.contentDocument !== document
+        ) {
+          mountObserver?.disconnect();
+          return;
+        }
+        const editor = document.querySelector<HTMLElement>(
+          '[data-composer-input]:is([contenteditable="true"],input:not(:disabled):not([readonly]),textarea:not(:disabled):not([readonly]))',
+        );
+        if (
+          !editor ||
+          editor.closest('[hidden], [aria-disabled="true"]') ||
+          !document.getElementById('chat-sidebar') ||
+          (needsBrandHero &&
+            !document.querySelector('[data-allrice-hero-brand]'))
+        )
+          return;
+        mountObserver?.disconnect();
+        window.clearTimeout(timer);
+        setStatus('ready');
+        if (
+          selectedQuery &&
+          location.pathname === '/chatflow/4.0' &&
+          nextQuery.current === displayedQuery.current
+        ) {
+          nextQuery.current = displayedQuery.current = selectedQuery;
+          if (owner) {
+            const app = document.getElementById('app');
+            owner.activate(selectedQuery, app?.dataset.loginSessionId);
+          } else commitRoute(selectedQuery, false);
+        }
+      };
+      // The issued page message proves native boot completed. React can still
+      // be hydrating its composer and the managed sidebar in the same document.
+      mountObserver = new MutationObserver(verify);
+      mountObserver.observe(document, {
+        childList: true,
+        subtree: true,
+        attributeFilter: [
+          'contenteditable',
+          'disabled',
+          'readonly',
+          'hidden',
+          'aria-disabled',
+          'data-composer-input',
+          'data-allrice-hero-brand',
+        ],
+      });
+      verify();
+    }
     const receive = (event: MessageEvent) => {
       const data = readPageMessage(
         event,
@@ -1113,21 +1177,8 @@ function EmployeeNativePane({
         prepare &&
         !navigating &&
         !remoteRevoked
-      ) {
-        window.clearTimeout(timer);
-        setStatus('ready');
-        if (
-          selectedQuery &&
-          location.pathname === '/chatflow/4.0' &&
-          nextQuery.current === displayedQuery.current
-        ) {
-          nextQuery.current = displayedQuery.current = selectedQuery;
-          if (owner) {
-            const app = frame.current?.contentDocument?.getElementById('app');
-            owner.activate(selectedQuery, app?.dataset.loginSessionId);
-          } else commitRoute(selectedQuery, false);
-        }
-      }
+      )
+        verifyMountedEditor();
       if (
         data.type === pageCompletion &&
         (data.state === 'closed' || data.state === 'unknown')
@@ -1490,6 +1541,7 @@ function EmployeeNativePane({
       scopeId = resourceScopeId = issued.scopeId;
       lifetime.signal.throwIfAborted();
       if (navigating) return;
+      needsBrandHero = prepare && !entry.selection.threadId;
       selectedEmployee = selection;
       frameSelection.current = selection;
       params.set('scopeId', issued.scopeId);
@@ -1542,6 +1594,7 @@ function EmployeeNativePane({
       restore,
       async retire() {
         navigating = true;
+        mountObserver?.disconnect();
         unbindMemoryWrites?.();
         window.clearTimeout(timer);
         window.clearTimeout(switchTimer);
@@ -1561,6 +1614,7 @@ function EmployeeNativePane({
     });
     return () => {
       unregister?.();
+      mountObserver?.disconnect();
       window.clearTimeout(timer);
       window.clearTimeout(closingNotice);
       window.clearTimeout(closingConfirmation);
@@ -1669,6 +1723,15 @@ export function EntryStatus({
   stop?(): void;
   retry(): void;
 }) {
+  const surface = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const node = surface.current;
+    const dialog = node
+      ?.closest('[data-employee-transition]')
+      ?.closest('[role="dialog"]');
+    if (node && dialog && !dialog.contains(node.ownerDocument.activeElement))
+      node.focus({ preventScroll: true });
+  }, [status]);
   const [title, description] = messages[status];
   const starting = [
     'warming',
@@ -1694,7 +1757,7 @@ export function EntryStatus({
       'unknown',
     ].includes(status);
   return (
-    <div className={styles.status}>
+    <div className={styles.status} ref={surface} tabIndex={-1}>
       <section>
         <div role={attention ? 'alert' : 'status'} aria-atomic="true">
           {starting && <StateDot state="ongoing" size={28} />}

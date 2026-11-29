@@ -133,11 +133,12 @@ suite('4.0 archive while viewing a session', () => {
                   const management = useEmployeeSidebarManagement(snapshot?.tree.workspace ?? null, port.management);
                   if (!snapshot || !management) return null;
                   return <>
-                    <EmployeeSidebarView {...snapshot.tree} archive={management.archive} collapsed={false}/>
+                    <div id="chat-sidebar"><EmployeeSidebarView {...snapshot.tree} archive={management.archive} collapsed={false}/></div>
+                    <span data-allrice-hero-brand />
                     <button onClick={management.openArchive}>查看归档</button>
                     {management.overlays}
                     {management.archive.error && <p role="alert">{management.archive.error}</p>}
-                    <label>消息<input /></label>
+                    <label>消息<input data-composer-input /></label>
                   </>;
                 }
                 installEmployeeProductOwner({ effect() {}, inject() {}, provide(name, port) {
