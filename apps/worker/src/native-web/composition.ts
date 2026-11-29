@@ -31,6 +31,7 @@ import {
 } from '@allrice/contracts';
 import { createPersonVmDshCommandMemoryPatch } from '@allrice/vm-memory/guest-plan';
 import { readNativeScheduleObservations } from '../native-schedule-observation.js';
+import { notifyScheduleChange } from '../d-entry/schedule-changes.js';
 import {
   nativeWebLaunchOnGuest,
   prepareNativeWebLaunch,
@@ -366,6 +367,9 @@ export function createAssignedNativeWebStartup(input: {
       group.binding,
       async (id) => {
         if (!group.ready || signal.aborted) return;
+        // The committed directory change can remove even an employee whose
+        // native owner was never started. Lists recheck their own authority.
+        notifyScheduleChange(group.binding, id ?? '');
         await update(group, async () => {
           for (const [employeeId, owner] of group.owners) {
             if (id !== null && id !== employeeId) continue;

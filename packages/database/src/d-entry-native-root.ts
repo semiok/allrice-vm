@@ -396,7 +396,7 @@ async function findPageRoot(
   nativeSessionId: string,
 ) {
   const [row] =
-    await sql`select id,d_entry_native_root from allrice_chat_sessions
+    await sql`select id,title,d_entry_native_root from allrice_chat_sessions
     where organization_id=${identity.organizationId} and workspace_id=${identity.workspaceId}
       and owner_id=${identity.personId} and visibility='private'
       and coalesce(employee_instance_id,employee_assignment_id)=${identity.employeeInstanceId}
@@ -404,8 +404,10 @@ async function findPageRoot(
       and d_entry_native_root#>>'{host,binding,vmId}'=${vmId}
       and d_entry_native_root->>'nativeSessionId'=${nativeSessionId}`;
   return (
-    row &&
-    projectPin(row.d_entry_native_root, { ...identity, threadId: row.id })
+    row && {
+      ...projectPin(row.d_entry_native_root, { ...identity, threadId: row.id }),
+      sessionTitle: typeof row.title === 'string' ? row.title : undefined,
+    }
   );
 }
 
@@ -415,7 +417,12 @@ export async function getDEntryPageNativeRoot(
   identity: DEntryIdentity,
   vmId: string,
   nativeSessionId: string,
-) {
+): Promise<
+  | (Awaited<ReturnType<typeof getDEntryNativeRootPin>> & {
+      sessionTitle?: string;
+    })
+  | undefined
+> {
   const current = await requireDEntryNativeIdentity(context, {
     workspaceId: identity.workspaceId,
     employeeInstanceId: identity.employeeInstanceId,
@@ -429,11 +436,14 @@ export async function getDEntryPageNativeRoot(
     nativeSessionId,
   );
   if (!registered) return;
-  return getDEntryNativeRootPin(context, {
+  const currentPin = await getDEntryNativeRootPin(context, {
     workspaceId: identity.workspaceId,
     employeeInstanceId: identity.employeeInstanceId,
     threadId: registered.identity.threadId,
   });
+  if (currentPin.rootOriginDigest !== registered.rootOriginDigest)
+    return deny();
+  return { ...currentPin, sessionTitle: registered.sessionTitle };
 }
 
 /** Store a confirmed native create/fork reply against the same existing owner

@@ -16,6 +16,8 @@ import { PersonVmError } from '@allrice/person-vm';
 export const nativeIndexByteLimit = 1024 * 1024;
 // rc.2 includes retained projection previews in both session reads.
 const nativeActivityHistoryByteLimit = 8 * 1024 * 1024;
+// Match the rc.2 HTTP bridge body budget for interactive schedule replies.
+export const nativePageRpcByteLimit = 300 * 1024 * 1024;
 const nativeUnaryByteLimits: Partial<Record<NativeOwnedUnary, number>> = {
   'session/create': 16 * 1024,
   'session/list': nativeActivityHistoryByteLimit,
@@ -393,13 +395,14 @@ export function nativeWebTransport(
       method: NativeOwnedUnary,
       body: string,
       caller: AbortSignal,
+      maxBytes = nativeUnaryByteLimits[method] ?? nativeIndexByteLimit,
     ) {
       if (!cookie) throw new PersonVmError('PROVIDER_FAILED');
       const { data } = await readOwned(
         new URL('api/' + method, origin),
         caller,
         {
-          maxBytes: nativeUnaryByteLimits[method] ?? nativeIndexByteLimit,
+          maxBytes,
           credential: 'api',
           body,
           accepts: ({ statusCode, headers }) =>

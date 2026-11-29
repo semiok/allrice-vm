@@ -94,6 +94,7 @@ function wrapSchedule(
     const [choices, setChoices] = useState<Employee[] | null>(null);
     const [failure, setFailure] = useState(false);
     const container = useRef<HTMLDivElement>(null);
+    const newTaskPending = useRef<AbortController | null>(null);
     const sessions = props.useSessions((value) => value);
     const catalog = props.useCatalog((value) => value);
     const employees = new Map(
@@ -130,16 +131,23 @@ function wrapSchedule(
         return showEmployeeLabels(container.current, directory);
     }, [directory]);
 
+    useEffect(() => () => newTaskPending.current?.abort(), []);
     function start() {
+      newTaskPending.current?.abort();
+      const intent = new AbortController();
+      newTaskPending.current = intent;
       const ready = directory ? Promise.resolve() : props.onRetry();
       void ready.then(
         () => {
+          if (intent.signal.aborted) return;
           const people = getScheduleDirectory()?.employees ?? [];
           setFailure(people.length === 0);
           if (people.length === 1) navigation.create(people[0]!);
           else if (people.length > 1) setChoices(people);
         },
-        () => setFailure(true),
+        () => {
+          if (!intent.signal.aborted) setFailure(true);
+        },
       );
     }
 

@@ -523,6 +523,7 @@ it.skipIf(!cli).each([false, true])(
         signal,
       ),
     ).toMatchObject({ ok: true, value: { id: task.id, records: [] } });
+    const beforeUpdate = scheduleNotifications;
     const at = new Date(Date.now() + 1_200_000).toISOString();
     expect(
       await owner.runSchedule(
@@ -542,7 +543,9 @@ it.skipIf(!cli).each([false, true])(
       value: { id: task.id, updated: true, record: { scheduledAt: at } },
     });
     await nextChange();
-    await expect.poll(() => scheduleNotifications).toBeGreaterThan(0);
+    await expect
+      .poll(() => scheduleNotifications)
+      .toBeGreaterThan(beforeUpdate);
     const updated = await hostCatalog();
     expect(updated).toMatchObject([{ ...selector, scheduledAt: at }]);
     expect(await catalog()).toEqual(updated);

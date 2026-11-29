@@ -131,7 +131,6 @@ export function createDEntryScheduleReader(
       context,
       signal: target.signal,
       run,
-      readSessions: target.owner.readSessions.bind(target.owner),
       async authorize(caller: AbortSignal) {
         const active = AbortSignal.any([caller, target.signal]);
         await source.assertCurrent(active);
@@ -161,22 +160,6 @@ export function createDEntryScheduleReader(
         .create()
         .parse(result.value);
       const ids = [...new Set(records.map(({ sessionId }) => sessionId))];
-      const titles = new Map<string, string>();
-      if (ids.length && employee.id !== local) {
-        const sessions = await target
-          .readSessions(target.signal)
-          .catch((error: unknown) => {
-            target.signal.throwIfAborted();
-            if (!(
-              error instanceof PersonVmError && error.code === 'PROVIDER_FAILED'
-            ))
-              throw error;
-            return undefined;
-          });
-        if (sessions?.ok)
-          for (const { sessionId, title } of sessions.value.items)
-            if (title) titles.set(sessionId, title);
-      }
       const links = new Map(
         await joinAll(
           ids.map(async (nativeId) => {
@@ -197,7 +180,10 @@ export function createDEntryScheduleReader(
                   ...target.identity,
                   threadId: root.identity.threadId,
                 })
-                  ? (root.identity.threadId ?? undefined)
+                  ? {
+                      threadId: root.identity.threadId ?? undefined,
+                      sessionTitle: root.sessionTitle,
+                    }
                   : undefined,
               ] as const;
             } catch (error) {
@@ -228,17 +214,15 @@ export function createDEntryScheduleReader(
                   id: alias(employee, record.id),
                   sessionId: alias(employee, record.sessionId),
                 };
+          const link = links.get(record.sessionId);
           return {
             record: translated,
             fact: {
               id: translated.id,
               sessionId: translated.sessionId,
               employeeId: employee.id,
-              threadId: links.get(record.sessionId),
-              sessionTitle:
-                employee.id !== local && links.get(record.sessionId)
-                  ? (titles.get(record.sessionId) ?? record.sessionId)
-                  : undefined,
+              threadId: link?.threadId,
+              sessionTitle: link?.sessionTitle,
             },
           };
         }),

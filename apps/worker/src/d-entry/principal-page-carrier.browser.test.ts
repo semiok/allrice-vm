@@ -166,8 +166,6 @@ it
     'stall',
     'switch',
     'skills-refresh',
-    'native-automations',
-    'native-automations-single',
     'cross-retain',
     'baseline',
     'attached',
@@ -177,6 +175,8 @@ it
     'sidebar-create-after-switch',
     'native-title',
     'native-title-reopen',
+    'native-automations',
+    'native-automations-single',
     'wallet-storage',
     'wallet-write',
     'wallet-messages',
@@ -1977,209 +1977,6 @@ it
       await context.close();
       return;
     }
-    if (automation) {
-      const currentWorkbench = () =>
-        page.locator('iframe:visible').contentFrame();
-      const openManager = async () => {
-        await currentWorkbench()
-          .locator('#chat-sidebar')
-          .getByRole('button', { name: '自动化任务', exact: true })
-          .click();
-        await currentWorkbench().getByTestId('task-manager-page').waitFor();
-      };
-      const taskRow = (name: string) =>
-        currentWorkbench()
-          .getByRole('button', { name: '喝水提醒', exact: true })
-          .filter({ hasText: name });
-      await editor.waitFor();
-      await openManager();
-      await taskRow('小夯哥').waitFor();
-      if (cross) {
-        await taskRow('大航哥').waitFor();
-        if (process.env.ALLRICE_RUN_AUTOMATION_SHOTS === '1') {
-          const output = await mkdtemp(
-            join(tmpdir(), 'allrice-automation-shots-'),
-          );
-          console.log('AUTOMATION_SHOTS', output);
-          for (const width of [1440, 390]) {
-            await page.setViewportSize({
-              width,
-              height: width === 390 ? 844 : 900,
-            });
-            for (const theme of ['light', 'dark'] as const) {
-              await page.emulateMedia({ colorScheme: theme });
-              await expect
-                .poll(
-                  async () =>
-                    (await currentWorkbench()
-                      .locator('body')
-                      .getAttribute('data-ds-dark-theme')) !== null,
-                )
-                .toBe(theme === 'dark');
-              await page.screenshot({
-                path: join(output, `automation-${width}-${theme}.png`),
-                animations: 'disabled',
-              });
-              await currentWorkbench()
-                .getByTestId('task-manager-page')
-                .getByRole('button', { name: /新建/ })
-                .first()
-                .click();
-              const picker = currentWorkbench().getByRole('dialog', {
-                name: '选择员工',
-              });
-              await picker
-                .getByRole('button', { name: '大航哥', exact: true })
-                .waitFor();
-              await page.screenshot({
-                path: join(output, `picker-${width}-${theme}.png`),
-                animations: 'disabled',
-              });
-              await picker
-                .getByRole('button', { name: '关闭', exact: true })
-                .click();
-            }
-          }
-          await page.emulateMedia({ colorScheme: 'light' });
-          await page.setViewportSize({ width: 1440, height: 1000 });
-        }
-        await taskRow('大航哥').click();
-        const title = currentWorkbench().getByRole('textbox', {
-          name: '自动化任务名称',
-        });
-        expect(await title.inputValue()).toBe('喝水提醒');
-        await title.fill('饭后喝水提醒');
-        await currentWorkbench()
-          .getByRole('button', { name: '保存修改' })
-          .click();
-        await expect
-          .poll(() =>
-            scheduleWrites.find(
-              ({ endpoint }) => endpoint === 'schedule/update',
-            ),
-          )
-          .toMatchObject({
-            employeeId: cross.identity.employeeInstanceId,
-            request: { title: '饭后喝水提醒', expected: { title: '喝水提醒' } },
-          });
-        await currentWorkbench()
-          .getByRole('tab', { name: '任务运行记录' })
-          .click();
-        await currentWorkbench().getByText('暂无任务运行记录').waitFor();
-        expect(scheduleWrites.at(-1)?.employeeId).toBe(
-          cross.identity.employeeInstanceId,
-        );
-        await currentWorkbench().getByRole('tab', { name: '规则' }).click();
-        await title.fill('喝水提醒');
-        await currentWorkbench()
-          .getByRole('button', { name: '保存修改' })
-          .click();
-        await taskRow('大航哥').waitFor();
-      }
-      await taskRow('小夯哥').click();
-      const linked = () =>
-        currentWorkbench().getByRole('button', {
-          name: /关联会话.*打开原会话|linked session.*open original session/i,
-        });
-      try {
-        await linked().click({ timeout: 5_000 });
-      } catch (cause) {
-        throw Error(
-          JSON.stringify({
-            buttons: await currentWorkbench()
-              .getByTestId('task-manager-page')
-              .locator('button[aria-label]')
-              .evaluateAll((rows) =>
-                rows.map((row) => row.getAttribute('aria-label')),
-              ),
-            errors,
-          }),
-          { cause },
-        );
-      }
-      await page.waitForURL(
-        (url) => url.searchParams.get('threadId') === otherThread,
-      );
-      await currentWorkbench()
-        .locator('#app')
-        .getByRole('textbox')
-        .first()
-        .waitFor();
-      await openManager();
-      if (cross) {
-        await taskRow('大航哥').click();
-        await linked().click();
-        await page.waitForURL(
-          (url) => url.searchParams.get('threadId') === cross.identity.threadId,
-        );
-        await expect
-          .poll(() =>
-            currentWorkbench()
-              .locator(`[data-row-key="session:${cross.identity.threadId}"]`)
-              .getAttribute('aria-selected'),
-          )
-          .toBe('true');
-        await openManager();
-        await taskRow('小夯哥').waitFor();
-        await taskRow('大航哥').waitFor();
-        automationMissingLink = true;
-        await taskRow('小夯哥').click();
-        notifyScheduleChange(f.binding, f.selection.employeeInstanceId);
-        await expect.poll(() => linked().isDisabled()).toBe(true);
-        await currentWorkbench()
-          .getByRole('button', { name: '自动化任务操作' })
-          .click();
-        await currentWorkbench()
-          .getByRole('menuitem', { name: '删除任务' })
-          .click();
-        await currentWorkbench()
-          .getByRole('button', { name: '确认删除' })
-          .click();
-        await taskRow('小夯哥').waitFor({ state: 'detached' });
-        expect(scheduleWrites.at(-1)).toMatchObject({
-          employeeId: f.selection.employeeInstanceId,
-          endpoint: 'schedule/delete',
-        });
-      }
-      expect(errors.join('\n')).not.toContain('ENTRY_ACTION_UNAVAILABLE');
-      if (!cross) expect(scheduleWrites).toEqual([]);
-      const newTask = currentWorkbench()
-        .getByTestId('task-manager-page')
-        .getByRole('button', { name: /新建/ })
-        .first();
-      await newTask.click();
-      const picker = currentWorkbench().getByRole('dialog', {
-        name: '选择员工',
-      });
-      if (cross) {
-        await picker
-          .getByRole('button', { name: '小夯哥', exact: true })
-          .click();
-        await page.waitForURL(
-          (url) =>
-            url.searchParams.get('employeeInstanceId') ===
-            f.selection.employeeInstanceId,
-        );
-      } else {
-        expect(await picker.count()).toBe(0);
-      }
-      await page.waitForURL((url) => {
-        const thread = url.searchParams.get('threadId');
-        return (
-          !!thread &&
-          thread !== f.selection.threadId &&
-          thread !== otherThread &&
-          thread !== cross?.identity.threadId
-        );
-      });
-      await currentWorkbench()
-        .locator(
-          '[role="textbox"][data-composer-input][contenteditable="true"]',
-        )
-        .waitFor();
-      await context.close();
-      return;
-    }
     if (skillsRefresh) {
       await editor.waitFor({ timeout: 15_000 });
       const originalCarrier = socketCount;
@@ -2572,6 +2369,209 @@ it
           )
           .toBe(JSON.stringify(['wallet-visible-preference']));
       }
+      await context.close();
+      return;
+    }
+    if (automation) {
+      const currentWorkbench = () =>
+        page.locator('iframe:visible').contentFrame();
+      const openManager = async () => {
+        await currentWorkbench()
+          .locator('#chat-sidebar')
+          .getByRole('button', { name: '自动化任务', exact: true })
+          .click();
+        await currentWorkbench().getByTestId('task-manager-page').waitFor();
+      };
+      const taskRow = (name: string) =>
+        currentWorkbench()
+          .getByRole('button', { name: '喝水提醒', exact: true })
+          .filter({ hasText: name });
+      await editor.waitFor();
+      await openManager();
+      await taskRow('小夯哥').waitFor();
+      if (cross) {
+        await taskRow('大航哥').waitFor();
+        if (process.env.ALLRICE_RUN_AUTOMATION_SHOTS === '1') {
+          const output = await mkdtemp(
+            join(tmpdir(), 'allrice-automation-shots-'),
+          );
+          console.log('AUTOMATION_SHOTS', output);
+          for (const width of [1440, 390]) {
+            await page.setViewportSize({
+              width,
+              height: width === 390 ? 844 : 900,
+            });
+            for (const theme of ['light', 'dark'] as const) {
+              await page.emulateMedia({ colorScheme: theme });
+              await expect
+                .poll(
+                  async () =>
+                    (await currentWorkbench()
+                      .locator('body')
+                      .getAttribute('data-ds-dark-theme')) !== null,
+                )
+                .toBe(theme === 'dark');
+              await page.screenshot({
+                path: join(output, `automation-${width}-${theme}.png`),
+                animations: 'disabled',
+              });
+              await currentWorkbench()
+                .getByTestId('task-manager-page')
+                .getByRole('button', { name: /新建/ })
+                .first()
+                .click();
+              const picker = currentWorkbench().getByRole('dialog', {
+                name: '选择员工',
+              });
+              await picker
+                .getByRole('button', { name: '大航哥', exact: true })
+                .waitFor();
+              await page.screenshot({
+                path: join(output, `picker-${width}-${theme}.png`),
+                animations: 'disabled',
+              });
+              await picker
+                .getByRole('button', { name: '关闭', exact: true })
+                .click();
+            }
+          }
+          await page.emulateMedia({ colorScheme: 'light' });
+          await page.setViewportSize({ width: 1440, height: 1000 });
+        }
+        await taskRow('大航哥').click();
+        const title = currentWorkbench().getByRole('textbox', {
+          name: '自动化任务名称',
+        });
+        expect(await title.inputValue()).toBe('喝水提醒');
+        await title.fill('饭后喝水提醒');
+        await currentWorkbench()
+          .getByRole('button', { name: '保存修改' })
+          .click();
+        await expect
+          .poll(() =>
+            scheduleWrites.find(
+              ({ endpoint }) => endpoint === 'schedule/update',
+            ),
+          )
+          .toMatchObject({
+            employeeId: cross.identity.employeeInstanceId,
+            request: { title: '饭后喝水提醒', expected: { title: '喝水提醒' } },
+          });
+        await currentWorkbench()
+          .getByRole('tab', { name: '任务运行记录' })
+          .click();
+        await currentWorkbench().getByText('暂无任务运行记录').waitFor();
+        expect(scheduleWrites.at(-1)?.employeeId).toBe(
+          cross.identity.employeeInstanceId,
+        );
+        await currentWorkbench().getByRole('tab', { name: '规则' }).click();
+        await title.fill('喝水提醒');
+        await currentWorkbench()
+          .getByRole('button', { name: '保存修改' })
+          .click();
+        await taskRow('大航哥').waitFor();
+      }
+      await taskRow('小夯哥').click();
+      const linked = () =>
+        currentWorkbench().getByRole('button', {
+          name: /关联会话.*打开原会话|linked session.*open original session/i,
+        });
+      try {
+        await linked().click({ timeout: 5_000 });
+      } catch (cause) {
+        throw Error(
+          JSON.stringify({
+            buttons: await currentWorkbench()
+              .getByTestId('task-manager-page')
+              .locator('button[aria-label]')
+              .evaluateAll((rows) =>
+                rows.map((row) => row.getAttribute('aria-label')),
+              ),
+            errors,
+          }),
+          { cause },
+        );
+      }
+      await page.waitForURL(
+        (url) => url.searchParams.get('threadId') === otherThread,
+      );
+      await currentWorkbench()
+        .locator('#app')
+        .getByRole('textbox')
+        .first()
+        .waitFor();
+      await openManager();
+      if (cross) {
+        await taskRow('大航哥').click();
+        await linked().click();
+        await page.waitForURL(
+          (url) => url.searchParams.get('threadId') === cross.identity.threadId,
+        );
+        await expect
+          .poll(() =>
+            currentWorkbench()
+              .locator(`[data-row-key="session:${cross.identity.threadId}"]`)
+              .getAttribute('aria-selected'),
+          )
+          .toBe('true');
+        await openManager();
+        await taskRow('小夯哥').waitFor();
+        await taskRow('大航哥').waitFor();
+        automationMissingLink = true;
+        await taskRow('小夯哥').click();
+        notifyScheduleChange(f.binding, f.selection.employeeInstanceId);
+        await expect.poll(() => linked().isDisabled()).toBe(true);
+        await currentWorkbench()
+          .getByRole('button', { name: '自动化任务操作' })
+          .click();
+        await currentWorkbench()
+          .getByRole('menuitem', { name: '删除任务' })
+          .click();
+        await currentWorkbench()
+          .getByRole('button', { name: '确认删除' })
+          .click();
+        await taskRow('小夯哥').waitFor({ state: 'detached' });
+        expect(scheduleWrites.at(-1)).toMatchObject({
+          employeeId: f.selection.employeeInstanceId,
+          endpoint: 'schedule/delete',
+        });
+      }
+      expect(errors.join('\n')).not.toContain('ENTRY_ACTION_UNAVAILABLE');
+      if (!cross) expect(scheduleWrites).toEqual([]);
+      const newTask = currentWorkbench()
+        .getByTestId('task-manager-page')
+        .getByRole('button', { name: /新建/ })
+        .first();
+      await newTask.click();
+      const picker = currentWorkbench().getByRole('dialog', {
+        name: '选择员工',
+      });
+      if (cross) {
+        await picker
+          .getByRole('button', { name: '小夯哥', exact: true })
+          .click();
+        await page.waitForURL(
+          (url) =>
+            url.searchParams.get('employeeInstanceId') ===
+            f.selection.employeeInstanceId,
+        );
+      } else {
+        expect(await picker.count()).toBe(0);
+      }
+      await page.waitForURL((url) => {
+        const thread = url.searchParams.get('threadId');
+        return (
+          !!thread &&
+          thread !== f.selection.threadId &&
+          thread !== otherThread &&
+          thread !== cross?.identity.threadId
+        );
+      });
+      await currentWorkbench()
+        .locator(
+          '[role="textbox"][data-composer-input][contenteditable="true"]',
+        )
+        .waitFor();
       await context.close();
       return;
     }
