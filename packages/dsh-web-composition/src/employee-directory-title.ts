@@ -11,11 +11,13 @@ export function rememberNativeTitle(
   previous: string,
   pending: PendingNativeTitle | undefined,
   now: number,
+  previousNative?: string,
 ): PendingNativeTitle {
   const superseded = new Set(
     pending && pending.until > now ? pending.superseded : undefined,
   );
   superseded.add(previous);
+  if (previousNative) superseded.add(previousNative);
   return { title, until: now + projectionGraceMs, superseded };
 }
 

@@ -380,24 +380,27 @@ export function installEmployeeProductOwner(ctx: Context) {
         let changed = false;
         const sessions = current.tree.sessions.map((session) => {
           const title = titles.get(session.id);
+          const previousNative = seenTitles.get(session.id);
           if (
             !title ||
-            seenTitles.get(session.id) === title ||
+            previousNative === title ||
             sessionEmployeeKey(session) !== selection.employeeInstanceId ||
             session.ownerId !== viewerId
           )
             return session;
           seenTitles.set(session.id, title);
+          if (previousNative || title !== session.title)
+            pendingNativeTitles.set(
+              session.id,
+              rememberNativeTitle(
+                title,
+                session.title,
+                pendingNativeTitles.get(session.id),
+                performance.now(),
+                previousNative,
+              ),
+            );
           if (title === session.title) return session;
-          pendingNativeTitles.set(
-            session.id,
-            rememberNativeTitle(
-              title,
-              session.title,
-              pendingNativeTitles.get(session.id),
-              performance.now(),
-            ),
-          );
           changed = true;
           return { ...session, title };
         });

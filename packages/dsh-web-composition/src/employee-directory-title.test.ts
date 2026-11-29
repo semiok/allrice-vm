@@ -23,3 +23,13 @@ it('handles a rename back while bounding how long it can hold a stored title', (
   expect(retainNativeTitle(latest, latest, '独立改名', 30)).toBe(false);
   expect(retainNativeTitle(latest, latest, 'B', latest.until)).toBe(false);
 });
+
+it('rejects a delayed intermediate projection after the earlier observation expired', () => {
+  const expired = rememberNativeTitle('B', 'A', undefined, 10);
+  const now = expired.until + 1;
+  const latest = rememberNativeTitle('A', 'A', undefined, now, 'B');
+
+  expect(retainNativeTitle(latest, latest, 'A', now)).toBe(true);
+  expect(retainNativeTitle(latest, latest, 'B', now)).toBe(true);
+  expect(retainNativeTitle(latest, latest, '独立改名', now)).toBe(false);
+});
