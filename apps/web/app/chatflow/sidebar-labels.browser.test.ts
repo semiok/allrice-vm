@@ -312,12 +312,18 @@ suite('sidebar, create-employee dialog and workbench badge labels', () => {
       it(`reads the create-employee dialog at ${at}`, () =>
         measure(`${at} create-employee`, width, async (page) => {
           await page.goto(`${origin}/?theme=${theme}&dialog=create`);
-          const dialog = page.getByRole('dialog', { name: '创建 AI 员工' });
+          const dialog = page.getByRole('dialog', {
+            name: '创建 AI 员工',
+            exact: true,
+          });
+          await dialog.waitFor();
+          expect(await dialog.getAttribute('aria-modal')).toBe('true');
           await readable(
             'dialog title',
             dialog.getByRole('heading', {
-              name: '创建 AI 员工 员工由人设、技能、工作场景、插件、记忆五部分组成',
+              name: '创建 AI 员工',
               exact: true,
+              level: 2,
             }),
           );
           await readable(
@@ -375,7 +381,7 @@ suite('sidebar, create-employee dialog and workbench badge labels', () => {
               .querySelector('[data-employee-name]')!;
             const css = getComputedStyle(shell);
             const nativeCss = getComputedStyle(node);
-            const inputCss = getComputedStyle(input);
+            const inputFrameCss = getComputedStyle(input.parentElement!);
             const box = shell.getBoundingClientRect();
             const nativeBox = node.getBoundingClientRect();
             return {
@@ -391,8 +397,8 @@ suite('sidebar, create-employee dialog and workbench badge labels', () => {
                 nativeBox.right -
                 parseFloat(css.borderRightWidth) +
                 parseFloat(nativeCss.borderRightWidth),
-              inputLeft: parseFloat(inputCss.paddingLeft),
-              inputRight: parseFloat(inputCss.paddingRight),
+              inputLeft: parseFloat(inputFrameCss.paddingLeft),
+              inputRight: parseFloat(inputFrameCss.paddingRight),
             };
           });
           expect(geometry.appearance).not.toBe('none');
@@ -401,12 +407,10 @@ suite('sidebar, create-employee dialog and workbench badge labels', () => {
           ).toBeLessThanOrEqual(0.5);
           expect(Math.abs(geometry.left - 12)).toBeLessThanOrEqual(0.5);
           expect(Math.abs(geometry.right - 12)).toBeLessThanOrEqual(0.5);
-          expect(
-            Math.abs(geometry.left - geometry.inputLeft),
-          ).toBeLessThanOrEqual(0.5);
-          expect(
-            Math.abs(geometry.right - geometry.inputRight),
-          ).toBeLessThanOrEqual(0.5);
+          // The rc.2 Input owns its 8px inset on the frame. SelectField
+          // keeps 12px for the browser's native select affordance.
+          expect(Math.abs(geometry.inputLeft - 8)).toBeLessThanOrEqual(0.5);
+          expect(Math.abs(geometry.inputRight - 8)).toBeLessThanOrEqual(0.5);
           await expression.selectOption('concise');
           expect(await expression.inputValue()).toBe('concise');
           await expression.focus();

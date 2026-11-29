@@ -85,24 +85,22 @@
   line-height: 18px;
   font-weight: 500;
 }
-.nameField input,
+.nameInput {
+  box-sizing: border-box;
+  width: 100%;
+}
 .field textarea {
   box-sizing: border-box;
   display: block;
   width: 100%;
   min-width: 0;
   min-height: 36px;
-  padding: 7px 10px;
-  border: 1px solid var(--dsw-alias-border-l2);
-  border-radius: 6px;
-  background: var(--dsw-alias-bg-base);
+  padding: 6px 8px;
+  border: 0.5px solid var(--dsw-alias-border-l4);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-1);
   color: var(--dsw-alias-label-primary);
-  font: inherit;
-  font-size: 14px;
-  line-height: 20px;
-}
-.nameField input::placeholder {
-  color: var(--ar-text-placeholder);
+  font: var(--dsw-font-s-14, var(--ar-font-body));
 }
 .field textarea {
   min-height: 60px;
@@ -135,7 +133,11 @@
 .colorChoice:hover {
   background: var(--allrice-sidebar-hover);
 }
-.colorChoice input {
+.colorChoice .colorInput {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
   position: absolute;
   inset: 0;
   width: 100%;
@@ -153,12 +155,12 @@
   color: #090d16;
   font-size: 16px;
 }
-.colorChoice input:checked + .swatch {
+.colorChoice:has(input:checked) .swatch {
   outline: 2px solid var(--dsw-alias-label-primary);
   outline-offset: 3px;
 }
-.colorChoice input:focus-visible + .swatch {
-  outline: 2px solid #4678e9;
+.colorChoice:has(input:focus-visible) .swatch {
+  outline: 2px solid var(--ar-focus-ring);
   outline-offset: 3px;
 }
 .settings {
@@ -173,30 +175,6 @@
   margin-top: 18px;
   padding-top: 15px;
   border-top: 1px solid var(--dsw-alias-border-l2);
-}
-.actions button {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-height: 32px;
-  padding: 5px 12px;
-  border: 1px solid var(--dsw-alias-border-l2);
-  border-radius: 6px;
-  background: var(--allrice-employee-bg);
-  color: var(--dsw-alias-label-primary);
-  font: inherit;
-  font-size: 13px;
-  line-height: 20px;
-  cursor: pointer;
-}
-.actions button[type='submit'] {
-  border-color: var(--dsw-alias-label-primary);
-  background: var(--dsw-alias-label-primary);
-  color: var(--dsw-alias-bg-base);
-}
-.actions button:disabled {
-  opacity: 0.4;
-  cursor: default;
 }
 .actions .reset {
   margin-right: auto;
@@ -213,7 +191,7 @@
 }
 .dialog > header button:focus-visible,
 .actions button:focus-visible {
-  outline: 2px solid #4678e9;
+  outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color);
   outline-offset: 2px;
 }
 @media (max-width: 680px) {
@@ -367,24 +345,12 @@
 .editForm .field {
   min-width: 0;
 }
-.editForm .nameField input,
-.editForm .field textarea {
+.editForm .nameInput {
   min-height: 44px;
-  padding: 10px 12px;
-  border-color: var(--ar-border);
-  border-radius: var(--ar-radius-sm);
-  background: var(--ar-surface-subtle);
-  color: var(--ar-text);
-  font: var(--ar-font-body);
 }
 .editForm .field textarea {
   min-height: 88px;
 }
-.editForm .nameField input:hover,
-.editForm .field textarea:hover {
-  border-color: var(--ar-border-strong);
-}
-.editForm .nameField input:focus,
 .editForm .field textarea:focus {
   border-color: var(--dsw-alias-state-business-primary);
   outline: none;
@@ -401,33 +367,11 @@
   padding: 16px 24px 20px;
   border-color: var(--ar-border);
 }
-.editForm .actions button {
-  min-height: 36px;
-  padding: 7px 14px;
-  border: 0.5px solid var(--ar-border);
-  border-radius: var(--ar-radius-md);
-  background: transparent;
-  color: var(--ar-text);
-  font: var(--ar-font-label);
-  white-space: nowrap;
-}
-.editForm .actions button:hover:not(:disabled) {
-  background: var(--ar-surface-hover);
-}
-.editForm .actions button[type='submit'] {
-  border-color: transparent;
-  background: var(--ar-action-primary);
-  color: var(--ar-text-on-primary);
-}
-.editForm .actions button[type='submit']:hover:not(:disabled) {
-  background: var(--ar-action-primary-hover);
-}
-.editDialog > header button:focus-visible,
 .editForm .actions button:focus-visible {
   outline: 2px solid var(--ar-focus-ring);
   outline-offset: 2px;
 }
-.editForm .colorChoice input:focus-visible + .swatch {
+.editForm .colorChoice:has(input:focus-visible) .swatch {
   outline: 2px solid var(--ar-focus-ring);
   outline-offset: 3px;
 }
@@ -534,24 +478,15 @@
   gap: 16px;
   margin: 0;
 }
-.createForm .nameField input,
-.createForm .field textarea {
+.createForm .nameInput {
   min-height: 44px;
-  padding: 10px 12px;
-  border-color: var(--ar-border);
-  border-radius: var(--ar-radius-sm);
-  background: var(--ar-surface-subtle);
-  color: var(--ar-text);
-  font: var(--ar-font-body);
+}
+.createForm .nameInput input::placeholder {
+  color: var(--ar-text-placeholder);
 }
 .createForm .field textarea {
   min-height: 64px;
 }
-.createForm .nameField input:hover,
-.createForm .field textarea:hover {
-  border-color: var(--ar-border-strong);
-}
-.createForm .nameField input:focus,
 .createForm .field textarea:focus {
   border-color: var(--dsw-alias-state-business-primary);
   outline: none;
@@ -568,29 +503,8 @@
   padding: 16px 24px 20px;
   border-color: var(--ar-border);
 }
-.createForm .actions button {
-  min-height: 36px;
-  padding: 7px 14px;
-  border: 0.5px solid var(--ar-border);
-  border-radius: var(--ar-radius-md);
-  background: transparent;
-  color: var(--ar-text);
-  font: var(--ar-font-label);
-  white-space: nowrap;
-}
-.createForm .actions button:hover:not(:disabled) {
-  background: var(--ar-surface-hover);
-}
-.createForm .actions button[type='submit'] {
-  border-color: transparent;
-  background: var(--ar-action-primary);
-  color: var(--ar-text-on-primary);
-}
-.createForm .actions button[type='submit']:hover:not(:disabled) {
-  background: var(--ar-action-primary-hover);
-}
 .createForm .actions button:focus-visible,
-.createForm .colorChoice input:focus-visible + .swatch {
+.createForm .colorChoice:has(input:focus-visible) .swatch {
   outline: 2px solid var(--ar-focus-ring);
   outline-offset: 3px;
 }

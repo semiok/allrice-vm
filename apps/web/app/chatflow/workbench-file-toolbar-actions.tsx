@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useState } from 'react';
 import {
   IconContextInjectionOutlineRegular,
   Tooltip,
@@ -15,6 +15,8 @@ import {
   useWorkbenchFileReference,
   type WorkbenchFileReferenceProps,
 } from './use-workbench-file-reference';
+import { ReferencePrepareStatus } from './reference-prepare-status';
+import { DocumentToolbarButton } from './document-preview-controls';
 import reader from './document-reader.module.css';
 
 export function WorkbenchFileToolbarActions(
@@ -75,35 +77,21 @@ export function WorkbenchFileToolbarActions(
   }, []);
   if (!props.active) return null;
   if (!file || !catalog) return null;
-  const actionButton = (
-    label: string,
-    icon: ReactNode,
-    onClick: () => void,
-    disabled = false,
-  ) => (
-    <Tooltip label={label} side="bottom" portal>
-      <span className={reader.actionAnchor}>
-        <button
-          type="button"
-          className={reader.iconButton}
-          aria-label={label}
-          onClick={onClick}
-          disabled={disabled}
-        >
-          {icon}
-        </button>
-      </span>
-    </Tooltip>
-  );
   return (
     <>
-      {catalog.quotableFileIds.includes(file.objectId) &&
-        actionButton(
-          '引用文件',
-          <IconContextInjectionOutlineRegular size={20} />,
-          () => void reference.useFile(file),
-          !!props.readOnly || reference.using !== null,
-        )}
+      {catalog.quotableFileIds.includes(file.objectId) && (
+        <Tooltip label="引用文件" side="bottom" portal>
+          <span className={reader.actionAnchor}>
+            <DocumentToolbarButton
+              aria-label="引用文件"
+              onClick={() => void reference.useFile(file)}
+              disabled={!!props.readOnly || reference.using !== null}
+            >
+              <IconContextInjectionOutlineRegular size={16} />
+            </DocumentToolbarButton>
+          </span>
+        </Tooltip>
+      )}
       {(reference.error || reference.notice) && (
         <span
           className={reader.actionNotice}
@@ -113,12 +101,11 @@ export function WorkbenchFileToolbarActions(
         </span>
       )}
       {reference.pending && (
-        <span className={reader.actionNotice} role="status">
-          正在准备“{reference.pending.reference.fileName}”…{' '}
-          <button type="button" onClick={reference.cancel}>
-            取消等待
-          </button>
-        </span>
+        <ReferencePrepareStatus
+          className={reader.actionNotice}
+          fileName={reference.pending.reference.fileName}
+          onCancel={reference.cancel}
+        />
       )}
     </>
   );

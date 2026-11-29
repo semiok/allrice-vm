@@ -1,8 +1,8 @@
 import { createRequire } from 'node:module';
 import { createHash } from 'node:crypto';
 import { createServer, type Server } from 'node:http';
-import { readFile } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { mkdir, readFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
 import {
   afterAll,
   beforeAll,
@@ -167,10 +167,10 @@ suite('DSH native document previews', () => {
   async function mount(
     items: unknown[],
     width = 1200,
-    observe?: (page: Page) => void,
+    observe?: (page: Page) => void | Promise<void>,
   ) {
     const page = await browser.newPage({ viewport: { width, height: 820 } });
-    observe?.(page);
+    await observe?.(page);
     const errors: string[] = [];
     page.on('pageerror', (error) => {
       errors.push(error.message);
@@ -219,6 +219,97 @@ suite('DSH native document previews', () => {
       )
       .toBe(true);
   }
+  for (const width of [1440, 390])
+    for (const theme of ['light', 'dark'] as const) {
+      it(`retries the published PDF and Excel chunks with native controls at ${width}/${theme}`, async () => {
+        const attempts = { pdf: 0, excel: 0 };
+        let releaseFailedChunks!: () => void;
+        const failedChunks = new Promise<void>((release) => {
+          releaseFailedChunks = release;
+        });
+        const { page, errors } = await mount(
+          [
+            { name: 'recovery.pdf', preview: pdf() },
+            {
+              name: 'recovery.csv',
+              preview: {
+                kind: 'spreadsheet',
+                format: 'csv',
+                base64: encode('Name,Count\nApple,1\n'),
+              },
+            },
+          ],
+          width,
+          async (page) => {
+            await page.addInitScript((dark) => {
+              document.addEventListener('DOMContentLoaded', () => {
+                document.documentElement.dataset.theme = dark
+                  ? 'dark'
+                  : 'light';
+                document.body.toggleAttribute('data-ds-dark-theme', dark);
+                document.body.style.colorScheme = dark ? 'dark' : 'light';
+              });
+            }, theme === 'dark');
+            await page.route('**/api/dsh-ui/*?*', (route) => {
+              const name = new URL(route.request().url()).pathname
+                .split('/')
+                .at(-1);
+              if (name !== 'pdf' && name !== 'excel') return route.continue();
+              return ++attempts[name] === 1
+                ? failedChunks.then(() => route.fulfill({ status: 503 }))
+                : route.continue();
+            });
+          },
+        );
+        try {
+          const loading = page.locator('[data-document-preview-loading]');
+          await loading
+            .getByRole('status', { name: '正在加载 PDF 预览…' })
+            .waitFor();
+          await loading
+            .getByRole('status', { name: '文档渲染中...' })
+            .waitFor();
+          releaseFailedChunks();
+          const retry = (name: string) =>
+            page
+              .getByRole('alert')
+              .filter({ hasText: name })
+              .getByRole('button', { name: '重新加载', exact: true });
+          const pdfRetry = retry('原生组件加载失败');
+          const excelRetry = retry('表格预览组件加载失败');
+          await Promise.all([pdfRetry.waitFor(), excelRetry.waitFor()]);
+          for (const button of [pdfRetry, excelRetry]) {
+            expect(
+              await button.evaluate(
+                (node) => node.getBoundingClientRect().height,
+              ),
+            ).toBe(28);
+          }
+          const output = resolve(
+            process.env.ALLRICE_PANEL_DATA_ARTIFACT_DIR ??
+              '.local/dsh-ui-native-documents',
+          );
+          await mkdir(output, { recursive: true });
+          await page.screenshot({
+            path: join(output, `${width}-${theme}-native-chunk-retry.png`),
+          });
+          await pdfRetry.click();
+          await excelRetry.click();
+          await page
+            .getByText('Native PDF selectable text', { exact: true })
+            .waitFor();
+          await page
+            .locator('[data-excel-preview] .fortune-sheet-container')
+            .waitFor();
+          expect(attempts).toEqual({ pdf: 2, excel: 2 });
+          expect(errors).toEqual([]);
+        } finally {
+          releaseFailedChunks();
+          await page.close();
+        }
+      });
+    }
+
   it('keeps missing fonts in the native toolbar notice without blocking the PDF', async () => {
     const { page, errors } = await mount(
       [
@@ -696,11 +787,12 @@ suite('DSH native document previews', () => {
         )
         .toBe('complete');
       stage = 'interactive-click';
-      const buttonRead = page
+      const interactiveButton = page
         .frameLocator('section[aria-label="interactive.html"] iframe')
-        .getByRole('button')
-        .elementHandle();
-      priorButton = (await observe('button-handle', buttonRead)) ?? null;
+        .getByRole('button');
+      priorButton =
+        (await observe('button-handle', interactiveButton.elementHandle())) ??
+        null;
       const documentRead = priorButton?.evaluateHandle(
         (node) => node.ownerDocument,
       );
@@ -772,11 +864,22 @@ suite('DSH native document previews', () => {
             );
         }),
       );
+      // A blob frame can report complete before Chromium routes pointer input
+      // into it. Verify that the actual pointer reaches its button first.
+      stage = 'interactive-pointer-ready';
+      await expect
+        .poll(
+          async () => {
+            await page.mouse.move(0, 0);
+            await interactiveButton.hover({ timeout: 1000 });
+            return interactiveButton.evaluate((node) => node.matches(':hover'));
+          },
+          { timeout: 5000 },
+        )
+        .toBe(true);
       await snapshot('before-click');
-      await page
-        .frameLocator('section[aria-label="interactive.html"] iframe')
-        .getByRole('button')
-        .click();
+      stage = 'interactive-click';
+      await interactiveButton.click();
       await snapshot('after-click');
       stage = 'interactive-heading';
       await page

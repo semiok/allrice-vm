@@ -1,0 +1,9 @@
+.form {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+.form > [role='alert'] {
+  margin: 0;
+  color: var(--dsw-alias-state-error-primary);
+}

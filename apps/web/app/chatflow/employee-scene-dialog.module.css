@@ -347,31 +347,7 @@
   overflow-wrap: anywhere;
 }
 .tabs {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 4px;
-  padding: 4px;
   margin-bottom: 24px;
-  border-radius: 16px;
-  background: var(--ar-surface-subtle);
-}
-.tabs button {
-  height: 34px;
-  border: 0.5px solid transparent;
-  border-radius: 12px;
-  background: transparent;
-  color: var(--ar-text-secondary);
-  font: inherit;
-  font-size: 14px;
-  line-height: 20px;
-  font-weight: 500;
-  cursor: pointer;
-}
-.tabs button[aria-selected='true'] {
-  border-color: var(--ar-border-subtle);
-  background: var(--ar-surface);
-  color: var(--ar-text);
-  font-weight: 600;
 }
 .field {
   display: grid;
@@ -384,23 +360,16 @@
   font-weight: 500;
 }
 .input {
+  box-sizing: border-box;
   width: 100%;
+  height: auto;
   min-height: 40px;
-  padding: 8px 12px;
-  border: 1px solid var(--ar-border);
-  border-radius: 8px;
-  background: var(--ar-surface);
-  color: var(--ar-text);
-  font: inherit;
-  font-size: 14px;
-  line-height: 22px;
+  padding-inline: 0;
 }
-.fileInput {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  clip-path: inset(50%);
+.input > input {
+  align-self: stretch;
+  min-height: 40px;
+  padding-inline: var(--ar-space-2);
 }
 .fileDrop {
   display: flex;
@@ -534,14 +503,9 @@
 }
 .iconButton:focus-visible,
 .link:focus-visible,
-.sceneRow:focus-visible,
-.tabs button:focus-visible {
+.sceneRow:focus-visible {
   outline: 2px solid var(--ar-text);
   outline-offset: 2px;
-}
-.input:focus {
-  border-color: var(--dsw-alias-state-business-primary);
-  outline: none;
 }
 @media (prefers-reduced-motion: reduce) {
   .spinner {
@@ -599,9 +563,12 @@
   .link.deliveryLink {
     min-height: 32px;
   }
-  .input {
-    font-size: 16px;
-    line-height: 24px;
+  .input > input {
+    font: var(--dsw-font-base-16, var(--ar-font-heading));
+    font-weight: var(--ar-font-weight-regular);
+  }
+  .tabs [role='tab'] {
+    min-height: 40px;
   }
   .iconButton {
     width: 40px;
@@ -615,9 +582,6 @@
   }
   .footer > button {
     min-height: 44px;
-  }
-  .tabs button {
-    height: 40px;
   }
   .metadata > div {
     grid-template-columns: 52px minmax(0, 1fr);

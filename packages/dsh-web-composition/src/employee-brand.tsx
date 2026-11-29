@@ -122,6 +122,9 @@ export function apply(ctx: Context) {
       const pack = allriceChinese;
       const dispose = [
         locale.register('chat', pack.id, pack.chat),
+        locale.register('deliverables', pack.id, {
+          'presented.unavailable': '',
+        }),
         locale.register('conversation', pack.id, {
           'hero.headline': '',
           'hero.preview': '',

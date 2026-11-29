@@ -18,6 +18,7 @@ import {
   type RestorePersonalSceneFile,
   type PersonalSceneRestorePreview,
 } from '@allrice/contracts';
+import { DshTextarea } from '../../components/dsh-textarea';
 import css from './personal-scene-files.module.css';
 
 type Props = {
@@ -302,6 +303,7 @@ function FilePanel(props: Props) {
   const reading = useRef<AbortController | null>(null);
   const historyReading = useRef<AbortController | null>(null);
   const mounted = useRef(true);
+  const sourceInput = useRef<HTMLInputElement>(null);
   const base = `/api/v1/employee-instances/${encodeURIComponent(props.instanceId)}/scene-skills`;
   const historyUrl = `${base}/files?workspaceId=${encodeURIComponent(props.workspaceId)}`;
   useEffect(() => {
@@ -605,15 +607,26 @@ function FilePanel(props: Props) {
             在自己的编辑器修改，使用 Workflow 打包工具生成
             JSON，导入后核对并保存。包内脚本只作为文件资源保存。
           </p>
-          <label className={css.fileInput}>
-            导入 Workflow 文件
+          <div>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={busy || uncertain}
+              onClick={() => sourceInput.current?.click()}
+            >
+              导入 Workflow 文件
+            </Button>
             <input
+              ref={sourceInput}
+              aria-label="导入 Workflow 文件"
               type="file"
+              hidden
               accept=".json,application/json"
               disabled={busy || uncertain}
               onChange={(event) => void upload(event.currentTarget)}
             />
-          </label>
+          </div>
           {busy && (
             <p role="status">
               {pending.current
@@ -655,7 +668,7 @@ function FilePanel(props: Props) {
               {!receipt && (
                 <label>
                   本次修改说明
-                  <textarea
+                  <DshTextarea
                     aria-label="本次修改说明"
                     rows={2}
                     maxLength={1000}

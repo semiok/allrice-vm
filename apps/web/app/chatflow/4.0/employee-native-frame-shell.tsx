@@ -7,9 +7,10 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ReactNode,
 } from 'react';
-import { createPortal } from 'react-dom';
+import { Modal } from '@deepseek-ai/dsh-client-ui-primitives';
 import type { DEntrySelectionInput } from '@allrice/contracts';
 import {
   employeeEntryQuery,
@@ -36,6 +37,7 @@ type RecoverSelection = (signal: AbortSignal) => Promise<string | undefined>;
 
 export type EmployeeFrameOwner = {
   visible(): boolean;
+  interactive(): boolean;
   ready(): boolean;
   activate(query: string, loginSessionId: string | undefined): void;
   register(controller: Controller): () => void;
@@ -65,7 +67,6 @@ type Intent = {
 };
 
 const entryPath = '/chatflow/4.0';
-const chatBody = '[data-conversation-region="chat"]';
 
 export function readFrameIntent(query: string): Intent | undefined {
   try {
@@ -86,7 +87,7 @@ export function EmployeeNativeFrameShell({
     owner: EmployeeFrameOwner,
     pendingArea: HTMLElement | null,
   ): ReactNode;
-  fallback(state: 'failed' | 'unknown'): ReactNode;
+  fallback(state: 'warming' | 'failed' | 'unknown'): ReactNode;
 }) {
   const [pool, setPool] = useState(() =>
     updateEmployeeFramePool(emptyEmployeeFramePool(), {
@@ -321,6 +322,10 @@ export function EmployeeNativeFrameShell({
       visible(id: number) {
         return current.current.visible === id;
       },
+      interactive(id: number) {
+        const pool = current.current;
+        return pool.visible === id && !pool.wanted;
+      },
       ready(id: number) {
         return current.current.frames.some(
           (frame) => frame.id === id && frame.phase === 'ready',
@@ -344,7 +349,7 @@ export function EmployeeNativeFrameShell({
         const next = update({ type: 'ready', id });
         if (record.directoryRevision !== directoryRevision.current)
           refreshDirectory(id);
-        if (next.visible === id) {
+        if (next.visible === id && !next.wanted) {
           reportURL(
             query,
             previous !== undefined &&
@@ -368,7 +373,11 @@ export function EmployeeNativeFrameShell({
       route(id: number, query: string, push?: boolean) {
         const record = directory.current.get(id);
         if (record) record.query = query;
-        if (push !== undefined && current.current.visible === id) {
+        if (
+          push !== undefined &&
+          current.current.visible === id &&
+          !current.current.wanted
+        ) {
           ++selectionRevision.current;
           reportURL(query, push);
         }
@@ -413,6 +422,12 @@ export function EmployeeNativeFrameShell({
           (currentFrame.phase !== 'ready' && currentFrame.phase !== 'opening')
         )
           return;
+        if (currentFrame.phase === 'opening') {
+          // The leaf owns its failed-open status and close proof. Keep the
+          // requested target mounted so its original retry can finish safely.
+          void confirmLogin().catch(() => {});
+          return;
+        }
         const recoverVisible =
           !preserveSlot &&
           current.current.visible === id &&
@@ -481,7 +496,8 @@ export function EmployeeNativeFrameShell({
   const opening = pool.frames.find((frame) => frame.phase === 'opening');
   const foreground = pool.visible ?? opening?.id;
   const wanted = pool.wanted;
-  const pending = pool.visible !== undefined && !!wanted;
+  // Keep the same wait surface if the old employee closes during startup.
+  const pending = !!wanted;
   const blocked =
     !!wanted &&
     (pool.frames.some(
@@ -495,55 +511,13 @@ export function EmployeeNativeFrameShell({
           (frame) => frame.phase === 'unconfirmed' || frame.id === pool.visible,
         )));
   useLayoutEffect(() => {
-    if (!pending || pool.visible === undefined) return;
-    const frame = directory.current.get(pool.visible)?.controller.element();
-    const doc = frame?.contentDocument;
-    const area = doc?.querySelector<HTMLElement>(chatBody);
-    if (!doc?.body || !area) return;
-    const mount = doc.createElement('div');
-    mount.dataset.employeeTransition = '';
-    Object.assign(mount.style, {
-      position: 'fixed',
-      display: 'grid',
-      placeItems: 'center',
-      background: 'var(--ar-surface, var(--dsw-alias-bg-base))',
-      color: 'var(--ar-text-secondary, var(--dsw-alias-label-secondary))',
-      zIndex: '1',
-    });
-    const measure = () => {
-      const rect = area.getBoundingClientRect();
-      Object.assign(mount.style, {
-        left: rect.x + 'px',
-        top: rect.y + 'px',
-        width: rect.width + 'px',
-        height: rect.height + 'px',
-      });
-    };
-    const inert = area.inert;
-    area.inert = true;
-    doc.body.append(mount);
-    measure();
-    const layout = new ResizeObserver(measure);
-    layout.observe(area);
-    frame?.contentWindow?.addEventListener('resize', measure);
-    setPendingArea(mount);
-    return () => {
-      layout.disconnect();
-      frame?.contentWindow?.removeEventListener('resize', measure);
-      area.inert = inert;
-      mount.remove();
-      setPendingArea(null);
-    };
-  }, [pending, pool.visible]);
-
-  useLayoutEffect(() => {
     for (const [id, record] of directory.current) {
       const root =
         record.controller.element()?.contentDocument?.documentElement;
-      if (root) root.inert = id !== pool.visible;
+      if (root) root.inert = pending || id !== pool.visible;
     }
     const visible = pool.visible;
-    if (visible === undefined) return;
+    if (visible === undefined || pending) return;
     const frame = directory.current.get(visible)?.controller.element();
     const doc = frame?.contentDocument;
     if (!frame || !doc) return;
@@ -553,7 +527,9 @@ export function EmployeeNativeFrameShell({
       if (
         element?.nodeType === 1 &&
         element !== doc.body &&
-        !element.closest('[data-row-key^="workspace:"]')
+        !element.closest(
+          '[data-row-key^="workspace:"], [role="dialog"]:not(#chat-sidebar), [role="menu"]',
+        )
       )
         rememberedFocus.current.set(visible, element);
     };
@@ -564,7 +540,7 @@ export function EmployeeNativeFrameShell({
     const remember = (event: FocusEvent) => rememberControl(event.target);
     doc.addEventListener('focusin', remember);
     return () => doc.removeEventListener('focusin', remember);
-  }, [pool.visible]);
+  }, [pool.visible, pending]);
 
   return (
     <div className={styles.framePool}>
@@ -575,40 +551,56 @@ export function EmployeeNativeFrameShell({
             key={frame.id}
             frame={frame}
             driver={driver}
-            shown={frame.id === foreground}
+            shown={frame.id === foreground && !pending}
             pendingArea={
               frame.id === opening?.id && pending ? pendingArea : null
             }
             renderFrame={renderFrame}
           />
         ))}
-      {foreground === undefined && fallback(unavailable)}
-      {pendingArea &&
-        (!opening || blocked) &&
-        pending &&
-        renderVacancy(pendingArea, blocked)}
+      {foreground === undefined && !pending && fallback(unavailable)}
+      {pending && (
+        <EmployeeEntryTransition>
+          <div ref={setPendingArea} data-employee-transition>
+            {(!opening || blocked || !pendingArea) &&
+              fallback(blocked ? 'unknown' : 'warming')}
+          </div>
+        </EmployeeEntryTransition>
+      )}
     </div>
   );
 }
 
-function renderVacancy(target: HTMLElement, unconfirmed: boolean) {
-  return createPortal(
-    unconfirmed ? (
-      <div role="alert">
-        无法确认旧连接已关闭。{' '}
-        <button type="button" onClick={() => location.reload()}>
-          刷新页面
-        </button>
-      </div>
-    ) : (
-      <div role="status">正在打开工作台</div>
-    ),
-    target,
+const subscribeToPortal = () => () => {};
+const browserHasPortal = () =>
+  typeof document !== 'undefined' && !!document.body;
+const serverHasPortal = () => false;
+
+export function EmployeeEntryTransition({ children }: { children: ReactNode }) {
+  const canPortal = useSyncExternalStore(
+    subscribeToPortal,
+    browserHasPortal,
+    serverHasPortal,
+  );
+  // rc.2 Modal portals to document.body. Keep the waiting copy visible through
+  // SSR and hydration, then give browser focus and keyboard ownership to Modal.
+  if (!canPortal) return children;
+  return (
+    <Modal
+      open
+      headless
+      title="打开员工工作台"
+      className={styles.transition}
+      onClose={() => {}}
+    >
+      {children}
+    </Modal>
   );
 }
 
 type Driver = {
   visible(id: number): boolean;
+  interactive(id: number): boolean;
   ready(id: number): boolean;
   activate(id: number, query: string, loginSessionId: string | undefined): void;
   register(id: number, query: string, controller: Controller): () => void;
@@ -651,6 +643,7 @@ function FrameSlot({
   const owner = useMemo<EmployeeFrameOwner>(
     () => ({
       visible: () => driver.visible(frame.id),
+      interactive: () => driver.interactive(frame.id),
       ready: () => driver.ready(frame.id),
       activate: (query, loginSessionId) =>
         driver.activate(frame.id, query, loginSessionId),

@@ -1,0 +1,14 @@
+.inline {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  margin-inline-end: 4px;
+  color: var(--dsw-alias-label-secondary);
+  font: var(--dsw-font-xxs-12, var(--ar-font-caption));
+  white-space: nowrap;
+}
+
+.inline[data-reserved] {
+  visibility: hidden;
+}

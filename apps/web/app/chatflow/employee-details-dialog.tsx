@@ -17,6 +17,7 @@ import {
   type EmployeeInstance,
   type ReferenceSelection,
 } from '@allrice/contracts';
+import { Button } from '@deepseek-ai/dsh-client-ui-primitives';
 import { DshDialog } from './dsh-upstream/Dialog';
 import { EmployeeMemoryEntry } from './employee-memory-entry';
 import { EmployeeSceneList } from './employee-scene-dialog';
@@ -526,25 +527,25 @@ function EmployeeDetailsReader(
               onCancel={cancelEdit}
             />
             {editor.error && (
-              <button type="button" className={css.retry} onClick={refresh}>
+              <Button variant="outline" type="button" onClick={refresh}>
                 重新读取详情
-              </button>
+              </Button>
             )}
           </>
         ) : (
           <>
             <p role="alert">{editor.error ?? '无法读取员工设置。'}</p>
-            <button type="button" className={css.retry} onClick={refresh}>
+            <Button variant="outline" type="button" onClick={refresh}>
               重新读取详情
-            </button>
+            </Button>
           </>
         )
       ) : error ? (
         <>
           <p role="alert">{error}</p>
-          <button type="button" className={css.retry} onClick={refresh}>
+          <Button variant="outline" type="button" onClick={refresh}>
             重新读取
-          </button>
+          </Button>
           {historicalCustom && workflowReadContent}
         </>
       ) : !data ? (
@@ -682,21 +683,22 @@ export function EmployeeReferencePreview({
   }, [base, query, headers, key]);
   return (
     <section className={css.preview} aria-label="参考资料预览">
-      <button type="button" className={css.back} onClick={onBack}>
+      <Button size="sm" type="button" className={css.back} onClick={onBack}>
         ← 返回员工详情
-      </button>
+      </Button>
       {current?.failed ? (
         <>
           <p role="alert">
             无法读取该版本的参考资料。资料可能已停用或当前无权访问。
           </p>
-          <button
+          <Button
+            size="sm"
             type="button"
             className={css.retry}
             onClick={() => setAttempt((value) => value + 1)}
           >
             重新读取
-          </button>
+          </Button>
         </>
       ) : !current?.preview ? (
         <p role="status">正在读取参考资料…</p>

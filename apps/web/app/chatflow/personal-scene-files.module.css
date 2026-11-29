@@ -31,30 +31,9 @@
   gap: var(--ar-space-2);
   min-width: 0;
 }
-.body input,
-.body textarea {
-  min-width: 0;
-  max-width: 100%;
-  box-sizing: border-box;
-  padding: var(--ar-space-2);
-  border: 1px solid var(--ar-border);
-  border-radius: var(--ar-radius-sm);
-  color: var(--ar-text);
-  background: var(--ar-surface);
-  font: var(--ar-font-body);
-}
-.body textarea {
-  width: 100%;
-  resize: vertical;
-}
 .body :is(button, summary):focus-visible {
   outline: 2px solid var(--ar-focus-ring);
   outline-offset: 2px;
-}
-.body input:not([type='file']):focus,
-.body textarea:focus {
-  border-color: var(--dsw-alias-state-business-primary);
-  outline: none;
 }
 .hint {
   color: var(--ar-text-secondary);

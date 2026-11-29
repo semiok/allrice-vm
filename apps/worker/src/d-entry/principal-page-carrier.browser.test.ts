@@ -800,6 +800,7 @@ it
     const deliveryObjectId = randomUUID();
     const earlierDeliveryId = randomUUID();
     let deliveryReads = 0;
+    const releaseDetailLookup = deferred();
     if (outerCreate) {
       f.host.catalog.items = f.host.catalog.items.map((item) =>
         item.sessionId === 'root' ? { ...item, cwd: '/work/team' } : item,
@@ -1047,6 +1048,7 @@ it
     const startupReplies = new Map<string, unknown>();
     let nativeEventOpens = 0;
     let memoryStatusDelivered: boolean | undefined;
+    let nativeEventsReady = false;
     const startupMethods = new Set([
       'session/list',
       'dynamicCordisRunner/inventory',
@@ -1372,12 +1374,14 @@ it
               .digest('hex'),
           );
           const exact = url.searchParams.get('occurrence');
-          if (exact)
+          if (exact) {
             expect(exact).toBe(
               createHash('sha256')
                 .update(JSON.stringify([1, 4, 'present-file-fixture', 0]))
                 .digest('hex'),
             );
+            await releaseDetailLookup.promise;
+          }
           return await copy(
             Response.json({
               objectId: exact ? earlierDeliveryId : deliveryObjectId,
@@ -2280,6 +2284,7 @@ it
     page.on('websocket', (socket) => {
       socketCount++;
       let attachedScope: string | undefined;
+      let nativeEventStreamId: string | undefined;
       let acknowledged = false;
       let joined = false;
       socket.on('close', () => {
@@ -2290,8 +2295,10 @@ it
       socket.on('framesent', ({ payload }) => {
         const frame = JSON.parse(payload.toString());
         if (frame.type === 'open') streams.set(frame.streamId, frame.endpoint);
-        if (frame.type === 'open' && frame.endpoint === '$events')
+        if (frame.type === 'open' && frame.endpoint === '$events') {
           nativeEventOpens++;
+          nativeEventStreamId = frame.streamId;
+        }
         if (frame.type === 'open' && frame.endpoint === 'session/follow') {
           const address = frame.payload.args.request.address;
           followAddresses.set(frame.streamId, {
@@ -2314,6 +2321,13 @@ it
           typeof frame.value.args[1] === 'boolean'
         )
           memoryStatusDelivered = frame.value.args[1];
+        if (
+          frame.type === 'item' &&
+          frame.value.type === 'ready' &&
+          typeof frame.value.clientId === 'string' &&
+          nativeEventStreamId === frame.streamId
+        )
+          nativeEventsReady = true;
         if (frame.type === 'item' && frame.value.type === 'directory-changed')
           directoryNotices.push(frame.value.scopeId);
         if (
@@ -2777,7 +2791,9 @@ it
         await context.close();
         return;
       }
-      await editor.fill('未发送的原生草稿', { timeout: 15_000 });
+      // A running root shows Stop only when its native composer is empty.
+      if (memoryRefresh) await editor.waitFor({ timeout: 15_000 });
+      else await editor.fill('未发送的原生草稿', { timeout: 15_000 });
     } catch (error) {
       throw Error(
         JSON.stringify({
@@ -3055,6 +3071,16 @@ it
       const panel = workbench.getByRole('region', { name: '个人记忆' });
       const empty = panel.getByText('还没有记忆', { exact: true });
       await empty.waitFor();
+      const composer = workbench.locator(
+        `[data-conversation-session="${memoryRoot}"]`,
+      );
+      const send = composer.getByRole('button', {
+        name: /^(发送消息|Send message)$/,
+      });
+      await expect.poll(() => send.isDisabled()).toBe(true);
+      // The native Gateway registers this event consumer before sending ready.
+      // An outbound open only shows that the browser asked to subscribe.
+      await expect.poll(() => nativeEventsReady).toBe(true);
       await expect
         .poll(() => followed.has(`${memoryRoot}/${lastScopeId}`), {
           timeout: 15_000,
@@ -3755,21 +3781,23 @@ it
         },
         { times: 1 },
       );
+      // Browser history remains a way to withdraw the selection. The old
+      // employee sidebar is inaccessible while the new document is opening.
+      await page.evaluate(() =>
+        history.pushState(history.state, '', location.href),
+      );
       await choose(b);
       const cancelledScope = await reachDocument.promise;
-      const pending = workbench.locator('[data-employee-transition]');
-      await pending.getByText('正在打开工作台', { exact: true }).waitFor();
-      expect(await workbench.locator('#chat-sidebar').isVisible()).toBe(true);
-      const header = await workbench
-        .locator('header:has(> [data-conversation-header-leading])')
-        .boundingBox();
-      const transition = await pending.boundingBox();
-      expect(header?.height).toBeGreaterThan(0);
-      expect(transition?.y).toBeGreaterThanOrEqual(
-        header!.y + header!.height - 0.5,
-      );
+      const pending = page.getByRole('dialog', { name: '打开员工工作台' });
+      await pending.getByRole('heading', { name: '工作台已就绪' }).waitFor();
+      expect(await page.locator('iframe:visible').count()).toBe(0);
+      expect(await pending.boundingBox()).toEqual({
+        x: 0,
+        y: 0,
+        ...page.viewportSize(),
+      });
       try {
-        await choose(a);
+        await page.goBack();
         await pending.waitFor({ state: 'detached' });
         await expect.poll(() => page.locator('iframe').count()).toBe(1);
         await expect.poll(() => joinedScopes.has(cancelledScope)).toBe(true);
@@ -4391,8 +4419,19 @@ it
           .count(),
       ).toBe(0);
       await closeWorkbenchPane('root', 'hello-word.md');
-      const detail = workbench.getByRole('button', { name: '查看此版本详情' });
-      await detail.first().click();
+      const detail = workbench.getByRole('button', {
+        name: '查看详情',
+        exact: true,
+      });
+      try {
+        await detail.first().click();
+        await workbench
+          .locator('[data-document-preview-loading]')
+          .getByRole('status', { name: '正在读取交付成果…' })
+          .waitFor();
+      } finally {
+        releaseDetailLookup.resolve();
+      }
       await workbench.getByText('该次交付固定版本', { exact: true }).waitFor();
       await closeWorkbenchPane('root', '交付成果');
       expect(deliveryReads).toBe(2);
