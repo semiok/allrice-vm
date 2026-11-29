@@ -53,6 +53,21 @@ export type ActiveSessionArchiveHost = Window & {
   __ALLRICE_ARCHIVE_ACTIVE_SESSIONS__?: Map<string, ActiveSessionArchive>;
 };
 
+// A wrapper owned by the receiving Window can change the sender attribution
+// when it forwards. Invoke the local method against the exact peer instead.
+export function sendPageMessage(
+  peer: Window,
+  data: object,
+  transfer?: Transferable[],
+) {
+  const args = [data, location.origin];
+  Reflect.apply(
+    window.postMessage,
+    peer,
+    transfer ? [...args, transfer] : args,
+  );
+}
+
 export function readPageMessage(
   event: MessageEvent,
   peer: Window | null | undefined,

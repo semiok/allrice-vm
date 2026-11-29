@@ -1,5 +1,6 @@
 import { parseRemoteStreamClientMessage } from '@deepseek-ai/dsh-api-gateway/stream-protocol';
-import { pageMuxAttach } from './page-messages';
+import { pageMuxAttach, sendPageMessage } from './page-messages';
+import { offerPageMuxPort, type PageMuxAddress } from './page-mux-handoff';
 
 export type NativePageSocket = Pick<
   WebSocket,
@@ -9,21 +10,36 @@ export type NativePageSocket = Pick<
     endStreams?(ids: readonly string[]): void;
   };
 
+// rc.2 expects WebSocket readyState values. The borrowed socket has no
+// dependency on the iframe's potentially wrapped WebSocket constructor.
+const connecting = 0;
+const open = 1;
+const closed = 3;
+const attachRetryMs = 250;
+
 /** Expose the rc.2 text-stream socket interface to the owned iframe without
  * opening another connection or handing it the parent page protocol. */
 export function borrowPageMux(
-  scopeId: string,
-  resourceScopeId = scopeId,
+  address: PageMuxAddress,
+  signal: AbortSignal,
   canSendInput: () => boolean = () => true,
-  currentScope: () => string = () => resourceScopeId,
+  currentScope: () => string = () => address.resourceScopeId,
   applyScope?: (issued: unknown) => void,
 ): NativePageSocket {
   const { port1, port2 } = new MessageChannel();
   const events = new EventTarget();
-  let readyState: number = WebSocket.CONNECTING;
+  let readyState: number = connecting;
+  let offer: ReturnType<typeof offerPageMuxPort> | undefined;
+  let retry: number | undefined;
+  function stopOffering() {
+    window.clearInterval(retry);
+    signal.removeEventListener('abort', stopOffering);
+    offer?.release();
+  }
   function finish(suspended = false) {
-    if (readyState === WebSocket.CLOSED) return;
-    readyState = WebSocket.CLOSED;
+    if (readyState === closed) return;
+    readyState = closed;
+    stopOffering();
     port1.close();
     events.dispatchEvent(
       new CloseEvent('close', {
@@ -35,25 +51,45 @@ export function borrowPageMux(
   port1.onmessage = ({ data }) => {
     if (data?.type === 'close' || data?.type === 'suspend') {
       finish(data.type === 'suspend');
-    } else if (data?.type === 'scope' && readyState === WebSocket.OPEN) {
+    } else if (data?.type === 'scope' && readyState === open) {
       applyScope?.(data.issued);
-    } else if (data?.type === 'open' && readyState === WebSocket.CONNECTING) {
-      readyState = WebSocket.OPEN;
+    } else if (data?.type === 'open' && readyState === connecting) {
+      readyState = open;
+      stopOffering();
       events.dispatchEvent(new Event('open'));
     } else if (
       data?.type === 'frame' &&
       typeof data.data === 'string' &&
-      readyState === WebSocket.OPEN
+      readyState === open
     ) {
       events.dispatchEvent(new MessageEvent('message', { data: data.data }));
     }
   };
   port1.onmessageerror = () => finish();
-  parent.postMessage(
-    { type: pageMuxAttach, scopeId, resourceScopeId },
-    location.origin,
-    [port2],
-  );
+  try {
+    signal.throwIfAborted();
+    if (window.frameElement?.hasAttribute('data-page-mux-offer')) {
+      offer = offerPageMuxPort(port2, address);
+      const notice = { type: pageMuxAttach, ...address, portId: offer.portId };
+      const announce = () => {
+        try {
+          sendPageMessage(parent, notice);
+        } catch {
+          // The same document offer remains available for the next notice.
+        }
+      };
+      signal.addEventListener('abort', stopOffering, { once: true });
+      retry = window.setInterval(announce, attachRetryMs);
+      announce();
+    } else {
+      // An already loaded outer page still expects a transfer list.
+      sendPageMessage(parent, { type: pageMuxAttach, ...address }, [port2]);
+    }
+  } catch (error) {
+    port2.close();
+    finish();
+    throw error;
+  }
   return {
     get readyState() {
       return readyState;
@@ -71,7 +107,7 @@ export function borrowPageMux(
     send(data) {
       if (
         typeof data !== 'string' ||
-        readyState !== WebSocket.OPEN ||
+        readyState !== open ||
         (!canSendInput() &&
           parseRemoteStreamClientMessage(data).type === 'item')
       )
@@ -86,7 +122,7 @@ export function borrowPageMux(
       });
     },
     close() {
-      if (readyState === WebSocket.CLOSED) return;
+      if (readyState === closed) return;
       port1.postMessage({ type: 'close' });
       finish();
     },

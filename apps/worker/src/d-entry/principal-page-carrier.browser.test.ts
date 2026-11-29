@@ -193,6 +193,28 @@ const iframeSocketInterference = String.raw`<script>(() => {
   };
 })();</script>`;
 
+// Hold notices from the real iframe before the application listener handles
+// them. Leave invalid coordinates unblocked so the actual listener sees them.
+const holdFirstMuxAttach = String.raw`(() => {
+  if (window !== parent) return;
+  window.addEventListener('message', (event) => {
+    const offer = event.data;
+    if (offer?.type !== 'allrice:d-entry:mux-attach') return;
+    const node = document.querySelector('iframe[data-page-mux]');
+    const app = node?.contentDocument?.getElementById('app');
+    if (
+      event.source === node?.contentWindow &&
+      offer.scopeId === app?.dataset.scopeId &&
+      offer.resourceScopeId === app?.dataset.scopeId &&
+      offer.bindingRef === app?.dataset.bindingRef
+    ) {
+      window.__firstMuxOffer = offer;
+      window.__muxOfferAttempts = (window.__muxOfferAttempts ?? 0) + 1;
+      if (!window.__acceptMuxOffer) event.stopImmediatePropagation();
+    }
+  }, true);
+})();`;
+
 const browserExecutable =
   process.env.ALLRICE_BROWSER_EXECUTABLE ??
   process.env.ALLRICE_MANAGED_BROWSER_EXECUTABLE;
@@ -229,6 +251,7 @@ it
     'wallet-write',
     'wallet-messages',
     'wallet-port-transfer',
+    'wallet-attach-retry',
     'iframe-socket-wrapper',
     'wallet-port-clone-failure',
     'wallet-skills-refresh',
@@ -260,10 +283,12 @@ it
       (nativeCreate && !outerCreate && process.platform !== 'darwin');
     const holdOldOpening = scenario === 'native-create' && !createAfterSwitch;
     const wallet = scenario.startsWith('wallet-');
+    const losesFirstAttach = scenario === 'wallet-attach-retry';
     const wrapsChildSocket = scenario === 'iframe-socket-wrapper';
     const rejectsClone = scenario === 'wallet-port-clone-failure';
     const dropsPorts =
       scenario === 'wallet-port-transfer' ||
+      losesFirstAttach ||
       scenario === 'wallet-skills-refresh' ||
       rejectsClone;
     const skillsRefresh =
@@ -1708,7 +1733,7 @@ it
         const lifecycle = `<script data-scope-id="${scopeId}" data-public-startup-bundles='${JSON.stringify(earlyUrls)}'>${initialDocumentLifecycle}</script>`;
         const html = `<!doctype html>
           ${wrapsChildSocket ? iframeSocketInterference : ''}
-          ${wallet ? '<script>' + walletInterference(true, scenario === 'wallet-storage' || scenario === 'wallet-port-transfer', scenario === 'wallet-owned-error', scenario === 'wallet-write', dropsPorts) + '</script>' : ''}
+          ${wallet ? '<script>' + walletInterference(true, scenario === 'wallet-storage' || scenario === 'wallet-port-transfer' || losesFirstAttach, scenario === 'wallet-owned-error', scenario === 'wallet-write', dropsPorts) + '</script>' : ''}
           ${refreshBenchmark ? lifecycle : ''}
           ${usePublicFiles ? managedPreloads : ''}
           ${usePublicFiles ? nativeStyles : ''}
@@ -1816,11 +1841,13 @@ it
         );
       });
     }
+    if (losesFirstAttach)
+      await page.addInitScript({ content: holdFirstMuxAttach });
     if (wallet)
       await page.addInitScript({
         content: walletInterference(
           false,
-          false,
+          losesFirstAttach,
           false,
           false,
           dropsPorts,
@@ -2060,6 +2087,86 @@ it
     const editor = workbench.locator(
       '[role="textbox"][data-composer-input][contenteditable="true"]',
     );
+    if (losesFirstAttach) {
+      const getAttempts = () =>
+        page.evaluate(() =>
+          Number(Reflect.get(window, '__muxOfferAttempts') ?? 0),
+        );
+      await expect.poll(getAttempts).toBeGreaterThanOrEqual(2);
+      expect(lastScopeId).toBeDefined();
+      expect(nativeEventOpens).toBe(0);
+      const offer = await page.evaluate(
+        () => Reflect.get(window, '__firstMuxOffer') as Record<string, unknown>,
+      );
+      expect(offer.portId).toEqual(expect.any(String));
+      // Exercise wrong scope, resource generation, binding and offered token
+      // from the exact owned WindowProxy before the good retry is released.
+      await workbench.locator('html').evaluate((_, offer) => {
+        for (const changed of [
+          { scopeId: 'older-document' },
+          { bindingRef: 'older-binding' },
+          { resourceScopeId: 'older-thread' },
+          { portId: 'older-port' },
+        ])
+          Reflect.apply(window.postMessage, parent, [
+            { ...offer, ...changed },
+            location.origin,
+          ]);
+      }, offer);
+      const foreignOffers = await page.evaluate(async (offer) => {
+        const offered = new Set<string>();
+        const entries = ['same-origin-sibling', 'opaque-origin-sibling'];
+        let resolve!: (value: string[]) => void;
+        const done = new Promise<string[]>((finish) => {
+          resolve = finish;
+        });
+        const receive = (event: MessageEvent) => {
+          if (!entries.includes(event.data?.probe)) return;
+          offered.add(
+            event.origin === location.origin ? 'same-origin' : 'opaque-origin',
+          );
+          if (offered.size === entries.length) resolve([...offered].sort());
+        };
+        window.addEventListener('message', receive);
+        const frames = entries.map((probe) => {
+          const node = document.createElement('iframe');
+          node.hidden = true;
+          if (probe.startsWith('opaque')) node.sandbox.add('allow-scripts');
+          const payload = JSON.stringify({ ...offer, probe }).replaceAll(
+            '<',
+            '\\u003c',
+          );
+          node.srcdoc =
+            '<script>Reflect.apply(window.postMessage,parent,[' +
+            payload +
+            ', ' +
+            JSON.stringify(location.origin) +
+            '])<' +
+            '/script>';
+          document.body.appendChild(node);
+          return node;
+        });
+        try {
+          return await done;
+        } finally {
+          window.removeEventListener('message', receive);
+          for (const node of frames) node.remove();
+        }
+      }, offer);
+      expect(foreignOffers).toEqual(['opaque-origin', 'same-origin']);
+      expect(nativeEventOpens).toBe(0);
+      await page.evaluate(() => Reflect.set(window, '__acceptMuxOffer', true));
+      await expect.poll(() => nativeEventOpens).toBe(1);
+      const attempts = await getAttempts();
+      expect(attempts).toBeGreaterThanOrEqual(3);
+      await editor.waitFor();
+      await workbench.locator('html').evaluate((_, offer) => {
+        Reflect.apply(window.postMessage, parent, [offer, location.origin]);
+      }, offer);
+      await expect.poll(getAttempts).toBe(attempts + 1);
+      expect(nativeEventOpens).toBe(1);
+      expect(socketCount).toBe(1);
+    }
     if (wrapsChildSocket) {
       await page
         .locator('iframe')

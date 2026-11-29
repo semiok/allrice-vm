@@ -5,6 +5,7 @@ import {
   pageRevoked,
   pageStartupFailed,
   readPageMessage,
+  sendPageMessage,
 } from './page-messages.ts';
 
 import {
@@ -106,8 +107,8 @@ export const initialDocumentLifecycle = `(() => {
   }) : undefined;
   let claimed = false;
   let complete = false;
-  const send = (type, state) =>
-    parent.postMessage({ type, scopeId, state }, location.origin);
+  const post = (${sendPageMessage.toString()});
+  const send = (type, state) => post(parent, { type, scopeId, state });
   const stop = () => {
     if (controller.signal.aborted) return;
     controller.abort();
