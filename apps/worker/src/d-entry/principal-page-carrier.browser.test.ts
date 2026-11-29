@@ -915,19 +915,19 @@ it
       options: materialOptions,
     };
     const late = deferred();
-    const candidate: EmployeeMemoryRecord = {
+    const candidate = {
       id: randomUUID(),
       summary: '以后要喊我哥',
-      details: null,
       hasDetails: false,
       state: 'pending',
       revision: 1,
       pairDigest: `sha256:${'a'.repeat(64)}`,
       capturedAt: '2026-11-28T00:00:00.000Z',
       updatedAt: '2026-11-28T00:00:00.000Z',
-    };
-    let memoryRow: EmployeeMemoryRecord | undefined;
-    const candidateRead = deferred();
+    } as const satisfies Omit<EmployeeMemoryRecord, 'details'>;
+    let memoryRow: Omit<EmployeeMemoryRecord, 'details'> | undefined;
+    let memoryReads = 0;
+    let candidateReads = 0;
     const releaseCandidate = deferred();
     if (memoryRefresh)
       closes.push(async () => {
@@ -966,11 +966,11 @@ it
           expect(request.headers['x-allrice-expected-viewer-id']).toBe(
             f.identity.personId,
           );
-          const { details: _details, ...row } = memoryRow ?? candidate;
-          const pending = memoryRow?.state === 'pending' ? [row] : [];
-          const active = memoryRow?.state === 'active' ? [row] : [];
+          memoryReads++;
+          const pending = memoryRow?.state === 'pending' ? [memoryRow] : [];
+          const active = memoryRow?.state === 'active' ? [memoryRow] : [];
           if (pending.length) {
-            candidateRead.resolve();
+            candidateReads++;
             await releaseCandidate.promise;
           }
           return await copy(
@@ -990,6 +990,18 @@ it
         }
         if (
           memoryRefresh &&
+          request.method === 'GET' &&
+          url.pathname === `/api/v1/memories/${candidate.id}`
+        ) {
+          return await copy(
+            Response.json({
+              schemaVersion: 2,
+              memory: { ...memoryRow, details: null },
+            }),
+          );
+        }
+        if (
+          memoryRefresh &&
           request.method === 'POST' &&
           url.pathname === `/api/v1/memories/${candidate.id}/promote`
         ) {
@@ -998,7 +1010,7 @@ it
           return await copy(
             Response.json({
               schemaVersion: 2,
-              memory: memoryRow,
+              memory: { ...memoryRow, details: null },
               counts: { pending: 0, active: 1, maxActive: 100 },
             }),
           );
@@ -2124,7 +2136,7 @@ it
       // status event ends the turn through the existing browser carrier.
       memoryRow = candidate;
       f.host.host.emit('api-session/status', root, false);
-      await candidateRead.promise;
+      await expect.poll(() => candidateReads).toBe(1);
       expect(await empty.isVisible()).toBe(true);
       expect(await panel.getByText('正在读取记忆…').count()).toBe(0);
       releaseCandidate.resolve();
@@ -2148,6 +2160,25 @@ it
         .getByRole('region', { name: '生效中' })
         .getByText(candidate.summary, { exact: true })
         .waitFor();
+      await panel.getByText(candidate.summary, { exact: true }).click();
+      await workbench
+        .getByRole('dialog')
+        .getByRole('button', { name: '修改', exact: true })
+        .click();
+      const draft = workbench.getByRole('dialog').getByLabel(/详细说明/);
+      await draft.fill('原样保留的编辑草稿');
+      // Exercise the actual dock collapse while the modal owns input focus.
+      await workbench
+        .locator(
+          '[aria-label="收起右侧边栏"], [aria-label="Collapse right sidebar"]',
+        )
+        .dispatchEvent('click');
+      await draft.waitFor({ state: 'hidden' });
+      const readsBeforeActivation = memoryReads;
+      await noPending.click();
+      await draft.waitFor();
+      await expect.poll(() => memoryReads).toBe(readsBeforeActivation + 1);
+      expect(await draft.inputValue()).toBe('原样保留的编辑草稿');
       await context.close();
       return;
     }

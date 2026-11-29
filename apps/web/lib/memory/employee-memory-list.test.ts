@@ -46,17 +46,20 @@ it('keeps the last list visible during a refresh and a transient error', async (
 });
 
 it('discards an older in-flight response after a new receipt or revoked access', async () => {
-  const stale = Promise.withResolvers<MemoryList>();
+  let resolve!: (page: MemoryList) => void;
+  const stale = new Promise<MemoryList>((done) => {
+    resolve = done;
+  });
   const list = vi
     .fn()
     .mockResolvedValueOnce(pending)
-    .mockReturnValueOnce(stale.promise)
+    .mockReturnValueOnce(stale)
     .mockRejectedValueOnce(new MemoryAccessLost());
   const source = createEmployeeMemoryList(list);
   await source.refresh();
   const obsolete = source.refresh();
   await source.refresh();
-  stale.resolve(pending);
+  resolve(pending);
   await obsolete;
   expect(source.getSnapshot()).toMatchObject({
     page: null,

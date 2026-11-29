@@ -3,6 +3,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useSyncExternalStore,
@@ -58,6 +59,7 @@ export function EmployeeMemoryManager(props: Props) {
 }
 function Manager(props: Props & { writes: MemoryWriteStore }) {
   const alive = useRef(true);
+  const active = useRef(props.active !== false);
   const source = useRef({});
   const client = useMemo(
     () =>
@@ -94,6 +96,9 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
       alive.current = false;
     };
   }, []);
+  useLayoutEffect(() => {
+    active.current = props.active !== false;
+  }, [props.active]);
   const available = useCallback(() => {
     if (!alive.current || props.lifetimeSignal?.aborted) return false;
     try {
@@ -144,7 +149,7 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
     return () => window.removeEventListener('allrice:memory-changed', listener);
   }, [load, props.listSource, props.pageWrites, props.scopeId]);
   function assertTab() {
-    if (!available())
+    if (!active.current || !available())
       throw new DOMException('Memory panel is closed', 'AbortError');
   }
   async function changed(
@@ -153,9 +158,15 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
     try {
       if (props.pageWrites)
         await props.pageWrites.mutate(intent, assertTab, source.current);
-      else if (intent.action === 'save')
-        await client.save(intent.pair, intent.row);
-      else await client[intent.action](intent.row);
+      else {
+        const writer = employeeMemoryClient(props, props.writes, {
+          lifetimeSignal: props.lifetimeSignal,
+          assertCurrent: assertTab,
+        });
+        if (intent.action === 'save')
+          await writer.save(intent.pair, intent.row);
+        else await writer[intent.action](intent.row);
+      }
     } catch (cause) {
       // Only a verified 201/200/204 receipt resolves.
       if (available() && cause instanceof MemoryAccessLost) clearPrivate();
