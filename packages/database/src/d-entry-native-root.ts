@@ -394,9 +394,10 @@ async function findPageRoot(
   identity: DEntryIdentity,
   vmId: string,
   nativeSessionId: string,
+  includeTitle = false,
 ) {
   const [row] =
-    await sql`select id,title,d_entry_native_root from allrice_chat_sessions
+    await sql`select id,d_entry_native_root ${includeTitle ? sql`,title` : sql``} from allrice_chat_sessions
     where organization_id=${identity.organizationId} and workspace_id=${identity.workspaceId}
       and owner_id=${identity.personId} and visibility='private'
       and coalesce(employee_instance_id,employee_assignment_id)=${identity.employeeInstanceId}
@@ -406,7 +407,8 @@ async function findPageRoot(
   return (
     row && {
       ...projectPin(row.d_entry_native_root, { ...identity, threadId: row.id }),
-      sessionTitle: typeof row.title === 'string' ? row.title : undefined,
+      ...(includeTitle &&
+        typeof row.title === 'string' && { sessionTitle: row.title }),
     }
   );
 }
@@ -435,6 +437,7 @@ export async function getDEntryPageNativeRoot(
     identity,
     vmId,
     nativeSessionId,
+    options?.includeTitle,
   );
   if (!registered) return;
   const currentPin = await getDEntryNativeRootPin(context, {
