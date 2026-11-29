@@ -221,6 +221,8 @@ it
     const warmRefresh = scenario === 'refresh';
     const reconnect = scenario.startsWith('reconnect-');
     let reconnectDenied = false;
+    let readReconnectDirectory: (() => Response) | undefined;
+    const reconnectedEmployee = '重连后刷新的员工目录';
     let replacementDocumentFailed = false;
     let unavailableSessionReads = 0;
     const holdPromptReply = deferred();
@@ -1115,6 +1117,25 @@ it
           );
         }
         if (realShell) {
+          if (reconnect && url.pathname === '/api/v1/workspace') {
+            if (
+              request.headers['x-allrice-expected-session-id'] !==
+                f.context.sessionId ||
+              request.headers['x-allrice-expected-viewer-id'] !==
+                f.identity.personId ||
+              request.headers['x-allrice-organization-id'] !==
+                f.identity.organizationId ||
+              url.searchParams.get('workspaceId') !== f.selection.workspaceId ||
+              url.searchParams.get('employeeInstanceId') !==
+                f.selection.employeeInstanceId ||
+              url.searchParams.get('threadId') !== f.selection.threadId ||
+              url.searchParams.get('entry') !== '4.0'
+            )
+              return response.writeHead(403).end();
+            return await copy(
+              readReconnectDirectory?.() ?? new Response(null, { status: 503 }),
+            );
+          }
           if (url.pathname === '/api/v1/auth/session') {
             if (reconnectDenied && scenario === 'reconnect-exhausted') {
               unavailableSessionReads++;
@@ -1592,6 +1613,18 @@ it
           })),
         };
         if (!scopeId) return response.writeHead(404).end();
+        if (reconnect)
+          readReconnectDirectory = () =>
+            Response.json({
+              ...directory,
+              employees: directory.employees.map((employee) => ({
+                ...employee,
+                currentVersion: {
+                  ...employee.currentVersion,
+                  manifest: { name: reconnectedEmployee },
+                },
+              })),
+            });
         const bootstrap = await f.publish('bootstrap', scopeId, {
           threadId: selection.threadId,
           employeeInstanceId: selection.employeeInstanceId,
@@ -2276,6 +2309,10 @@ it
       ) {
         await banner.waitFor({ state: 'detached' }).catch(diagnostic);
         await editor.fill('重连后可编辑', { timeout: 15_000 });
+        await workbench
+          .getByText(reconnectedEmployee, { exact: true })
+          .waitFor()
+          .catch(diagnostic);
         expect(await app.getAttribute('data-scope-id')).not.toBe(oldScope);
         expect(await app.getAttribute('data-thread-id')).toBe(
           f.selection.threadId,
