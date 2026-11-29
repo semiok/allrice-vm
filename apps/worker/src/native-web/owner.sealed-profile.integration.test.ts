@@ -17,6 +17,7 @@ import {
   readReleasedGuestProfile,
 } from '../d-entry/released-profile.js';
 import { setupNativeWebFixture } from './owner.native.fixture.js';
+import * as NativeTransport from './transport.js';
 
 const roots: string[] = [];
 const cleanup: (() => Promise<void>)[] = [];
@@ -72,6 +73,30 @@ it(
     timeout: 30_000,
   },
   async () => {
+    let sendCatalogFault = false;
+    const fault = {
+      code: 'gateway/internal',
+      message: 'Fixture native catalog fault',
+      details: { fixture: 'matched envelope' },
+    };
+    const makeTransport = NativeTransport.nativeWebTransport;
+    const spy = vi
+      .spyOn(NativeTransport, 'nativeWebTransport')
+      .mockImplementation((...args) => {
+        const transport = makeTransport(...args);
+        return {
+          ...transport,
+          async readUnaryReply(...request) {
+            const wire = await transport.readUnaryReply(...request);
+            if (!sendCatalogFault || request[0] !== 'session/list') return wire;
+            return JSON.stringify({
+              ...JSON.parse(wire),
+              result: { ok: false, error: fault },
+            });
+          },
+        };
+      });
+    cleanup.push(async () => spy.mockRestore());
     const f = await setupNativeWebFixture(
       releasedCli(),
       roots,
@@ -103,6 +128,13 @@ it(
     ).rejects.toBe(revoked);
     expect(readSettled).toHaveBeenCalledOnce();
     expect(f.owner.controlReady()).toBe(true);
+    sendCatalogFault = true;
+    const faultSettled = vi.fn();
+    await expect(
+      f.owner.readSessionsFor(f.context, active, faultSettled),
+    ).resolves.toMatchObject({ ok: false, error: fault });
+    expect(faultSettled).toHaveBeenCalledOnce();
+    sendCatalogFault = false;
     await expect(
       f.owner.readScheduleCatalog(async () => {
         throw revoked;

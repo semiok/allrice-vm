@@ -519,7 +519,7 @@ export async function openNativeWebOwner(input: {
           throw error;
         }
         const result = readSettled
-          ? await readOwnedSessions(readSettled)
+          ? await readOwnedSessions(current, readSettled)
           : await root.remote.session.list({}, current);
         await assertCurrent(current);
         current.throwIfAborted();
@@ -634,7 +634,10 @@ export async function openNativeWebOwner(input: {
     if (result.ok) return result.value;
     throw new PersonVmError('PROVIDER_FAILED');
   }
-  async function readOwnedSessions(readSettled: () => void) {
+  async function readOwnedSessions(
+    caller: AbortSignal,
+    readSettled: () => void,
+  ) {
     // After dispatch, the read belongs to the native owner. Losing a browser
     // must not discard the answer that proves it joined. Only the exact wire
     // reply, including a native application error, supplies that proof.
@@ -643,15 +646,35 @@ export async function openNativeWebOwner(input: {
       .input({ strict: true })
       .create()
       .parse({ _request: {} });
+    // Keep the original lifetime for a live request. Only a disconnected
+    // caller switches to a bounded wait for independently owned retirement.
+    const retirement = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const disconnected = () => {
+      if (timer || signal.aborted) return;
+      timer = setTimeout(
+        () =>
+          retirement.abort(
+            new DOMException(
+              'Native catalog retirement timed out',
+              'TimeoutError',
+            ),
+          ),
+        input.launch.auth.timeoutMs,
+      );
+      timer.unref();
+    };
+    caller.addEventListener('abort', disconnected, { once: true });
+    if (caller.aborted) disconnected();
     const result = await readUnaryReply(
       'session/list',
       args,
-      AbortSignal.any([
-        signal,
-        AbortSignal.timeout(input.launch.auth.timeoutMs),
-      ]),
+      AbortSignal.any([signal, retirement.signal]),
       { fullSessionCatalog: true },
-    );
+    ).finally(() => {
+      caller.removeEventListener('abort', disconnected);
+      clearTimeout(timer);
+    });
     readSettled();
     if (!result.ok) {
       // Match the native client's reconstruction of a validated JSON fault,
