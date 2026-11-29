@@ -180,6 +180,8 @@ it
     'memory-refresh',
     'cross-retain',
     'cross-retain-reconnect-login',
+    'outer-sidebar-retain',
+    'outer-sidebar-automations',
     'baseline',
     'attached',
     'unattached',
@@ -210,7 +212,10 @@ it
     const coldAssets = scenario === 'cold-assets';
     const bench = coldAssets && process.env.ALLRICE_RUN_ASSET_BENCH;
     const stall = scenario === 'stall';
-    const automation = scenario.startsWith('native-automations');
+    const outerSidebar = scenario.startsWith('outer-sidebar');
+    const automation =
+      scenario.startsWith('native-automations') ||
+      scenario === 'outer-sidebar-automations';
     const oneEmployee = scenario === 'native-automations-single';
     const switching =
       scenario === 'switch' || scenario === 'baseline' || automation;
@@ -228,7 +233,10 @@ it
     const memoryRefresh = scenario === 'memory-refresh';
     const automationsReturn = scenario === 'automations-return';
     const parkedLoginChange = scenario === 'cross-retain-reconnect-login';
-    const crossRetain = scenario === 'cross-retain' || parkedLoginChange;
+    const crossRetain =
+      scenario === 'cross-retain' ||
+      parkedLoginChange ||
+      scenario === 'outer-sidebar-retain';
     const warmRefresh = scenario === 'refresh';
     const reconnect = scenario.startsWith('reconnect-');
     let reconnectDenied = false;
@@ -245,6 +253,7 @@ it
     const usePublicFiles = coldAssets || initialWarmIdentity;
     const realShell =
       switching ||
+      outerSidebar ||
       nativeCreate ||
       usePublicFiles ||
       wallet ||
@@ -430,6 +439,61 @@ it
         ...employees.map(({ identity }) => identity.employeeInstanceId),
       ].map((id, index) => [id, index === 0 ? '小夯哥' : '大航哥']),
     );
+    let appearance = 'light';
+    const appearanceWrites: string[] = [];
+    const catalogStamp = '2026-01-01T00:00:00.000Z';
+    const outerDirectory = () => {
+      const people = [
+        f.identity,
+        ...employees
+          .filter((employee) => !employee.revoked.signal.aborted)
+          .map((employee) => employee.identity),
+      ];
+      const threads = [
+        ...people,
+        ...(switching ? [{ ...f.identity, threadId: otherThread }] : []),
+        ...(automationCreatedThread
+          ? [{ ...f.identity, threadId: automationCreatedThread }]
+          : []),
+      ];
+      return {
+        organizationId: f.identity.organizationId,
+        workspaceId: f.identity.workspaceId,
+        viewerId: f.identity.personId,
+        employees: people.map((item) => {
+          const id = item.employeeInstanceId;
+          const version = {
+            id: item.employeeVersionId,
+            manifest: { name: employeeNames.get(id) ?? '新员工' },
+          };
+          return {
+            id,
+            instanceId: id,
+            employeeId: id,
+            isDefault: id === f.identity.employeeInstanceId,
+            currentVersion: version,
+            versions: [version],
+          };
+        }),
+        sessions: threads.map((item) => ({
+          id: item.threadId!,
+          organizationId: item.organizationId,
+          workspaceId: item.workspaceId,
+          employeeAssignmentId: item.employeeInstanceId,
+          employeeInstanceId: item.employeeInstanceId,
+          employeeVersionId: item.employeeVersionId,
+          ownerId: item.personId,
+          title:
+            item.threadId === otherThread
+              ? '第二条已存在对话'
+              : '第一条已存在对话',
+          updatedAt: catalogStamp,
+          createdAt: catalogStamp,
+          archivedAt: null,
+          visibility: 'private',
+        })),
+      };
+    };
     const scheduleWrites: {
       employeeId: string;
       endpoint: string;
@@ -655,7 +719,8 @@ it
               createRoot(document.getElementById('root')).render(
                 <EmployeeNativePage prepare query={location.search.slice(1)}
                   warmIdentity={JSON.parse(document.getElementById('warm-identity')?.textContent ?? 'null') ?? undefined}
-                  startupAssetUrls={JSON.parse(document.getElementById('startup-assets')?.textContent ?? '[]')} />);`,
+                  startupAssetUrls={JSON.parse(document.getElementById('startup-assets')?.textContent ?? '[]')}
+                  outerSidebar={${outerSidebar}} />);`,
             loader: 'tsx',
             resolveDir: join(process.cwd(), 'apps/web'),
           },
@@ -1355,6 +1420,43 @@ it
           );
         }
         if (realShell) {
+          if (outerSidebar && url.pathname === '/api/v1/workspace') {
+            if (
+              request.headers['x-allrice-expected-session-id'] !==
+                f.context.sessionId ||
+              request.headers['x-allrice-expected-viewer-id'] !==
+                f.identity.personId ||
+              request.headers['x-allrice-organization-id'] !==
+                f.identity.organizationId ||
+              url.searchParams.get('threadId') !== null ||
+              url.searchParams.get('entry') !== '4.0'
+            )
+              return response.writeHead(403).end();
+            return await copy(Response.json(outerDirectory()));
+          }
+          if (outerSidebar && url.pathname === '/api/v1/me/preferences') {
+            if (request.method === 'PATCH') {
+              if (
+                request.headers['x-allrice-expected-viewer-id'] !==
+                  f.identity.personId ||
+                request.headers['x-allrice-expected-session-id'] !==
+                  f.context.sessionId
+              )
+                return response.writeHead(409).end();
+              const chunks: Buffer[] = [];
+              for await (const chunk of request) chunks.push(chunk);
+              appearance = JSON.parse(
+                Buffer.concat(chunks).toString(),
+              ).appearance;
+              appearanceWrites.push(appearance);
+            }
+            return await copy(
+              Response.json({
+                viewerId: f.identity.personId,
+                preferences: { appearance },
+              }),
+            );
+          }
           if (reconnect && url.pathname === '/api/v1/workspace') {
             if (
               request.headers['x-allrice-expected-session-id'] !==
@@ -1822,43 +1924,57 @@ it
           id: identity.employeeVersionId,
           manifest: { name: 'Fixture employee' },
         };
-        const directory = {
-          ...identity,
-          viewerId: identity.personId,
-          employees: [
-            f.selection.employeeInstanceId,
-            ...employees.map(({ identity }) => identity.employeeInstanceId),
-          ].map((id) => ({
-            id,
-            employeeId: id,
-            isDefault: id === f.selection.employeeInstanceId,
-            currentVersion: automation
-              ? { ...version, manifest: { name: employeeNames.get(id)! } }
-              : version,
-            versions: [version],
-          })),
-          sessions: (switching ||
-          createAfterSwitch ||
-          outerCreated ||
-          crossRetain
-            ? [
-                f.selection.threadId,
-                ...(crossRetain ? [] : [otherThread]),
-                ...employees.map(({ identity }) => identity.threadId!),
-                ...(automationCreatedThread ? [automationCreatedThread] : []),
-              ]
-            : [selection.threadId]
-          ).map((id) => ({
-            id,
-            employeeInstanceId:
-              employees.find(({ identity }) => identity.threadId === id)
-                ?.identity.employeeInstanceId ?? f.selection.employeeInstanceId,
-            ownerId: identity.personId,
-            updatedAt: '2026-01-01T00:00:00.000Z',
-            createdAt: '2026-01-01T00:00:00.000Z',
-            title: id === otherThread ? '第二条已存在对话' : '第一条已存在对话',
-          })),
-        };
+        const directory = outerSidebar
+          ? {
+              ...outerDirectory(),
+              employees: outerDirectory().employees.filter(
+                ({ instanceId }) => instanceId === selection.employeeInstanceId,
+              ),
+              sessions: outerDirectory().sessions.filter(
+                ({ id }) => id === selection.threadId,
+              ),
+            }
+          : {
+              ...identity,
+              viewerId: identity.personId,
+              employees: [
+                f.selection.employeeInstanceId,
+                ...employees.map(({ identity }) => identity.employeeInstanceId),
+              ].map((id) => ({
+                id,
+                employeeId: id,
+                isDefault: id === f.selection.employeeInstanceId,
+                currentVersion: automation
+                  ? { ...version, manifest: { name: employeeNames.get(id)! } }
+                  : version,
+                versions: [version],
+              })),
+              sessions: (switching ||
+              createAfterSwitch ||
+              outerCreated ||
+              crossRetain
+                ? [
+                    f.selection.threadId,
+                    ...(crossRetain ? [] : [otherThread]),
+                    ...employees.map(({ identity }) => identity.threadId!),
+                    ...(automationCreatedThread
+                      ? [automationCreatedThread]
+                      : []),
+                  ]
+                : [selection.threadId]
+              ).map((id) => ({
+                id,
+                employeeInstanceId:
+                  employees.find(({ identity }) => identity.threadId === id)
+                    ?.identity.employeeInstanceId ??
+                  f.selection.employeeInstanceId,
+                ownerId: identity.personId,
+                updatedAt: '2026-01-01T00:00:00.000Z',
+                createdAt: '2026-01-01T00:00:00.000Z',
+                title:
+                  id === otherThread ? '第二条已存在对话' : '第一条已存在对话',
+              })),
+            };
         if (!scopeId) return response.writeHead(404).end();
         if (reconnect)
           readReconnectDirectory = () =>
@@ -1889,6 +2005,7 @@ it
         const bootJson = JSON.stringify(published).replaceAll('<', '\\u003c');
         const lifecycle = `<script data-scope-id="${scopeId}" data-public-startup-bundles='${JSON.stringify(earlyUrls)}'>${initialDocumentLifecycle}</script>`;
         const html = `<!doctype html>
+          ${outerSidebar && url.searchParams.get('embed') === '1' ? '<html data-allrice-embed-no-sidebar data-allrice-outer-sidebar>' : ''}
           ${wallet ? '<script>' + walletInterference(true, scenario === 'wallet-storage', scenario === 'wallet-owned-error', scenario === 'wallet-write') + '</script>' : ''}
           ${refreshBenchmark ? lifecycle : ''}
           ${usePublicFiles ? managedPreloads : ''}
@@ -2923,7 +3040,7 @@ it
       const currentWorkbench = () =>
         page.locator('iframe:visible').contentFrame();
       const openManager = async () => {
-        await currentWorkbench()
+        await (outerSidebar ? page : currentWorkbench())
           .locator('#chat-sidebar')
           .getByRole('button', { name: '自动化任务', exact: true })
           .click();
@@ -3056,7 +3173,7 @@ it
         );
         await expect
           .poll(() =>
-            currentWorkbench()
+            (outerSidebar ? page : currentWorkbench())
               .locator(`[data-row-key="session:${cross.identity.threadId}"]`)
               .getAttribute('aria-selected'),
           )
@@ -3144,6 +3261,22 @@ it
         });
       const scope = async () => (await app.getAttribute('data-scope-id'))!;
       const firstScope = await scope();
+      let outerSidebarNode:
+        Awaited<ReturnType<typeof page.locator>> | undefined;
+      if (outerSidebar) {
+        outerSidebarNode = page.locator('#chat-sidebar');
+        await outerSidebarNode.waitFor();
+        await outerSidebarNode.evaluate((node) => {
+          node.setAttribute('data-original-sidebar', 'true');
+        });
+        expect(await workbench.locator('#chat-sidebar').count()).toBe(0);
+        expect(
+          await workbench
+            .locator('main')
+            .first()
+            .evaluate((node) => node.getBoundingClientRect().left),
+        ).toBe(0);
+      }
       const scroll = workbench.locator('[data-conversation-scroll]');
       await workbench.getByText('供滚动验收的第14个回答').waitFor();
       const readingTop = await scroll.evaluate((node) => {
@@ -3176,8 +3309,9 @@ it
         });
         update();
       });
+      const sidebarRoot = outerSidebar ? page : workbench;
       const choose = async (employeeInstanceId: string) => {
-        const row = workbench.locator(
+        const row = sidebarRoot.locator(
           '[data-row-key="workspace:' + employeeInstanceId + '"]',
         );
         await row.evaluate((node) => {
@@ -3319,6 +3453,12 @@ it
         expect(await editor.innerText()).toBe('第二位员工的独立草稿');
       }
       expect(await pending.count()).toBe(0);
+      if (outerSidebarNode) {
+        expect(
+          await outerSidebarNode.getAttribute('data-original-sidebar'),
+        ).toBe('true');
+        expect(await page.locator('#chat-sidebar').count()).toBe(1);
+      }
       expect({ documentLoads, socketCount }).toEqual(network);
       expect(closedSockets.has(firstScope)).toBe(false);
       expect(closedSockets.has(secondScope)).toBe(false);
@@ -3331,6 +3471,36 @@ it
             socketCount,
           }),
       );
+
+      if (outerSidebar) {
+        const launcher = page.getByRole('button', {
+          name: '设置',
+          exact: true,
+        });
+        const automationButton = page.getByRole('button', {
+          name: '自动化任务',
+          exact: true,
+        });
+        expect((await launcher.boundingBox())?.x).toBe(
+          (await automationButton.boundingBox())?.x,
+        );
+        await launcher.click();
+        const dialog = workbench.getByRole('dialog');
+        await dialog.getByText('通用设置', { exact: true }).first().waitFor();
+        await dialog.getByText('账号管理', { exact: true }).first().waitFor();
+        await page.keyboard.press('Escape');
+        await dialog.waitFor({ state: 'hidden' });
+        await expect
+          .poll(() =>
+            launcher.evaluate((node) => node === document.activeElement),
+          )
+          .toBe(true);
+        await page.keyboard.press('Alt+Meta+Comma');
+        await dialog.waitFor();
+        await page.keyboard.press('Escape');
+        await dialog.waitFor({ state: 'hidden' });
+        expect(appearanceWrites).toEqual([]);
+      }
 
       await open(c);
       const thirdScope = await scope();

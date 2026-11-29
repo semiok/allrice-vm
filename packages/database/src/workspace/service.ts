@@ -805,14 +805,15 @@ export function readDEntrySidebarSessionPage(
     | 'archivedOnly'
     | 'includeEmployeeGroups'
     | 'employeeInstanceId'
-  > = {},
+  > & { threadId?: string } = {},
 ) {
+  const { threadId, ...page } = options;
   return readChatSessionPage(
     context,
     workspaceId,
-    { ...options, cursor, limit: 50 },
+    { ...page, cursor, limit: 50 },
     sql,
-    { employeeIds: currentEmployeeIds },
+    { employeeIds: currentEmployeeIds, threadId },
   );
 }
 
@@ -821,7 +822,7 @@ async function readChatSessionPage(
   workspaceIdInput: string,
   options: ChatSessionPageOptions,
   sql: ReturnType<typeof getDatabase> | TransactionSql,
-  dEntry?: { employeeIds: readonly string[] | undefined },
+  dEntry?: { employeeIds: readonly string[] | undefined; threadId?: string },
 ) {
   const workspaceId = await resolveWorkspaceId(context, workspaceIdInput, sql);
   const cursor = decodeCursor(options.cursor);
@@ -836,6 +837,7 @@ async function readChatSessionPage(
     ? sql`and s.owner_id=${requireUser(context)}
       and s.execution_generation='4.0'
       and s.d_entry_native_root->>'nativeSessionId' is not null
+      ${dEntry.threadId ? sql`and s.id=${dEntry.threadId}` : sql``}
       ${
         dEntry.employeeIds
           ? sql`and coalesce(s.employee_instance_id,s.employee_assignment_id)

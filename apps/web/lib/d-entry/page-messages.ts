@@ -1,4 +1,5 @@
 import type {
+  Appearance,
   ChatSessionSchema,
   DEntryPageSwitchResultSchema,
 } from '@allrice/contracts';
@@ -40,6 +41,19 @@ export type PageNativeThreadRegistration = {
 };
 
 export const pageSkillsRefreshed = 'allrice:d-entry:skills-refreshed';
+
+export const pageWorkbenchCommand = 'allrice:d-entry:workbench-command';
+export const pageWorkbenchState = 'allrice:d-entry:workbench-state';
+
+export type WorkbenchCommand =
+  | { action: 'settings' | 'automations' }
+  | { action: 'appearance'; preference: Appearance };
+
+export function readWorkbenchAppearance(
+  value: unknown,
+): Appearance | undefined {
+  if (value === 'light' || value === 'dark' || value === 'system') return value;
+}
 
 type ActiveSessionArchive = (
   sender: Window,

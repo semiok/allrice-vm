@@ -167,7 +167,7 @@ export async function readDEntryEmployeeDirectory(
   context: RequestContext,
   input: unknown,
   signal: AbortSignal,
-  options: { allowEmployeeOnly?: boolean } = {},
+  options: { allowEmployeeOnly?: boolean; documentOnly?: boolean } = {},
 ) {
   const identity = await requireDEntryNativeIdentity(context, input);
   if (!identity.threadId && !options.allowEmployeeOnly)
@@ -180,11 +180,14 @@ export async function readDEntryEmployeeDirectory(
       const policy = await readDEntryReleasePolicy(sql);
       if (!hasDEntryPersonRelease(policy, identity))
         throw new DataAccessError('authorization_denied');
-      const instances = await listEmployeeInstances(
+      const owned = await listEmployeeInstances(
         scope,
         identity.workspaceId,
         sql,
       );
+      const instances = options.documentOnly
+        ? owned.filter(({ id }) => id === identity.employeeInstanceId)
+        : owned;
       if (!instances.some(({ id }) => id === identity.employeeInstanceId))
         throw new DataAccessError('authorization_denied');
       signal.throwIfAborted();
@@ -255,6 +258,9 @@ export async function readDEntryEmployeeDirectory(
           employeeIds,
           cursor,
           sql,
+          options.documentOnly && identity.threadId
+            ? { threadId: identity.threadId }
+            : undefined,
         );
         sessions.push(...page.sessions);
         cursor = page.nextCursor ?? undefined;

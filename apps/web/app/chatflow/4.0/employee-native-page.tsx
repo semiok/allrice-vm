@@ -34,6 +34,8 @@ import {
   pageThreadSwitchPrepared,
   pageThreadSelected,
   pageNativeThreadSelected,
+  pageWorkbenchCommand,
+  pageWorkbenchState,
   pageRevoked,
   pageStartupFailed,
   readPageMessage,
@@ -220,6 +222,7 @@ type EmployeeNativePageProps = {
   initialUnavailable?: boolean;
   startupAssetUrls?: readonly string[];
   warmIdentity?: DEntryIdentity;
+  outerSidebar?: boolean;
 };
 
 export function EmployeeNativePage(props: EmployeeNativePageProps) {
@@ -229,6 +232,7 @@ export function EmployeeNativePage(props: EmployeeNativePageProps) {
   return (
     <EmployeeNativeFrameShell
       initial={initial}
+      outerSidebar={props.outerSidebar}
       renderFrame={(frame, owner, pendingArea) => (
         <EmployeeNativePane
           {...props}
@@ -253,6 +257,7 @@ function EmployeeNativePane({
   initialUnavailable = false,
   startupAssetUrls = noStartupAssets,
   warmIdentity,
+  outerSidebar = false,
   owner,
   pendingArea,
 }: EmployeeNativePageProps & {
@@ -335,6 +340,9 @@ function EmployeeNativePane({
     let scopeId: string | undefined;
     let unbindMemoryWrites: (() => void) | undefined;
     let resourceScopeId: string | undefined;
+    let documentIdentity: DEntryIdentity | undefined;
+    let archiveForOuter:
+      ((id: string, stop: boolean) => Promise<Response>) | undefined;
     let navigating = false;
     let navigationClosed = false;
     let pendingNavigation:
@@ -1118,7 +1126,15 @@ function EmployeeNativePane({
               visibleControl(
                 conversation?.querySelector('[data-composer-seat]'),
               );
-        if (!ready || !document.getElementById('chat-sidebar')) return;
+        if (
+          !ready ||
+          (outerSidebar
+            ? !document.documentElement.hasAttribute(
+                'data-allrice-outer-sidebar',
+              )
+            : !document.getElementById('chat-sidebar'))
+        )
+          return;
         mountObserver?.disconnect();
         window.clearTimeout(timer);
         editorMounted = true;
@@ -1131,7 +1147,11 @@ function EmployeeNativePane({
           nextQuery.current = displayedQuery.current = selectedQuery;
           if (owner) {
             const app = document.getElementById('app');
-            owner.activate(selectedQuery, app?.dataset.loginSessionId);
+            owner.activate(
+              selectedQuery,
+              app?.dataset.loginSessionId,
+              documentIdentity,
+            );
           } else commitRoute(selectedQuery, false);
         }
       };
@@ -1186,7 +1206,20 @@ function EmployeeNativePane({
         !navigationClosed &&
         !remoteRevoked
       ) {
-        if (data.type === pageDirectoryChanged) owner.directoryChanged();
+        if (
+          data.type === pageDirectoryChanged &&
+          (!outerSidebar || data.resourceScopeId === resourceScopeId)
+        )
+          owner.directoryChanged();
+        if (
+          outerSidebar &&
+          data.type === pageWorkbenchState &&
+          owner.interactive() &&
+          !switching &&
+          !navigating &&
+          data.resourceScopeId === resourceScopeId
+        )
+          owner.workbenchState(data);
         if (data.type === pageDirectoryLoginChanged)
           void owner.confirmLogin().catch(() => {});
       }
@@ -1515,10 +1548,12 @@ function EmployeeNativePane({
     ) {
       const issued = opened.scopeReference;
       scopeId = resourceScopeId = issued.scopeId;
+      documentIdentity = identity;
       bindingRef = opened.bindingRef;
       selectedEmployee = selection;
       frameSelection.current = selection;
       params.set('scopeId', issued.scopeId);
+      if (outerSidebar) params.set('embed', '1');
       if (prepare) {
         const bindings: NonNullable<
           ActiveSessionArchiveHost['__ALLRICE_ARCHIVE_ACTIVE_SESSIONS__']
@@ -1526,6 +1561,21 @@ function EmployeeNativePane({
         bindings.set(issued.scopeId, (...args) =>
           archiveActiveSession(identity, ...args),
         );
+        archiveForOuter = (id, stop) => {
+          const sender = frame.current?.contentWindow;
+          if (!sender || scopeId !== issued.scopeId || !resourceScopeId)
+            return Promise.reject(
+              new DOMException('Employee page is closed', 'AbortError'),
+            );
+          return archiveActiveSession(
+            identity,
+            sender,
+            issued.scopeId,
+            resourceScopeId,
+            id,
+            stop,
+          );
+        };
         unregisterArchive = () => bindings.delete(issued.scopeId);
       }
       unbindMemoryWrites = bindMemoryWrites(
@@ -1947,6 +1997,33 @@ function EmployeeNativePane({
     });
     const unregister = owner?.register({
       element: () => frame.current,
+      command(command) {
+        const peer = frame.current?.contentWindow;
+        if (
+          !peer ||
+          !scopeId ||
+          !resourceScopeId ||
+          !editorMounted ||
+          detached ||
+          navigating ||
+          navigationClosed ||
+          remoteRevoked ||
+          switching ||
+          (command.action !== 'appearance' && !owner.interactive())
+        )
+          return false;
+        peer.postMessage(
+          { type: pageWorkbenchCommand, scopeId, resourceScopeId, ...command },
+          location.origin,
+        );
+        return true;
+      },
+      archive: (id, stop) =>
+        archiveForOuter?.(id, stop) ??
+        Promise.reject(
+          new DOMException('Employee page is closed', 'AbortError'),
+        ),
+      archiveEmployee: () => leaveEmployeePage(selectedEmployee?.workspaceId),
       refreshDirectory() {
         if (
           scopeId &&
@@ -2004,6 +2081,7 @@ function EmployeeNativePane({
     prepare,
     initialUnavailable,
     owner,
+    outerSidebar,
   ]);
 
   useEffect(() => {
@@ -2023,7 +2101,10 @@ function EmployeeNativePane({
     />
   );
   return (
-    <main data-employee-selection={activeQuery}>
+    <main
+      data-employee-selection={activeQuery}
+      className={outerSidebar ? styles.outerPane : undefined}
+    >
       {[
         ...new Set([heldSource, source].filter((url): url is string => !!url)),
       ].map((url) => (
@@ -2048,7 +2129,7 @@ function EmployeeNativePane({
           style={{
             display: 'block',
             width: '100%',
-            height: '100dvh',
+            height: outerSidebar ? '100%' : '100dvh',
             border: 0,
           }}
         />

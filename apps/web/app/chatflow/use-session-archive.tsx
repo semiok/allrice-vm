@@ -750,6 +750,7 @@ export function useSessionArchive({
     loadMore: (employeeId: string) => void loadMore(employeeId),
     restore: (id: string) => act(id, false),
     renderActions,
+    dialogOpen: rename !== null || request !== null,
     overlays: (
       <>
         {rename?.scope === scope ? (

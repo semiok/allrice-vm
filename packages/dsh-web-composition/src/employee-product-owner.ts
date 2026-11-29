@@ -2,6 +2,8 @@ import type { Context } from '@deepseek-ai/cordis';
 import { ChatSessionSchema } from '@allrice/contracts';
 import type {} from '@deepseek-ai/dsh-client-ui-workspace/client';
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar-right/client';
+import type {} from '@deepseek-ai/dsh-client-ui-theme/client';
+import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client';
 import type { ConnectionHandle } from '@deepseek-ai/dsh-client-connection/client';
 import type { Workspace } from '../../../apps/web/app/chatflow/chatflow-types';
 import { employeeSkillHostCopy } from '../../../apps/web/app/chatflow/employee-skill-host-copy';
@@ -27,8 +29,11 @@ import {
   pageThreadScope,
   pageSkillsRefreshed,
   pageThreadSelected,
+  pageWorkbenchCommand,
+  pageWorkbenchState,
   type PageThreadScope,
   readPageMessage,
+  readWorkbenchAppearance,
 } from '../../../apps/web/lib/d-entry/page-messages';
 import { readEmployeeDocument } from '../../../apps/web/lib/d-entry/profile-browser';
 import { readEmployeeMemoryPageWrites } from '../../../apps/web/lib/memory/employee-memory-page-writes';
@@ -84,6 +89,9 @@ export function installEmployeeProductOwner(ctx: Context) {
   if (!data || signal.aborted) return true;
   const { scopeId, selection, viewerId, organizationId, nativeSessionId } =
     readEmployeeDocument(data);
+  const outerSidebar = document.documentElement.hasAttribute(
+    'data-allrice-outer-sidebar',
+  );
   if (!nativeSessionId || !selection.threadId)
     throw Error('Employee session unavailable');
   const threadId = selection.threadId;
@@ -126,6 +134,9 @@ export function installEmployeeProductOwner(ctx: Context) {
       loginSessionId: data.loginSessionId,
       isCurrentRoot: (id) => panelSelection(id) !== null,
       subscribe: panels.subscribe,
+      ...(outerSidebar && {
+        outer: { scopeId, resourceScopeId: () => resourceScopeId },
+      }),
     });
   const loginSessionId = data.loginSessionId;
   const ownerKey = [
@@ -166,13 +177,19 @@ export function installEmployeeProductOwner(ctx: Context) {
     if (employeeToRestore || window === parent) void refreshDirectory();
     if (window === parent) return;
     parent.postMessage(
-      { type: pageDirectoryChanged, scopeId },
+      { type: pageDirectoryChanged, scopeId, resourceScopeId },
       location.origin,
     );
   }
 
   async function refreshDirectory() {
-    if (directorySignal.aborted || !loginSessionId || switchingScope) return;
+    if (
+      outerSidebar ||
+      directorySignal.aborted ||
+      !loginSessionId ||
+      switchingScope
+    )
+      return;
     const previous = directoryRead;
     if (previous?.replacement && !previous.controller.signal.aborted) {
       // One replacement per in-flight round. Later notices still get a
@@ -372,9 +389,9 @@ export function installEmployeeProductOwner(ctx: Context) {
     if (
       root?.scopeId !== resourceScopeId ||
       !thread ||
-      !current?.tree ||
-      current.tree.activeId === thread ||
-      !current.tree.sessions.some((row) => row.id === thread)
+      thread === activeThreadId ||
+      (!outerSidebar &&
+        !current?.tree.sessions.some((row) => row.id === thread))
     )
       return;
     selectThread(thread);
@@ -724,6 +741,60 @@ export function installEmployeeProductOwner(ctx: Context) {
       },
     }),
   );
+
+  if (outerSidebar)
+    ctx.inject(['layout', 'theme'], (native) => {
+      const report = (state: object) => {
+        if (!signal.aborted && !switchingScope)
+          parent.postMessage(
+            { type: pageWorkbenchState, scopeId, resourceScopeId, ...state },
+            location.origin,
+          );
+      };
+      const currentPanel = () =>
+        native.layout.panelInfo.getSnapshot().activePanelId;
+      let preference: string | undefined;
+      native.on('theme/change', (state) => {
+        if (preference === undefined || preference === state.preference) return;
+        preference = state.preference;
+        const appearance = readWorkbenchAppearance(preference);
+        if (appearance && !document.documentElement.inert)
+          report({ appearance });
+      });
+      native.effect(() => {
+        const receive = (event: MessageEvent) => {
+          const message = readPageMessage(event, parent, scopeId);
+          if (
+            signal.aborted ||
+            switchingScope ||
+            message?.type !== pageWorkbenchCommand ||
+            message.resourceScopeId !== resourceScopeId
+          )
+            return;
+          if (message.action === 'appearance') {
+            const appearance = readWorkbenchAppearance(message.preference);
+            if (appearance) {
+              preference = appearance;
+              native.theme.setTheme(appearance);
+              report({ automationsOpen: currentPanel() === 'schedules' });
+            }
+          } else if (
+            message.action === 'automations' &&
+            !document.documentElement.inert
+          ) {
+            native.layout.selectPanel('schedules' as MainPanelId);
+          }
+        };
+        window.addEventListener('message', receive, { signal });
+        const off = native.layout.panelInfo.subscribe(() =>
+          report({ automationsOpen: currentPanel() === 'schedules' }),
+        );
+        return () => {
+          off();
+          window.removeEventListener('message', receive);
+        };
+      });
+    });
 
   function registerThread(event: Event) {
     if (signal!.aborted) return;

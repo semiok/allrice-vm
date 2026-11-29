@@ -86,6 +86,8 @@ export function useEmployeeSidebarManagement(
   return {
     archive,
     showArchive,
+    dialogOpen:
+      showArchive || !!details || !!confirmation || archive.dialogOpen,
     openArchive: () => setShowArchive(true),
     openDetails: setDetails,
     overlays: (
