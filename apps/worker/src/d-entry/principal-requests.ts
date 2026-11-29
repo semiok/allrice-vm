@@ -577,6 +577,11 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
           const lost = () => invalidate(admitted.reason);
           const principalLost = () => invalidate(scope?.revoked.reason);
           function fence(reason?: unknown) {
+            if (!ended.signal.aborted)
+              console.info('[d-entry.page-retirement]', {
+                scopeId,
+                operationId,
+              });
             pages.delete(scopeId);
             ended.abort(reason);
           }

@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import {
   access,
   mkdir,
@@ -17,6 +18,7 @@ import {
   readReleasedGuestProfile,
 } from '../d-entry/released-profile.js';
 import { setupNativeWebFixture } from './owner.native.fixture.js';
+import * as NativeTransport from './transport.js';
 
 const roots: string[] = [];
 const cleanup: (() => Promise<void>)[] = [];
@@ -72,6 +74,32 @@ it(
     timeout: 30_000,
   },
   async () => {
+    let catalogReply: 'normal' | 'matched fault' | 'wrong id' = 'normal';
+    const fault = {
+      code: 'gateway/internal',
+      message: 'Fixture native catalog fault',
+      details: { fixture: 'matched envelope' },
+    };
+    const makeTransport = NativeTransport.nativeWebTransport;
+    const spy = vi
+      .spyOn(NativeTransport, 'nativeWebTransport')
+      .mockImplementation((...args) => {
+        const transport = makeTransport(...args);
+        return {
+          ...transport,
+          async readUnaryReply(...request) {
+            const wire = await transport.readUnaryReply(...request);
+            if (catalogReply === 'normal' || request[0] !== 'session/list')
+              return wire;
+            return JSON.stringify(
+              catalogReply === 'wrong id'
+                ? { ...JSON.parse(wire), rpcId: randomUUID() }
+                : { ...JSON.parse(wire), result: { ok: false, error: fault } },
+            );
+          },
+        };
+      });
+    cleanup.push(async () => spy.mockRestore());
     const f = await setupNativeWebFixture(
       releasedCli(),
       roots,
@@ -96,6 +124,29 @@ it(
     expect(f.owner.controlReady()).toBe(true);
     expect((await f.owner.readSessions(active)).ok).toBe(true);
     const revoked = Error('fixture revoked catalogue caller');
+    const caller = new AbortController();
+    const readSettled = vi.fn(() => caller.abort(revoked));
+    await expect(
+      f.owner.readSessionsFor(f.context, caller.signal, readSettled),
+    ).rejects.toBe(revoked);
+    expect(readSettled).toHaveBeenCalledOnce();
+    expect(f.owner.controlReady()).toBe(true);
+    catalogReply = 'matched fault';
+    const faultSettled = vi.fn();
+    await expect(
+      f.owner.readSessionsFor(f.context, active, faultSettled),
+    ).resolves.toMatchObject({ ok: false, error: fault });
+    expect(faultSettled).toHaveBeenCalledOnce();
+    catalogReply = 'wrong id';
+    const wrongIdSettled = vi.fn();
+    await expect(
+      f.owner.readSessionsFor(f.context, active, wrongIdSettled),
+    ).resolves.toMatchObject({
+      ok: false,
+      error: { code: 'gateway/internal' },
+    });
+    expect(wrongIdSettled).not.toHaveBeenCalled();
+    catalogReply = 'normal';
     await expect(
       f.owner.readScheduleCatalog(async () => {
         throw revoked;

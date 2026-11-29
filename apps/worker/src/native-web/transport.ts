@@ -1,3 +1,4 @@
+import { constants as bufferLimits } from 'node:buffer';
 import {
   request,
   Agent,
@@ -14,6 +15,8 @@ import type {
 import { PersonVmError } from '@allrice/person-vm';
 
 export const nativeIndexByteLimit = 1024 * 1024;
+// Interactive reads keep the public catalog budget, including session previews.
+export const nativeFullSessionCatalogByteLimit = bufferLimits.MAX_LENGTH;
 // rc.2 includes retained projection previews in both session reads.
 const nativeActivityHistoryByteLimit = 8 * 1024 * 1024;
 // Match the rc.2 HTTP bridge body budget for interactive schedule replies.

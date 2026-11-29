@@ -261,7 +261,7 @@ describe('D entry consumer preparation: outcome only after actual owner close', 
     expect(onRetired).not.toHaveBeenCalled();
   });
 
-  it('does not attest retirement of an admission without a permit receipt', async () => {
+  it('retires the local claim when an admit never returned a dispatchable permit', async () => {
     const f = fixture();
     const failure = Error('admission commit acknowledgement lost');
     f.admit.mockRejectedValueOnce(failure);
@@ -272,7 +272,7 @@ describe('D entry consumer preparation: outcome only after actual owner close', 
     ).rejects.toBe(failure);
     expect(acquire).not.toHaveBeenCalled();
     expect(f.finish).not.toHaveBeenCalled();
-    expect(onRetired).not.toHaveBeenCalled();
+    expect(onRetired).toHaveBeenCalledOnce();
   });
 
   it.each(['active', 'queued'] as const)(

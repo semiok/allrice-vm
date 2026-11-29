@@ -3,6 +3,7 @@ import { DataAccessError } from './data.ts';
 import { EmployeeInstanceError } from './employees/employee-instances.ts';
 import { IdentityError } from './identity.ts';
 import {
+  EntryPermitReleasePending,
   NativeWebGuestLaunchUnacknowledged,
   PersonVmError,
   type PersonVmAdmissionBoundary,
@@ -147,7 +148,8 @@ export async function runDEntryAdmittedActivity<T>(
     queued?: Acquire<void>;
     /** Receives authority read denials before acquire, or business rejections after join. */
     mapSettledFailure?: (error: unknown) => unknown;
-    /** Reports joined activity and permit even if the request itself failed. */
+    /** Reports joined local activity, including when exact PG release is queued.
+     * The returned outcome still requires a successful durable release. */
     onRetired?: () => void;
   },
   acquire: Acquire<T>,
@@ -182,7 +184,6 @@ export async function runDEntryAdmittedActivity<T>(
   let cleanupFailure: unknown;
   let cleanupFailed = false;
   let activityRetired = true;
-  let unacknowledgedAdmission = false;
   function track<Q>(open: Acquire<Q>): Acquire<Q> {
     if (!input.onRetired) return open;
     return (signal) => {
@@ -200,19 +201,15 @@ export async function runDEntryAdmittedActivity<T>(
   try {
     root.throwIfAborted();
     await checkBeforeAdmission(() => owner.assertCurrent(root));
-    const admit = async () => {
-      // A lost insert/commit acknowledgement can leave a permit we cannot
-      // finish locally. A rejected admit is not proof of its retirement.
-      unacknowledgedAdmission = true;
-      const admitted = await boundary.admit(
+    // Admission alone dispatches no activity. The producer owns exact
+    // retirement of any insert for which it never returned a handle.
+    const admit = () =>
+      boundary.admit(
         context,
         binding,
         { participant: 'entry', operationId: owner.operationId },
         root,
       );
-      unacknowledgedAdmission = false;
-      return admitted;
-    };
     permit = await admit();
     while (permit.disposition === 'deferred') {
       const ready = await boundary.waitUntilReady(context, permit, root);
@@ -252,7 +249,10 @@ export async function runDEntryAdmittedActivity<T>(
       }
     }
   }
-  if (!cleanupFailed && activityRetired && !unacknowledgedAdmission)
+  if (
+    (!cleanupFailed || cleanupFailure instanceof EntryPermitReleasePending) &&
+    activityRetired
+  )
     input.onRetired?.();
   if (cleanupFailed) {
     if (failed || outcome?.ok === false) {

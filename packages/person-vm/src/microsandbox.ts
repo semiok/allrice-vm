@@ -137,6 +137,13 @@ function assertSocketHome(home: string) {
     throw new PersonVmError('PROVIDER_FAILED');
 }
 
+type NativeStopOptions = Readonly<{
+  requireStopped: true;
+  verifyPredecessorNames?: true;
+  requirePresent?: true;
+  beforeDispatch?: () => Promise<void>;
+}>;
+
 export interface PersonVmNativePort extends PersonVmGuestBootstrapPort {
   prepare(
     binding: PersonVmBinding,
@@ -151,6 +158,10 @@ export interface PersonVmNativePort extends PersonVmGuestBootstrapPort {
     binding: PersonVmBinding,
     mount: string,
     signal: AbortSignal,
+    options?: Readonly<{
+      requireUnambiguousName: true;
+      restoreSocketAlias?: true;
+    }>,
   ): ReturnType<PersonVmNativePort['status']>;
   /** Observe the original compute in an attached, retained disk without
    * preparing its config, changing its manifest or installing an owner. */
@@ -208,7 +219,7 @@ export interface PersonVmNativePort extends PersonVmGuestBootstrapPort {
   stop(
     binding: PersonVmBinding,
     signal: AbortSignal,
-    options?: Readonly<{ requireStopped: true }>,
+    options?: NativeStopOptions,
   ): Promise<void>;
   /** Optional Host-only retirement operations. */
   stopIdle?(
@@ -216,6 +227,7 @@ export interface PersonVmNativePort extends PersonVmGuestBootstrapPort {
     signal: AbortSignal,
     assertCurrent: () => Promise<void>,
     dispatch?: PersonVmIdleStopDispatch,
+    options?: Readonly<{ verifyPredecessorNames: true }>,
   ): Promise<void>;
   assertStopped?(binding: PersonVmBinding, signal: AbortSignal): Promise<void>;
   releaseDiskHome?(
@@ -738,10 +750,45 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     binding: PersonVmBinding,
     mount: string,
     signal: AbortSignal,
+    options?: Readonly<{
+      requireUnambiguousName: true;
+      restoreSocketAlias?: true;
+    }>,
   ) {
     signal.throwIfAborted();
-    const paths = await this.readAttachedPaths(binding, mount);
-    return this.namedStatus(binding, this.name(binding, paths), signal, paths);
+    const paths = await this.readAttachedPaths(
+      binding,
+      mount,
+      options?.restoreSocketAlias,
+    );
+    const name = this.name(binding, paths);
+    if (!options?.requireUnambiguousName)
+      return this.namedStatus(binding, name, signal, paths);
+    return (await this.predecessorStatuses(binding, paths, signal)).selected;
+  }
+  private async predecessorStatuses(
+    binding: PersonVmBinding,
+    paths: NativePaths,
+    signal: AbortSignal,
+  ) {
+    const output = await this.runWithPaths(
+      paths,
+      ['list', '--format', 'json'],
+      signal,
+    );
+    const name = this.name(binding, paths);
+    const legacy = this.legacyName(binding);
+    const alternate = name === legacy ? legacy + '-web' : legacy;
+    const other = this.lifecycleState(this.parseStatus(alternate, output));
+    if (
+      other !== 'absent' &&
+      !(paths.upgrade === 'complete' && other === 'stopped')
+    )
+      throw new PersonVmError('ACTIVITY_UNKNOWN');
+    return {
+      selected: this.lifecycleState(this.parseStatus(name, output)),
+      retainedLegacy: other === 'stopped' ? legacy : undefined,
+    };
   }
   /** For a fixed Host-authored read command, inside a physical lease that has
    * independently verified this already attached disk. Reopen the original
@@ -1405,14 +1452,34 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
   async stop(
     binding: PersonVmBinding,
     signal: AbortSignal,
-    options?: Readonly<{ requireStopped: true }>,
+    options?: NativeStopOptions,
   ) {
-    const state = await this.status(binding, signal);
-    if (state === 'absent') return;
-    if (options?.requireStopped && state !== 'stopped')
+    const paths = this.homes.get(binding.vmId);
+    if (options?.verifyPredecessorNames && !paths)
+      throw new PersonVmError('PROVIDER_FAILED');
+    const prior = options?.verifyPredecessorNames
+      ? await this.predecessorStatuses(binding, paths!, signal)
+      : undefined;
+    const state = prior?.selected ?? (await this.status(binding, signal));
+    if (options?.requirePresent && state !== 'stopped')
+      throw new PersonVmError('ACTIVITY_UNKNOWN');
+    if (options?.requireStopped && state !== 'stopped' && state !== 'absent')
       throw new PersonVmError('ACTIVITY_UNKNOWN');
     // An exiting runtime can publish Stopped before releasing ownership.
     // The native stop operation joins the known runtime before we detach.
+    if (prior?.retainedLegacy) {
+      await options?.beforeDispatch?.();
+      await this.command(binding, ['stop', prior.retainedLegacy], signal);
+      const retained = await this.namedStatus(
+        binding,
+        prior.retainedLegacy,
+        signal,
+      );
+      if (retained !== 'stopped' && retained !== 'absent')
+        throw new PersonVmError('CLEANUP_INCOMPLETE');
+    }
+    if (state === 'absent') return;
+    await options?.beforeDispatch?.();
     await this.command(binding, ['stop', this.name(binding)], signal);
     const after = await this.status(binding, signal);
     if (after !== 'stopped' && after !== 'absent')
@@ -1423,9 +1490,31 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     signal: AbortSignal,
     assertCurrent: () => Promise<void>,
     dispatch?: PersonVmIdleStopDispatch,
+    options?: Readonly<{ verifyPredecessorNames: true }>,
   ) {
-    if ((await this.rawStatus(binding, signal)) !== 'Running')
-      throw new PersonVmError('ACTIVITY_UNKNOWN');
+    const paths = this.homes.get(binding.vmId);
+    if (options && !paths) throw new PersonVmError('PROVIDER_FAILED');
+    const prior = options
+      ? await this.predecessorStatuses(binding, paths!, signal)
+      : undefined;
+    const status =
+      prior?.selected ??
+      this.lifecycleState(await this.rawStatus(binding, signal));
+    if (status !== 'running') throw new PersonVmError('ACTIVITY_UNKNOWN');
+    // Join the stopped legacy runtime before acquiring the authorization
+    // transaction for dispatch to the live Web runtime.
+    if (prior?.retainedLegacy) {
+      await assertCurrent();
+      signal.throwIfAborted();
+      await this.command(binding, ['stop', prior.retainedLegacy], signal);
+      const state = await this.namedStatus(
+        binding,
+        prior.retainedLegacy,
+        signal,
+      );
+      if (state !== 'stopped' && state !== 'absent')
+        throw new PersonVmError('CLEANUP_INCOMPLETE');
+    }
     await assertCurrent();
     signal.throwIfAborted();
     let commandJoined = false;

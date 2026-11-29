@@ -78,7 +78,10 @@ export interface VmLease {
   idleStopReceipt?(
     binding: PersonVmBinding,
   ): ReturnType<typeof readIdleStopReceipt>;
-  hasPreviousUpgradeStop?(binding: PersonVmBinding): Promise<boolean>;
+  hasPreviousUpgradeStop?(
+    binding: PersonVmBinding,
+    joinedOnly?: true,
+  ): Promise<boolean>;
   hasUnjoinedIdleStop?(binding: PersonVmBinding): Promise<boolean>;
   hasCompletedDiskDeletion?(owner: DiskPoolOwner): Promise<boolean>;
   hasRetainedDiskRows?(vmIds: readonly string[]): Promise<boolean>;
@@ -95,13 +98,18 @@ type VmLeaseOptions = {
   now: () => Date;
   ttlMs: number;
   deletionAction?: PlatformVmDeletionRequest['action'];
-  /** Only the original Host's joined handle after an exact stopped read.
-   * The recovery operation must recheck native stop under this lease. */
+  /** Exact local joined handle or exact roster row under the predecessor
+   * ingress fence. The recovery must confirm native stop under this lease. */
   stoppedRosterRecovery?: Readonly<{
     binding: PersonVmBinding;
     permitId: string;
     signal: AbortSignal;
   }>;
+  /** Exact binding under the still-held predecessor ingress fence. */
+  fencedPredecessor?: PersonVmBinding;
+  /** Exact original local entry witness. Can join only this store's
+   * settled lease owner, never a token left by another Worker. */
+  localEntryRecovery?: PersonVmBinding;
   offlinePreparation?: Readonly<{
     mode: 'prepare' | 'join';
     organizationId: string;
@@ -370,6 +378,7 @@ async function hasUnjoinedIdleStop(
 async function hasPreviousUpgradeStop(
   session: VmSqlSession,
   binding: PersonVmBinding,
+  joinedOnly?: true,
 ) {
   const [attempt] = await session.query(
     () => session.client`
@@ -378,8 +387,10 @@ async function hasPreviousUpgradeStop(
     join person_vm_audit a using (person_id, organization_id, vm_id, lease_epoch)
     where vm.person_id=${binding.personId} and vm.organization_id=${binding.organizationId}
       and vm.vm_id=${binding.vmId} and vm.instance_id=${binding.instanceId}
-      and vm.lease_epoch=${binding.leaseEpoch} and vm.phase='failed'
-      and a.action='stop.upgrade-dispatch' and a.result in ('started','succeeded')
+      and vm.lease_epoch=${binding.leaseEpoch} and (${joinedOnly === true} or vm.phase='failed')
+      and a.action in ('stop.upgrade-dispatch','stop.upgrade-absence')
+      and a.result in ('started','succeeded')
+      and (${joinedOnly !== true} or a.result='succeeded')
       and (a.result='succeeded' or (
         select later.result from person_vm_audit later
         where later.vm_id=a.vm_id and later.person_id=a.person_id
@@ -885,10 +896,35 @@ export class PostgresPersonVmStore implements PersonVmStore {
       // Expiry is NOT proof the previous owner/operation is fenced. Never steal on TTL alone.
       if (row?.leaseOwner) {
         const oldOwner = row.leaseOwner;
-        if (
-          !options.deletionAction ||
-          this.settledOrphans.get(oldOwner) !== personId
-        )
+        const matches = (binding?: PersonVmBinding) =>
+          binding &&
+          binding.personId === row.personId &&
+          binding.organizationId === row.organizationId &&
+          binding.vmId === row.vmId &&
+          binding.instanceId === row.instanceId &&
+          binding.leaseEpoch === row.leaseEpoch;
+        const exactPredecessor = matches(options.fencedPredecessor);
+        const settledLocally =
+          (options.deletionAction ||
+            exactPredecessor ||
+            matches(options.localEntryRecovery)) &&
+          this.settledOrphans.get(oldOwner) === personId;
+        // A prior Worker can die after joining the exact detach and before
+        // publishing the terminal row. Only the same durable lease token
+        // and binding recorded by that joined detach can cross processes.
+        const checkpoint =
+          exactPredecessor &&
+          !settledLocally &&
+          (
+            await session.query(
+              () => sql`select 1 from person_vm_audit
+            where person_id=${personId} and organization_id=${row.organizationId}
+              and vm_id=${row.vmId} and lease_epoch=${row.leaseEpoch}
+              and request_id=${oldOwner} and action='stop.upgrade-detach'
+              and result='succeeded' limit 1`,
+            )
+          ).length === 1;
+        if (!settledLocally && !checkpoint)
           throw new PersonVmError('LEASE_CONFLICT');
         const [settled] = await session.query(
           () => sql`update person_virtual_machines
@@ -1156,8 +1192,8 @@ export class PostgresPersonVmStore implements PersonVmStore {
             }),
         idleStopReceipt: (binding) => readIdleStopReceipt(session, binding),
         hasUnjoinedIdleStop: (binding) => hasUnjoinedIdleStop(session, binding),
-        hasPreviousUpgradeStop: (binding) =>
-          hasPreviousUpgradeStop(session, binding),
+        hasPreviousUpgradeStop: (binding, joinedOnly) =>
+          hasPreviousUpgradeStop(session, binding, joinedOnly),
         hasCompletedDiskDeletion: async (owner) => {
           if (owner.personId !== personId)
             throw new PersonVmError('LEASE_LOST');
@@ -1371,11 +1407,34 @@ export class PostgresPersonVmStore implements PersonVmStore {
 
   /** Clear only a lease carried by the atomically published terminal row.
    * No replacement owner is needed because this path does no physical work. */
-  async releaseJoinedIdleStopLease(
+  releaseJoinedIdleStopLease(
     binding: PersonVmBinding,
     requestId: string,
     now: Date,
     signal: AbortSignal,
+  ) {
+    return this.releaseJoinedTerminalLease(binding, ['stop'], signal, {
+      requestId,
+      now,
+    });
+  }
+
+  releaseJoinedMaintenanceStopLease(
+    binding: PersonVmBinding,
+    signal: AbortSignal,
+  ) {
+    return this.releaseJoinedTerminalLease(
+      binding,
+      ['stop.upgrade', 'stop.entry-recovery'],
+      signal,
+    );
+  }
+
+  private async releaseJoinedTerminalLease(
+    binding: PersonVmBinding,
+    actions: string[],
+    signal: AbortSignal,
+    idle?: Readonly<{ requestId: string; now: Date }>,
   ) {
     signal.throwIfAborted();
     const sql = this.openSql();
@@ -1394,13 +1453,15 @@ export class PostgresPersonVmStore implements PersonVmStore {
           where vm.person_id=${binding.personId} and vm.organization_id=${binding.organizationId}
             and vm.vm_id=${binding.vmId} and vm.instance_id=${binding.instanceId}
             and vm.lease_epoch=${binding.leaseEpoch} and vm.lease_owner is not null
-            and vm.lease_expires_at<=${now} and vm.phase in ('stopped','cold')
+            and (${idle?.now ?? null}::timestamptz is null or vm.lease_expires_at<=${idle?.now ?? null})
+            and vm.phase in ('stopped','cold')
             and vm.disk_retained and vm.egress_receipt is null
             and exists (select 1 from person_vm_audit a
               where a.vm_id=vm.vm_id and a.person_id=vm.person_id
                 and a.organization_id=vm.organization_id and a.lease_epoch=vm.lease_epoch
-                and a.xmin=vm.xmin and a.request_id=${requestId}
-                and a.action='stop' and a.result='succeeded')
+                and a.xmin=vm.xmin
+                and (${idle?.requestId ?? null}::uuid is null or a.request_id=${idle?.requestId ?? null})
+                and a.action=any(${actions}::text[]) and a.result='succeeded')
           returning vm.vm_id`;
         return row !== undefined;
       });

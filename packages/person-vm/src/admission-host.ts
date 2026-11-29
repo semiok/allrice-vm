@@ -10,6 +10,7 @@ import {
   type PersonVmView,
 } from './contract.ts';
 import {
+  EntryPermitReleasePending,
   NativeWebGuestLaunchUnacknowledged,
   NATIVE_ROSTER_PREPARATION_OPERATION,
   type PersonVmAdmissionBoundary,
@@ -61,6 +62,7 @@ type OwnedPermit = {
   joined: boolean;
   unsafe?: 'entry-guest-launch' | 'unknown';
   entryLaunchListenerJoined?: true;
+  entryLaunchNativeJoined?: true;
   rosterIdleBefore?: number;
   detach(): void;
 };
@@ -110,6 +112,9 @@ export class PersonVmAdmissionHost
     PersonVmAdmissionPermit,
     OwnedPermit
   >();
+  // Local ownership survives an unknown close. A predecessor recovery
+  // must never treat a current Host's permit as foreign.
+  private readonly localEntryOwners = new Set<string>();
   private readonly stoppedEntryPermits = new Map<
     string,
     Set<PersonVmAdmissionPermit>
@@ -165,6 +170,12 @@ export class PersonVmAdmissionHost
         signal: AbortSignal,
       ): Promise<PersonVmView>;
       assertStopSafe(lease: VmLease, signal: AbortSignal): Promise<void>;
+      joinStoppedEntry(
+        lease: VmLease,
+        signal: AbortSignal,
+        assertNoOtherWork: () => Promise<void>,
+        authorize?: (signal: AbortSignal) => Promise<void>,
+      ): Promise<void>;
       stopIdleOwned(
         requestId: string,
         lease: VmLease,
@@ -604,7 +615,24 @@ export class PersonVmAdmissionHost
     await authorize(binding, signal);
     if (!['gateway', 'entry'].includes(input.participant) || !input.operationId)
       throw new PersonVmError('AUTHORIZATION_DENIED');
-    return this.admitBound(binding, input, signal, authorize);
+    if (input.participant !== 'entry')
+      return this.admitBound(binding, input, signal, authorize);
+    if (input.operationId === NATIVE_ROSTER_PREPARATION_OPERATION)
+      throw new PersonVmError('AUTHORIZATION_DENIED');
+    await this.recoverJoinedPermits(binding.personId, signal, true);
+    return this.admitBound(
+      binding,
+      input,
+      signal,
+      authorize,
+      (permitId, owner) =>
+        this.retainJoinedPermitRelease(
+          binding.personId,
+          permitId,
+          'entry',
+          owner,
+        ),
+    );
   }
 
   /** Trusted worker-only native roster preparation. Use the existing entry
@@ -771,9 +799,6 @@ export class PersonVmAdmissionHost
     const preparingRoster =
       input.participant === 'entry' &&
       input.operationId === NATIVE_ROSTER_PREPARATION_OPERATION;
-    // Keep the internal operation inaccessible to public entry callers.
-    if (preparingRoster && !retainUnknown)
-      throw new PersonVmError('AUTHORIZATION_DENIED');
     let inserting = false;
     let issued: {
       disposition: 'queued' | 'deferred';
@@ -809,6 +834,7 @@ export class PersonVmAdmissionHost
           }
           const freeze = frozen ? tx.state.round!.lease : null;
           inserting = true;
+          if (input.participant === 'entry') this.localEntryOwners.add(owner);
           await tx.sql`insert into person_vm_admission_permits(permit_id,person_id,vm_id,organization_id,instance_id,
         lease_epoch,participant,operation_id,owner_ref,disposition,freeze_id,freeze_version) values(${permitId},${binding.personId},${binding.vmId},
         ${binding.organizationId},${binding.instanceId},${binding.leaseEpoch},${input.participant},${input.operationId},${owner},${disposition},${freeze?.freezeId ?? null},${freeze?.version ?? null})`;
@@ -1014,7 +1040,18 @@ export class PersonVmAdmissionHost
   finish(permit: PersonVmAdmissionPermit) {
     const owned = this.owned(permit);
     return (owned.finish ??= (async () => {
+      const entry = permit.participant === 'entry';
+      const report = (stage: string) => {
+        if (entry)
+          console.info('[person-vm.entry-retirement]', {
+            permitId: permit.permitId,
+            operationId: owned.operationId,
+            leaseEpoch: permit.binding.leaseEpoch,
+            stage,
+          });
+      };
       owned.closing = true;
+      report('joining');
       owned.controller.abort(new PersonVmError('LEASE_LOST'));
       await Promise.allSettled([...owned.pending]);
       owned.detach();
@@ -1029,10 +1066,28 @@ export class PersonVmAdmissionHost
           permits.add(permit);
           this.stoppedEntryPermits.set(personId, permits);
         }
+        report('join_unknown');
         throw new PersonVmError('CLEANUP_INCOMPLETE');
       }
       owned.joined = true;
-      await this.releasePermit(permit, owned, new AbortController().signal);
+      report('releasing');
+      try {
+        await this.releasePermit(permit, owned, new AbortController().signal);
+        report('released');
+      } catch (error) {
+        report('release_failed');
+        if (entry) {
+          this.retainJoinedPermitRelease(
+            permit.binding.personId,
+            permit.permitId,
+            'entry',
+            owned.owner,
+          );
+          if (owned.operationId !== NATIVE_ROSTER_PREPARATION_OPERATION)
+            throw new EntryPermitReleasePending(error);
+        }
+        throw error;
+      }
     })());
   }
   private async releasePermit(
@@ -1046,8 +1101,7 @@ export class PersonVmAdmissionHost
       permit.permitId,
       owned.owner,
       signal,
-      permit.participant === 'entry' &&
-        owned.operationId === NATIVE_ROSTER_PREPARATION_OPERATION,
+      permit.participant === 'entry',
     );
   }
 
@@ -1065,14 +1119,107 @@ export class PersonVmAdmissionHost
       async (tx) => {
         const records =
           await tx.sql`delete from person_vm_admission_permits where permit_id=${permitId}
-          and owner_ref=${owner} returning disposition`;
+          and owner_ref=${owner} and person_id=${personId} and participant=${participant}
+          returning disposition`;
         if (records.length)
           tx.touch(participant, records[0]!.disposition !== 'deferred');
       },
       true, // Actual join may finish after an authorized VM tombstone; never admit there.
       bounded,
     );
+    if (participant === 'entry') this.localEntryOwners.delete(owner);
   }
+
+  /** Caller holds the predecessor ingress fence. This nominates an exact
+   * roster row for the lease claim. It releases nothing by itself. */
+  async previousRosterPermit(binding: PersonVmBinding, signal: AbortSignal) {
+    return this.options.shared.transaction(
+      binding.personId,
+      signal,
+      async (tx) => {
+        this.check(tx, binding);
+        const [row] =
+          await tx.sql`select permit_id, owner_ref, disposition from person_vm_admission_permits
+          where person_id=${binding.personId} and vm_id=${binding.vmId}
+            and organization_id=${binding.organizationId} and instance_id=${binding.instanceId}
+            and lease_epoch=${binding.leaseEpoch} and participant='entry'
+            and operation_id=${NATIVE_ROSTER_PREPARATION_OPERATION}`;
+        if (!row) return undefined;
+        if (
+          row.disposition === 'deferred' ||
+          this.localEntryOwners.has(String(row.owner_ref))
+        )
+          throw new PersonVmError('VM_ACTIVE');
+        return String(row.permit_id);
+      },
+      false,
+      true,
+    );
+  }
+
+  /** Caller holds the physical lease and the prior Worker's ingress fence,
+   * and has read the exact native instance as stopped or absent. Deletion
+   * additionally requires the native stop operation to have joined. */
+  async reconcilePreviousStoppedEntries(
+    lease: VmLease,
+    binding: PersonVmBinding,
+    signal: AbortSignal,
+    nativeJoined: boolean,
+  ) {
+    const token = lease.ownerToken;
+    if (!token) throw new PersonVmError('LEASE_LOST');
+    const guard = () => lease.assertPhysicalOwner?.() ?? lease.guard();
+    await guard();
+    const permits = await this.options.shared.transaction(
+      binding.personId,
+      signal,
+      async (tx) => {
+        this.check(tx, binding);
+        if (tx.row.lease_owner !== token) throw new PersonVmError('LEASE_LOST');
+        if (tx.state.round && !released(tx.state.round))
+          throw new PersonVmError('LEASE_CONFLICT');
+        const blocking =
+          await tx.sql`select permit_id, owner_ref, participant, vm_id,
+          organization_id, instance_id, lease_epoch, disposition
+          from person_vm_admission_permits where person_id=${binding.personId}`;
+        if (
+          blocking.some(
+            (row) =>
+              row.participant !== 'entry' ||
+              row.disposition === 'deferred' ||
+              row.vm_id !== binding.vmId ||
+              row.organization_id !== binding.organizationId ||
+              row.instance_id !== binding.instanceId ||
+              Number(row.lease_epoch) !== binding.leaseEpoch ||
+              this.localEntryOwners.has(String(row.owner_ref)),
+          )
+        )
+          throw new PersonVmError('VM_ACTIVE');
+        if (!nativeJoined || !blocking.length) return [];
+        const removed = await tx.sql`delete from person_vm_admission_permits
+          where person_id=${binding.personId} and participant='entry'
+            and vm_id=${binding.vmId} and organization_id=${binding.organizationId}
+            and instance_id=${binding.instanceId} and lease_epoch=${binding.leaseEpoch}
+            and disposition in ('active','queued')
+            and permit_id=any(${blocking.map((row) => String(row.permit_id))}::uuid[])
+          returning permit_id`;
+        if (removed.length !== blocking.length)
+          throw new PersonVmError('LEASE_LOST');
+        tx.touch('entry', true);
+        return removed;
+      },
+      true,
+      true,
+    );
+    if (permits.length)
+      console.info('[person-vm.entry-retirement]', {
+        stage: 'stopped_predecessor_released',
+        vmId: binding.vmId,
+        leaseEpoch: binding.leaseEpoch,
+        permitIds: permits.map(({ permit_id }) => permit_id),
+      });
+  }
+
   /** Explicit retry after same-process actual join but a lost finish write.
    * A foreign handle/host cannot use this proof; MET274 must fence its owner. */
   async recoverPermit(permit: PersonVmAdmissionPermit, signal: AbortSignal) {
@@ -1085,6 +1232,15 @@ export class PersonVmAdmissionHost
   hasStoppedEntryRecovery(binding: PersonVmBinding) {
     return [...(this.stoppedEntryPermits.get(binding.personId) ?? [])].some(
       (permit) => sameBinding(binding, permit.binding),
+    );
+  }
+  stoppedEntryLaunchJoined(binding: PersonVmBinding) {
+    const entries = [
+      ...(this.stoppedEntryPermits.get(binding.personId) ?? []),
+    ].filter((permit) => sameBinding(binding, permit.binding));
+    return (
+      entries.length > 0 &&
+      entries.every((permit) => this.owned(permit).entryLaunchNativeJoined)
     );
   }
   hasStoppedRosterRecovery(personId: string) {
@@ -1113,6 +1269,7 @@ export class PersonVmAdmissionHost
     lease: VmLease,
     signal: AbortSignal,
     expected?: PersonVmBinding,
+    authorize?: (signal: AbortSignal) => Promise<void>,
   ) {
     if (!lease.row?.instanceId) return false;
     const binding = bindingOf(lease.row);
@@ -1123,18 +1280,57 @@ export class PersonVmAdmissionHost
     if (!token) throw new PersonVmError('LEASE_LOST');
     const active = AbortSignal.any([signal, lease.signal]);
     const guard = () => lease.assertPhysicalOwner?.() ?? lease.guard();
+    const permits = [...this.stoppedEntryPermits.get(binding.personId)!].filter(
+      (permit) => sameBinding(permit.binding, binding),
+    );
     await guard();
-    try {
-      await this.options.assertStopSafe(lease, active);
-    } catch (error) {
-      if (error instanceof PersonVmError && error.code === 'ACTIVITY_UNKNOWN')
-        return false;
-      throw error;
+    const assertNoOtherWork = () =>
+      this.options.shared.transaction(
+        binding.personId,
+        active,
+        async (tx) => {
+          if (
+            tx.row.lease_owner !== token ||
+            !sameBinding(rowBinding(tx.row), binding)
+          )
+            throw new PersonVmError('LEASE_LOST');
+          const round = tx.state.round;
+          if (
+            round &&
+            !released(round) &&
+            (!round.frozen.includes('entry') ||
+              !round.frozen.includes('gateway'))
+          )
+            throw new PersonVmError('LEASE_CONFLICT');
+          const [busy] = await tx.sql`select 1 from person_vm_admission_permits
+          where person_id=${binding.personId} and disposition<>'deferred'
+            and not (permit_id=any(${permits.map(({ permitId }) => permitId)}::uuid[]))
+          limit 1`;
+          if (busy) throw new PersonVmError('VM_ACTIVE');
+        },
+        true,
+        true,
+      );
+    if (this.stoppedEntryLaunchJoined(binding)) {
+      await assertNoOtherWork();
+    } else {
+      try {
+        await this.options.joinStoppedEntry(
+          lease,
+          active,
+          assertNoOtherWork,
+          authorize,
+        );
+      } catch (error) {
+        if (error instanceof PersonVmError && error.code === 'ACTIVITY_UNKNOWN')
+          return false;
+        throw error;
+      }
+      for (const permit of permits)
+        this.owned(permit).entryLaunchNativeJoined = true;
     }
     await guard();
-    const permits = this.stoppedEntryPermits.get(binding.personId)!;
     for (const permit of permits) {
-      if (!sameBinding(permit.binding, binding)) continue;
       const owned = this.owned(permit);
       if (
         !owned.finish ||
@@ -1164,6 +1360,7 @@ export class PersonVmAdmissionHost
         true,
         owned.operationId === NATIVE_ROSTER_PREPARATION_OPERATION,
       );
+      this.localEntryOwners.delete(owned.owner);
     }
     // Keep the original local witness until the lifecycle actually publishes
     // a stopped row or a new generation. Other permits may still block stop.

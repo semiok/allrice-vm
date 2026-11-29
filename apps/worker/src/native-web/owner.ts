@@ -7,6 +7,12 @@ import { SessionId } from '@deepseek-ai/dsh-session';
 import { WorkspaceId } from '@deepseek-ai/dsh-workspace';
 import TypertRegistry from '@deepseek-ai/dsh-typert-registry';
 import {
+  RemoteError,
+  type RemoteErrorCode,
+  type RemoteErrorDetailsMap,
+  type RemoteFailure,
+} from '@deepseek-ai/dsh-typert-protocol';
+import {
   clientRequestSchema,
   serverResponseSchema,
 } from '@deepseek-ai/dsh-client-connection';
@@ -64,6 +70,7 @@ import {
   readNativeProfileActivity,
 } from './activity.js';
 import {
+  nativeFullSessionCatalogByteLimit,
   nativePageRpcByteLimit,
   nativeWebTransport,
   type NativeOwnedUnary,
@@ -529,11 +536,11 @@ export async function openNativeWebOwner(input: {
   function readCurrentSessions(
     requestSignal: AbortSignal,
     assertCurrent: (signal: AbortSignal) => Promise<void>,
-    notDispatched?: () => void,
+    readSettled?: () => void,
   ) {
     const current = AbortSignal.any([signal, requestSignal]);
     if (current.aborted) {
-      notDispatched?.();
+      readSettled?.();
       return Promise.reject(current.reason);
     }
     // Register before entering either asynchronous guard, including reentrant close.
@@ -544,10 +551,17 @@ export async function openNativeWebOwner(input: {
           await assertCurrent(current);
           current.throwIfAborted();
         } catch (error) {
-          notDispatched?.();
+          readSettled?.();
           throw error;
         }
-        const result = await root.remote.session.list({}, current);
+        const result = readSettled
+          ? await readOwnedSessions(current, readSettled).catch(() =>
+              GatewayClient.carrierFailure(
+                'session/list',
+                new Error('Native catalog reply could not be verified'),
+              ),
+            )
+          : await root.remote.session.list({}, current);
         await assertCurrent(current);
         current.throwIfAborted();
         return result;
@@ -558,10 +572,13 @@ export async function openNativeWebOwner(input: {
     context: RequestContext,
     sessionId: string,
     active: AbortSignal,
-    expectedParent?: string,
+    expectedParent: string | undefined,
+    readSettled: () => void,
   ) {
-    const result = await readCurrentSessions(active, (current) =>
-      input.vm.assertCurrentBinding(context, binding, current),
+    const result = await readCurrentSessions(
+      active,
+      (current) => input.vm.assertCurrentBinding(context, binding, current),
+      readSettled,
     );
     if (!result.ok) throw result.error;
     const rows = result.value.items;
@@ -729,6 +746,66 @@ export async function openNativeWebOwner(input: {
       (error: unknown) => initial.reject(error),
     );
     return initial.promise;
+  }
+  async function readOwnedSessions(
+    caller: AbortSignal,
+    readSettled: () => void,
+  ) {
+    // After dispatch, the read belongs to the native owner. Losing a browser
+    // must not discard the answer that proves it joined. Only the exact wire
+    // reply, including a native application error, supplies that proof.
+    const method = TYPERT_REMOTE.methods['session/list'];
+    const args = method
+      .input({ strict: true })
+      .create()
+      .parse({ _request: {} });
+    // Keep the original lifetime for a live request. Only a disconnected
+    // caller switches to a bounded wait for independently owned retirement.
+    const retirement = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const disconnected = () => {
+      if (timer || signal.aborted) return;
+      timer = setTimeout(
+        () =>
+          retirement.abort(
+            new DOMException(
+              'Native catalog retirement timed out',
+              'TimeoutError',
+            ),
+          ),
+        input.launch.auth.timeoutMs,
+      );
+      timer.unref();
+    };
+    caller.addEventListener('abort', disconnected, { once: true });
+    if (caller.aborted) disconnected();
+    const result = await readUnaryReply(
+      'session/list',
+      args,
+      AbortSignal.any([signal, retirement.signal]),
+      nativeFullSessionCatalogByteLimit,
+    ).finally(() => {
+      caller.removeEventListener('abort', disconnected);
+      clearTimeout(timer);
+    });
+    readSettled();
+    if (!result.ok) {
+      // Match the native client's reconstruction of a validated JSON fault,
+      // including fault codes from a newer Host.
+      const { code, message, details } = result.error;
+      return {
+        ok: false as const,
+        error: new RemoteError(
+          code as RemoteErrorCode,
+          message,
+          details as RemoteErrorDetailsMap[RemoteErrorCode],
+        ) as RemoteFailure,
+      };
+    }
+    return {
+      ok: true as const,
+      value: method.result.create().parse(result.value),
+    };
   }
   // The same exported object is used by startup proof and admitted page reads.
   // It is replaced with the actual native owner at every new VM epoch.
@@ -1037,7 +1114,30 @@ export async function openNativeWebOwner(input: {
       ) {
         if (!ready || closing || signal.aborted)
           throw new PersonVmError('RUNTIME_NOT_READY');
-        return principals.acquire(
+        let childCatalogFailure: { error: unknown } | undefined;
+        async function childTarget(
+          current: RequestContext,
+          sessionId: string,
+          active: AbortSignal,
+          parent?: string,
+        ) {
+          let joined = false;
+          try {
+            return await readChildPromptTarget(
+              current,
+              sessionId,
+              active,
+              parent,
+              () => {
+                joined = true;
+              },
+            );
+          } catch (error) {
+            if (!joined) childCatalogFailure = { error };
+            throw error;
+          }
+        }
+        const activity = principals.acquire(
           issue,
           AbortSignal.any([requestSignal, signal]),
           async (call, active) => {
@@ -1070,7 +1170,7 @@ export async function openNativeWebOwner(input: {
               if (issue.access !== 'page')
                 throw new PersonVmError('AUTHORIZATION_DENIED');
               const { childSessionId, parentSessionId } = call.args.request;
-              ({ rootSessionId, child } = await readChildPromptTarget(
+              ({ rootSessionId, child } = await childTarget(
                 context,
                 childSessionId,
                 active,
@@ -1084,7 +1184,7 @@ export async function openNativeWebOwner(input: {
               ) {
                 pin = await readPagePin(rootSessionId);
                 if (!pin)
-                  ({ rootSessionId, child } = await readChildPromptTarget(
+                  ({ rootSessionId, child } = await childTarget(
                     context,
                     rootSessionId,
                     active,
@@ -1176,6 +1276,16 @@ export async function openNativeWebOwner(input: {
           },
           context && nativeWebSkillSource(context, issue, binding, input.vm),
         );
+        return {
+          run: activity.run,
+          async close() {
+            await activity.close();
+            if (childCatalogFailure)
+              throw new PersonVmError('CLEANUP_INCOMPLETE', {
+                cause: childCatalogFailure.error,
+              });
+          },
+        };
       },
       readSessions(requestSignal: AbortSignal) {
         const context = input.context;
@@ -1196,12 +1306,12 @@ export async function openNativeWebOwner(input: {
       readSessionsFor(
         context: RequestContext,
         requestSignal: AbortSignal,
-        notDispatched?: () => void,
+        readSettled?: () => void,
       ) {
         return readCurrentSessions(
           requestSignal,
           (current) => input.vm.assertCurrentBinding(context, binding, current),
-          notDispatched,
+          readSettled,
         );
       },
       nativeActivityRevision: () => activityRevision,
@@ -1363,6 +1473,7 @@ export async function openNativeWebOwner(input: {
             endpoint,
             parsed,
             active,
+            nativeFullSessionCatalogByteLimit,
             nativePageRpcByteLimit,
           );
           return result.ok

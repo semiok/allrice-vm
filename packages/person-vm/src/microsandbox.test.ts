@@ -377,6 +377,24 @@ async function readonlyFixture(withSandbox = false) {
 }
 
 describe('Microsandbox public CLI protocol through real child processes (no actual VM)', () => {
+  it('does not treat a missing web upgrade manifest as proof that the alternate runtime exited', async () => {
+    const f = await bootstrapFixture();
+    await f.service.create(f.rc, signal());
+    await f.service.start(f.rc, signal());
+    const binding = await f.service.resolve(f.rc, signal());
+    await f.native.stop(binding, signal());
+    const stateFile = join(f.mount, 'host-home/state.json');
+    const state = JSON.parse(await readFile(stateFile, 'utf8'));
+    state.legacy = { name: state.name + '-web', status: 'Running' };
+    await writeFile(stateFile, JSON.stringify(state));
+    const fresh = f.reloadNative();
+    await expect(
+      fresh.readAttachedStatus(binding, f.mount, signal(), {
+        requireUnambiguousName: true,
+      }),
+    ).rejects.toMatchObject({ code: 'ACTIVITY_UNKNOWN' });
+  });
+
   it('releases only the exact owned mount alias and preserves recoverable native state', async () => {
     const f = await bootstrapFixture();
     await f.service.create(f.rc, signal());
