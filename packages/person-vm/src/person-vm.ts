@@ -2864,14 +2864,21 @@ export class PersonVmService
       await assertAuthority?.(signal);
       signal.throwIfAborted();
       await lease.guard();
-      const mount =
-        (await this.options.disk.verifyAttachedMount?.(
+      let mount = await this.options.disk.verifyAttachedMount?.(
+        { vmId: row.vmId, tier: row.diskTier },
+        signal,
+      );
+      if (!mount && recoverPredecessor && row.phase === 'failed') {
+        // Retry a lost detach acknowledgement against the original disk.
+        // Do not prepare or rewrite the native config before reading it.
+        if ((await this.reconcileDisk(row, signal, lease)).state !== 'ready')
+          throw new PersonVmError('PROVIDER_FAILED');
+        await lease.guard();
+        mount = await this.options.disk.attach(
           { vmId: row.vmId, tier: row.diskTier },
           signal,
-        )) ??
-        (recoverPredecessor && row.phase === 'failed'
-          ? await this.mounted(row, signal, lease)
-          : null);
+        );
+      }
       if (!mount || !this.options.native.readAttachedStatus)
         throw new PersonVmError('ACTIVITY_UNKNOWN');
       await lease.guard();
