@@ -427,7 +427,7 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
       const upstream = await upstreamFixture();
       const spy = vi.spyOn(databaseClient, 'getDatabase').mockReturnValue(db);
       const native = await nativeProviderFixture(upstream.url);
-      const route = native.route;
+      const route = { provider: 'openai', model: native.route.model };
       const transport = createOwnedModelTransport('scheduled-model-fixture');
       let revokeBeforeDispatch: (() => Promise<void>) | undefined;
       const gateway = createModelGateway({
@@ -438,6 +438,13 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
         provider: {
           ...native.provider,
           fetchOwned: transport.fetchOwned,
+          stream(call, modelInput, active) {
+            return native.provider.stream(
+              { ...call, provider: native.route.provider },
+              modelInput,
+              active,
+            );
+          },
           async assertDispatchCurrent() {
             await revokeBeforeDispatch?.();
           },
@@ -633,7 +640,12 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
           publishedOwner = true;
         }
         const response = await opening;
-        expect({ status: response.status, errors }).toEqual({
+        expect({
+          status: response.status,
+          errors: errors.map((error) =>
+            error instanceof Error ? error.stack : error,
+          ),
+        }).toEqual({
           status: 200,
           errors: [],
         });
