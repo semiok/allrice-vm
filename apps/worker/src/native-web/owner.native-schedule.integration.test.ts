@@ -3,6 +3,7 @@ import { readFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { finished } from 'node:stream/promises';
+import { setTimeout as wait } from 'node:timers/promises';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import { TYPERT_REMOTE as Native } from '@deepseek-ai/dsh-api-session-controller/remote';
 import { TYPERT_REMOTE as Schedule } from '@deepseek-ai/dsh-schedule/remote';
@@ -12,6 +13,9 @@ import {
   closeServer,
   listen,
 } from '../../../../packages/model-gateway/src/gateway.fixture.js';
+import { assertScheduledDelivery } from '../person-vm/production-scheduled-model.js';
+import type { NativeScheduledMessage, NativeWebOwner } from './owner.js';
+import type { NativeWebModelAdapter } from './launch.js';
 import { setupNativeWebFixture } from './owner.native.fixture.js';
 import {
   deferredPromptFact,
@@ -40,13 +44,23 @@ afterEach(async () => {
     throw new AggregateError(failures, 'Fixture cleanup failed');
 });
 
-it.skipIf(!cli).each([false, true])(
-  'shares a native reminder with the Host wake reader and fences a fixture memory handler %s',
+it.skipIf(!cli).each([
+  { fixtureMemory: false, realDelivery: false, coldDelivery: false },
+  { fixtureMemory: true, realDelivery: false, coldDelivery: false },
+  { fixtureMemory: false, realDelivery: true, coldDelivery: false },
+  { fixtureMemory: false, realDelivery: true, coldDelivery: true },
+])(
+  'shares a native reminder with the Host wake reader (memory=$fixtureMemory, delivery=$realDelivery, cold=$coldDelivery)',
   { tags: ['manual:ALLRICE_NATIVE_WEB_TEST_CLI'], timeout: 30000 },
-  async (fixtureMemory) => {
+  async ({ fixtureMemory, realDelivery, coldDelivery }) => {
     const references = new Map<string, boolean>();
     const capability = 'a'.repeat(43);
     let assistantRequests = 0;
+    let scheduledArmed = false;
+    const delivered = deferredPromptFact<readonly NativeScheduledMessage[]>();
+    const restarted = deferredPromptFact<NativeWebOwner>();
+    const readScheduleOwner = () =>
+      coldDelivery ? waitForPromptFact(restarted.promise, signal) : owner;
     const proofs = deferredPromptFact<NativeToolObservation>();
     const seen: NativeToolObservation[] = [];
     const opened = deferredPromptFact<NativePromptObservation>();
@@ -99,6 +113,36 @@ it.skipIf(!cli).each([false, true])(
             } catch (error) {
               if (assistantRequests === 0) selected.reject(error);
               else steered.reject(error);
+              throw error;
+            }
+          }
+          if (scheduledArmed && request.url === '/v1/reference') {
+            const wanted = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+            try {
+              const scheduleOwner = await readScheduleOwner();
+              const attempt = await scheduleOwner.readNativeAttemptFor(
+                context,
+                { kind: 'session', sessionId: SessionId(wanted.sessionId) },
+                signal,
+              );
+              expect(attempt?.prompts).toEqual([]);
+              expect(attempt?.recipient).toBe(wanted.recipient);
+              if (!attempt?.scheduled)
+                throw Error('Native schedule input was not proven');
+              await assertScheduledDelivery(
+                (active) =>
+                  scheduleOwner.readScheduleCatalog(
+                    async (current) => current.throwIfAborted(),
+                    active,
+                  ),
+                wanted.sessionId,
+                attempt.scheduled,
+                signal,
+                true,
+              );
+              delivered.resolve(attempt.scheduled);
+            } catch (error) {
+              delivered.reject(error);
               throw error;
             }
           }
@@ -171,13 +215,26 @@ it.skipIf(!cli).each([false, true])(
     });
     const origin = await listen(server);
     cleanup.push(() => closeServer(server));
-    const { owner, context, principalProfile } = await setupNativeWebFixture(
-      cli,
-      roots,
-      cleanup,
-      undefined,
-      {
-        nativeToolEvidenceProbe: `
+    const adapter: NativeWebModelAdapter = {
+      origin,
+      capability,
+      provider: 'openai-codex',
+      model: 'fixture-codex',
+      modelInfo: {
+        provider: 'openai-codex',
+        id: 'fixture-codex',
+        name: 'fixture-codex',
+        inputModalities: ['text'],
+      },
+    };
+    const { owner, context, principalProfile, restartRetained } =
+      await setupNativeWebFixture(
+        cli,
+        roots,
+        cleanup,
+        undefined,
+        {
+          nativeToolEvidenceProbe: `
           import { writeFile } from 'node:fs/promises';
           import { withNativeToolEvidence, withNativeMemoryToolPublication } from './owner.mjs';
           export const inject = ['tools'];
@@ -208,44 +265,33 @@ it.skipIf(!cli).each([false, true])(
             }
           }
         `,
-      },
-      {
-        origin,
-        capability,
-        provider: 'openai-codex',
-        model: 'fixture-codex',
-        modelInfo: {
-          provider: 'openai-codex',
-          id: 'fixture-codex',
-          name: 'fixture-codex',
-          inputModalities: ['text'],
         },
-      },
-      async (request) => {
-        if (request.endpoint !== 'session/prompt')
-          throw Error('Unexpected native prompt');
-        const observation = request.observe(
-          signal,
-          (fact) => {
-            seen.push(fact);
-            if (fact.callId === nativeCallId) proofs.resolve(fact);
-          },
-          fixtureMemory
-            ? async (fact, active) => {
-                memoryStarted.resolve(fact);
-                return waitForPromptFact(commitMemory.promise, active);
-              }
-            : undefined,
-        );
-        await observation.ready;
-        opened.resolve(observation);
-        return {
-          undispatched: () => observation.close(),
-          accepted() {},
-          unknown() {},
-        };
-      },
-    );
+        adapter,
+        async (request) => {
+          if (request.endpoint !== 'session/prompt')
+            throw Error('Unexpected native prompt');
+          const observation = request.observe(
+            signal,
+            (fact) => {
+              seen.push(fact);
+              if (fact.callId === nativeCallId) proofs.resolve(fact);
+            },
+            fixtureMemory
+              ? async (fact, active) => {
+                  memoryStarted.resolve(fact);
+                  return waitForPromptFact(commitMemory.promise, active);
+                }
+              : undefined,
+          );
+          await observation.ready;
+          opened.resolve(observation);
+          return {
+            undispatched: () => observation.close(),
+            accepted() {},
+            unknown() {},
+          };
+        },
+      );
     const signal = AbortSignal.timeout(15000);
     async function readAttempt(sessionId: string, afterSteer: boolean) {
       const attempt = await owner.readNativeAttemptFor(
@@ -508,24 +554,111 @@ it.skipIf(!cli).each([false, true])(
       throw Error('The native Session list did not include the reminder');
     expect(expected).toMatchObject({ id: task.id, title, prompt });
     const selector = { sessionId, id: task.id };
+    let scheduleNotifications = 0;
+    await owner.watchScheduleChanges({ ...identity, threadId: null }, () => {
+      scheduleNotifications++;
+    });
+    const assertCurrent = async (active: AbortSignal) => {
+      active.throwIfAborted();
+    };
+    expect(
+      await owner.runSchedule(
+        'schedule/history',
+        { request: { ...selector, limit: 10 } },
+        assertCurrent,
+        signal,
+      ),
+    ).toMatchObject({ ok: true, value: { id: task.id, records: [] } });
     expect(
       await invoke('schedule/history', { request: { ...selector, limit: 10 } }),
     ).toMatchObject({ id: task.id, records: [] });
+    if (realDelivery) {
+      const due = Date.now() + (coldDelivery ? 5000 : 2000);
+      const time = new Date(due).toISOString().slice(11, 23);
+      scheduledArmed = !coldDelivery;
+      expect(
+        await invoke('schedule/update', {
+          request: {
+            ...selector,
+            expected,
+            change: { kind: 'daily', daily: { time, time_zone: 'UTC' } },
+          },
+        }),
+      ).toMatchObject({ id: task.id, updated: true });
+      if (coldDelivery) {
+        await notifications.close();
+        await events.return?.();
+        await page.close();
+        await owner.close();
+        await wait(Math.max(0, due - Date.now() + 100), undefined, { signal });
+        scheduledArmed = true;
+        const next = await restartRetained(adapter);
+        restarted.resolve(next.owner);
+        const messages = await waitForPromptFact(delivered.promise, signal);
+        expect(messages).toHaveLength(1);
+        expect(messages[0]?.scheduleIds).toEqual([task.id]);
+        return;
+      }
+      const messages = await waitForPromptFact(delivered.promise, signal);
+      expect(messages).toHaveLength(1);
+      expect(messages[0]?.scheduleIds).toEqual([task.id]);
+      expect(await hostCatalog()).toMatchObject([
+        {
+          sessionId,
+          id: task.id,
+          status: 'active',
+          lastDelivery: { messageId: messages[0]?.messageId },
+        },
+      ]);
+      expect(
+        await owner.readScheduleDelivery(
+          sessionId,
+          task.id,
+          messages[0]!.messageId,
+          async (active) => active.throwIfAborted(),
+          signal,
+        ),
+      ).toMatchObject({ messageId: messages[0]!.messageId });
+      expect(
+        await invoke('schedule/delete', { request: selector }),
+      ).toMatchObject({ deleted: true });
+      await expect(
+        assertScheduledDelivery(
+          hostCatalog,
+          sessionId,
+          messages,
+          signal,
+          false,
+        ),
+      ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+      await notifications.close();
+      await events.return?.();
+      await page.close();
+      return;
+    }
+    const beforeUpdate = scheduleNotifications;
     const at = new Date(Date.now() + 1_200_000).toISOString();
     expect(
-      await invoke('schedule/update', {
-        request: {
-          ...selector,
-          expected,
-          change: { kind: 'at', at },
+      await owner.runSchedule(
+        'schedule/update',
+        {
+          request: {
+            ...selector,
+            expected,
+            change: { kind: 'at', at },
+          },
         },
-      }),
+        assertCurrent,
+        signal,
+      ),
     ).toMatchObject({
-      id: task.id,
-      updated: true,
-      record: { scheduledAt: at },
+      ok: true,
+      value: { id: task.id, updated: true, record: { scheduledAt: at } },
     });
     await nextChange();
+    await expect
+      .poll(() => scheduleNotifications)
+      .toBeGreaterThan(beforeUpdate);
     const updated = await hostCatalog();
     expect(updated).toMatchObject([{ ...selector, scheduledAt: at }]);
     expect(await catalog()).toEqual(updated);
@@ -538,9 +671,16 @@ it.skipIf(!cli).each([false, true])(
       }),
     ).toEqual({ id: task.id, deleted: false, code: 'schedule_not_found' });
     expect(await hostCatalog()).toEqual(updated);
-    expect(await invoke('schedule/delete', { request: selector })).toEqual({
-      id: task.id,
-      deleted: true,
+    expect(
+      await owner.runSchedule(
+        'schedule/delete',
+        { request: selector },
+        assertCurrent,
+        signal,
+      ),
+    ).toEqual({
+      ok: true,
+      value: { id: task.id, deleted: true },
     });
     await nextChange();
     expect(await catalog()).toEqual([]);

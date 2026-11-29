@@ -30,6 +30,7 @@ export function WorkbenchIcon({
   kind,
   size = 20,
   filled = false,
+  strokeWidth,
 }: {
   kind:
     | WorkbenchModule
@@ -43,6 +44,7 @@ export function WorkbenchIcon({
     | 'chevron-right';
   size?: number;
   filled?: boolean;
+  strokeWidth?: number;
 }) {
   if (kind === 'files')
     return <IconFolderOpenOutlineRegular size={size} className={css.glyph} />;
@@ -59,13 +61,13 @@ export function WorkbenchIcon({
     return <IconChevronRightOutlineRegular size={size} className={css.glyph} />;
   return (
     <svg
-      className={css.glyph}
+      className={strokeWidth === undefined ? css.glyph : undefined}
       width={size}
       height={size}
       viewBox="0 0 24 24"
       fill="none"
       stroke="currentColor"
-      strokeWidth="1.75"
+      strokeWidth={strokeWidth ?? 1.75}
       strokeLinecap="round"
       strokeLinejoin="round"
       aria-hidden="true"
@@ -115,6 +117,7 @@ export function WorkbenchEntries(props: {
   counts: Record<WorkbenchModule, number>;
   workflow: boolean;
   experience: boolean;
+  memoryPending?: boolean;
   open: boolean;
   selected?: WorkbenchModule | 'schedule' | null;
   schedule?: boolean;
@@ -133,29 +136,39 @@ export function WorkbenchEntries(props: {
           ...(props.experience ? ['experience'] : []),
           ...(props.workflow ? ['workflow'] : []),
         ] as WorkbenchModule[]
-      ).map((kind) => (
-        <Tooltip key={kind} label={moduleLabels[kind]} side="bottom" portal>
-          <Button
-            size="sm"
-            variant="ghost"
-            type="button"
-            className={`${css.entry} ${css[kind]}`}
-            aria-pressed={props.open && props.selected === kind}
-            aria-label={`${moduleLabels[kind]}${props.counts[kind] ? `，${props.counts[kind]} 项新增` : ''}`}
-            onClick={() => props.onOpen(kind)}
-          >
-            <WorkbenchIcon kind={kind} />
-            {props.counts[kind] > 0 && (
-              <span
-                className={`${css.badge} ${css.neutralBadge}`}
-                aria-hidden="true"
-              >
-                {props.counts[kind] > 99 ? '99+' : props.counts[kind]}
-              </span>
-            )}
-          </Button>
-        </Tooltip>
-      ))}
+      ).map((kind) => {
+        const memoryPending = kind === 'experience' && props.memoryPending;
+        return (
+          <Tooltip key={kind} label={moduleLabels[kind]} side="bottom" portal>
+            <Button
+              size="sm"
+              variant="ghost"
+              type="button"
+              className={`${css.entry} ${css[kind]}`}
+              aria-pressed={props.open && props.selected === kind}
+              aria-label={`${moduleLabels[kind]}${memoryPending ? '，有待确认记忆' : props.counts[kind] ? `，${props.counts[kind]} 项新增` : ''}`}
+              onClick={() => props.onOpen(kind)}
+            >
+              <WorkbenchIcon kind={kind} />
+              {memoryPending ? (
+                <span
+                  className={`${css.badge} ${css.pendingDot}`}
+                  aria-hidden="true"
+                />
+              ) : (
+                props.counts[kind] > 0 && (
+                  <span
+                    className={`${css.badge} ${css.neutralBadge}`}
+                    aria-hidden="true"
+                  >
+                    {props.counts[kind] > 99 ? '99+' : props.counts[kind]}
+                  </span>
+                )
+              )}
+            </Button>
+          </Tooltip>
+        );
+      })}
       {props.schedule && (
         <Button
           size="sm"

@@ -20,6 +20,11 @@ export interface PanelDataFixture {
   setReferenceReadOnly(value: boolean): void;
   holdReferencePreparation(): void;
   finishReferencePreparation(): void;
+  holdPreview(
+    method: 'listDeliverables' | 'previewDeliverable' | 'previewMaterial',
+  ): void;
+  finishPreview(): void;
+  setLegacyPanel(enabled: boolean): void;
   holdPublication(): void;
   finishPublication(): void;
   finishReceipt(): void;

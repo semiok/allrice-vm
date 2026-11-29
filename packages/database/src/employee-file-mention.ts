@@ -102,7 +102,10 @@ export async function withEmployeeFileMentions<T>(
   pins: readonly EmployeeFileMentionPin[],
   signal: AbortSignal,
   qualify: (identity: DEntryIdentity) => Promise<void>,
-  body: (files: Awaited<ReturnType<typeof requireOriginal>>[]) => Promise<T>,
+  body: (
+    files: Awaited<ReturnType<typeof requireOriginal>>[],
+    tx: Sql,
+  ) => Promise<T>,
   dispatch?: {
     transaction?: Sql;
     codex?: Parameters<typeof lockNativeMemoryCodexDispatch>[1];
@@ -129,7 +132,7 @@ export async function withEmployeeFileMentions<T>(
     if (dispatch?.codex && !dispatch.transaction)
       await lockNativeMemoryCodexDispatch(tx, dispatch.codex);
     signal.throwIfAborted();
-    return body(files);
+    return body(files, tx);
   }
   return dispatch?.transaction
     ? run(dispatch.transaction)

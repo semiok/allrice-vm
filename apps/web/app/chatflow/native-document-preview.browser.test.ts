@@ -223,6 +223,10 @@ suite('DSH native document previews', () => {
     for (const theme of ['light', 'dark'] as const) {
       it(`retries the published PDF and Excel chunks with native controls at ${width}/${theme}`, async () => {
         const attempts = { pdf: 0, excel: 0 };
+        let releaseFailedChunks!: () => void;
+        const failedChunks = new Promise<void>((release) => {
+          releaseFailedChunks = release;
+        });
         const { page, errors } = await mount(
           [
             { name: 'recovery.pdf', preview: pdf() },
@@ -252,12 +256,20 @@ suite('DSH native document previews', () => {
                 .at(-1);
               if (name !== 'pdf' && name !== 'excel') return route.continue();
               return ++attempts[name] === 1
-                ? route.fulfill({ status: 503 })
+                ? failedChunks.then(() => route.fulfill({ status: 503 }))
                 : route.continue();
             });
           },
         );
         try {
+          const loading = page.locator('[data-document-preview-loading]');
+          await loading
+            .getByRole('status', { name: '正在加载 PDF 预览…' })
+            .waitFor();
+          await loading
+            .getByRole('status', { name: '文档渲染中...' })
+            .waitFor();
+          releaseFailedChunks();
           const retry = (name: string) =>
             page
               .getByRole('alert')
@@ -292,6 +304,7 @@ suite('DSH native document previews', () => {
           expect(attempts).toEqual({ pdf: 2, excel: 2 });
           expect(errors).toEqual([]);
         } finally {
+          releaseFailedChunks();
           await page.close();
         }
       });

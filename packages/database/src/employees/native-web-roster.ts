@@ -71,6 +71,52 @@ function rosterWorkspaces(
       order by w.id`;
 }
 
+/** The task manager only discovers already materialized, active employees.
+ * It does not prepare assignments or inspect any VM or disk state. */
+export async function readPersonAutomationRoster(
+  context: RequestContext,
+  signal: AbortSignal,
+  sql = getDatabase(),
+) {
+  if (context.actor.type !== 'user')
+    throw new DataAccessError('authentication_required');
+  const owner = {
+    personId: context.actor.id,
+    organizationId: context.organizationId,
+  };
+  return sql.begin('isolation level repeatable read read only', async (tx) => {
+    const workspaces = await rosterWorkspaces(tx, owner);
+    if (!workspaces.length) throw new DataAccessError('authorization_denied');
+    const result: { id: string; name: string; workspaceId: string }[] = [];
+    for (const workspace of workspaces) {
+      signal.throwIfAborted();
+      const workspaceId = workspace.id;
+      const instances = await listEmployeeInstances(
+        { ...context, workspaceId },
+        workspaceId,
+        tx,
+      );
+      if (!instances.length) continue;
+      const names = await tx<{ id: string; name: string }[]>`
+        select a.id, v.name from allrice_employee_assignments a
+        join allrice_employee_versions v on v.id=a.employee_version_id
+          and v.employee_id=a.employee_id and v.organization_id=a.organization_id
+          and v.workspace_id=a.workspace_id
+        where a.organization_id=${owner.organizationId} and a.workspace_id=${workspaceId}
+          and a.user_id=${owner.personId} and a.active
+          and a.id=any(${tx.array([...new Set(instances.map((entry) => entry.assignmentId))])}::uuid[])`;
+      const byAssignment = new Map(names.map(({ id, name }) => [id, name]));
+      for (const instance of instances) {
+        const name =
+          instance.profile.name ?? byAssignment.get(instance.assignmentId);
+        if (name) result.push({ id: instance.id, name, workspaceId });
+      }
+    }
+    signal.throwIfAborted();
+    return result;
+  });
+}
+
 function hasAssignmentRoot(tx: Tx) {
   return tx`exists(select 1 from allrice_employee_instances i
     join allrice_employee_instance_revisions r on r.instance_id=i.id and r.revision=1

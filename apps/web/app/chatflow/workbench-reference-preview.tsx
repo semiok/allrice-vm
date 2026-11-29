@@ -18,6 +18,7 @@ import {
   hasSourcePreview,
 } from './native-document-preview';
 import { DocumentToolbar } from './document-reader';
+import { DocumentPreviewLoading } from './document-preview-controls';
 import css from './document-reader.module.css';
 import detail from './workbench-files-panel.module.css';
 export function ReferenceSnapshotPreview(props: {
@@ -128,9 +129,9 @@ export function ReferenceSnapshotPreview(props: {
           footer={pdfFooter ? props.material?.footer : undefined}
         />
       ) : (
-        <p role="status">
-          {props.material ? '正在加载文件预览…' : '正在读取资料版本…'}
-        </p>
+        <DocumentPreviewLoading
+          label={props.material ? undefined : '正在读取资料版本…'}
+        />
       )}
     </div>
   );

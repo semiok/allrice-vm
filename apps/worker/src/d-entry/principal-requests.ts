@@ -46,11 +46,13 @@ import {
 import type { DEntryFixedProfileSource } from './released-profile.js';
 import { openFollowAuthority } from './follow-authority.js';
 import { dEntryStartupTiming } from './startup-timing.js';
+import { createDEntryScheduleReader } from './schedules.js';
 
 type Selection = { organizationId: string; selection: DEntrySelectionInput };
 export type DEntryPageDependencies = DEntryHttpDependencies & {
   historyIdentity: typeof resolveDEntryIdentity;
   historyRoot: typeof getDEntryHistoryRootPin;
+  scheduleDirectory?: Parameters<typeof createDEntryScheduleReader>[2];
   watchTerminal?(
     ...args: Parameters<typeof watchDEntryNativeRosterAuthority>
   ): ReturnType<DEntryHttpDependencies['watch']>;
@@ -127,6 +129,7 @@ export type DEntryPageHandle = Readonly<{
     ReturnType<typeof currentDEntryNativeOwner>
   >['view']['receipt']['binding'];
   signal: AbortSignal;
+  schedule?: ReturnType<typeof createDEntryScheduleReader>;
   confirmThreadSwitch(
     requestId: string,
     threadId: string,
@@ -1016,6 +1019,16 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
                   },
                   authorize,
                   invalidate,
+                  schedule: createDEntryScheduleReader(
+                    deps,
+                    {
+                      ...auth,
+                      binding: current.view.receipt.binding,
+                      assertCurrent,
+                    },
+                    deps.scheduleDirectory,
+                    deps.findRoot,
+                  ),
                   use(signal, operation) {
                     const active = AbortSignal.any([signal, lifetime]);
                     active.throwIfAborted();

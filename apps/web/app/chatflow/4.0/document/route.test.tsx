@@ -122,6 +122,7 @@ it('the Next product page preserves selection before the client opens its long-l
     },
   });
   expect(html).toContain('data-employee-selection=');
+  expect(html).toContain('正在打开对话');
   expect(html).not.toContain('<iframe');
   expect(html).toContain('workspaceId=');
   expect(html).not.toContain('native-owner');

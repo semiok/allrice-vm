@@ -28,6 +28,11 @@ import {
 } from '../../lib/chatflow/workbench-model';
 import { isToolResultFile } from '../../lib/chatflow/document-reader-model';
 import { DocumentToolbar } from './document-reader';
+import {
+  DocumentBackButton,
+  DocumentPreviewLoading,
+  DocumentToolbarButton,
+} from './document-preview-controls';
 import { ReferencePrepareStatus } from './reference-prepare-status';
 import reader from './document-reader.module.css';
 import styles from './workbench.module.css';
@@ -178,7 +183,7 @@ export function WorkbenchDeliverablePreview(props: {
       </p>
     );
   if (snapshot?.key !== key || snapshot.client !== data)
-    return <p role="status">正在加载文件预览…</p>;
+    return <DocumentPreviewLoading />;
   return (
     <div
       className={reader.reader}
@@ -585,7 +590,7 @@ export function WorkspaceFilePreview(props: {
             )}
         </>
       ) : (
-        <p role="status">正在加载文件预览…</p>
+        <DocumentPreviewLoading />
       )}
     </div>
   );
@@ -593,10 +598,8 @@ export function WorkspaceFilePreview(props: {
     <div
       className={`${reader.reader} ${props.deliverable ? detail.deliveryDetail : ''}`}
     >
-      {props.deliverable && (
-        <button type="button" className={detail.back} onClick={props.onBack}>
-          ‹ 交付成果
-        </button>
+      {props.deliverable && props.onBack && (
+        <DocumentBackButton label="交付成果" onClick={props.onBack} />
       )}
       <DocumentToolbar
         key={
@@ -636,15 +639,13 @@ export function WorkspaceFilePreview(props: {
           props.deliverable ? (
             <Tooltip label="引用到对话" side="bottom" portal>
               <span>
-                <button
-                  type="button"
-                  className={reader.iconButton}
+                <DocumentToolbarButton
                   aria-label="引用到对话"
                   disabled={quoteDisabled}
                   onClick={quote}
                 >
-                  <IconPlusOutlineRegular size={20} />
-                </button>
+                  <IconPlusOutlineRegular size={16} />
+                </DocumentToolbarButton>
               </span>
             </Tooltip>
           ) : props.fileActions ? (
@@ -663,9 +664,8 @@ export function WorkspaceFilePreview(props: {
           props.deliverable ? (
             <>
               <Tooltip label={favoriteLabel} side="bottom" portal>
-                <button
-                  type="button"
-                  className={`${reader.iconButton} ${detail.favoriteButton}`}
+                <DocumentToolbarButton
+                  className={detail.favoriteButton}
                   aria-label={favoriteLabel}
                   aria-pressed={props.deliverable.favorite}
                   disabled={favoriteDisabled}
@@ -674,21 +674,25 @@ export function WorkspaceFilePreview(props: {
                   <WorkbenchIcon
                     kind="star"
                     filled={props.deliverable.favorite}
+                    size={16}
+                    strokeWidth={1.5}
                   />
-                </button>
+                </DocumentToolbarButton>
               </Tooltip>
               {props.onPublish && (
                 <Tooltip label={publicationLabel} side="bottom" portal>
                   <span>
-                    <button
-                      type="button"
-                      className={reader.iconButton}
+                    <DocumentToolbarButton
                       aria-label={publicationLabel}
                       disabled={publishDisabled}
                       onClick={publish}
                     >
-                      <WorkbenchIcon kind="materials" />
-                    </button>
+                      <WorkbenchIcon
+                        kind="materials"
+                        size={16}
+                        strokeWidth={1.5}
+                      />
+                    </DocumentToolbarButton>
                   </span>
                 </Tooltip>
               )}

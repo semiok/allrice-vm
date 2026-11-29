@@ -12,27 +12,42 @@ import { getDatabase } from './core/client.ts';
 import { DataAccessError } from './data.ts';
 import { EmployeeInstanceError } from './employees/employee-instances.ts';
 import { IdentityError } from './identity.ts';
-import { getDEntryNativeRootPin } from './d-entry-native-root.ts';
+import {
+  getDEntryNativeRootPin,
+  type DEntryHistoryRootPin,
+} from './d-entry-native-root.ts';
 import { readDEntryReleasePolicy } from './d-entry-release-policy.ts';
 import { mapEvent, type EventRow, type RunRow } from './queue/row-mappers.ts';
 
 const ids = z.object({ runId: UuidSchema, executionId: UuidSchema }).strict();
-const prompt = z
-  .object({
-    generation: z.literal('4.0'),
-    source: z.enum(['dsh-native-prompt', 'dsh-native-delegation']),
-    threadId: UuidSchema,
-    employeeInstanceId: UuidSchema,
-    employeeRelease: UuidSchema,
-    personId: UuidSchema,
-    vmId: z.string().min(1),
-    rootSessionId: z.string().min(1),
-    adapterId: z.string().min(1),
-    loginSessionId: UuidSchema,
-    nativeRequestId: z.string().min(1),
-    forkedFromNativeSessionId: z.string().min(1).optional(),
-  })
-  .strict();
+const runSource = z.object({
+  generation: z.literal('4.0'),
+  threadId: UuidSchema,
+  employeeInstanceId: UuidSchema,
+  employeeRelease: UuidSchema,
+  personId: UuidSchema,
+  vmId: z.string().min(1),
+  rootSessionId: z.string().min(1),
+  adapterId: z.string().min(1),
+  nativeRequestId: z.string().min(1),
+  forkedFromNativeSessionId: z.string().min(1).optional(),
+});
+const prompt = z.discriminatedUnion('source', [
+  runSource
+    .extend({
+      source: z.enum(['dsh-native-prompt', 'dsh-native-delegation']),
+      loginSessionId: UuidSchema,
+      scheduledMessageIds: z.never().optional(),
+    })
+    .strict(),
+  runSource
+    .extend({
+      source: z.literal('dsh-native-schedule'),
+      loginSessionId: z.never().optional(),
+      scheduledMessageIds: z.array(z.string().min(1).max(256)).min(1).max(64),
+    })
+    .strict(),
+]);
 const attempt = z
   .object({
     source: z.literal('dsh-native-attempt'),
@@ -47,6 +62,11 @@ const attempt = z
     cursor: z.number().int().nonnegative(),
     turn: z.number().int().nullable(),
     contributingRequestIds: z.array(z.string().min(1)),
+    scheduledMessageIds: z
+      .array(z.string().min(1).max(256))
+      .min(1)
+      .max(64)
+      .optional(),
     directRequestIds: z.array(z.string().min(1)).optional(),
   })
   .strict();
@@ -58,6 +78,7 @@ export async function readDEntryNativeExecution(
   context: RequestContext,
   input: z.infer<typeof ids>,
   signal: AbortSignal,
+  readScheduledPin?: (signal: AbortSignal) => Promise<DEntryHistoryRootPin>,
 ) {
   const { runId, executionId } = ids.parse(input);
   if (context.actor.type !== 'user' || !context.workspaceId)
@@ -72,7 +93,7 @@ export async function readDEntryNativeExecution(
       where r.id=${runId} and r.organization_id=${context.organizationId}
         and r.workspace_id=${scope.workspaceId} and r.owner_id=${scope.userId}
         and r.execution_spec->>'generation'='4.0'
-        and r.execution_spec->>'source' in ('dsh-native-prompt','dsh-native-delegation')`;
+        and r.execution_spec->>'source' in ('dsh-native-prompt','dsh-native-delegation','dsh-native-schedule')`;
     if (!row) throw new DataAccessError('not_found');
     return {
       state: String(row.state),
@@ -81,12 +102,21 @@ export async function readDEntryNativeExecution(
     };
   };
   const before = await query();
-  const root = await getDEntryNativeRootPin(context, {
-    workspaceId: scope.workspaceId,
-    employeeInstanceId: before.prompt.employeeInstanceId,
-    threadId: before.prompt.threadId,
-  });
   if (
+    (before.prompt.source === 'dsh-native-schedule') !==
+    Boolean(readScheduledPin)
+  )
+    throw new DataAccessError('authorization_denied');
+  const root = readScheduledPin
+    ? await readScheduledPin(signal)
+    : await getDEntryNativeRootPin(context, {
+        workspaceId: scope.workspaceId,
+        employeeInstanceId: before.prompt.employeeInstanceId,
+        threadId: before.prompt.threadId,
+      });
+  if (
+    root.identity.threadId !== before.prompt.threadId ||
+    root.identity.employeeInstanceId !== before.prompt.employeeInstanceId ||
     root.vmId !== before.prompt.vmId ||
     root.rootNativeSessionId !== before.prompt.rootSessionId ||
     root.forkedFromNativeSessionId !==
@@ -119,7 +149,7 @@ export async function readDEntryNativeRunSnapshot(
       and r.workspace_id=${workspaceId} and r.owner_id=${context.actor.id}
       and r.visibility='private'
       and r.execution_spec->>'generation'='4.0'
-      and r.execution_spec->>'source' in ('dsh-native-prompt','dsh-native-delegation')
+      and r.execution_spec->>'source' in ('dsh-native-prompt','dsh-native-delegation','dsh-native-schedule')
   `;
   if (!row) return undefined;
   const source = prompt.parse(row.execution_spec);
@@ -247,7 +277,7 @@ function matchesRunScope(
   )
     return false;
   const root = execution.sessionId === run.rootSessionId;
-  if (run.source === 'dsh-native-prompt')
+  if (run.source !== 'dsh-native-delegation')
     return root && execution.parentSessionId === null;
   return (
     execution.kind !== 'session-title' &&
@@ -264,6 +294,7 @@ function isDeliveryAttempt(
   execution: DEntryNativeRunCandidate['attempt'],
 ) {
   return (
+    run.source !== 'dsh-native-schedule' &&
     execution.kind === 'assistant' &&
     execution.turn !== null &&
     execution.turn > 0 &&
@@ -384,7 +415,7 @@ export async function nextRetainedDEntryNativeRunJournalOwner(
     join allrice_runs r on r.organization_id=t.organization_id and r.workspace_id=t.workspace_id
       and r.owner_id=t.owner_id and r.state='running' and r.visibility='private'
       and r.execution_spec->>'generation'='4.0'
-      and r.execution_spec->>'source' in ('dsh-native-prompt','dsh-native-delegation')
+      and r.execution_spec->>'source' in ('dsh-native-prompt','dsh-native-delegation','dsh-native-schedule')
       and r.execution_spec->>'employeeInstanceId'=i.id::text
       and r.execution_spec->>'employeeRelease'=i.employee_version_id::text
       and r.execution_spec->>'vmId'=v.vm_id::text
@@ -459,11 +490,12 @@ export async function listDEntryNativeRunCandidates(
         employeeInstanceId: owner.employeeInstanceId,
         employeeRelease: owner.employeeRelease,
       })}
-      and r.execution_spec->>'source' in ('dsh-native-prompt','dsh-native-delegation')
+      and r.execution_spec->>'source' in ('dsh-native-prompt','dsh-native-delegation','dsh-native-schedule')
       and e.payload->>'source'='dsh-native-attempt'
       ${
         delivery
-          ? sql`and e.payload @> ${sql.json({
+          ? sql`and r.execution_spec->>'source'<>'dsh-native-schedule'
+            and e.payload @> ${sql.json({
               kind: 'assistant',
               sessionId: delivery.sessionId,
               turn: delivery.turn,
@@ -518,6 +550,7 @@ async function checkCurrentRunJournal(
   signal: AbortSignal,
   leaseOwner?: string,
   lock = false,
+  terminal = false,
 ) {
   signal.throwIfAborted();
   const { prompt } = candidate;
@@ -532,7 +565,16 @@ async function checkCurrentRunJournal(
     !belongsToRetainedDisk(candidate.attempt, owner)
   )
     return false;
-  if (lock || leaseOwner) {
+  // A current local owner may close its own previously admitted scheduled
+  // Run after membership revocation. Retained disk reads keep their gate.
+  const localScheduleTerminal =
+    terminal &&
+    !leaseOwner &&
+    (prompt.source === 'dsh-native-schedule' ||
+      candidate.attempt.scheduledMessageIds) &&
+    candidate.attempt.vmInstanceId === owner.vmInstanceId &&
+    candidate.attempt.leaseEpoch === owner.leaseEpoch;
+  if ((lock || leaseOwner) && !localScheduleTerminal) {
     const [profile] = await sql`
       select i.id from (${retainedJournalProfile(sql, lock)}) i
       where i.id=${owner.employeeInstanceId}
@@ -674,6 +716,7 @@ export async function publishDEntryNativeRunTerminal(
         authority.owner,
         signal,
         authority.leaseOwner,
+        true,
         true,
       ))
     )

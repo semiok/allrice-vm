@@ -220,7 +220,7 @@ export type PreparedModelReferences = {
   withCurrent(
     signal: AbortSignal,
     authority: ModelDispatchAuthority | void,
-    dispatch: () => Promise<void>,
+    dispatch: (transaction?: Sql) => Promise<void>,
     transaction?: Sql,
   ): Promise<void>;
 };
@@ -481,8 +481,19 @@ export function createModelGateway(options: {
                 signal,
                 assertCurrent,
                 activate,
+                withScheduledDispatch: options.authority.withScheduledDispatch
+                  ? (active, dispatch, transaction) =>
+                      options.authority.withScheduledDispatch!(
+                        binding,
+                        active,
+                        dispatch,
+                        transaction,
+                      )
+                  : undefined,
                 withContextCurrent:
-                  trustedContext === undefined && !references
+                  trustedContext === undefined &&
+                  !references &&
+                  !binding.native.scheduledMessageIds
                     ? undefined
                     : async (active, authority, dispatch) => {
                         const send = (transaction?: Sql) =>
@@ -490,10 +501,10 @@ export function createModelGateway(options: {
                             ? references.withCurrent(
                                 active,
                                 authority,
-                                dispatch,
+                                (joined) => dispatch(joined ?? transaction),
                                 transaction,
                               )
-                            : dispatch();
+                            : dispatch(transaction);
                         if (trustedContext === undefined) return send();
                         if (!options.withTrustedContext)
                           throw new ModelGatewayError('AUTHORIZATION_DENIED');

@@ -9,17 +9,6 @@
 .deliveryDetail {
   overflow: hidden;
 }
-.deliveryDetail .back {
-  flex: none;
-  align-self: flex-start;
-  margin: 12px 16px 4px;
-  padding: 4px 0;
-  border: 0;
-  color: var(--dsw-alias-label-secondary);
-  background: transparent;
-  font: inherit;
-  cursor: pointer;
-}
 .detailFooter {
   flex: none;
   padding: 14px 20px 18px;
@@ -37,6 +26,13 @@
   flex: none;
   min-height: 0;
   overflow: visible;
+}
+.deliveryReadingArea:has(> .deliveryPreview > [data-document-preview-loading]) {
+  display: flex;
+  flex-direction: column;
+}
+.deliveryDetail .deliveryPreview:has(> [data-document-preview-loading]) {
+  flex: 1;
 }
 .deliveryDetail .deliveryViewport {
   height: 100%;

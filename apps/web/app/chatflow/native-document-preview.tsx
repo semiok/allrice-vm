@@ -12,7 +12,7 @@ import { NativeImagePreview } from './native-image-preview';
 import { NativeExcelPreview } from './native-excel-preview';
 import { NativeHtmlPreview } from './native-html-preview';
 import { OfficePreview } from './office-preview';
-import { LoadingIndicator } from './dsh-upstream/document/LoadingIndicator';
+import { DocumentPreviewLoading } from './document-preview-controls';
 const noHeaders: Record<string, string> = {};
 export type DocumentPreviewPageReader = (
   page: { source: true; offset?: number },
@@ -107,7 +107,7 @@ export const NativeDocumentPreview = memo(function NativeDocumentPreview({
         source
       />
     ) : (
-      <LoadingIndicator label="正在读取源文本…" />
+      <DocumentPreviewLoading label="正在读取源文本…" />
     );
   }
   if (preview.kind === 'text')

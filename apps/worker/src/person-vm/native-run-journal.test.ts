@@ -145,6 +145,39 @@ it('replays the committed DSH Web journal through the rc.2 read handle', async (
         occurredAt: new Date(events[23].time).toISOString(),
       };
       expect(findDEntryNativeRunTerminal(selection, journal)).toEqual(end);
+      const scheduleId = randomUUID();
+      const scheduledEvents = durableEvents.map((event) =>
+        event.type === 'user/message' &&
+        event.seq <= selection.cursor &&
+        event.data.source?.kind === 'user'
+          ? {
+              ...event,
+              data: {
+                ...event.data,
+                id: scheduleId,
+                source: { kind: 'schedule' },
+              },
+            }
+          : event,
+      );
+      const scheduled = {
+        ...selection,
+        nativeRequestId: scheduleId,
+        scheduledMessageIds: [scheduleId],
+      };
+      expect(
+        findDEntryNativeRunTerminal(scheduled, {
+          ...journal,
+          events: scheduledEvents,
+        }),
+      ).toEqual(end);
+      expect(findDEntryNativeRunTerminal(scheduled, journal)).toBeNull();
+      expect(
+        findDEntryNativeRunTerminal(
+          { ...scheduled, scheduledMessageIds: [scheduleId, randomUUID()] },
+          { ...journal, events: scheduledEvents },
+        ),
+      ).toBeNull();
       expect(
         findDEntryNativeRunTerminal(selection, {
           ...journal,

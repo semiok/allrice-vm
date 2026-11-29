@@ -1,16 +1,25 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useSyncExternalStore,
+} from 'react';
 import {
   employeeMemoryClient,
   MemoryAccessLost,
   MemoryClientError,
-  memoryReadFailed,
-  type MemoryList,
   type MemoryWriteStore,
   type EmployeeMemorySourceReader,
   type MemorySourceRead,
 } from '../../lib/memory/employee-memory-client';
+import {
+  createEmployeeMemoryList,
+  type EmployeeMemoryListSource,
+} from '../../lib/memory/employee-memory-list';
 import type { EmployeeMemoryPageWrites } from '../../lib/memory/employee-memory-page-writes';
 import { EmployeeMemorySidebar } from './employee-memory-sidebar';
 
@@ -28,6 +37,7 @@ type Props = {
   writes?: MemoryWriteStore;
   pageWrites?: EmployeeMemoryPageWrites;
   readSource?: EmployeeMemorySourceReader;
+  listSource?: EmployeeMemoryListSource;
 };
 
 /** The production owner host consumes only the complete schemaVersion2 API. */
@@ -48,12 +58,8 @@ export function EmployeeMemoryManager(props: Props) {
   );
 }
 function Manager(props: Props & { writes: MemoryWriteStore }) {
-  const [page, setPage] = useState<MemoryList | null>(null);
-  const [error, setError] = useState('');
-  const [loading, setLoading] = useState(true);
-  const [accessRevision, setAccessRevision] = useState(0);
-  const alive = useRef(true),
-    generation = useRef(0);
+  const alive = useRef(true);
+  const active = useRef(props.active !== false);
   const source = useRef({});
   const client = useMemo(
     () =>
@@ -73,13 +79,23 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
       props.assertCurrent,
     ],
   );
+  const list = useMemo(
+    () =>
+      props.listSource ??
+      createEmployeeMemoryList(client.list, props.lifetimeSignal),
+    [client, props.listSource, props.lifetimeSignal],
+  );
+  const { page, error, loading, revalidating, accessRevision } =
+    useSyncExternalStore(list.subscribe, list.getSnapshot, list.getSnapshot);
   useEffect(() => {
     alive.current = true;
     return () => {
       alive.current = false;
-      generation.current += 1;
     };
   }, []);
+  useLayoutEffect(() => {
+    active.current = props.active !== false;
+  }, [props.active]);
   const available = useCallback(() => {
     if (!alive.current || props.lifetimeSignal?.aborted) return false;
     try {
@@ -89,13 +105,7 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
       return false;
     }
   }, [props.assertCurrent, props.lifetimeSignal]);
-  const clearPrivate = useCallback(() => {
-    generation.current += 1;
-    setPage(null);
-    setLoading(false);
-    setError(memoryReadFailed);
-    setAccessRevision((value) => value + 1);
-  }, []);
+  const clearPrivate = list.clear;
   const readSource = useCallback<MemorySourceRead>(
     async (row, signal) => {
       try {
@@ -109,47 +119,37 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
     [client, clearPrivate, available],
   );
   const load = useCallback(
-    async (signal?: AbortSignal) => {
-      if (!available() || signal?.aborted) return;
-      const started = ++generation.current;
-      const current = () =>
-        available() && !signal?.aborted && generation.current === started;
-      setLoading(true);
-      setError('');
-      try {
-        const value = await client.list(signal);
-        if (current()) setPage(value);
-      } catch (cause) {
-        if (current()) {
-          if (cause instanceof MemoryAccessLost) clearPrivate();
-          else setError(memoryReadFailed);
-        }
-      } finally {
-        if (current()) setLoading(false);
-      }
+    (
+      signal?: AbortSignal,
+      options?: { silent?: boolean; joinInitial?: boolean },
+    ) => {
+      if (available() && !signal?.aborted)
+        return list.refresh(props.listSource ? undefined : signal, options);
     },
-    [client, clearPrivate, available],
+    [list, available, props.listSource],
   );
   useEffect(() => {
+    if (props.active === false) return;
     const controller = new AbortController();
-    void load(controller.signal);
+    void load(controller.signal, { joinInitial: Boolean(props.listSource) });
     return () => controller.abort();
-  }, [load, props.refreshKey]);
+  }, [load, props.active, props.refreshKey, props.listSource]);
   useEffect(() => {
+    if (props.listSource) return;
     if (props.pageWrites)
       return props.pageWrites.subscribe((origin) => {
-        if (source.current !== origin) void load();
+        if (source.current !== origin) void load(undefined, { silent: false });
       });
     const listener = (event: Event) => {
       const detail = (event as CustomEvent).detail;
       if (detail?.scopeId === props.scopeId && detail.source !== source.current)
-        void load();
+        void load(undefined, { silent: false });
     };
     window.addEventListener('allrice:memory-changed', listener);
     return () => window.removeEventListener('allrice:memory-changed', listener);
-  }, [load, props.pageWrites, props.scopeId]);
+  }, [load, props.listSource, props.pageWrites, props.scopeId]);
   function assertTab() {
-    if (!available())
+    if (!active.current || !available())
       throw new DOMException('Memory panel is closed', 'AbortError');
   }
   async function changed(
@@ -158,9 +158,15 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
     try {
       if (props.pageWrites)
         await props.pageWrites.mutate(intent, assertTab, source.current);
-      else if (intent.action === 'save')
-        await client.save(intent.pair, intent.row);
-      else await client[intent.action](intent.row);
+      else {
+        const writer = employeeMemoryClient(props, props.writes, {
+          lifetimeSignal: props.lifetimeSignal,
+          assertCurrent: assertTab,
+        });
+        if (intent.action === 'save')
+          await writer.save(intent.pair, intent.row);
+        else await writer[intent.action](intent.row);
+      }
     } catch (cause) {
       // Only a verified 201/200/204 receipt resolves.
       if (available() && cause instanceof MemoryAccessLost) clearPrivate();
@@ -171,7 +177,7 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
           cause.reason ?? '',
         )
       )
-        await load();
+        await load(undefined, { silent: false });
       throw cause;
     }
     // The document owns write receipts across tab visits. A newer tab in the
@@ -191,7 +197,8 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
         }),
       );
     // A failed read after acknowledged success is a read error, never a new write.
-    if (available()) await load();
+    if (available() && !props.listSource)
+      await load(undefined, { silent: false });
   }
   return (
     <div
@@ -205,8 +212,9 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
         employeeName={props.employeeName ?? 'AI 员工'}
         rows={page ? [...page.pending, ...page.active] : []}
         loading={loading}
+        revalidating={revalidating}
         error={error}
-        onReload={() => void load()}
+        onReload={() => void load(undefined, { silent: false })}
         onReadSource={readSource}
         onReadDetail={async (row, signal) => {
           try {

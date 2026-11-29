@@ -9,7 +9,6 @@ import type {} from '@deepseek-ai/dsh-client-ui-input-trigger/client';
 import type {} from '@deepseek-ai/dsh-client-ui-workspace/client';
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar-right/client';
 import type {} from '@deepseek-ai/dsh-client-ui-theme/client';
-import type {} from '@deepseek-ai/dsh-client-locale/client';
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client';
 import type {
   EmployeePanelsBinding,
@@ -46,7 +45,6 @@ export function createFixture(require: (name: string) => unknown) {
       'slots',
       'layout',
       'theme',
-      'locale',
       'sessions',
       'workspaces',
       'uiWorkspace',

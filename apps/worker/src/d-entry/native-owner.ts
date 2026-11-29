@@ -19,6 +19,8 @@ import type {
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
 import { DataAccessError, getDEntryNativeRootPin } from '@allrice/database';
 import { nativeSessionRoot } from '@allrice/d-entry-principal/policy';
+import type { NativeScheduleAction } from './schedules.js';
+import type { ConnectionRpcResult } from '@deepseek-ai/dsh-client-connection';
 
 const endpointSchema = z
   .object({
@@ -69,6 +71,11 @@ export type ResolvedDEntryNativeOwner = Readonly<{
   fixedProfile?: DEntryFixedProfileSource;
   revoked: AbortSignal;
   controlReady(): boolean;
+  runSchedule?(
+    endpoint: NativeScheduleAction,
+    args: Record<string, unknown>,
+    signal: AbortSignal,
+  ): Promise<ConnectionRpcResult<unknown>>;
   assertCurrent(context: RequestContext, signal: AbortSignal): Promise<void>;
   /** The optional witness reports a settled check that never dispatched. */
   readSessions(

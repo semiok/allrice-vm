@@ -2,7 +2,6 @@
 
 import { memo, useMemo, useState, type ReactNode } from 'react';
 import {
-  Button,
   CodeBlock,
   FileTypeIcon,
   IconDownloadOutlineRegular,
@@ -21,6 +20,7 @@ import native from './dsh-upstream/document/TextPreview.module.css';
 import styles from './document-reader.module.css';
 import { FontNotice } from './dsh-upstream/document/office/FontNotice';
 import { zh as officeZh } from './dsh-upstream/document/office/locales';
+import { DocumentToolbarButton } from './document-preview-controls';
 
 /** DSH primitives and preview chrome; Allrice only supplies scoped file actions. */
 export function DocumentToolbar(props: {
@@ -64,10 +64,7 @@ export function DocumentToolbar(props: {
         {props.children}
         {refresh && 'label' in refresh && (
           <Tooltip label={refreshLabel} side="bottom" delayMs={500} portal>
-            <Button
-              type="button"
-              size="sm"
-              className={styles.iconButton}
+            <DocumentToolbarButton
               aria-label={refreshLabel}
               disabled={refresh.disabled}
               onClick={() => {
@@ -75,8 +72,8 @@ export function DocumentToolbar(props: {
                 props.onAction(refresh.id);
               }}
             >
-              <IconRefreshOutlineRegular size={20} />
-            </Button>
+              <IconRefreshOutlineRegular size={16} />
+            </DocumentToolbarButton>
           </Tooltip>
         )}
         {props.quickActions}
@@ -93,16 +90,9 @@ export function DocumentToolbar(props: {
         />
         <Tooltip label="下载" side="bottom" delayMs={500} portal>
           {props.onDownload ? (
-            <Button
-              variant="ghost"
-              size="sm"
-              type="button"
-              className={styles.download}
-              onClick={props.onDownload}
-              aria-label="下载"
-            >
-              <IconDownloadOutlineRegular size={20} />
-            </Button>
+            <DocumentToolbarButton onClick={props.onDownload} aria-label="下载">
+              <IconDownloadOutlineRegular size={16} />
+            </DocumentToolbarButton>
           ) : (
             <a
               className={styles.download}
@@ -110,7 +100,7 @@ export function DocumentToolbar(props: {
               download
               aria-label="下载"
             >
-              <IconDownloadOutlineRegular size={20} />
+              <IconDownloadOutlineRegular size={16} />
             </a>
           )}
         </Tooltip>
@@ -126,17 +116,14 @@ export function DocumentToolbar(props: {
                 disabled={open}
                 portal
               >
-                <Button
-                  type="button"
-                  size="sm"
-                  className={styles.iconButton}
+                <DocumentToolbarButton
                   aria-label="更多文件操作"
                   aria-haspopup="menu"
                   aria-expanded={open}
                   onClick={() => setOpen(!open)}
                 >
-                  <IconEllipsisOutlineRegular size={20} />
-                </Button>
+                  <IconEllipsisOutlineRegular size={16} />
+                </DocumentToolbarButton>
               </Tooltip>
             }
             items={menuActions}

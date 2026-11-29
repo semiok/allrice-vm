@@ -27,22 +27,6 @@
   text-align: center;
   box-shadow: var(--dsw-shadow-lv2);
 }
-.panel .back {
-  display: flex;
-  align-items: center;
-  gap: 3px;
-  flex: none;
-  align-self: flex-start;
-  margin: 12px 20px 16px;
-  padding: 0;
-  border: 0;
-  border-radius: 0;
-  color: var(--dsw-alias-label-secondary);
-  background: transparent;
-  font: inherit;
-  font-size: 12px;
-  cursor: pointer;
-}
 .tools {
   display: flex;
   gap: 8px;

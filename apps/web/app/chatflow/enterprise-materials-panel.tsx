@@ -44,7 +44,10 @@ import {
   clearReferencePublicationLocation,
 } from './reference-publication-link';
 import { ReferencePrepareStatus } from './reference-prepare-status';
-import reader from './document-reader.module.css';
+import {
+  DocumentBackButton,
+  DocumentToolbarButton,
+} from './document-preview-controls';
 import files from './workbench-files-panel.module.css';
 import css from './enterprise-materials-panel.module.css';
 import nativeFiles from './dsh-upstream/files/FilesBody.module.css';
@@ -457,24 +460,32 @@ export function EnterpriseMaterialsPanel(props: {
     icon: ReactNode,
     onClick: () => void,
     disabled = false,
-    className = reader.iconButton,
+    className?: string,
     quoteControl = false,
-  ) => (
-    <Tooltip label={label} side="bottom" portal>
-      <span data-reference-quote={quoteControl || undefined}>
-        <Button
-          size="sm"
-          type="button"
-          className={`${className} ${files.iconAction}`}
-          aria-label={label}
-          onClick={onClick}
-          disabled={disabled}
-        >
-          {icon}
-        </Button>
-      </span>
-    </Tooltip>
-  );
+  ) => {
+    const buttonProps = {
+      'aria-label': label,
+      onClick,
+      disabled,
+      children: icon,
+    };
+    return (
+      <Tooltip label={label} side="bottom" portal>
+        <span data-reference-quote={quoteControl || undefined}>
+          {className ? (
+            <Button
+              {...buttonProps}
+              size="sm"
+              type="button"
+              className={`${className} ${files.iconAction}`}
+            />
+          ) : (
+            <DocumentToolbarButton {...buttonProps} />
+          )}
+        </span>
+      </Tooltip>
+    );
+  };
   const management = (r: ReferenceRevision) =>
     canManage(r) && props.onManage ? (
       <section className={css.management}>
@@ -519,16 +530,13 @@ export function EnterpriseMaterialsPanel(props: {
       )}
       {reference ? (
         <>
-          <button
-            type="button"
-            className={css.back}
+          <DocumentBackButton
+            label="企业资料"
             onClick={() => {
               clearReferencePublicationLocation();
               setSelected(null);
             }}
-          >
-            ‹ 企业资料
-          </button>
+          />
           <ReferenceSnapshotPreview
             key={`${identity}/${reference.revisionId}`}
             revisionId={reference.revisionId}
@@ -552,10 +560,10 @@ export function EnterpriseMaterialsPanel(props: {
                     )}
                   {iconAction(
                     '引用到对话',
-                    <IconPlusOutlineRegular size={20} />,
+                    <IconPlusOutlineRegular size={16} />,
                     () => void quote(reference),
                     quoteDisabled(reference),
-                    reader.iconButton,
+                    undefined,
                     true,
                   )}
                 </>
@@ -564,21 +572,21 @@ export function EnterpriseMaterialsPanel(props: {
                 <>
                   {iconAction(
                     '复制链接',
-                    <IconLinkOutlineRegular size={20} />,
+                    <IconLinkOutlineRegular size={16} />,
                     () => void copy(reference),
                   )}
                   {canManage(reference) && props.onManage && (
                     <>
                       {iconAction(
                         '编辑资料',
-                        <IconEditOutlineRegular size={20} />,
+                        <IconEditOutlineRegular size={16} />,
                         () => manage(reference, 'audience'),
                       )}
                       {iconAction(
                         reference.publication!.origin === 'file'
                           ? '撤销资料'
                           : '删除资料',
-                        <IconTrashOutlineRegular size={20} />,
+                        <IconTrashOutlineRegular size={16} />,
                         () =>
                           manage(
                             reference,

@@ -16,7 +16,7 @@ import styles from './workbench.module.css';
 import reader from './document-reader.module.css';
 import detail from './workbench-files-panel.module.css';
 import { loadNativeDocumentModule } from './native-document-module';
-import { LoadingIndicator } from './dsh-upstream/document/LoadingIndicator';
+import { DocumentPreviewLoading } from './document-preview-controls';
 import { useNativePreviewGestures } from './native-preview-gestures';
 
 type NativePdfProps = {
@@ -114,7 +114,7 @@ export function NativePdfPreview({
     </div>
   ) : Body ? (
     <Body
-      loading={<LoadingIndicator label={zh.loading} />}
+      loading={<DocumentPreviewLoading label={zh.loading} />}
       content={{ kind: 'bytes', data }}
       useTabInfo={() => ({
         tab: { id: 'tab1' as TabId, signal: lifetime.signal },
@@ -133,7 +133,7 @@ export function NativePdfPreview({
       }
     />
   ) : (
-    <p role="status">正在加载 PDF 预览…</p>
+    <DocumentPreviewLoading label="正在加载 PDF 预览…" />
   );
   if (!footer && (!Body || error)) return body;
   return footer ? (

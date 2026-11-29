@@ -17,7 +17,7 @@ import {
   previewLocale,
 } from './native-document-module';
 import { zh } from './dsh-upstream/document/excel/locales';
-import { LoadingIndicator } from './dsh-upstream/document/LoadingIndicator';
+import { DocumentPreviewLoading } from './document-preview-controls';
 import styles from './document-reader.module.css';
 import detail from './workbench-files-panel.module.css';
 import { handleNativeExcelWheelCapture } from './native-excel-scroll';
@@ -70,14 +70,14 @@ export function NativeExcelPreview({
         </Button>
       </div>
     );
-  if (!module) return <LoadingIndicator label={zh.loading} />;
+  if (!module) return <DocumentPreviewLoading label={zh.loading} />;
   return (
     <div
       className={styles.nativeContent}
       onWheelCapture={handleNativeExcelWheelCapture}
     >
       <module.ExcelBody
-        loading={<LoadingIndicator label={zh.loading} />}
+        loading={<DocumentPreviewLoading label={zh.loading} />}
         content={{ kind: 'bytes', data }}
         format={format}
         limits={documentPreviewLimits.excel}

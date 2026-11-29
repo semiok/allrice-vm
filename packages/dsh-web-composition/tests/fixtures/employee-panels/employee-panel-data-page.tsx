@@ -25,6 +25,7 @@ import {
   EmployeePanelsWriteUnknownError,
 } from '../../../../../apps/web/lib/chatflow/employee-panel-data-http';
 import { EnterpriseMaterialsPanel } from '../../../../../apps/web/app/chatflow/enterprise-materials-panel';
+import legacyWorkbench from '../../../../../apps/web/app/chatflow/workbench.module.css';
 import { WorkbenchFilesPanel } from '../../../../../apps/web/app/chatflow/workbench-files-panel';
 import { WorkbenchDeliverablePreview } from '../../../../../apps/web/app/chatflow/workspace-file-preview';
 import {
@@ -55,6 +56,9 @@ let references = structuredClone(sample.references);
 let state: PanelDataState = 'list';
 let referenceExcerpt = '销售正文与统计口径';
 let referencePreparationGate: PromiseWithResolvers<void> | undefined;
+let previewGate:
+  | (PromiseWithResolvers<void> & { method: EmployeePanelDataMethod })
+  | undefined;
 let metadataStatus: number | undefined;
 let metadataCode: string | undefined;
 let publicationReplyLost = false;
@@ -85,7 +89,12 @@ async function call(
     },
     { once: true },
   );
-  const gate = name === 'selectMaterial' ? referencePreparationGate : undefined;
+  const gate =
+    name === 'selectMaterial'
+      ? referencePreparationGate
+      : previewGate?.method === name
+        ? previewGate
+        : undefined;
   if (state === 'loading' || gate) {
     const aborted = Promise.withResolvers<never>();
     const onAbort = () => aborted.reject(signal.reason);
@@ -369,6 +378,7 @@ function Fixture() {
   const [receiptViewer, setReceiptViewer] = useState(panelsViewer);
   const [error, setError] = useState('');
   const [referenceReadOnly, setReferenceReadOnly] = useState(false);
+  const [legacyPanel, setLegacyPanel] = useState(false);
   const uploadInput = useRef<HTMLInputElement>(null);
   const client = state === 'unbound' ? unbound : bound;
   const common = {
@@ -424,6 +434,14 @@ function Fixture() {
         referencePreparationGate?.resolve();
         referencePreparationGate = undefined;
       },
+      holdPreview(method) {
+        previewGate = { ...Promise.withResolvers<void>(), method };
+      },
+      finishPreview() {
+        previewGate?.resolve();
+        previewGate = undefined;
+      },
+      setLegacyPanel,
       holdPublication() {
         publicationGate = Promise.withResolvers<void>();
       },
@@ -497,6 +515,7 @@ function Fixture() {
       </nav>
       {error && <p role="alert">{error}</p>}
       <main
+        className={legacyPanel ? legacyWorkbench.panel : undefined}
         aria-label="资料成果真实组件"
         style={{
           width: 'min(100%, 420px)',

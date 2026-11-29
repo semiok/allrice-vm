@@ -266,6 +266,42 @@ export function nativePromptOccurrence(session, message, turn) {
   };
 }
 
+// The native schedule source is stamped by the runtime, not a user message.
+export function readScheduledMessage(message) {
+  if (
+    message.source?.kind !== 'schedule' ||
+    typeof message.id !== 'string' ||
+    !message.id ||
+    message.id.length > 256 ||
+    message.content?.length !== 1 ||
+    message.content[0]?.type !== 'text'
+  )
+    return null;
+  const text = message.content[0].text;
+  if (typeof text !== 'string' || text.length > 256_000) return null;
+  const lines = text.split('\n');
+  const payload = 'reminders_json: ';
+  // Host compares this machine framing against its native renderer and receipts.
+  if (lines.length !== 3 || !lines[2].startsWith(payload)) return null;
+  try {
+    const batch = JSON.parse(lines[2].slice(payload.length));
+    if (!Array.isArray(batch) || !batch.length) return null;
+    const ids = batch.map((row) => row?.schedule_id);
+    if (
+      ids.some((id) => typeof id !== 'string' || !id || id.length > 256) ||
+      new Set(ids).size !== ids.length
+    )
+      return null;
+    return {
+      messageId: message.id,
+      scheduleIds: ids,
+      digest: createHash('sha256').update(text).digest('hex'),
+    };
+  } catch {
+    return null;
+  }
+}
+
 function collectPrompt(occurrences, occurrence) {
   occurrences.set(JSON.stringify(occurrence), occurrence);
 }
@@ -330,12 +366,24 @@ export function readPromptOrigins(
   );
   if (!start) return null;
   const inherited = new Map();
+  const scheduled = [];
   let delegated = false;
+  let unclassified = false;
   for (let seq = start.seq + 1; seq <= cursor; seq++) {
     const event = events[seq];
     if (event.type === 'turn/end' || event.type === 'turn/start') return null;
-    if (event.type !== 'user/message' || !nativeOriginInput(event.data.source))
+    if (event.type !== 'user/message') continue;
+    if (event.data.source?.kind === 'schedule') {
+      const delivery = readScheduledMessage(event.data);
+      if (!delivery || scheduled.length === 64) return null;
+      scheduled.push(delivery);
       continue;
+    }
+    if (!nativeOriginInput(event.data.source)) {
+      const kind = event.data.source?.kind;
+      unclassified ||= kind !== 'runtime-context' && kind !== 'time-context';
+      continue;
+    }
     if (isNativeRpcPrompt(event.data.source)) {
       const occurrence = readDirect(event, turn);
       if (!occurrence) return null;
@@ -350,11 +398,14 @@ export function readPromptOrigins(
       collectPrompt(prompts, occurrence);
     }
   }
+  if (scheduled.length && (inherited.size || delegated || unclassified))
+    return null;
   return {
     turn,
     prompts: [...prompts.values()],
     delegated,
     inherited: [...inherited.values()],
+    ...(scheduled.length > 0 && { scheduled }),
   };
 }
 
@@ -401,7 +452,12 @@ async function observePromptOrigins(
       (event, sourceTurn) =>
         nativePromptOccurrence(live, event.data, sourceTurn),
     );
-    return origin?.prompts.length > 0 && origin.prompts.length <= 64
+    return origin &&
+      (origin.scheduled
+        ? isNativeOrdinaryRoot(header) &&
+          root.id === id &&
+          origin.prompts.length <= 64
+        : origin.prompts.length > 0 && origin.prompts.length <= 64)
       ? {
           ...origin,
           rootSessionId: root.id,
@@ -1387,7 +1443,8 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
     const state = turns.get(session);
     if (!state?.firstInput)
       return { kind: agent.status === 'running' ? 'unproven' : 'clear' };
-    if (state.firstInput === 'prompt') return { kind: 'clear' };
+    if (state.firstInput === 'prompt' || state.firstInput === 'schedule')
+      return { kind: 'clear' };
     const origin = collect(
       session,
       [...state.claimed.values()].map(({ origin }) => origin),
@@ -1493,10 +1550,10 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
       const state = turns.get(session);
       if (state?.turn !== turn) return;
       if (record) state.claimed.set(message.id, record);
-      if (
-        isNativeOrdinaryRoot(session.header) &&
-        nativeOriginInput(message.source)
-      ) {
+      if (!isNativeOrdinaryRoot(session.header)) return;
+      if (readScheduledMessage(message)) {
+        state.firstInput ??= 'schedule';
+      } else if (nativeOriginInput(message.source)) {
         const direct = nativePromptOccurrence(session, message, turn);
         state.firstInput ??= direct === null ? 'delegated' : 'prompt';
         if (direct) collectPrompt(state.directClaims, direct);
@@ -1680,7 +1737,7 @@ export function applyNativeWebOwner(
   ctx,
   config,
   registerManagedGatewayAdapter,
-  managedSearch,
+  managed,
 ) {
   const {
     artifactPath,
@@ -1901,7 +1958,7 @@ export function applyNativeWebOwner(
             current,
             unwrap: original,
           });
-          const select = managedSearch?.selectScopedModel;
+          const select = managed?.selectScopedModel;
           if (scoped && typeof select !== 'function')
             throw Error('Native managed model policy is unavailable');
           const promptFacts = observeNativePrompts(scope, signal, current);
@@ -1913,18 +1970,15 @@ export function applyNativeWebOwner(
           );
           let openSearch;
           if (modelAdapter.webSearchEnabled) {
-            const disposeSearch = await managedSearch.applyManagedSearch(
-              scope,
-              {
-                cliPath: modelAdapter.cliPath,
-                origin,
-                capability,
-                adapterId: id,
-                enabled: true,
-              },
-            );
+            const disposeSearch = await managed.applyManagedSearch(scope, {
+              cliPath: modelAdapter.cliPath,
+              origin,
+              capability,
+              adapterId: id,
+              enabled: true,
+            });
             scope.on('dispose', disposeSearch);
-            openSearch = managedSearch.observeManagedSearchCalls(
+            openSearch = managed.observeManagedSearchCalls(
               scope,
               id,
               signal,
@@ -2060,6 +2114,7 @@ export function applyNativeWebOwner(
                     rootSessionId: origin.rootSessionId,
                     sourceTurn: origin.turn,
                     prompts: origin.prompts,
+                    ...(origin.scheduled && { scheduled: origin.scheduled }),
                     delegated: origin.delegated,
                     observation: origin.request && {
                       request: origin.request.request,
@@ -2287,6 +2342,14 @@ export function applyNativeWebOwner(
         !accounted.has(header.id)
       )
         await workspace.attachSession(header.id);
+    }
+    if (!current()) return;
+    if (modelAdapter !== undefined) {
+      // A retained profile can have overdue work. Only the native scheduler
+      // delivers it, after the managed adapter, route and session hooks exist.
+      ctx.provide('allriceManagedScheduleReady', true);
+      await ctx.loader.await();
+      if (!ctx.get('schedule')) throw Error('Native schedule did not start');
     }
     if (!current()) return;
     publicationStage = 'mux';

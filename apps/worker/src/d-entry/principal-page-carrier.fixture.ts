@@ -13,6 +13,7 @@ import type {
   registerDEntryPageNativeRoot,
   getDEntryPageNativeRoot,
 } from '@allrice/database';
+import type { ResolvedDEntryNativeOwner } from './native-owner.js';
 import {
   deferred,
   hostFixture,
@@ -353,6 +354,19 @@ export async function fixture(
     },
   );
   const findRoot = vi.fn<typeof getDEntryPageNativeRoot>();
+  let scheduleDirectory:
+    | NonNullable<
+        Parameters<typeof createDEntryPageRequests>[0]['scheduleDirectory']
+      >
+    | undefined;
+  let runSchedule:
+    | ((
+        employeeId: string,
+        ...args: Parameters<
+          NonNullable<ResolvedDEntryNativeOwner['runSchedule']>
+        >
+      ) => ReturnType<NonNullable<ResolvedDEntryNativeOwner['runSchedule']>>)
+    | undefined;
   const watchTerminal = vi.fn<
     NonNullable<Parameters<typeof createDEntryPageRequests>[0]['watchTerminal']>
   >(async (...args) => {
@@ -389,10 +403,18 @@ export async function fixture(
                 item.identity.employeeInstanceId ===
                 identity.employeeInstanceId,
             );
-        return other &&
+        const owner =
+          other &&
           identity.employeeInstanceId === other.identity.employeeInstanceId
-          ? other.owner
-          : f.deps.owners.resolve();
+            ? other.owner
+            : await f.deps.owners.resolve();
+        return runSchedule
+          ? {
+              ...owner,
+              runSchedule: (...args) =>
+                runSchedule!(identity.employeeInstanceId, ...args),
+            }
+          : owner;
       },
     },
     data: () => ({
@@ -409,6 +431,11 @@ export async function fixture(
     historyIdentity,
     registerRoot,
     findRoot,
+    scheduleDirectory(...args) {
+      return scheduleDirectory
+        ? scheduleDirectory(...args)
+        : Promise.resolve([]);
+    },
     watchTerminal,
     historyRoot: (...args) =>
       pinned ? selectedRoot(...args) : Promise.resolve(null),
@@ -699,6 +726,13 @@ export async function fixture(
     setFixtureSkills(entries: NonNullable<typeof fixtureSkills>) {
       fixtureSkills = entries;
       for (const listener of skillListeners) listener();
+    },
+    setFixtureSchedules(
+      read: NonNullable<typeof scheduleDirectory>,
+      invoke: NonNullable<typeof runSchedule>,
+    ) {
+      scheduleDirectory = read;
+      runSchedule = invoke;
     },
     profileFailures,
     profileSource,
