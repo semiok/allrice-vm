@@ -369,43 +369,80 @@ suite(
       }
     });
 
-    it('recovers an unacknowledged probe only with local ownership and native stop proof', async () => {
-      const f = await setup();
-      const store = new PostgresPersonVmStore(f.physical.open);
-      await expect(
-        f.host.withActivityRosterEntry(
-          f.binding,
-          async () => {},
-          async () => {
-            throw new NativeWebGuestLaunchUnacknowledged(
-              f.binding,
-              new PersonVmError('CLEANUP_INCOMPLETE'),
-            );
-          },
-          signal(),
-        ),
-      ).rejects.toMatchObject({ code: 'CLEANUP_INCOMPLETE' });
-      await f.service.recoverStoppedEntryWork(f.binding, signal());
-      await expect(
-        store.withLease(
-          f.binding.personId,
-          { now: f.now, ttlMs: 90_000 },
-          (lease) => lease.assertAdmissionOpen(true),
-        ),
-      ).rejects.toMatchObject({ code: 'LEASE_CONFLICT' });
+    it.each(['shutdown', 'foreground', 'upgrade'] as const)(
+      'recovers an unacknowledged probe with original ownership and native stop proof for %s',
+      async (route) => {
+        const f = await setup();
+        const store = new PostgresPersonVmStore(f.physical.open);
+        await expect(
+          f.host.withActivityRosterEntry(
+            f.binding,
+            async () => {},
+            async () => {
+              throw new NativeWebGuestLaunchUnacknowledged(
+                f.binding,
+                new PersonVmError('CLEANUP_INCOMPLETE'),
+              );
+            },
+            signal(),
+          ),
+        ).rejects.toMatchObject({ code: 'CLEANUP_INCOMPLETE' });
+        await f.service.recoverStoppedEntryWork(f.binding, signal());
+        await expect(
+          store.withLease(
+            f.binding.personId,
+            { now: f.now, ttlMs: 90_000 },
+            (lease) => lease.assertAdmissionOpen(true),
+          ),
+        ).rejects.toMatchObject({ code: 'LEASE_CONFLICT' });
 
-      f.states.set(f.binding.vmId, 'stopped');
-      await f.peerService.recoverStoppedEntryWork(f.binding, signal());
-      await expect(
-        db`select permit_id from person_vm_admission_permits
+        f.states.set(f.binding.vmId, 'stopped');
+        await f.peerService.recoverStoppedEntryWork(f.binding, signal());
+        await expect(
+          db`select permit_id from person_vm_admission_permits
           where person_id=${f.binding.personId} and participant='entry'`,
-      ).resolves.toHaveLength(1);
-      await f.service.recoverStoppedEntryWork(f.binding, signal());
-      await expect(
-        db`select permit_id from person_vm_admission_permits
+        ).resolves.toHaveLength(1);
+        if (route === 'foreground') {
+          await expect(
+            f.service.reconcileStoppedEntryForPrewarm(
+              f.rc,
+              f.binding,
+              signal(),
+            ),
+          ).resolves.toBe(true);
+        } else if (route === 'upgrade') {
+          f.disk.verifyAttachedMount = async ({ vmId }) =>
+            f.mounts.has(vmId) ? '/synthetic/' + vmId : null;
+          f.native.readAttachedStatus = (binding, _mount, active) =>
+            f.native.status(binding, active);
+          const prepare = vi.fn(async () => {
+            throw new Error('already stopped');
+          });
+          const reopen = f.service.fenceWorkerStartup();
+          try {
+            await f.service.stopRunningForUpgrade(
+              f.binding,
+              randomUUID(),
+              signal(),
+              async () => {},
+              prepare,
+              prepare,
+            );
+          } finally {
+            reopen();
+          }
+          expect(prepare).not.toHaveBeenCalled();
+        } else {
+          await expect(
+            f.service.recoverStoppedEntryWork(f.binding, signal()),
+          ).resolves.toBe(true);
+        }
+        await expect(
+          db`select permit_id from person_vm_admission_permits
           where person_id=${f.binding.personId} and participant='entry'`,
-      ).resolves.toHaveLength(0);
-    });
+        ).resolves.toHaveLength(0);
+      },
+    );
 
     it('bounds roster SQL lock waits and recovers only the joined permit', async () => {
       const f = await setup();

@@ -1379,29 +1379,28 @@ export function createProductionPersonVmHost(input: {
                 'isolation level read committed',
                 signal,
                 async (tx, active) => {
-                  // Roster writers take the user's row before changing its
-                  // census. Read the census after taking the same lock.
-                  const [person] = await tx`select id from allrice_users
-                    where id=${binding.personId} for share nowait`.catch(
-                    (cause: unknown) => {
-                      if (
-                        (cause as { code?: unknown } | null)?.code === '55P03'
-                      )
-                        throw new PersonVmError('LEASE_CONFLICT', { cause });
-                      throw cause;
-                    },
-                  );
-                  if (!person) throw new PersonVmError('AUTHORIZATION_DENIED');
-                  const current = await readCompletePersonVmWakeRoster(
-                    tx,
-                    binding,
-                    roster.entries,
-                    true,
-                    active,
-                  );
-                  if (current?.digest !== roster.digest)
-                    throw new PersonVmError('ACTIVITY_UNKNOWN');
-                  await authorize(tx, active);
+                  try {
+                    // Roster writers take the user's row before changing its
+                    // census. Read the census after taking the same lock.
+                    const [person] = await tx`select id from allrice_users
+                      where id=${binding.personId} for share nowait`;
+                    if (!person)
+                      throw new PersonVmError('AUTHORIZATION_DENIED');
+                    const current = await readCompletePersonVmWakeRoster(
+                      tx,
+                      binding,
+                      roster.entries,
+                      true,
+                      active,
+                    );
+                    if (current?.digest !== roster.digest)
+                      throw new PersonVmError('ACTIVITY_UNKNOWN');
+                    await authorize(tx, active);
+                  } catch (cause) {
+                    if ((cause as { code?: unknown } | null)?.code === '55P03')
+                      throw new PersonVmError('LEASE_CONFLICT', { cause });
+                    throw cause;
+                  }
                   active.throwIfAborted();
                   return launch(active);
                 },

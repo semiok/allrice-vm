@@ -1689,7 +1689,10 @@ export class PersonVmAdmissionHost
     }
     let candidate: IdleCandidate | undefined;
     try {
-      await this.options.completeIdleActivityRoster?.(request, signal);
+      if (this.options.completeIdleActivityRoster) {
+        await this.recoverJoinedPermits(binding.personId, signal, true);
+        await this.options.completeIdleActivityRoster(request, signal);
+      }
       // Native owner startup may use its own budget before inspection. Once
       // sampling begins, preserve the existing stop and wake lead budget.
       if (this.options.idleReconcileTimeoutMs !== undefined)
