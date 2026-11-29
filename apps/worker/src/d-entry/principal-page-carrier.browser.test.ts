@@ -974,6 +974,7 @@ it
     const unary: string[] = [];
     const startupReplies = new Map<string, unknown>();
     let nativeEventOpens = 0;
+    let nativeEventsReady = false;
     const startupMethods = new Set([
       'session/list',
       'dynamicCordisRunner/inventory',
@@ -2330,6 +2331,12 @@ it
       });
       socket.on('framereceived', ({ payload }) => {
         const frame = JSON.parse(payload.toString());
+        if (
+          frame.type === 'item' &&
+          streams.get(frame.streamId) === '$events' &&
+          frame.value.type === 'ready'
+        )
+          nativeEventsReady = true;
         if (frame.type === 'item' && frame.value.type === 'directory-changed')
           directoryNotices.push(frame.value.scopeId);
         if (
@@ -2813,7 +2820,8 @@ it
       const empty = panel.getByText('还没有记忆', { exact: true });
       await empty.waitFor();
       await editor.fill('');
-      await expect.poll(() => nativeEventOpens).toBeGreaterThan(0);
+      // The browser sends open before the native host subscribes to status.
+      await expect.poll(() => nativeEventsReady).toBe(true);
       const root = summary('root').sessionId;
       f.host.host.emit('api-session/status', root, true);
       await workbench
