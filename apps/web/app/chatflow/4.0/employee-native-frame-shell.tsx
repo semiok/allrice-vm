@@ -436,7 +436,8 @@ export function EmployeeNativeFrameShell({
   const opening = pool.frames.find((frame) => frame.phase === 'opening');
   const foreground = pool.visible ?? opening?.id;
   const wanted = pool.wanted;
-  const pending = pool.visible !== undefined && !!wanted;
+  // Keep the same wait surface if the old employee closes during startup.
+  const pending = !!wanted;
   const blocked =
     !!wanted &&
     (pool.frames.some(
@@ -497,7 +498,7 @@ export function EmployeeNativeFrameShell({
             renderFrame={renderFrame}
           />
         ))}
-      {foreground === undefined && fallback(unavailable)}
+      {foreground === undefined && !pending && fallback(unavailable)}
       {pending && (
         <EmployeeEntryTransition>
           <div ref={setPendingArea} data-employee-transition>

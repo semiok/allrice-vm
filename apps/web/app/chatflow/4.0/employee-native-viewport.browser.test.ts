@@ -459,7 +459,50 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         height: 900,
       });
       await capture('awaiting-native-editor');
+      const firstReady = page.evaluate(
+        ({ employeeId, name }) =>
+          new Promise<{
+            hero: boolean;
+            editor: boolean;
+            sidebar: boolean;
+          }>((resolve, reject) => {
+            const timeout = setTimeout(
+              () => reject(new Error('Target frame never became interactive')),
+              12_000,
+            );
+            function sample() {
+              for (const frame of document.querySelectorAll('iframe')) {
+                const target = frame.contentDocument;
+                const app = target?.getElementById('app');
+                if (
+                  !target ||
+                  app?.dataset.employeeInstanceId !== employeeId ||
+                  target.documentElement.inert ||
+                  getComputedStyle(frame).visibility !== 'visible'
+                )
+                  continue;
+                clearTimeout(timeout);
+                resolve({
+                  hero: !!target.querySelector('[data-allrice-hero-brand]'),
+                  editor: !!target.querySelector(
+                    '[data-composer-input][contenteditable="true"]',
+                  ),
+                  sidebar:
+                    target
+                      .getElementById('chat-sidebar')
+                      ?.textContent?.includes(name) ?? false,
+                });
+                return;
+              }
+              requestAnimationFrame(sample);
+            }
+            requestAnimationFrame(sample);
+          }),
+        { employeeId: newSelection.employeeInstanceId, name: createdName },
+      );
       allowCreatedDocument.resolve();
+      const firstFrame = await firstReady;
+      expect(firstFrame).toEqual({ hero: true, editor: true, sidebar: true });
       const target = page.frameLocator('iframe:visible');
       await target.locator('[data-allrice-hero-brand]').waitFor();
       const next = target.locator('[role="textbox"][data-composer-input]');
@@ -488,6 +531,7 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
               reducedMotion: 'reduce',
               createPosts,
               sessionPosts,
+              firstFrame,
             },
             null,
             2,
