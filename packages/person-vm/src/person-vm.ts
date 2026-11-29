@@ -364,7 +364,7 @@ export class PersonVmService
         if (status !== 'stopped' && status !== 'absent')
           throw new PersonVmError('ACTIVITY_UNKNOWN');
       },
-      joinStoppedEntry: async (lease, active, authorize) => {
+      joinStoppedEntry: async (lease, active, assertNoOtherWork, authorize) => {
         const row = this.required(lease.row);
         if (row.holds.length) throw new PersonVmError('VM_ACTIVE');
         const binding = bindingOf(row);
@@ -372,6 +372,7 @@ export class PersonVmService
         const before = await native.status(binding, active);
         if (before !== 'stopped' && before !== 'absent')
           throw new PersonVmError('ACTIVITY_UNKNOWN');
+        await assertNoOtherWork();
         await native.stop(
           binding,
           AbortSignal.timeout(this.options.cleanupTimeoutMs),
@@ -2428,6 +2429,12 @@ export class PersonVmService
             detaching,
             onDetached ? (mount) => onDetached(mount, detaching) : undefined,
           );
+          if (predecessor && lease.ownerToken)
+            await lease.audit(row, {
+              requestId: lease.ownerToken,
+              action: 'stop.upgrade-detach',
+              result: 'succeeded',
+            });
         }
       } catch {
         failed = true;
@@ -3002,7 +3009,10 @@ export class PersonVmService
                 if (recoverPredecessor || recoveredEntryStop)
                   await lease.audit(row, {
                     requestId,
-                    action: 'stop.upgrade-dispatch',
+                    action:
+                      state === 'absent'
+                        ? 'stop.upgrade-absence'
+                        : 'stop.upgrade-dispatch',
                     result: 'succeeded',
                   });
                 if (retirePredecessorPermits)

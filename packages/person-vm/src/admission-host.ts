@@ -173,6 +173,7 @@ export class PersonVmAdmissionHost
       joinStoppedEntry(
         lease: VmLease,
         signal: AbortSignal,
+        assertNoOtherWork: () => Promise<void>,
         authorize?: (signal: AbortSignal) => Promise<void>,
       ): Promise<void>;
       stopIdleOwned(
@@ -1283,34 +1284,43 @@ export class PersonVmAdmissionHost
       (permit) => sameBinding(permit.binding, binding),
     );
     await guard();
-    await this.options.shared.transaction(
-      binding.personId,
-      active,
-      async (tx) => {
-        if (
-          tx.row.lease_owner !== token ||
-          !sameBinding(rowBinding(tx.row), binding)
-        )
-          throw new PersonVmError('LEASE_LOST');
-        const round = tx.state.round;
-        if (
-          round &&
-          !released(round) &&
-          (!round.frozen.includes('entry') || !round.frozen.includes('gateway'))
-        )
-          throw new PersonVmError('LEASE_CONFLICT');
-        const [busy] = await tx.sql`select 1 from person_vm_admission_permits
+    const assertNoOtherWork = () =>
+      this.options.shared.transaction(
+        binding.personId,
+        active,
+        async (tx) => {
+          if (
+            tx.row.lease_owner !== token ||
+            !sameBinding(rowBinding(tx.row), binding)
+          )
+            throw new PersonVmError('LEASE_LOST');
+          const round = tx.state.round;
+          if (
+            round &&
+            !released(round) &&
+            (!round.frozen.includes('entry') ||
+              !round.frozen.includes('gateway'))
+          )
+            throw new PersonVmError('LEASE_CONFLICT');
+          const [busy] = await tx.sql`select 1 from person_vm_admission_permits
           where person_id=${binding.personId} and disposition<>'deferred'
             and not (permit_id=any(${permits.map(({ permitId }) => permitId)}::uuid[]))
           limit 1`;
-        if (busy) throw new PersonVmError('VM_ACTIVE');
-      },
-      true,
-      true,
-    );
-    if (!this.stoppedEntryLaunchJoined(binding)) {
+          if (busy) throw new PersonVmError('VM_ACTIVE');
+        },
+        true,
+        true,
+      );
+    if (this.stoppedEntryLaunchJoined(binding)) {
+      await assertNoOtherWork();
+    } else {
       try {
-        await this.options.joinStoppedEntry(lease, active, authorize);
+        await this.options.joinStoppedEntry(
+          lease,
+          active,
+          assertNoOtherWork,
+          authorize,
+        );
       } catch (error) {
         if (error instanceof PersonVmError && error.code === 'ACTIVITY_UNKNOWN')
           return false;

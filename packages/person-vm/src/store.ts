@@ -385,7 +385,8 @@ async function hasPreviousUpgradeStop(
     where vm.person_id=${binding.personId} and vm.organization_id=${binding.organizationId}
       and vm.vm_id=${binding.vmId} and vm.instance_id=${binding.instanceId}
       and vm.lease_epoch=${binding.leaseEpoch} and (${joinedOnly === true} or vm.phase='failed')
-      and a.action='stop.upgrade-dispatch' and a.result in ('started','succeeded')
+      and a.action in ('stop.upgrade-dispatch','stop.upgrade-absence')
+      and a.result in ('started','succeeded')
       and (${joinedOnly !== true} or a.result='succeeded')
       and (a.result='succeeded' or (
         select later.result from person_vm_audit later
@@ -900,10 +901,25 @@ export class PostgresPersonVmStore implements PersonVmStore {
           predecessor.vmId === row.vmId &&
           predecessor.instanceId === row.instanceId &&
           predecessor.leaseEpoch === row.leaseEpoch;
-        if (
-          (!options.deletionAction && !exactPredecessor) ||
-          this.settledOrphans.get(oldOwner) !== personId
-        )
+        const settledLocally =
+          (options.deletionAction || exactPredecessor) &&
+          this.settledOrphans.get(oldOwner) === personId;
+        // A prior Worker can die after joining the exact detach and before
+        // publishing the terminal row. Only the same durable lease token
+        // and binding recorded by that joined detach can cross processes.
+        const checkpoint =
+          exactPredecessor &&
+          !settledLocally &&
+          (
+            await session.query(
+              () => sql`select 1 from person_vm_audit
+            where person_id=${personId} and organization_id=${row.organizationId}
+              and vm_id=${row.vmId} and lease_epoch=${row.leaseEpoch}
+              and request_id=${oldOwner} and action='stop.upgrade-detach'
+              and result='succeeded' limit 1`,
+            )
+          ).length === 1;
+        if (!settledLocally && !checkpoint)
           throw new PersonVmError('LEASE_CONFLICT');
         const [settled] = await session.query(
           () => sql`update person_virtual_machines

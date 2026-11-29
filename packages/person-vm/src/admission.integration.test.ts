@@ -591,6 +591,8 @@ suite(
       'caller leaves before stop',
       'detach acknowledgement lost',
       'final save rolls back',
+      'worker exited after detach',
+      'wrong detach token',
     ] as const)(
       'upgrade reconciles only fenced, stopped and exact predecessor entry rows: %s',
       async (mode) => {
@@ -684,7 +686,10 @@ suite(
           await expect(next.finish(item)).rejects.toMatchObject({
             code: 'CLEANUP_INCOMPLETE',
           });
-        } else {
+        } else if (
+          mode !== 'worker exited after detach' &&
+          mode !== 'wrong detach token'
+        ) {
           // The predecessor format has no process witness. Only the exact
           // stopped instance plus the independent old Worker fence can qualify it.
           const participants =
@@ -703,6 +708,23 @@ suite(
         const nextState =
           mode === 'running' || mode === 'absent' ? mode : 'stopped';
         h.states.set(vmId, nextState);
+        if (
+          mode === 'worker exited after detach' ||
+          mode === 'wrong detach token'
+        ) {
+          const departedLease = randomUUID();
+          await db.begin(async (sql) => {
+            await sql`update person_virtual_machines
+              set lease_owner=${departedLease},lease_expires_at=now()+interval '5 minutes'
+              where person_id=${personId}`;
+            await sql`insert into person_vm_audit
+              (request_id,person_id,vm_id,organization_id,lease_epoch,action,result)
+              values
+              (${randomUUID()},${personId},${vmId},${organizationId},${leaseEpoch},'stop.upgrade-dispatch','succeeded'),
+              (${mode === 'wrong detach token' ? randomUUID() : departedLease},${personId},${vmId},${organizationId},${leaseEpoch},'stop.upgrade-detach','succeeded')`;
+          });
+          h.mounts.delete(vmId);
+        }
         if (mode === 'final save rolls back') {
           await db.unsafe(`create function reject_upgrade_save() returns trigger language plpgsql
             as $$ begin if new.phase='stopped' then raise exception 'fixture stop DB write'; end if; return new; end $$`);
@@ -763,7 +785,17 @@ suite(
             h.mounts.add(vmId);
             interruptedRemount = true;
             await drain();
-          } else if (mode === 'roster') {
+          } else if (mode === 'wrong detach token') {
+            await expect(drain()).rejects.toMatchObject({
+              code: 'LEASE_CONFLICT',
+            });
+            expect(stopCalls).toBe(0);
+            expect(h.mounts.has(vmId)).toBe(false);
+            return;
+          } else if (
+            mode === 'roster' ||
+            mode === 'worker exited after detach'
+          ) {
             await drain();
             expect(stopCalls).toBe(1);
           } else if (mode === 'stopped') {
