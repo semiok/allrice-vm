@@ -1087,6 +1087,12 @@ export class PersonVmAdmissionHost
       (permit) => sameBinding(binding, permit.binding),
     );
   }
+  hasStoppedRosterRecovery(personId: string) {
+    return [...(this.stoppedEntryPermits.get(personId) ?? [])].some(
+      (permit) =>
+        this.owned(permit).operationId === NATIVE_ROSTER_PREPARATION_OPERATION,
+    );
+  }
   stoppedRosterRecoveryPermit(binding: PersonVmBinding) {
     return [...(this.stoppedEntryPermits.get(binding.personId) ?? [])].find(
       (permit) =>

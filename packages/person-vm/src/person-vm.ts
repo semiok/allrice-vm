@@ -2738,6 +2738,7 @@ export class PersonVmService
           const host = this.admissionHost;
           if (!host) return;
           await host.recoverJoinedPermits(identity.personId, signal, true);
+          if (!host.hasStoppedRosterRecovery(identity.personId)) return;
           const row = await this.options.store.read(identity.personId);
           if (
             !row?.instanceId ||
