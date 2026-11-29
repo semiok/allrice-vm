@@ -103,6 +103,6 @@ suite('Worker page disconnect with PostgreSQL admission', () => {
       }
       expect(await read()).toEqual([]);
     },
-    { timeout: 25_000 },
+    25_000,
   );
 });
