@@ -200,10 +200,16 @@ async function runOwner(
       type: 'error',
       streamId,
       error:
-        reconnect && dEntryHttpProblem(reason).status === 401
+        reconnect &&
+        (dEntryHttpProblem(reason).status === 401 ||
+          (reason instanceof EmployeeInstanceError &&
+            reason.code === 'instance_archived'))
           ? {
               code: 'gateway/forbidden',
-              message: 'ENTRY_LOGIN_REQUIRED',
+              message:
+                dEntryHttpProblem(reason).status === 401
+                  ? 'ENTRY_LOGIN_REQUIRED'
+                  : 'ENTRY_ACTION_UNAVAILABLE',
               details: {},
             }
           : pageRemoteFailure(error),

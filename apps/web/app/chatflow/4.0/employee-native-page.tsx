@@ -348,6 +348,8 @@ function EmployeeNativePane({
     let recovering: AbortController | undefined;
     let retiringRecovery = false;
     let predecessorJoined = false;
+    let replacementJoinUnknown = false;
+    const replacementJoins = new Set<Promise<void>>();
     let reconnectMount: ReturnType<typeof pendingPageResult<void>> | undefined;
     let releaseHeld: (() => void) | undefined;
     let unregisterArchive: (() => void) | undefined;
@@ -437,6 +439,11 @@ function EmployeeNativePane({
         );
       }
       replacing = (async () => {
+        const recoveryJoined = async () => {
+          if (!retiringRecovery) return true;
+          await Promise.all(replacementJoins);
+          return predecessorJoined && !replacementJoinUnknown;
+        };
         // A render change keeps the old iframe and its authenticated sender
         // attached until both halves have settled.
         if (!mounted || !frame.current) {
@@ -446,9 +453,7 @@ function EmployeeNativePane({
             await carrier.ready.catch(() => {});
           lifetime.abort();
           const [remote] = await Promise.all([close(), setting]);
-          return (
-            remote !== 'unknown' && (!retiringRecovery || predecessorJoined)
-          );
+          return remote !== 'unknown' && (await recoveryJoined());
         }
         send(pageRevoked);
         // A request stalled before its first HTML never installed a local
@@ -475,7 +480,9 @@ function EmployeeNativePane({
           }
         }
         const [remote, entry] = await Promise.all([close(), local.promise]);
-        return remote === 'closed' && entry === 'closed';
+        return (
+          remote === 'closed' && entry === 'closed' && (await recoveryJoined())
+        );
       })()
         .catch(() => false)
         .finally(() => {
@@ -1469,6 +1476,8 @@ function EmployeeNativePane({
       const recovery = new AbortController();
       recovering = recovery;
       predecessorJoined = false;
+      replacementJoinUnknown = false;
+      replacementJoins.clear();
       editorMounted = false;
       mounted = false;
       remoteRevoked = true;
@@ -1519,6 +1528,10 @@ function EmployeeNativePane({
         try {
           const opened = await candidate.ready;
           predecessorJoined = true;
+          // The Worker did not issue this scope until every older attempt
+          // under the original login/scope had retired.
+          replacementJoinUnknown = false;
+          replacementJoins.clear();
           signal.throwIfAborted();
           if (opened.bindingRef !== proof.bindingRef)
             throw new EmployeeEntryError(403);
@@ -1561,7 +1574,25 @@ function EmployeeNativePane({
             scopeId = resourceScopeId = undefined;
             documentStarted = switchReady = mounted = false;
             remoteRevoked = true;
-            void candidate.close().catch(() => {});
+            let closeDeadline: number | undefined;
+            const expired = new Promise<boolean>((resolve) => {
+              closeDeadline = window.setTimeout(() => {
+                candidate.abandon();
+                resolve(false);
+              }, closingConfirmationMs);
+            });
+            const joined = Promise.race([
+              candidate.close().then(
+                () => true,
+                () => false,
+              ),
+              expired,
+            ]).then((confirmed) => {
+              window.clearTimeout(closeDeadline);
+              if (replacementJoins.delete(joined) && !confirmed)
+                replacementJoinUnknown = true;
+            });
+            replacementJoins.add(joined);
             setSource(undefined);
           }
         }

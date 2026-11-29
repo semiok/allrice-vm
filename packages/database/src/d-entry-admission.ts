@@ -147,6 +147,8 @@ export async function runDEntryAdmittedActivity<T>(
     queued?: Acquire<void>;
     /** Receives authority read denials before acquire, or business rejections after join. */
     mapSettledFailure?: (error: unknown) => unknown;
+    /** Reports joined activity and permit even if the request itself failed. */
+    onRetired?: () => void;
   },
   acquire: Acquire<T>,
 ): Promise<T> {
@@ -179,6 +181,21 @@ export async function runDEntryAdmittedActivity<T>(
   let failed = false;
   let cleanupFailure: unknown;
   let cleanupFailed = false;
+  let activityRetired = true;
+  function track<Q>(open: Acquire<Q>): Acquire<Q> {
+    if (!input.onRetired) return open;
+    return (signal) => {
+      activityRetired = false;
+      const activity = open(signal);
+      return {
+        run: (active) => activity.run(active),
+        async close() {
+          await activity.close();
+          activityRetired = true;
+        },
+      };
+    };
+  }
   try {
     root.throwIfAborted();
     await checkBeforeAdmission(() => owner.assertCurrent(root));
@@ -205,14 +222,14 @@ export async function runDEntryAdmittedActivity<T>(
     if (input.queued) {
       const queued = await boundary.queued(
         permit,
-        (signal) => ownedOutcome(input.queued!, owner, signal),
+        (signal) => ownedOutcome(track(input.queued!), owner, signal),
         root,
       );
       if (!queued.ok) throw queued.error; // Outside the fulfilled callback.
     }
     outcome = await boundary.activate(
       permit,
-      (signal) => ownedOutcome(acquire, owner, signal),
+      (signal) => ownedOutcome(track(acquire), owner, signal),
       root,
     );
   } catch (error) {
@@ -228,6 +245,7 @@ export async function runDEntryAdmittedActivity<T>(
       }
     }
   }
+  if (!cleanupFailed && activityRetired) input.onRetired?.();
   if (cleanupFailed) {
     if (failed || outcome?.ok === false) {
       const original = failed

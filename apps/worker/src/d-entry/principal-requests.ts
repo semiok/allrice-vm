@@ -516,9 +516,9 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
         {
           ports: data.admission,
           signal: current.signal,
-          mapSettledFailure(error) {
+          mapSettledFailure: pageAuthorityFailure,
+          onRetired() {
             admissionSettled = true;
-            return pageAuthorityFailure(error);
           },
           owner: {
             ...owner,
@@ -1025,7 +1025,6 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
           };
         },
       );
-      admissionSettled = true;
     } catch (error) {
       failure = { error };
     }
