@@ -164,6 +164,8 @@ it
     'reconnect-background',
     'reconnect-401',
     'reconnect-403',
+    'reconnect-document-403',
+    'reconnect-document-503',
     'cold-assets',
     'stall',
     'switch',
@@ -213,6 +215,7 @@ it
     const warmRefresh = scenario === 'refresh';
     const reconnect = scenario.startsWith('reconnect-');
     let reconnectDenied = false;
+    let replacementDocumentFailed = false;
     const holdPromptReply = deferred();
     let promptWasAccepted = false;
     const refreshBenchmark =
@@ -1122,6 +1125,7 @@ it
               url.searchParams.get('access') === 'execute'
             )
               return response.writeHead(403).end();
+            url.searchParams.delete('access');
             return await copy(
               Response.json({
                 identity: f.selectionIdentity(
@@ -1478,6 +1482,27 @@ it
           return;
         }
         documentLoads++;
+        if (
+          reconnectDenied &&
+          !replacementDocumentFailed &&
+          (scenario === 'reconnect-document-403' ||
+            scenario === 'reconnect-document-503')
+        ) {
+          replacementDocumentFailed = true;
+          return await copy(
+            Response.json(
+              {
+                error: {
+                  code:
+                    scenario === 'reconnect-document-403'
+                      ? 'AUTHORIZATION_DENIED'
+                      : 'DEPENDENCY_UNAVAILABLE',
+                },
+              },
+              { status: scenario === 'reconnect-document-403' ? 403 : 503 },
+            ),
+          );
+        }
         const selection = {
           ...f.selection,
           employeeInstanceId:
@@ -2103,18 +2128,25 @@ it
         Reflect.deleteProperty(document, 'hidden');
         document.dispatchEvent(new Event('visibilitychange'));
       });
-      if (scenario === 'reconnect-background') {
+      if (
+        scenario === 'reconnect-background' ||
+        scenario === 'reconnect-document-503'
+      ) {
         await banner.waitFor({ state: 'detached' });
         await editor.fill('重连后可编辑', { timeout: 15_000 });
         expect(await app.getAttribute('data-scope-id')).not.toBe(oldScope);
+        expect(await app.getAttribute('data-thread-id')).toBe(
+          f.selection.threadId,
+        );
+        const replacements = scenario === 'reconnect-document-503' ? 2 : 1;
         expect({ documentLoads, socketCount }).toEqual({
-          documentLoads: before.documentLoads + 1,
-          socketCount: before.socketCount + 1,
+          documentLoads: before.documentLoads + replacements,
+          socketCount: before.socketCount + replacements,
         });
         holdPromptReply.resolve();
         expect(
           unary.filter((method) => method === 'session/prompt'),
-        ).toHaveLength(1);
+        ).toHaveLength(scenario === 'reconnect-background' ? 1 : 0);
       } else {
         await page
           .getByRole('heading', {
@@ -2123,7 +2155,11 @@ it
           })
           .waitFor();
         expect(await page.locator('iframe').count()).toBe(0);
-        expect({ documentLoads, socketCount }).toEqual(before);
+        const replacements = scenario === 'reconnect-document-403' ? 1 : 0;
+        expect({ documentLoads, socketCount }).toEqual({
+          documentLoads: before.documentLoads + replacements,
+          socketCount: before.socketCount + replacements,
+        });
       }
       await context.close();
       return;

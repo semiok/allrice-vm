@@ -47,6 +47,32 @@ export function pageReconnectDenial(error: unknown) {
       : 'forbidden';
 }
 
+export function reconnectDocumentError(doc: Document) {
+  const timing = doc.defaultView?.performance.getEntriesByType(
+    'navigation',
+  )[0] as PerformanceNavigationTiming | undefined;
+  const status = timing?.responseStatus;
+  if (status && status >= 400) return new EmployeeEntryError(status);
+  if (doc.contentType === 'application/json') {
+    try {
+      const problem: { error?: { code?: unknown } } = JSON.parse(
+        doc.body.textContent ?? '',
+      );
+      if (problem.error?.code === 'AUTHENTICATION_REQUIRED')
+        return new EmployeeEntryError(401);
+      if (
+        ['AUTHORIZATION_DENIED', 'RESOURCE_NOT_FOUND'].includes(
+          String(problem.error?.code),
+        )
+      )
+        return new EmployeeEntryError(403);
+    } catch {
+      // An unverifiable response is never mounted.
+    }
+  }
+  return new EmployeeEntryError(503);
+}
+
 /** One recovery request at a time. Foreground/online wakes the current budget,
  * it does not grant a new one. Only the explicit retry button can do that. */
 export function startPageReconnect(

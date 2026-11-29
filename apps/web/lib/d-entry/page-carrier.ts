@@ -224,7 +224,11 @@ export function openNativePageCarrier(
           switching?.proof.abort(reason);
           switching?.result.reject(reason);
           switching = undefined;
-          onRevoked(new EmployeeEntryError(403));
+          onRevoked(
+            withdrawal.data.status
+              ? new EmployeeEntryError(withdrawal.data.status)
+              : undefined,
+          );
           return;
         }
         const skillNotice = DEntryPageSkillRefreshSchema.safeParse(frame.value);

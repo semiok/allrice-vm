@@ -148,6 +148,7 @@ export const DEntryPageOpenedSchema = z
 export const DEntryPageRevokedSchema = z.strictObject({
   type: z.literal('revoked'),
   scopeId: UuidSchema,
+  status: z.union([z.literal(401), z.literal(403)]).optional(),
 });
 export const DEntryPageReconnectSchema = z.strictObject({
   scopeId: UuidSchema,

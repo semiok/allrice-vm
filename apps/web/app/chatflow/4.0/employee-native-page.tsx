@@ -48,6 +48,7 @@ import {
 import { warmPublicProfileAssets } from '../../../lib/d-entry/public-profile-warmup';
 import {
   checkPageReconnect,
+  reconnectDocumentError,
   startPageReconnect,
 } from '../../../lib/d-entry/page-reconnect';
 import { createEmployeeMemoryPageWrites } from '../../../lib/memory/employee-memory-page-writes';
@@ -161,7 +162,6 @@ async function recoverEmployeeSelection(
   target: DEntrySelectionInput,
   identity: DEntryIdentity,
   signal: AbortSignal,
-  unconfirmedArchive: boolean,
 ) {
   const read = (selection: DEntrySelectionInput) =>
     readEmployeeEntryIdentity(selection, signal, 'execute').catch(
@@ -186,9 +186,9 @@ async function recoverEmployeeSelection(
   )
     return;
   const thread = threadId ? await read(target) : next;
-  if (!thread && unconfirmedArchive) return;
+  // Losing a selected thread is not an intent to create its replacement.
+  if (!thread) return;
   if (
-    !thread ||
     next.employeeRevision !== identity.employeeRevision ||
     next.employeeVersionId !== identity.employeeVersionId
   )
@@ -346,6 +346,7 @@ function EmployeeNativePane({
     let editorMounted = false;
     let bindingRef: string | undefined;
     let recovering: AbortController | undefined;
+    let retiringRecovery = false;
     let reconnectMount: ReturnType<typeof pendingPageResult<void>> | undefined;
     let releaseHeld: (() => void) | undefined;
     let unregisterArchive: (() => void) | undefined;
@@ -375,7 +376,7 @@ function EmployeeNativePane({
     // completes. Only replay the last history selection sent to this leaf.
     let restoredQuery: string | undefined;
     let switchTimer: number | undefined;
-    const local = pendingPageResult<'closed' | 'unknown'>();
+    let local = pendingPageResult<'closed' | 'unknown'>();
     const retainedDocument = activation.retainFrame
       ? frame.current?.contentDocument
       : undefined;
@@ -416,12 +417,13 @@ function EmployeeNativePane({
           address.pathname.startsWith(path + '/' + scopeId + '/'))
       );
     }
-    function retire() {
+    function retire(showClosing = true) {
       if (replacing) return replacing;
+      retiringRecovery = !!recovering;
       recovering?.abort();
       warmup?.stopAssetDownloads();
       warmAssetDownloads.abort();
-      if (prepare) {
+      if (prepare && showClosing) {
         closingNotice = window.setTimeout(
           () => setStatus('closing'),
           closingNoticeMs,
@@ -503,9 +505,10 @@ function EmployeeNativePane({
         nextQuery.current = restoredQuery;
       navigating = true;
       resumable = retainTicket;
+      const authorityLost = status === 'sign-in' || status === 'forbidden';
       window.clearTimeout(timer);
       setStatus(status);
-      void Promise.all([retire(), join]).then(([closed]) => {
+      void Promise.all([retire(!authorityLost), join]).then(([closed]) => {
         if (replace.current !== applyQuery) return;
         if (closed) {
           retired = true;
@@ -517,10 +520,17 @@ function EmployeeNativePane({
           setSource(undefined);
           setStatus(status);
           setSettled(true);
+        } else if (authorityLost) {
+          setSource(undefined);
+          setSettled(true);
         } else setStatus('unknown');
       });
     }
     function failedDocument(state: 'closed' | 'unknown') {
+      if (recovering && !retiringRecovery) {
+        reconnectMount?.reject(new EmployeeEntryError(503));
+        return;
+      }
       local.resolve(state);
       if (prepare) finish('failed');
       else {
@@ -552,6 +562,10 @@ function EmployeeNativePane({
           return;
         }
         if (discardingPendingDocument && exact && !documentStarted) return;
+        if (recovering && !retiringRecovery && exact) {
+          reconnectMount?.reject(reconnectDocumentError(doc));
+          return;
+        }
         // The two authenticated document handlers return a JSON problem
         // before any owned document exists. An uninspectable or changed
         // document has no equivalent local completion proof.
@@ -1036,7 +1050,7 @@ function EmployeeNativePane({
         scopeId,
       );
       if (!data) return;
-      if (recovering) {
+      if (recovering && !retiringRecovery) {
         if (data.type === pageStartupFailed || data.type === pageClosing) {
           reconnectMount?.reject(Error('Replacement workbench did not start'));
           return;
@@ -1492,7 +1506,8 @@ function EmployeeNativePane({
         void replacement.promise.catch(() => {});
         const stop = () => {
           replacement.reject(signal.reason);
-          candidate.abandon();
+          if (retiringRecovery) void candidate.close().catch(() => {});
+          else candidate.abandon();
         };
         signal.addEventListener('abort', stop, { once: true });
         let ready = false;
@@ -1502,6 +1517,7 @@ function EmployeeNativePane({
           if (opened.bindingRef !== proof.bindingRef)
             throw new EmployeeEntryError(403);
           remoteRevoked = false;
+          local = pendingPageResult<'closed' | 'unknown'>();
           const params = new URLSearchParams({ ...selection });
           setSource(mountDocument(opened, proof.identity, selection, params));
           await replacement.promise;
@@ -1512,10 +1528,16 @@ function EmployeeNativePane({
           )
             throw new EmployeeEntryError(401);
           ready = true;
+        } catch (error) {
+          // Browsers expose an HTTP upgrade rejection as an opaque socket
+          // failure. Recheck current auth before treating it as repairable.
+          if (!candidate.dispatched && !signal.aborted)
+            await checkPageReconnect(proof, selection, signal);
+          throw error;
         } finally {
           signal.removeEventListener('abort', stop);
           reconnectMount = undefined;
-          if (!ready) {
+          if (!ready && !retiringRecovery) {
             unbindMemoryWrites?.();
             unregisterArchive?.();
             send(pageRevoked);
@@ -1567,22 +1589,17 @@ function EmployeeNativePane({
         (reason) => {
           if (carrier !== connection) return;
           if (recovering) {
-            reconnectMount?.reject(
-              reason ?? Error('Replacement workbench was withdrawn'),
-            );
+            reconnectMount?.reject(reason ?? new EmployeeEntryError(403));
             return;
           }
           const target = selectedEmployee;
+          const denied =
+            reason instanceof EmployeeEntryError &&
+            [401, 403].includes(reason.status);
           const recover =
             mounted && prepare && target && !navigating && !superseded
               ? (signal: AbortSignal) =>
-                  recoverEmployeeSelection(
-                    target,
-                    identity,
-                    signal,
-                    !!target.threadId &&
-                      unconfirmedArchives.has(target.threadId),
-                  )
+                  recoverEmployeeSelection(target, identity, signal)
               : undefined;
           remoteRevoked = true;
           unbindMemoryWrites?.();
@@ -1592,15 +1609,25 @@ function EmployeeNativePane({
             // proofs. Still check the login without discarding its slot.
             const archiveHandoff = pendingNavigation?.archiveHandoff === true;
             if (mounted || owner?.ready())
-              owner?.revoked(recover, archiveHandoff);
+              owner?.revoked(
+                denied ? undefined : recover,
+                archiveHandoff || (denied && owner.visible()),
+              );
             if (archiveHandoff) return;
             if (!prepare && !lifetime.signal.aborted) setFailed(true);
             // Before issuance, ready's rejection is handled by setting below.
-            if (prepare && mounted) finish('failed');
+            if (prepare && mounted)
+              finish(
+                denied
+                  ? reason.status === 401
+                    ? 'sign-in'
+                    : 'forbidden'
+                  : 'failed',
+              );
             // Password changes and logout can revoke this carrier before their
             // responses reach the iframe. Only the current cookie decides where
             // the outer page goes.
-            if (mounted && !owner)
+            if (mounted && !owner && !denied)
               void retire()
                 .then(async (closed) => {
                   const stillCurrent = () =>

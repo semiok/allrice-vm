@@ -190,6 +190,7 @@ async function runOwner(
   let requestedClose = false;
   const withdrawal = new AbortController();
   let revokedScopeId: string | undefined;
+  let revokedStatus: 401 | 403 | undefined;
   const notify = (error: unknown) => {
     if (!streamId || terminal || connected.aborted) return;
     const reason =
@@ -229,6 +230,11 @@ async function runOwner(
     generation.withdrawal = { reason };
     if (!revokedScopeId) {
       revokedScopeId = scopeId;
+      const cause =
+        reason instanceof DEntryPageAuthorityDenied ? reason.reason : reason;
+      const status = dEntryHttpProblem(cause).status;
+      if (status === 401 || status === 404)
+        revokedStatus = status === 401 ? 401 : 403;
       stopPages(reason);
       if (!requestedClose) withdrawal.abort();
     }
@@ -715,7 +721,11 @@ async function runOwner(
         await send({
           type: 'item',
           streamId,
-          value: { type: 'revoked', scopeId },
+          value: {
+            type: 'revoked',
+            scopeId,
+            ...(revokedStatus && { status: revokedStatus }),
+          },
         });
         await joinPages();
         connected.throwIfAborted();
@@ -734,9 +744,15 @@ async function runOwner(
     }
   } finally {
     stopPages(connected.reason);
-    await Promise.allSettled([joinPages(), handoff, terminal]);
-    if (firstScopeId) ownerScopes.delete(firstScopeId);
-    if (reconnectKey) reconnectingOwners.delete(reconnectKey);
+    const [retired] = await Promise.allSettled([
+      joinPages(),
+      handoff,
+      terminal,
+    ]);
+    if (retired.status === 'fulfilled') {
+      if (firstScopeId) ownerScopes.delete(firstScopeId);
+      if (reconnectKey) reconnectingOwners.delete(reconnectKey);
+    }
   }
 }
 
