@@ -3968,12 +3968,41 @@ it
           'true',
         );
         pageSockets.get(employee)!.destroy();
-        await expect
-          .poll(() => app.getAttribute('data-scope-id'), { timeout: 20_000 })
-          .not.toBe(originalScope);
-        await expect
-          .poll(() => row(currentThread).getAttribute('aria-selected'))
-          .toBe('true');
+        try {
+          await expect
+            .poll(
+              async () => {
+                const restored = await app
+                  .getAttribute('data-scope-id', { timeout: 200 })
+                  .catch(() => null);
+                return !!restored && restored !== originalScope;
+              },
+              { timeout: 20_000 },
+            )
+            .toBe(true);
+          await expect
+            .poll(() =>
+              row(currentThread)
+                .getAttribute('aria-selected', { timeout: 200 })
+                .catch(() => null),
+            )
+            .toBe('true');
+        } catch (cause) {
+          throw Error(
+            JSON.stringify({
+              search: new URL(page.url()).search,
+              errors,
+              visible: (await page.locator('body').innerText()).slice(0, 500),
+              scope: await app
+                .getAttribute('data-scope-id', { timeout: 200 })
+                .catch(() => null),
+              originalScope,
+              documentLoads,
+              socketCount,
+            }),
+            { cause },
+          );
+        }
         expect(new URL(page.url()).searchParams.get('threadId')).toBe(
           currentThread,
         );
