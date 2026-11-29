@@ -2903,6 +2903,7 @@ it
       // status event ends the turn through the existing browser carrier.
       memoryRow = candidate;
       setRunning(false);
+      await expect.poll(() => memoryStatusDelivered).toBe(false);
       await expect.poll(() => candidateReads).toBe(1);
       expect(await empty.isVisible()).toBe(true);
       expect(await panel.getByText('正在读取记忆…').count()).toBe(0);
