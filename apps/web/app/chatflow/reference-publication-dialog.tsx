@@ -158,7 +158,8 @@ async function publicationFingerprint(value: unknown) {
 
 class ReceiptStorageUnavailable extends Error {}
 
-const fileSizeError = `文件超过 ${REFERENCE_UPLOAD_MAX_BYTES / 1024 ** 2} MB 上限。`;
+const uploadSizeLimit = `${REFERENCE_UPLOAD_MAX_BYTES / 1024 ** 2} MB`;
+const fileSizeError = `文件超过 ${uploadSizeLimit} 上限。`;
 const publishError = '发布未完成，请重试。';
 const uploadError = '上传中断，请重试。';
 function saveError(error: unknown, upload: boolean) {
@@ -345,6 +346,7 @@ function PublicationForm({
     true,
   );
   const purposeLabelId = useId();
+  const uploadLimitId = useId();
   const available = useReferencePublicationOptions({
     workspaceId,
     viewerId,
@@ -744,10 +746,14 @@ function PublicationForm({
                   type="button"
                   disabled={busy}
                   className={css.textLink}
+                  aria-describedby={uploadLimitId}
                   onClick={() => fileInput.current?.click()}
                 >
                   选择文件
                 </button>
+              </p>
+              <p id={uploadLimitId} className={css.caption}>
+                单个文件不超过 {uploadSizeLimit}
               </p>
               {upload && <p className={css.caption}>已选：{upload.name}</p>}
               <input

@@ -1,9 +1,12 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { StateDot } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
+  ChatSessionSchema,
   DEntrySelectionInputSchema,
+  type DEntryIdentity,
   type DEntryNativePrewarmTicket,
   type DEntrySelectionInput,
 } from '@allrice/contracts';
@@ -20,7 +23,6 @@ import {
   pageNavigate,
   pageEmployeeArchived,
   pageSwitchReady,
-  pageThreadScope,
   pageSkillsRefreshed,
   pageThreadSwitchCancel,
   pageThreadSwitchPrepare,
@@ -30,6 +32,7 @@ import {
   pageRevoked,
   pageStartupFailed,
   readPageMessage,
+  type ActiveSessionArchiveHost,
 } from '../../../lib/d-entry/page-messages';
 import {
   cancelEmployeeCapacityWait,
@@ -43,6 +46,11 @@ import {
 import { warmPublicProfileAssets } from '../../../lib/d-entry/public-profile-warmup';
 import { createEmployeeMemoryPageWrites } from '../../../lib/memory/employee-memory-page-writes';
 import styles from './employee-native-page.module.css';
+import {
+  EmployeeNativeFrameShell,
+  readFrameIntent,
+  type EmployeeFrameOwner,
+} from './employee-native-frame-shell';
 
 const noStartupAssets: readonly string[] = [];
 
@@ -67,6 +75,7 @@ type Status =
 
 // Only the browser's wait is bounded. The Worker owns each admitted VM start.
 const entryWaitMs = 5 * 60_000;
+const warmUpgradeWaitMs = 3_000;
 const liveSwitchWaitMs = 10_000;
 const closingNoticeMs = 10_000;
 const closingConfirmationMs = 60_000;
@@ -76,6 +85,17 @@ type ThreadHandoff = {
   requestId: string;
   submitted?: boolean;
   scopeId?: string;
+  restored?: boolean;
+};
+
+type ActiveArchive = {
+  navigation?: {
+    selection: DEntrySelectionInput;
+    reopen: boolean;
+    operationId?: string;
+  };
+  withdrawn?: () => void;
+  joined: Promise<void>;
 };
 
 type EntryWarmup = {
@@ -83,7 +103,8 @@ type EntryWarmup = {
   lifetime: AbortController;
   result: Promise<void>;
   stopAssetDownloads(): void;
-  readIdentity(): ReturnType<typeof readEmployeeEntryIdentity> | undefined;
+  readIdentity():
+    Awaited<ReturnType<typeof readEmployeeEntryIdentity>> | undefined;
   progress: {
     current?: { state: EmployeePrewarmProgress; activeLimit?: number };
     ticket?: DEntryNativePrewarmTicket;
@@ -100,19 +121,14 @@ function startEntryWarmup(
 ): EntryWarmup {
   const progress: EntryWarmup['progress'] = {};
   const assets = new AbortController();
-  let lookup:
-    | {
-        read: ReturnType<typeof readEmployeeEntryIdentity>;
-        cancel: AbortController;
-      }
-    | undefined;
+  let identity: ReturnType<EntryWarmup['readIdentity']>;
   const result = prewarmEmployeeEntry(selection, lifetime.signal, {
     ticket,
     trigger: foregroundOpen ? 'open' : 'page',
+    ready(checked) {
+      if (selection.threadId) identity = checked;
+    },
     accepted(accepted) {
-      // A cold or resumed operation needs a fresh identity after ready.
-      lookup?.cancel.abort();
-      lookup = undefined;
       progress.ticket = accepted;
       void warmPublicProfileAssets(
         startupAssetUrls,
@@ -125,23 +141,52 @@ function startEntryWarmup(
     },
   });
   void result.catch(() => {}); // setup reports the result for this selection.
-  if (selection.threadId && !ticket) {
-    const cancel = new AbortController();
-    const read = readEmployeeEntryIdentity(
-      selection,
-      AbortSignal.any([lifetime.signal, cancel.signal]),
-    );
-    void read.catch(() => {}); // hot ready can retry an earlier miss.
-    lookup = { read, cancel };
-  }
   return {
     selection,
     lifetime,
     result,
     progress,
     stopAssetDownloads: () => assets.abort(),
-    readIdentity: () => lookup?.read,
+    readIdentity: () => identity,
   };
+}
+
+async function recoverEmployeeSelection(
+  target: DEntrySelectionInput,
+  identity: DEntryIdentity,
+  signal: AbortSignal,
+  unconfirmedArchive: boolean,
+) {
+  const read = (selection: DEntrySelectionInput) =>
+    readEmployeeEntryIdentity(selection, signal, 'execute').catch(
+      (error: unknown) => {
+        if (
+          error instanceof EmployeeEntryError &&
+          [403, 404, 409].includes(error.status) &&
+          !error.reason
+        )
+          return null;
+        throw error;
+      },
+    );
+  const { threadId, ...employee } = target;
+  const next = await read(employee);
+  const path = (params: Record<string, string>) =>
+    '/chatflow/4.0?' + new URLSearchParams(params);
+  if (!next) return path({ workspaceId: employee.workspaceId });
+  if (
+    next.organizationId !== identity.organizationId ||
+    next.personId !== identity.personId
+  )
+    return;
+  const thread = threadId ? await read(target) : next;
+  if (!thread && unconfirmedArchive) return;
+  if (
+    !thread ||
+    next.employeeRevision !== identity.employeeRevision ||
+    next.employeeVersionId !== identity.employeeVersionId
+  )
+    return path(threadId && thread ? { ...employee, threadId } : employee);
 }
 
 async function waitForVisibleEntry(signal: AbortSignal) {
@@ -160,22 +205,62 @@ async function waitForVisibleEntry(signal: AbortSignal) {
   });
 }
 
-export function EmployeeNativePage({
-  query,
-  prepare = false,
-  initialUnavailable = false,
-  startupAssetUrls = noStartupAssets,
-}: {
+type EmployeeNativePageProps = {
   query: string;
   prepare?: boolean;
   initialUnavailable?: boolean;
   startupAssetUrls?: readonly string[];
+  warmIdentity?: DEntryIdentity;
+};
+
+export function EmployeeNativePage(props: EmployeeNativePageProps) {
+  const initial =
+    props.prepare && !props.initialUnavailable && readFrameIntent(props.query);
+  if (!initial) return <EmployeeNativePane {...props} />;
+  return (
+    <EmployeeNativeFrameShell
+      initial={initial}
+      renderFrame={(frame, owner, pendingArea) => (
+        <EmployeeNativePane
+          {...props}
+          query={frame.query}
+          warmIdentity={
+            frame.query === props.query ? props.warmIdentity : undefined
+          }
+          owner={owner}
+          pendingArea={pendingArea}
+        />
+      )}
+      fallback={(status) => (
+        <EntryStatus
+          status={status}
+          settled
+          stop={() => {}}
+          retry={() => location.reload()}
+        />
+      )}
+    />
+  );
+}
+
+function EmployeeNativePane({
+  query,
+  prepare = false,
+  initialUnavailable = false,
+  startupAssetUrls = noStartupAssets,
+  warmIdentity,
+  owner,
+  pendingArea,
+}: EmployeeNativePageProps & {
+  owner?: EmployeeFrameOwner;
+  pendingArea?: HTMLElement | null;
 }) {
   const assetUrls = useRef(startupAssetUrls);
   const frame = useRef<HTMLIFrameElement>(null);
   const frameSelection = useRef<DEntrySelectionInput | undefined>(undefined);
   const [source, setSource] = useState<string>();
-  const [bindMemoryWrites] = useState(createEmployeeMemoryPageWrites);
+  const [standaloneMemoryWrites] = useState(createEmployeeMemoryPageWrites);
+  const bindMemoryWrites = owner?.bindMemoryWrites ?? standaloneMemoryWrites;
   const [failed, setFailed] = useState(false);
   const [status, setStatus] = useState<Status>(
     initialUnavailable ? 'failed' : prepare && !query ? 'denied' : 'warming',
@@ -189,7 +274,8 @@ export function EmployeeNativePage({
     warmup?: EntryWarmup;
     retainFrame?: boolean;
     ticket?: DEntryNativePrewarmTicket;
-  }>({ query });
+    warmIdentity?: DEntryIdentity;
+  }>({ query, warmIdentity });
   const activeQuery = activation.query;
   const loaded = useRef<((node: HTMLIFrameElement) => void) | undefined>(
     undefined,
@@ -237,18 +323,24 @@ export function EmployeeNativePage({
       };
     }
     const lifetime = activation.warmup?.lifetime ?? new AbortController();
+    const warmAssetDownloads = new AbortController();
     let carrier: ReturnType<typeof openNativePageCarrier> | undefined;
     let scopeId: string | undefined;
     let unbindMemoryWrites: (() => void) | undefined;
     let resourceScopeId: string | undefined;
     let navigating = false;
     let navigationClosed = false;
-    let pendingNavigation: { target: string; query: string } | undefined;
+    let pendingNavigation:
+      { target: string; query: string; archiveHandoff: boolean } | undefined;
     let retired = false;
     let mounted = false;
     let documentStarted = false;
     let discardingPendingDocument = false;
     let remoteRevoked = false;
+    let activeArchive: ActiveArchive | undefined;
+    const unconfirmedArchives = new Set<string>();
+    const archiveLifetime = new AbortController();
+    const archiveHost: ActiveSessionArchiveHost = window;
     let selectedQuery = activation.confirmedQuery;
     let selectedEmployee: DEntrySelectionInput | undefined;
     let nextWarmup: EntryWarmup | undefined;
@@ -264,6 +356,9 @@ export function EmployeeNativePage({
     let detached = false;
     let switchReady = false;
     let switching: ThreadHandoff | undefined;
+    // Another employee can take the address bar before this leaf's handoff
+    // completes. Only replay the last history selection sent to this leaf.
+    let restoredQuery: string | undefined;
     let switchTimer: number | undefined;
     const local = pendingPageResult<'closed' | 'unknown'>();
     const retainedDocument = activation.retainFrame
@@ -309,6 +404,7 @@ export function EmployeeNativePage({
     function retire() {
       if (replacing) return replacing;
       warmup?.stopAssetDownloads();
+      warmAssetDownloads.abort();
       if (prepare) {
         closingNotice = window.setTimeout(
           () => setStatus('closing'),
@@ -367,6 +463,13 @@ export function EmployeeNativePage({
         });
       return replacing;
     }
+    function commitRoute(query: string, push?: boolean) {
+      if (owner) owner.route(query, push);
+      else if (push)
+        history.pushState(history.state, '', '/chatflow/4.0?' + query);
+      else if (push === false)
+        history.replaceState(history.state, '', '/chatflow/4.0?' + query);
+    }
     function finish(
       status:
         | 'cancelled'
@@ -380,6 +483,8 @@ export function EmployeeNativePage({
       join?: Promise<void>,
     ) {
       if (navigating || replace.current !== applyQuery) return;
+      if (switching?.restored && restoredQuery !== undefined)
+        nextQuery.current = restoredQuery;
       navigating = true;
       resumable = retainTicket;
       window.clearTimeout(timer);
@@ -425,6 +530,8 @@ export function EmployeeNativePage({
           exact &&
           child?.__ALLRICE_EMPLOYEE_DOCUMENT__?.scopeId === scopeId
         ) {
+          if (owner && doc.documentElement)
+            doc.documentElement.inert = !owner.visible();
           documentStarted = true;
           return;
         }
@@ -442,7 +549,11 @@ export function EmployeeNativePage({
       }
     };
     loaded.current = documentLoaded;
-    function activateSelection(query: string, warmup?: EntryWarmup) {
+    function activateSelection(
+      query: string,
+      warmup?: EntryWarmup,
+      reuseFrame = true,
+    ) {
       const params = new URLSearchParams(query);
       const same = (key: 'workspaceId' | 'employeeInstanceId') =>
         params.getAll(key).length === 1 &&
@@ -453,7 +564,10 @@ export function EmployeeNativePage({
         // Old local/remote resources have already joined. Keep the DOM frame
         // while the new thread obtains its own page scope and document.
         retainFrame:
-          !!frame.current && same('workspaceId') && same('employeeInstanceId'),
+          reuseFrame &&
+          !!frame.current &&
+          same('workspaceId') &&
+          same('employeeInstanceId'),
       });
     }
     const applyQuery = () => {
@@ -518,18 +632,29 @@ export function EmployeeNativePage({
             : undefined,
       });
     };
-    function navigate(selection: DEntrySelectionInput, reopen = false) {
+    function navigate(
+      selection: DEntrySelectionInput,
+      reopen = false,
+      archivedThread?: string,
+      operationId?: string,
+    ) {
       const params = new URLSearchParams(
         Object.entries(selection).filter(
           (entry): entry is [string, string] => typeof entry[1] === 'string',
         ),
       );
       const newThread = prepare && !selection.threadId && !reopen;
-      const target = params.toString() + (newThread ? '&new' : '');
+      const target =
+        params.toString() + (newThread ? '&new=' + (operationId ?? '') : '');
       if (pendingNavigation?.target === target) return;
-      if (newThread) params.set('new', crypto.randomUUID());
+      if (newThread) params.set('new', operationId ?? crypto.randomUUID());
       const joining = !!pendingNavigation;
-      pendingNavigation = { target, query: params.toString() };
+      pendingNavigation = {
+        target,
+        query: params.toString(),
+        archiveHandoff:
+          pendingNavigation?.archiveHandoff ?? archivedThread !== undefined,
+      };
       if (joining) {
         nextWarmup?.lifetime.abort();
         nextWarmup = undefined;
@@ -549,22 +674,45 @@ export function EmployeeNativePage({
           assetUrls.current,
         );
       }
-      void retire().then((closed) => {
+      void retire().then(async (closed) => {
         if (replace.current !== applyQuery || detached) return;
+        if (closed && archivedThread && owner) {
+          const login = await owner.confirmLogin().catch(() => undefined);
+          if (replace.current !== applyQuery || detached || login === false)
+            return;
+          if (login === undefined) {
+            nextWarmup?.lifetime.abort();
+            nextWarmup = undefined;
+            nextQuery.current = pendingNavigation!.query;
+            pendingNavigation = undefined;
+            setStatus('failed');
+            setSettled(true);
+            return;
+          }
+        }
         const query = pendingNavigation!.query;
         pendingNavigation = undefined;
         const warmup = nextWarmup;
         nextWarmup = undefined;
         if (closed) {
-          if (superseded || nextQuery.current !== displayedQuery.current) {
+          // Back/Forward can return to the old URL while both closes join.
+          const pointsToArchived =
+            archivedThread !== undefined &&
+            restoredSelection(nextQuery.current)?.threadId === archivedThread;
+          if (
+            !pointsToArchived &&
+            (superseded || nextQuery.current !== displayedQuery.current)
+          ) {
             warmup?.lifetime.abort();
-            activateSelection(nextQuery.current);
+            activateSelection(nextQuery.current, undefined, !archivedThread);
           } else if (prepare && location.pathname === '/chatflow/4.0') {
             nextQuery.current = query;
             pendingWarmup.current = warmup;
-            if (location.search !== '?' + query)
-              history.pushState(null, '', '/chatflow/4.0?' + query);
-            activateSelection(query, warmup);
+            if (location.search !== '?' + query || owner)
+              commitRoute(query, archivedThread === undefined);
+            // Remove the archived iframe's joint browser history after it has
+            // joined, so Back cannot restore an abandoned native document.
+            activateSelection(query, warmup, !archivedThread);
           } else location.assign('/chatflow/4.0?' + query);
         } else {
           warmup?.lifetime.abort();
@@ -573,6 +721,215 @@ export function EmployeeNativePage({
         }
       });
     }
+    function restoredSelection(query: string) {
+      const params = new URLSearchParams(query);
+      const selection = DEntrySelectionInputSchema.safeParse(
+        Object.fromEntries(params),
+      );
+      if (
+        selection.success &&
+        params.size === Object.keys(selection.data).length
+      )
+        return selection.data;
+    }
+    function stillSelected(selection: DEntrySelectionInput) {
+      return (
+        selection.threadId === selectedEmployee?.threadId &&
+        selection.workspaceId === selectedEmployee?.workspaceId &&
+        selection.employeeInstanceId === selectedEmployee?.employeeInstanceId
+      );
+    }
+    function restoreUnavailable() {
+      const query = restoredQuery;
+      if (query === undefined) return;
+      nextQuery.current = query;
+      const selection = restoredSelection(query);
+      if (selection && stillSelected(selection)) {
+        selectedQuery = displayedQuery.current = query;
+      } else applyQuery();
+    }
+    function leaveEmployeePage(workspaceId?: string) {
+      const path = workspaceId
+        ? '/chatflow/4.0?' + new URLSearchParams({ workspaceId })
+        : '/chatflow/4.0';
+      if (owner) {
+        if (workspaceId) owner.archived(path);
+        else owner.resetLogin();
+        return;
+      }
+      navigating = true;
+      window.clearTimeout(timer);
+      void retire().then((closed) => {
+        if (detached || replace.current !== applyQuery) return;
+        if (!closed) setStatus('unknown');
+        else if (nextQuery.current !== displayedQuery.current)
+          activateSelection(nextQuery.current);
+        else location.replace(path);
+      });
+    }
+    async function archiveActiveSession(
+      identity: DEntryIdentity,
+      sender: Window,
+      documentScope: string,
+      threadScope: string,
+      threadId: string,
+      stopActivity: boolean,
+    ) {
+      const source = selectedEmployee;
+      if (
+        (owner && !owner.visible()) ||
+        sender !== frame.current?.contentWindow ||
+        documentScope !== scopeId ||
+        threadScope !== resourceScopeId ||
+        source?.threadId !== threadId ||
+        detached ||
+        navigating ||
+        navigationClosed ||
+        remoteRevoked ||
+        switching ||
+        activeArchive
+      )
+        throw new DOMException('Employee page is closed', 'AbortError');
+      const joined = pendingPageResult<void>();
+      const archive: ActiveArchive = { joined: joined.promise };
+      activeArchive = archive;
+      const stillCurrent = () =>
+        !detached &&
+        !navigating &&
+        !superseded &&
+        replace.current === applyQuery;
+      const { threadId: archivedThread, ...employee } = source;
+      const query = new URLSearchParams({ ...employee, entry: '4.0' });
+      const signal = AbortSignal.any([
+        archiveLifetime.signal,
+        AbortSignal.timeout(entryWaitMs),
+      ]);
+      async function continueSelection(confirmed: boolean) {
+        if (stillCurrent() && (confirmed || archive.navigation)) {
+          // Recheck the login before replaying a queued choice or choosing
+          // a replacement. A valid archive receipt may predate logout.
+          try {
+            const current = await readEmployeeEntryIdentity(
+              employee,
+              signal,
+              'execute',
+            );
+            if (stillCurrent()) {
+              const next = archive.navigation;
+              if (
+                current.organizationId !== identity.organizationId ||
+                current.personId !== identity.personId
+              )
+                leaveEmployeePage();
+              else if (
+                next &&
+                (confirmed
+                  ? next.selection.threadId !== archivedThread
+                  : !!next.operationId || !stillSelected(next.selection))
+              )
+                navigate(
+                  next.selection,
+                  next.reopen,
+                  confirmed ? archivedThread : undefined,
+                  next.operationId,
+                );
+              else if (confirmed)
+                navigate(
+                  selectedEmployee?.threadId === archivedThread
+                    ? employee
+                    : (selectedEmployee ?? employee),
+                  true,
+                  archivedThread,
+                );
+            }
+          } catch (error) {
+            if (
+              !(error instanceof EmployeeEntryError) ||
+              error.reason ||
+              ![401, 403, 404, 409].includes(error.status)
+            )
+              throw error;
+            if (stillCurrent())
+              leaveEmployeePage(
+                error.status === 401 ? undefined : employee.workspaceId,
+              );
+          }
+        }
+      }
+      const previouslyUnconfirmed = unconfirmedArchives.has(archivedThread);
+      unconfirmedArchives.add(archivedThread);
+      async function writeArchive() {
+        // The archive can revoke the iframe before the Worker returns its
+        // native readback and PG projection. Keep this receipt on the shell.
+        const response = await fetch(
+          `/api/v1/sessions/${encodeURIComponent(archivedThread)}?${query}`,
+          {
+            method: 'PATCH',
+            credentials: 'same-origin',
+            headers: {
+              'content-type': 'application/json',
+              'x-allrice-workspace-id': employee.workspaceId,
+              'x-allrice-organization-id': identity.organizationId,
+              'x-allrice-expected-viewer-id': identity.personId,
+            },
+            signal,
+            body: JSON.stringify({
+              archived: true,
+              ...(stopActivity && { stopActivity: true }),
+            }),
+          },
+        );
+        if (!response.ok) {
+          if (response.status === 409 && !previouslyUnconfirmed) {
+            const problem = await response
+              .clone()
+              .json()
+              .catch(() => null);
+            // The Worker returns this before a write when it needs explicit
+            // permission to stop work. It is not an ambiguous archive.
+            if (problem?.error?.code === 'SESSION_ACTIVE')
+              unconfirmedArchives.delete(archivedThread);
+          }
+          return response;
+        }
+        const session = ChatSessionSchema.parse(
+          (await response.clone().json()).session,
+        );
+        if (
+          session.id !== archivedThread ||
+          session.organizationId !== identity.organizationId ||
+          session.ownerId !== identity.personId ||
+          session.workspaceId !== employee.workspaceId ||
+          session.employeeInstanceId !== employee.employeeInstanceId ||
+          session.visibility !== 'private' ||
+          !session.archivedAt
+        )
+          throw Error('Invalid archived session receipt');
+        unconfirmedArchives.delete(archivedThread);
+        owner?.recordArchivedThread(archivedThread);
+        return response;
+      }
+      return writeArchive()
+        .then(
+          async (response) => {
+            await continueSelection(response.ok);
+            return response;
+          },
+          async (error: unknown) => {
+            await continueSelection(false);
+            throw error;
+          },
+        )
+        .finally(() => {
+          activeArchive = undefined;
+          joined.resolve();
+          if (stillCurrent()) {
+            if (archive.withdrawn) archive.withdrawn();
+            else if (navigationClosed) finish('failed');
+          }
+        });
+    }
+
     function cancelSwitch(target: ThreadHandoff) {
       switching = undefined;
       window.clearTimeout(switchTimer);
@@ -595,17 +952,16 @@ export function EmployeeNativePage({
             return;
           if (!issued) {
             cancelSwitch(target);
-            navigate(target.selection);
+            if (target.restored) restoreUnavailable();
+            else navigate(target.selection);
             return;
           }
           target.scopeId = issued.scopeId;
-          frame.current?.contentWindow?.postMessage(
-            { type: pageThreadScope, scopeId, issued },
-            location.origin,
-          );
         })
         .catch((error: unknown) => {
           if (switching !== target) return;
+          if (target.restored && restoredQuery !== undefined)
+            nextQuery.current = restoredQuery;
           cancelSwitch(target);
           if (error instanceof EmployeeEntryError) {
             if (error.status === 401) return finish('sign-in');
@@ -614,6 +970,46 @@ export function EmployeeNativePage({
           }
           finish('failed');
         });
+    }
+    function beginLiveSwitch(
+      selection: DEntrySelectionInput,
+      restored = false,
+    ) {
+      if (
+        !prepare ||
+        !carrier ||
+        !scopeId ||
+        !switchReady ||
+        switching ||
+        navigating ||
+        detached ||
+        navigationClosed ||
+        remoteRevoked ||
+        superseded ||
+        !selection.threadId ||
+        document.hidden ||
+        location.pathname !== '/chatflow/4.0' ||
+        selectedEmployee?.workspaceId !== selection.workspaceId ||
+        selectedEmployee.employeeInstanceId !== selection.employeeInstanceId ||
+        selectedEmployee.threadId === selection.threadId
+      )
+        return false;
+      const target: ThreadHandoff = {
+        selection: { ...selection, threadId: selection.threadId },
+        requestId: crypto.randomUUID(),
+        restored,
+      };
+      switching = target;
+      switchTimer = window.setTimeout(() => {
+        if (switching !== target) return;
+        cancelSwitch(target);
+        if (target.restored) restoreUnavailable();
+      }, liveSwitchWaitMs);
+      frame.current?.contentWindow?.postMessage(
+        { type: pageThreadSwitchPrepare, scopeId, requestId: target.requestId },
+        location.origin,
+      );
+      return true;
     }
     const receive = (event: MessageEvent) => {
       const data = readPageMessage(
@@ -648,7 +1044,7 @@ export function EmployeeNativePage({
         !detached &&
         !remoteRevoked
       ) {
-        const selection = switching.selection;
+        const { selection, restored } = switching;
         resourceScopeId = switching.scopeId;
         const query = new URLSearchParams({
           workspaceId: selection.workspaceId,
@@ -662,14 +1058,48 @@ export function EmployeeNativePage({
         frameSelection.current = selection;
         selectedQuery = query;
         nextQuery.current = displayedQuery.current = query;
-        history.pushState(history.state, '', '/chatflow/4.0?' + query);
+        if (!restored) {
+          commitRoute(query, true);
+        } else {
+          const historyQuery = restoredQuery;
+          const historySelection =
+            historyQuery && restoredSelection(historyQuery);
+          if (
+            historyQuery &&
+            historySelection &&
+            stillSelected(historySelection)
+          ) {
+            // The leaf may have become visible again while its history
+            // handoff was pending. Replace that entry with the confirmed thread.
+            nextQuery.current =
+              displayedQuery.current =
+              selectedQuery =
+                historyQuery;
+            commitRoute(historyQuery, false);
+          } else {
+            // Keep the confirmed thread in this leaf while draining the
+            // newer history selection.
+            commitRoute(query);
+            queueMicrotask(() => {
+              if (!detached && restoredQuery !== undefined)
+                restore(restoredQuery);
+            });
+          }
+        }
       }
       if (data.type === pageClosing) {
         navigationClosed = true;
-        if (prepare && !navigating && !detached) finish('failed');
-        else void close();
+        if (activeArchive) {
+          void retire();
+        } else {
+          if (owner?.ready() && !owner.visible() && !navigating)
+            owner.revoked();
+          if (prepare && !navigating && !detached) finish('failed');
+          else void close();
+        }
       }
       if (data.type === pageStartupFailed) {
+        if (owner?.ready() && !owner.visible() && !navigating) owner.revoked();
         if (prepare)
           finish(data.reason === 'asset-timeout' ? 'asset-timeout' : 'failed');
         else {
@@ -678,6 +1108,8 @@ export function EmployeeNativePage({
         }
       }
       if (data.type === pageDocumentReady) {
+        const root = frame.current?.contentDocument?.documentElement;
+        if (owner && root) root.inert = !owner.visible();
         documentStarted = true;
         if (replacing || remoteRevoked) send(pageRevoked);
       }
@@ -695,11 +1127,10 @@ export function EmployeeNativePage({
           nextQuery.current === displayedQuery.current
         ) {
           nextQuery.current = displayedQuery.current = selectedQuery;
-          history.replaceState(
-            history.state,
-            '',
-            '/chatflow/4.0?' + selectedQuery,
-          );
+          if (owner) {
+            const app = frame.current?.contentDocument?.getElementById('app');
+            owner.activate(selectedQuery, app?.dataset.loginSessionId);
+          } else commitRoute(selectedQuery, false);
         }
       }
       if (
@@ -733,14 +1164,14 @@ export function EmployeeNativePage({
           employeeInstanceId: next.data.employeeInstanceId,
           threadId: next.data.threadId,
         }).toString();
-        // The live carrier and its authority stay pinned to the same document.
-        // This is the URL for reload, not a request to replace that document.
+        // The child already mounted a root registered in this resource
+        // scope. Only the saved route changes. External thread selection
+        // still uses the existing proof and in-place scope handoff.
+        if (activeArchive) activeArchive.navigation = undefined;
         selectedEmployee = next.data;
         frameSelection.current = next.data;
-        displayedQuery.current = query;
-        nextQuery.current = query;
-        selectedQuery = query;
-        history.replaceState(history.state, '', '/chatflow/4.0?' + query);
+        nextQuery.current = displayedQuery.current = selectedQuery = query;
+        commitRoute(query, false);
       }
       if (
         data.type === pageEmployeeArchived &&
@@ -749,17 +1180,7 @@ export function EmployeeNativePage({
         !detached &&
         !remoteRevoked
       ) {
-        navigating = true;
-        void retire().then((closed) => {
-          if (!closed) setStatus('unknown');
-          else if (!detached && replace.current === applyQuery)
-            location.replace(
-              '/chatflow/4.0?' +
-                new URLSearchParams({
-                  workspaceId: selectedEmployee!.workspaceId,
-                }),
-            );
-        });
+        leaveEmployeePage(selectedEmployee?.workspaceId);
         return;
       }
       if (data.type === pageNavigate) {
@@ -767,61 +1188,60 @@ export function EmployeeNativePage({
         if (
           !next.success ||
           !carrier ||
+          (owner && !owner.visible()) ||
           detached ||
           navigationClosed ||
           remoteRevoked ||
-          superseded ||
-          switching ||
-          (navigating && !pendingNavigation)
+          superseded
         )
           return;
         const selection = next.data;
-        if (
-          !pendingNavigation &&
-          selection.threadId &&
-          selectedEmployee?.threadId === selection.threadId &&
-          selectedEmployee.workspaceId === selection.workspaceId &&
-          selectedEmployee.employeeInstanceId === selection.employeeInstanceId
-        )
-          return;
-        if (
-          prepare &&
-          !navigating &&
-          switchReady &&
-          selection.threadId &&
-          !document.hidden &&
-          !remoteRevoked &&
-          !detached &&
-          location.pathname === '/chatflow/4.0' &&
-          selectedEmployee?.workspaceId === selection.workspaceId &&
-          selectedEmployee.employeeInstanceId ===
-            selection.employeeInstanceId &&
-          selectedEmployee.threadId !== selection.threadId
-        ) {
-          const target: ThreadHandoff = {
-            selection: { ...selection, threadId: selection.threadId },
-            requestId: crypto.randomUUID(),
-          };
-          switching = target;
-          switchTimer = window.setTimeout(() => {
-            if (switching === target) cancelSwitch(target);
-          }, liveSwitchWaitMs);
-          frame.current?.contentWindow?.postMessage(
-            {
-              type: pageThreadSwitchPrepare,
-              scopeId,
-              requestId: target.requestId,
-            },
-            location.origin,
+        const crossEmployee =
+          selection.workspaceId !== selectedEmployee?.workspaceId ||
+          selection.employeeInstanceId !== selectedEmployee?.employeeInstanceId;
+        if (owner && (crossEmployee || data.resumeEmployee === true)) {
+          if (activeArchive) activeArchive.navigation = undefined;
+          // The frame pool owns this intent even while this employee's thread
+          // is waiting for its own original in-document handoff.
+          owner.navigate(
+            selection,
+            data.reopen === true,
+            data.resumeEmployee === true,
           );
-        } else navigate(selection, data.reopen === true);
+          return;
+        }
+        if (!switching && (!navigating || pendingNavigation)) {
+          owner?.foregroundSelectionChanged();
+          requestNavigation(selection, data.reopen === true);
+        }
       }
     };
+    function requestNavigation(
+      selection: DEntrySelectionInput,
+      reopen: boolean,
+    ) {
+      if (selection.threadId && owner?.wasThreadArchived(selection.threadId)) {
+        owner.navigate(selection, reopen, false);
+        return;
+      }
+      if (
+        !pendingNavigation &&
+        selection.threadId &&
+        selectedEmployee?.threadId === selection.threadId &&
+        selectedEmployee.workspaceId === selection.workspaceId &&
+        selectedEmployee.employeeInstanceId === selection.employeeInstanceId
+      )
+        return;
+      if (activeArchive) {
+        activeArchive.navigation = { selection, reopen };
+      } else if (!beginLiveSwitch(selection)) navigate(selection, reopen);
+    }
     window.addEventListener('message', receive);
     const leaving = () => {
       if (detached) return;
       detached = true;
       capacityCancellation.abort();
+      archiveLifetime.abort();
       nextWarmup?.lifetime.abort();
       lifetime.abort();
       send(pageRevoked);
@@ -830,12 +1250,48 @@ export function EmployeeNativePage({
       else void close();
     };
     window.addEventListener('pagehide', leaving);
-    const restoreQuery = () => {
-      if (location.pathname !== '/chatflow/4.0') return;
-      nextQuery.current = location.search.slice(1);
-      if (nextQuery.current !== displayedQuery.current) applyQuery();
+    const restore = (query: string) => {
+      restoredQuery = query;
+      if (activeArchive) {
+        try {
+          const { selection, operationId } = employeeEntryQuery(query, prepare);
+          activeArchive.navigation = {
+            selection,
+            reopen: operationId === undefined,
+            operationId,
+          };
+        } catch {
+          // An invalid history address cannot replace a pending entry.
+        }
+        return;
+      }
+      if (switching && !navigating) {
+        // Finish the current authority handoff, then consume the latest URL.
+        // Closing the same carrier here would interrupt both navigations.
+        switching.restored = true;
+        return;
+      }
+      if (query === displayedQuery.current) {
+        if (navigating) nextQuery.current = query;
+        return;
+      }
+      const restored = restoredSelection(query);
+      if (restored) {
+        if (stillSelected(restored)) {
+          nextQuery.current = query;
+          if (!navigating) selectedQuery = displayedQuery.current = query;
+          return;
+        }
+        if (beginLiveSwitch(restored, true)) return;
+      }
+      nextQuery.current = query;
+      if (switching || query !== displayedQuery.current) applyQuery();
     };
-    window.addEventListener('popstate', restoreQuery);
+    const restoreQuery = () => {
+      if (location.pathname === '/chatflow/4.0')
+        restore(location.search.slice(1));
+    };
+    if (!owner) window.addEventListener('popstate', restoreQuery);
     const parsedEntry = Promise.resolve().then(() =>
       employeeEntryQuery(activation.confirmedQuery ?? activeQuery, prepare),
     );
@@ -851,161 +1307,217 @@ export function EmployeeNativePage({
             : state,
       );
     };
-    const prewarming = prepare
-      ? parsedEntry.then(async ({ selection }) => {
-          await waitForVisibleEntry(lifetime.signal);
-          lifetime.signal.throwIfAborted();
-          warmup ??= startEntryWarmup(
-            selection,
-            lifetime,
-            assetUrls.current,
-            ticket,
-            activation.foregroundOpen,
-          );
-          warmup.progress.show = showPrewarm;
-          const progress = warmup.progress.current;
-          if (progress) showPrewarm(progress.state, progress.activeLimit);
-          await warmup.result;
-        })
-      : undefined;
+    const startPrewarming = () =>
+      prepare
+        ? parsedEntry.then(async ({ selection }) => {
+            await waitForVisibleEntry(lifetime.signal);
+            lifetime.signal.throwIfAborted();
+            warmup ??= startEntryWarmup(
+              selection,
+              lifetime,
+              assetUrls.current,
+              ticket,
+              activation.foregroundOpen,
+            );
+            warmup.progress.show = showPrewarm;
+            const progress = warmup.progress.current;
+            if (progress) showPrewarm(progress.state, progress.activeLimit);
+            await warmup.result;
+          })
+        : undefined;
+    let prewarming = activation.warmIdentity ? undefined : startPrewarming();
     void prewarming?.catch(() => {}); // setup reports the same rejection.
-    const setup = async () => {
-      const entry = await parsedEntry;
-      const selection = prepare
-        ? await prepareEmployeeEntry(
-            entry,
-            lifetime.signal,
-            () => {
-              ticket = undefined;
-              if (warmup) warmup.progress.ticket = undefined;
-              setStatus('opening');
-              timer = window.setTimeout(() => finish('failed'), entryWaitMs);
-            },
-            prewarming,
-          )
-        : entry.selection;
-      const { params } = entry;
-      if (selection.threadId && !entry.selection.threadId)
-        params.set('threadId', selection.threadId);
-      if (prepare && selection.threadId) selectedQuery = params.toString();
-      const speculative = await warmup?.readIdentity()?.catch(() => undefined);
-      const identity =
-        speculative ??
-        (await readEmployeeEntryIdentity(selection, lifetime.signal));
-      lifetime.signal.throwIfAborted();
-      carrier = openNativePageCarrier(
+    const opening = () => {
+      ticket = undefined;
+      if (warmup) warmup.progress.ticket = undefined;
+      setStatus('opening');
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => finish('failed'), entryWaitMs);
+    };
+    const connect = (
+      identity: DEntryIdentity,
+      selection: DEntrySelectionInput,
+      warm?: boolean,
+    ) =>
+      openNativePageCarrier(
         identity,
         selection,
         () => {
-          const mayReopenSelection = !navigating && !superseded;
           const target = selectedEmployee;
+          const recover =
+            mounted && prepare && target && !navigating && !superseded
+              ? (signal: AbortSignal) =>
+                  recoverEmployeeSelection(
+                    target,
+                    identity,
+                    signal,
+                    !!target.threadId &&
+                      unconfirmedArchives.has(target.threadId),
+                  )
+              : undefined;
           remoteRevoked = true;
           unbindMemoryWrites?.();
           send(pageRevoked);
-          if (!prepare && !lifetime.signal.aborted) setFailed(true);
-          // Before issuance, ready's rejection is handled by setting below.
-          if (prepare && mounted) finish('failed');
-          // Password changes and logout can revoke this carrier before their
-          // responses reach the iframe. Only the current cookie decides where
-          // the outer page goes.
-          if (mounted)
-            void retire()
-              .then(async (closed) => {
-                if (!closed || detached || replace.current !== applyQuery)
-                  return;
-                const response = await fetch('/api/v1/auth/session', {
-                  credentials: 'same-origin',
-                  cache: 'no-store',
-                  signal: lifetime.signal,
-                });
-                // The unqualified entry checks the cookie again on navigation.
-                const stillCurrent = () =>
-                  !detached &&
-                  !superseded &&
-                  nextQuery.current === displayedQuery.current &&
-                  replace.current === applyQuery;
-                if (!stillCurrent()) return;
-                if (response.status === 401) {
-                  location.replace('/chatflow/4.0');
-                  return;
-                }
-                if (!mayReopenSelection || !prepare || !response.ok || !target)
-                  return;
-                // Committed metadata can revoke the old document before the
-                // initiating dialog receives its HTTP reply.
-                const { threadId, ...employee } = target;
-                const readCurrent = (selection: typeof target) =>
-                  readEmployeeEntryIdentity(
-                    selection,
-                    lifetime.signal,
-                    'execute',
-                  ).catch((error: unknown) => {
-                    if (
-                      error instanceof EmployeeEntryError &&
-                      [403, 404, 409].includes(error.status) &&
-                      !error.reason
-                    )
-                      return null;
-                    throw error;
+          const reportWithdrawal = () => {
+            // A confirmed archive already owns selection and both close
+            // proofs. Still check the login without discarding its slot.
+            const archiveHandoff = pendingNavigation?.archiveHandoff === true;
+            if (mounted || owner?.ready())
+              owner?.revoked(recover, archiveHandoff);
+            if (archiveHandoff) return;
+            if (!prepare && !lifetime.signal.aborted) setFailed(true);
+            // Before issuance, ready's rejection is handled by setting below.
+            if (prepare && mounted) finish('failed');
+            // Password changes and logout can revoke this carrier before their
+            // responses reach the iframe. Only the current cookie decides where
+            // the outer page goes.
+            if (mounted && !owner)
+              void retire()
+                .then(async (closed) => {
+                  const stillCurrent = () =>
+                    !detached &&
+                    !superseded &&
+                    nextQuery.current === displayedQuery.current &&
+                    replace.current === applyQuery;
+                  if (!closed || !stillCurrent()) return;
+                  const response = await fetch('/api/v1/auth/session', {
+                    credentials: 'same-origin',
+                    cache: 'no-store',
+                    signal: lifetime.signal,
                   });
-                const next = await readCurrent(employee);
-                if (!stillCurrent() || target !== selectedEmployee) return;
-                if (!next) {
-                  location.replace(
-                    '/chatflow/4.0?' +
-                      new URLSearchParams({
-                        workspaceId: employee.workspaceId,
-                      }),
-                  );
-                  return;
-                }
-                if (
-                  next.organizationId !== identity.organizationId ||
-                  next.personId !== identity.personId
-                )
-                  return;
-                const thread = threadId ? await readCurrent(target) : next;
-                if (!stillCurrent() || target !== selectedEmployee) return;
-                if (
-                  !thread ||
-                  next.employeeRevision !== identity.employeeRevision ||
-                  next.employeeVersionId !== identity.employeeVersionId
-                )
-                  location.replace(
-                    '/chatflow/4.0?' +
-                      new URLSearchParams(thread ? target : employee),
-                  );
-              })
-              .catch(() => {});
+                  // The unqualified entry checks the cookie again on navigation.
+                  if (!stillCurrent()) return;
+                  if (response.status === 401) {
+                    location.replace('/chatflow/4.0');
+                    return;
+                  }
+                  if (!response.ok || !recover) return;
+                  const path = await recover(lifetime.signal);
+                  if (path && stillCurrent() && target === selectedEmployee)
+                    location.replace(path);
+                })
+                .catch(() => {});
+          };
+          if (activeArchive) {
+            activeArchive.withdrawn = reportWithdrawal;
+            void retire();
+          } else reportWithdrawal();
         },
-        (refreshedScopeId) => {
-          if (
-            !mounted ||
-            navigating ||
-            detached ||
-            remoteRevoked ||
-            (refreshedScopeId !== resourceScopeId &&
-              refreshedScopeId !== switching?.scopeId)
-          )
-            return;
-          frame.current?.contentWindow?.postMessage(
-            {
-              type: pageSkillsRefreshed,
-              scopeId,
-              resourceScopeId: refreshedScopeId,
-            },
-            location.origin,
-          );
+        {
+          warm,
+          onSkillsRefreshed(refreshedScopeId) {
+            if (
+              !mounted ||
+              navigating ||
+              detached ||
+              remoteRevoked ||
+              (refreshedScopeId !== resourceScopeId &&
+                refreshedScopeId !== switching?.scopeId)
+            )
+              return;
+            frame.current?.contentWindow?.postMessage(
+              {
+                type: pageSkillsRefreshed,
+                scopeId,
+                resourceScopeId: refreshedScopeId,
+              },
+              location.origin,
+            );
+          },
         },
       );
-      const issued = (await carrier.ready).scopeReference;
+    const setup = async () => {
+      const entry = await parsedEntry;
+      const { params } = entry;
+      let selection = entry.selection;
+      let identity: DEntryIdentity | undefined;
+      let opened: Awaited<ReturnType<typeof connect>['ready']> | undefined;
+      const warm = activation.warmIdentity;
+      if (
+        prepare &&
+        !entry.operationId &&
+        warm &&
+        selection.threadId &&
+        warm.threadId === selection.threadId &&
+        warm.workspaceId === selection.workspaceId &&
+        warm.employeeInstanceId === selection.employeeInstanceId
+      ) {
+        await waitForVisibleEntry(lifetime.signal);
+        void warmPublicProfileAssets(
+          assetUrls.current,
+          AbortSignal.any([lifetime.signal, warmAssetDownloads.signal]),
+        );
+        selectedQuery = params.toString();
+        timer = window.setTimeout(() => finish('failed'), entryWaitMs);
+        const attempt = (carrier = connect(warm, selection, true));
+        const upgradeTimer = window.setTimeout(() => {
+          if (!attempt.dispatched) void attempt.close().catch(() => {});
+        }, warmUpgradeWaitMs);
+        try {
+          opened = await attempt.ready;
+          identity = warm;
+          opening();
+        } catch (error) {
+          warmAssetDownloads.abort();
+          lifetime.signal.throwIfAborted();
+          // Before the page command it is safe to fall back to the cold path.
+          // A dispatched attempt must retain its normal failure and close.
+          if (attempt.dispatched) throw error;
+          await attempt.close();
+          carrier = undefined;
+          remoteRevoked = false;
+          window.clearTimeout(timer);
+        } finally {
+          window.clearTimeout(upgradeTimer);
+        }
+      }
+      if (!opened || !identity) {
+        prewarming ??= startPrewarming();
+        selection = prepare
+          ? await prepareEmployeeEntry(
+              entry,
+              lifetime.signal,
+              opening,
+              prewarming,
+            )
+          : entry.selection;
+        if (selection.threadId && !entry.selection.threadId)
+          params.set('threadId', selection.threadId);
+        if (prepare && selection.threadId) selectedQuery = params.toString();
+        identity =
+          warmup?.readIdentity() ??
+          (await readEmployeeEntryIdentity(selection, lifetime.signal));
+        lifetime.signal.throwIfAborted();
+        carrier = connect(identity, selection);
+        opened = await carrier.ready;
+      }
+      const issued = opened.scopeReference;
       scopeId = resourceScopeId = issued.scopeId;
       lifetime.signal.throwIfAborted();
       if (navigating) return;
       selectedEmployee = selection;
       frameSelection.current = selection;
       params.set('scopeId', issued.scopeId);
-      unbindMemoryWrites = bindMemoryWrites(window, issued.scopeId, identity);
+      if (prepare) {
+        const bindings: NonNullable<
+          ActiveSessionArchiveHost['__ALLRICE_ARCHIVE_ACTIVE_SESSIONS__']
+        > = (archiveHost.__ALLRICE_ARCHIVE_ACTIVE_SESSIONS__ ??= new Map());
+        bindings.set(issued.scopeId, (...args) =>
+          archiveActiveSession(identity, ...args),
+        );
+        archiveLifetime.signal.addEventListener(
+          'abort',
+          () => bindings.delete(issued.scopeId),
+          { once: true },
+        );
+      }
+      unbindMemoryWrites = bindMemoryWrites(
+        window,
+        issued.scopeId,
+        identity,
+        owner?.visible,
+        () => frame.current?.contentWindow ?? null,
+      );
       mounted = true;
       const documentUrl = '/chatflow/4.0/document?' + params;
       const retainedWindow = activation.retainFrame
@@ -1029,7 +1541,31 @@ export function EmployeeNativePage({
         finish('selection-unavailable');
       else finish('failed', error.status === 408);
     });
+    const unregister = owner?.register({
+      element: () => frame.current,
+      select: requestNavigation,
+      restore,
+      async retire() {
+        navigating = true;
+        unbindMemoryWrites?.();
+        window.clearTimeout(timer);
+        window.clearTimeout(switchTimer);
+        nextWarmup?.lifetime.abort();
+        const expiry = window.setTimeout(() => {
+          lifetime.abort();
+          local.resolve('unknown');
+          carrier?.abandon();
+        }, closingConfirmationMs);
+        try {
+          const [closed] = await Promise.all([retire(), activeArchive?.joined]);
+          return closed;
+        } finally {
+          window.clearTimeout(expiry);
+        }
+      },
+    });
     return () => {
+      unregister?.();
       window.clearTimeout(timer);
       window.clearTimeout(closingNotice);
       window.clearTimeout(closingConfirmation);
@@ -1045,12 +1581,32 @@ export function EmployeeNativePage({
       window.removeEventListener('pagehide', leaving);
       window.removeEventListener('popstate', restoreQuery);
     };
-  }, [activation, activeQuery, bindMemoryWrites, prepare, initialUnavailable]);
+  }, [
+    activation,
+    activeQuery,
+    bindMemoryWrites,
+    prepare,
+    initialUnavailable,
+    owner,
+  ]);
 
   useEffect(() => {
     if (nextQuery.current !== displayedQuery.current) replace.current?.();
   }, [query, activeQuery]);
 
+  const entryStatus = prepare && status !== 'ready' && (
+    <EntryStatus
+      status={status}
+      activeLimit={activeLimit}
+      settled={initialUnavailable || settled}
+      stop={() => cancel.current?.()}
+      inFrameTransition={!!pendingArea}
+      retry={() => {
+        if (initialUnavailable) location.reload();
+        else resume.current?.(status === 'restart-confirmation');
+      }}
+    />
+  );
   return (
     <main data-employee-selection={activeQuery}>
       {source && (
@@ -1075,18 +1631,25 @@ export function EmployeeNativePage({
           }}
         />
       )}
-      {prepare && status !== 'ready' && (
-        <EntryStatus
-          status={status}
-          activeLimit={activeLimit}
-          settled={initialUnavailable || settled}
-          stop={() => cancel.current?.()}
-          retry={() => {
-            if (initialUnavailable) location.reload();
-            else resume.current?.(status === 'restart-confirmation');
-          }}
-        />
-      )}
+      {entryStatus}
+      {pendingArea &&
+        status !== 'ready' &&
+        createPortal(
+          ['warming', 'accepted', 'starting', 'restarting', 'opening'].includes(
+            status,
+          ) ? (
+            <div
+              role="status"
+              style={{ display: 'flex', alignItems: 'center', gap: 8 }}
+            >
+              <StateDot state="ongoing" size={16} />
+              正在打开工作台
+            </div>
+          ) : (
+            entryStatus
+          ),
+          pendingArea,
+        )}
       {!prepare && failed && <p role="alert">当前入口暂不可用</p>}
     </main>
   );
@@ -1119,12 +1682,14 @@ const messages = {
 
 function EntryStatus({
   status,
+  inFrameTransition = false,
   activeLimit,
   settled,
   stop,
   retry,
 }: {
   status: Exclude<Status, 'ready'>;
+  inFrameTransition?: boolean;
   activeLimit?: number;
   settled: boolean;
   stop(): void;
@@ -1189,9 +1754,21 @@ function EntryStatus({
             刷新页面
           </button>
         )}
-        {canReturn && settled && <a href="/chatflow/4.0">返回员工页</a>}
+        {canReturn && settled && (
+          <a
+            href="/chatflow/4.0"
+            target={inFrameTransition ? '_top' : undefined}
+          >
+            返回员工页
+          </a>
+        )}
         {status === 'sign-in' && settled && (
-          <a href="/login?next=%2Fchatflow%2F4.0">重新登录</a>
+          <a
+            href="/login?next=%2Fchatflow%2F4.0"
+            target={inFrameTransition ? '_top' : undefined}
+          >
+            重新登录
+          </a>
         )}
       </section>
     </div>

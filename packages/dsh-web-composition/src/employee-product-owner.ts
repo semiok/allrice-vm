@@ -15,6 +15,7 @@ import { unreadKeys } from '../../../apps/web/app/chatflow/workbench-modules';
 import { createEmployeePanelsHttpClient } from '../../../apps/web/lib/chatflow/employee-panel-data-http';
 import {
   pageNavigate,
+  type ActiveSessionArchiveHost,
   pageEmployeeArchived,
   pageNativeThreadRegistered,
   pageNativeThreadSelected,
@@ -67,12 +68,17 @@ export function installEmployeeProductOwner(ctx: Context) {
   if (!nativeSessionId || !selection.threadId)
     throw Error('Employee session unavailable');
   const threadId = selection.threadId;
-  const pageWrites = readEmployeeMemoryPageWrites(parent, scopeId, {
-    organizationId,
-    personId: viewerId,
-    workspaceId: selection.workspaceId,
-    employeeInstanceId: selection.employeeInstanceId,
-  });
+  const pageWrites = readEmployeeMemoryPageWrites(
+    parent,
+    scopeId,
+    {
+      organizationId,
+      personId: viewerId,
+      workspaceId: selection.workspaceId,
+      employeeInstanceId: selection.employeeInstanceId,
+    },
+    window,
+  );
   let activeThreadId = threadId;
 
   const registered = new Map([[nativeSessionId, { threadId, scopeId }]]);
@@ -115,6 +121,7 @@ export function installEmployeeProductOwner(ctx: Context) {
     employeeInstanceId: string,
     target?: string,
     reopen = false,
+    resumeEmployee = false,
   ) {
     signal!.throwIfAborted();
     beginNativeNavigation?.();
@@ -123,6 +130,7 @@ export function installEmployeeProductOwner(ctx: Context) {
         type: pageNavigate,
         scopeId,
         ...(reopen && { reopen }),
+        ...(resumeEmployee && { resumeEmployee }),
         selection: {
           workspaceId: selection.workspaceId,
           employeeInstanceId,
@@ -353,25 +361,15 @@ export function installEmployeeProductOwner(ctx: Context) {
     ['uiWorkspace', 'sessions', 'connection', 'sidebarRight'],
     (native) => {
       native.effect(() => {
-        // rc.2 exports the browser handle without augmenting Cordis Context.
-        // This effect is installed only while Cordis injects that service.
-        const { connection } = native as Context & {
-          connection: ConnectionHandle;
-        };
         let pending:
           | {
               scope: PageThreadScope;
-              oldGeneration: ReturnType<
-                typeof connection.generation.getSnapshot
-              >;
               opened: boolean;
             }
           | undefined;
         const update = () => {
           if (!pending || signal.aborted) return;
           const request = pending;
-          const generation = connection.generation.getSnapshot();
-          if (!generation || generation === pending.oldGeneration) return;
           const root = native.sessions.list
             .getSnapshot()
             .ids.find((id) => id === pending?.scope.nativeSessionId);
@@ -408,10 +406,13 @@ export function installEmployeeProductOwner(ctx: Context) {
           switchingScope = true;
           pending = {
             scope: next,
-            oldGeneration: connection.generation.getSnapshot(),
             opened: false,
           };
-          connection.reconnect();
+          update();
+        };
+        // rc.2 exports the browser handle without augmenting Cordis Context.
+        const { connection } = native as Context & {
+          connection: ConnectionHandle;
         };
         const onSkills = () => {
           if (!signal.aborted) connection.reconnect();
@@ -419,7 +420,6 @@ export function installEmployeeProductOwner(ctx: Context) {
         document.addEventListener(pageThreadScope, onScope);
         document.addEventListener(pageSkillsRefreshed, onSkills);
         const cleanup = [
-          connection.generation.subscribe(update),
           native.sessions.list.subscribe(update),
           native.sidebarRight.mounted.subscribe(update),
         ];
@@ -541,13 +541,13 @@ export function installEmployeeProductOwner(ctx: Context) {
             const tree = sidebar.getSnapshot()?.tree;
             if (!tree || !employeeChoice(tree.workspace, id)) return;
             if (id === selection.employeeInstanceId) {
-              navigate(id, activeThreadId);
+              navigate(id, activeThreadId, false, true);
               return;
             }
             const session = tree.sessions.find(
               (row) => sessionEmployeeKey(row) === id,
             );
-            navigate(id, session?.id, !session);
+            navigate(id, session?.id, !session, true);
           },
           onNewSession(id) {
             const tree = sidebar.getSnapshot()?.tree;
@@ -585,6 +585,19 @@ export function installEmployeeProductOwner(ctx: Context) {
           scopeId: ownerKey,
           headers: requestHeaders,
           lifetime: signal,
+          archiveActiveSession(id, stopActivity) {
+            if (id !== activeThreadId) return;
+            signal.throwIfAborted();
+            return (
+              parent as ActiveSessionArchiveHost
+            ).__ALLRICE_ARCHIVE_ACTIVE_SESSIONS__?.get(scopeId)?.(
+              window,
+              scopeId,
+              resourceScopeId,
+              id,
+              stopActivity,
+            );
+          },
           onSessionChanged(session) {
             const current = sidebar.getSnapshot();
             if (!current || signal.aborted || session.ownerId !== viewerId)

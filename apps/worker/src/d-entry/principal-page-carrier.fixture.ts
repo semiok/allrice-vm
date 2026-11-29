@@ -102,6 +102,7 @@ export async function fixture(
     { identity: typeof f.identity; owner: typeof f.owner }
   >();
   const threadRevocations = new Map<string, AbortController>();
+  const loginRevoked = new AbortController();
   const pageSelection = rootless
     ? {
         workspaceId: f.selection.workspaceId,
@@ -119,15 +120,20 @@ export async function fixture(
   const selectionIdentity = (value: unknown) => {
     const selection = DEntrySelectionInputSchema.parse(value);
     const threadId = selection.threadId;
-    const other = threadId && otherEmployees.get(threadId);
+    const other = threadId
+      ? otherEmployees.get(threadId)
+      : [...otherEmployees.values()].find(
+          (item) =>
+            item.identity.employeeInstanceId === selection.employeeInstanceId,
+        );
     if (
       other &&
       other.identity.employeeInstanceId === selection.employeeInstanceId
     )
-      return other.identity;
+      return { ...other.identity, threadId: threadId ?? null };
     return threadId && roots.has(threadId)
       ? { ...f.identity, threadId }
-      : rootless
+      : rootless || !threadId
         ? { ...f.identity, threadId: null }
         : f.identity;
   };
@@ -250,7 +256,7 @@ export async function fixture(
     const owner = {
       ...f.owner,
       endpoint,
-      bindingRef: f.owner.bindingRef + '-other',
+      bindingRef: f.owner.bindingRef + '-' + identity.employeeInstanceId,
       receipt: { ...f.owner.receipt, endpoints: [endpoint] },
       acquirePrincipal: (
         _context: unknown,
@@ -275,11 +281,13 @@ export async function fixture(
       }),
     } satisfies typeof f.owner;
     otherEmployees.set(identity.threadId, { identity, owner });
-    return { identity, bindingRef: owner.bindingRef };
+    const revoked = new AbortController();
+    threadRevocations.set(identity.threadId, revoked);
+    return { identity, bindingRef: owner.bindingRef, revoked };
   }
   const otherSession = { ...f.context, sessionId: randomUUID() };
   const authenticate = vi.fn(async (token: string) =>
-    token === sessionToken
+    token === sessionToken && !loginRevoked.signal.aborted
       ? f.context
       : token === otherToken
         ? otherSession
@@ -298,7 +306,7 @@ export async function fixture(
     roots.set(root.thread.id, root.rootNativeSessionId);
     registeredRoots.set(root.thread.id, root);
   };
-  const selectedRoot = async (_context: unknown, selection: unknown) => {
+  const selectedRoot = vi.fn(async (_context: unknown, selection: unknown) => {
     const root = await f.root();
     const identity = selectionIdentity(selection);
     return (
@@ -308,7 +316,7 @@ export async function fixture(
         rootNativeSessionId: roots.get(identity.threadId!)!,
       }
     );
-  };
+  });
   let pinned = !newRoot;
   const prepareEditorRoot = vi.fn(async () => {
     pinned = true;
@@ -348,30 +356,45 @@ export async function fixture(
     await args[4].verifyRoster(args[3]);
     return f.deps.watch();
   });
+  const confirmVerifiedEditor = vi.fn(
+    async () =>
+      ({
+        binding: f.binding,
+        proof: f.owner.revoked,
+      }) as { binding: typeof f.binding; proof: AbortSignal } | undefined,
+  );
   const pages = createDEntryPageRequests({
     ...f.deps,
     owners: {
       async resolve(_context, identity) {
-        const other =
-          identity.threadId && otherEmployees.get(identity.threadId);
+        const other = identity.threadId
+          ? otherEmployees.get(identity.threadId)
+          : [...otherEmployees.values()].find(
+              (item) =>
+                item.identity.employeeInstanceId ===
+                identity.employeeInstanceId,
+            );
         return other &&
           identity.employeeInstanceId === other.identity.employeeInstanceId
           ? other.owner
           : f.deps.owners.resolve();
       },
     },
-    ...(newRoot && { data: () => ({ ...f.data, prepareEditorRoot }) }),
+    data: () => ({
+      ...f.data,
+      confirmVerifiedEditor,
+      ...(newRoot && { prepareEditorRoot }),
+    }),
     authenticate,
     async watch(_context, selection) {
       const authority = await f.deps.watch();
       const { threadId } = DEntrySelectionInputSchema.parse(selection);
       const revoked = threadId && threadRevocations.get(threadId);
-      return revoked
-        ? {
-            ...authority,
-            revoked: AbortSignal.any([authority.revoked, revoked.signal]),
-          }
-        : authority;
+      const signals = [authority.revoked];
+      if (_context.sessionId === f.context.sessionId)
+        signals.push(loginRevoked.signal);
+      if (revoked) signals.push(revoked.signal);
+      return { ...authority, revoked: AbortSignal.any(signals) };
     },
     async identity(_context, selection) {
       return selectionIdentity(selection);
@@ -388,7 +411,17 @@ export async function fixture(
   const mux = createDEntryPageMux(
     {
       ...pages,
-      own(token, selection, active, stop, opened, revoked, previous) {
+      own(
+        token,
+        selection,
+        active,
+        stop,
+        opened,
+        revoked,
+        previous,
+        dispatch,
+        borrowable,
+      ) {
         return pages.own(
           token,
           selection,
@@ -400,6 +433,8 @@ export async function fixture(
           },
           revoked,
           previous,
+          dispatch,
+          borrowable,
         );
       },
     },
@@ -618,9 +653,11 @@ export async function fixture(
   return {
     ...f,
     proveSwitch,
+    confirmVerifiedEditor,
     prepareEditorRoot,
     registerRoot,
     rememberRoot,
+    selectedRoot,
     findRoot,
     watchTerminal,
     host,
@@ -631,6 +668,7 @@ export async function fixture(
     publish,
     registerThread,
     registerOtherEmployee,
+    loginRevoked,
     selectionIdentity,
     invokeThread,
     profileBorrows,
@@ -679,7 +717,10 @@ export function messages(peer: WebSocket) {
     }
   };
 }
-export async function open(f: Awaited<ReturnType<typeof fixture>>) {
+export async function open(
+  f: Awaited<ReturnType<typeof fixture>>,
+  reuseEmployee = false,
+) {
   const peer = f.connect();
   await once(peer, 'open');
   const receive = messages(peer);
@@ -687,7 +728,7 @@ export async function open(f: Awaited<ReturnType<typeof fixture>>) {
     type: 'open',
     streamId: 'life',
     endpoint: '$d-entry/page',
-    payload: { args: {} },
+    payload: { args: reuseEmployee ? { reuseEmployee: true } : {} },
   });
   const frame = await receive();
   expect(frame).toMatchObject({

@@ -14,9 +14,11 @@ export async function openFollowAuthority(
   let pending: Promise<void> | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let dirty = false;
+  let revision = 0;
 
   function scheduleCheck() {
     if (signal.aborted) return;
+    revision++;
     dirty = true;
     if (pending) return;
     if (timer) clearTimeout(timer);
@@ -65,6 +67,8 @@ export async function openFollowAuthority(
       signal,
       /** Synchronous steady state. Join a check only when observation is dirty. */
       pending: () => (pending ? settle() : undefined),
+      /** Remembers changes even after the corresponding check has settled. */
+      revision: () => revision,
       close,
     };
   } catch (error) {

@@ -37,6 +37,18 @@ export type PageNativeThreadRegistration = {
 
 export const pageSkillsRefreshed = 'allrice:d-entry:skills-refreshed';
 
+type ActiveSessionArchive = (
+  sender: Window,
+  scopeId: string,
+  resourceScopeId: string,
+  threadId: string,
+  stopActivity: boolean,
+) => Promise<Response>;
+
+export type ActiveSessionArchiveHost = Window & {
+  __ALLRICE_ARCHIVE_ACTIVE_SESSIONS__?: Map<string, ActiveSessionArchive>;
+};
+
 export function readPageMessage(
   event: MessageEvent,
   peer: Window | null | undefined,

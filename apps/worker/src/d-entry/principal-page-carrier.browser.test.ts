@@ -19,6 +19,7 @@ import { chromium, type Page } from 'playwright-core';
 import { expect, it, vi } from 'vitest';
 import {
   dEntryRegisteredThreadHeader,
+  dEntryWarmIdentityHeader,
   type DEntryPageOpenedSchema,
   DEntryProfileBootstrapSchema,
   DEntryProfileGraphSchema,
@@ -36,6 +37,8 @@ import {
 } from '../../../web/lib/d-entry/initial-document.js';
 import { publicProfileBundles } from '../../../web/lib/d-entry/public-profile-bundles.js';
 import { headlessPresentedHost } from '../../../web/lib/d-entry/presented-host.js';
+import { publicProfileModules } from '../../../web/lib/d-entry/public-profile-warmup.js';
+import { recordRefreshWaterfall } from './refresh-waterfall.fixture.js';
 import {
   fixture,
   buildProfileFixture,
@@ -162,6 +165,7 @@ it
     'stall',
     'switch',
     'skills-refresh',
+    'cross-retain',
     'baseline',
     'attached',
     'unattached',
@@ -179,7 +183,13 @@ it
       : []),
   ] as const)(
   'rc.2 workbench composer (%s)',
-  { timeout: process.env.ALLRICE_RUN_ASSET_BENCH ? 200_000 : 120_000 },
+  {
+    timeout:
+      process.env.ALLRICE_RUN_ASSET_BENCH ||
+      process.env.ALLRICE_RUN_HOT_REFRESH_WATERFALL
+        ? 240_000
+        : 120_000,
+  },
   async (scenario) => {
     const coldAssets = scenario === 'cold-assets';
     const bench = coldAssets && process.env.ALLRICE_RUN_ASSET_BENCH;
@@ -193,14 +203,21 @@ it
       sidebarCreate ||
       scenario === 'native-create-linux' ||
       (nativeCreate && !outerCreate && process.platform !== 'darwin');
+    const holdOldOpening = scenario === 'native-create' && !createAfterSwitch;
     const wallet = scenario.startsWith('wallet-');
     const skillsRefresh = scenario === 'skills-refresh';
+    const crossRetain = scenario === 'cross-retain';
+    const warmRefresh = scenario === 'refresh';
+    const refreshBenchmark =
+      warmRefresh && process.env.ALLRICE_RUN_HOT_REFRESH_WATERFALL === '1';
+    const initialWarmIdentity = warmRefresh || crossRetain;
+    const usePublicFiles = coldAssets || initialWarmIdentity;
     const realShell =
-      switching || nativeCreate || coldAssets || wallet || skillsRefresh;
+      switching || nativeCreate || usePublicFiles || wallet || skillsRefresh;
     const release = await buildProfileFixture();
     // The production pack and guest materialize the same code separately.
     // Let rc.2 compute each graph and serve exact bytes for Worker attestation.
-    const independentlyInstalled = coldAssets || scenario === 'refresh';
+    const independentlyInstalled = usePublicFiles;
     const live = independentlyInstalled ? await buildProfileFixture() : release;
     const sealed = await readFile(join(release.directory, 'artifact.json'));
     const manifest: {
@@ -332,7 +349,15 @@ it
         ? f.registerThread(otherThread)
         : undefined;
     const cross =
-      scenario === 'switch' ? await f.registerOtherEmployee() : undefined;
+      scenario === 'switch' || crossRetain
+        ? await f.registerOtherEmployee()
+        : undefined;
+    const employees = cross ? [cross] : [];
+    if (crossRetain)
+      employees.push(
+        await f.registerOtherEmployee(),
+        await f.registerOtherEmployee(),
+      );
     const fromComposition = createRequire(
       new URL(
         '../../../../packages/dsh-web-composition/package.json',
@@ -442,6 +467,7 @@ it
               import { EmployeeNativePage } from './app/chatflow/4.0/employee-native-page';
               createRoot(document.getElementById('root')).render(
                 <EmployeeNativePage prepare query={location.search.slice(1)}
+                  warmIdentity={JSON.parse(document.getElementById('warm-identity')?.textContent ?? 'null') ?? undefined}
                   startupAssetUrls={JSON.parse(document.getElementById('startup-assets')?.textContent ?? '[]')} />);`,
             loader: 'tsx',
             resolveDir: join(process.cwd(), 'apps/web'),
@@ -450,7 +476,7 @@ it
           write: false,
           outdir: '/fixture-dsh-switch',
           jsx: 'automatic',
-          minify: coldAssets,
+          minify: coldAssets || refreshBenchmark,
           loader: {
             '.woff': 'dataurl',
             '.woff2': 'dataurl',
@@ -557,6 +583,58 @@ it
       f.host.catalog.allocateSessionId = () =>
         summary(expectedNativeId ?? randomUUID()).sessionId;
     }
+    if (crossRetain) {
+      const root = f.host.catalog.items.find((row) => row.sessionId === 'root');
+      Object.assign(root!, { blank: false });
+      const events: Omit<SessionHistoryRecord['event'], 'seq' | 'time'>[] = [];
+      for (let turn = 1; turn <= 14; turn++) {
+        events.push(
+          { type: 'turn/start', data: { turn } },
+          {
+            type: 'user/message',
+            surfaceOp: 'append',
+            data: {
+              role: 'user',
+              id: randomUUID(),
+              source: { kind: 'user', rpcId: randomUUID() },
+              content: [
+                { type: 'text', text: '隔离回放的第' + turn + '个问题' },
+              ],
+            },
+          },
+          { type: 'step/start', data: { turn, step: 1 } },
+          {
+            type: 'assistant/message',
+            surfaceOp: 'append',
+            data: {
+              turn,
+              step: 1,
+              message: {
+                role: 'assistant',
+                id: randomUUID(),
+                source: {
+                  kind: 'model',
+                  provider: 'fixture',
+                  model: 'fixture',
+                },
+                content: [
+                  { type: 'text', text: '供滚动验收的第' + turn + '个回答' },
+                ],
+              },
+              usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+              stream: [],
+            },
+          },
+          { type: 'step/end', data: { turn, step: 1 } },
+          { type: 'turn/end', data: { turn, reason: { kind: 'completed' } } },
+        );
+      }
+      const records: SessionHistoryRecord[] = events.map((event, index) => ({
+        type: 'event',
+        event: { ...event, seq: index + 1, time: Date.now() },
+      }));
+      f.host.catalog.snapshotRecords = (id) => (id === 'root' ? records : []);
+    }
     const nativeIdsByThread = new Map<string, string>();
     let registered = false;
     const createReplies: unknown[] = [];
@@ -565,6 +643,7 @@ it
     const deliverCreatedResponse = deferred();
     let holdCreatedResponse = false;
     let switchProofRequests = 0;
+    let loseNextSwitchProofReply = false;
     if (nativeCreate) {
       const registerFixture = f.registerRoot.getMockImplementation()!;
       const nativeRoots = new Map<
@@ -623,6 +702,7 @@ it
     }
     const unary: string[] = [];
     const startupReplies = new Map<string, unknown>();
+    let nativeEventOpens = 0;
     const startupMethods = new Set([
       'session/list',
       'dynamicCordisRunner/inventory',
@@ -677,6 +757,9 @@ it
       )
       .join('');
     let coldPaths: string[] = [];
+    let startupUrls: string[] = [];
+    let managedPreloads = '';
+    let parentAssetWarms = 0;
     let stagedPaths: Set<string> | undefined;
     if (independentlyInstalled) {
       const root = await realpath(
@@ -707,6 +790,12 @@ it
           ),
         );
       publicIndex = publicProfileBundles.parse(index.bundles);
+      startupUrls = index.startup
+        .filter((path) => index.paths.includes(path))
+        .map((path) => publicRoot + path);
+      managedPreloads = publicProfileModules(startupUrls)
+        .map((url) => `<link rel="modulepreload" href="${url}">`)
+        .join('');
       if (coldAssets && bench !== 'baseline')
         coldPaths = index.startup.map((path) => publicRoot + path);
       stagedPaths = new Set(index.paths);
@@ -988,6 +1077,19 @@ it
           );
         }
         if (realShell) {
+          if (url.pathname === '/api/v1/auth/session') {
+            const token =
+              request.headers.cookie
+                ?.split('; ')
+                .find((part) => part.startsWith('allrice_session='))
+                ?.slice('allrice_session='.length) ?? '';
+            const current = await f.authenticate(token);
+            return await copy(
+              current
+                ? Response.json({ context: current })
+                : new Response(null, { status: 401 }),
+            );
+          }
           if (url.pathname === '/api/v1/d-entry/identity') {
             return await copy(
               Response.json({
@@ -998,8 +1100,23 @@ it
             );
           }
           if (url.pathname === '/api/v1/d-entry/native-prewarm') {
+            if (!coldAssets) {
+              const chunks: Buffer[] = [];
+              for await (const chunk of request)
+                chunks.push(Buffer.from(chunk));
+              const { selection } = JSON.parse(
+                Buffer.concat(chunks).toString(),
+              );
+              const headers = selection.threadId
+                ? {
+                    [dEntryWarmIdentityHeader]: JSON.stringify({
+                      identity: f.selectionIdentity(selection),
+                    }),
+                  }
+                : {};
+              return response.writeHead(204, headers).end();
+            }
             request.resume();
-            if (!coldAssets) return response.writeHead(204).end();
             prewarmAt = performance.now();
             return await copy(
               new Response(
@@ -1044,12 +1161,20 @@ it
           }
           if (url.pathname === '/chatflow/4.0') {
             return response
-              .writeHead(200, { 'content-type': 'text/html' })
+              .writeHead(200, {
+                'content-type': 'text/html',
+                'cache-control': 'private, no-store',
+              })
               .end(
                 '<!doctype html><link rel="stylesheet" href="/outer.css"><div id="root"></div>' +
-                  (coldAssets && bench !== 'progress'
+                  (initialWarmIdentity
+                    ? '<script id="warm-identity" type="application/json">' +
+                      JSON.stringify(f.identity) +
+                      '</script>'
+                    : '') +
+                  (initialWarmIdentity || (coldAssets && bench !== 'progress')
                     ? '<script id="startup-assets" type="application/json">' +
-                      JSON.stringify(coldPaths) +
+                      JSON.stringify(coldAssets ? coldPaths : startupUrls) +
                       '</script>'
                     : '') +
                   '<script src="/outer.js"></script>',
@@ -1060,12 +1185,20 @@ it
             const asset = realParent!.outputFiles.find(({ path }) =>
               path.endsWith(css ? '.css' : '.js'),
             );
+            const encoded = refreshBenchmark
+              ? gzipSync(asset!.text)
+              : undefined;
             return response
               .writeHead(200, {
                 'content-type': css ? 'text/css' : 'text/javascript',
                 'cache-control': 'public, max-age=31536000, immutable',
+                ...(encoded && {
+                  'content-encoding': 'gzip',
+                  'content-length': encoded.byteLength,
+                  vary: 'accept-encoding',
+                }),
               })
-              .end(asset!.text);
+              .end(encoded ?? asset!.text);
           }
         }
         if (url.pathname === '/api/v1/d-entry/profile/switch') {
@@ -1075,15 +1208,20 @@ it
               ?.split('; ')
               .find((part) => part.startsWith('allrice_session='))
               ?.slice('allrice_session='.length) ?? '';
-          return await copy(
-            await f.proveSwitch(
-              scopeId!,
-              url.searchParams.get('targetThreadId')!,
-              url.searchParams.get('requestId')!,
-              cookie,
-              Object.fromEntries(url.searchParams),
-            ),
+          const proof = await f.proveSwitch(
+            scopeId!,
+            url.searchParams.get('targetThreadId')!,
+            url.searchParams.get('requestId')!,
+            cookie,
+            Object.fromEntries(url.searchParams),
           );
+          if (loseNextSwitchProofReply) {
+            loseNextSwitchProofReply = false;
+            expect(proof.status).toBe(204);
+            response.destroy();
+            return;
+          }
+          return await copy(proof);
         }
         if (url.pathname === '/api/v1/d-entry/native-rpc') {
           firstRpc ??= performance.now();
@@ -1177,6 +1315,7 @@ it
           };
           traffic.push(timing);
           expect(request.headers.cookie).toBeUndefined();
+          if (warmRefresh) expect(request.headers.referer).toBeUndefined();
           if (coldAssets && readyAt === undefined)
             expect(request.headers.referer).toBeUndefined();
           const bytes = await release.read(
@@ -1201,8 +1340,17 @@ it
           else response.end(encoded);
           return;
         }
-        if (coldAssets && url.pathname.startsWith(publicRoot)) {
+        if (usePublicFiles && url.pathname.startsWith(publicRoot)) {
           const file = url.pathname.slice(publicRoot.length);
+          if (
+            initialWarmIdentity &&
+            startupUrls.includes(url.pathname) &&
+            request.headers['sec-fetch-dest'] === 'empty'
+          ) {
+            expect(request.headers.cookie).toBeUndefined();
+            expect(request.headers.referer).toBeUndefined();
+            parentAssetWarms++;
+          }
           if (
             !(stagedPaths ? stagedPaths.has(file) : staticFiles.has('/' + file))
           )
@@ -1311,7 +1459,7 @@ it
           viewerId: identity.personId,
           employees: [
             f.selection.employeeInstanceId,
-            ...(cross ? [cross.identity.employeeInstanceId] : []),
+            ...employees.map(({ identity }) => identity.employeeInstanceId),
           ].map((id) => ({
             id,
             employeeId: id,
@@ -1319,19 +1467,21 @@ it
             currentVersion: version,
             versions: [version],
           })),
-          sessions: (switching || createAfterSwitch || outerCreated
+          sessions: (switching ||
+          createAfterSwitch ||
+          outerCreated ||
+          crossRetain
             ? [
                 f.selection.threadId,
-                otherThread,
-                ...(cross ? [cross.identity.threadId!] : []),
+                ...(crossRetain ? [] : [otherThread]),
+                ...employees.map(({ identity }) => identity.threadId!),
               ]
             : [selection.threadId]
           ).map((id) => ({
             id,
             employeeInstanceId:
-              id === cross?.identity.threadId
-                ? cross.identity.employeeInstanceId
-                : f.selection.employeeInstanceId,
+              employees.find(({ identity }) => identity.threadId === id)
+                ?.identity.employeeInstanceId ?? f.selection.employeeInstanceId,
             ownerId: identity.personId,
             updatedAt: '2026-01-01T00:00:00.000Z',
             createdAt: '2026-01-01T00:00:00.000Z',
@@ -1354,12 +1504,14 @@ it
               bundles: publicIndex,
             });
         const bootJson = JSON.stringify(published).replaceAll('<', '\\u003c');
-        response.writeHead(200, { 'content-type': 'text/html' })
-          .end(`<!doctype html>
+        const lifecycle = `<script data-scope-id="${scopeId}" data-public-startup-bundles='${JSON.stringify(earlyUrls)}'>${initialDocumentLifecycle}</script>`;
+        const html = `<!doctype html>
           ${wallet ? '<script>' + walletInterference(true, scenario === 'wallet-storage', scenario === 'wallet-owned-error', scenario === 'wallet-write') + '</script>' : ''}
-          ${coldAssets ? nativeStyles : ''}
-          <link rel="stylesheet" data-allrice-document-asset="style" href="${coldAssets ? publicStyle : '/managed/employee-web-entry.css'}">
-          <script data-scope-id="${scopeId}" data-public-startup-bundles='${JSON.stringify(earlyUrls)}'>${initialDocumentLifecycle}</script>
+          ${refreshBenchmark ? lifecycle : ''}
+          ${usePublicFiles ? managedPreloads : ''}
+          ${usePublicFiles ? nativeStyles : ''}
+          <link rel="stylesheet" data-allrice-document-asset="style" href="${usePublicFiles ? publicStyle : '/managed/employee-web-entry.css'}">
+          ${refreshBenchmark ? '' : lifecycle}
           <div id="app" data-shared-mux="1" data-scope-id="${scopeId}" data-thread-id="${selection.threadId}"
             data-workspace-id="${identity.workspaceId}" data-employee-instance-id="${identity.employeeInstanceId}"
             data-organization-id="${identity.organizationId}" data-viewer-id="${identity.personId}"
@@ -1368,7 +1520,20 @@ it
             ${stall ? '' : `data-public-asset-root="${publicRoot}" data-public-bundles='${JSON.stringify(publicIndex)}'`}></div>
           <script id="allrice-employee-directory" type="application/json">${JSON.stringify(directory)}</script>
           <script id="allrice-employee-bootstrap" type="application/json">${bootJson}</script>
-          <script type="module" data-allrice-document-asset="entry" src="${coldAssets ? publicEntry : '/managed/employee-web-entry.js'}"></script>`);
+          <script type="module" data-allrice-document-asset="entry" src="${usePublicFiles ? publicEntry : '/managed/employee-web-entry.js'}"></script>`;
+        const encoded = refreshBenchmark ? gzipSync(html) : undefined;
+        response
+          .writeHead(200, {
+            'content-type': 'text/html',
+            'cache-control': 'private, no-store',
+            'referrer-policy': 'no-referrer',
+            ...(encoded && {
+              'content-encoding': 'gzip',
+              'content-length': encoded.byteLength,
+              vary: 'accept-encoding',
+            }),
+          })
+          .end(encoded ?? html);
       } catch {
         response.writeHead(500).end();
       }
@@ -1384,6 +1549,32 @@ it
       { name: 'allrice_session', value: sessionToken, url: f.origin },
     ]);
     const page = await context.newPage();
+    if (holdOldOpening) {
+      // Keep the parent on the original thread until the first native follow
+      // is in flight. Then browser Back can select the newly registered root.
+      await page.addInitScript((threadId) => {
+        if (window !== top) return;
+        window.addEventListener(
+          'message',
+          (event) => {
+            if (
+              event.origin !== location.origin ||
+              event.source !==
+                document.querySelector('iframe')?.contentWindow ||
+              event.data?.selection?.threadId !== threadId ||
+              ![
+                'allrice:d-entry:native-thread-selected',
+                'allrice:d-entry:navigate',
+              ].includes(event.data?.type)
+            )
+              return;
+            event.stopImmediatePropagation();
+            document.documentElement.dataset.fixtureHeldNativeSelection = 'yes';
+          },
+          true,
+        );
+      }, createdThread);
+    }
     if (sidebarCreate) {
       await page.addInitScript(() => {
         if (window !== top) return;
@@ -1492,8 +1683,15 @@ it
     }
     const streams = new Map<string, string>();
     let socketCount = 0;
+    const joinedScopes = new Set<string>();
+    const closedSockets = new Set<string>();
     let lastScopeId: string | undefined;
     const firstItems: string[] = [];
+    const followed = new Set<string>();
+    const followAddresses = new Map<
+      string,
+      { nativeId: string; scopeId: string }
+    >();
     const workspaceBaselines: unknown[] = [];
     const errors: string[] = [];
     page.on('pageerror', (error) => errors.push(error.message));
@@ -1507,19 +1705,57 @@ it
     });
     page.on('websocket', (socket) => {
       socketCount++;
+      let attachedScope: string | undefined;
+      let acknowledged = false;
+      let joined = false;
+      socket.on('close', () => {
+        if (!attachedScope) return;
+        closedSockets.add(attachedScope);
+        if (joined) joinedScopes.add(attachedScope);
+      });
       socket.on('framesent', ({ payload }) => {
         const frame = JSON.parse(payload.toString());
         if (frame.type === 'open') streams.set(frame.streamId, frame.endpoint);
+        if (frame.type === 'open' && frame.endpoint === '$events')
+          nativeEventOpens++;
+        if (frame.type === 'open' && frame.endpoint === 'session/follow') {
+          const address = frame.payload.args.request.address;
+          followAddresses.set(frame.streamId, {
+            nativeId: address.sessionId ?? address.childSessionId,
+            scopeId: frame.pageScopeId,
+          });
+        }
       });
       socket.on('framereceived', ({ payload }) => {
         const frame = JSON.parse(payload.toString());
         if (frame.type === 'item' && frame.value.type === 'opened')
-          lastScopeId = frame.value.scopeReference.scopeId;
+          lastScopeId = attachedScope = frame.value.scopeReference.scopeId;
+        if (frame.type === 'item' && frame.value.type === 'switched') {
+          lastScopeId = frame.value.scopeId;
+          for (const address of followAddresses.values()) {
+            if (address.nativeId === frame.value.nativeSessionId)
+              address.scopeId = frame.value.scopeId;
+          }
+        }
+        if (streams.get(frame.streamId) === '$d-entry/page') {
+          if (frame.type === 'item' && frame.value.type === 'closed')
+            acknowledged = frame.value.scopeId === attachedScope;
+          if (frame.type === 'end' && acknowledged) joined = true;
+        }
         if (
           frame.type === 'item' &&
           ['baseline', 'snapshot'].includes(frame.value.type)
         )
           firstItems.push(`${streams.get(frame.streamId)}:${frame.value.type}`);
+        const followedSession = followAddresses.get(frame.streamId);
+        if (
+          frame.type === 'item' &&
+          frame.value.type === 'snapshot' &&
+          followedSession
+        )
+          followed.add(
+            followedSession.nativeId + '/' + followedSession.scopeId,
+          );
         if (
           frame.type === 'item' &&
           frame.value.type === 'baseline' &&
@@ -1553,7 +1789,17 @@ it
     started = performance.now();
     await page.goto(
       realShell
-        ? f.origin + '/chatflow/4.0?' + new URLSearchParams(f.selection)
+        ? f.origin +
+            '/chatflow/4.0?' +
+            new URLSearchParams(
+              scenario === 'switch'
+                ? {
+                    threadId: f.selection.threadId,
+                    workspaceId: f.selection.workspaceId,
+                    employeeInstanceId: f.selection.employeeInstanceId,
+                  }
+                : f.selection,
+            )
         : f.origin,
       coldAssets ? { waitUntil: 'commit' } : undefined,
     );
@@ -1570,7 +1816,9 @@ it
       await context.close();
       return;
     }
-    const workbench = page.frameLocator('iframe');
+    const workbench = page.frameLocator(
+      crossRetain || scenario === 'switch' ? 'iframe:visible' : 'iframe',
+    );
     const editor = workbench.locator(
       '[role="textbox"][data-composer-input][contenteditable="true"]',
     );
@@ -1991,6 +2239,265 @@ it
       await context.close();
       return;
     }
+    if (crossRetain) {
+      const [second, third, fourth] = employees;
+      const a = f.selection.employeeInstanceId;
+      const b = second!.identity.employeeInstanceId;
+      const c = third!.identity.employeeInstanceId;
+      const d = fourth!.identity.employeeInstanceId;
+      const app = workbench.locator('#app');
+      expect(parentAssetWarms).toBeGreaterThan(0);
+      const borrow = (
+        scopeId: string,
+        identity: typeof f.identity,
+        token = sessionToken,
+      ) =>
+        f.invoke(scopeId, token, {
+          selection: {
+            workspaceId: identity.workspaceId,
+            employeeInstanceId: identity.employeeInstanceId,
+            threadId: identity.threadId,
+          },
+        });
+      const scope = async () => (await app.getAttribute('data-scope-id'))!;
+      const firstScope = await scope();
+      const scroll = workbench.locator('[data-conversation-scroll]');
+      await workbench.getByText('供滚动验收的第14个回答').waitFor();
+      const readingTop = await scroll.evaluate((node) => {
+        // Cap the synthetic host viewport. The native replay supplies the overflow.
+        Object.assign(node.style, {
+          maxHeight: '400px',
+          overflowY: 'auto',
+          scrollBehavior: 'auto',
+        });
+        node.scrollTop = 173;
+        return node.scrollTop;
+      });
+      expect(readingTop).toBe(173);
+      await app.evaluate((node) => {
+        node.dataset.testOriginalDocument = 'first';
+      });
+      await page.evaluate(() => {
+        const update = () => {
+          const root = document.documentElement;
+          root.dataset.testPeakFrames = String(
+            Math.max(
+              Number(root.dataset.testPeakFrames ?? 0),
+              document.querySelectorAll('iframe').length,
+            ),
+          );
+        };
+        new MutationObserver(update).observe(document.body, {
+          childList: true,
+          subtree: true,
+        });
+        update();
+      });
+      const choose = async (employeeInstanceId: string) => {
+        const row = workbench.locator(
+          '[data-row-key="workspace:' + employeeInstanceId + '"]',
+        );
+        await row.evaluate((node) => {
+          node.addEventListener(
+            'click',
+            () => parent.performance.mark('cross-employee-click'),
+            { capture: true, once: true },
+          );
+        });
+        await row.click();
+      };
+      const open = async (employeeInstanceId: string) => {
+        await choose(employeeInstanceId);
+        await page.waitForURL(
+          (url) =>
+            url.searchParams.get('employeeInstanceId') === employeeInstanceId,
+          { timeout: 8_000 },
+        );
+        await workbench
+          .locator(
+            '#app[data-employee-instance-id="' + employeeInstanceId + '"]',
+          )
+          .waitFor({ timeout: 8_000 });
+        expect(await editor.isEditable()).toBe(true);
+        return page.evaluate(
+          () =>
+            new Promise<number>((resolve) =>
+              requestAnimationFrame(() => {
+                const start = performance
+                  .getEntriesByName('cross-employee-click')
+                  .at(-1)!.startTime;
+                performance.clearMarks('cross-employee-click');
+                resolve(Math.round(performance.now() - start));
+              }),
+            ),
+        );
+      };
+      const bDocument = (url: URL) =>
+        url.pathname === '/chatflow/4.0/document' &&
+        url.searchParams.get('employeeInstanceId') === b;
+      const reachDocument = deferred<string>();
+      const resumeDocument = deferred<void>();
+      await page.route(
+        bDocument,
+        async (route) => {
+          reachDocument.resolve(
+            new URL(route.request().url()).searchParams.get('scopeId')!,
+          );
+          await resumeDocument.promise;
+          await route.abort().catch(() => {});
+        },
+        { times: 1 },
+      );
+      await choose(b);
+      const cancelledScope = await reachDocument.promise;
+      const pending = workbench.locator('[data-employee-transition]');
+      await pending.getByText('正在打开工作台', { exact: true }).waitFor();
+      expect(await workbench.locator('#chat-sidebar').isVisible()).toBe(true);
+      const header = await workbench
+        .locator('header:has(> [data-conversation-header-leading])')
+        .boundingBox();
+      const transition = await pending.boundingBox();
+      expect(header?.height).toBeGreaterThan(0);
+      expect(transition?.y).toBeGreaterThanOrEqual(
+        header!.y + header!.height - 0.5,
+      );
+      try {
+        await choose(a);
+        await pending.waitFor({ state: 'detached' });
+        await expect.poll(() => page.locator('iframe').count()).toBe(1);
+        await expect.poll(() => joinedScopes.has(cancelledScope)).toBe(true);
+      } finally {
+        resumeDocument.resolve();
+      }
+      expect((await borrow(cancelledScope, second!.identity)).status).toBe(404);
+      expect(await scope()).toBe(firstScope);
+
+      await open(b);
+      await editor.fill('第二位员工的独立草稿');
+      const secondScope = await scope();
+      expect(secondScope).not.toBe(firstScope);
+      const network = { documentLoads, socketCount };
+      const first = page
+        .frames()
+        .find((frame) => frame.url().includes(firstScope))!;
+      await first.locator('#app').evaluate(
+        (node, selection) => {
+          document.querySelector<HTMLElement>('[data-composer-input]')?.focus();
+          parent.postMessage(
+            {
+              type: 'allrice:d-entry:navigate',
+              scopeId: node.dataset.scopeId,
+              selection,
+            },
+            location.origin,
+          );
+        },
+        {
+          workspaceId: fourth!.identity.workspaceId,
+          employeeInstanceId: d,
+          threadId: fourth!.identity.threadId,
+        },
+      );
+      const activeAfterBackground = await page.evaluate(
+        () =>
+          new Promise<string>((resolve) =>
+            requestAnimationFrame(() => {
+              const frame = document.activeElement as HTMLIFrameElement | null;
+              resolve(
+                frame?.contentDocument?.querySelector<HTMLElement>('#app')
+                  ?.dataset.employeeInstanceId ?? '',
+              );
+            }),
+          ),
+      );
+      expect(activeAfterBackground).toBe(b);
+      expect(new URL(page.url()).searchParams.get('employeeInstanceId')).toBe(
+        b,
+      );
+
+      const samples = [];
+      for (let attempt = 0; attempt < 3; attempt++) {
+        samples.push({ employee: 'A', elapsedMs: await open(a) });
+        expect(await app.getAttribute('data-test-original-document')).toBe(
+          'first',
+        );
+        expect(await scope()).toBe(firstScope);
+        expect(await editor.innerText()).toBe('未发送的原生草稿');
+        expect(await scroll.evaluate((node) => node.scrollTop)).toBe(
+          readingTop,
+        );
+        expect(
+          await editor.evaluate((node) => node === document.activeElement),
+        ).toBe(true);
+        samples.push({ employee: 'B', elapsedMs: await open(b) });
+        expect(await scope()).toBe(secondScope);
+        expect(await editor.innerText()).toBe('第二位员工的独立草稿');
+      }
+      expect(await pending.count()).toBe(0);
+      expect({ documentLoads, socketCount }).toEqual(network);
+      expect(closedSockets.has(firstScope)).toBe(false);
+      expect(closedSockets.has(secondScope)).toBe(false);
+      console.info(
+        'CROSS_EMPLOYEE_NATIVE_RETURN ' +
+          JSON.stringify({
+            browser: browser.version(),
+            samples,
+            documentLoads,
+            socketCount,
+          }),
+      );
+
+      await open(c);
+      const thirdScope = await scope();
+      await open(a);
+      await open(d);
+      const fourthScope = await scope();
+      expect(
+        page.frames().some((frame) => frame.url().includes(secondScope)),
+      ).toBe(false);
+      expect((await borrow(secondScope, second!.identity)).status).toBe(404);
+      expect(f.pageSignals.get(secondScope)?.aborted).toBe(true);
+      await expect.poll(() => joinedScopes.has(secondScope)).toBe(true);
+      expect(
+        await page.locator('html').getAttribute('data-test-peak-frames'),
+      ).toBe('3');
+
+      third!.revoked.abort();
+      await expect
+        .poll(() =>
+          page.frames().some((frame) => frame.url().includes(thirdScope)),
+        )
+        .toBe(false);
+      expect((await borrow(thirdScope, third!.identity)).status).toBe(404);
+      expect(await scope()).toBe(fourthScope);
+      expect(await editor.isEditable()).toBe(true);
+
+      await context.addCookies([
+        { name: 'allrice_session', value: otherToken, url: f.origin },
+      ]);
+      f.loginRevoked.abort();
+      await page.waitForURL(
+        (url) => url.pathname === '/chatflow/4.0' && !url.search,
+      );
+      await expect.poll(() => page.locator('iframe').count()).toBe(0);
+      expect(f.pageSignals.get(firstScope)?.aborted).toBe(true);
+      expect(f.pageSignals.get(fourthScope)?.aborted).toBe(true);
+      await expect
+        .poll(
+          () => closedSockets.has(firstScope) && closedSockets.has(fourthScope),
+        )
+        .toBe(true);
+      expect((await borrow(firstScope, f.identity)).status).toBe(401);
+      expect((await borrow(fourthScope, fourth!.identity)).status).toBe(401);
+      expect((await borrow(firstScope, f.identity, otherToken)).status).toBe(
+        404,
+      );
+      expect(
+        (await borrow(fourthScope, fourth!.identity, otherToken)).status,
+      ).toBe(404);
+      await context.close();
+      return;
+    }
     const dock = (nativeId: string) =>
       workbench.locator(
         '[data-sidebar-right-session="' +
@@ -2095,7 +2602,27 @@ it
       const mark = randomUUID();
       await workbench.locator('#app').evaluate((node, value) => {
         node.dataset.fixtureDocument = value;
+        const flashes = /重新连接中|连接成功|Reconnecting/u;
+        const observe = new MutationObserver((mutations) => {
+          if (
+            mutations.some(
+              ({ target, addedNodes }) =>
+                (target.nodeType === Node.TEXT_NODE &&
+                  flashes.test(target.textContent ?? '')) ||
+                Array.from(addedNodes).some((added) =>
+                  flashes.test(added.textContent ?? ''),
+                ),
+            )
+          )
+            node.dataset.fixtureConnectionFlash = 'yes';
+        });
+        observe.observe(document.body, {
+          childList: true,
+          characterData: true,
+          subtree: true,
+        });
       }, mark);
+      const initialNativeEvents = nativeEventOpens;
       const cdp = await context.newCDPSession(page);
       await cdp.send('Network.enable');
       await cdp.send('Network.emulateNetworkConditions', {
@@ -2154,6 +2681,18 @@ it
         if (scenario === 'switch' && attempt === 0) {
           await checkR3SelectedRoot(nativeId, target!);
           await editor.fill('另一条会话的原生草稿');
+          // The first history entry intentionally put threadId first.
+          await page.goBack({ waitUntil: 'commit' });
+          await expect.poll(() => editor.innerText()).toBe('未发送的原生草稿');
+          expect(new URL(page.url()).searchParams.keys().next().value).toBe(
+            'threadId',
+          );
+          await page.goForward({ waitUntil: 'commit' });
+          await expect
+            .poll(() => editor.innerText())
+            .toBe('另一条会话的原生草稿');
+          expect(documentLoads).toBe(1);
+          expect(socketCount).toBe(1);
         }
       }
       expect(await editor.innerText()).toBe('未发送的原生草稿');
@@ -2162,6 +2701,7 @@ it
         expect(documentLoads).toBe(7);
         expect(socketCount).toBe(7);
       } else {
+        loseNextSwitchProofReply = true;
         await workbench
           .locator('[data-row-key="session:' + otherThread + '"]')
           .press('Enter');
@@ -2169,6 +2709,14 @@ it
           (url) => url.searchParams.get('threadId') === otherThread,
         );
         expect(await editor.innerText()).toBe('另一条会话的原生草稿');
+        await page.goBack({ waitUntil: 'commit' });
+        await expect.poll(() => editor.innerText()).toBe('未发送的原生草稿');
+        await page.goForward({ waitUntil: 'commit' });
+        await expect
+          .poll(() => editor.innerText())
+          .toBe('另一条会话的原生草稿');
+        expect(documentLoads).toBe(1);
+        expect(socketCount).toBe(1);
       }
       console.info(
         'NATIVE_THREAD_SWITCH_BENCHMARK ' +
@@ -2178,14 +2726,28 @@ it
             samples,
             documentLoads,
             socketCount,
+            nativeEventOpens: nativeEventOpens - initialNativeEvents,
+            flashed: await workbench
+              .locator('#app')
+              .getAttribute('data-fixture-connection-flash'),
           }),
       );
+      if (scenario === 'switch') {
+        expect(initialNativeEvents).toBeGreaterThan(0);
+        expect(nativeEventOpens).toBe(initialNativeEvents);
+        expect(
+          await workbench
+            .locator('#app')
+            .getAttribute('data-fixture-connection-flash'),
+        ).toBeNull();
+      }
       if (cross) {
         const before = { documentLoads, socketCount };
-        const original = [...f.pageSignals].find(
-          ([, signal]) => !signal.aborted,
-        )?.[0];
-        expect(original).toBeDefined();
+        // The carrier's initial scope is distinct from the resource scope
+        // selected by the most recent acknowledged in-document handoff.
+        const original = lastScopeId!;
+        expect(original).toBeTruthy();
+        expect((await f.invokeThread(original, otherThread)).status).toBe(200);
         const next = {
           workspaceId: cross.identity.workspaceId,
           employeeInstanceId: cross.identity.employeeInstanceId,
@@ -2218,10 +2780,79 @@ it
         expect(await editor.innerText()).not.toContain('未发送的原生草稿');
         expect(documentLoads).toBe(before.documentLoads + 1);
         expect(socketCount).toBe(before.socketCount + 1);
-        expect((await f.invokeThread(original!, otherThread)).status).toBe(404);
-        console.info(
-          'NATIVE_CROSS_EMPLOYEE newDocument=1 newSocket=1 oldScope=404',
+        expect((await f.invokeThread(original, otherThread)).status).toBe(200);
+        await workbench
+          .locator(
+            '[data-row-key="workspace:' + f.selection.employeeInstanceId + '"]',
+          )
+          .click();
+        await page.waitForURL(
+          (url) =>
+            url.searchParams.get('employeeInstanceId') ===
+              f.selection.employeeInstanceId &&
+            url.searchParams.get('threadId') === otherThread,
+          { waitUntil: 'commit' },
         );
+        expect(
+          await workbench.locator('#app').getAttribute('data-fixture-document'),
+        ).toBe(mark);
+        expect(await editor.innerText()).toBe('另一条会话的原生草稿');
+        expect((await f.invokeThread(original, otherThread)).status).toBe(200);
+        expect(documentLoads).toBe(before.documentLoads + 1);
+        expect(socketCount).toBe(before.socketCount + 1);
+        const restoreThread = f.selection.threadId;
+        const restoreRelease = deferred<void>();
+        const oldAddress = new URL(page.url());
+        oldAddress.searchParams.set('threadId', restoreThread);
+        const currentAddress = page.url();
+        await page.evaluate(
+          ({ previous, current }) => {
+            history.replaceState(history.state, '', previous);
+            history.pushState(history.state, '', current);
+          },
+          { previous: oldAddress.href, current: currentAddress },
+        );
+        let restoreRequested = false;
+        await page.route(
+          (url) =>
+            url.pathname === '/api/v1/d-entry/profile/switch' &&
+            url.searchParams.get('targetThreadId') === restoreThread,
+          async (route) => {
+            restoreRequested = true;
+            await restoreRelease.promise;
+            await route.continue();
+          },
+          { times: 1 },
+        );
+        const selectEmployee = async (employeeInstanceId: string) => {
+          await workbench
+            .locator('[data-row-key="workspace:' + employeeInstanceId + '"]')
+            .click();
+          await page.waitForURL(
+            (url) =>
+              url.searchParams.get('employeeInstanceId') === employeeInstanceId,
+            { waitUntil: 'commit' },
+          );
+        };
+        try {
+          await page.goBack({ waitUntil: 'commit' });
+          await expect.poll(() => restoreRequested).toBe(true);
+          await selectEmployee(next.employeeInstanceId);
+          await selectEmployee(f.selection.employeeInstanceId);
+          expect(await editor.innerText()).toBe('另一条会话的原生草稿');
+        } finally {
+          restoreRelease.resolve();
+        }
+        await expect.poll(() => editor.innerText()).toBe('未发送的原生草稿');
+        await page.waitForURL(
+          (url) => url.searchParams.get('threadId') === restoreThread,
+          { waitUntil: 'commit', timeout: 5_000 },
+        );
+        expect(
+          await workbench.locator('#app').getAttribute('data-fixture-document'),
+        ).toBe(mark);
+        expect(documentLoads).toBe(before.documentLoads + 1);
+        expect(socketCount).toBe(before.socketCount + 1);
         await page.goto(
           f.origin + '/chatflow/4.0?' + new URLSearchParams(f.selection),
         );
@@ -2399,6 +3030,24 @@ it
       expectedNativeId = createdNativeId;
     }
     if (nativeCreate) {
+      let oldOpeningStarted = false;
+      let oldOpeningReleased = false;
+      if (holdOldOpening) {
+        f.host.catalog.beforeFollow = async ({ address }, signal) => {
+          if (
+            oldOpeningStarted ||
+            address.kind !== 'session' ||
+            address.sessionId !== createdNativeId
+          )
+            return;
+          oldOpeningStarted = true;
+          if (!signal.aborted)
+            await new Promise<void>((resolve) => {
+              signal.addEventListener('abort', () => resolve(), { once: true });
+            });
+          oldOpeningReleased = true;
+        };
+      }
       const mark = randomUUID();
       const frame = page.locator('iframe');
       const initialSockets = socketCount;
@@ -2495,6 +3144,26 @@ it
         await expect
           .poll(() => unary.includes('session/create'), { timeout: 15_000 })
           .toBe(true);
+        if (holdOldOpening) {
+          await expect.poll(() => oldOpeningStarted).toBe(true);
+          await page
+            .locator('html[data-fixture-held-native-selection="yes"]')
+            .waitFor({ state: 'attached', timeout: 5_000 });
+          expect(oldOpeningReleased).toBe(false);
+          expect(new URL(page.url()).searchParams.get('threadId')).toBe(
+            f.selection.threadId,
+          );
+          const originalScope = lastScopeId;
+          await page.evaluate((threadId) => {
+            const original = location.href;
+            const target = new URL(original);
+            target.searchParams.set('threadId', threadId);
+            history.replaceState(history.state, '', target);
+            history.pushState(history.state, '', original);
+            history.back();
+          }, createdThread);
+          await expect.poll(() => lastScopeId).not.toBe(originalScope);
+        }
         await page.waitForURL(
           (url) => url.searchParams.get('threadId') === createdThread,
           { timeout: 20_000 },
@@ -2547,6 +3216,10 @@ it
           { timeout: 10_000 },
         )
         .toBe(createdNativeId);
+      await expect
+        .poll(() => followed.has(createdNativeId + '/' + lastScopeId))
+        .toBe(true);
+      if (holdOldOpening) expect(oldOpeningReleased).toBe(true);
       const draft = '原生新会话草稿';
       await editor.fill(draft, { timeout: 15_000 });
       const draftPrefix =
@@ -2826,19 +3499,28 @@ it
         late.resolve();
       }
     }
-    await page.evaluate(async () => {
-      const finish: unknown = Reflect.get(window, 'finishCarrier');
-      if (typeof finish !== 'function')
-        throw Error('Fixture carrier unavailable');
-      await finish();
-    });
+    if (!warmRefresh)
+      await page.evaluate(async () => {
+        const finish: unknown = Reflect.get(window, 'finishCarrier');
+        if (typeof finish !== 'function')
+          throw Error('Fixture carrier unavailable');
+        await finish();
+      });
 
     const downloaded = () =>
       traffic.filter(({ kind }) => kind.startsWith('public-'));
     expect(downloaded()).toHaveLength(2);
     expect(scopedBundleReads).toBe(0);
+    const refreshCdp = await context.newCDPSession(page);
+    await refreshCdp.send('Network.enable');
+    await refreshCdp.send('Network.emulateNetworkConditions', {
+      offline: false,
+      latency: 400,
+      downloadThroughput: 1_250_000,
+      uploadThroughput: 1_250_000,
+    });
     const refreshedAt = performance.now();
-    await page.reload();
+    await page.reload({ waitUntil: 'commit' });
     await editor.fill('刷新后的原生编辑器', { timeout: 15_000 });
     const cached = await workbench.locator('#app').evaluate(
       (_, url) =>
@@ -2866,10 +3548,41 @@ it
     expect(scopedBundleReads).toBe(0);
     expect(browserBootstrapReads).toBe(0);
     expect(socketCount).toBe(2);
+    const timings = () => ({
+      navigation: performance.getEntriesByType('navigation').map((entry) => {
+        const timing = entry as PerformanceNavigationTiming;
+        return [timing.responseStart, timing.responseEnd];
+      }),
+      reads: performance.getEntriesByType('resource').map((entry) => {
+        const timing = entry as PerformanceResourceTiming;
+        const url = new URL(timing.name);
+        return [
+          url.pathname,
+          Math.round(timing.startTime),
+          Math.round(timing.responseStart),
+          Math.round(timing.responseEnd),
+          timing.transferSize,
+        ];
+      }),
+    });
+    console.info(
+      'SEALED_PROFILE_REFRESH_WATERFALL ' +
+        JSON.stringify({
+          shell: await page.evaluate(timings),
+          workbench: await workbench.locator('#app').evaluate(timings),
+        }),
+    );
+    if (warmRefresh) {
+      expect(parentAssetWarms).toBeGreaterThan(0);
+      expect(
+        (await page.evaluate(timings)).reads.map(([path]) => path),
+      ).not.toContain('/api/v1/d-entry/native-prewarm');
+    }
     console.info(
       'SEALED_PROFILE_REFRESH ' +
         JSON.stringify({
           browser: browser.version(),
+          networkLatencyMs: 400,
           sealedBundleRequests: downloaded().length - 2,
           scopedBundleRequests: scopedBundleReads,
           applicationTransferBytes: cached[0]!.transferSize,
@@ -2880,12 +3593,90 @@ it
           editableMs: Math.round(performance.now() - refreshedAt),
         }),
     );
-    await page.evaluate(async () => {
-      const finish: unknown = Reflect.get(window, 'finishCarrier');
-      if (typeof finish !== 'function')
-        throw Error('Fixture carrier unavailable');
-      await finish();
-    });
+    if (warmRefresh) {
+      const proofAttempts = f.confirmVerifiedEditor.mock.calls.length;
+      f.confirmVerifiedEditor.mockResolvedValueOnce(undefined);
+      await page.reload({ waitUntil: 'commit' });
+      await editor.fill('热校验拒绝后由原预热入口打开', { timeout: 15_000 });
+      expect(f.confirmVerifiedEditor).toHaveBeenCalledTimes(proofAttempts + 1);
+      expect(
+        (await page.evaluate(timings)).reads.filter(
+          ([path]) => path === '/api/v1/d-entry/native-prewarm',
+        ),
+      ).toHaveLength(1);
+      if (refreshBenchmark) {
+        await refreshCdp.detach();
+        for (let sample = 1; sample <= 3; sample++) {
+          for (const cache of ['cold', 'warm'] as const) {
+            const cdp = await context.newCDPSession(page);
+            await cdp.send('Network.enable');
+            await cdp.send('Network.emulateNetworkConditions', {
+              offline: false,
+              latency: 400,
+              downloadThroughput: 1_250_000,
+              uploadThroughput: 1_250_000,
+            });
+            if (cache === 'cold') await cdp.send('Network.clearBrowserCache');
+            await recordRefreshWaterfall(page, editor, cdp, sample, cache);
+          }
+        }
+      }
+      const releaseOpen = deferred();
+      let openingPrincipal = false;
+      const acquire = vi.mocked(f.owner.acquirePrincipal);
+      const openPrincipal = acquire.getMockImplementation()!;
+      acquire.mockImplementationOnce((...args) => {
+        const activity = openPrincipal(...args);
+        return {
+          ...activity,
+          async run(signal) {
+            openingPrincipal = true;
+            await releaseOpen.promise;
+            return activity.run(signal);
+          },
+        };
+      });
+      await page.addInitScript((asset) => {
+        if (window !== parent) return;
+        const original = window.fetch.bind(window);
+        window.fetch = (input, options) => {
+          const signal = options?.signal;
+          if (input !== asset || !signal || options?.credentials !== 'omit')
+            return original(input, options);
+          document.documentElement.dataset.warmAsset = 'pending';
+          return new Promise<Response>((_, reject) => {
+            signal.addEventListener(
+              'abort',
+              () => {
+                document.documentElement.dataset.warmAsset = 'aborted';
+                reject(signal.reason);
+              },
+              { once: true },
+            );
+          });
+        };
+      }, applicationPath);
+      try {
+        await page.reload({ waitUntil: 'commit' });
+        await page.locator('html[data-warm-asset="pending"]').waitFor();
+        await expect.poll(() => openingPrincipal).toBe(true);
+        await page
+          .getByRole('button', { name: '取消等待', exact: true })
+          .click();
+        await page.locator('html[data-warm-asset="aborted"]').waitFor({
+          timeout: 5_000,
+        });
+      } finally {
+        releaseOpen.resolve();
+      }
+    }
+    if (!warmRefresh)
+      await page.evaluate(async () => {
+        const finish: unknown = Reflect.get(window, 'finishCarrier');
+        if (typeof finish !== 'function')
+          throw Error('Fixture carrier unavailable');
+        await finish();
+      });
 
     await context.close();
   },
@@ -2965,7 +3756,12 @@ it.skipIf(!browserExecutable)(
         .invoke(receipt.opened.scopeReference.scopeId)
         .then((value) => value.status),
     ).toBe(404);
-    expect(f.owner.acquirePrincipal).toHaveBeenCalledTimes(1);
+    expect(f.owner.acquirePrincipal).toHaveBeenCalledTimes(2);
+    expect(
+      vi
+        .mocked(f.owner.acquirePrincipal)
+        .mock.calls.map(([, issue]) => issue.identity.threadId),
+    ).toEqual(expect.arrayContaining([null, f.selection.threadId]));
     await context.close();
   },
 );

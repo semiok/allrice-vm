@@ -1,5 +1,9 @@
 // Isolated parent seam; all data and writes still use real HTTP routes.
+import '../app/dsh-upstream/design-platform.css';
+import '../app/dsh-upstream/base.css';
+import '@allrice/ui/tokens.css';
 import '../app/styles/base.css';
+import '@allrice/ui/styles.css';
 import { createRoot } from 'react-dom/client';
 import { useEffect, useState, type ComponentProps } from 'react';
 import type {

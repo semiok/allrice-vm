@@ -1,10 +1,22 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import {
+  mkdir,
+  mkdtemp,
+  open as openFile,
+  readFile,
+  rm,
+  writeFile,
+} from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import type { ReferenceRevision, RequestContext } from '@allrice/contracts';
+import {
+  REFERENCE_UPLOAD_MAX_BYTES,
+  type ReferenceRevision,
+  type RequestContext,
+} from '@allrice/contracts';
 import type {
   Browser,
   Page,
@@ -767,6 +779,192 @@ suite(
         }
       },
       60000,
+    );
+
+    it.each([
+      { method: 'picker', width: 1440 },
+      { method: 'drop', width: 390 },
+    ] as const)(
+      'enforces the upload limit for $method at $width px without sending an oversized upload',
+      async ({ method, width }) => {
+        const page = await pageFor({ kind: 'upload' }, a, width);
+        const temp = await mkdtemp(
+          resolve(tmpdir(), 'reference-upload-limit-'),
+        );
+        const requests: string[] = [];
+        page.on('request', (request) => {
+          if (
+            request.method() === 'POST' &&
+            new URL(request.url()).pathname ===
+              '/api/v1/references/publications'
+          ) {
+            requests.push(request.url());
+          }
+        });
+        const dialog = page.getByRole('dialog');
+        const picker = dialog.getByRole('button', {
+          name: '选择文件',
+          exact: true,
+        });
+        const publish = dialog.getByRole('button', {
+          name: '发布',
+          exact: true,
+        });
+        const hint = dialog.getByText('单个文件不超过 50 MB', { exact: true });
+        const input = dialog.getByLabel('选择文件', { exact: true });
+        const selected = dialog.getByText('已选：', { exact: false });
+
+        async function choose(name: string, size: number) {
+          if (method === 'picker') {
+            const path = resolve(temp, name);
+            const file = await openFile(path, 'w');
+            try {
+              await file.truncate(size);
+            } finally {
+              await file.close();
+            }
+            const chooser = page.waitForEvent('filechooser');
+            await picker.click();
+            await (await chooser).setFiles(path);
+          } else {
+            const transfer = await page.evaluateHandle(
+              ({ name, size }) => {
+                const data = new DataTransfer();
+                data.items.add(new File([new Uint8Array(size)], name));
+                return data;
+              },
+              { name, size },
+            );
+            try {
+              await dialog
+                .getByText('拖文件到这里，或', { exact: false })
+                .dispatchEvent('drop', { dataTransfer: transfer });
+            } finally {
+              await transfer.dispose();
+            }
+          }
+        }
+
+        try {
+          expect(await publish.isDisabled()).toBe(true);
+          const hintId = await hint.getAttribute('id');
+          expect(hintId).toBeTruthy();
+          expect(await picker.getAttribute('aria-describedby')).toBe(hintId);
+          for (const theme of ['light', 'dark']) {
+            await page.evaluate((theme) => {
+              document.documentElement.setAttribute('data-theme', theme);
+              document.body.toggleAttribute(
+                'data-ds-dark-theme',
+                theme === 'dark',
+              );
+            }, theme);
+            expect(await hint.isVisible()).toBe(true);
+            expect(
+              await hint.evaluate((node) => {
+                const range = document.createRange();
+                range.selectNodeContents(node);
+                const bounds = node.getBoundingClientRect();
+                const textRects = Array.from(range.getClientRects());
+                const lineHeight = Number.parseFloat(
+                  getComputedStyle(node).lineHeight,
+                );
+                return (
+                  bounds.height === lineHeight &&
+                  textRects.length > 0 &&
+                  textRects.every(
+                    (rect) =>
+                      rect.left >= bounds.left && rect.right <= bounds.right,
+                  )
+                );
+              }),
+            ).toBe(true);
+            const dir = process.env.ALLRICE_CONFIRMED_UI_SCREENSHOTS;
+            if (dir) {
+              await mkdir(dir, { recursive: true });
+              await dialog.screenshot({
+                path: resolve(
+                  dir,
+                  `enterprise-${width}-${theme}-upload-limit.png`,
+                ),
+                animations: 'disabled',
+              });
+            }
+          }
+
+          await choose('恰好50MiB.txt', REFERENCE_UPLOAD_MAX_BYTES);
+          expect(await selected.textContent()).toBe('已选：恰好50MiB.txt');
+          expect(await publish.isEnabled()).toBe(true);
+
+          const before = writes.length;
+          await choose('超出1字节.txt', REFERENCE_UPLOAD_MAX_BYTES + 1);
+          const alert = dialog.getByRole('alert');
+          expect(await alert.textContent()).toBe('文件超过 50 MB 上限。');
+          expect(await alert.isVisible()).toBe(true);
+          expect(await hint.isVisible()).toBe(true);
+          expect(await selected.count()).toBe(0);
+          expect(await input.inputValue()).toBe('');
+          expect(await publish.isDisabled()).toBe(true);
+          expect(requests).toHaveLength(0);
+          expect(writes).toHaveLength(before);
+
+          await uploadFile(page, '恢复发布.txt');
+          expect(await alert.count()).toBe(0);
+          await submit(page, '发布');
+          expect(requests).toHaveLength(1);
+          expect(writes.at(-1)?.body.fileName).toBe('恢复发布.txt');
+        } finally {
+          try {
+            await page.context().close();
+          } finally {
+            await rm(temp, { recursive: true, force: true });
+          }
+        }
+      },
+      60000,
+    );
+
+    it.each([
+      { bytes: REFERENCE_UPLOAD_MAX_BYTES, status: 201 },
+      { bytes: REFERENCE_UPLOAD_MAX_BYTES + 1, status: 400 },
+    ])(
+      'direct API accepts or rejects $bytes bytes with $status',
+      async ({ bytes, status }) => {
+        const before = await counts();
+        const fileName = `资料-${bytes}字节.txt`;
+        const response = await publications.POST(
+          new Request(origin + '/api/v1/references/publications', {
+            method: 'POST',
+            headers: {
+              cookie: 'fixture_session=' + a.token,
+              origin,
+              'content-type': 'application/json',
+            },
+            body: JSON.stringify({
+              workspaceId: a.context.workspaceId,
+              requestId: randomUUID(),
+              origin: 'upload',
+              fileName,
+              mediaType: 'text/plain',
+              contentBase64: Buffer.alloc(bytes, 97).toString('base64'),
+              audience: { scope: 'personal', departmentIds: [] },
+              purpose: '',
+            }),
+          }),
+        );
+        expect(response.status).toBe(status);
+        const result = await response.json();
+        if (status === 201) {
+          const published = await directory(a, result.sourceId);
+          expect(published.references).toMatchObject([
+            { fileName, sizeBytes: bytes },
+          ]);
+        } else {
+          expect(result).toMatchObject({
+            error: { code: 'VALIDATION_FAILED' },
+          });
+          expect(await counts()).toEqual(before);
+        }
+      },
     );
 
     it('cancel closes a filled mobile upload without writing anything', async () => {

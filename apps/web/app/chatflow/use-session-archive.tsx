@@ -49,6 +49,7 @@ export function useSessionArchive({
   onShowArchived,
   entry,
   lifetime,
+  archiveActiveSession,
 }: {
   selectedSession?: Session;
   workspace: Workspace | null;
@@ -59,6 +60,10 @@ export function useSessionArchive({
   onShowArchived?: () => void;
   entry?: '4.0';
   lifetime?: AbortSignal;
+  archiveActiveSession?: (
+    id: string,
+    stopActivity: boolean,
+  ) => Promise<Response> | undefined;
 }) {
   const scope = `${workspace?.organizationId}/${workspace?.workspaceId}/${workspace?.viewerId}`;
   const currentScope = useRef(scope);
@@ -436,15 +441,19 @@ export function useSessionArchive({
     pending.current.set(sessionId, operation);
     setError('');
     try {
-      const response = await fetch(updateUrl(sessionId, employeeId), {
-        method: 'PATCH',
-        headers: { ...headers, 'content-type': 'application/json' },
-        signal: lifetime,
-        body: JSON.stringify({
-          archived,
-          ...(stopActivity ? { stopActivity: true } : {}),
-        }),
-      });
+      const handedOff = archived
+        ? archiveActiveSession?.(sessionId, stopActivity)
+        : undefined;
+      const response = await (handedOff ??
+        fetch(updateUrl(sessionId, employeeId), {
+          method: 'PATCH',
+          headers: { ...headers, 'content-type': 'application/json' },
+          signal: lifetime,
+          body: JSON.stringify({
+            archived,
+            ...(stopActivity ? { stopActivity: true } : {}),
+          }),
+        }));
       if (lifetime?.aborted || currentScope.current !== scope) return;
       if (response.status === 409) {
         const body = await response.json();
@@ -460,7 +469,8 @@ export function useSessionArchive({
         throw new Error(body.error?.message ?? '归档失败');
       }
       const result = await readJson<{ session: Session }>(response);
-      if (lifetime?.aborted || currentScope.current !== scope) return;
+      if (handedOff || lifetime?.aborted || currentScope.current !== scope)
+        return;
       generation.current++;
       onUpdated(result.session);
       setPage((old) =>
