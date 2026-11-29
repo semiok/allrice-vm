@@ -4,6 +4,7 @@ import {
   prepareDeepSeekChatRequest,
 } from './deepseek-api.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import type { Sql } from 'postgres';
 import { addAbortListener } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { ModelGatewayError } from './contract.ts';
@@ -190,11 +191,12 @@ export function createMeteredTransport(options: {
   withScheduledDispatch?(
     signal: AbortSignal,
     dispatch: (signal: AbortSignal) => Promise<void>,
+    transaction?: Sql,
   ): Promise<void>;
   withContextCurrent?(
     signal: AbortSignal,
     authority: ModelDispatchAuthority | void,
-    dispatch: () => Promise<void>,
+    dispatch: (transaction?: Sql) => Promise<void>,
   ): Promise<void>;
   activate(): Promise<void>;
 }) {
@@ -452,31 +454,39 @@ export function createMeteredTransport(options: {
             // after obtaining the socket. It writes neither headers nor body
             // while the first nonempty chunk is withheld.
             await waitForWire(nativeClose.headersReady, sending, requestSignal);
-            await options.withContextCurrent(requestSignal, authority, () => {
-              const writeFirst = async (active: AbortSignal) => {
-                active.throwIfAborted();
-                authority?.assertCurrent();
-                if (authorized)
+            await options.withContextCurrent(
+              requestSignal,
+              authority,
+              (transaction) => {
+                const writeFirst = async (active: AbortSignal) => {
+                  active.throwIfAborted();
+                  authority?.assertCurrent();
+                  if (authorized)
+                    throw new ModelGatewayError('AUTHORIZATION_DENIED');
+                  authorized = true;
+                  releaseBody();
+                  try {
+                    await waitForWire(
+                      nativeClose.bodyWritten,
+                      sending,
+                      AbortSignal.any([active, AbortSignal.timeout(3000)]),
+                    );
+                  } catch (error) {
+                    // Stop the wire before unwinding the SQL locks.
+                    contextStop.abort(error);
+                    throw error;
+                  }
+                };
+                if (!scheduled) return writeFirst(requestSignal);
+                if (!options.withScheduledDispatch)
                   throw new ModelGatewayError('AUTHORIZATION_DENIED');
-                authorized = true;
-                releaseBody();
-                try {
-                  await waitForWire(
-                    nativeClose.bodyWritten,
-                    sending,
-                    AbortSignal.any([active, AbortSignal.timeout(3000)]),
-                  );
-                } catch (error) {
-                  // Stop the wire before unwinding the SQL locks.
-                  contextStop.abort(error);
-                  throw error;
-                }
-              };
-              if (!scheduled) return writeFirst(requestSignal);
-              if (!options.withScheduledDispatch)
-                throw new ModelGatewayError('AUTHORIZATION_DENIED');
-              return options.withScheduledDispatch(requestSignal, writeFirst);
-            });
+                return options.withScheduledDispatch(
+                  requestSignal,
+                  writeFirst,
+                  transaction,
+                );
+              },
+            );
             if (!nativeClose.wroteBody)
               throw new ModelGatewayError('AUTHORIZATION_DENIED');
             dispatched = true;

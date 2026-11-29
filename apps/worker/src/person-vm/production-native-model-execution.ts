@@ -456,9 +456,14 @@ export function createProductionNativeModelExecution(
         if (!installed) return reject();
         await installed.assertCall(call, signal);
       },
-      async withScheduledDispatch(call, signal, dispatch) {
+      async withScheduledDispatch(call, signal, dispatch, transaction) {
         if (!installed) return reject();
-        await installed.withScheduledDispatch(call, signal, dispatch);
+        await installed.withScheduledDispatch(
+          call,
+          signal,
+          dispatch,
+          transaction,
+        );
       },
       deliverySignal(call) {
         if (!installed) return reject();
@@ -1730,6 +1735,7 @@ export function createProductionNativeModelExecution(
         call,
         signal,
         dispatch,
+        transaction,
       ) =>
         run(signal, async (active) => {
           const { profile, owned, route } = await readAuthorizedCall(
@@ -1780,6 +1786,7 @@ export function createProductionNativeModelExecution(
               await verify(locked);
               await dispatch(locked);
             },
+            transaction,
           );
         });
 

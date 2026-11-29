@@ -25,6 +25,7 @@ import {
 } from './employees/employee-instances.ts';
 import { readContentPrincipal } from './content-maintenance.ts';
 import { readPersonVmWakeRoster } from './capabilities/person-vm-scheduled-wake.ts';
+import { withDedicatedCallerTransaction } from './business-runtime/caller-transaction.ts';
 import {
   EmployeeAccessBusyError,
   employeeAccessTransaction,
@@ -145,7 +146,7 @@ export function readLockedDEntryNativeRootPin(
 }
 
 async function readScheduledPin(
-  tx: TransactionSql,
+  tx: Sql | TransactionSql,
   binding: PersonVmBinding,
   employee: PersonVmWebRoster['entries'][number],
   nativeSessionId: string,
@@ -159,7 +160,15 @@ async function readScheduledPin(
       and lease_epoch=${binding.leaseEpoch} and phase in ('starting','running')
       and disk_retained and egress_receipt is not null
     ${lock ? tx`for share nowait` : tx``}`;
-  if (!vm || !(await readPersonVmWakeRoster(tx, binding, [employee], lock)))
+  if (
+    !vm ||
+    !(await readPersonVmWakeRoster(
+      tx as TransactionSql,
+      binding,
+      [employee],
+      lock,
+    ))
+  )
     return deny();
   const rows = await tx<{ id: string; root: unknown }[]>`
     select id, d_entry_native_root as root from allrice_chat_sessions
@@ -213,13 +222,14 @@ export function withDEntryScheduledRootAuthority(
   nativeSessionId: string,
   signal: AbortSignal,
   send: (pin: DEntryHistoryRootPin) => Promise<void>,
-  sql = getDatabase(),
+  transaction?: Sql,
 ) {
-  signal.throwIfAborted();
-  return sql.begin(async (tx) => {
+  async function run(tx: Sql) {
     signal.throwIfAborted();
-    await tx`set local statement_timeout = '2s'`;
-    await tx`set local lock_timeout = '500ms'`;
+    if (!transaction) {
+      await tx`set local statement_timeout = '2s'`;
+      await tx`set local lock_timeout = '500ms'`;
+    }
     const pin = await readScheduledPin(
       tx,
       binding,
@@ -230,7 +240,10 @@ export function withDEntryScheduledRootAuthority(
     if (!pin) return deny();
     signal.throwIfAborted();
     await send(pin);
-  });
+  }
+  return transaction
+    ? run(transaction)
+    : withDedicatedCallerTransaction(getDatabase(), run, signal);
 }
 
 /** Cold, owner-only persistent read. Missing/claim-only never creates or wakes. */

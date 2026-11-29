@@ -447,11 +447,23 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
       const route = { provider: 'openai', model: native.route.model };
       const transport = createOwnedModelTransport('scheduled-model-fixture');
       let revokeBeforeDispatch: (() => Promise<void>) | undefined;
+      const trustedContext = 'Isolated dispatch context fixture';
       const gateway = createModelGateway({
         ownerId: randomUUID(),
         authority: model.authority,
         store,
         admission: new FixtureAdmission().injection,
+        ...(origin === 'running' && {
+          readTrustedContext: async () => trustedContext,
+          async withTrustedContext(_call, _signal, _authority, dispatch) {
+            await db.begin(async (tx) => {
+              // An existing authority context already owns this row. The
+              // scheduled fence must join it, not fail on its own lock.
+              await tx`select id from allrice_employee_instances where id=${employeeInstanceId} for update`;
+              await dispatch(trustedContext, tx as unknown as typeof db);
+            });
+          },
+        }),
         provider: {
           ...native.provider,
           async fetchOwned(fetch, request, init) {

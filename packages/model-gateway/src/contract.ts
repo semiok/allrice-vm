@@ -11,6 +11,7 @@ import type {
 } from '@allrice/person-vm';
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { Sql } from 'postgres';
 
 export const MODEL_GATEWAY_CONTRACT_VERSION = 1 as const;
 export const MODEL_STREAMS_PER_PERSON = 8 as const;
@@ -71,6 +72,7 @@ export interface ModelGatewayAuthority {
     binding: ModelCallBinding,
     signal: AbortSignal,
     dispatch: (signal: AbortSignal) => Promise<void>,
+    transaction?: Sql,
   ): Promise<void>;
   /** Trusted continuously watched exact call evidence, established at redeem.
    * A caller without a watcher retains the full authority check on delivery. */
