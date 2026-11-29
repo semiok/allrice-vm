@@ -913,6 +913,9 @@ suite(
             async readAttachedStatus(binding, _mount, active) {
               expect(fenced).toBe(true);
               expect(binding).toEqual(h.binding);
+              expect(
+                (await store.read(binding.personId))?.leaseOwner,
+              ).toBeTruthy();
               return h.native.status(binding, active);
             },
             async stopIdle(...args) {
@@ -934,9 +937,6 @@ suite(
           async withPreviousGatewayFenced(binding, ports, _signal, action) {
             expect(binding).toEqual(h.binding);
             expect(ports).toEqual([38990]);
-            expect(
-              (await store.read(binding.personId))?.leaseOwner,
-            ).toBeTruthy();
             fenced = true;
             try {
               return await action();
