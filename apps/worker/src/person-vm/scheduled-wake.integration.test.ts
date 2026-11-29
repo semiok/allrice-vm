@@ -23,6 +23,7 @@ import { SessionId } from '@deepseek-ai/dsh-session';
 import {
   createModelGateway,
   createNativeModelCallReferences,
+  createOwnedModelTransport,
   createPostgresModelGatewayStore,
   MODEL_GATEWAY_CONTRACT_VERSION,
   type ModelCallBinding,
@@ -31,6 +32,7 @@ import {
   closeServer,
   FixtureAdmission,
   listen,
+  nativeProviderFixture,
   upstreamFixture,
 } from '../../../../packages/model-gateway/src/gateway.fixture.ts';
 import { createProductionNativeModelExecution } from './production-native-model-execution.js';
@@ -423,27 +425,17 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
       const store = createPostgresModelGatewayStore(db);
       const upstream = await upstreamFixture();
       const spy = vi.spyOn(databaseClient, 'getDatabase').mockReturnValue(db);
-      const route = { provider: 'openai', model: 'fixture-model' };
+      const native = await nativeProviderFixture(upstream.url);
+      const route = native.route;
+      const transport = createOwnedModelTransport('scheduled-model-fixture');
       const gateway = createModelGateway({
         ownerId: randomUUID(),
         authority: model.authority,
         store,
         admission: new FixtureAdmission().injection,
         provider: {
-          classify: () => ({
-            kind: 'model',
-            protocol: 'openai-chat-completions',
-          }),
-          async *stream(_call, _input, currentSignal) {
-            const reply = await fetch(upstream.url + '/v1/chat/completions', {
-              method: 'POST',
-              body: '{}',
-              signal: currentSignal,
-            });
-            await reply.text();
-            yield { type: 'text-delta', text: 'Reminder delivered.', index: 0 };
-            yield { type: 'finish', reason: { kind: 'stop' } };
-          },
+          ...native.provider,
+          fetchOwned: transport.fetchOwned,
         },
       });
       const occurrenceAt = new Date(Date.now() - 1000).toISOString();
@@ -642,7 +634,7 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
             ],
           }),
         });
-        expect(await stream.text()).toContain('Reminder delivered.');
+        expect(await stream.text()).toContain('"kind":"stop"');
         expect(upstream.requests).toHaveLength(1);
         const usage = () => db`select attempt.receipt->>'outcome' as outcome,
           (attempt.receipt->>'dispatchObserved')::boolean as dispatch_observed,
@@ -655,7 +647,7 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
         const metered = await usage();
         expect(metered).toEqual([
           {
-            outcome: 'succeeded',
+            outcome: 'closed',
             dispatch_observed: true,
             input_tokens: '12',
             output_tokens: '3',
@@ -700,6 +692,8 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
         await gateway.close();
         await installed.close();
         await current.close();
+        await transport.close();
+        await native.close();
         await upstream.close();
         spy.mockRestore();
       }
