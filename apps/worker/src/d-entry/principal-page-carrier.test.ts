@@ -119,6 +119,80 @@ it.each(['close', 'error', 'shutdown'] as const)(
   },
 );
 
+it('drops a half-open browser transport and fences the old Worker scope', async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  try {
+    const f = await fixture();
+    const { peer, scopeId, revoked } = await open(f);
+    const pong = vi.spyOn(peer, 'pong').mockImplementation(() => {});
+    const ping = once(peer, 'ping');
+    const closed = once(peer, 'close');
+    vi.advanceTimersByTime(25_000);
+    await ping;
+    expect(pong).toHaveBeenCalledOnce();
+    vi.advanceTimersByTime(25_000);
+    expect((await closed)[0]).toBe(1006);
+    await vi.waitFor(() => expect(revoked.aborted).toBe(true));
+    expect((await f.invoke(scopeId)).status).toBe(404);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('requires the old scope to retire and rejects recovery with a changed login or VM binding', async () => {
+  const f = await fixture();
+  const old = await open(f);
+  const proof = {
+    scopeId: old.scopeId,
+    sessionId: f.context.sessionId,
+    identity: f.identity,
+    bindingRef: f.owner.bindingRef,
+  };
+  const reconnect = async (
+    changes: Partial<typeof proof> = {},
+    token = sessionToken,
+  ) => {
+    const socket = f.connect(token);
+    await once(socket, 'open');
+    const next = messages(socket);
+    send(socket, {
+      type: 'open',
+      streamId: 'life',
+      endpoint: '$d-entry/page',
+      payload: {
+        args: { reuseEmployee: true, reconnect: { ...proof, ...changes } },
+      },
+    });
+    return { socket, next, result: await next() };
+  };
+  const pending = await reconnect();
+  expect(pending.result).toMatchObject({ type: 'error' });
+  expect((await f.invoke(old.scopeId)).status).toBe(200);
+  closePage(old.peer);
+  await old.receive();
+  await old.receive();
+  await once(old.peer, 'close');
+  expect((await reconnect({}, otherToken)).result).toMatchObject({
+    type: 'error',
+    error: { message: 'ENTRY_LOGIN_REQUIRED' },
+  });
+  expect((await reconnect({ bindingRef: 'other-epoch' })).result).toMatchObject(
+    {
+      type: 'error',
+      error: { code: 'gateway/forbidden' },
+    },
+  );
+  const recovered = await reconnect();
+  expect(recovered.result).toMatchObject({
+    type: 'item',
+    value: { type: 'opened' },
+  });
+  expect(recovered.result.value.scopeReference.scopeId).not.toBe(old.scopeId);
+  closePage(recovered.socket);
+  await recovered.next();
+  await recovered.next();
+});
+
 it('reads the sealed language default and persists a native language preference without opening platform settings', async () => {
   const f = await fixture();
   const { host } = f.host;

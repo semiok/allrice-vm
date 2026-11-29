@@ -6,6 +6,7 @@ import {
   DEntryPageSkillRefreshSchema,
   DEntryPageSwitchResultSchema,
   type DEntryIdentity,
+  type DEntryPageReconnect,
   type DEntrySelectionInput,
 } from '@allrice/contracts';
 import {
@@ -59,9 +60,11 @@ export function nativeMuxUrl(
 export function openNativePageCarrier(
   identity: DEntryIdentity,
   selection: DEntrySelectionInput,
-  onRevoked: () => void,
+  onRevoked: (reason?: unknown) => void,
   options: {
     warm?: boolean;
+    reconnect?: DEntryPageReconnect;
+    onDisconnected?: () => boolean;
     onSkillsRefreshed?: (scopeId: string) => void;
   } = {},
 ) {
@@ -109,9 +112,9 @@ export function openNativePageCarrier(
     send({ type: 'item', value: 'close' });
     send({ type: 'end' });
   }
-  function closeMux() {
+  function closeMux(type: 'close' | 'suspend' = 'close') {
     if (!nativeMux) return;
-    nativeMux.postMessage({ type: 'close' });
+    nativeMux.postMessage({ type });
     nativeMux.close();
     nativeMux = undefined;
   }
@@ -132,11 +135,17 @@ export function openNativePageCarrier(
     deferredSkills = undefined;
     if (pending) refreshSkills(pending);
   }
-  function fail(reason: unknown) {
+  function fail(reason: unknown, transportLost = false) {
     if (complete) return;
     complete = true;
-    closeMux();
-    if (!revoked) onRevoked();
+    const suspended =
+      transportLost &&
+      !requested &&
+      !revoked &&
+      scopeId &&
+      options.onDisconnected?.();
+    closeMux(suspended ? 'suspend' : 'close');
+    if (!revoked && !suspended) onRevoked(reason);
     ready.reject(reason);
     switching?.proof.abort(reason);
     switching?.result.reject(reason);
@@ -154,7 +163,12 @@ export function openNativePageCarrier(
         send({
           type: 'open',
           endpoint: '$d-entry/page',
-          payload: { args: { reuseEmployee: true } },
+          payload: {
+            args: {
+              reuseEmployee: true,
+              ...(options.reconnect && { reconnect: options.reconnect }),
+            },
+          },
         });
         dispatched = true;
       } catch (error) {
@@ -210,7 +224,7 @@ export function openNativePageCarrier(
           switching?.proof.abort(reason);
           switching?.result.reject(reason);
           switching = undefined;
-          onRevoked();
+          onRevoked(new EmployeeEntryError(403));
           return;
         }
         const skillNotice = DEntryPageSkillRefreshSchema.safeParse(frame.value);
@@ -272,26 +286,26 @@ export function openNativePageCarrier(
   socket.addEventListener(
     'error',
     () => {
-      failure = fail(Error('Native page carrier failed')) ?? failure;
+      failure = fail(Error('Native page carrier failed'), true) ?? failure;
     },
     { once: true },
   );
   socket.addEventListener(
     'close',
     (event) => {
-      closeMux();
       if (!dispatched) {
         fail(failure ?? Error('Native page carrier did not open'));
         joined.resolve();
         return;
       }
       if ((gotEnd || setupCancelled) && event.wasClean && !failure) {
+        closeMux();
         complete = true;
         joined.resolve();
         return;
       }
       const error = failure ?? Error('Native page close is unconfirmed');
-      fail(error);
+      fail(error, ![1008, 4401, 4403].includes(event.code));
       joined.reject(error);
     },
     { once: true },

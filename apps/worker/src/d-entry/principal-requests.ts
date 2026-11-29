@@ -345,6 +345,11 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
     previous?: DEntryPageHandle,
     dispatchSwitch?: (requestId: string, threadId: string) => void,
     borrowable = true,
+    reconnect?: {
+      sessionId: string;
+      identity: DEntryIdentity;
+      bindingRef: string;
+    },
   ) {
     if (!borrowable && (previous || input.selection.threadId)) throw denied();
     // The explicit editor open may bind a new root on an existing Host.
@@ -360,6 +365,18 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
           ),
         )
       : null;
+    if (reconnect) {
+      if (original.context.sessionId !== reconnect.sessionId)
+        throw new DataAccessError('authentication_required');
+      if (
+        !sameDEntryIdentity(original.identity, {
+          ...reconnect.identity,
+          threadId: input.selection.threadId ?? null,
+        }) ||
+        (input.selection.threadId && !existing)
+      )
+        throw denied();
+    }
     if (
       previous &&
       (!input.selection.threadId ||
@@ -407,6 +424,8 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
         ),
       );
       if (!current.owner.controlReady()) throw new DEntryNativeUnavailable();
+      if (reconnect && current.view.bindingRef !== reconnect.bindingRef)
+        throw denied();
       if (
         previous &&
         (previous.signal.aborted ||

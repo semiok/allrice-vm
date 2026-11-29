@@ -5,8 +5,10 @@ import { createPortal } from 'react-dom';
 import { StateDot } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
   ChatSessionSchema,
+  DEntryPageReconnectSchema,
   DEntrySelectionInputSchema,
   type DEntryIdentity,
+  type DEntryPageReconnect,
   type DEntryNativePrewarmTicket,
   type DEntrySelectionInput,
 } from '@allrice/contracts';
@@ -44,6 +46,10 @@ import {
   type EmployeePrewarmProgress,
 } from '../../../lib/d-entry/entry-client';
 import { warmPublicProfileAssets } from '../../../lib/d-entry/public-profile-warmup';
+import {
+  checkPageReconnect,
+  startPageReconnect,
+} from '../../../lib/d-entry/page-reconnect';
 import { createEmployeeMemoryPageWrites } from '../../../lib/memory/employee-memory-page-writes';
 import styles from './employee-native-page.module.css';
 import {
@@ -259,6 +265,9 @@ function EmployeeNativePane({
   const frame = useRef<HTMLIFrameElement>(null);
   const frameSelection = useRef<DEntrySelectionInput | undefined>(undefined);
   const [source, setSource] = useState<string>();
+  const [heldSource, setHeldSource] = useState<string>();
+  const [reconnectStatus, setReconnectStatus] = useState<'trying' | 'failed'>();
+  const retryReconnect = useRef<(() => void) | undefined>(undefined);
   const [standaloneMemoryWrites] = useState(createEmployeeMemoryPageWrites);
   const bindMemoryWrites = owner?.bindMemoryWrites ?? standaloneMemoryWrites;
   const [failed, setFailed] = useState(false);
@@ -334,6 +343,12 @@ function EmployeeNativePane({
       { target: string; query: string; archiveHandoff: boolean } | undefined;
     let retired = false;
     let mounted = false;
+    let editorMounted = false;
+    let bindingRef: string | undefined;
+    let recovering: AbortController | undefined;
+    let reconnectMount: ReturnType<typeof pendingPageResult<void>> | undefined;
+    let releaseHeld: (() => void) | undefined;
+    let unregisterArchive: (() => void) | undefined;
     let documentStarted = false;
     let discardingPendingDocument = false;
     let remoteRevoked = false;
@@ -403,6 +418,7 @@ function EmployeeNativePane({
     }
     function retire() {
       if (replacing) return replacing;
+      recovering?.abort();
       warmup?.stopAssetDownloads();
       warmAssetDownloads.abort();
       if (prepare) {
@@ -571,6 +587,7 @@ function EmployeeNativePane({
       });
     }
     const applyQuery = () => {
+      if (recovering) return;
       if (navigating) {
         if (nextQuery.current !== displayedQuery.current) {
           nextWarmup?.lifetime.abort();
@@ -978,6 +995,7 @@ function EmployeeNativePane({
       if (
         !prepare ||
         !carrier ||
+        recovering ||
         !scopeId ||
         !switchReady ||
         switching ||
@@ -1018,6 +1036,23 @@ function EmployeeNativePane({
         scopeId,
       );
       if (!data) return;
+      if (recovering) {
+        if (data.type === pageStartupFailed || data.type === pageClosing) {
+          reconnectMount?.reject(Error('Replacement workbench did not start'));
+          return;
+        }
+        if (
+          data.type !== pageMuxAttach &&
+          data.type !== pageDocumentReady &&
+          data.type !== pageSwitchReady &&
+          data.type !== pageEditorMounted
+        )
+          return;
+        if (data.type === pageEditorMounted) {
+          reconnectMount?.resolve();
+          return;
+        }
+      }
       if (
         data.type === pageMuxAttach &&
         event.ports.length === 1 &&
@@ -1120,6 +1155,7 @@ function EmployeeNativePane({
         !remoteRevoked
       ) {
         window.clearTimeout(timer);
+        editorMounted = true;
         setStatus('ready');
         if (
           selectedQuery &&
@@ -1220,6 +1256,13 @@ function EmployeeNativePane({
       selection: DEntrySelectionInput,
       reopen: boolean,
     ) {
+      if (recovering) {
+        const params = new URLSearchParams({ ...selection });
+        if (!selection.threadId && !reopen)
+          params.set('new', crypto.randomUUID());
+        nextQuery.current = params.toString();
+        return;
+      }
       if (selection.threadId && owner?.wasThreadArchived(selection.threadId)) {
         owner.navigate(selection, reopen, false);
         return;
@@ -1240,6 +1283,9 @@ function EmployeeNativePane({
     const leaving = () => {
       if (detached) return;
       detached = true;
+      recovering?.abort();
+      releaseHeld?.();
+      unregisterArchive?.();
       capacityCancellation.abort();
       archiveLifetime.abort();
       nextWarmup?.lifetime.abort();
@@ -1252,6 +1298,10 @@ function EmployeeNativePane({
     window.addEventListener('pagehide', leaving);
     const restore = (query: string) => {
       restoredQuery = query;
+      if (recovering) {
+        nextQuery.current = query;
+        return;
+      }
       if (activeArchive) {
         try {
           const { selection, operationId } = employeeEntryQuery(query, prepare);
@@ -1334,15 +1384,196 @@ function EmployeeNativePane({
       window.clearTimeout(timer);
       timer = window.setTimeout(() => finish('failed'), entryWaitMs);
     };
+    function mountDocument(
+      opened: Awaited<ReturnType<typeof openNativePageCarrier>['ready']>,
+      identity: DEntryIdentity,
+      selection: DEntrySelectionInput,
+      params: URLSearchParams,
+    ) {
+      const issued = opened.scopeReference;
+      scopeId = resourceScopeId = issued.scopeId;
+      bindingRef = opened.bindingRef;
+      selectedEmployee = selection;
+      frameSelection.current = selection;
+      params.set('scopeId', issued.scopeId);
+      if (prepare) {
+        const bindings: NonNullable<
+          ActiveSessionArchiveHost['__ALLRICE_ARCHIVE_ACTIVE_SESSIONS__']
+        > = (archiveHost.__ALLRICE_ARCHIVE_ACTIVE_SESSIONS__ ??= new Map());
+        bindings.set(issued.scopeId, (...args) =>
+          archiveActiveSession(identity, ...args),
+        );
+        unregisterArchive = () => bindings.delete(issued.scopeId);
+      }
+      unbindMemoryWrites = bindMemoryWrites(
+        window,
+        issued.scopeId,
+        identity,
+        () => !recovering && (owner?.visible() ?? true),
+        () => frame.current?.contentWindow ?? null,
+      );
+      mounted = true;
+      return '/chatflow/4.0/document?' + params;
+    }
+
+    function beginReconnect(identity: DEntryIdentity) {
+      const target = selectedEmployee;
+      const oldFrame = frame.current;
+      const oldWindow = oldFrame?.contentWindow;
+      const previousSource = oldFrame?.getAttribute('src');
+      const doc = oldFrame?.contentDocument;
+      const parsed = DEntryPageReconnectSchema.safeParse({
+        scopeId,
+        sessionId: doc?.getElementById('app')?.dataset.loginSessionId,
+        bindingRef,
+        identity: { ...identity, threadId: target?.threadId },
+      });
+      if (
+        !prepare ||
+        !editorMounted ||
+        !target?.threadId ||
+        !parsed.success ||
+        !previousSource ||
+        !oldWindow ||
+        !doc ||
+        recovering ||
+        navigating ||
+        detached ||
+        superseded ||
+        remoteRevoked ||
+        activeArchive
+      )
+        return false;
+
+      const selection = target;
+      const proof = parsed.data;
+      const heldScopeId = proof.scopeId;
+      const recovery = new AbortController();
+      recovering = recovery;
+      editorMounted = false;
+      mounted = false;
+      remoteRevoked = true;
+      navigationClosed = true;
+      documentStarted = switchReady = false;
+      switching = undefined;
+      window.clearTimeout(switchTimer);
+      unbindMemoryWrites?.();
+      unregisterArchive?.();
+      doc.documentElement.inert = true;
+      setHeldSource(previousSource);
+      setSource(undefined);
+      setReconnectStatus('trying');
+      scopeId = resourceScopeId = undefined;
+      releaseHeld = () => {
+        oldWindow.postMessage(
+          { type: pageRevoked, scopeId: heldScopeId },
+          location.origin,
+        );
+        oldWindow.postMessage(
+          {
+            type: pageCompletion,
+            scopeId: heldScopeId,
+            state: 'unknown',
+          },
+          location.origin,
+        );
+      };
+
+      async function attempt(signal: AbortSignal) {
+        await checkPageReconnect(proof, selection, signal);
+        signal.throwIfAborted();
+        const candidate = (carrier = connect(
+          proof.identity,
+          selection,
+          false,
+          proof,
+        ));
+        const replacement = (reconnectMount = pendingPageResult<void>());
+        void replacement.promise.catch(() => {});
+        const stop = () => {
+          replacement.reject(signal.reason);
+          candidate.abandon();
+        };
+        signal.addEventListener('abort', stop, { once: true });
+        let ready = false;
+        try {
+          const opened = await candidate.ready;
+          // Future attempts must wait for this issued scope too.
+          proof.scopeId = opened.scopeReference.scopeId;
+          signal.throwIfAborted();
+          if (opened.bindingRef !== proof.bindingRef)
+            throw new EmployeeEntryError(403);
+          remoteRevoked = false;
+          const params = new URLSearchParams({ ...selection });
+          setSource(mountDocument(opened, proof.identity, selection, params));
+          await replacement.promise;
+          signal.throwIfAborted();
+          if (
+            frame.current?.contentDocument?.getElementById('app')?.dataset
+              .loginSessionId !== proof.sessionId
+          )
+            throw new EmployeeEntryError(401);
+          ready = true;
+        } finally {
+          signal.removeEventListener('abort', stop);
+          reconnectMount = undefined;
+          if (!ready) {
+            unbindMemoryWrites?.();
+            unregisterArchive?.();
+            send(pageRevoked);
+            scopeId = resourceScopeId = undefined;
+            documentStarted = switchReady = mounted = false;
+            remoteRevoked = true;
+            void candidate.close().catch(() => {});
+            setSource(undefined);
+          }
+        }
+      }
+      const retry = startPageReconnect(recovery.signal, attempt, (outcome) => {
+        if (outcome === 'failed') {
+          setReconnectStatus('failed');
+          return;
+        }
+        recovering = undefined;
+        retryReconnect.current = undefined;
+        recovery.abort();
+        releaseHeld?.();
+        releaseHeld = undefined;
+        setHeldSource(undefined);
+        setReconnectStatus(undefined);
+        if (outcome !== 'ready') {
+          setSource(undefined);
+          setStatus(outcome);
+          setSettled(true);
+          return;
+        }
+        editorMounted = true;
+        navigationClosed = false;
+        if (nextQuery.current !== displayedQuery.current) applyQuery();
+      });
+      retryReconnect.current = () => {
+        setReconnectStatus('trying');
+        retry();
+      };
+      return true;
+    }
     const connect = (
       identity: DEntryIdentity,
       selection: DEntrySelectionInput,
       warm?: boolean,
-    ) =>
-      openNativePageCarrier(
+      reconnect?: DEntryPageReconnect,
+    ) => {
+      const connection = openNativePageCarrier(
         identity,
         selection,
-        () => {
+        (reason) => {
+          if (carrier !== connection) return;
+          if (recovering) {
+            reconnectMount?.reject(
+              reason ?? Error('Replacement workbench was withdrawn'),
+            );
+            return;
+          }
           const target = selectedEmployee;
           const recover =
             mounted && prepare && target && !navigating && !superseded
@@ -1405,6 +1636,9 @@ function EmployeeNativePane({
         },
         {
           warm,
+          reconnect,
+          onDisconnected: () =>
+            carrier === connection && beginReconnect(identity),
           onSkillsRefreshed(refreshedScopeId) {
             if (
               !mounted ||
@@ -1426,6 +1660,8 @@ function EmployeeNativePane({
           },
         },
       );
+      return connection;
+    };
     const setup = async () => {
       const entry = await parsedEntry;
       const { params } = entry;
@@ -1491,35 +1727,12 @@ function EmployeeNativePane({
         carrier = connect(identity, selection);
         opened = await carrier.ready;
       }
-      const issued = opened.scopeReference;
-      scopeId = resourceScopeId = issued.scopeId;
       lifetime.signal.throwIfAborted();
-      if (navigating) return;
-      selectedEmployee = selection;
-      frameSelection.current = selection;
-      params.set('scopeId', issued.scopeId);
-      if (prepare) {
-        const bindings: NonNullable<
-          ActiveSessionArchiveHost['__ALLRICE_ARCHIVE_ACTIVE_SESSIONS__']
-        > = (archiveHost.__ALLRICE_ARCHIVE_ACTIVE_SESSIONS__ ??= new Map());
-        bindings.set(issued.scopeId, (...args) =>
-          archiveActiveSession(identity, ...args),
-        );
-        archiveLifetime.signal.addEventListener(
-          'abort',
-          () => bindings.delete(issued.scopeId),
-          { once: true },
-        );
+      if (navigating) {
+        scopeId = opened.scopeReference.scopeId;
+        return;
       }
-      unbindMemoryWrites = bindMemoryWrites(
-        window,
-        issued.scopeId,
-        identity,
-        owner?.visible,
-        () => frame.current?.contentWindow ?? null,
-      );
-      mounted = true;
-      const documentUrl = '/chatflow/4.0/document?' + params;
+      const documentUrl = mountDocument(opened, identity, selection, params);
       const retainedWindow = activation.retainFrame
         ? frame.current?.contentWindow
         : undefined;
@@ -1609,19 +1822,26 @@ function EmployeeNativePane({
   );
   return (
     <main data-employee-selection={activeQuery}>
-      {source && (
+      {[
+        ...new Set([heldSource, source].filter((url): url is string => !!url)),
+      ].map((url) => (
         <iframe
-          ref={frame}
+          key={url}
+          ref={url === heldSource ? undefined : frame}
           title="员工工作区"
           data-page-mux="v1"
-          src={source}
+          src={url}
+          inert={url === heldSource}
           onLoad={(event) => {
-            if (event.nativeEvent.isTrusted)
+            if (url !== heldSource && event.nativeEvent.isTrusted)
               loaded.current?.(event.currentTarget);
           }}
           referrerPolicy="no-referrer"
           className={
-            prepare && status !== 'ready' ? styles.startingFrame : undefined
+            url !== heldSource &&
+            (heldSource || (prepare && status !== 'ready'))
+              ? styles.startingFrame
+              : undefined
           }
           style={{
             display: 'block',
@@ -1630,6 +1850,18 @@ function EmployeeNativePane({
             border: 0,
           }}
         />
+      ))}
+      {reconnectStatus && (
+        <div className={styles.reconnecting} role="status">
+          {reconnectStatus === 'trying'
+            ? '连接已断开，正在自动重连…'
+            : '连接暂未恢复'}
+          {reconnectStatus === 'failed' && (
+            <button type="button" onClick={() => retryReconnect.current?.()}>
+              重试连接
+            </button>
+          )}
+        </div>
       )}
       {entryStatus}
       {pendingArea &&

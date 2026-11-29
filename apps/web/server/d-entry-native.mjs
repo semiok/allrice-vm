@@ -235,13 +235,27 @@ export function createDEntryNativeGateway({
             if (page && !abort.signal.aborted) {
               // Keep the proxied browser hop alive with RFC 6455 control
               // frames. Only the Mux closed/end exchange can prove closure.
+              let awaitingPong = false;
+              const pong = () => {
+                awaitingPong = false;
+              };
+              peer.on('pong', pong);
               const keepalive = setInterval(() => {
-                if (peer.readyState === WebSocket.OPEN) peer.ping();
+                if (peer.readyState !== WebSocket.OPEN) return;
+                if (awaitingPong) {
+                  peer.terminate();
+                  return;
+                }
+                awaitingPong = true;
+                peer.ping();
               }, 25_000);
               keepalive.unref();
               abort.signal.addEventListener(
                 'abort',
-                () => clearInterval(keepalive),
+                () => {
+                  clearInterval(keepalive);
+                  peer.off('pong', pong);
+                },
                 { once: true },
               );
             }

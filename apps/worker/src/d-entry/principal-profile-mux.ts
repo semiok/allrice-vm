@@ -15,12 +15,14 @@ import {
 } from '@deepseek-ai/dsh-typert-protocol';
 import {
   DEntryPageMuxQuerySchema,
+  DEntryPageReconnectSchema,
   DEntryPageRpcRequestSchema,
   DEntryPageUnarySchema,
   DEntryPageSwitchSchema,
   DEntryPageSkillRefreshSchema,
   sameDEntryIdentity,
   type DEntrySelectionInput,
+  type DEntryPageReconnect,
 } from '@allrice/contracts';
 import type { JsonValue } from '@deepseek-ai/dsh-util-values';
 import {
@@ -46,7 +48,10 @@ import {
 
 const emptyPayload = z.object({ args: z.strictObject({}) }).strict();
 const pageOpenPayload = z.strictObject({
-  args: z.strictObject({ reuseEmployee: z.literal(true).optional() }),
+  args: z.strictObject({
+    reuseEmployee: z.literal(true).optional(),
+    reconnect: DEntryPageReconnectSchema.optional(),
+  }),
 });
 const denied = () => new DataAccessError('authorization_denied');
 type Frame = ReturnType<typeof parseRemoteStreamClientMessage>;
@@ -164,10 +169,13 @@ async function runOwner(
   },
   peer: WebSocket,
   connected: AbortSignal,
+  ownerScopes: Set<string>,
 ) {
   const send = sendTo(peer);
   let streamId: string | undefined;
   let publishedScopeId: string | undefined;
+  let firstScopeId: string | undefined;
+  let reconnect: DEntryPageReconnect | undefined;
   let current: OwnedPage | undefined;
   let staged: OwnedPage | undefined;
   let transport: OwnedPage | undefined;
@@ -182,10 +190,19 @@ async function runOwner(
   let revokedScopeId: string | undefined;
   const notify = (error: unknown) => {
     if (!streamId || terminal || connected.aborted) return;
+    const reason =
+      error instanceof DEntryPageAuthorityDenied ? error.reason : error;
     terminal = send({
       type: 'error',
       streamId,
-      error: pageRemoteFailure(error),
+      error:
+        reconnect && dEntryHttpProblem(reason).status === 401
+          ? {
+              code: 'gateway/forbidden',
+              message: 'ENTRY_LOGIN_REQUIRED',
+              details: {},
+            }
+          : pageRemoteFailure(error),
     });
     return terminal;
   };
@@ -257,6 +274,7 @@ async function runOwner(
             .catch(fail);
         },
         borrowable,
+        reconnect,
       ),
     };
     return generation;
@@ -478,6 +496,18 @@ async function runOwner(
       ) {
         const { args } = pageOpenPayload.parse(frame.payload);
         const id = (streamId = frame.streamId);
+        reconnect = args.reconnect;
+        if (reconnect) {
+          if (
+            !input.selection.threadId ||
+            reconnect.identity.threadId !== input.selection.threadId
+          )
+            throw denied();
+          // This is a wait condition only. A caller cannot revoke or acquire
+          // any other scope by naming it; the new page must pass its own auth.
+          if (ownerScopes.has(reconnect.scopeId))
+            throw new DEntryNativeUnavailable();
+        }
         const sharedPage = args.reuseEmployee
           ? new Promise<DEntryPageHandle>((resolve, reject) => {
               transport = begin(
@@ -515,6 +545,8 @@ async function runOwner(
           generation.stop.signal.throwIfAborted();
           page.signal.throwIfAborted();
           mount(generation, page);
+          firstScopeId = page.scope.opened.scopeId;
+          ownerScopes.add(firstScopeId);
           const opened = send({
             type: 'item',
             streamId: id,
@@ -689,6 +721,7 @@ async function runOwner(
   } finally {
     stopPages(connected.reason);
     await Promise.allSettled([joinPages(), handoff, terminal]);
+    if (firstScopeId) ownerScopes.delete(firstScopeId);
   }
 }
 
@@ -956,6 +989,7 @@ export function createDEntryPageMux(
   const wss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
   const lifetime = new AbortController();
   const pending = new Set<Promise<void>>();
+  const ownerScopes = new Set<string>();
   let closing: Promise<void> | undefined;
   const matches = (request: IncomingMessage) =>
     request.url?.split('?')[0] === '/internal/d-entry/native-mux' &&
@@ -1037,7 +1071,14 @@ export function createDEntryPageMux(
             );
           } else {
             await pages.authorizeUpgrade(token, input, connected, warm === '1');
-            await runOwner(pages, token, input, await accept(), connected);
+            await runOwner(
+              pages,
+              token,
+              input,
+              await accept(),
+              connected,
+              ownerScopes,
+            );
           }
         })
         .catch(async (error) => {

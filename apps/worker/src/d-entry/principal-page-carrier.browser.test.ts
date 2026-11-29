@@ -161,6 +161,9 @@ it
   .skipIf(!browserExecutable)
   .each([
     'refresh',
+    'reconnect-background',
+    'reconnect-401',
+    'reconnect-403',
     'cold-assets',
     'stall',
     'switch',
@@ -208,12 +211,21 @@ it
     const skillsRefresh = scenario === 'skills-refresh';
     const crossRetain = scenario === 'cross-retain';
     const warmRefresh = scenario === 'refresh';
+    const reconnect = scenario.startsWith('reconnect-');
+    let reconnectDenied = false;
+    const holdPromptReply = deferred();
+    let promptWasAccepted = false;
     const refreshBenchmark =
       warmRefresh && process.env.ALLRICE_RUN_HOT_REFRESH_WATERFALL === '1';
     const initialWarmIdentity = warmRefresh || crossRetain;
     const usePublicFiles = coldAssets || initialWarmIdentity;
     const realShell =
-      switching || nativeCreate || usePublicFiles || wallet || skillsRefresh;
+      switching ||
+      nativeCreate ||
+      usePublicFiles ||
+      wallet ||
+      skillsRefresh ||
+      reconnect;
     const release = await buildProfileFixture();
     // The production pack and guest materialize the same code separately.
     // Let rc.2 compute each graph and serve exact bytes for Worker attestation.
@@ -243,6 +255,17 @@ it
       '.wasm': 'application/wasm',
     };
     const f = await fixture({ ...live, directory: release.directory });
+    let dropTransport: (() => void) | undefined;
+    if (reconnect) {
+      f.web.on('upgrade', (request, socket) => {
+        if (
+          new URL(request.url!, f.origin).searchParams.get('carrier') === 'page'
+        )
+          dropTransport = () => socket.destroy();
+      });
+      f.host.catalog.onPrompt = () => {};
+      closes.push(async () => holdPromptReply.resolve());
+    }
     const titleChanges = new EventEmitter();
     let projectionSeq = 0;
     let nativeTitle: string | undefined;
@@ -1078,6 +1101,8 @@ it
         }
         if (realShell) {
           if (url.pathname === '/api/v1/auth/session') {
+            if (reconnectDenied && scenario === 'reconnect-401')
+              return response.writeHead(401).end();
             const token =
               request.headers.cookie
                 ?.split('; ')
@@ -1091,6 +1116,12 @@ it
             );
           }
           if (url.pathname === '/api/v1/d-entry/identity') {
+            if (
+              reconnectDenied &&
+              scenario === 'reconnect-403' &&
+              url.searchParams.get('access') === 'execute'
+            )
+              return response.writeHead(403).end();
             return await copy(
               Response.json({
                 identity: f.selectionIdentity(
@@ -1230,6 +1261,14 @@ it
           const input = JSON.parse(Buffer.concat(chunks).toString('utf8'));
           unary.push(input.endpoint);
           const result = await f.invoke(input.scopeId, sessionToken, input);
+          if (
+            scenario === 'reconnect-background' &&
+            input.endpoint === 'session/prompt'
+          ) {
+            expect(result.status).toBe(200);
+            promptWasAccepted = true;
+            await holdPromptReply.promise;
+          }
           if (outerCreate && input.endpoint === 'session/prompt')
             promptReplies.push({
               status: result.status,
@@ -1817,7 +1856,9 @@ it
       return;
     }
     const workbench = page.frameLocator(
-      crossRetain || scenario === 'switch' ? 'iframe:visible' : 'iframe',
+      crossRetain || scenario === 'switch' || reconnect
+        ? 'iframe:visible'
+        : 'iframe',
     );
     const editor = workbench.locator(
       '[role="textbox"][data-composer-input][contenteditable="true"]',
@@ -2027,6 +2068,66 @@ it
       );
     }
     expect(await editor.isEditable()).toBe(true);
+    if (reconnect) {
+      const app = workbench.locator('#app');
+      const oldScope = (await app.getAttribute('data-scope-id'))!;
+      const before = { documentLoads, socketCount };
+      if (scenario === 'reconnect-background') {
+        await editor.press('Enter');
+        await expect.poll(() => promptWasAccepted).toBe(true);
+      }
+      await page.evaluate(() =>
+        Object.defineProperty(document, 'hidden', {
+          configurable: true,
+          value: true,
+        }),
+      );
+      reconnectDenied = true;
+      dropTransport!();
+      const banner = page.getByText('连接已断开，正在自动重连…', {
+        exact: true,
+      });
+      await banner.waitFor();
+      expect(
+        await page.getByText('无法确认旧连接已关闭。', { exact: true }).count(),
+      ).toBe(0);
+      expect(await page.locator('iframe[inert]:visible').count()).toBe(1);
+      expect(await app.getAttribute('data-scope-id')).toBe(oldScope);
+      expect({ documentLoads, socketCount }).toEqual(before);
+      await expect.poll(() => f.pageSignals.get(oldScope)?.aborted).toBe(true);
+      expect(
+        (await f.invoke(oldScope, sessionToken, { selection: f.selection }))
+          .status,
+      ).toBe(404);
+      await page.evaluate(() => {
+        Reflect.deleteProperty(document, 'hidden');
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      if (scenario === 'reconnect-background') {
+        await banner.waitFor({ state: 'detached' });
+        await editor.fill('重连后可编辑', { timeout: 15_000 });
+        expect(await app.getAttribute('data-scope-id')).not.toBe(oldScope);
+        expect({ documentLoads, socketCount }).toEqual({
+          documentLoads: before.documentLoads + 1,
+          socketCount: before.socketCount + 1,
+        });
+        holdPromptReply.resolve();
+        expect(
+          unary.filter((method) => method === 'session/prompt'),
+        ).toHaveLength(1);
+      } else {
+        await page
+          .getByRole('heading', {
+            name:
+              scenario === 'reconnect-401' ? '请重新登录' : '当前请求未获授权',
+          })
+          .waitFor();
+        expect(await page.locator('iframe').count()).toBe(0);
+        expect({ documentLoads, socketCount }).toEqual(before);
+      }
+      await context.close();
+      return;
+    }
     if (reopening || scenario === 'native-title') {
       const row = workbench.locator(
         `[data-row-key="session:${f.selection.threadId}"]`,
