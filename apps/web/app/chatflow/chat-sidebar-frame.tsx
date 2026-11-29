@@ -57,6 +57,13 @@ export function ChatSidebarFrame({
       document.activeElement instanceof HTMLElement
         ? document.activeElement
         : null;
+    // Expanding the mobile rail can mount the create dialog in the same
+    // commit. The newly opened dialog owns focus before this effect runs.
+    if (
+      previous?.closest('[aria-modal="true"]') &&
+      !sidebar.current?.contains(previous)
+    )
+      return;
     sidebar.current?.focus();
     return () => {
       if (previous?.isConnected) previous.focus();
@@ -155,6 +162,7 @@ export function ChatSidebarFrame({
             className={`${sidebarUi.newSession} ${!collapsed ? archiveCss.newWorkButton : ''}`}
             onClick={onCreateEmployee}
             type="button"
+            aria-label="创建员工"
           >
             <span aria-hidden="true">＋</span>
             <span className={sidebarUi.newSessionLabel}>创建员工</span>

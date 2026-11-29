@@ -1,8 +1,8 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { StateDot } from '@deepseek-ai/dsh-client-ui-primitives';
+import { Button, StateDot } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
   ChatSessionSchema,
   DEntryPageReconnectSchema,
@@ -241,12 +241,7 @@ export function EmployeeNativePage(props: EmployeeNativePageProps) {
         />
       )}
       fallback={(status) => (
-        <EntryStatus
-          status={status}
-          settled
-          stop={() => {}}
-          retry={() => location.reload()}
-        />
+        <EntryStatus status={status} settled retry={() => location.reload()} />
       )}
     />
   );
@@ -358,6 +353,7 @@ function EmployeeNativePane({
     let releaseHeld: (() => void) | undefined;
     let unregisterArchive: (() => void) | undefined;
     let documentStarted = false;
+    let mountObserver: MutationObserver | undefined;
     let discardingPendingDocument = false;
     let remoteRevoked = false;
     let activeArchive: ActiveArchive | undefined;
@@ -524,6 +520,7 @@ function EmployeeNativePane({
       if (switching?.restored && restoredQuery !== undefined)
         nextQuery.current = restoredQuery;
       navigating = true;
+      mountObserver?.disconnect();
       resumable = retainTicket;
       const authorityLost = status === 'sign-in' || status === 'forbidden';
       if (authorityLost) setSettled(true);
@@ -578,7 +575,7 @@ function EmployeeNativePane({
           child?.__ALLRICE_EMPLOYEE_DOCUMENT__?.scopeId === scopeId
         ) {
           if (owner && doc.documentElement)
-            doc.documentElement.inert = !owner.visible();
+            doc.documentElement.inert = !owner.interactive();
           documentStarted = true;
           return;
         }
@@ -1068,6 +1065,96 @@ function EmployeeNativePane({
       );
       return true;
     }
+    function verifyMountedEditor() {
+      if (mountObserver) return;
+      const node = frame.current;
+      const document = node?.contentDocument;
+      if (!document) return;
+      const visibleControl = (element: HTMLElement | null | undefined) => {
+        if (!element || element.closest('[hidden]')) return false;
+        const { width, height } = element.getBoundingClientRect();
+        return (
+          width > 0 &&
+          height > 0 &&
+          document.defaultView?.getComputedStyle(element).visibility ===
+            'visible'
+        );
+      };
+      const verify = () => {
+        if (
+          lifetime.signal.aborted ||
+          navigating ||
+          detached ||
+          remoteRevoked ||
+          frame.current !== node ||
+          node.contentDocument !== document
+        ) {
+          mountObserver?.disconnect();
+          return;
+        }
+        const conversation = document.querySelector<HTMLElement>(
+          '[data-conversation-content]',
+        );
+        const editor = conversation?.querySelector<HTMLElement>(
+          '[data-composer-input]',
+        );
+        // A route without a thread may reopen a populated conversation. The
+        // native view, not the launch URL, decides whether it has a Hero.
+        const phase = conversation?.dataset.contentPhase;
+        const editable = editor?.matches(
+          '[contenteditable="true"],input:not(:disabled):not([readonly]),textarea:not(:disabled):not([readonly])',
+        );
+        // The active composer seat also owns native questions, plan reviews,
+        // and approvals. Its elected surface can replace the text editor.
+        const ready =
+          phase === 'hero'
+            ? editable &&
+              visibleControl(editor) &&
+              !editor?.closest('[aria-disabled="true"]') &&
+              visibleControl(
+                conversation?.querySelector('[data-allrice-hero-brand]'),
+              )
+            : phase === 'active' &&
+              visibleControl(
+                conversation?.querySelector('[data-composer-seat]'),
+              );
+        if (!ready || !document.getElementById('chat-sidebar')) return;
+        mountObserver?.disconnect();
+        window.clearTimeout(timer);
+        editorMounted = true;
+        setStatus('ready');
+        if (
+          selectedQuery &&
+          location.pathname === '/chatflow/4.0' &&
+          nextQuery.current === displayedQuery.current
+        ) {
+          nextQuery.current = displayedQuery.current = selectedQuery;
+          if (owner) {
+            const app = document.getElementById('app');
+            owner.activate(selectedQuery, app?.dataset.loginSessionId);
+          } else commitRoute(selectedQuery, false);
+        }
+      };
+      // The issued page message proves native boot completed. React can still
+      // be hydrating its composer and the managed sidebar in the same document.
+      mountObserver = new MutationObserver(verify);
+      mountObserver.observe(document, {
+        childList: true,
+        subtree: true,
+        attributeFilter: [
+          'contenteditable',
+          'disabled',
+          'readonly',
+          'hidden',
+          'aria-disabled',
+          'data-content-phase',
+          'data-composer-input',
+          'data-allrice-hero-brand',
+          'style',
+        ],
+      });
+      verify();
+    }
     const receive = (event: MessageEvent) => {
       const data = readPageMessage(
         event,
@@ -1194,7 +1281,7 @@ function EmployeeNativePane({
       }
       if (data.type === pageDocumentReady) {
         const root = frame.current?.contentDocument?.documentElement;
-        if (owner && root) root.inert = !owner.visible();
+        if (owner && root) root.inert = !owner.interactive();
         documentStarted = true;
         if (replacing || remoteRevoked) send(pageRevoked);
       }
@@ -1203,22 +1290,8 @@ function EmployeeNativePane({
         prepare &&
         !navigating &&
         !remoteRevoked
-      ) {
-        window.clearTimeout(timer);
-        editorMounted = true;
-        setStatus('ready');
-        if (
-          selectedQuery &&
-          location.pathname === '/chatflow/4.0' &&
-          nextQuery.current === displayedQuery.current
-        ) {
-          nextQuery.current = displayedQuery.current = selectedQuery;
-          if (owner) {
-            const app = frame.current?.contentDocument?.getElementById('app');
-            owner.activate(selectedQuery, app?.dataset.loginSessionId);
-          } else commitRoute(selectedQuery, false);
-        }
-      }
+      )
+        verifyMountedEditor();
       if (
         data.type === pageCompletion &&
         (data.state === 'closed' || data.state === 'unknown')
@@ -1274,7 +1347,7 @@ function EmployeeNativePane({
         if (
           !next.success ||
           !carrier ||
-          (owner && !owner.visible()) ||
+          (owner && !owner.interactive()) ||
           detached ||
           navigationClosed ||
           remoteRevoked ||
@@ -1888,6 +1961,7 @@ function EmployeeNativePane({
       restore,
       async retire() {
         navigating = true;
+        mountObserver?.disconnect();
         unbindMemoryWrites?.();
         window.clearTimeout(timer);
         window.clearTimeout(switchTimer);
@@ -1907,6 +1981,7 @@ function EmployeeNativePane({
     });
     return () => {
       unregister?.();
+      mountObserver?.disconnect();
       window.clearTimeout(timer);
       window.clearTimeout(closingNotice);
       window.clearTimeout(closingConfirmation);
@@ -1941,7 +2016,6 @@ function EmployeeNativePane({
       activeLimit={activeLimit}
       settled={initialUnavailable || settled}
       stop={() => cancel.current?.()}
-      inFrameTransition={!!pendingArea}
       retry={() => {
         if (initialUnavailable) location.reload();
         else resume.current?.(status === 'restart-confirmation');
@@ -1991,25 +2065,7 @@ function EmployeeNativePane({
           )}
         </div>
       )}
-      {entryStatus}
-      {pendingArea &&
-        status !== 'ready' &&
-        createPortal(
-          ['warming', 'accepted', 'starting', 'restarting', 'opening'].includes(
-            status,
-          ) ? (
-            <div
-              role="status"
-              style={{ display: 'flex', alignItems: 'center', gap: 8 }}
-            >
-              <StateDot state="ongoing" size={16} />
-              正在打开工作台
-            </div>
-          ) : (
-            entryStatus
-          ),
-          pendingArea,
-        )}
+      {pendingArea ? createPortal(entryStatus, pendingArea) : entryStatus}
       {!prepare && failed && <p role="alert">当前入口暂不可用</p>}
     </main>
   );
@@ -2040,21 +2096,28 @@ const messages = {
   unknown: ['暂时无法打开工作台', '无法确认旧连接已关闭。'],
 } as const;
 
-function EntryStatus({
+export function EntryStatus({
   status,
-  inFrameTransition = false,
   activeLimit,
   settled,
   stop,
   retry,
 }: {
   status: Exclude<Status, 'ready'>;
-  inFrameTransition?: boolean;
   activeLimit?: number;
   settled: boolean;
-  stop(): void;
+  stop?(): void;
   retry(): void;
 }) {
+  const surface = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const node = surface.current;
+    const dialog = node
+      ?.closest('[data-employee-transition]')
+      ?.closest('[role="dialog"]');
+    if (node && dialog && !dialog.contains(node.ownerDocument.activeElement))
+      node.focus({ preventScroll: true });
+  }, [status]);
   const [title, description] = messages[status];
   const starting = [
     'warming',
@@ -2080,7 +2143,7 @@ function EntryStatus({
       'unknown',
     ].includes(status);
   return (
-    <div className={styles.status}>
+    <div className={styles.status} ref={surface} tabIndex={-1}>
       <section>
         <div role={attention ? 'alert' : 'status'} aria-atomic="true">
           {starting && <StateDot state="ongoing" size={28} />}
@@ -2095,40 +2158,37 @@ function EntryStatus({
             <p>如果一直打不开，请关闭浏览器扩展或者用无痕窗口再试</p>
           )}
         </div>
-        {starting && (
-          <button type="button" onClick={stop}>
+        {starting && stop && (
+          <Button variant="outline" className={styles.action} onClick={stop}>
             取消等待
-          </button>
+          </Button>
         )}
         {resumable && (
-          <button type="button" disabled={!settled} onClick={retry}>
+          <Button
+            variant="primary"
+            className={styles.action}
+            disabled={!settled}
+            onClick={retry}
+          >
             {status === 'restart-confirmation'
               ? '打开员工'
               : status === 'cancelled'
                 ? '继续'
                 : '重试'}
-          </button>
+          </Button>
         )}
         {status === 'unknown' && (
-          <button type="button" onClick={() => location.reload()}>
+          <Button
+            variant="outline"
+            className={styles.action}
+            onClick={() => location.reload()}
+          >
             刷新页面
-          </button>
+          </Button>
         )}
-        {canReturn && settled && (
-          <a
-            href="/chatflow/4.0"
-            target={inFrameTransition ? '_top' : undefined}
-          >
-            返回员工页
-          </a>
-        )}
+        {canReturn && settled && <a href="/chatflow/4.0">返回员工页</a>}
         {status === 'sign-in' && settled && (
-          <a
-            href="/login?next=%2Fchatflow%2F4.0"
-            target={inFrameTransition ? '_top' : undefined}
-          >
-            重新登录
-          </a>
+          <a href="/login?next=%2Fchatflow%2F4.0">重新登录</a>
         )}
       </section>
     </div>
