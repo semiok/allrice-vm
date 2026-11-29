@@ -90,10 +90,26 @@ it('joins a superseding background read and still reports failure after a write 
   const background = source.refresh();
   await Promise.resolve();
   expect(released).not.toHaveBeenCalled();
+  expect(source.getSnapshot()).toMatchObject({
+    page: pending,
+    loading: false,
+    revalidating: true,
+  });
   reject(Error('Refresh failed'));
   await Promise.all([receipt, background]);
   expect(released).toHaveBeenCalledOnce();
   expect(source.getSnapshot().error).not.toBe('');
+  expect(source.getSnapshot().revalidating).toBe(false);
+});
+
+it('lets first activation join the initial read without changing post-commit refresh behavior', async () => {
+  const list = vi.fn().mockResolvedValue(empty);
+  const source = createEmployeeMemoryList(list);
+  const initial = source.refresh(undefined, { joinInitial: true });
+  expect(source.refresh(undefined, { joinInitial: true })).toBe(initial);
+  await source.refresh();
+  await initial;
+  expect(list).toHaveBeenCalledTimes(2);
 });
 
 it('publishes pending, confirmed and cleared states through the same snapshot', async () => {

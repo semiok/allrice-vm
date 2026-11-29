@@ -428,7 +428,10 @@ export function EmployeePanelsHeader({
       : undefined;
   const memoryPending = useSyncExternalStore(
     memory?.subscribe ?? noUnreadSubscription,
-    () => memory?.getSnapshot().page?.counts.pending ?? 0,
+    () => {
+      const state = memory?.getSnapshot();
+      return state?.error ? 0 : (state?.page?.counts.pending ?? 0);
+    },
     () => 0,
   );
   return snapshot ? (

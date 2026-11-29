@@ -85,11 +85,8 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
       createEmployeeMemoryList(client.list, props.lifetimeSignal),
     [client, props.listSource, props.lifetimeSignal],
   );
-  const { page, error, loading, accessRevision } = useSyncExternalStore(
-    list.subscribe,
-    list.getSnapshot,
-    list.getSnapshot,
-  );
+  const { page, error, loading, revalidating, accessRevision } =
+    useSyncExternalStore(list.subscribe, list.getSnapshot, list.getSnapshot);
   useEffect(() => {
     alive.current = true;
     return () => {
@@ -122,7 +119,10 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
     [client, clearPrivate, available],
   );
   const load = useCallback(
-    (signal?: AbortSignal, options?: { silent: boolean }) => {
+    (
+      signal?: AbortSignal,
+      options?: { silent?: boolean; joinInitial?: boolean },
+    ) => {
       if (available() && !signal?.aborted)
         return list.refresh(props.listSource ? undefined : signal, options);
     },
@@ -131,9 +131,9 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
   useEffect(() => {
     if (props.active === false) return;
     const controller = new AbortController();
-    void load(controller.signal);
+    void load(controller.signal, { joinInitial: Boolean(props.listSource) });
     return () => controller.abort();
-  }, [load, props.active, props.refreshKey]);
+  }, [load, props.active, props.refreshKey, props.listSource]);
   useEffect(() => {
     if (props.listSource) return;
     if (props.pageWrites)
@@ -212,6 +212,7 @@ function Manager(props: Props & { writes: MemoryWriteStore }) {
         employeeName={props.employeeName ?? 'AI 员工'}
         rows={page ? [...page.pending, ...page.active] : []}
         loading={loading}
+        revalidating={revalidating}
         error={error}
         onReload={() => void load(undefined, { silent: false })}
         onReadSource={readSource}

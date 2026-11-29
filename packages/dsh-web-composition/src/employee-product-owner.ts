@@ -1007,7 +1007,7 @@ export function installEmployeeProductOwner(ctx: Context) {
         panelSelection,
       );
       refreshUnread();
-      void memory?.refresh();
+      void memory?.refresh(undefined, { joinInitial: true });
     })
     .catch(() => {});
   return true;

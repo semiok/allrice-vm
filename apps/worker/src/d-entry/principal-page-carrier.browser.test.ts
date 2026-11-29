@@ -251,6 +251,7 @@ it
       '.wasm': 'application/wasm',
     };
     const f = await fixture({ ...live, directory: release.directory });
+    if (memoryRefresh) await f.host.useNativeEvents();
     const titleChanges = new EventEmitter();
     let projectionSeq = 0;
     let nativeTitle: string | undefined;
@@ -928,10 +929,13 @@ it
     let memoryRow: Omit<EmployeeMemoryRecord, 'details'> | undefined;
     let memoryReads = 0;
     let candidateReads = 0;
+    let promotedReads = 0;
     const releaseCandidate = deferred();
+    const releasePromoted = deferred();
     if (memoryRefresh)
       closes.push(async () => {
         releaseCandidate.resolve();
+        releasePromoted.resolve();
       });
     const reads: unknown[] = [];
     const materialReads: {
@@ -972,6 +976,10 @@ it
           if (pending.length) {
             candidateReads++;
             await releaseCandidate.promise;
+          }
+          if (active.length) {
+            promotedReads++;
+            await releasePromoted.promise;
           }
           return await copy(
             Response.json({
@@ -2126,6 +2134,8 @@ it
       const panel = workbench.getByRole('region', { name: '个人记忆' });
       const empty = panel.getByText('还没有记忆', { exact: true });
       await empty.waitFor();
+      await editor.fill('');
+      await expect.poll(() => nativeEventOpens).toBeGreaterThan(0);
       const root = summary('root').sessionId;
       f.host.host.emit('api-session/status', root, true);
       await workbench
@@ -2154,6 +2164,20 @@ it
       });
       await pending.getByText(candidate.summary, { exact: true }).waitFor();
       await pending.getByRole('button', { name: '确认', exact: true }).click();
+      await expect.poll(() => promotedReads).toBeGreaterThan(0);
+      await workbench
+        .getByRole('tab', { name: /记忆/ })
+        .getByRole('button', { name: /^(关闭|Close)$/ })
+        .click();
+      await panel.waitFor({ state: 'hidden' });
+      await hasPending.click();
+      const confirming = pending.getByRole('button', {
+        name: '确认',
+        exact: true,
+      });
+      await confirming.waitFor();
+      expect(await confirming.isDisabled()).toBe(true);
+      releasePromoted.resolve();
       await noPending.waitFor();
       await pending.waitFor({ state: 'detached' });
       await panel

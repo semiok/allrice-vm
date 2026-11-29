@@ -7,6 +7,7 @@ import {
 type Snapshot = {
   page: MemoryList | null;
   loading: boolean;
+  revalidating: boolean;
   error: string;
   accessRevision: number;
 };
@@ -19,6 +20,7 @@ export function createEmployeeMemoryList(
   let snapshot: Snapshot = {
     page: null,
     loading: true,
+    revalidating: false,
     error: '',
     accessRevision: 0,
   };
@@ -39,6 +41,7 @@ export function createEmployeeMemoryList(
     update({
       page: null,
       loading: false,
+      revalidating: false,
       error: memoryReadFailed,
       accessRevision: snapshot.accessRevision + 1,
     });
@@ -50,8 +53,15 @@ export function createEmployeeMemoryList(
       return () => listeners.delete(listener);
     },
     clear,
-    refresh(caller?: AbortSignal, { silent = true } = {}) {
+    refresh(caller?: AbortSignal, { silent = true, joinInitial = false } = {}) {
       if (caller?.aborted || owner?.aborted) return;
+      if (
+        joinInitial &&
+        snapshot.loading &&
+        pending &&
+        !pending.controller.signal.aborted
+      )
+        return pending.done;
       const reportErrors = !silent || pending?.reportErrors === true;
       pending?.controller.abort();
       const controller = new AbortController();
@@ -60,6 +70,8 @@ export function createEmployeeMemoryList(
         ...(owner ? [owner] : []),
         ...(caller ? [caller] : []),
       ]);
+      if (reportErrors && !snapshot.revalidating)
+        update({ revalidating: true });
       const done = (async () => {
         try {
           const page = await list(signal);
@@ -71,7 +83,10 @@ export function createEmployeeMemoryList(
             update({ loading: false, error: memoryReadFailed });
         }
       })().finally(() => {
-        if (pending?.controller === controller) pending = undefined;
+        if (pending?.controller === controller) {
+          pending = undefined;
+          if (snapshot.revalidating) update({ revalidating: false });
+        }
         // A write receipt still waits for the current list if another refresh
         // supersedes its own request.
         else return pending?.done;
