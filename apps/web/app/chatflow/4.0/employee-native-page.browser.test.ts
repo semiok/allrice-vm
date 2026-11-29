@@ -2,7 +2,8 @@ import type { DEntryIdentity } from '@allrice/contracts';
 import { DataAccessError } from '@allrice/database';
 import { createRequire } from 'node:module';
 import { randomUUID } from 'node:crypto';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { mkdir } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Duplex } from 'node:stream';
 import type { Browser } from '../../../../worker/node_modules/playwright-core/index.js';
@@ -18,6 +19,7 @@ import {
   pageClosing,
   pageEditorMounted,
   pageNavigate,
+  pageNativeThreadSelected,
 } from '../../../lib/d-entry/page-messages';
 
 const suite =
@@ -40,7 +42,7 @@ async function exerciseMultiEmployeeNavigation(
   const employees = names.map((name) => ({
     id: randomUUID(),
     isDefault: false,
-    currentVersion: { id: randomUUID(), manifest: { name } },
+    currentVersion: { id: String(randomUUID()), manifest: { name } },
   }));
   const [a, b, c, d, e] = employees.map((employee) => employee.id) as [
     string,
@@ -49,6 +51,10 @@ async function exerciseMultiEmployeeNavigation(
     string,
     string,
   ];
+  const createdEmployee = randomUUID();
+  const createReceipt = deferred<void>();
+  const createSeen = deferred<void>();
+  const createPosts: unknown[] = [];
   const threads = new Map<string, string>(
     [a, b, d, e].map((employee) => [employee, randomUUID()]),
   );
@@ -63,6 +69,8 @@ async function exerciseMultiEmployeeNavigation(
   const releaseClose = deferred<void>();
   const context = await browser.newContext({
     viewport: { width: 1440, height: 900 },
+    hasTouch: true,
+    reducedMotion: 'reduce',
   });
   try {
     await context.routeWebSocket(
@@ -105,6 +113,11 @@ async function exerciseMultiEmployeeNavigation(
     await page.route('**/api/v1/d-entry/native-prewarm', async (route) => {
       const { selection } = route.request().postDataJSON();
       warmups.push(selection.employeeInstanceId);
+      if (
+        selection.employeeInstanceId === createdEmployee &&
+        warmups.filter((id) => id === createdEmployee).length === 1
+      )
+        return route.fulfill({ status: 503 });
       if (selection.employeeInstanceId === c) {
         const attempt = warmups.filter((id) => id === c).length;
         if (attempt === 1) return route.fulfill({ status: 503 });
@@ -145,14 +158,15 @@ async function exerciseMultiEmployeeNavigation(
     );
     await page.route('**/api/v1/sessions?entry=4.0', async (route) => {
       const { selection, operationId } = route.request().postDataJSON();
+      expect([c, createdEmployee]).toContain(selection.employeeInstanceId);
       expect(selection).toEqual({
         workspaceId: identity.workspaceId,
-        employeeInstanceId: c,
+        employeeInstanceId: selection.employeeInstanceId,
       });
       expect(operationId).toBeUndefined();
       creates.push(selection.employeeInstanceId);
       const threadId = randomUUID();
-      threads.set(c, threadId);
+      threads.set(selection.employeeInstanceId, threadId);
       await route.fulfill({ json: { ...selection, threadId } });
     });
     await page.route('**/api/v1/d-entry/identity?**', async (route) => {
@@ -190,7 +204,12 @@ async function exerciseMultiEmployeeNavigation(
       await route.fulfill({
         contentType: 'text/html',
         body: [
-          '<!doctype html><meta charset="utf-8">',
+          '<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="/outer.css">',
+          employee === createdEmployee
+            ? '<script>window.__waitForEditor = true;</script>'
+            : employee === b
+              ? '<script>window.__resumeQuestion = true;</script>'
+              : '',
           '<script data-scope-id="' +
             scopeId +
             '">' +
@@ -231,6 +250,33 @@ async function exerciseMultiEmployeeNavigation(
     const editor = frame.getByRole('textbox', { name: '消息' });
     await editor.waitFor();
     await editor.fill('甲的草稿');
+    const evidence = process.env.ALLRICE_RUN_PASS_A_EVIDENCE;
+    const captures = evidence
+      ? resolve(process.env.HOME!, '..', 'evidence', evidence, 'handoff')
+      : undefined;
+    async function applyTheme(colorScheme: 'light' | 'dark') {
+      await page.emulateMedia({ colorScheme });
+      for (const document of page.frames())
+        await document.evaluate((dark) => {
+          window.document.body.toggleAttribute('data-ds-dark-theme', dark);
+        }, colorScheme === 'dark');
+    }
+    async function capture(stage: string) {
+      if (!captures) return;
+      await mkdir(captures, { recursive: true });
+      for (const width of [1440, 390]) {
+        await page.setViewportSize({ width, height: 900 });
+        for (const colorScheme of ['light', 'dark'] as const) {
+          await applyTheme(colorScheme);
+          await page.screenshot({
+            path: join(captures, `${stage}-${width}-${colorScheme}.png`),
+            animations: 'disabled',
+          });
+        }
+      }
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await applyTheme('light');
+    }
     const currentEmployee = () =>
       new URL(page.url()).searchParams.get('employeeInstanceId');
     const choose = async (index: number, id: string) => {
@@ -240,15 +286,15 @@ async function exerciseMultiEmployeeNavigation(
       await editor.waitFor();
     };
     await employeeButton(2).click();
-    await frame
+    await page
       .getByRole('alert')
       .getByText('可以点重试，或者返回员工页。')
       .waitFor();
     expect(currentEmployee()).toBe(a);
     expect(warmups).toEqual([a, c]);
     expect(creates).toEqual([]);
-    await frame.getByRole('button', { name: '重试', exact: true }).click();
-    const waiting = frame
+    await page.getByRole('button', { name: '重试', exact: true }).click();
+    const waiting = page
       .locator('[data-employee-transition]')
       .getByRole('status');
     await waiting
@@ -263,13 +309,47 @@ async function exerciseMultiEmployeeNavigation(
         .isVisible(),
     ).toBe(true);
     expect(creates).toEqual([]);
-    await frame.getByRole('button', { name: '取消等待', exact: true }).click();
+    const layer = page.getByRole('dialog', { name: '打开员工工作台' });
+    const overlay = await layer.boundingBox();
+    expect(overlay).toEqual({ x: 0, y: 0, width: 1440, height: 900 });
+    expect(await page.locator('iframe:visible').count()).toBe(0);
+    const oldFrame = page.locator('iframe').first();
+    expect(
+      await oldFrame.evaluate(
+        (node: HTMLIFrameElement) =>
+          node.contentDocument?.documentElement.inert,
+      ),
+    ).toBe(true);
+    await capture('cold-capacity-wait');
+    const cancelWaiting = layer.getByRole('button', {
+      name: '取消等待',
+      exact: true,
+    });
+    await page.keyboard.press('Shift+Tab');
+    expect(
+      await cancelWaiting.evaluate((node) => node === document.activeElement),
+    ).toBe(true);
+    await page.mouse.click(40, 100);
+    await page.touchscreen.tap(50, 120);
+    await page.keyboard.press('Tab');
+    await page.keyboard.press('Control+k');
+    expect(
+      await layer.evaluate((node) => node.contains(document.activeElement)),
+    ).toBe(true);
+    expect(warmups).toEqual([a, c, c]);
+    await cancelWaiting.click();
     await capacityCancellation.promise;
-    const continueButton = frame.getByRole('button', {
+    const continueButton = page.getByRole('button', {
       name: '继续',
       exact: true,
     });
     expect(await continueButton.isDisabled()).toBe(true);
+    for (const key of ['Tab', 'Shift+Tab']) {
+      await page.keyboard.press(key);
+      expect(
+        await layer.evaluate((node) => node === document.activeElement),
+      ).toBe(true);
+    }
     expect(capacityDeletes).toEqual(['DELETE']);
     expect(creates).toEqual([]);
     allowCapacityCancellation.resolve();
@@ -282,7 +362,10 @@ async function exerciseMultiEmployeeNavigation(
     expect(creates).toEqual([c]);
     await editor.fill('丙的草稿');
 
-    await choose(1, b);
+    await employeeButton(1).click();
+    await expect.poll(currentEmployee).toBe(b);
+    await frame.getByRole('button', { name: '回答已有问题' }).click();
+    await editor.waitFor();
     await choose(0, a);
     expect(await editor.inputValue()).toBe('甲的草稿');
     await choose(2, c);
@@ -292,7 +375,7 @@ async function exerciseMultiEmployeeNavigation(
     await employeeButton(3).click();
     await firstClose.promise;
     await expect
-      .poll(() => frame.locator('[data-employee-transition]').count())
+      .poll(() => page.locator('[data-employee-transition]').count())
       .toBe(1);
     expect(currentEmployee()).toBe(c);
     expect(opens).toEqual([a, c, b]);
@@ -316,7 +399,127 @@ async function exerciseMultiEmployeeNavigation(
       .waitFor();
     await dialog.getByRole('button', { name: '取消', exact: true }).click();
     expect(await editor.inputValue()).toBe('丙的草稿');
+
+    await page.route('**/api/v1/employee-instances', async (route) => {
+      const payload = route.request().postDataJSON();
+      createPosts.push(payload);
+      createSeen.resolve();
+      await createReceipt.promise;
+      const version = {
+        kind: 'tenant_version',
+        employeeVersionId: identity.employeeVersionId,
+      };
+      const now = '2026-11-27T00:00:00.000Z';
+      employees.push({
+        id: createdEmployee,
+        isDefault: false,
+        currentVersion: {
+          id: identity.employeeVersionId,
+          manifest: { name: payload.profile.name },
+        },
+      });
+      await route.fulfill({
+        status: 201,
+        json: {
+          instance: {
+            id: createdEmployee,
+            assignmentId: createdEmployee,
+            organizationId: identity.organizationId,
+            workspaceId: identity.workspaceId,
+            ownerId: identity.personId,
+            kind: 'custom',
+            revision: 1,
+            profile: payload.profile,
+            source: version,
+            creationSource: version,
+            createdAt: now,
+            updatedAt: now,
+          },
+        },
+      });
+    });
+    await frame.getByRole('button', { name: '创建员工', exact: true }).click();
+    await dialog.locator('[data-employee-name]').fill('刚创建的员工');
+    await dialog.getByRole('button', { name: '确认创建' }).click();
+    await createSeen.promise;
+    await capture('create-submitting');
+    createReceipt.resolve();
+    const retry = layer.getByRole('button', { name: '重试', exact: true });
+    await expect.poll(() => retry.isEnabled()).toBe(true);
+    expect(await page.locator('iframe:visible').count()).toBe(0);
+    expect(createPosts).toHaveLength(1);
+    await retry.click();
+    await expect
+      .poll(() =>
+        page.frames().some((child) => child.url().includes(createdEmployee)),
+      )
+      .toBe(true);
+    const pendingFrame = page
+      .frames()
+      .find((child) => child.url().includes(createdEmployee))!;
+    await pendingFrame
+      .locator('#app [role="textbox"], #app input')
+      .first()
+      .waitFor({ state: 'attached' });
+    expect(await page.locator('iframe:visible').count()).toBe(0);
+    const previous = page
+      .frames()
+      .find((child) => child.parentFrame() && child.url().includes(c));
+    expect(previous).toBeDefined();
+    await previous!.evaluate((type) => {
+      const scopeId = document.getElementById('app')!.dataset.scopeId;
+      parent.postMessage({ type, scopeId }, location.origin);
+    }, pageEditorMounted);
+    const retainedURL = page.url();
+    const retainedHistory = await page.evaluate(() => history.length);
+    await previous!.evaluate(
+      ({ type, selection }) => {
+        const scopeId = document.getElementById('app')!.dataset.scopeId;
+        parent.postMessage(
+          { type, scopeId, resourceScopeId: scopeId, selection },
+          location.origin,
+        );
+      },
+      {
+        type: pageNativeThreadSelected,
+        selection: {
+          workspaceId: identity.workspaceId,
+          employeeInstanceId: c,
+          threadId: randomUUID(),
+        },
+      },
+    );
+    await capture('created-opening');
+    expect(await layer.isVisible()).toBe(true);
+    expect(page.url()).toBe(retainedURL);
+    expect(await page.evaluate(() => history.length)).toBe(retainedHistory);
+    await pendingFrame.evaluate(() =>
+      window.dispatchEvent(new Event('release-editor')),
+    );
+    await expect.poll(() => layer.isVisible()).toBe(true);
+    await pendingFrame.evaluate(() => {
+      const conversation = document.querySelector<HTMLElement>(
+        '[data-conversation-content]',
+      )!;
+      conversation
+        .querySelector('input')!
+        .setAttribute('data-composer-input', '');
+    });
+    expect(await layer.isVisible()).toBe(true);
+    await pendingFrame.evaluate(() => {
+      document.querySelector<HTMLElement>(
+        '[data-conversation-content]',
+      )!.dataset.contentPhase = 'hero';
+    });
+    await expect.poll(currentEmployee).toBe(createdEmployee);
+    await editor.waitFor();
+    expect(await layer.count()).toBe(0);
+    expect(await editor.isEditable()).toBe(true);
+    expect(await editor.inputValue()).toBe('');
+    expect(createPosts).toHaveLength(1);
+    expect(creates.filter((id) => id === createdEmployee)).toHaveLength(1);
   } finally {
+    createReceipt.resolve();
     releaseClose.resolve();
     allowCapacityCancellation.resolve();
     await context.close();
@@ -326,7 +529,7 @@ async function exerciseMultiEmployeeNavigation(
 suite('4.0 browser cold entry', () => {
   it(
     'waits, cancels and retries prewarm, then opens the first and next owned page',
-    { timeout: 45_000 },
+    { timeout: 90_000 },
     async () => {
       const f = await fixture();
       const { workspaceId, employeeInstanceId } = f.selection;
@@ -340,7 +543,11 @@ suite('4.0 browser cold entry', () => {
       const bundle: { outputFiles: { path: string; text: string }[] } =
         await require('esbuild').build({
           stdin: {
-            contents: `import { createRoot } from 'react-dom/client';
+            contents: `import './app/dsh-upstream/design-platform.css';
+          import './app/dsh-upstream/base.css';
+          import '@allrice/ui/tokens.css';
+          import './app/styles/base.css';
+          import { createRoot } from 'react-dom/client';
           import { useSyncExternalStore, useState } from 'react';
           import { EmployeeNativePage } from './app/chatflow/4.0/employee-native-page';
           import { EmployeeFirstStart } from './app/chatflow/4.0/employee-first-start';
@@ -360,18 +567,21 @@ suite('4.0 browser cold entry', () => {
               const snapshot = useSyncExternalStore(port.subscribe, port.getSnapshot);
               const [draft, setDraft] = useState(() => localStorage.getItem(storageKey) ?? '');
               const [creating, setCreating] = useState(false);
-              return snapshot && <><EmployeeSidebarView {...snapshot.tree} collapsed={false}/>
+              const [question, setQuestion] = useState(window.__resumeQuestion);
+              return snapshot && <><div id="chat-sidebar"><EmployeeSidebarView {...snapshot.tree} collapsed={false}/></div>
                 {snapshot.error && <p role="alert">{snapshot.error}</p>}
                 <button onClick={() => setCreating(true)}>创建员工</button>
                 {creating && <EmployeeCreateDialog {...port.createEmployee} personal onClose={() => setCreating(false)}/>}
-                <div data-conversation-region="chat"><label>消息<input value={draft} onChange={e => {
+                <div data-conversation-region="chat" data-conversation-content data-content-phase={window.__waitForEditor ? 'settling' : 'active'}><span data-allrice-hero-brand>AllRice</span><div data-composer-seat>{question && <div data-plan-review-key="continued"><button onClick={() => setQuestion(false)}>回答已有问题</button></div>}<label hidden={question}>消息<input data-composer-input={!window.__waitForEditor || undefined} value={draft} onChange={e => {
                   setDraft(e.target.value); localStorage.setItem(storageKey, e.target.value);
-                }}/></label></div></>;
+                }}/></label></div></div></>;
             }
             installEmployeeProductOwner({ effect() {}, inject() {}, provide(name, port) {
               if (name !== 'allriceEmployeeSidebar') return;
               root.render(<Sidebar port={port}/>);
-              parent.postMessage({type: '${pageEditorMounted}', scopeId: owner.scopeId}, location.origin);
+              const mounted = () => parent.postMessage({type: '${pageEditorMounted}', scopeId: owner.scopeId}, location.origin);
+              if (window.__waitForEditor) window.addEventListener('release-editor', mounted, { once: true });
+              else mounted();
             }});
           } else createRoot(document.getElementById('root')).render(new URLSearchParams(location.search).has("employeeInstanceId")
             ? <EmployeeNativePage prepare query={location.search.slice(1)} />
@@ -486,7 +696,7 @@ suite('4.0 browser cold entry', () => {
           const scopeId = address.searchParams.get('scopeId')!;
           documents.push(address.searchParams.get('threadId')!);
           return html(`<!doctype html><head><script data-scope-id="${scopeId}">${initialDocumentLifecycle}</script></head>
-          <body><button id="new">新建对话</button><label>消息<textarea></textarea></label>
+          <body><div id="chat-sidebar"></div><button id="new">新建对话</button><div data-conversation-content data-content-phase="active"><div data-composer-seat><label>消息<textarea data-composer-input></textarea></label></div></div>
           <script>
             window.publishMount = () => parent.postMessage(${JSON.stringify({ type: pageEditorMounted, scopeId })}, location.origin);
             document.querySelector('#new').onclick = () => parent.postMessage(${JSON.stringify({ type: pageNavigate, scopeId, selection: employee })}, location.origin);
@@ -1110,13 +1320,22 @@ suite('4.0 browser cold entry', () => {
         await firstStart
           .getByText('给员工起个名字，建好后就能打开工作台。', { exact: true })
           .waitFor();
-        await firstStart
-          .getByRole('button', { name: '创建员工', exact: true })
-          .click();
+        const create = firstStart.getByRole('button', {
+          name: '创建员工',
+          exact: true,
+        });
+        await create.click();
         const dialog = firstStart.getByRole('dialog', {
           name: '创建 AI 员工',
           exact: true,
         });
+        await dialog.locator('[data-employee-name]').waitFor();
+        await firstStart.keyboard.press('Escape');
+        await dialog.waitFor({ state: 'detached' });
+        expect(
+          await create.evaluate((button) => button === document.activeElement),
+        ).toBe(true);
+        await create.click();
         await dialog
           .getByPlaceholder('例如：文案专家、财务专员', { exact: true })
           .fill('文案专家');

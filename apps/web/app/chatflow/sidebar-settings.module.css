@@ -79,12 +79,12 @@
 .nativePasswordRow {
   padding: 16px 0;
   color: var(--dsw-alias-label-primary);
-  font-size: 14px;
-  line-height: 22px;
+  font-size: var(--dsw-font-s-14-font-size);
+  line-height: var(--dsw-font-s-14-line-height);
 }
 .nativePasswordTitle {
   color: var(--dsw-alias-label-primary);
-  font-size: 14px;
+  font-size: var(--dsw-font-s-14-font-size);
 }
 .nativePasswordBody {
   padding-top: 8px;
@@ -218,11 +218,11 @@
   gap: 7px;
   font-size: 12px;
 }
-.passwordForm input {
+.passwordForm label > span {
   width: 100%;
-  border: 1px solid var(--dsw-alias-border-primary);
-  border-radius: 9px;
-  padding: 10px 12px;
+  min-width: 0;
+}
+.passwordForm input {
   font: inherit;
 }
 .passwordForm button {

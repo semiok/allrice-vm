@@ -76,7 +76,6 @@ export function AccountPasswordSettings({
       if (!scope?.signal.aborted) setPending(false);
     }
   }
-  const PasswordInput = nativeSettings ? Input : 'input';
   return (
     <div
       className={
@@ -111,7 +110,7 @@ export function AccountPasswordSettings({
             >
               <label>
                 当前密码
-                <PasswordInput
+                <Input
                   {...field('currentPassword')}
                   type="password"
                   autoComplete="current-password"
@@ -120,7 +119,7 @@ export function AccountPasswordSettings({
               </label>
               <label>
                 新密码
-                <PasswordInput
+                <Input
                   {...field('newPassword')}
                   type="password"
                   autoComplete="new-password"
@@ -131,7 +130,7 @@ export function AccountPasswordSettings({
               </label>
               <label>
                 确认新密码
-                <PasswordInput
+                <Input
                   {...field('confirmPassword')}
                   type="password"
                   autoComplete="new-password"

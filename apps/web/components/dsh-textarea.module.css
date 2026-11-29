@@ -1,0 +1,22 @@
+.field {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  padding: var(--ar-space-2) var(--ar-space-3);
+  border: 0.5px solid var(--dsw-alias-border-l4);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+  resize: vertical;
+}
+.field::placeholder {
+  color: var(--dsw-alias-label-tertiary);
+}
+.field:focus {
+  border-color: var(--dsw-alias-state-business-primary);
+  outline: none;
+}
+.field:disabled {
+  color: var(--dsw-alias-label-tertiary);
+}

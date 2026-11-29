@@ -93,14 +93,16 @@ export function DocumentToolbar(props: {
         />
         <Tooltip label="下载" side="bottom" delayMs={500} portal>
           {props.onDownload ? (
-            <button
+            <Button
+              variant="ghost"
+              size="sm"
               type="button"
               className={styles.download}
               onClick={props.onDownload}
               aria-label="下载"
             >
               <IconDownloadOutlineRegular size={20} />
-            </button>
+            </Button>
           ) : (
             <a
               className={styles.download}

@@ -41,6 +41,7 @@ import {
   compareApprovedPanelPixels,
   readPanelPixelBrowser,
 } from './employee-panels-pixel-approvals';
+import { projectPanelReferenceAlert } from './employee-panels-reference-origin';
 import {
   createSyntheticPanelsData,
   panelsClock,
@@ -1094,6 +1095,94 @@ suite('installed native employee panels with synthetic business owner', () => {
       .waitFor({ state: 'visible' });
   });
 
+  it.each([
+    [1440, 'light'],
+    [1440, 'dark'],
+    [390, 'light'],
+    [390, 'dark'],
+  ] as const)(
+    'renders native version actions and preserves desktop lookup errors at %i/%s',
+    async (width, theme) => {
+      await page.setViewportSize({ width, height: 1000 });
+      await command('setTheme', theme);
+      await page.waitForFunction(
+        (dark) => document.body.hasAttribute('data-ds-dark-theme') === dark,
+        theme === 'dark',
+      );
+      let reads = 0;
+      await page.route('**/api/present.host', (route) => {
+        reads++;
+        return reads === 1
+          ? route.fulfill({ json: { name: 'missing desktop availability' } })
+          : route.fulfill({
+              json: {
+                name: 'isolated headless host',
+                available: false,
+                fileManager: null,
+              },
+            });
+      });
+      await command('openSession', sessions[1]!);
+      const card = page.locator('[data-presented-files-row]').first();
+      const action = card.getByRole('button', {
+        name: '查看详情',
+        exact: true,
+      });
+      await action.waitFor();
+      const group = card.locator('..');
+      const error = group.getByText('无法读取主机桌面信息', { exact: true });
+      await error.waitFor();
+      await group.scrollIntoViewIfNeeded();
+      const retry = group.getByRole('button', { name: '重试', exact: true });
+      expect(await retry.isVisible()).toBe(true);
+      expect(
+        await action.evaluate((node) => {
+          const style = getComputedStyle(node);
+          return {
+            height: node.getBoundingClientRect().height,
+            radius: style.borderRadius,
+          };
+        }),
+      ).toEqual({ height: 28, radius: '8px' });
+      await page.screenshot({
+        path: join(artifacts, `b-${width}-${theme}-delivery-host-error.png`),
+      });
+
+      await retry.click();
+      await error.waitFor({ state: 'detached' });
+      const hiddenDesktopNotice = group.locator(
+        'span:empty:has(+ [data-presented-files-row])',
+      );
+      await hiddenDesktopNotice.waitFor({ state: 'attached' });
+      expect(await hiddenDesktopNotice.isVisible()).toBe(false);
+      expect(
+        await group.getByText('此主机没有可用的桌面', { exact: false }).count(),
+      ).toBe(0);
+      expect(reads).toBe(2);
+      await page.screenshot({
+        path: join(artifacts, `b-${width}-${theme}-delivery-headless.png`),
+      });
+      await card.evaluate((node) => {
+        document.addEventListener(
+          'click',
+          (event) => {
+            if (event.composedPath().includes(node))
+              node.setAttribute('data-fixture-bubbled', 'true');
+          },
+          { once: true },
+        );
+      });
+      await action.click();
+      expect(await card.getAttribute('data-fixture-bubbled')).toBeNull();
+      // The native history fixture presents its first file at event 14.
+      await expect
+        .poll(async () => (await evidence()).activeContent)
+        .toBe(
+          `dsh-resource://allrice-delivery-version/${encodeURIComponent(sessions[1]!)}/14/0`,
+        );
+    },
+  );
+
   for (const width of [1440, 390])
     for (const theme of ['light', 'dark'] as const) {
       it(`compares original rev2 content at ${width}/${theme} across all applicable states`, async () => {
@@ -1267,15 +1356,112 @@ suite('installed native employee panels with synthetic business owner', () => {
                 await settle(view);
               }
               const actual = await inspectContent(page, kind, true);
-              const expected = await inspectContent(baseline, kind, true);
               const actualPng = await body(page, kind).screenshot({
                 path: join(artifacts, `${prefix}-native.png`),
                 animations: 'disabled',
               });
-              const expectedPng = await body(baseline, kind).screenshot({
+              const referencePane = body(baseline, kind);
+              const historicalPng = await referencePane.screenshot({
                 path: join(artifacts, `${prefix}-rev2.png`),
                 animations: 'disabled',
               });
+              let expectedPng = historicalPng;
+              const nativeReloadReference =
+                value === 'denied' &&
+                (kind === 'files' || kind === 'materials');
+              let reloadAlert:
+                | { x: number; y: number; width: number; height: number }
+                | undefined;
+              const expected = await (async () => {
+                if (!nativeReloadReference)
+                  return inspectContent(baseline, kind, true);
+                // Preserve the original replay. For the approved B change,
+                // derive a second reference by replacing just its retry
+                // control with the RC.2 Button from this independent Host.
+                const alert = referencePane.getByRole('alert');
+                const [paneBox, before] = await Promise.all([
+                  referencePane.boundingBox(),
+                  alert.boundingBox(),
+                ]);
+                const original = await alert
+                  .getByRole('button', {
+                    name: '重新加载',
+                    exact: true,
+                  })
+                  .elementHandle();
+                try {
+                  await original.evaluate((original) => {
+                    const probes = document.querySelectorAll(
+                      '[data-reference-native-reload]',
+                    );
+                    const native = probes[0];
+                    if (
+                      probes.length !== 1 ||
+                      !(native instanceof HTMLButtonElement) ||
+                      native.textContent !== original.textContent
+                    )
+                      throw Error(
+                        'Missing independent native reload reference',
+                      );
+                    const replacement = native.cloneNode(
+                      true,
+                    ) as HTMLButtonElement;
+                    replacement.setAttribute(
+                      'data-reference-native-reload',
+                      'comparison',
+                    );
+                    original.replaceWith(replacement);
+                  });
+                  const updated = await referencePane.screenshot({
+                    path: join(artifacts, `${prefix}-rev2-native-reload.png`),
+                    animations: 'disabled',
+                  });
+                  const after = await alert.boundingBox();
+                  if (!paneBox || !before || !after)
+                    throw Error('Missing reference alert geometry');
+                  const left = Math.floor(Math.min(before.x, after.x));
+                  const top = Math.floor(Math.min(before.y, after.y));
+                  reloadAlert = {
+                    x: left - paneBox.x,
+                    y: top - paneBox.y,
+                    width:
+                      Math.ceil(
+                        Math.max(
+                          before.x + before.width,
+                          after.x + after.width,
+                        ),
+                      ) - left,
+                    height:
+                      Math.ceil(
+                        Math.max(
+                          before.y + before.height,
+                          after.y + after.height,
+                        ),
+                      ) - top,
+                  };
+                  // Repainting the old Host's alert can also rerasterize its
+                  // untouched toolbar. Compare those areas to the original.
+                  expectedPng = projectPanelReferenceAlert(
+                    historicalPng,
+                    updated,
+                    reloadAlert,
+                  );
+                  await writeFile(
+                    join(artifacts, `${prefix}-rev2-with-native-alert.png`),
+                    expectedPng,
+                  );
+                  return await inspectContent(baseline, kind, true);
+                } finally {
+                  await original.evaluate((old) => {
+                    document
+                      .querySelector(
+                        '[data-reference-native-reload="comparison"]',
+                      )
+                      ?.replaceWith(old);
+                  });
+                  await original.dispose();
+                }
+              })();
               const scope = {
                 mode: 'rev2-panel',
                 viewport: page.viewportSize(),
@@ -1307,6 +1493,13 @@ suite('installed native employee panels with synthetic business owner', () => {
                 expected,
                 pixels,
                 pixelApproval,
+                ...(nativeReloadReference && {
+                  nativeReloadReference,
+                  reloadAlert,
+                  historicalSha256: createHash('sha256')
+                    .update(historicalPng)
+                    .digest('hex'),
+                }),
                 pointer,
                 referenceCarrier: reference.metadataSha256,
                 referenceEvidence: await baseline.evaluate(() =>
@@ -1540,6 +1733,16 @@ suite('installed native employee panels with synthetic business owner', () => {
                   `${prefix} visual parity (${pixels.changedPixels} differing pixels)`,
                 )
                 .toBe(true);
+              if (nativeReloadReference) {
+                const oldReload = compareApprovedPanelPixels(
+                  pixelBrowser,
+                  scope,
+                  expectedPng,
+                  historicalPng,
+                  rasterControls,
+                );
+                expect(oldReload.accepted).toBe(false);
+              }
               if (prefix === '1440-light-denied-materials') {
                 expect(rasterControls?.actual.searchIcon).toBeTruthy();
                 expect(rasterControls?.actual.searchIcon).toEqual(
@@ -1611,6 +1814,39 @@ suite('installed native employee panels with synthetic business owner', () => {
         await baseline.close();
       }, 180_000);
     }
+
+  it('opens exact delivery details in the locked AllRice Chinese locale', async () => {
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    await command('setTheme', 'light');
+    await page.route('**/api/present.host', (route) =>
+      route.fulfill({
+        json: {
+          name: 'isolated headless host',
+          available: false,
+          fileManager: null,
+        },
+      }),
+    );
+    await command('openSession', sessions[1]!);
+    const card = page.locator('[data-presented-files-row]').first();
+    expect(await page.locator('html').getAttribute('lang')).toBe(
+      'zh-x-allrice',
+    );
+    const action = card.getByRole('button', {
+      name: '查看详情',
+      exact: true,
+    });
+    await action.waitFor();
+    await page.screenshot({
+      path: join(artifacts, 'b-1440-light-delivery-details.png'),
+    });
+    await action.click();
+    await expect
+      .poll(async () => (await evidence()).activeContent)
+      .toBe(
+        `dsh-resource://allrice-delivery-version/${encodeURIComponent(sessions[1]!)}/14/0`,
+      );
+  });
 
   it('keeps all native/runtime errors visible for the whole file', async () => {
     for (const observation of observations.values()) await observation.flush();

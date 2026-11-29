@@ -1,0 +1,180 @@
+import ts from 'typescript';
+
+export function unwrapped(node) {
+  while (
+    node &&
+    (ts.isParenthesizedExpression(node) ||
+      ts.isAsExpression(node) ||
+      ts.isSatisfiesExpression(node))
+  ) {
+    node = node.expression;
+  }
+  return node;
+}
+
+export function literal(node) {
+  return node && ts.isStringLiteralLike(node) ? node.text : undefined;
+}
+
+export function member(node) {
+  if (ts.isPropertyAccessExpression(node))
+    return [node.expression, node.name.text];
+  if (ts.isElementAccessExpression(node))
+    return [node.expression, literal(node.argumentExpression)];
+  return [];
+}
+
+export function nameOf(node, source) {
+  if (ts.isComputedPropertyName(node))
+    return literal(unwrapped(node.expression));
+  return literal(node) ?? node.getText(source);
+}
+
+function checkerFor(source) {
+  const options = {
+    jsx: ts.JsxEmit.Preserve,
+    noLib: true,
+    noResolve: true,
+    types: [],
+  };
+  const host = ts.createCompilerHost(options);
+  host.getSourceFile = (name) =>
+    name === source.fileName ? source : undefined;
+  return ts.createProgram([source.fileName], options, host).getTypeChecker();
+}
+
+/** Follow only statically identifiable values in this source file. The public
+ * compiler binder keeps a local parameter or mutable variable from borrowing
+ * a same-named outer const's style. */
+export function staticExpressions(source) {
+  let checker;
+  function declarationOf(node) {
+    checker ??= checkerFor(source);
+    const parent = node.parent;
+    const symbol = ts.isShorthandPropertyAssignment(parent)
+      ? checker.getShorthandAssignmentValueSymbol(parent)
+      : checker.getSymbolAtLocation(node);
+    return symbol?.valueDeclaration ?? symbol?.declarations?.[0];
+  }
+  function* values(input, visited = new Set()) {
+    const node = unwrapped(input);
+    if (!node || visited.has(node)) return;
+    const ancestors = new Set(visited);
+    ancestors.add(node);
+    if (ts.isIdentifier(node)) {
+      const decl = declarationOf(node);
+      if (
+        decl &&
+        ts.isVariableDeclaration(decl) &&
+        decl.parent.flags & ts.NodeFlags.Const
+      ) {
+        yield* values(decl.initializer, ancestors);
+      } else yield node;
+    } else if (ts.isConditionalExpression(node)) {
+      yield* values(node.whenTrue, ancestors);
+      yield* values(node.whenFalse, ancestors);
+    } else if (
+      ts.isBinaryExpression(node) &&
+      (node.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken ||
+        node.operatorToken.kind === ts.SyntaxKind.BarBarToken ||
+        node.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken)
+    ) {
+      yield* values(node.left, ancestors);
+      yield* values(node.right, ancestors);
+    } else if (
+      ts.isPropertyAccessExpression(node) ||
+      ts.isElementAccessExpression(node)
+    ) {
+      const [object, key] = member(node);
+      if (key === undefined) {
+        yield node;
+        return;
+      }
+      const { optional, assignments } = lookup(object, key, ancestors);
+      for (const [, value] of assignments) yield* values(value, ancestors);
+      if (optional) yield node;
+    } else yield node;
+  }
+  function resolveProperty(records, prior) {
+    const survives =
+      !records.length || records.some((entry) => !entry || entry.optional);
+    return {
+      optional: survives && (!prior || prior.optional),
+      assignments: [
+        ...(survives && prior ? prior.assignments : []),
+        ...records.flatMap((entry) => entry?.assignments ?? []),
+      ],
+    };
+  }
+
+  function* propertyTables(input, visited) {
+    for (const candidate of values(input, visited)) {
+      const table = new Map();
+      if (ts.isObjectLiteralExpression(candidate)) {
+        const ancestors = new Set([...(visited ?? []), candidate]);
+        for (const property of candidate.properties) {
+          if (ts.isSpreadAssignment(property)) {
+            const options = [...propertyTables(property.expression, ancestors)];
+            const keys = new Set(
+              options.flatMap((option) => [...option.keys()]),
+            );
+            for (const key of keys) {
+              const replacements = options.map((option) => option.get(key));
+              table.set(key, resolveProperty(replacements, table.get(key)));
+            }
+            continue;
+          }
+          if (!property.name) continue;
+          const keys = ts.isComputedPropertyName(property.name)
+            ? new Set(
+                [...values(property.name.expression, ancestors)].map(literal),
+              )
+            : new Set([nameOf(property.name, source)]);
+          if (keys.size !== 1) continue;
+          const [key] = keys;
+          if (key === undefined) continue;
+          // Last own property wins. Accessors and methods have a known key
+          // but do not expose a static data value.
+          const value = ts.isPropertyAssignment(property)
+            ? property.initializer
+            : ts.isShorthandPropertyAssignment(property)
+              ? property.name
+              : undefined;
+          table.set(key, {
+            optional: false,
+            assignments: value ? [[property, value, key]] : [],
+          });
+        }
+      }
+      yield table;
+    }
+  }
+  function lookup(input, key, visited) {
+    return resolveProperty(
+      [...propertyTables(input, visited)].map((table) => table.get(key)),
+    );
+  }
+  function* properties(input) {
+    for (const table of propertyTables(input))
+      for (const entry of table.values()) yield* entry.assignments;
+  }
+  function* styles(object) {
+    for (const [property, initializer, key] of properties(object)) {
+      if (!key) continue;
+      const name = key.startsWith('--')
+        ? key
+        : key.replace(/[A-Z]/g, (char) => '-' + char.toLowerCase());
+      for (const value of values(initializer)) {
+        const text =
+          literal(value) ??
+          (ts.isNumericLiteral(value) ||
+          (ts.isPrefixUnaryExpression(value) &&
+            ts.isNumericLiteral(value.operand))
+            ? value.getText(source)
+            : undefined);
+        if (text !== undefined) yield { node: property, name, text };
+      }
+    }
+  }
+  return { declarationOf, values, lookup, styles };
+}

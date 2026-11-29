@@ -50,7 +50,9 @@ export function useSessionArchive({
   entry,
   lifetime,
   archiveActiveSession,
+  listRoot,
 }: {
+  listRoot?: React.RefObject<HTMLElement | null>;
   selectedSession?: Session;
   workspace: Workspace | null;
   headers: Record<string, string>;
@@ -83,6 +85,7 @@ export function useSessionArchive({
     scope: string;
     sessionId: string;
     title: string;
+    returnFocus?: () => void;
   } | null>(null);
   const [copied, setCopied] = useState(false);
   const [loadError, setLoadError] = useState<{
@@ -624,9 +627,36 @@ export function useSessionArchive({
             icon={<IconEditOutlineRegular size={14} />}
             disabled={editing === session.id}
             onSelect={() => {
+              const root =
+                listRoot?.current ??
+                document.getElementById('chat-sidebar') ??
+                document;
+              const row = root.querySelector<HTMLElement>(
+                `[data-row-key="session:${CSS.escape(session.id)}"]`,
+              );
+              const label = employeeTranslate('actions.session.aria', {
+                name: props.displayTitle,
+              });
+              const trigger = Array.from(
+                row?.querySelectorAll('button') ?? [],
+              ).find((button) => button.getAttribute('aria-label') === label);
               closeMenu();
               setError('');
-              setRename({ scope, sessionId: session.id, title: session.title });
+              setRename({
+                scope,
+                sessionId: session.id,
+                title: session.title,
+                returnFocus: () => {
+                  if (!row?.isConnected) return;
+                  const newer = row.ownerDocument.activeElement?.closest(
+                    '[aria-modal="true"]',
+                  );
+                  if (newer && !newer.contains(row)) return;
+                  // The trailing menu is hidden until its row has hover or focus.
+                  row.focus({ preventScroll: true });
+                  trigger?.focus({ preventScroll: true });
+                },
+              });
             }}
           >
             重命名
@@ -704,7 +734,6 @@ export function useSessionArchive({
       },
       [scope, filter, onActivities],
     ),
-    legacyOverlayOpen: rename?.scope === scope,
     filter,
     setFilter,
     loading,
@@ -727,6 +756,7 @@ export function useSessionArchive({
           <SessionRenameDialog
             key={rename.sessionId}
             title={rename.title}
+            returnFocus={rename.returnFocus}
             busy={editing === rename.sessionId}
             error={error}
             onClose={() => setRename(null)}

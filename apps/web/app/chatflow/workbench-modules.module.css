@@ -14,7 +14,7 @@
   height: 32px;
   padding: 0;
   border: 0;
-  border-radius: 8px;
+  border-radius: var(--dsw-radius-sm);
   background: transparent;
   cursor: pointer;
 }
@@ -131,9 +131,9 @@
   text-align: left;
   padding: 20px 22px;
   border: 1px solid var(--dsw-alias-border-l2);
-  border-radius: 18px;
-  background: var(--dsw-alias-bg-l1, var(--dsw-alias-bg-base));
-  box-shadow: 0 2px 6px #00000003;
+  border-radius: var(--dsw-radius-lg);
+  background: var(--dsw-alias-bg-layer-1);
+  box-shadow: var(--dsw-elevation-soft);
   cursor: pointer;
   transition:
     background 130ms,

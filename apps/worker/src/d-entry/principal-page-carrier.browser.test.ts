@@ -3231,21 +3231,23 @@ it
         },
         { times: 1 },
       );
+      // Browser history remains a way to withdraw the selection. The old
+      // employee sidebar is inaccessible while the new document is opening.
+      await page.evaluate(() =>
+        history.pushState(history.state, '', location.href),
+      );
       await choose(b);
       const cancelledScope = await reachDocument.promise;
-      const pending = workbench.locator('[data-employee-transition]');
-      await pending.getByText('正在打开工作台', { exact: true }).waitFor();
-      expect(await workbench.locator('#chat-sidebar').isVisible()).toBe(true);
-      const header = await workbench
-        .locator('header:has(> [data-conversation-header-leading])')
-        .boundingBox();
-      const transition = await pending.boundingBox();
-      expect(header?.height).toBeGreaterThan(0);
-      expect(transition?.y).toBeGreaterThanOrEqual(
-        header!.y + header!.height - 0.5,
-      );
+      const pending = page.getByRole('dialog', { name: '打开员工工作台' });
+      await pending.getByRole('heading', { name: '工作台已就绪' }).waitFor();
+      expect(await page.locator('iframe:visible').count()).toBe(0);
+      expect(await pending.boundingBox()).toEqual({
+        x: 0,
+        y: 0,
+        ...page.viewportSize(),
+      });
       try {
-        await choose(a);
+        await page.goBack();
         await pending.waitFor({ state: 'detached' });
         await expect.poll(() => page.locator('iframe').count()).toBe(1);
         await expect.poll(() => joinedScopes.has(cancelledScope)).toBe(true);
@@ -3860,7 +3862,10 @@ it
           .count(),
       ).toBe(0);
       await closeWorkbenchPane('root', 'hello-word.md');
-      const detail = workbench.getByRole('button', { name: '查看此版本详情' });
+      const detail = workbench.getByRole('button', {
+        name: '查看详情',
+        exact: true,
+      });
       await detail.first().click();
       await workbench.getByText('该次交付固定版本', { exact: true }).waitFor();
       await closeWorkbenchPane('root', '交付成果');

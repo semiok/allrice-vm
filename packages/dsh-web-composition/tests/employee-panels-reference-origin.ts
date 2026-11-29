@@ -80,6 +80,46 @@ export function cropPanelsOriginFrame(
       start + rect.width * 4,
     );
   }
+  return encodeRgbaPng(rect.width, rect.height, raw);
+}
+
+/** Replace the entire reference alert with the independently rendered alert.
+ * Every other pixel stays from the original reference capture. */
+export function projectPanelReferenceAlert(
+  originalPng: Buffer,
+  updatedPng: Buffer,
+  alert: PanelsCausalSnapshot['root'],
+) {
+  const original = screenshotPixels(originalPng);
+  const updated = screenshotPixels(updatedPng);
+  const { x, y, width, height } = alert;
+  if (
+    original.width !== updated.width ||
+    original.height !== updated.height ||
+    ![x, y, width, height].every(Number.isInteger) ||
+    x < 0 ||
+    y < 0 ||
+    width <= 0 ||
+    height <= 0 ||
+    x + width > original.width ||
+    y + height > original.height
+  )
+    throw Error('Reference alert must fit both equal-sized panel captures');
+  const stride = original.width * 4;
+  const raw = Buffer.alloc((stride + 1) * original.height);
+  for (let row = 0; row < original.height; row++) {
+    const source = row * stride;
+    const target = row * (stride + 1) + 1;
+    original.rgba.copy(raw, target, source, source + stride);
+    if (row >= y && row < y + height) {
+      const start = source + x * 4;
+      updated.rgba.copy(raw, target + x * 4, start, start + width * 4);
+    }
+  }
+  return encodeRgbaPng(original.width, original.height, raw);
+}
+
+function encodeRgbaPng(width: number, height: number, raw: Buffer) {
   const chunk = (type: string, data: Buffer) => {
     const body = Buffer.concat([Buffer.from(type), data]);
     const size = Buffer.alloc(4),
@@ -89,8 +129,8 @@ export function cropPanelsOriginFrame(
     return Buffer.concat([size, body, checksum]);
   };
   const header = Buffer.alloc(13);
-  header.writeUInt32BE(rect.width, 0);
-  header.writeUInt32BE(rect.height, 4);
+  header.writeUInt32BE(width, 0);
+  header.writeUInt32BE(height, 4);
   header[8] = 8;
   header[9] = 6;
   return Buffer.concat([

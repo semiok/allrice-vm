@@ -4662,14 +4662,22 @@ suite('U1 mounted employee Workflow host', () => {
           .boundingBox();
         expect(back?.width).toBe(40);
         expect(back?.height).toBe(40);
+        const input = form.getByRole('textbox', {
+          name: '仓库链接',
+          exact: true,
+        });
         expect(
-          await form
-            .getByRole('textbox', { name: '仓库链接', exact: true })
-            .evaluate((node) => {
-              const css = getComputedStyle(node);
-              return [css.fontSize, css.lineHeight];
-            }),
+          await input.evaluate((node) => {
+            const css = getComputedStyle(node);
+            return [css.fontSize, css.lineHeight];
+          }),
         ).toEqual(width < 700 ? ['16px', '24px'] : ['14px', '22px']);
+        const hit = await input.boundingBox();
+        expect(hit?.height).toBeGreaterThanOrEqual(40);
+        await f.page.touchscreen.tap(hit!.x + 2, hit!.y + 2);
+        expect(
+          await input.evaluate((node) => node === document.activeElement),
+        ).toBe(true);
         expect(
           await form.evaluate((node) => node.scrollWidth <= node.clientWidth),
         ).toBe(true);

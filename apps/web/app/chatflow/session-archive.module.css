@@ -19,6 +19,7 @@
   place-items: center;
   flex: none;
   width: 40px;
+  height: auto;
   border: 0;
   border-left: 1px solid var(--dsw-alias-border-l2);
   border-radius: 0 11px 11px 0;
