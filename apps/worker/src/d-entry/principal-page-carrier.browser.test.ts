@@ -923,6 +923,7 @@ it
     const unary: string[] = [];
     const startupReplies = new Map<string, unknown>();
     let nativeEventOpens = 0;
+    let readyNativeEvents = 0;
     const startupMethods = new Set([
       'session/list',
       'dynamicCordisRunner/inventory',
@@ -2160,6 +2161,12 @@ it
       });
       socket.on('framereceived', ({ payload }) => {
         const frame = JSON.parse(payload.toString());
+        if (
+          streams.get(frame.streamId) === '$events' &&
+          frame.type === 'item' &&
+          frame.value.type === 'ready'
+        )
+          readyNativeEvents++;
         if (frame.type === 'item' && frame.value.type === 'directory-changed')
           directoryNotices.push(frame.value.scopeId);
         if (
@@ -2712,10 +2719,6 @@ it
           socketCount: before.socketCount + replacements,
         });
         if (memoryDraftReconnect) {
-          await workbench
-            .getByLabel('工作台入口')
-            .getByRole('button', { name: '记忆', exact: true })
-            .click();
           const draft = workbench
             .getByRole('dialog', { name: /新增记忆/ })
             .getByLabel(/一句话/);
@@ -2763,7 +2766,7 @@ it
       const empty = panel.getByText('还没有记忆', { exact: true });
       await empty.waitFor();
       await editor.fill('');
-      await expect.poll(() => nativeEventOpens).toBeGreaterThan(0);
+      await expect.poll(() => readyNativeEvents).toBeGreaterThan(0);
       const root = summary('root').sessionId;
       f.host.host.emit('api-session/status', root, true);
       await workbench

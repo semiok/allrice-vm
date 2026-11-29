@@ -330,6 +330,8 @@ export function openNativePageCarrier(
               scopeId = value.scopeId;
               refreshingSkills = undefined;
               carrierSelection = { ...selection, threadId: value.threadId };
+              for (const streamId of value.retiredStreams ?? [])
+                unconfirmedStreams.delete(streamId);
               // Use the same FIFO as native snapshots and stream terminals.
               nativeMux?.postMessage({ type: 'scope', issued: value });
             }

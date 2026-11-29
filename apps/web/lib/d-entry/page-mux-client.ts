@@ -9,6 +9,7 @@ import type { BeginPageWrite } from './page-write-safety';
 // counts as a possible write until its Worker stream ends successfully.
 const readOnlyStreams = new Set([
   '$events',
+  'job/follow',
   'job/list',
   'remoteAccess/follow',
   'session/control',

@@ -147,9 +147,14 @@ export function createEmployeeMemoryPageWrites() {
             assertTab();
           },
         });
-        const result = await (intent.action === 'save'
-          ? client.save(intent.pair, intent.row)
-          : client[intent.action](intent.row));
+        const prepared = beginEmployeePageWrite(frame?.()?.document);
+        const result = await Promise.resolve()
+          .then(() =>
+            intent.action === 'save'
+              ? client.save(intent.pair, intent.row)
+              : client[intent.action](intent.row),
+          )
+          .finally(() => prepared?.(true));
         await state.notify?.(source);
         return result;
       },

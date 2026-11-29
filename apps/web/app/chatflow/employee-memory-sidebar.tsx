@@ -73,6 +73,7 @@ function Sidebar(props: Props) {
   const [selected, setSelected] = useState<MemorySidebarRow | null>(null);
   const [detail, setDetail] = useState<MemorySidebarDetail | null>(null);
   const [editing, setEditing] = useState(false);
+  const [draftConflict, setDraftConflict] = useState(false);
   const [deleting, setDeleting] = useState<MemorySidebarRow | null>(null);
   const [summary, setSummary] = useState('');
   const [details, setDetails] = useState('');
@@ -100,18 +101,20 @@ function Sidebar(props: Props) {
     const draft = props.drafts?.readDraft?.();
     if (!draft) return;
     const row = draft.row;
-    if (
-      row &&
-      !props.rows.some(
-        (current) =>
-          current.id === row.id &&
-          current.revision === row.revision &&
-          current.pairDigest === row.pairDigest &&
-          current.state === row.state,
-      )
-    ) {
+    const current = row && props.rows.find((entry) => entry.id === row.id);
+    if (row && !current) {
       props.drafts?.writeDraft?.(null);
       return;
+    }
+    if (
+      row &&
+      current &&
+      (current.revision !== row.revision ||
+        current.pairDigest !== row.pairDigest ||
+        current.state !== row.state)
+    ) {
+      setDraftConflict(true);
+      setError('记忆已变化，请重新读取后再操作。');
     }
     setSelected(row);
     setSummary(draft.summary);
@@ -159,6 +162,7 @@ function Sidebar(props: Props) {
     setSelected(null);
     setDetail(null);
     setEditing(false);
+    setDraftConflict(false);
     setReading(false);
     setError('');
   }
@@ -170,6 +174,7 @@ function Sidebar(props: Props) {
     setSelected(row);
     setDetail(null);
     setEditing(false);
+    setDraftConflict(false);
     setError('');
     setReading(true);
     try {
@@ -194,6 +199,7 @@ function Sidebar(props: Props) {
     setError('');
     setReading(false);
     setEditing(true);
+    setDraftConflict(false);
   }
   async function mutate(action: () => Promise<void>) {
     if (pendingWrite.current) return;
@@ -232,6 +238,7 @@ function Sidebar(props: Props) {
   }
   const canSave =
     available &&
+    !draftConflict &&
     summary.trim().length > 0 &&
     size(summary) <= 40 &&
     size(details) <= 2000 &&

@@ -750,18 +750,11 @@ export async function openNativeWebOwner(input: {
     );
     return initial.promise;
   }
-  async function readOwnedSessions(
+  function readAfterDispatch<T>(
     caller: AbortSignal,
-    readSettled: () => void,
+    timeoutMs: number,
+    read: (signal: AbortSignal) => Promise<T>,
   ) {
-    // After dispatch, the read belongs to the native owner. Losing a browser
-    // must not discard the answer that proves it joined. Only the exact wire
-    // reply, including a native application error, supplies that proof.
-    const method = TYPERT_REMOTE.methods['session/list'];
-    const args = method
-      .input({ strict: true })
-      .create()
-      .parse({ _request: {} });
     // Keep the original lifetime for a live request. Only a disconnected
     // caller switches to a bounded wait for independently owned retirement.
     const retirement = new AbortController();
@@ -772,25 +765,42 @@ export async function openNativeWebOwner(input: {
         () =>
           retirement.abort(
             new DOMException(
-              'Native catalog retirement timed out',
+              'Native reply retirement timed out',
               'TimeoutError',
             ),
           ),
-        input.launch.auth.timeoutMs,
+        timeoutMs,
       );
       timer.unref();
     };
     caller.addEventListener('abort', disconnected, { once: true });
     if (caller.aborted) disconnected();
-    const result = await readUnaryReply(
-      'session/list',
-      args,
-      AbortSignal.any([signal, retirement.signal]),
-      nativeFullSessionCatalogByteLimit,
-    ).finally(() => {
+    return read(AbortSignal.any([signal, retirement.signal])).finally(() => {
       caller.removeEventListener('abort', disconnected);
       clearTimeout(timer);
     });
+  }
+  async function readOwnedSessions(
+    caller: AbortSignal,
+    readSettled: () => void,
+  ) {
+    // Only the exact wire reply, including a native fault, proves settlement.
+    const method = TYPERT_REMOTE.methods['session/list'];
+    const args = method
+      .input({ strict: true })
+      .create()
+      .parse({ _request: {} });
+    const result = await readAfterDispatch(
+      caller,
+      input.launch.auth.timeoutMs,
+      (active) =>
+        readUnaryReply(
+          'session/list',
+          args,
+          active,
+          nativeFullSessionCatalogByteLimit,
+        ),
+    );
     readSettled();
     if (!result.ok) {
       // Match the native client's reconstruction of a validated JSON fault,
@@ -1469,21 +1479,20 @@ export async function openNativeWebOwner(input: {
         const parsed = method.input({ strict: true }).create().parse(args);
         const write =
           endpoint === 'schedule/update' || endpoint === 'schedule/delete';
-        const current = AbortSignal.any([
-          caller,
-          AbortSignal.timeout(input.launch.auth.timeoutMs),
-        ]);
+        const deadline = AbortSignal.timeout(input.launch.auth.timeoutMs);
+        const current = AbortSignal.any([caller, deadline]);
         return readCurrent(current, assertCurrent, async (active) => {
-          const result = await readUnaryReply(
-            endpoint,
-            parsed,
-            // An already-dispatched write owns its reply even when the page leaves.
-            write ? AbortSignal.timeout(input.cleanupTimeoutMs) : active,
-            nativePageRpcByteLimit,
-          ).catch((error: unknown) => {
-            if (write) throw new DEntryScheduleJoinUnknown(error);
-            throw error;
-          });
+          const read = (signal: AbortSignal) =>
+            readUnaryReply(endpoint, parsed, signal, nativePageRpcByteLimit);
+          const result = write
+            ? await readAfterDispatch(
+                caller,
+                input.cleanupTimeoutMs,
+                (signal) => read(AbortSignal.any([signal, deadline])),
+              ).catch((error: unknown) => {
+                throw new DEntryScheduleJoinUnknown(error);
+              })
+            : await read(active);
           return result.ok
             ? {
                 ok: true as const,
