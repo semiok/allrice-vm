@@ -76,6 +76,37 @@
 .computer {
   margin: 20px 0;
 }
+.nativePasswordRow {
+  padding: 16px 0;
+  color: var(--dsw-alias-label-primary);
+  font-size: 14px;
+  line-height: 22px;
+}
+.nativePasswordTitle {
+  color: var(--dsw-alias-label-primary);
+  font-size: 14px;
+}
+.nativePasswordBody {
+  padding-top: 8px;
+}
+.nativePasswordBody > p,
+.nativePasswordForm label {
+  color: var(--dsw-alias-label-secondary);
+}
+.nativePasswordBody > p {
+  margin: 0 0 12px;
+}
+.nativePasswordForm {
+  display: grid;
+  gap: 12px;
+}
+.nativePasswordForm label {
+  display: grid;
+  gap: 4px;
+}
+.nativePasswordForm button {
+  justify-self: start;
+}
 .capabilitySetting {
   display: flex;
   justify-content: space-between;

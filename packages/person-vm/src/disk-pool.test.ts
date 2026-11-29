@@ -1489,6 +1489,193 @@ it('permits authorized deletion and replacement only after the exact prior disk 
   expect((await f.ledger.read(signal())).bound.get(v1.vmId)).toBeDefined();
 });
 
+it('defers only the admin replacement with a historical owner and no exact deletion audit', async () => {
+  const f = await fixture();
+  const first = context();
+  const historical = context();
+  const other = context();
+  await f.ledger.recordOrdinaryOwner(
+    {
+      personId: historical.actor.id,
+      organizationId: historical.organizationId,
+      vmId: randomUUID(),
+    },
+    signal(),
+    async () => {},
+  );
+  const prepare = (rc: RequestContext) =>
+    f.service.diskPreparationPort().prepare(adminTarget(rc), adminGuard());
+
+  await f.pool.refill(signal());
+  await expect(prepare(first)).resolves.toBe('prepared');
+  await expect(prepare(historical)).resolves.toBe('deferred');
+  expect(f.events).toHaveBeenCalledWith({ event: 'pool-empty', lane: 'admin' });
+
+  await f.pool.refill(signal());
+  const replacement = (await f.ledger.read(signal())).slots[0];
+  expect(replacement).toMatchObject({ revision: 6, entry: { state: 'ready' } });
+  await expect(prepare(historical)).resolves.toBe('predecessor-unverified');
+  await expect(f.service.create(historical, signal())).rejects.toMatchObject({
+    code: 'CLEANUP_INCOMPLETE',
+  });
+  expect(await f.store.read(historical.actor.id)).toBeNull();
+  expect((await f.ledger.read(signal())).slots[0]).toEqual(replacement);
+  expect(f.platform.binds).toHaveLength(1);
+
+  await expect(prepare(other)).resolves.toBe('prepared');
+  for (let i = 0; i < 3; i++) await f.pool.refill(signal());
+  const { slots, bound } = await f.ledger.read(signal());
+  expect(slots.map(({ entry }) => entry?.state)).toEqual([
+    'ready',
+    'ready',
+    'ready',
+  ]);
+  expect(bound.size).toBe(2);
+});
+
+it('fences the scanner when independent predecessor absence cannot be read', async () => {
+  const f = await fixture();
+  const rc = context();
+  await f.ledger.recordOrdinaryOwner(
+    {
+      personId: rc.actor.id,
+      organizationId: rc.organizationId,
+      vmId: randomUUID(),
+    },
+    signal(),
+    async () => {},
+  );
+  await f.pool.refill(signal());
+  const interrupted = new PersonVmError('PROVIDER_FAILED');
+  vi.spyOn(f.h.disk, 'confirmAbsence').mockRejectedValueOnce(interrupted);
+  await expect(
+    f.service.diskPreparationPort().prepare(adminTarget(rc), adminGuard()),
+  ).rejects.toMatchObject({ code: 'CLEANUP_INCOMPLETE', cause: interrupted });
+  expect((await f.ledger.read(signal())).slots[0]?.entry?.state).toBe('ready');
+  expect(await f.store.read(rc.actor.id)).toBeNull();
+  expect(f.platform.binds).toHaveLength(0);
+});
+
+it('joins the read-only predecessor probe when the scanner is cancelled', async () => {
+  const f = await fixture();
+  const rc = context();
+  await f.ledger.recordOrdinaryOwner(
+    {
+      personId: rc.actor.id,
+      organizationId: rc.organizationId,
+      vmId: randomUUID(),
+    },
+    signal(),
+    async () => {},
+  );
+  await f.pool.refill(signal());
+  const entered = gate();
+  const finish = gate();
+  const cancel = new AbortController();
+  const reason = Error('scanner closing');
+  const inspect = vi
+    .spyOn(f.h.disk, 'confirmAbsence')
+    .mockImplementationOnce(async (_id, probeSignal) => {
+      entered.release();
+      await finish.promise;
+      // The real runner would fail if it had to interrupt its child here.
+      if (probeSignal.aborted) throw new PersonVmError('PROVIDER_FAILED');
+      return true;
+    });
+  const request = f.service.diskPreparationPort().prepare(adminTarget(rc), {
+    ...adminGuard(),
+    signal: cancel.signal,
+  });
+  const closed = request.catch((error: unknown) => error);
+  try {
+    expect(
+      await Promise.race([entered.promise.then(() => 'entered'), closed]),
+    ).toBe('entered');
+    cancel.abort(reason);
+    expect(inspect.mock.calls[0]?.[1].aborted).toBe(false);
+  } finally {
+    finish.release();
+    await closed;
+  }
+  expect(await closed).toBe(reason);
+  expect(f.platform.binds).toHaveLength(0);
+});
+
+it('does not defer when another predecessor still has a disk', async () => {
+  const f = await fixture();
+  const rc = context();
+  await f.pool.refill(signal());
+  const removed = await f.service.create(rc, signal());
+  f.store.rows.delete(rc.actor.id);
+  f.h.disks.delete(removed.vmId);
+
+  const retained = randomUUID();
+  await f.ledger.recordOrdinaryOwner(
+    {
+      personId: rc.actor.id,
+      organizationId: rc.organizationId,
+      vmId: retained,
+    },
+    signal(),
+    async () => {},
+  );
+  f.h.disks.add(retained);
+  await f.pool.refill(signal());
+  const absence = vi.spyOn(f.h.disk, 'confirmAbsence');
+  await expect(
+    f.service.diskPreparationPort().prepare(adminTarget(rc), adminGuard()),
+  ).rejects.toMatchObject({ code: 'CLEANUP_INCOMPLETE' });
+  expect(absence.mock.calls.map(([vmId]) => vmId)).toEqual([
+    removed.vmId,
+    retained,
+  ]);
+  expect(await f.store.read(rc.actor.id)).toBeNull();
+  expect(f.platform.binds).toHaveLength(1);
+  expect([...f.h.disks]).toEqual([retained]);
+});
+
+it('does not defer an unfinished claim hidden by an unverified predecessor', async () => {
+  const f = await fixture();
+  const rc = context();
+  await f.ledger.recordOrdinaryOwner(
+    {
+      personId: rc.actor.id,
+      organizationId: rc.organizationId,
+      vmId: randomUUID(),
+    },
+    signal(),
+    async () => {},
+  );
+  await f.pool.refill(signal());
+  const slot = (await f.ledger.read(signal())).slots[0]!;
+  if (slot.entry?.state !== 'ready') throw Error('Stock proof missing');
+  await f.ledger.append(
+    slot,
+    {
+      ...slot.entry,
+      state: 'claiming',
+      intent: {
+        id: randomUUID(),
+        requestId: randomUUID(),
+        owner: {
+          personId: rc.actor.id,
+          organizationId: rc.organizationId,
+          vmId: randomUUID(),
+        },
+      },
+    },
+    signal(),
+  );
+  await expect(
+    f.service.diskPreparationPort().prepare(adminTarget(rc), adminGuard()),
+  ).rejects.toMatchObject({ code: 'CLEANUP_INCOMPLETE' });
+  expect((await f.ledger.read(signal())).slots[0]?.entry?.state).toBe(
+    'claiming',
+  );
+  expect(await f.store.read(rc.actor.id)).toBeNull();
+  expect(f.platform.binds).toHaveLength(0);
+});
+
 it('preserves the initial target and disk when roster authority is withdrawn during binding', async () => {
   const f = await fixture();
   await f.pool.refill(signal());

@@ -36,6 +36,7 @@ import type {
   PersonVmActivityCursor,
   PersonVmIdleStopDispatch,
   PersonVmIdleStopRequest,
+  PersonVmIdleStopSource,
   PersonVmNativeActivityPort,
   PersonVmPrepareIdleStop,
   PersonVmScheduledIdleAuthority,
@@ -46,7 +47,10 @@ import type {
   PersonVmDiskIdentity,
   PersonVmDiskPort,
 } from './encrypted-disk.ts';
-import type { PersonVmDiskPool } from './disk-pool.ts';
+import {
+  DiskPoolPredecessorUnverified,
+  type PersonVmDiskPool,
+} from './disk-pool.ts';
 import type { DiskPoolOwner } from './disk-pool-platform.ts';
 import type { PersonVmNativePort } from './microsandbox.ts';
 import {
@@ -311,6 +315,11 @@ export class PersonVmService
     idleMs?: number;
     nativeActivity?: PersonVmNativeActivityPort;
     prepareIdleStop?: PersonVmPrepareIdleStop;
+    idleReconcileTimeoutMs?: number;
+    completeIdleActivityRoster?(
+      request: PersonVmIdleStopSource,
+      signal: AbortSignal,
+    ): Promise<void>;
     scheduledIdleAuthority?: PersonVmScheduledIdleAuthority;
     monotonic?: () => number;
   }) {
@@ -417,6 +426,10 @@ export class PersonVmService
     options: {
       allowClosed?: boolean;
       joinOfflinePreparation?: boolean;
+      beforeLease?(identity: {
+        personId: string;
+        organizationId: string;
+      }): Promise<void>;
       beforeClaim?: Parameters<PersonVmStore['withLease']>[1]['beforeClaim'];
       observeRelease?: Parameters<
         PersonVmStore['withLease']
@@ -424,6 +437,7 @@ export class PersonVmService
     } = {},
   ) {
     const identity = await this.identity(context, action, signal);
+    await options.beforeLease?.(identity);
     const foreground =
       this.options.diskPool && (action === 'create' || action === 'start');
     const workWithLease = () =>
@@ -721,6 +735,7 @@ export class PersonVmService
     lease: VmLease,
     signal: AbortSignal,
     allocating = false,
+    verifyAbsentWithoutAudit = false,
   ) {
     return this.options.diskPool?.status(
       row,
@@ -728,12 +743,27 @@ export class PersonVmService
       async (previous) => {
         // Both the exact delete audit and independent disk/key absence must
         // agree before a durable owner can be replaced with a different VM.
-        if (!(await lease.hasCompletedDiskDeletion?.(previous))) return false;
+        const audited =
+          (await lease.hasCompletedDiskDeletion?.(previous)) === true;
+        if (!audited && !verifyAbsentWithoutAudit) return 'unconfirmed';
         signal.throwIfAborted();
-        return (
-          (await this.options.disk.confirmAbsence?.(previous.vmId, signal)) ===
-          true
-        );
+        // Join this extra read-only proof even if the scan is cancelled.
+        // hdiutil reports an interrupted inspection as a provider error.
+        const proofSignal = audited ? signal : AbortSignal.timeout(6_000);
+        try {
+          if (
+            (await this.options.disk.confirmAbsence?.(
+              previous.vmId,
+              proofSignal,
+            )) !== true
+          )
+            return 'unconfirmed';
+        } catch (error) {
+          if (audited) throw error;
+          throw new PersonVmError('CLEANUP_INCOMPLETE', { cause: error });
+        }
+        signal.throwIfAborted();
+        return audited ? 'retired' : 'audit-missing';
       },
       allocating,
     );
@@ -780,10 +810,23 @@ export class PersonVmService
   ) {
     const pool = this.options.diskPool;
     const assertTicket = input.assertPrewarmAuthority;
-    const catalog = await this.creationCatalog(row, lease, signal, true);
+    const needsCandidate = input.lane === 'admin' && !lease.row;
+    const catalog = await this.creationCatalog(
+      row,
+      lease,
+      signal,
+      true,
+      needsCandidate,
+    )?.catch((error: unknown) => {
+      if (needsCandidate && error instanceof DiskPoolPredecessorUnverified)
+        return 'predecessor-unverified' as const;
+      throw error;
+    });
+    // Report this inside the lease so the store can still surface a failure
+    // to release the lease or its connection as its own error.
+    if (catalog === 'predecessor-unverified') return catalog;
     const audit = { requestId: input.requestId, action: input.action };
     const newIdentity = lease.row?.vmId !== row.vmId;
-    const needsCandidate = input.lane === 'admin' && !lease.row;
     if (catalog === 'pending' && !pool?.enabled)
       throw new PersonVmError('CLEANUP_INCOMPLETE');
     if (newIdentity) await this.assertAccountedFormalDisks(lease, signal);
@@ -2386,12 +2429,19 @@ export class PersonVmService
    * read-only shutdown probe; the existing lifecycle lease rechecks the stop. */
   async recoverStoppedEntryWork(binding: PersonVmBinding, signal: AbortSignal) {
     const host = this.admissionHost;
-    if (!host?.hasStoppedEntryRecovery(binding)) return;
+    if (!host?.hasStoppedEntryRecovery(binding)) return false;
     const state = await this.options.native.status(binding, signal);
-    if (state !== 'stopped' && state !== 'absent') return;
-    await this.options.store.withLease(
+    if (state !== 'stopped' && state !== 'absent') return false;
+    const permitId = host.stoppedRosterRecoveryPermit(binding);
+    return this.options.store.withLease(
       binding.personId,
-      { now: this.now, ttlMs: this.options.leaseTtlMs },
+      {
+        now: this.now,
+        ttlMs: this.options.leaseTtlMs,
+        ...(permitId && {
+          stoppedRosterRecovery: { binding, permitId, signal },
+        }),
+      },
       (lease) => host.recoverStoppedEntryPermits(lease, signal, binding),
     );
   }
@@ -2531,10 +2581,13 @@ export class PersonVmService
       identity.organizationId !== binding.organizationId
     )
       throw new PersonVmError('AUTHORIZATION_DENIED');
+    await host?.recoverJoinedPermits(binding.personId, signal, true);
     if (!retained) {
       const state = await this.options.native.status(binding, signal);
       if (state !== 'stopped' && state !== 'absent') return false;
     }
+    if (host?.stoppedRosterRecoveryPermit(binding))
+      await this.recoverStoppedEntryWork(binding, signal);
     return this.leased(
       context,
       'start',
@@ -2708,8 +2761,28 @@ export class PersonVmService
     );
   }
   async stop(context: RequestContext, signal: AbortSignal) {
-    return this.leased(context, 'stop', signal, (lease, _identity, current) =>
-      this.stopOwned(context, lease, current),
+    return this.leased(
+      context,
+      'stop',
+      signal,
+      (lease, _identity, current) => this.stopOwned(context, lease, current),
+      {
+        beforeLease: async (identity) => {
+          const host = this.admissionHost;
+          if (!host) return;
+          await host.recoverJoinedPermits(identity.personId, signal, true);
+          if (!host.hasStoppedRosterRecovery(identity.personId)) return;
+          const row = await this.options.store.read(identity.personId);
+          if (
+            !row?.instanceId ||
+            row.organizationId !== identity.organizationId
+          )
+            return;
+          const binding = bindingOf(row);
+          if (host.stoppedRosterRecoveryPermit(binding))
+            await this.recoverStoppedEntryWork(binding, signal);
+        },
+      },
     );
   }
   private async stopOwned(
@@ -2720,7 +2793,7 @@ export class PersonVmService
   ) {
     if (!admissionOwned) {
       if (lease.row)
-        await this.admissionHost?.recoverJoinedPublicEgress(
+        await this.admissionHost?.recoverJoinedPermits(
           lease.row.personId,
           signal,
         );
@@ -2745,17 +2818,15 @@ export class PersonVmService
     assertAuthority?: PersonVmPrewarmFence['assertAuthority'],
     prepareWake?: PrepareUpgradeWake,
     dispatchUpgradeStop?: PersonVmPrewarmFence['dispatchUpgradeStop'],
+    recoveredRosterStop = false,
   ) {
     const binding = bindingOf(row);
     if (row.holds.length) throw new PersonVmError('VM_ACTIVE');
-    await this.admissionHost?.recoverJoinedPublicEgress(
-      binding.personId,
-      signal,
-    );
+    await this.admissionHost?.recoverJoinedPermits(binding.personId, signal);
     await lease.assertAdmissionOpen(true);
     if (
       !this.admissionShared ||
-      !row.egressReceipt ||
+      (!row.egressReceipt && !recoveredRosterStop) ||
       this.options.hasUnconfirmedEgress?.(binding)
     )
       throw new PersonVmError('CLEANUP_INCOMPLETE');
@@ -2832,12 +2903,13 @@ export class PersonVmService
       return stopped;
     };
     if (previousWorker) {
-      const receipt = this.receipt(binding, row.egressReceipt);
       if (
+        !row.egressReceipt ||
         !this.needsUpgradeStop(row) ||
         !this.options.withPreviousGatewayFenced
       )
         throw new PersonVmError('LEASE_LOST');
+      const receipt = this.receipt(binding, row.egressReceipt);
       if (
         receipt.gatewayPorts.some(
           (port, index) => port !== row.gatewayPorts[index],
@@ -2852,6 +2924,9 @@ export class PersonVmService
         stop,
       );
     }
+    // The local recovery already joined the probe. Read the exact native
+    // status under this lease before cleaning up resources left by the stop.
+    if (recoveredRosterStop) return stop();
     // Release can stop a quiescent VM without waiting out the normal idle
     // interval. Its future native deliveries still need the same wake handoff.
     const activity = this.options.upgradeActivity;
@@ -2928,6 +3003,7 @@ export class PersonVmService
     signal: AbortSignal,
     assertAuthority: PersonVmPrewarmFence['assertAuthority'],
     prepareWake: PrepareUpgradeWake,
+    preflight?: (signal: AbortSignal) => Promise<void>,
   ) {
     if (!this.workerDrain) throw new PersonVmError('AUTHORIZATION_DENIED');
     if (
@@ -2935,6 +3011,17 @@ export class PersonVmService
       (await this.recoverIdleStop(binding, assertAuthority, signal))
     )
       return;
+    await this.admissionHost?.recoverJoinedPermits(
+      binding.personId,
+      signal,
+      true,
+    );
+    let recoveredRosterStop = false;
+    if (this.admissionHost?.stoppedRosterRecoveryPermit(binding)) {
+      await assertAuthority?.(signal);
+      recoveredRosterStop = await this.recoverStoppedEntryWork(binding, signal);
+    }
+    if (!recoveredRosterStop) await preflight?.(signal);
     return this.options.store.withLease(
       binding.personId,
       { now: this.now, ttlMs: this.options.leaseTtlMs },
@@ -2946,7 +3033,7 @@ export class PersonVmService
           throw new PersonVmError('LEASE_LOST');
         if (row.phase === 'stopped' && !row.egressReceipt) return;
         const previousWorker = await this.canStopPreviousWorkerVm(lease, row);
-        if (row.phase !== 'running' && !previousWorker)
+        if (row.phase !== 'running' && !previousWorker && !recoveredRosterStop)
           throw new PersonVmError('ACTIVITY_UNKNOWN');
         await this.stopForUpgrade(
           lease,
@@ -2956,6 +3043,8 @@ export class PersonVmService
           previousWorker,
           assertAuthority,
           prepareWake,
+          undefined,
+          recoveredRosterStop,
         );
       },
     );

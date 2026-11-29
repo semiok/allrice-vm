@@ -9,6 +9,7 @@ import {
   type PersonVmHoldKind,
   type PersonVmLeaseReleaseStage,
 } from './contract.ts';
+import { NATIVE_ROSTER_PREPARATION_OPERATION } from './admission-boundary.ts';
 import type { PersonDisk } from './encrypted-disk.ts';
 import type { DiskPoolLocks, DiskPoolOwner } from './disk-pool-platform.ts';
 import type { PersonVmStartingScope } from './guest-bootstrap.ts';
@@ -94,6 +95,13 @@ type VmLeaseOptions = {
   now: () => Date;
   ttlMs: number;
   deletionAction?: PlatformVmDeletionRequest['action'];
+  /** Only the original Host's joined handle after an exact stopped read.
+   * The recovery operation must recheck native stop under this lease. */
+  stoppedRosterRecovery?: Readonly<{
+    binding: PersonVmBinding;
+    permitId: string;
+    signal: AbortSignal;
+  }>;
   offlinePreparation?: Readonly<{
     mode: 'prepare' | 'join';
     organizationId: string;
@@ -935,13 +943,85 @@ export class PostgresPersonVmStore implements PersonVmStore {
         if (!row || reviewOnly || erasing)
           throw new PersonVmError('LEASE_LOST');
         ownsDurable = true;
-        const [claimed] = await session.query(
-          () => sql`update person_virtual_machines
-          set lease_owner=${token},lease_expires_at=${expires()}
-          where person_id=${personId} and lease_owner is null and vm_id=${row.vmId}
-            and lease_epoch=${row.leaseEpoch} returning vm_id`,
+        const vmId = row.vmId;
+        const leaseEpoch = row.leaseEpoch;
+        const publish = async () => {
+          const [claimed] = await session.query(
+            () => sql`update person_virtual_machines
+            set lease_owner=${token},lease_expires_at=${expires()}
+            where person_id=${personId} and lease_owner is null and vm_id=${vmId}
+              and lease_epoch=${leaseEpoch} returning vm_id`,
+          );
+          if (!claimed) throw new PersonVmError('LEASE_CONFLICT');
+        };
+        if (!stored || !row.instanceId || !('admission_state' in stored)) {
+          await publish();
+          return;
+        }
+        const instanceId = row.instanceId;
+        const recovery = options.stoppedRosterRecovery;
+        const recoverPermit =
+          recovery &&
+          recovery.binding.vmId === vmId &&
+          recovery.binding.personId === personId &&
+          recovery.binding.organizationId === row.organizationId &&
+          recovery.binding.instanceId === instanceId &&
+          recovery.binding.leaseEpoch === leaseEpoch
+            ? recovery.permitId
+            : null;
+        const recoverySignal = recoverPermit ? recovery?.signal : undefined;
+        recoverySignal?.throwIfAborted();
+        await session.query(() =>
+          sql.unsafe('begin isolation level read committed'),
         );
-        if (!claimed) throw new PersonVmError('LEASE_CONFLICT');
+        try {
+          if (recoverySignal) {
+            await session.query(() => sql`set local lock_timeout = '250ms'`);
+            await session.query(() => sql`set local statement_timeout = '2s'`);
+          }
+          recoverySignal?.throwIfAborted();
+          // Admission uses the same VM row lock. Check permits in a second
+          // statement so a preparation that just committed is visible.
+          const [claimable] = await session.query(
+            () => sql`select 1 from person_virtual_machines
+              where person_id=${personId} and lease_owner is null and vm_id=${vmId}
+                and lease_epoch=${leaseEpoch} and instance_id=${instanceId}
+              for update`,
+          );
+          recoverySignal?.throwIfAborted();
+          if (!claimable) throw new PersonVmError('LEASE_CONFLICT');
+          const [preparing] = await session.query(
+            () => sql`select 1 from person_vm_admission_permits
+              where person_id=${personId} and instance_id=${instanceId}
+                and lease_epoch=${leaseEpoch} and participant='entry'
+                and operation_id=${NATIVE_ROSTER_PREPARATION_OPERATION}
+                and permit_id is distinct from ${recoverPermit}::uuid limit 1`,
+          );
+          if (preparing) throw new PersonVmError('LEASE_CONFLICT');
+          recoverySignal?.throwIfAborted();
+          await publish();
+          recoverySignal?.throwIfAborted();
+          await session.query(() => sql.unsafe('commit'));
+        } catch (error) {
+          if (!session.connectionFailure) {
+            try {
+              await session.query(() => sql.unsafe('rollback'));
+            } catch (rollback) {
+              throw new AggregateError(
+                [error, rollback],
+                'VM_LEASE_CLAIM_ROLLBACK_FAILED',
+                { cause: error },
+              );
+            }
+          }
+          recoverySignal?.throwIfAborted();
+          if (
+            recoverySignal &&
+            (error as { code?: unknown } | null)?.code === '55P03'
+          )
+            throw new PersonVmError('LEASE_CONFLICT', { cause: error });
+          throw error;
+        }
       }
       if (ownsDurable) {
         options.beforeClaim?.(row, token, session.signal);

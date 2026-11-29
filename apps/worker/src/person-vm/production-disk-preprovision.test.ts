@@ -466,3 +466,39 @@ it('reports unknown version provenance and skips disk work without stopping the 
     'version-source-unverified',
   );
 });
+
+it('keeps scanning and joins shutdown when one person is fenced before disk work', async () => {
+  const f = fixture();
+  f.page.mockReturnValueOnce({ personIds: [first, second], nextOffset: null });
+  f.input.port.prepare.mockResolvedValueOnce('predecessor-unverified');
+  const owner = f.start();
+
+  await vi.waitFor(() => expect(f.input.port.prepare).toHaveBeenCalledTimes(2));
+  expect(
+    f.input.port.prepare.mock.calls.map(([target]) => target.personId),
+  ).toEqual([first, second]);
+  expect(f.input.observe).toHaveBeenCalledExactlyOnceWith(
+    'predecessor-unverified',
+  );
+  expect(f.feed.close).not.toHaveBeenCalled();
+  await expect(owner.close()).resolves.toBeUndefined();
+  expect(f.feed.close).toHaveBeenCalledOnce();
+  expect(f.input.openFeed).toHaveBeenCalledOnce();
+});
+
+it('preserves a genuine feed close failure and does not start a replacement', async () => {
+  const f = fixture();
+  const failure = Error('feed close incomplete');
+  f.feed.close.mockRejectedValue(failure);
+  f.input.readRoster.mockRejectedValue(Error('source lost'));
+  const owner = f.start(false);
+
+  await vi.waitFor(() =>
+    expect(f.input.observe).toHaveBeenCalledExactlyOnceWith(
+      'cleanup-incomplete',
+    ),
+  );
+  await expect(owner.close()).rejects.toBe(failure);
+  expect(f.feed.close).toHaveBeenCalledOnce();
+  expect(f.input.openFeed).toHaveBeenCalledOnce();
+});

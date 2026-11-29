@@ -14,7 +14,10 @@ import {
 export class EmployeeEntryError extends Error {
   constructor(
     readonly status: number,
-    public readonly reason?: 'response-mismatch' | 'UPGRADE_OPEN_REQUIRED',
+    public readonly reason?:
+      | 'response-mismatch'
+      | 'UPGRADE_OPEN_REQUIRED'
+      | 'EMPLOYEE_INSTANCE_ARCHIVED',
   ) {
     super('Employee entry is unavailable');
   }
@@ -53,7 +56,16 @@ export async function readEmployeeEntryIdentity(
       }),
     { signal, cache: 'no-store', credentials: 'same-origin' },
   );
-  if (!response.ok) throw new EmployeeEntryError(response.status);
+  if (!response.ok) {
+    const body =
+      response.status === 409 ? await response.json().catch(() => null) : null;
+    throw new EmployeeEntryError(
+      response.status,
+      body?.error?.code === 'EMPLOYEE_INSTANCE_ARCHIVED'
+        ? 'EMPLOYEE_INSTANCE_ARCHIVED'
+        : undefined,
+    );
+  }
   const body: unknown = await response.json();
   signal.throwIfAborted();
   return validateEntryIdentity(body, selection);

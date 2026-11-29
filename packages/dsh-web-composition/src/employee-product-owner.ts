@@ -14,6 +14,9 @@ import {
 import { unreadKeys } from '../../../apps/web/app/chatflow/workbench-modules';
 import { createEmployeePanelsHttpClient } from '../../../apps/web/lib/chatflow/employee-panel-data-http';
 import {
+  pageDirectoryChanged,
+  pageDirectoryLoginChanged,
+  pageDirectoryRefresh,
   pageNavigate,
   type ActiveSessionArchiveHost,
   pageEmployeeArchived,
@@ -25,6 +28,7 @@ import {
   pageSkillsRefreshed,
   pageThreadSelected,
   type PageThreadScope,
+  readPageMessage,
 } from '../../../apps/web/lib/d-entry/page-messages';
 import { readEmployeeDocument } from '../../../apps/web/lib/d-entry/profile-browser';
 import { readEmployeeMemoryPageWrites } from '../../../apps/web/lib/memory/employee-memory-page-writes';
@@ -38,6 +42,12 @@ import {
   type EmployeePanelsSnapshot,
 } from './employee-panels';
 import { bindEmployeeSettings } from './employee-settings-port';
+
+import {
+  rememberNativeTitle,
+  retainNativeTitle,
+  type PendingNativeTitle,
+} from './employee-directory-title';
 
 function position<T>() {
   let snapshot: T | null = null;
@@ -90,6 +100,7 @@ export function installEmployeeProductOwner(ctx: Context) {
   let resourceScopeId = scopeId;
   let switchingScope = false;
   const sidebar = position<EmployeeSidebarSnapshot>();
+  const pendingNativeTitles = new Map<string, PendingNativeTitle>();
   const panels = position<EmployeePanelsSnapshot>();
   const panelSelection = (nativeId: string) => {
     if (signal.aborted || switchingScope || nativeId !== activeNativeSession)
@@ -106,6 +117,7 @@ export function installEmployeeProductOwner(ctx: Context) {
       isCurrentRoot: (id) => panelSelection(id) !== null,
       subscribe: panels.subscribe,
     });
+  const loginSessionId = data.loginSessionId;
   const ownerKey = [
     organizationId,
     viewerId,
@@ -117,6 +129,143 @@ export function installEmployeeProductOwner(ctx: Context) {
     'x-allrice-organization-id': organizationId,
     'x-allrice-expected-viewer-id': viewerId,
   };
+  const directoryLifetime = new AbortController();
+  const directorySignal = AbortSignal.any([signal, directoryLifetime.signal]);
+  let directoryRead:
+    { controller: AbortController; replacement: boolean } | undefined;
+  let directoryDirty = false;
+  let employeeToRestore: string | undefined;
+  let nativeTitleRecheck: number | undefined;
+  directorySignal.addEventListener(
+    'abort',
+    () => window.clearTimeout(nativeTitleRecheck),
+    { once: true },
+  );
+
+  function notice(error: string) {
+    const current = sidebar.getSnapshot();
+    if (!signal!.aborted && current) sidebar.update({ ...current, error });
+  }
+
+  function directoryChanged() {
+    if (directorySignal.aborted || !loginSessionId) return;
+    // Do not let a snapshot from before this local write overwrite its receipt.
+    directoryRead?.controller.abort();
+    // Keep a successful restore visible even when a previous-version shell
+    // ignores the notice and another local mutation supersedes the read.
+    if (employeeToRestore || window === parent) void refreshDirectory();
+    if (window === parent) return;
+    parent.postMessage(
+      { type: pageDirectoryChanged, scopeId },
+      location.origin,
+    );
+  }
+
+  async function refreshDirectory() {
+    if (directorySignal.aborted || !loginSessionId || switchingScope) return;
+    const previous = directoryRead;
+    if (previous?.replacement && !previous.controller.signal.aborted) {
+      // One replacement per in-flight round. Later notices still get a
+      // fresh read, while a busy set of slots cannot cancel every response.
+      directoryDirty = true;
+      return;
+    }
+    previous?.controller.abort();
+    const read = new AbortController();
+    directoryRead = { controller: read, replacement: !!previous };
+    directoryDirty = false;
+    const active = AbortSignal.any([directorySignal, read.signal]);
+    const restoring = employeeToRestore;
+    const nativeTitlesAtRequest = new Map(pendingNativeTitles);
+    let restored = false;
+    const query = new URLSearchParams({
+      ...selection,
+      threadId: activeThreadId,
+      entry: '4.0',
+    });
+    try {
+      const response = await fetch('/api/v1/workspace?' + query, {
+        headers: {
+          ...requestHeaders,
+          'x-allrice-expected-session-id': loginSessionId,
+        },
+        signal: active,
+        cache: 'no-store',
+      });
+      if (active.aborted) return;
+      if (response.status === 401)
+        parent.postMessage(
+          { type: pageDirectoryLoginChanged, scopeId },
+          location.origin,
+        );
+      if (!response.ok) return;
+      const fresh = (await response.json()) as Pick<
+        Workspace,
+        'viewerId' | 'workspaceId' | 'organizationId' | 'employees' | 'sessions'
+      >;
+      const current = sidebar.getSnapshot();
+      if (
+        active.aborted ||
+        !current ||
+        fresh.viewerId !== viewerId ||
+        fresh.organizationId !== organizationId ||
+        fresh.workspaceId !== selection.workspaceId
+      )
+        return;
+      const now = performance.now();
+      let retryAt = Infinity;
+      const sessions = fresh.sessions
+        .filter(
+          (session) => session.ownerId === viewerId && !session.archivedAt,
+        )
+        .map((session) => {
+          const pending = pendingNativeTitles.get(session.id);
+          if (!pending) return session;
+          if (
+            !retainNativeTitle(
+              pending,
+              nativeTitlesAtRequest.get(session.id),
+              session.title,
+              now,
+            )
+          ) {
+            pendingNativeTitles.delete(session.id);
+            return session;
+          }
+          if (session.title === pending.title) return session;
+          retryAt = Math.min(retryAt, pending.until);
+          return { ...session, title: pending.title };
+        });
+      window.clearTimeout(nativeTitleRecheck);
+      nativeTitleRecheck = Number.isFinite(retryAt)
+        ? window.setTimeout(() => void refreshDirectory(), retryAt - now)
+        : undefined;
+      const workspace = {
+        ...current.tree.workspace,
+        employees: fresh.employees,
+        sessions,
+      };
+      restored = !!restoring && !!employeeChoice(workspace, restoring);
+      sidebar.update({
+        ...current,
+        tree: { ...current.tree, sessions, workspace },
+      });
+    } catch {
+      // Keep the last authorized directory on a failed background read.
+    } finally {
+      const currentRead = directoryRead?.controller === read;
+      if (currentRead) directoryRead = undefined;
+      if (!active.aborted && restoring && employeeToRestore === restoring) {
+        employeeToRestore = undefined;
+        if (!restored) notice('员工已恢复，暂时无法刷新员工列表。');
+      }
+      if (currentRead && directoryDirty) {
+        directoryDirty = false;
+        void refreshDirectory();
+      }
+    }
+  }
+
   function navigate(
     employeeInstanceId: string,
     target?: string,
@@ -221,6 +370,7 @@ export function installEmployeeProductOwner(ctx: Context) {
   };
   signal.addEventListener('abort', clear, { once: true });
   ctx.effect(() => () => {
+    directoryLifetime.abort();
     signal.removeEventListener('abort', clear);
     document.removeEventListener(pageNativeThreadRegistered, registerThread);
     clear();
@@ -228,6 +378,7 @@ export function installEmployeeProductOwner(ctx: Context) {
   ctx.inject(['uiWorkspace', 'sessions', 'workspaces', 'layout'], (native) => {
     native.effect(() => {
       const list = native.sessions.list;
+      const seenTitles = new Map<string, string>();
       const beginNavigation = () => native.layout.beginNavigation();
       beginNativeNavigation = beginNavigation;
       const reflect = () => {
@@ -245,13 +396,27 @@ export function installEmployeeProductOwner(ctx: Context) {
         let changed = false;
         const sessions = current.tree.sessions.map((session) => {
           const title = titles.get(session.id);
+          const previousNative = seenTitles.get(session.id);
           if (
             !title ||
-            title === session.title ||
+            previousNative === title ||
             sessionEmployeeKey(session) !== selection.employeeInstanceId ||
             session.ownerId !== viewerId
           )
             return session;
+          seenTitles.set(session.id, title);
+          if (previousNative || title !== session.title)
+            pendingNativeTitles.set(
+              session.id,
+              rememberNativeTitle(
+                title,
+                session.title,
+                pendingNativeTitles.get(session.id),
+                performance.now(),
+                previousNative,
+              ),
+            );
+          if (title === session.title) return session;
           changed = true;
           return { ...session, title };
         });
@@ -385,6 +550,7 @@ export function installEmployeeProductOwner(ctx: Context) {
           switchingScope = false;
           activeNativeSession = next.nativeSessionId;
           selectThread(next.threadId);
+          void refreshDirectory();
           parent.postMessage(
             {
               type: pageThreadSelected,
@@ -404,6 +570,7 @@ export function installEmployeeProductOwner(ctx: Context) {
             scopeId: next.scopeId,
           });
           switchingScope = true;
+          directoryRead?.controller.abort();
           pending = {
             scope: next,
             opened: false,
@@ -489,6 +656,7 @@ export function installEmployeeProductOwner(ctx: Context) {
       session.archivedAt !== null
     )
       return;
+    directoryChanged();
     registered.set(receipt.nativeSessionId, {
       threadId: session.id,
       scopeId: receipt.resourceScopeId,
@@ -562,11 +730,15 @@ export function installEmployeeProductOwner(ctx: Context) {
           },
         },
       };
-      function notice(error: string) {
-        const current = sidebar.getSnapshot();
-        if (!signal!.aborted && current) sidebar.update({ ...current, error });
-      }
       sidebar.update(initial);
+      window.addEventListener(
+        'message',
+        (event) => {
+          const message = readPageMessage(event, parent, scopeId);
+          if (message?.type === pageDirectoryRefresh) void refreshDirectory();
+        },
+        { signal: directorySignal },
+      );
       followSelection();
       reflectNativeTitle?.();
       bindEmployeeSidebar(ctx, {
@@ -579,7 +751,10 @@ export function installEmployeeProductOwner(ctx: Context) {
             viewerId,
           },
           headers: requestHeaders,
-          onCreated: (instance) => navigate(instance.id, undefined, true),
+          onCreated(instance) {
+            directoryChanged();
+            navigate(instance.id, undefined, true);
+          },
         },
         management: {
           scopeId: ownerKey,
@@ -598,10 +773,19 @@ export function installEmployeeProductOwner(ctx: Context) {
               stopActivity,
             );
           },
-          onSessionChanged(session) {
+          onSessionChanged(receipt) {
             const current = sidebar.getSnapshot();
-            if (!current || signal.aborted || session.ownerId !== viewerId)
+            const parsed = ChatSessionSchema.safeParse(receipt);
+            if (!current || signal.aborted || !parsed.success) return;
+            const session = parsed.data;
+            if (
+              session.ownerId !== viewerId ||
+              session.organizationId !== organizationId ||
+              session.workspaceId !== selection.workspaceId
+            )
               return;
+            pendingNativeTitles.delete(session.id);
+            directoryChanged();
             const sessions = current.tree.sessions.filter(
               (row) => row.id !== session.id,
             );
@@ -629,7 +813,7 @@ export function installEmployeeProductOwner(ctx: Context) {
             if (session.archivedAt && session.id === activeThreadId)
               navigate(selection.employeeInstanceId, undefined, true);
           },
-          async onEmployeeChanged(instance) {
+          onEmployeeChanged(instance) {
             const current = sidebar.getSnapshot();
             if (
               !current ||
@@ -640,74 +824,10 @@ export function installEmployeeProductOwner(ctx: Context) {
             )
               return;
             const workspace = current.tree.workspace;
-            if (
-              !instance.archivedAt &&
-              !employeeChoice(workspace, instance.id)
-            ) {
-              try {
-                const query = new URLSearchParams({
-                  ...selection,
-                  threadId: activeThreadId,
-                  entry: '4.0',
-                });
-                const response = await fetch('/api/v1/workspace?' + query, {
-                  headers: requestHeaders,
-                  signal,
-                  cache: 'no-store',
-                });
-                if (!response.ok) throw Error('Employee catalog unavailable');
-                const directory = (await response.json()) as Pick<
-                  Workspace,
-                  | 'viewerId'
-                  | 'workspaceId'
-                  | 'organizationId'
-                  | 'employees'
-                  | 'sessions'
-                >;
-                const latest = sidebar.getSnapshot();
-                if (signal.aborted || !latest) return;
-                if (
-                  directory.viewerId !== viewerId ||
-                  directory.organizationId !== organizationId ||
-                  directory.workspaceId !== selection.workspaceId
-                )
-                  throw Error('Employee catalog changed');
-                const choice = employeeChoice(
-                  {
-                    ...latest.tree.workspace,
-                    employees: directory.employees,
-                  },
-                  instance.id,
-                );
-                if (!choice) throw Error('Employee unavailable');
-                if (employeeChoice(latest.tree.workspace, instance.id)) return;
-                const employees = [...latest.tree.workspace.employees, choice];
-                const sessions = [
-                  ...latest.tree.sessions,
-                  ...directory.sessions.filter(
-                    (row) =>
-                      row.ownerId === viewerId &&
-                      !row.archivedAt &&
-                      sessionEmployeeKey(row) === instance.id,
-                  ),
-                ].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-                sidebar.update({
-                  ...latest,
-                  tree: {
-                    ...latest.tree,
-                    sessions,
-                    workspace: {
-                      ...latest.tree.workspace,
-                      employees,
-                      sessions,
-                    },
-                  },
-                });
-              } catch {
-                notice('员工已恢复，暂时无法刷新员工列表。');
-              }
-              return;
-            }
+            const restoring =
+              !instance.archivedAt && !employeeChoice(workspace, instance.id);
+            if (restoring) employeeToRestore = instance.id;
+            directoryChanged();
             if (
               instance.archivedAt &&
               instance.id === selection.employeeInstanceId

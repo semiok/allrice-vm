@@ -21,15 +21,20 @@ export function borrowPageMux(
   const { port1, port2 } = new MessageChannel();
   const events = new EventTarget();
   let readyState: number = WebSocket.CONNECTING;
-  function finish() {
+  function finish(suspended = false) {
     if (readyState === WebSocket.CLOSED) return;
     readyState = WebSocket.CLOSED;
     port1.close();
-    events.dispatchEvent(new CloseEvent('close', { wasClean: true }));
+    events.dispatchEvent(
+      new CloseEvent('close', {
+        wasClean: !suspended,
+        code: suspended ? 1012 : 1000,
+      }),
+    );
   }
   port1.onmessage = ({ data }) => {
-    if (data?.type === 'close') {
-      finish();
+    if (data?.type === 'close' || data?.type === 'suspend') {
+      finish(data.type === 'suspend');
     } else if (data?.type === 'scope' && readyState === WebSocket.OPEN) {
       applyScope?.(data.issued);
     } else if (data?.type === 'open' && readyState === WebSocket.CONNECTING) {
@@ -43,7 +48,7 @@ export function borrowPageMux(
       events.dispatchEvent(new MessageEvent('message', { data: data.data }));
     }
   };
-  port1.onmessageerror = finish;
+  port1.onmessageerror = () => finish();
   parent.postMessage(
     { type: pageMuxAttach, scopeId, resourceScopeId },
     location.origin,

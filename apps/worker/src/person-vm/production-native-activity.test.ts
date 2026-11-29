@@ -40,7 +40,7 @@ function profile() {
   };
 }
 
-function harness() {
+function harness(openedForStop = false) {
   let mono = 0;
   const now = () => Date.parse('2026-11-26T12:00:00Z') + mono;
   const first = profile();
@@ -58,6 +58,7 @@ function harness() {
     createProductionNativeActivity(startup, lifetime, {
       sampleIntervalMs: period,
       scheduleGuardMs: guardMs,
+      openedActivityOwnerForStop: () => openedForStop,
       now,
       monotonic: () => mono,
     });
@@ -114,6 +115,17 @@ function harness() {
     },
   };
 }
+
+it('keeps maintenance-started owners running for a future native reminder', async () => {
+  const original = harness();
+  const materialized = harness(true);
+  for (const h of [original, materialized]) h.nearWake(600_000);
+  expect((await original.sample(0)).snapshot.activity.state).toBe('known');
+  expect((await materialized.sample(0)).snapshot.activity.state).toBe(
+    'unknown',
+  );
+  expect((await materialized.sample(1)).snapshot.activity.state).toBe('known');
+});
 
 it('gives the real admission candidate a complete 20-minute window, after the last slot', async () => {
   const h = harness();

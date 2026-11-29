@@ -202,6 +202,7 @@ export function createProductionPersonVmSources(
             host.providers.employeeRuntimeSettings.employeeMaxRunning,
           ),
           nativeActivity: createProductionNativeActivity(startup, lifetime, {
+            openedActivityOwnerForStop: startup.openedActivityOwnerForStop,
             assertCompleteCensus: (binding, signal) =>
               assertCompleteNativeActivityCensus(startup, binding, signal),
             sampleIntervalMs:

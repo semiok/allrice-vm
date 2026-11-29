@@ -1,4 +1,5 @@
 import { Client } from 'pg';
+import type { Sql, TransactionSql } from 'postgres';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
@@ -311,8 +312,9 @@ export async function subscribeDEntryEmployeeArchive(
 
 export async function confirmDEntryEmployeeArchive(
   identity: Omit<DEntryIdentity, 'threadId' | 'employeeVersionId'>,
+  sql: Sql | TransactionSql = getDatabase(),
 ) {
-  const [row] = await getDatabase()<{ archived: boolean }[]>`
+  const [row] = await sql<{ archived: boolean }[]>`
     select exists (
       select 1 from allrice_employee_instances i
       join allrice_employee_instance_revisions r on r.instance_id=i.id
@@ -397,6 +399,14 @@ export type DEntryAuthorityObservation = Readonly<{
 export class DEntryTicketObserverClosed extends DataAccessError {
   constructor() {
     super('authorization_denied');
+  }
+}
+
+export class DEntryAuthoritySetupCleanupUnknown extends AggregateError {
+  constructor(error: unknown, cleanupError: unknown) {
+    super([error, cleanupError], 'D entry authority cleanup unknown', {
+      cause: error,
+    });
   }
 }
 
@@ -654,11 +664,7 @@ async function watchDEntryAuthority(
     try {
       await close();
     } catch (cleanupError) {
-      throw new AggregateError(
-        [error, cleanupError],
-        'D entry authority cleanup unknown',
-        { cause: error },
-      );
+      throw new DEntryAuthoritySetupCleanupUnknown(error, cleanupError);
     }
     throw error;
   }

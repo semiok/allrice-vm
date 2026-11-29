@@ -261,8 +261,8 @@ export function nativeProfileDocument(
   const receive = (event: MessageEvent) => {
     const data = readPageMessage(event, parent, scopeId);
     if (!data) return;
-    if (data.type === pageRevoked && !lifetime.signal.aborted) {
-      lifetime.abort();
+    if (data.type === pageRevoked) {
+      cancel();
       onRevoked();
     }
     if (
@@ -531,12 +531,15 @@ export function nativeProfileDocument(
           new Promise((resolve) => {
             socket.addEventListener(
               'close',
-              () => {
+              (event) => {
                 channels.delete(socket);
                 resolve();
                 if (peer === socket && !lifetime.signal.aborted) {
-                  lifetime.abort();
-                  onRevoked();
+                  cancel();
+                  // The parent has fenced the lost scope and is retaining
+                  // this document as a non-interactive view during recovery.
+                  if (!(event instanceof CloseEvent) || event.code !== 1012)
+                    onRevoked();
                 }
               },
               { once: true },

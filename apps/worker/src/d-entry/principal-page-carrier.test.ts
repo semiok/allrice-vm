@@ -19,7 +19,11 @@ import { Readable } from 'node:stream';
 import { expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
 import { z } from 'zod';
-import { DataAccessError, EmployeeInstanceError } from '@allrice/database';
+import {
+  DataAccessError,
+  DEntryAuthoritySetupCleanupUnknown,
+  EmployeeInstanceError,
+} from '@allrice/database';
 import { PersonVmError } from '@allrice/person-vm';
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol';
 import Llm from '@deepseek-ai/dsh-llm';
@@ -32,6 +36,8 @@ import {
 import { PendingPublication } from './profile.js';
 import { holdReleasedProfile } from './released-profile.js';
 import {
+  dEntryDirectoryProtocol,
+  dEntryPageReconnectProtocol,
   DEntryProfileBootstrapSchema,
   DEntryProfileGraphSchema,
   DEntrySelectionInputSchema,
@@ -78,15 +84,16 @@ it.each(['close', 'error', 'shutdown'] as const)(
       const pong = once(serverPeer, 'pong');
       expect(await control).toEqual([Buffer.alloc(0)]);
       expect(await pong).toEqual([Buffer.alloc(0)]);
-      // Advance past the reported idle period with no application traffic.
-      for (let tick = 0; tick < 4; tick++) {
+      const idlePings = (30 * 60_000) / 25_000;
+      // Advance through the reported idle period with no application traffic.
+      for (let tick = 1; tick < idlePings; tick++) {
         const nextPing = once(peer, 'ping');
         const nextPong = once(serverPeer, 'pong');
         vi.advanceTimersByTime(25_000);
         expect(await nextPing).toEqual([Buffer.alloc(0)]);
         expect(await nextPong).toEqual([Buffer.alloc(0)]);
       }
-      expect(ping).toHaveBeenCalledTimes(5);
+      expect(ping).toHaveBeenCalledTimes(idlePings);
       expect(messages).not.toHaveBeenCalled();
 
       const closed = once(peer, 'close');
@@ -109,13 +116,209 @@ it.each(['close', 'error', 'shutdown'] as const)(
       await closed;
       expect(cleared).toHaveBeenCalledWith(timer);
       vi.advanceTimersByTime(50_000);
-      expect(ping).toHaveBeenCalledTimes(5);
+      expect(ping).toHaveBeenCalledTimes(idlePings);
     } finally {
       ping.mockRestore();
       intervals.mockRestore();
       cleared.mockRestore();
       vi.useRealTimers();
     }
+  },
+);
+
+it('drops a half-open browser transport and fences the old Worker scope', async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  try {
+    const f = await fixture();
+    const { peer, scopeId, revoked } = await open(f);
+    const pong = vi.spyOn(peer, 'pong').mockImplementation(() => {});
+    const ping = once(peer, 'ping');
+    const closed = once(peer, 'close');
+    vi.advanceTimersByTime(25_000);
+    await ping;
+    expect(pong).toHaveBeenCalledOnce();
+    vi.advanceTimersByTime(25_000);
+    expect((await closed)[0]).toBe(1006);
+    await vi.waitFor(() => expect(revoked.aborted).toBe(true));
+    expect((await f.invoke(scopeId)).status).toBe(404);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('answers a foreground round-trip only on the active owner stream', async () => {
+  const f = await fixture();
+  const { peer, receive, scopeId } = await open(f);
+  send(peer, { type: 'item', streamId: 'life', value: 'ping' });
+  expect(await receive()).toEqual({
+    type: 'item',
+    streamId: 'life',
+    value: 'pong',
+  });
+  expect((await f.invoke(scopeId)).status).toBe(200);
+  closePage(peer);
+  await receive();
+  await receive();
+});
+
+it.each([
+  { legacyWorker: false, legacyPage: false, status: 401 },
+  { legacyWorker: false, legacyPage: true, status: undefined },
+  { legacyWorker: true, legacyPage: false, status: undefined },
+])(
+  'negotiates reconnect only when both ends support it (%j)',
+  async ({ legacyWorker, legacyPage, status }) => {
+    const f = await fixture(undefined, false, false, 3000, legacyWorker);
+    const peer = f.connect(undefined, sessionToken, '', [
+      dEntryDirectoryProtocol,
+      ...(!legacyPage ? [dEntryPageReconnectProtocol] : []),
+    ]);
+    await once(peer, 'open');
+    const receive = messages(peer);
+    expect(peer.protocol).toBe(
+      legacyWorker || legacyPage
+        ? dEntryDirectoryProtocol
+        : dEntryPageReconnectProtocol,
+    );
+    send(peer, {
+      type: 'open',
+      streamId: 'life',
+      endpoint: '$d-entry/page',
+      payload: { args: {} },
+    });
+    const opened = await receive('life');
+    const scopeId = opened.value.scopeReference.scopeId;
+    const closed = once(peer, 'close');
+    f.loginRevoked.abort(new DataAccessError('authentication_required'));
+    expect(await receive('life')).toEqual({
+      type: 'item',
+      streamId: 'life',
+      value: { type: 'revoked', scopeId, ...(status && { status }) },
+    });
+    expect(await receive('life')).toEqual({
+      type: 'item',
+      streamId: 'life',
+      value: { type: 'closed', scopeId },
+    });
+    expect(await receive('life')).toEqual({ type: 'end', streamId: 'life' });
+    await closed;
+  },
+);
+
+it.each(['confirmed', 'unknown'] as const)(
+  'requires exact login, binding and cleanup for reconnect (watcher cleanup %s)',
+  async (cleanup) => {
+    const f = await fixture();
+    const old = await open(f);
+    const proof = {
+      scopeId: old.scopeId,
+      sessionId: f.context.sessionId,
+      identity: f.identity,
+      bindingRef: f.owner.bindingRef,
+    };
+    const reconnect = async (
+      changes: Partial<typeof proof> = {},
+      token = sessionToken,
+    ) => {
+      const socket = f.connect(undefined, token);
+      await once(socket, 'open');
+      const joined = once(socket, 'close');
+      const next = messages(socket);
+      send(socket, {
+        type: 'open',
+        streamId: 'life',
+        endpoint: '$d-entry/page',
+        payload: {
+          args: { reuseEmployee: true, reconnect: { ...proof, ...changes } },
+        },
+      });
+      return { socket, next, joined, result: await next() };
+    };
+    const pending = await reconnect();
+    expect(pending.result).toMatchObject({ type: 'error' });
+    expect((await f.invoke(old.scopeId)).status).toBe(200);
+    closePage(old.peer);
+    await old.receive();
+    await old.receive();
+    await once(old.peer, 'close');
+    expect((await reconnect({}, otherToken)).result).toMatchObject({
+      type: 'error',
+      error: { message: 'ENTRY_LOGIN_REQUIRED' },
+    });
+    expect(
+      (await reconnect({ bindingRef: 'other-epoch' })).result,
+    ).toMatchObject({
+      type: 'error',
+      error: { code: 'gateway/forbidden' },
+    });
+    const admit = vi.mocked(f.data.resolveAdmissionOwner);
+    admit.mockRejectedValueOnce(
+      Error('temporary admission dependency failure'),
+    );
+    const unavailable = await reconnect();
+    expect(unavailable.result).toMatchObject({ type: 'error' });
+    await unavailable.joined;
+
+    const siblingOwnsClaim = deferred();
+    const resolveAdmission = admit.getMockImplementation()!;
+    admit.mockImplementationOnce(async (input) => {
+      siblingOwnsClaim.resolve();
+      return resolveAdmission(input);
+    });
+    const readRoot = f.selectedRoot.getMockImplementation()!;
+    f.selectedRoot
+      .mockImplementationOnce(readRoot) // The upgrade preflight precedes the two opens.
+      .mockImplementationOnce(async () => {
+        await siblingOwnsClaim.promise;
+        throw Error('temporary history read failure');
+      });
+    const withoutRoot = await reconnect();
+    expect(withoutRoot.result).toMatchObject({ type: 'error' });
+    await withoutRoot.joined;
+
+    const siblingWatching = deferred();
+    admit.mockImplementationOnce(async (input) => {
+      siblingWatching.resolve();
+      return resolveAdmission(input);
+    });
+    const watch = f.watch.getMockImplementation()!;
+    f.watch.mockImplementation(async (...args) => {
+      if (DEntrySelectionInputSchema.parse(args[1]).threadId) {
+        await siblingWatching.promise;
+        const setup = new AggregateError(
+          [Error('temporary PG connection failure')],
+          'temporary watcher setup failure',
+        );
+        throw cleanup === 'unknown'
+          ? new DEntryAuthoritySetupCleanupUnknown(setup, Error('join unknown'))
+          : setup;
+      }
+      return watch(...args);
+    });
+    try {
+      const withoutAuthority = await reconnect();
+      expect(withoutAuthority.result).toMatchObject({ type: 'error' });
+      await withoutAuthority.joined;
+    } finally {
+      f.watch.mockImplementation(watch);
+    }
+    const recovered = await reconnect();
+    if (cleanup === 'unknown') {
+      expect(recovered.result).toMatchObject({ type: 'error' });
+      await recovered.joined;
+      return;
+    }
+    expect(recovered.result).toMatchObject({
+      type: 'item',
+      value: { type: 'opened' },
+    });
+    expect(recovered.result.value.scopeReference.scopeId).not.toBe(old.scopeId);
+    // A browser that never got the opened frame still retries the original
+    // scope. It must wait for this replacement to finish, too.
+    expect((await reconnect()).result).toMatchObject({ type: 'error' });
+    closePage(recovered.socket);
+    await recovered.next();
+    await recovered.next();
   },
 );
 

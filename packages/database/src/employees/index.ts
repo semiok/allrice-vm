@@ -6,6 +6,7 @@ export * from './employee-instances.ts';
 export {
   preparePersonNativeWebRoster,
   readPersonNativeWebRoster,
+  readPersonNativeWebRosterInTransaction,
   type PersonNativeWebRoster,
 } from './native-web-roster.ts';
 export { EmployeeAccessBusyError } from './employee-access-cancellation.ts';

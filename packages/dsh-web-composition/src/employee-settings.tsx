@@ -19,7 +19,7 @@ import type {
   EmployeeSettingsSection,
 } from './employee-settings-port';
 import styles from './employee-settings.module.css';
-import { applyEmployeeSettingsPane } from './employee-settings-pane';
+import { applyEmployeeWorkbenchSettings } from './employee-workbench-settings';
 
 export { bindEmployeeSettings } from './employee-settings-port';
 export type * from './employee-settings-port';
@@ -239,7 +239,7 @@ export function apply(ctx: Context, options: EmployeeSettingsOptions = {}) {
     ),
   );
   if (options.workbench) {
-    applyEmployeeSettingsPane(ctx);
+    applyEmployeeWorkbenchSettings(ctx);
     return;
   }
   ctx.inject(['allriceEmployeeSettings'], (scope) => {

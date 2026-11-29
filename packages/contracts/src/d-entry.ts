@@ -148,10 +148,26 @@ export const DEntryPageOpenedSchema = z
 export const DEntryPageRevokedSchema = z.strictObject({
   type: z.literal('revoked'),
   scopeId: UuidSchema,
+  status: z.union([z.literal(401), z.literal(403)]).optional(),
 });
+export const DEntryPageReconnectSchema = z.strictObject({
+  scopeId: UuidSchema,
+  sessionId: UuidSchema,
+  bindingRef: z.string().min(1).max(512),
+  identity: DEntryIdentitySchema,
+});
+export type DEntryPageReconnect = z.infer<typeof DEntryPageReconnectSchema>;
 export const DEntryPageClosedSchema = z
   .object({ type: z.literal('closed'), scopeId: UuidSchema })
   .strict();
+export const dEntryDirectoryProtocol = 'allrice-directory-v1';
+export const dEntryDirectoryProtocolHeader = 'x-allrice-d-entry-directory';
+export const dEntryPageReconnectProtocol = 'allrice-page-reconnect-v1';
+export const dEntryPageReconnectHeader = 'x-allrice-d-entry-reconnect';
+export const DEntryPageDirectoryChangedSchema = z.strictObject({
+  type: z.literal('directory-changed'),
+  scopeId: UuidSchema,
+});
 export const DEntryPageSkillRefreshSchema = z.strictObject({
   type: z.enum(['skills-changed', 'refresh-skills', 'skills-refreshed']),
   scopeId: UuidSchema,

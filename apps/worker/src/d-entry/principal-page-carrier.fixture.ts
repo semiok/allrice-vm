@@ -8,7 +8,7 @@ import { on, once } from 'node:events';
 import { createServer, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterEach, expect, vi } from 'vitest';
-import { WebSocket } from 'ws';
+import { WebSocket, type ClientOptions } from 'ws';
 import type {
   registerDEntryPageNativeRoot,
   getDEntryPageNativeRoot,
@@ -20,6 +20,7 @@ import {
   summary,
 } from '../../../../packages/d-entry-principal/test/host-fixture.js';
 import { createDEntryNativeGateway } from '../../../web/server/d-entry-native.mjs';
+import type { DEntryHttpDependencies } from './http.js';
 import { nativeEntryFixture } from './native-entry.fixture.js';
 import { createDEntryPrincipalControl } from './principal-control.js';
 import { createDEntryPageRpc } from './principal-page-rpc.js';
@@ -27,6 +28,7 @@ import { createDEntryPageMux } from './principal-profile-mux.js';
 import { createDEntryPageRequests } from './principal-requests.js';
 import { createDEntryProfile } from './profile.js';
 import {
+  dEntryPageReconnectHeader,
   DEntryProfileGraphSchema,
   DEntrySelectionInputSchema,
 } from '@allrice/contracts';
@@ -87,6 +89,7 @@ export async function fixture(
   newRoot = false,
   rootless = false,
   cleanupTimeoutMs = 3000,
+  legacyWorker = false,
 ) {
   const selected = issue('execute');
   const f = nativeEntryFixture();
@@ -363,6 +366,18 @@ export async function fixture(
         proof: f.owner.revoked,
       }) as { binding: typeof f.binding; proof: AbortSignal } | undefined,
   );
+  const watch = vi.fn<DEntryHttpDependencies['watch']>(
+    async (_context, selection) => {
+      const authority = await f.deps.watch();
+      const { threadId } = DEntrySelectionInputSchema.parse(selection);
+      const revoked = threadId && threadRevocations.get(threadId);
+      const signals = [authority.revoked];
+      if (_context.sessionId === f.context.sessionId)
+        signals.push(loginRevoked.signal);
+      if (revoked) signals.push(revoked.signal);
+      return { ...authority, revoked: AbortSignal.any(signals) };
+    },
+  );
   const pages = createDEntryPageRequests({
     ...f.deps,
     owners: {
@@ -386,16 +401,7 @@ export async function fixture(
       ...(newRoot && { prepareEditorRoot }),
     }),
     authenticate,
-    async watch(_context, selection) {
-      const authority = await f.deps.watch();
-      const { threadId } = DEntrySelectionInputSchema.parse(selection);
-      const revoked = threadId && threadRevocations.get(threadId);
-      const signals = [authority.revoked];
-      if (_context.sessionId === f.context.sessionId)
-        signals.push(loginRevoked.signal);
-      if (revoked) signals.push(revoked.signal);
-      return { ...authority, revoked: AbortSignal.any(signals) };
-    },
+    watch,
     async identity(_context, selection) {
       return selectionIdentity(selection);
     },
@@ -421,6 +427,8 @@ export async function fixture(
         previous,
         dispatch,
         borrowable,
+        reconnect,
+        onRetired,
       ) {
         return pages.own(
           token,
@@ -435,6 +443,8 @@ export async function fixture(
           previous,
           dispatch,
           borrowable,
+          reconnect,
+          onRetired,
         );
       },
     },
@@ -534,6 +544,13 @@ export async function fixture(
   const gateway = createDEntryNativeGateway({
     port: (web.address() as AddressInfo).port,
     probe,
+    ...(legacyWorker && {
+      connect(url: URL, options: ClientOptions) {
+        // Older Workers do not acknowledge the internal reconnect header.
+        delete options.headers?.[dEntryPageReconnectHeader];
+        return new WebSocket(url, options);
+      },
+    }),
   });
   web.on(
     'upgrade',
@@ -545,7 +562,12 @@ export async function fixture(
     await gateway.close();
     await new Promise<void>((resolve) => web.close(() => resolve()));
   });
-  const connect = (scopeId?: string, token = sessionToken, suffix = '') => {
+  const connect = (
+    scopeId?: string,
+    token = sessionToken,
+    suffix = '',
+    protocols?: string[],
+  ) => {
     const query = new URLSearchParams({
       carrier: 'page',
       organizationId: f.identity.organizationId,
@@ -557,6 +579,7 @@ export async function fixture(
         '/api/v1/d-entry/native-mux?' +
         query +
         suffix,
+      protocols ?? [],
       { headers: { origin, cookie: 'allrice_session=' + token } },
     );
     client.on('error', () => {});
@@ -682,6 +705,7 @@ export async function fixture(
     profileUrl,
     authenticate,
     historyIdentity,
+    watch,
     pageSignals,
     profileCompletion,
     closeWebGateway: gateway.close,

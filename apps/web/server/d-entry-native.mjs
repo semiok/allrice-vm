@@ -7,6 +7,10 @@ import {
   DEntryMountSchema,
   DEntryIdentityResultSchema,
   DEntryPageMuxQuerySchema,
+  dEntryDirectoryProtocol,
+  dEntryDirectoryProtocolHeader,
+  dEntryPageReconnectHeader,
+  dEntryPageReconnectProtocol,
   DEntryNativeOwnerRequestSchema,
 } from '@allrice/contracts';
 import { createPendingWork } from './pending-work.mjs';
@@ -71,6 +75,11 @@ export function createDEntryNativeGateway({
             throw Error('D_ENTRY_ORIGIN');
           const url = new URL(request.url, origin);
           const page = url.searchParams.has('carrier');
+          const protocols = request.headers['sec-websocket-protocol']
+            ?.split(',')
+            .map((value) => value.trim());
+          const wantsReconnect =
+            page && protocols?.includes(dEntryPageReconnectProtocol) === true;
           if (page) rejection = 400;
           if (
             [...url.searchParams.keys()].some(
@@ -171,8 +180,27 @@ export function createDEntryNativeGateway({
           }).toString();
           abort.signal.throwIfAborted();
           worker = connect(target, {
-            headers: { authorization: `Bearer ${token}` },
+            headers: {
+              authorization: `Bearer ${token}`,
+              ...(page &&
+                protocols?.includes(dEntryDirectoryProtocol) && {
+                  [dEntryDirectoryProtocolHeader]: dEntryDirectoryProtocol,
+                }),
+              ...(wantsReconnect && {
+                [dEntryPageReconnectHeader]: dEntryPageReconnectProtocol,
+              }),
+            },
             followRedirects: false,
+          });
+          // An older Worker may accept the socket without implementing
+          // reconnect. Only a positive response from the fixed Worker
+          // permits the browser to send the newer commands.
+          let supportsReconnect = false;
+          worker.once('upgrade', (reply) => {
+            supportsReconnect =
+              wantsReconnect &&
+              reply.headers[dEntryPageReconnectHeader] ===
+                dEntryPageReconnectProtocol;
           });
           workerClosed = new Promise((resolve) =>
             worker.once('close', resolve),
@@ -215,6 +243,13 @@ export function createDEntryNativeGateway({
                 return;
               }
               try {
+                if (wantsReconnect) {
+                  request.headers['sec-websocket-protocol'] = supportsReconnect
+                    ? dEntryPageReconnectProtocol
+                    : protocols?.includes(dEntryDirectoryProtocol)
+                      ? dEntryDirectoryProtocol
+                      : undefined;
+                }
                 wss.handleUpgrade(request, socket, head, (ws) => {
                   if (done) {
                     ws.terminate();
@@ -235,13 +270,27 @@ export function createDEntryNativeGateway({
             if (page && !abort.signal.aborted) {
               // Keep the proxied browser hop alive with RFC 6455 control
               // frames. Only the Mux closed/end exchange can prove closure.
+              let awaitingPong = false;
+              const pong = () => {
+                awaitingPong = false;
+              };
+              peer.on('pong', pong);
               const keepalive = setInterval(() => {
-                if (peer.readyState === WebSocket.OPEN) peer.ping();
+                if (peer.readyState !== WebSocket.OPEN) return;
+                if (awaitingPong) {
+                  peer.terminate();
+                  return;
+                }
+                awaitingPong = true;
+                peer.ping();
               }, 25_000);
               keepalive.unref();
               abort.signal.addEventListener(
                 'abort',
-                () => clearInterval(keepalive),
+                () => {
+                  clearInterval(keepalive);
+                  peer.off('pong', pong);
+                },
                 { once: true },
               );
             }

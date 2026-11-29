@@ -17,7 +17,11 @@ import { PersonVmService } from './person-vm.ts';
 import { PostgresPersonVmStore, type PersonVmSqlFactory } from './store.ts';
 import { PERSON_VM_IDLE_MS } from './contract.ts';
 import type { PersonVmAdmissionBindingPort } from './index.ts';
-import type { PersonVmAdmissionPermit } from './admission-boundary.ts';
+import {
+  NativeWebGuestLaunchUnacknowledged,
+  NATIVE_ROSTER_PREPARATION_OPERATION,
+  type PersonVmAdmissionPermit,
+} from './admission-boundary.ts';
 import {
   advanceIdleCandidate,
   type PersonVmAdmissionHost,
@@ -196,6 +200,327 @@ suite(
         },
       };
     }
+    it('keeps gateway admission open while an entry permit protects roster preparation', async () => {
+      const f = await setup();
+      const store = new PostgresPersonVmStore(f.physical.open);
+      const check = async (active: AbortSignal) => active.throwIfAborted();
+      let ran = false;
+      await f.host.withActivityRosterEntry(
+        f.binding,
+        check,
+        async (active) => {
+          ran = true;
+          expect((await store.read(f.binding.personId))?.leaseOwner).toBeNull();
+          const accepted = await f.host.admit(
+            f.rc,
+            f.binding,
+            {
+              participant: 'gateway',
+              operationId: randomUUID(),
+            },
+            active,
+          );
+          expect(accepted.disposition).toBe('queued');
+          await f.host.activate(
+            accepted,
+            async (active) => active.throwIfAborted(),
+            active,
+          );
+          await expect(
+            store.withLease(
+              f.binding.personId,
+              { now: f.now, ttlMs: 90_000 },
+              (lease) => lease.assertAdmissionOpen(true),
+            ),
+          ).rejects.toMatchObject({ code: 'LEASE_CONFLICT' });
+          expect((await store.read(f.binding.personId))?.leaseOwner).toBeNull();
+          const later = await f.host.admit(
+            f.rc,
+            f.binding,
+            { participant: 'gateway', operationId: randomUUID() },
+            active,
+          );
+          expect(later.disposition).toBe('queued');
+          await f.host.finish(later);
+          await f.host.finish(accepted);
+        },
+        signal(),
+      );
+      expect(ran).toBe(true);
+      await store.withLease(
+        f.binding.personId,
+        { now: f.now, ttlMs: 90_000 },
+        async (lease) => {
+          await lease.assertAdmissionOpen(true);
+          const prepare = vi.fn(async () => {});
+          await expect(
+            f.host.withActivityRosterEntry(f.binding, check, prepare, signal()),
+          ).rejects.toMatchObject({ code: 'LEASE_CONFLICT' });
+          expect(prepare).not.toHaveBeenCalled();
+        },
+      );
+    });
+    it('does not publish a lease on a snapshot that predates a concurrent roster permit', async () => {
+      const f = await setup();
+      const store = new PostgresPersonVmStore(f.physical.open);
+      const leaseWork = vi.fn(async () => {});
+      const { binding } = f;
+      const previousConnections = f.physical.names.length;
+      let acquiring: Promise<unknown> | undefined;
+      await db.begin(async (tx) => {
+        await tx`update person_virtual_machines set admission_revision=admission_revision+1
+          where person_id=${binding.personId}`;
+        await tx`insert into person_vm_admission_permits(
+          permit_id, person_id, vm_id, organization_id, instance_id, lease_epoch,
+          participant, operation_id, owner_ref, disposition
+        ) values (${randomUUID()}, ${binding.personId}, ${binding.vmId},
+          ${binding.organizationId}, ${binding.instanceId}, ${binding.leaseEpoch},
+          'entry', ${NATIVE_ROSTER_PREPARATION_OPERATION}, ${randomUUID()}, 'active')`;
+        acquiring = own(
+          store.withLease(
+            binding.personId,
+            { now: f.now, ttlMs: 90_000 },
+            leaseWork,
+          ),
+        );
+        await expect
+          .poll(async () => {
+            const name = f.physical.names[previousConnections];
+            if (!name) return null;
+            const [row] =
+              await admin`select wait_event_type from pg_stat_activity
+            where application_name=${name}`;
+            return row?.wait_event_type;
+          })
+          .toBe('Lock');
+      });
+      await expect(acquiring).rejects.toMatchObject({ code: 'LEASE_CONFLICT' });
+      expect(leaseWork).not.toHaveBeenCalled();
+      expect((await store.read(binding.personId))?.leaseOwner).toBeNull();
+    });
+
+    it('never starts roster preparation while only the gateway is frozen', async () => {
+      const f = await setup();
+      const lease = await f.host.issue(f.rc, f.binding, signal());
+      await f.host.participant('gateway').freeze(lease, signal());
+      const prepare = vi.fn(async () => {});
+      await expect(
+        f.host.withActivityRosterEntry(
+          f.binding,
+          async () => {},
+          prepare,
+          signal(),
+        ),
+      ).rejects.toMatchObject({ code: 'LEASE_CONFLICT' });
+      expect(prepare).not.toHaveBeenCalled();
+    });
+
+    it('rejects idle roster preparation when fresh activity lands before activation', async () => {
+      const f = await setup();
+      const idleBefore = f.now().getTime() - 1_000;
+      const stale = new Date(idleBefore - 1_000);
+      await db`update person_virtual_machines set last_activity_at=${stale}
+        where person_id=${f.binding.personId}`;
+      let checks = 0;
+      const prepare = vi.fn(async () => {});
+      await expect(
+        f.host.withActivityRosterEntry(
+          f.binding,
+          async () => {
+            if (++checks === 2)
+              await db`update person_virtual_machines set last_activity_at=${f.now()}
+                where person_id=${f.binding.personId}`;
+          },
+          prepare,
+          signal(),
+          idleBefore,
+        ),
+      ).rejects.toMatchObject({ code: 'VM_ACTIVE' });
+      expect(checks).toBe(2);
+      expect(prepare).not.toHaveBeenCalled();
+    });
+
+    it('does not activate preparation after a new Gateway request queues', async () => {
+      const f = await setup();
+      const prepare = vi.fn(async () => {});
+      let checks = 0;
+      let competing: PersonVmAdmissionPermit | undefined;
+      try {
+        await expect(
+          f.host.withActivityRosterEntry(
+            f.binding,
+            async (active) => {
+              if (++checks === 2)
+                competing = await f.host.admit(
+                  f.rc,
+                  f.binding,
+                  { participant: 'gateway', operationId: randomUUID() },
+                  active,
+                );
+            },
+            prepare,
+            signal(),
+          ),
+        ).rejects.toMatchObject({ code: 'VM_ACTIVE' });
+        expect(competing?.disposition).toBe('queued');
+        expect(prepare).not.toHaveBeenCalled();
+      } finally {
+        if (competing) await f.host.finish(competing);
+      }
+    });
+
+    it.each(['shutdown', 'foreground', 'upgrade', 'stop'] as const)(
+      'recovers an unacknowledged probe with original ownership and native stop proof for %s',
+      async (route) => {
+        const f = await setup();
+        const store = new PostgresPersonVmStore(f.physical.open);
+        await expect(
+          f.host.withActivityRosterEntry(
+            f.binding,
+            async () => {},
+            async () => {
+              throw new NativeWebGuestLaunchUnacknowledged(
+                f.binding,
+                new PersonVmError('CLEANUP_INCOMPLETE'),
+              );
+            },
+            signal(),
+          ),
+        ).rejects.toMatchObject({ code: 'CLEANUP_INCOMPLETE' });
+        await f.service.recoverStoppedEntryWork(f.binding, signal());
+        await expect(
+          store.withLease(
+            f.binding.personId,
+            { now: f.now, ttlMs: 90_000 },
+            (lease) => lease.assertAdmissionOpen(true),
+          ),
+        ).rejects.toMatchObject({ code: 'LEASE_CONFLICT' });
+
+        f.states.set(f.binding.vmId, 'stopped');
+        await f.peerService.recoverStoppedEntryWork(f.binding, signal());
+        await expect(
+          db`select permit_id from person_vm_admission_permits
+          where person_id=${f.binding.personId} and participant='entry'`,
+        ).resolves.toHaveLength(1);
+        if (route === 'foreground') {
+          await expect(
+            f.service.reconcileStoppedEntryForPrewarm(
+              f.rc,
+              f.binding,
+              signal(),
+            ),
+          ).resolves.toBe(true);
+        } else if (route === 'upgrade') {
+          f.disk.verifyAttachedMount = async ({ vmId }) =>
+            f.mounts.has(vmId) ? '/synthetic/' + vmId : null;
+          f.native.readAttachedStatus = (binding, _mount, active) =>
+            f.native.status(binding, active);
+          const prepare = vi.fn(async () => {
+            throw new Error('already stopped');
+          });
+          const detach = f.disk.detach;
+          f.disk.detach = vi
+            .fn(detach)
+            .mockRejectedValueOnce(
+              new Error('fixture detach fails after egress revocation'),
+            );
+          const reopen = f.service.fenceWorkerStartup();
+          const drain = () =>
+            f.service.stopRunningForUpgrade(
+              f.binding,
+              randomUUID(),
+              signal(),
+              async () => {},
+              prepare,
+              prepare,
+            );
+          try {
+            await expect(drain()).rejects.toMatchObject({
+              code: 'CLEANUP_INCOMPLETE',
+            });
+            expect(await store.read(f.binding.personId)).toMatchObject({
+              phase: 'failed',
+              egressReceipt: null,
+              diskRetained: true,
+            });
+            await drain();
+            expect(await store.read(f.binding.personId)).toMatchObject({
+              phase: 'stopped',
+              egressReceipt: null,
+              diskRetained: true,
+            });
+          } finally {
+            reopen();
+          }
+          expect(prepare).not.toHaveBeenCalled();
+        } else if (route === 'stop') {
+          await expect(f.service.stop(f.rc, signal())).resolves.toMatchObject({
+            phase: 'stopped',
+            diskRetained: true,
+          });
+        } else {
+          await expect(
+            f.service.recoverStoppedEntryWork(f.binding, signal()),
+          ).resolves.toBe(true);
+        }
+        await expect(
+          db`select permit_id from person_vm_admission_permits
+          where person_id=${f.binding.personId} and participant='entry'`,
+        ).resolves.toHaveLength(0);
+      },
+    );
+
+    it('bounds roster SQL lock waits and recovers only the joined permit', async () => {
+      const f = await setup();
+      const check = async (active: AbortSignal) => active.throwIfAborted();
+      const prepare = vi.fn(async () => {});
+      const lock = (tx: postgres.TransactionSql) =>
+        tx`select 1 from person_virtual_machines
+          where person_id=${f.binding.personId} for update`;
+      await db.begin(async (tx) => {
+        await lock(tx);
+        await expect(
+          f.host.withActivityRosterEntry(f.binding, check, prepare, signal()),
+        ).rejects.toMatchObject({ code: 'LEASE_CONFLICT' });
+      });
+      expect(prepare).not.toHaveBeenCalled();
+
+      const held = latch();
+      const unlock = latch();
+      let transaction: Promise<unknown> | undefined;
+      try {
+        await expect(
+          f.host.withActivityRosterEntry(
+            f.binding,
+            check,
+            async () => {
+              transaction = own(
+                db.begin(async (tx) => {
+                  await lock(tx);
+                  held.resolve();
+                  await unlock.promise;
+                }),
+              );
+              await held.promise;
+            },
+            signal(),
+          ),
+        ).rejects.toMatchObject({ code: 'LEASE_CONFLICT' });
+      } finally {
+        unlock.resolve();
+        await transaction;
+      }
+      await expect(
+        db`select disposition from person_vm_admission_permits
+          where person_id=${f.binding.personId} and participant='entry'`,
+      ).resolves.toEqual([{ disposition: 'active' }]);
+      await f.host.recoverJoinedPermits(f.binding.personId, signal());
+      await expect(
+        db`select disposition from person_vm_admission_permits
+          where person_id=${f.binding.personId} and participant='entry'`,
+      ).resolves.toHaveLength(0);
+    });
+
     it('restarts an orphan only for the current foreground open and keeps the original disk', async () => {
       const h = await setup();
       const store = new PostgresPersonVmStore(h.physical.open);
@@ -608,13 +933,20 @@ suite(
           completed: false,
         });
         rejectDetach = false;
+        const preflight = vi.fn(async () => {
+          throw new Error(
+            'joined stops must recover before roster preparation',
+          );
+        });
         await vm.stopRunningForUpgrade(
           h.binding,
           randomUUID(),
           signal(),
           authorize,
           prepare,
+          preflight,
         );
+        expect(preflight).not.toHaveBeenCalled();
         expect(h.log.filter((entry) => entry === 'native:stop')).toHaveLength(
           1,
         );
@@ -1803,9 +2135,9 @@ suite(
       expect(transfer).not.toHaveBeenCalled();
       const active = [{ disposition: 'queued', count: 1 }];
       expect(await counts(h.rc.actor.id)).toEqual(active);
-      await h.peer.recoverJoinedPublicEgress(h.binding.personId, signal());
+      await h.peer.recoverJoinedPermits(h.binding.personId, signal());
       expect(await counts(h.rc.actor.id)).toEqual(active);
-      await h.host.recoverJoinedPublicEgress(h.binding.personId, signal());
+      await h.host.recoverJoinedPermits(h.binding.personId, signal());
       expect(await counts(h.rc.actor.id)).toEqual([]);
     });
 
@@ -1828,7 +2160,7 @@ suite(
       await db.unsafe(
         'drop trigger fixture_block_delete on person_vm_admission_permits',
       );
-      await h.host.recoverJoinedPublicEgress(h.binding.personId, signal());
+      await h.host.recoverJoinedPermits(h.binding.personId, signal());
       expect(await counts(h.rc.actor.id)).toEqual([]);
     });
 

@@ -161,11 +161,22 @@ it
   .skipIf(!browserExecutable)
   .each([
     'refresh',
+    'reconnect-background',
+    'reconnect-401',
+    'reconnect-403',
+    'reconnect-archived',
+    'reconnect-document-403',
+    'reconnect-document-404',
+    'reconnect-document-503',
+    'reconnect-foreground-probe',
+    'reconnect-exhausted',
     'cold-assets',
     'stall',
     'switch',
     'skills-refresh',
+    'automations-return',
     'cross-retain',
+    'cross-retain-reconnect-login',
     'baseline',
     'attached',
     'unattached',
@@ -206,14 +217,31 @@ it
     const holdOldOpening = scenario === 'native-create' && !createAfterSwitch;
     const wallet = scenario.startsWith('wallet-');
     const skillsRefresh = scenario === 'skills-refresh';
-    const crossRetain = scenario === 'cross-retain';
+    const automationsReturn = scenario === 'automations-return';
+    const parkedLoginChange = scenario === 'cross-retain-reconnect-login';
+    const crossRetain = scenario === 'cross-retain' || parkedLoginChange;
     const warmRefresh = scenario === 'refresh';
+    const reconnect = scenario.startsWith('reconnect-');
+    let reconnectDenied = false;
+    let readReconnectDirectory: (() => Response) | undefined;
+    const reconnectedEmployee = '重连后刷新的员工目录';
+    let replacementDocumentFailed = false;
+    let unavailableSessionReads = 0;
+    const holdPromptReply = deferred();
+    const allowProbeRecovery = deferred();
+    let promptWasAccepted = false;
     const refreshBenchmark =
       warmRefresh && process.env.ALLRICE_RUN_HOT_REFRESH_WATERFALL === '1';
     const initialWarmIdentity = warmRefresh || crossRetain;
     const usePublicFiles = coldAssets || initialWarmIdentity;
     const realShell =
-      switching || nativeCreate || usePublicFiles || wallet || skillsRefresh;
+      switching ||
+      nativeCreate ||
+      usePublicFiles ||
+      wallet ||
+      skillsRefresh ||
+      reconnect ||
+      automationsReturn;
     const release = await buildProfileFixture();
     // The production pack and guest materialize the same code separately.
     // Let rc.2 compute each graph and serve exact bytes for Worker attestation.
@@ -243,6 +271,29 @@ it
       '.wasm': 'application/wasm',
     };
     const f = await fixture({ ...live, directory: release.directory });
+    let dropTransport: (() => void) | undefined;
+    let dropParkedTransport: (() => void) | undefined;
+    if (parkedLoginChange)
+      f.web.on('upgrade', (request, socket) => {
+        const query = new URL(request.url!, f.origin).searchParams;
+        if (
+          query.get('employeeInstanceId') === f.selection.employeeInstanceId &&
+          query.get('carrier') === 'page' &&
+          !query.has('scopeId')
+        )
+          dropParkedTransport = () => socket.destroy();
+      });
+    if (reconnect) {
+      f.web.on('upgrade', (request, socket) => {
+        if (
+          new URL(request.url!, f.origin).searchParams.get('carrier') === 'page'
+        )
+          dropTransport = () => socket.destroy();
+      });
+      f.host.catalog.onPrompt = () => {};
+      closes.push(async () => holdPromptReply.resolve());
+      closes.push(async () => allowProbeRecovery.resolve());
+    }
     const titleChanges = new EventEmitter();
     let projectionSeq = 0;
     let nativeTitle: string | undefined;
@@ -328,7 +379,9 @@ it
           if (title) {
             projectedTitles.push(title);
             projectedThreads.push(pin.identity.threadId);
+            return true;
           }
+          return false;
         });
       closes.push(async () => {
         sync.mockRestore();
@@ -1077,7 +1130,34 @@ it
           );
         }
         if (realShell) {
+          if (reconnect && url.pathname === '/api/v1/workspace') {
+            if (
+              request.headers['x-allrice-expected-session-id'] !==
+                f.context.sessionId ||
+              request.headers['x-allrice-expected-viewer-id'] !==
+                f.identity.personId ||
+              request.headers['x-allrice-organization-id'] !==
+                f.identity.organizationId ||
+              url.searchParams.get('workspaceId') !== f.selection.workspaceId ||
+              url.searchParams.get('employeeInstanceId') !==
+                f.selection.employeeInstanceId ||
+              url.searchParams.get('threadId') !== f.selection.threadId ||
+              url.searchParams.get('entry') !== '4.0'
+            )
+              return response.writeHead(403).end();
+            return await copy(
+              readReconnectDirectory?.() ?? new Response(null, { status: 503 }),
+            );
+          }
           if (url.pathname === '/api/v1/auth/session') {
+            if (reconnectDenied && scenario === 'reconnect-exhausted') {
+              unavailableSessionReads++;
+              return response.writeHead(503).end();
+            }
+            if (reconnectDenied && scenario === 'reconnect-foreground-probe')
+              await allowProbeRecovery.promise;
+            if (reconnectDenied && scenario === 'reconnect-401')
+              return response.writeHead(401).end();
             const token =
               request.headers.cookie
                 ?.split('; ')
@@ -1091,6 +1171,24 @@ it
             );
           }
           if (url.pathname === '/api/v1/d-entry/identity') {
+            if (
+              reconnectDenied &&
+              scenario === 'reconnect-archived' &&
+              url.searchParams.get('access') === 'execute'
+            )
+              return await copy(
+                Response.json(
+                  { error: { code: 'EMPLOYEE_INSTANCE_ARCHIVED' } },
+                  { status: 409 },
+                ),
+              );
+            if (
+              reconnectDenied &&
+              scenario === 'reconnect-403' &&
+              url.searchParams.get('access') === 'execute'
+            )
+              return response.writeHead(403).end();
+            url.searchParams.delete('access');
             return await copy(
               Response.json({
                 identity: f.selectionIdentity(
@@ -1230,6 +1328,14 @@ it
           const input = JSON.parse(Buffer.concat(chunks).toString('utf8'));
           unary.push(input.endpoint);
           const result = await f.invoke(input.scopeId, sessionToken, input);
+          if (
+            scenario === 'reconnect-background' &&
+            input.endpoint === 'session/prompt'
+          ) {
+            expect(result.status).toBe(200);
+            promptWasAccepted = true;
+            await holdPromptReply.promise;
+          }
           if (outerCreate && input.endpoint === 'session/prompt')
             promptReplies.push({
               status: result.status,
@@ -1407,7 +1513,8 @@ it
                 <script>
                   const frame = document.querySelector('iframe');
                   const carrier = DEntryCarrier.openNativePageCarrier(
-                    ${JSON.stringify(f.identity)}, ${JSON.stringify(f.selection)}, () => {}
+                    ${JSON.stringify(f.identity)}, ${JSON.stringify(f.selection)}, () => {},
+                    ${scenario === 'native-title' ? '{ onDirectoryChanged() {} }' : '{}'}
                   );
                   carrier.ready.then(({scopeReference}) => {
                     const scopeId = scopeReference.scopeId;
@@ -1439,6 +1546,36 @@ it
           return;
         }
         documentLoads++;
+        if (
+          reconnectDenied &&
+          !replacementDocumentFailed &&
+          (scenario === 'reconnect-document-403' ||
+            scenario === 'reconnect-document-404' ||
+            scenario === 'reconnect-document-503')
+        ) {
+          replacementDocumentFailed = true;
+          const status =
+            scenario === 'reconnect-document-403'
+              ? 403
+              : scenario === 'reconnect-document-404'
+                ? 404
+                : 503;
+          return await copy(
+            Response.json(
+              {
+                error: {
+                  code:
+                    status === 403
+                      ? 'AUTHORIZATION_DENIED'
+                      : status === 404
+                        ? 'RESOURCE_NOT_FOUND'
+                        : 'DEPENDENCY_UNAVAILABLE',
+                },
+              },
+              { status },
+            ),
+          );
+        }
         const selection = {
           ...f.selection,
           employeeInstanceId:
@@ -1489,6 +1626,18 @@ it
           })),
         };
         if (!scopeId) return response.writeHead(404).end();
+        if (reconnect)
+          readReconnectDirectory = () =>
+            Response.json({
+              ...directory,
+              employees: directory.employees.map((employee) => ({
+                ...employee,
+                currentVersion: {
+                  ...employee.currentVersion,
+                  manifest: { name: reconnectedEmployee },
+                },
+              })),
+            });
         const bootstrap = await f.publish('bootstrap', scopeId, {
           threadId: selection.threadId,
           employeeInstanceId: selection.employeeInstanceId,
@@ -1534,7 +1683,13 @@ it
             }),
           })
           .end(encoded ?? html);
-      } catch {
+      } catch (error) {
+        if (reconnect)
+          console.info(
+            'RECONNECT_FIXTURE_RESPONSE',
+            url.pathname,
+            String(error).slice(0, 250),
+          );
         response.writeHead(500).end();
       }
     });
@@ -1549,6 +1704,18 @@ it
       { name: 'allrice_session', value: sessionToken, url: f.origin },
     ]);
     const page = await context.newPage();
+    if (scenario === 'reconnect-foreground-probe') {
+      await page.addInitScript(() => {
+        const BrowserWebSocket = WebSocket;
+        window.WebSocket = class extends BrowserWebSocket {
+          override send(data: Parameters<WebSocket['send']>[0]) {
+            if (typeof data === 'string' && JSON.parse(data).value === 'ping')
+              return; // leave the socket OPEN while losing the liveness probe
+            super.send(data);
+          }
+        };
+      });
+    }
     if (holdOldOpening) {
       // Keep the parent on the original thread until the first native follow
       // is in flight. Then browser Back can select the newly registered root.
@@ -1686,6 +1853,7 @@ it
     const joinedScopes = new Set<string>();
     const closedSockets = new Set<string>();
     let lastScopeId: string | undefined;
+    const directoryNotices: string[] = [];
     const firstItems: string[] = [];
     const followed = new Set<string>();
     const followAddresses = new Map<
@@ -1728,6 +1896,14 @@ it
       });
       socket.on('framereceived', ({ payload }) => {
         const frame = JSON.parse(payload.toString());
+        if (frame.type === 'item' && frame.value.type === 'directory-changed')
+          directoryNotices.push(frame.value.scopeId);
+        if (
+          reconnect &&
+          frame.type === 'error' &&
+          streams.get(frame.streamId) === '$d-entry/page'
+        )
+          errors.push('page:' + frame.error.code + ':' + frame.error.message);
         if (frame.type === 'item' && frame.value.type === 'opened')
           lastScopeId = attachedScope = frame.value.scopeReference.scopeId;
         if (frame.type === 'item' && frame.value.type === 'switched') {
@@ -1817,7 +1993,9 @@ it
       return;
     }
     const workbench = page.frameLocator(
-      crossRetain || scenario === 'switch' ? 'iframe:visible' : 'iframe',
+      crossRetain || scenario === 'switch' || reconnect
+        ? 'iframe:visible'
+        : 'iframe',
     );
     const editor = workbench.locator(
       '[role="textbox"][data-composer-input][contenteditable="true"]',
@@ -1841,6 +2019,49 @@ it
           { cause },
         );
       }
+      await context.close();
+      return;
+    }
+    if (automationsReturn) {
+      const sidebar = workbench.locator('#chat-sidebar');
+      const session = sidebar.locator(
+        `[data-row-key="session:${f.selection.threadId}"]`,
+      );
+      const automations = sidebar.getByRole('button', {
+        name: '自动化任务',
+        exact: true,
+      });
+      await editor.waitFor();
+      await editor.fill('切回原会话保留草稿');
+      expect(await session.getAttribute('aria-selected')).toBe('true');
+      await expect.poll(() => lastScopeId).toEqual(expect.any(String));
+      const originalScope = lastScopeId!;
+      const original = { url: page.url(), documentLoads, socketCount };
+      const mark = randomUUID();
+      await workbench.locator('#app').evaluate((node, value) => {
+        node.dataset.automationReturnDocument = value;
+      }, mark);
+      await automations.click();
+      await expect
+        .poll(() => automations.getAttribute('aria-current'))
+        .toBe('page');
+      await editor.waitFor({ state: 'hidden' });
+      expect(await session.getAttribute('aria-selected')).toBe('false');
+      expect(await sidebar.locator('[aria-selected="true"]').count()).toBe(0);
+      await session.click();
+      await editor.waitFor({ timeout: 5_000 });
+      expect(await editor.isEditable()).toBe(true);
+      expect(await editor.textContent()).toBe('切回原会话保留草稿');
+      expect(await automations.getAttribute('aria-current')).toBeNull();
+      expect(await session.getAttribute('aria-selected')).toBe('true');
+      expect({ url: page.url(), documentLoads, socketCount }).toEqual(original);
+      expect(lastScopeId).toBe(originalScope);
+      expect(closedSockets.has(originalScope)).toBe(false);
+      expect(
+        await workbench
+          .locator('#app')
+          .getAttribute('data-automation-return-document'),
+      ).toBe(mark);
       await context.close();
       return;
     }
@@ -2027,6 +2248,122 @@ it
       );
     }
     expect(await editor.isEditable()).toBe(true);
+    if (reconnect) {
+      const diagnostic = (error: unknown) => {
+        throw Error(
+          JSON.stringify({ scenario, documentLoads, socketCount, errors }),
+          { cause: error },
+        );
+      };
+      const app = workbench.locator('#app');
+      const oldScope = (await app.getAttribute('data-scope-id'))!;
+      const before = { documentLoads, socketCount };
+      if (scenario === 'reconnect-background') {
+        await editor.press('Enter');
+        await expect.poll(() => promptWasAccepted).toBe(true);
+      }
+      reconnectDenied = true;
+      if (scenario === 'reconnect-foreground-probe') {
+        await page.evaluate(() => window.dispatchEvent(new Event('online')));
+      } else {
+        await page.evaluate(() =>
+          Object.defineProperty(document, 'hidden', {
+            configurable: true,
+            value: true,
+          }),
+        );
+        dropTransport!();
+      }
+      const banner = page.getByText('连接已断开，正在自动重连…', {
+        exact: true,
+      });
+      await banner.waitFor();
+      expect(
+        await page.getByText('无法确认旧连接已关闭。', { exact: true }).count(),
+      ).toBe(0);
+      expect(await page.locator('iframe[inert]:visible').count()).toBe(1);
+      expect(await app.getAttribute('data-scope-id')).toBe(oldScope);
+      expect({ documentLoads, socketCount }).toEqual(before);
+      await expect.poll(() => f.pageSignals.get(oldScope)?.aborted).toBe(true);
+      expect(
+        (await f.invoke(oldScope, sessionToken, { selection: f.selection }))
+          .status,
+      ).toBe(404);
+      await page.evaluate(() => {
+        Reflect.deleteProperty(document, 'hidden');
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      allowProbeRecovery.resolve();
+      if (scenario === 'reconnect-exhausted') {
+        for (let count = 1; count <= 5; count++) {
+          await expect
+            .poll(async () => {
+              await page.evaluate(() =>
+                window.dispatchEvent(new Event('online')),
+              );
+              return unavailableSessionReads;
+            })
+            .toBeGreaterThanOrEqual(count);
+        }
+        const retry = page.getByRole('button', { name: '重试连接' });
+        await retry.waitFor();
+        expect(unavailableSessionReads).toBe(5);
+        expect(await page.locator('iframe[inert]:visible').count()).toBe(1);
+        expect({ documentLoads, socketCount }).toEqual(before);
+        reconnectDenied = false;
+        await retry.click();
+      }
+      if (
+        scenario === 'reconnect-background' ||
+        scenario === 'reconnect-document-404' ||
+        scenario === 'reconnect-document-503' ||
+        scenario === 'reconnect-foreground-probe' ||
+        scenario === 'reconnect-exhausted'
+      ) {
+        await banner.waitFor({ state: 'detached' }).catch(diagnostic);
+        await editor.fill('重连后可编辑', { timeout: 15_000 });
+        await workbench
+          .getByText(reconnectedEmployee, { exact: true })
+          .waitFor()
+          .catch(diagnostic);
+        expect(await app.getAttribute('data-scope-id')).not.toBe(oldScope);
+        expect(await app.getAttribute('data-thread-id')).toBe(
+          f.selection.threadId,
+        );
+        const replacements =
+          scenario === 'reconnect-document-503' ||
+          scenario === 'reconnect-document-404'
+            ? 2
+            : 1;
+        expect({ documentLoads, socketCount }).toEqual({
+          documentLoads: before.documentLoads + replacements,
+          socketCount: before.socketCount + replacements,
+        });
+        holdPromptReply.resolve();
+        expect(
+          unary.filter((method) => method === 'session/prompt'),
+        ).toHaveLength(scenario === 'reconnect-background' ? 1 : 0);
+      } else {
+        if (scenario === 'reconnect-401') {
+          await page.waitForURL(
+            (url) => url.pathname === '/chatflow/4.0' && !url.search,
+          );
+        } else {
+          await page
+            .getByRole('heading', { name: '当前请求未获授权' })
+            .waitFor()
+            .catch(diagnostic);
+        }
+        expect(await page.locator('iframe').count()).toBe(0);
+        const replacements = scenario === 'reconnect-document-403' ? 1 : 0;
+        expect({ documentLoads, socketCount }).toEqual({
+          documentLoads: before.documentLoads + replacements,
+          socketCount: before.socketCount + replacements,
+        });
+      }
+      await context.close();
+      return;
+    }
     if (reopening || scenario === 'native-title') {
       const row = workbench.locator(
         `[data-row-key="session:${f.selection.threadId}"]`,
@@ -2091,6 +2428,8 @@ it
           registered.thread.id,
           registered.thread.id,
         ]);
+        // A baseline shell does not offer the directory subprotocol.
+        expect(directoryNotices).toEqual([]);
         await context.close();
         return;
       }
@@ -2121,10 +2460,14 @@ it
           if (index === 0) await titleRead.promise;
         }
         expect(projectedTitles).toEqual([]);
+        expect(directoryNotices).toEqual([]);
       } finally {
         allowTitleWrite.resolve();
       }
       await vi.waitFor(() => expect(projectedTitles).toEqual(titles));
+      await vi.waitFor(() =>
+        expect(directoryNotices).toEqual([lastScopeId, lastScopeId]),
+      );
       expect(projectedThreads).toEqual([
         f.selection.threadId,
         f.selection.threadId,
@@ -2144,6 +2487,13 @@ it
       await row.getByText(observedTitle, { exact: true }).waitFor();
       await vi.waitFor(() =>
         expect(projectedTitles).toEqual([...titles, currentTitle]),
+      );
+      await vi.waitFor(() =>
+        expect(directoryNotices).toEqual([
+          lastScopeId,
+          lastScopeId,
+          lastScopeId,
+        ]),
       );
       expect(titleReads.slice(readsBeforeTimeout)).toEqual([
         observedTitle,
@@ -2475,10 +2825,14 @@ it
       await context.addCookies([
         { name: 'allrice_session', value: otherToken, url: f.origin },
       ]);
-      f.loginRevoked.abort();
+      // The background slot is the first and only owner to notice the new
+      // login during recovery. The visible slot must also be withdrawn.
+      if (parkedLoginChange) dropParkedTransport!();
+      else f.loginRevoked.abort();
       await page.waitForURL(
         (url) => url.pathname === '/chatflow/4.0' && !url.search,
       );
+      if (parkedLoginChange) f.loginRevoked.abort();
       await expect.poll(() => page.locator('iframe').count()).toBe(0);
       expect(f.pageSignals.get(firstScope)?.aborted).toBe(true);
       expect(f.pageSignals.get(fourthScope)?.aborted).toBe(true);
@@ -2572,13 +2926,15 @@ it
           exact: true,
         })
         .click();
-      await dock(nativeId)
-        .getByRole('button', {
-          name: 'AllRice 账号',
-          exact: true,
-        })
+      const settings = workbench.getByRole('dialog', {
+        name: '设置',
+        exact: true,
+      });
+      await settings
+        .getByRole('button', { name: '账号管理', exact: true })
         .waitFor();
-      await closeWorkbenchPane(nativeId, '设置');
+      await page.keyboard.press('Escape');
+      await settings.waitFor({ state: 'hidden' });
       await openWorkbenchPane(nativeId, '能力');
       await dock(nativeId)
         .getByRole('button', {
@@ -4182,6 +4538,13 @@ it.skipIf(!browserExecutable)(
           if (phase === 'style') style.writeHead(503).end();
           else {
             const early = await earlyTransfer.promise;
+            // Resource requests can arrive before Playwright observes the
+            // child document's navigation commit.
+            await expect
+              .poll(() =>
+                page.frames().some((frame) => frame.url().includes(scopeId)),
+              )
+              .toBe(true);
             const child = page
               .frames()
               .find((frame) => frame.url().includes(scopeId));

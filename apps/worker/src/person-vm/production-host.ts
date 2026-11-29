@@ -19,14 +19,17 @@ import {
   openDatabaseNotifications,
   readApplicationBuiltinModules,
   readContentPrincipal,
-  readPersonNativeWebRoster,
+  readPersonNativeWebRosterInTransaction,
   readPersonVmDiskPreparationForegroundBusy,
   readPersonVmDiskPreparationRoster,
   readPersonVmDiskPreparationTarget,
   readPersonVmEmployeeInstructions,
-  readPersonVmWakeRoster,
+  readCompletePersonVmWakeRoster,
+  readCurrentPersonVmWakeRoster,
   requireCurrentPlatformAdmin,
   subscribeDEntryEmployeeArchive,
+  withBoundedPersonVmWakeAuthorityRead,
+  withOwnedPersonVmAuthorityTransaction,
 } from '@allrice/database';
 import {
   createModelGateway,
@@ -57,6 +60,8 @@ import {
   type PersonVmEgressPort,
   type PersonVmEgressReceipt,
   type PersonVmNativeActivityPort,
+  type PersonVmIdleStopSource,
+  type PersonVmGuestLaunchDispatch,
   type PersonVmAdmissionSubscription,
   type PersonVmRuntimePort,
   type PersonVmScheduledIdleAuthority,
@@ -1005,7 +1010,12 @@ export function createProductionPersonVmHost(input: {
         employeeRuntime,
         archive: {
           subscribe: subscribeDEntryEmployeeArchive,
-          confirm: confirmDEntryEmployeeArchive,
+          confirm: (identity, signal) =>
+            withBoundedPersonVmWakeAuthorityRead(
+              trustedDatabase,
+              signal,
+              (tx) => confirmDEntryEmployeeArchive(identity, tx),
+            ),
         },
         memoryGuestPlan: providers.memoryGuestPlan,
         commandMemory: {
@@ -1083,6 +1093,8 @@ export function createProductionPersonVmHost(input: {
         idleMs: providers.platform.idleMs,
         ...(providers.configuration.lifecycle.idleStopEnabled === true && {
           scheduledIdleAuthority,
+          completeIdleActivityRoster: completeIdleRoster,
+          idleReconcileTimeoutMs: IDLE_RECONCILE_TIMEOUT_MS,
           async prepareIdleStop(request, signal) {
             const wake = scheduledWake;
             if (!wake) return { blocked: true };
@@ -1090,9 +1102,11 @@ export function createProductionPersonVmHost(input: {
               return wake.prepareStopWithWake(request, signal);
 
             const { binding, context } = request;
-            const roster = await readPersonNativeWebRoster(
-              context,
+            const roster = await withBoundedPersonVmWakeAuthorityRead(
               trustedDatabase,
+              signal,
+              (tx, active) =>
+                readPersonNativeWebRosterInTransaction(context, tx, active),
             );
             signal.throwIfAborted();
             const plan = await wake.prepareStopWithWake(request, signal);
@@ -1322,6 +1336,7 @@ export function createProductionPersonVmHost(input: {
         const wake = createProductionScheduledWake({
           startup,
           database: trustedDatabase,
+          openedActivityOwnerForStop: startup.openedActivityOwnerForStop,
           source: bound.scheduledWake,
           minimumLeadMs: getIdleScheduleGuardMs(
             providers.configuration.lifecycle,
@@ -1332,9 +1347,162 @@ export function createProductionPersonVmHost(input: {
         wake.start();
       }
 
+      async function readActivityRoster(
+        binding: PersonVmBinding,
+        signal: AbortSignal,
+      ) {
+        signal.throwIfAborted();
+        const roster = await withBoundedPersonVmWakeAuthorityRead(
+          trustedDatabase,
+          signal,
+          (tx, active) => readCurrentPersonVmWakeRoster(tx, binding, active),
+        );
+        signal.throwIfAborted();
+        if (!roster) throw new PersonVmError('ACTIVITY_UNKNOWN');
+        return roster;
+      }
+
+      function activityRosterAuthority(
+        binding: PersonVmBinding,
+        authorize: (
+          tx: Parameters<typeof readCompletePersonVmWakeRoster>[0],
+          signal: AbortSignal,
+        ) => Promise<void>,
+      ) {
+        return {
+          read: (signal: AbortSignal) => readActivityRoster(binding, signal),
+          dispatch:
+            (roster: PersonVmWebRoster): PersonVmGuestLaunchDispatch =>
+            (signal, launch) =>
+              withOwnedPersonVmAuthorityTransaction(
+                trustedDatabase,
+                'isolation level read committed',
+                signal,
+                async (tx, active) => {
+                  try {
+                    // Roster writers take the user's row before changing its
+                    // census. Read the census after taking the same lock.
+                    const [person] = await tx`select id from allrice_users
+                      where id=${binding.personId} for share nowait`;
+                    if (!person)
+                      throw new PersonVmError('AUTHORIZATION_DENIED');
+                    const current = await readCompletePersonVmWakeRoster(
+                      tx,
+                      binding,
+                      roster.entries,
+                      true,
+                      active,
+                    );
+                    if (current?.digest !== roster.digest)
+                      throw new PersonVmError('ACTIVITY_UNKNOWN');
+                    await authorize(tx, active);
+                  } catch (cause) {
+                    if ((cause as { code?: unknown } | null)?.code === '55P03')
+                      throw new PersonVmError('LEASE_CONFLICT', { cause });
+                    throw cause;
+                  }
+                  active.throwIfAborted();
+                  return launch(active);
+                },
+              ),
+        };
+      }
+
+      async function completeIdleRoster(
+        request: PersonVmIdleStopSource,
+        signal: AbortSignal,
+      ) {
+        const { binding } = request;
+        const context = 'context' in request ? request.context : undefined;
+        const scheduledRoster =
+          'scheduledRoster' in request ? request.scheduledRoster : undefined;
+        const nativeStartup = requireStartup();
+        if (!nativeStartup.isLiveSlottedBinding(binding)) return;
+        const snapshot = await store.read(binding.personId);
+        const idleBefore = Date.now() - providers!.platform.idleMs;
+        if (
+          !snapshot ||
+          Date.parse(snapshot.lastActivityAt) > idleBefore ||
+          snapshot.leaseOwner ||
+          snapshot.holds.length
+        )
+          return;
+        const check = async (active: AbortSignal) => {
+          const owned = ownedVms.get(binding.personId);
+          if (
+            pauseIdle ||
+            !owned?.stopNative ||
+            !sameVmBinding(owned.binding, binding)
+          )
+            throw new PersonVmError('LEASE_LOST');
+          if (scheduledRoster) {
+            scheduledIdleAuthority.assertOwned(binding, scheduledRoster);
+            await scheduledIdleAuthority.assertCurrent(
+              binding,
+              scheduledRoster,
+              active,
+            );
+          } else if (
+            !context?.sessionId ||
+            context.actor.type !== 'user' ||
+            context.actor.id !== binding.personId ||
+            context.organizationId !== binding.organizationId ||
+            !(await withBoundedPersonVmWakeAuthorityRead(
+              trustedDatabase,
+              active,
+              (tx) => readContentPrincipal(context, tx),
+            ))
+          )
+            throw new PersonVmError('AUTHORIZATION_DENIED');
+          active.throwIfAborted();
+        };
+        await check(signal);
+        // A complete running group needs no extra entry permit. The later
+        // native and SQL sample still rechecks its authority.
+        const roster = await readActivityRoster(binding, signal);
+        if (
+          !nativeStartup.activityRosterFits(binding, roster) ||
+          nativeStartup.activityRosterIsCurrent(binding, roster, signal)
+        )
+          return;
+        await admission.withActivityRosterEntry(
+          binding,
+          check,
+          (active) =>
+            nativeStartup.completeActivityRoster(
+              binding,
+              activityRosterAuthority(binding, async (tx, checking) => {
+                if (scheduledRoster) {
+                  scheduledIdleAuthority.assertOwned(binding, scheduledRoster);
+                  const current = await readCompletePersonVmWakeRoster(
+                    tx,
+                    binding,
+                    scheduledRoster.entries,
+                    true,
+                    checking,
+                  );
+                  if (current?.digest !== scheduledRoster.digest)
+                    throw new PersonVmError('AUTHORIZATION_DENIED');
+                  scheduledIdleAuthority.assertOwned(binding, scheduledRoster);
+                } else if (
+                  !context ||
+                  !(await readContentPrincipal(context, tx, true))
+                )
+                  throw new PersonVmError('AUTHORIZATION_DENIED');
+                checking.throwIfAborted();
+              }),
+              check,
+              active,
+            ),
+          signal,
+          idleBefore,
+        );
+      }
+
       function inspectIdle(
         binding: PersonVmBinding,
         inspect: (signal: AbortSignal) => Promise<void>,
+        timeoutMs = IDLE_RECONCILE_TIMEOUT_MS,
       ) {
         if (pauseIdle || inspectingIdle.has(binding.personId)) return;
         inspectingIdle.add(binding.personId);
@@ -1342,10 +1510,7 @@ export function createProductionPersonVmHost(input: {
           try {
             if (pauseIdle || lifetime.aborted) return;
             await inspect(
-              AbortSignal.any([
-                lifetime,
-                AbortSignal.timeout(IDLE_RECONCILE_TIMEOUT_MS),
-              ]),
+              AbortSignal.any([lifetime, AbortSignal.timeout(timeoutMs)]),
             );
           } catch (error) {
             if (!lifetime.aborted && !(error instanceof PersonVmError))
@@ -1419,20 +1584,26 @@ export function createProductionPersonVmHost(input: {
               idleContext,
               scheduledIdleRoster,
             } of ownedVms.values()) {
-              void inspectIdle(binding, async (active) => {
-                if (scheduledIdleRoster)
-                  await admission.reconcileScheduledIdle(
-                    binding,
-                    scheduledIdleRoster,
-                    active,
-                  );
-                else if (idleContext)
-                  await admission.reconcileIdle(
-                    { ...idleContext, requestId: randomUUID() },
-                    binding,
-                    active,
-                  );
-              });
+              void inspectIdle(
+                binding,
+                async (active) => {
+                  if (scheduledIdleRoster)
+                    await admission.reconcileScheduledIdle(
+                      binding,
+                      scheduledIdleRoster,
+                      active,
+                    );
+                  else if (idleContext)
+                    await admission.reconcileIdle(
+                      { ...idleContext, requestId: randomUUID() },
+                      binding,
+                      active,
+                    );
+                },
+                IDLE_RECONCILE_TIMEOUT_MS +
+                  (employeeRuntime?.maxRunning ?? 1) *
+                    providers!.configuration.web.startupTimeoutMs,
+              );
             }
           }
         }).catch((error: unknown) => {
@@ -1606,8 +1777,9 @@ export function createProductionPersonVmHost(input: {
                 instanceId: row.instanceId,
                 leaseEpoch: row.leaseEpoch,
               };
-              const drain = () =>
-                vm.stopRunningForUpgrade(
+              const drain = async () => {
+                const startup = requireStartup();
+                return vm.stopRunningForUpgrade(
                   binding,
                   randomUUID(),
                   deadline,
@@ -1616,22 +1788,24 @@ export function createProductionPersonVmHost(input: {
                     const wake = scheduledWake;
                     if (!wake) throw new PersonVmError('ACTIVITY_UNKNOWN');
                     await request.assertStopCurrent(reading);
-                    const catalogs = requireStartup().activityCatalogs(
+                    const catalogs = startup.activityCatalogs(
                       request.binding,
                       reading,
                     );
-                    const roster = await trustedDatabase.begin(
-                      'isolation level repeatable read read only',
-                      (tx) =>
-                        readPersonVmWakeRoster(
+                    const roster = await withBoundedPersonVmWakeAuthorityRead(
+                      trustedDatabase,
+                      reading,
+                      (tx, active) =>
+                        readCompletePersonVmWakeRoster(
                           tx,
                           request.binding,
                           catalogs.map(({ endpoint }) => endpoint),
+                          false,
+                          active,
                         ),
                     );
                     reading.throwIfAborted();
-                    if (!roster)
-                      throw new PersonVmError('AUTHORIZATION_DENIED');
+                    if (!roster) throw new PersonVmError('ACTIVITY_UNKNOWN');
                     const plan = await wake.prepareUpgradeStop(
                       { ...request, scheduledRoster: roster },
                       reading,
@@ -1657,7 +1831,65 @@ export function createProductionPersonVmHost(input: {
                         ),
                     };
                   },
+                  async (preparing) => {
+                    if (
+                      row.phase === 'running' &&
+                      startup.isLiveSlottedBinding(binding)
+                    ) {
+                      const roster = await readActivityRoster(
+                        binding,
+                        preparing,
+                      );
+                      if (!startup.activityRosterFits(binding, roster))
+                        throw new PersonVmError('RUNTIME_NOT_READY');
+                      if (
+                        !startup.activityRosterIsCurrent(
+                          binding,
+                          roster,
+                          preparing,
+                        )
+                      )
+                        await admission.withActivityRosterEntry(
+                          binding,
+                          authorize,
+                          (active) =>
+                            startup.completeActivityRoster(
+                              binding,
+                              activityRosterAuthority(
+                                binding,
+                                async (tx, checking) => {
+                                  await requireCurrentPlatformAdmin(
+                                    context,
+                                    tx,
+                                  );
+                                  checking.throwIfAborted();
+                                },
+                              ),
+                              authorize,
+                              active,
+                            ),
+                          preparing,
+                        );
+                      // Once we have started a native owner for inspection, do
+                      // not claim the physical lease while it needs the gateway.
+                      // The ordinary stop still rechecks native and SQL facts.
+                      if (startup.openedActivityOwnerForStop(binding)) {
+                        const sample = await bound?.nativeActivity?.observe(
+                          binding,
+                          preparing,
+                          'inspection',
+                        );
+                        if (
+                          sample?.activity.state !== 'known' ||
+                          sample.coverage.state === 'unknown' ||
+                          sample.activeScheduleDeliveries !== 0
+                        )
+                          throw new PersonVmError('ACTIVITY_UNKNOWN');
+                      }
+                    }
+                  },
                 );
+              };
               for (;;) {
                 deadline.throwIfAborted();
                 await authorize(deadline);
@@ -1771,10 +2003,7 @@ export function createProductionPersonVmHost(input: {
             reopen = vm.fenceWorkerStartup();
             await vm.settleRetainedStartupMounts(signal);
             for (const { binding } of ownedVms.values()) {
-              await admission.recoverJoinedPublicEgress(
-                binding.personId,
-                signal,
-              );
+              await admission.recoverJoinedPermits(binding.personId, signal);
               await vm.recoverStoppedEntryWork(binding, signal);
               await vm.assertWorkerShutdownSafe(binding, signal);
             }

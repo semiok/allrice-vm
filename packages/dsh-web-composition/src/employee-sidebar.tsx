@@ -88,6 +88,11 @@ export function EmployeeSidebar({
   if (!snapshot) return null;
   const archive = management?.archive ?? snapshot.archive;
   const creation = port.createEmployee;
+  // Close the native panel even when the owner keeps the current session.
+  const closePanel = () => {
+    if (ctx.layout.panelInfo.getSnapshot().activePanelId !== null)
+      ctx.layout.selectPanel(null);
+  };
   const closeMobile = () => {
     if (compact && !collapsed) ctx.layout.toggleSidebar();
   };
@@ -128,15 +133,22 @@ export function EmployeeSidebar({
               {...snapshot.tree}
               archive={archive}
               collapsed={collapsed}
+              showSelection={panel.activePanelId === null}
               onDetails={management?.openDetails ?? snapshot.tree.onDetails}
               onNewSession={(id) => {
+                closePanel();
                 archive?.setFilter('default');
                 snapshot.tree.onNewSession(id);
                 closeMobile();
               }}
               onSelectSession={(id) => {
+                closePanel();
                 snapshot.tree.onSelectSession(id);
                 closeMobile();
+              }}
+              onEmployeeNavigate={(id) => {
+                closePanel();
+                snapshot.tree.onEmployeeNavigate(id);
               }}
             />
           </>
@@ -150,6 +162,7 @@ export function EmployeeSidebar({
           personal
           onClose={() => setCreating(false)}
           onCreated={(instance) => {
+            closePanel();
             setCreating(false);
             creation.onCreated(instance);
           }}

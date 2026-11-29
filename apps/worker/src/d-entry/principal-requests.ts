@@ -10,6 +10,7 @@ import {
 } from '@allrice/contracts';
 import {
   DataAccessError,
+  DEntryAuthoritySetupCleanupUnknown,
   EmployeeInstanceError,
   getDEntryHistoryRootPin,
   getDEntryPageNativeRoot,
@@ -140,6 +141,7 @@ export type DEntryPageHandle = Readonly<{
   assertCurrent(signal: AbortSignal): Promise<void>;
   requestNativeTitle(nativeSessionId: string): void;
   syncNativeTitle(nativeSessionId: string, signal: AbortSignal): Promise<void>;
+  subscribeDirectoryChanges?(notify: () => void): () => void;
   watchFollow(
     signal: AbortSignal,
   ): Promise<Awaited<ReturnType<typeof openFollowAuthority>> | undefined>;
@@ -345,55 +347,94 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
     previous?: DEntryPageHandle,
     dispatchSwitch?: (requestId: string, threadId: string) => void,
     borrowable = true,
+    reconnect?: {
+      sessionId: string;
+      identity: DEntryIdentity;
+      bindingRef: string;
+      priorScopeIsActive(): boolean;
+    },
+    onRetired?: () => void,
   ) {
     if (!borrowable && (previous || input.selection.threadId)) throw denied();
     // The explicit editor open may bind a new root on an existing Host.
     // This path never starts a VM to make a missing cold source exist.
     const timing = dEntryStartupTiming('page-open');
-    const original = await timing.run('history-authority', () =>
-      readDEntryPageAuthority(() => history(token, input, signal)),
-    );
-    const existing = input.selection.threadId
-      ? await timing.run('history-root', () =>
-          readDEntryPageAuthority(() =>
-            deps.historyRoot(original.context, input.selection),
-          ),
+    // These reads precede the authority watcher and any admission. A peer
+    // employee-wide open may already own the reconnect claim.
+    async function readPreflight() {
+      const original = await timing.run('history-authority', () =>
+        readDEntryPageAuthority(() => history(token, input, signal)),
+      );
+      const existing = input.selection.threadId
+        ? await timing.run('history-root', () =>
+            readDEntryPageAuthority(() =>
+              deps.historyRoot(original.context, input.selection),
+            ),
+          )
+        : null;
+      if (reconnect) {
+        if (original.context.sessionId !== reconnect.sessionId)
+          throw new DataAccessError('authentication_required');
+        if (
+          !sameDEntryIdentity(original.identity, {
+            ...reconnect.identity,
+            threadId: input.selection.threadId ?? null,
+          }) ||
+          (input.selection.threadId && !existing)
         )
-      : null;
-    if (
-      previous &&
-      (!input.selection.threadId ||
-        !existing ||
-        !previous.root ||
-        existing.rootNativeSessionId === previous.root.rootNativeSessionId ||
-        original.context.sessionId !== previous.sessionId ||
-        !sameDEntryIdentity(original.identity, {
-          ...previous.identity,
-          threadId: input.selection.threadId,
-        }))
-    )
-      throw new DEntryPageSwitchUnavailable();
-    signal.throwIfAborted();
-    const data = deps.data();
-    if (!data) throw new DEntryNativeUnavailable();
-    if (existing && !sameDEntryIdentity(existing.identity, original.identity))
-      throw denied();
-    const auth = await timing.run('current-authority', () =>
-      readDEntryPageAuthority(() =>
-        currentDEntryRequest(deps, token, input, signal),
-      ),
+          throw denied();
+      }
+      if (
+        previous &&
+        (!input.selection.threadId ||
+          !existing ||
+          !previous.root ||
+          existing.rootNativeSessionId === previous.root.rootNativeSessionId ||
+          original.context.sessionId !== previous.sessionId ||
+          !sameDEntryIdentity(original.identity, {
+            ...previous.identity,
+            threadId: input.selection.threadId,
+          }))
+      )
+        throw new DEntryPageSwitchUnavailable();
+      signal.throwIfAborted();
+      const data = deps.data();
+      if (!data) throw new DEntryNativeUnavailable();
+      if (existing && !sameDEntryIdentity(existing.identity, original.identity))
+        throw denied();
+      const auth = await timing.run('current-authority', () =>
+        readDEntryPageAuthority(() =>
+          currentDEntryRequest(deps, token, input, signal),
+        ),
+      );
+      if (
+        auth.context.sessionId !== original.context.sessionId ||
+        !sameDEntryIdentity(auth.identity, original.identity)
+      )
+        throw denied();
+      return { existing, data, auth };
+    }
+    const { existing, data, auth } = await readPreflight().catch(
+      (error: unknown) => {
+        onRetired?.();
+        throw error;
+      },
     );
-    if (
-      auth.context.sessionId !== original.context.sessionId ||
-      !sameDEntryIdentity(auth.identity, original.identity)
-    )
-      throw denied();
-    const authority = await timing.run('watch-authority', () =>
-      readDEntryPageAuthority(() =>
-        deps.watch(auth.context, input.selection, auth.identity, signal),
-      ),
-    );
+    const authority = await timing
+      .run('watch-authority', () =>
+        readDEntryPageAuthority(() =>
+          deps.watch(auth.context, input.selection, auth.identity, signal),
+        ),
+      )
+      .catch((error: unknown) => {
+        // The watcher joins failed setup before rethrowing the original
+        // failure. Only its explicit cleanup receipt can leave a live join.
+        if (!(error instanceof DEntryAuthoritySetupCleanupUnknown))
+          onRetired?.();
+        throw error;
+      });
     let failure: { error: unknown } | undefined;
+    let admissionSettled = true;
     try {
       const active = AbortSignal.any([signal, authority.revoked]);
       const current = await timing.run('host-owner-and-roster', () =>
@@ -407,6 +448,12 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
         ),
       );
       if (!current.owner.controlReady()) throw new DEntryNativeUnavailable();
+      if (reconnect) {
+        if (current.view.bindingRef !== reconnect.bindingRef) throw denied();
+        // The client may name an old scope only as a waiting condition,
+        // after its own session, selection and VM binding are verified.
+        if (reconnect.priorScopeIsActive()) throw new DEntryNativeUnavailable();
+      }
       if (
         previous &&
         (previous.signal.aborted ||
@@ -485,11 +532,15 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
       )
         throw denied();
       const finishAdmission = timing.begin('admission-activation');
+      admissionSettled = false;
       await runDEntryAdmittedActivity(
         {
           ports: data.admission,
           signal: current.signal,
           mapSettledFailure: pageAuthorityFailure,
+          onRetired() {
+            admissionSettled = true;
+          },
           owner: {
             ...owner,
             async assertCurrent(caller) {
@@ -682,6 +733,7 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
                 );
                 runningSignal.throwIfAborted();
                 const titleRequests = new Map<string, boolean>();
+                const directoryChanges = new Set<() => void>();
                 let titleJob: Promise<void> | undefined;
                 const page: DEntryPageHandle = {
                   scope,
@@ -772,6 +824,10 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
                       titleJob = undefined;
                     });
                   },
+                  subscribeDirectoryChanges(notify) {
+                    directoryChanges.add(notify);
+                    return () => directoryChanges.delete(notify);
+                  },
                   async syncNativeTitle(nativeSessionId, active) {
                     if (!pin) return;
                     await page.assertCurrent(active);
@@ -796,7 +852,7 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
                       })
                     )
                       return;
-                    await syncDEntryNativeRootTitle(
+                    const titleChanged = await syncDEntryNativeRootTitle(
                       auth.context,
                       root,
                       page.vmBinding,
@@ -827,6 +883,8 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
                       },
                       active,
                     );
+                    if (titleChanged && !lifetime.aborted && !active.aborted)
+                      directoryChanges.forEach((notify) => notify());
                   },
                   async authorizeFollow(nativeSessionId, active) {
                     // Drain dispatched catalog work before retiring this page.
@@ -1008,6 +1066,7 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
         { cause: cleanupError },
       );
     }
+    if (admissionSettled) onRetired?.();
     if (failure) throw failure.error;
   }
 

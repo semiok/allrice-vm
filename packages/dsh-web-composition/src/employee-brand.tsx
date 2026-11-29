@@ -10,44 +10,20 @@ import './employee-brand.css';
 
 const brand = '@allrice/dsh-web-composition/employee-brand';
 
-const languages = {
-  zh: {
-    id: 'zh-x-allrice',
-    label: '简体中文（AllRice）',
-    sessionInUse: '当前对话正在另一个工作台中使用。请关闭那个工作台后重试。',
-    browserSelf: '不能在工作台的内嵌浏览器中打开当前应用。',
-    modelAccount: '模型服务账号',
-    officeUnavailable: 'Office 文档暂时无法预览。请联系管理员。',
-    chat: {
-      'chat.deepDiving': '思考中',
-      'chat.deepDivingFor': '思考中，用时 {duration} ···',
-      'message.failure.accountSignedOut':
-        '模型服务账号已退出，本次任务已停止。',
-      'message.failure.accountSignInRequired':
-        '模型服务尚未连接，请联系管理员。',
-      'message.failure.interrupted':
-        '工作台在本轮完成前停止。重新打开后，本轮已结束，未完成的工具结果未知。',
-    },
-  },
-  en: {
-    id: 'en-x-allrice',
-    label: 'English (AllRice)',
-    sessionInUse:
-      'This conversation is open in another workbench. Close it there and try again.',
-    browserSelf: 'The workbench browser cannot open this application.',
-    modelAccount: 'Model service account',
-    officeUnavailable:
-      'Office previews are unavailable. Contact your administrator.',
-    chat: {
-      'chat.deepDiving': 'Thinking',
-      'chat.deepDivingFor': 'Thinking for {duration} ···',
-      'message.failure.accountSignedOut':
-        'The task stopped because the model service account was signed out.',
-      'message.failure.accountSignInRequired':
-        'The model service is not connected. Contact your administrator.',
-      'message.failure.interrupted':
-        'The workbench stopped before this turn finished. The turn has ended and unfinished tool results are unknown.',
-    },
+const allriceChinese = {
+  id: 'zh-x-allrice',
+  label: '简体中文（AllRice）',
+  sessionInUse: '当前对话正在另一个工作台中使用。请关闭那个工作台后重试。',
+  browserSelf: '不能在工作台的内嵌浏览器中打开当前应用。',
+  modelAccount: '模型服务账号',
+  officeUnavailable: 'Office 文档暂时无法预览。请联系管理员。',
+  chat: {
+    'chat.deepDiving': '思考中',
+    'chat.deepDivingFor': '思考中，用时 {duration} ···',
+    'message.failure.accountSignedOut': '模型服务账号已退出，本次任务已停止。',
+    'message.failure.accountSignInRequired': '模型服务尚未连接，请联系管理员。',
+    'message.failure.interrupted':
+      '工作台在本轮完成前停止。重新打开后，本轮已结束，未完成的工具结果未知。',
   },
 } as const;
 
@@ -132,19 +108,19 @@ export function apply(ctx: Context) {
     )),
   );
   const general = 'settings.general.item';
-  ctx.slots.inject(general, () =>
-    ctx.slots.register(
-      { name: general, id: 'current-version', priority: -100 },
-      () => null,
-    ),
-  );
+  ctx.slots.inject(general, () => {
+    const remove = ['language', 'current-version'].map((id) =>
+      ctx.slots.register({ name: general, id, priority: -100 }, () => null),
+    );
+    return () => remove.reverse().forEach((dispose) => dispose());
+  });
 
   ctx.inject(['locale', 'configForms'], (scope) => {
     scope.effect(() => {
       const locale = scope.locale;
       const form = scope.configForms.get<{ preference?: string }>('locale');
-      const dispose = Object.entries(languages).flatMap(([fallback, pack]) => [
-        locale.addLanguage({ id: pack.id, label: pack.label, fallback }),
+      const pack = allriceChinese;
+      const dispose = [
         locale.register('chat', pack.id, pack.chat),
         locale.register('conversation', pack.id, {
           'hero.headline': '',
@@ -161,19 +137,15 @@ export function apply(ctx: Context) {
         locale.register('sidebarOffice', pack.id, {
           unavailable: pack.officeUnavailable,
         }),
-      ]);
-      const adoptPublishedPreference = () => {
-        // The native runtime's interim browser language has no saved
-        // preference. Upgrade only a real stock preference after it arrives.
-        const preference = form.getSnapshot().value?.preference;
-        if (
-          (preference === 'zh' || preference === 'en') &&
-          locale.getSnapshot().active === preference
-        )
-          locale.setLocale(languages[preference].id);
+        locale.addLanguage({ id: pack.id, label: pack.label, fallback: 'zh' }),
+      ];
+      const selectChinese = () => {
+        if (locale.getSnapshot().active !== pack.id) locale.setLocale(pack.id);
       };
-      const unsubscribe = form.subscribe(adoptPublishedPreference);
-      adoptPublishedPreference();
+      // Native settings can arrive after the browser language or change on
+      // reconnect. Reapply the workbench locale after each native adoption.
+      const unsubscribe = form.subscribe(selectChinese);
+      selectChinese();
       return () => {
         unsubscribe();
         dispose.reverse().forEach((remove) => remove());

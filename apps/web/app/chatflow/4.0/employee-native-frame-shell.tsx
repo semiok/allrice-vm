@@ -27,6 +27,7 @@ import styles from './employee-native-page.module.css';
 
 type Controller = {
   retire(): Promise<boolean>;
+  refreshDirectory(): void;
   element(): HTMLIFrameElement | null;
   select(selection: DEntrySelectionInput, reopen: boolean): void;
   restore(query: string): void;
@@ -45,6 +46,7 @@ export type EmployeeFrameOwner = {
   ): void;
   route(query: string, push?: boolean): void;
   foregroundSelectionChanged(): void;
+  directoryChanged(beforeReady?: boolean): void;
   recordArchivedThread(threadId: string): void;
   wasThreadArchived(threadId: string): boolean;
   archived(path: string): void;
@@ -96,7 +98,15 @@ export function EmployeeNativeFrameShell({
   const lastIntent = useRef(initial);
   const propQuery = useRef(initial.query);
   const directory = useRef(
-    new Map<number, { controller: Controller; query: string }>(),
+    new Map<
+      number,
+      {
+        controller: Controller;
+        query: string;
+        sessionId?: string;
+        directoryRevision: number;
+      }
+    >(),
   );
   const [bindMemoryWrites] = useState(createEmployeeMemoryPageWrites);
   const [pendingArea, setPendingArea] = useState<HTMLElement | null>(null);
@@ -111,6 +121,7 @@ export function EmployeeNativeFrameShell({
   const rememberedFocus = useRef(new Map<number, HTMLElement>());
   const archivedThreads = useRef(new Set<string>());
   const selectionRevision = useRef(0);
+  const directoryRevision = useRef(0);
 
   const update = useCallback(
     (action: Parameters<typeof updateEmployeeFramePool>[1]) => {
@@ -130,6 +141,26 @@ export function EmployeeNativeFrameShell({
     if (push) history.pushState(history.state, '', entryPath + '?' + query);
     else history.replaceState(history.state, '', entryPath + '?' + query);
   }
+
+  const refreshDirectory = useCallback((id: number) => {
+    const record = directory.current.get(id);
+    if (
+      record?.sessionId &&
+      record.sessionId === loginSessionId.current &&
+      !replacingLogin.current &&
+      !leavingWorkspace.current
+    ) {
+      record.directoryRevision = directoryRevision.current;
+      record.controller.refreshDirectory();
+    }
+  }, []);
+
+  const invalidateDirectories = useCallback(() => {
+    if (replacingLogin.current || leavingWorkspace.current) return;
+    ++directoryRevision.current;
+    for (const frame of current.current.frames)
+      if (frame.phase === 'ready') refreshDirectory(frame.id);
+  }, [refreshDirectory]);
 
   const publish = useCallback((id: number, intent: Intent, push: boolean) => {
     const record = directory.current.get(id);
@@ -189,8 +220,10 @@ export function EmployeeNativeFrameShell({
         lastIntent.current = intent;
         const previous = current.current.visible;
         const next = update({ type: 'select', request: intent });
-        if (next.visible !== undefined && !next.wanted)
+        if (next.visible !== undefined && !next.wanted) {
+          if (previous !== next.visible) refreshDirectory(next.visible);
           publish(next.visible, intent, previous !== next.visible);
+        }
       };
       const threadId = intent.selection.threadId;
       if (!threadId || !archivedThreads.current.has(threadId)) return select();
@@ -240,7 +273,7 @@ export function EmployeeNativeFrameShell({
         },
       );
     },
-    [publish, resetLogin, update],
+    [publish, refreshDirectory, resetLogin, update],
   );
 
   useEffect(() => {
@@ -305,9 +338,12 @@ export function EmployeeNativeFrameShell({
           return;
         }
         loginSessionId.current ??= sessionId;
+        record.sessionId = sessionId;
         record.query = query;
         const previous = current.current.visible;
         const next = update({ type: 'ready', id });
+        if (record.directoryRevision !== directoryRevision.current)
+          refreshDirectory(id);
         if (next.visible === id) {
           reportURL(
             query,
@@ -318,7 +354,11 @@ export function EmployeeNativeFrameShell({
         }
       },
       register(id: number, query: string, controller: Controller) {
-        const record = { controller, query };
+        const record = {
+          controller,
+          query,
+          directoryRevision: directoryRevision.current,
+        };
         directory.current.set(id, record);
         return () => {
           if (directory.current.get(id) === record)
@@ -331,6 +371,23 @@ export function EmployeeNativeFrameShell({
         if (push !== undefined && current.current.visible === id) {
           ++selectionRevision.current;
           reportURL(query, push);
+        }
+      },
+      directoryChanged(id: number, beforeReady?: boolean) {
+        const source = directory.current.get(id);
+        const sessionId = loginSessionId.current;
+        if (!source || !sessionId) return;
+        if (source.sessionId === sessionId) {
+          invalidateDirectories();
+        } else if (beforeReady && !source.sessionId) {
+          // A carrier can pin a thread before its iframe loads. Check the
+          // original login before notifying the existing authenticated slots.
+          void confirmLogin()
+            .then((confirmed) => {
+              if (confirmed && sessionId === loginSessionId.current)
+                invalidateDirectories();
+            })
+            .catch(() => {});
         }
       },
       recordArchivedThread(threadId: string) {
@@ -412,7 +469,9 @@ export function EmployeeNativeFrameShell({
     [
       bindMemoryWrites,
       confirmLogin,
+      invalidateDirectories,
       leaveWorkspace,
+      refreshDirectory,
       request,
       resetLogin,
       update,
@@ -555,6 +614,7 @@ type Driver = {
   register(id: number, query: string, controller: Controller): () => void;
   route(id: number, query: string, push?: boolean): void;
   foregroundSelectionChanged(): void;
+  directoryChanged(id: number, beforeReady?: boolean): void;
   recordArchivedThread(threadId: string): void;
   wasThreadArchived(threadId: string): boolean;
   archived(id: number, path: string): void;
@@ -605,6 +665,8 @@ function FrameSlot({
       navigate: driver.navigate,
       route: (query, push) => driver.route(frame.id, query, push),
       foregroundSelectionChanged: driver.foregroundSelectionChanged,
+      directoryChanged: (beforeReady) =>
+        driver.directoryChanged(frame.id, beforeReady),
       recordArchivedThread: driver.recordArchivedThread,
       wasThreadArchived: driver.wasThreadArchived,
       archived: (path) => driver.archived(frame.id, path),

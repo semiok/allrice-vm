@@ -37,6 +37,7 @@ type Feed = Pick<
 type PreparationEvent =
   | 'capacity-deferred'
   | 'organization-conflict'
+  | 'predecessor-unverified'
   | 'version-source-unverified'
   | 'cleanup-incomplete'
   | 'prepare-failed'
@@ -237,13 +238,14 @@ export function startProductionDiskPreprovision(input: {
         await assertCapacity();
         await assertCurrent();
         active.throwIfAborted();
-        await input.port.prepare(target, {
+        const outcome = await input.port.prepare(target, {
           signal: active,
           assertCurrent: trackGuard(assertCurrent),
           assertCapacity: trackGuard(assertCapacity),
         });
         active.throwIfAborted();
-        defer(personId, false);
+        if (outcome === 'predecessor-unverified') input.observe(outcome);
+        defer(personId, outcome === 'predecessor-unverified');
       } catch (error) {
         if (vmError(error, 'CLEANUP_INCOMPLETE')) throw error;
         if (signal.aborted) throw signal.reason;
