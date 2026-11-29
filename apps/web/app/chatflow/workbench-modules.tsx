@@ -114,6 +114,7 @@ export function WorkbenchEntries(props: {
   counts: Record<WorkbenchModule, number>;
   workflow: boolean;
   experience: boolean;
+  memoryPending?: boolean;
   open: boolean;
   selected?: WorkbenchModule | 'schedule' | null;
   schedule?: boolean;
@@ -132,27 +133,37 @@ export function WorkbenchEntries(props: {
           ...(props.experience ? ['experience'] : []),
           ...(props.workflow ? ['workflow'] : []),
         ] as WorkbenchModule[]
-      ).map((kind) => (
-        <Tooltip key={kind} label={moduleLabels[kind]} side="bottom" portal>
-          <button
-            type="button"
-            className={`${css.entry} ${css[kind]}`}
-            aria-pressed={props.open && props.selected === kind}
-            aria-label={`${moduleLabels[kind]}${props.counts[kind] ? `，${props.counts[kind]} 项新增` : ''}`}
-            onClick={() => props.onOpen(kind)}
-          >
-            <WorkbenchIcon kind={kind} />
-            {props.counts[kind] > 0 && (
-              <span
-                className={`${css.badge} ${css.neutralBadge}`}
-                aria-hidden="true"
-              >
-                {props.counts[kind] > 99 ? '99+' : props.counts[kind]}
-              </span>
-            )}
-          </button>
-        </Tooltip>
-      ))}
+      ).map((kind) => {
+        const memoryPending = kind === 'experience' && props.memoryPending;
+        return (
+          <Tooltip key={kind} label={moduleLabels[kind]} side="bottom" portal>
+            <button
+              type="button"
+              className={`${css.entry} ${css[kind]}`}
+              aria-pressed={props.open && props.selected === kind}
+              aria-label={`${moduleLabels[kind]}${memoryPending ? '，有待确认记忆' : props.counts[kind] ? `，${props.counts[kind]} 项新增` : ''}`}
+              onClick={() => props.onOpen(kind)}
+            >
+              <WorkbenchIcon kind={kind} />
+              {memoryPending ? (
+                <span
+                  className={`${css.badge} ${css.pendingDot}`}
+                  aria-hidden="true"
+                />
+              ) : (
+                props.counts[kind] > 0 && (
+                  <span
+                    className={`${css.badge} ${css.neutralBadge}`}
+                    aria-hidden="true"
+                  >
+                    {props.counts[kind] > 99 ? '99+' : props.counts[kind]}
+                  </span>
+                )
+              )}
+            </button>
+          </Tooltip>
+        );
+      })}
       {props.schedule && (
         <button
           type="button"

@@ -23,6 +23,7 @@ import {
   type DEntryPageOpenedSchema,
   DEntryProfileBootstrapSchema,
   DEntryProfileGraphSchema,
+  type EmployeeMemoryRecord,
   ReferenceLibraryOptionsSchema,
   ReferenceRevisionSchema,
 } from '@allrice/contracts';
@@ -165,6 +166,7 @@ it
     'stall',
     'switch',
     'skills-refresh',
+    'memory-refresh',
     'cross-retain',
     'baseline',
     'attached',
@@ -206,6 +208,7 @@ it
     const holdOldOpening = scenario === 'native-create' && !createAfterSwitch;
     const wallet = scenario.startsWith('wallet-');
     const skillsRefresh = scenario === 'skills-refresh';
+    const memoryRefresh = scenario === 'memory-refresh';
     const crossRetain = scenario === 'cross-retain';
     const warmRefresh = scenario === 'refresh';
     const refreshBenchmark =
@@ -213,7 +216,12 @@ it
     const initialWarmIdentity = warmRefresh || crossRetain;
     const usePublicFiles = coldAssets || initialWarmIdentity;
     const realShell =
-      switching || nativeCreate || usePublicFiles || wallet || skillsRefresh;
+      switching ||
+      nativeCreate ||
+      usePublicFiles ||
+      wallet ||
+      skillsRefresh ||
+      memoryRefresh;
     const release = await buildProfileFixture();
     // The production pack and guest materialize the same code separately.
     // Let rc.2 compute each graph and serve exact bytes for Worker attestation.
@@ -907,6 +915,24 @@ it
       options: materialOptions,
     };
     const late = deferred();
+    const candidate: EmployeeMemoryRecord = {
+      id: randomUUID(),
+      summary: '以后要喊我哥',
+      details: null,
+      hasDetails: false,
+      state: 'pending',
+      revision: 1,
+      pairDigest: `sha256:${'a'.repeat(64)}`,
+      capturedAt: '2026-11-28T00:00:00.000Z',
+      updatedAt: '2026-11-28T00:00:00.000Z',
+    };
+    let memoryRow: EmployeeMemoryRecord | undefined;
+    const candidateRead = deferred();
+    const releaseCandidate = deferred();
+    if (memoryRefresh)
+      closes.push(async () => {
+        releaseCandidate.resolve();
+      });
     const reads: unknown[] = [];
     const materialReads: {
       kind: 'catalog' | 'selection';
@@ -930,6 +956,53 @@ it
       };
       try {
         const scopeId = url.searchParams.get('scopeId');
+        if (memoryRefresh && url.pathname === '/api/v1/memories/manage') {
+          expect(url.searchParams.get('workspaceId')).toBe(
+            f.identity.workspaceId,
+          );
+          expect(url.searchParams.get('instanceId')).toBe(
+            f.identity.employeeInstanceId,
+          );
+          expect(request.headers['x-allrice-expected-viewer-id']).toBe(
+            f.identity.personId,
+          );
+          const { details: _details, ...row } = memoryRow ?? candidate;
+          const pending = memoryRow?.state === 'pending' ? [row] : [];
+          const active = memoryRow?.state === 'active' ? [row] : [];
+          if (pending.length) {
+            candidateRead.resolve();
+            await releaseCandidate.promise;
+          }
+          return await copy(
+            Response.json({
+              schemaVersion: 2,
+              workspaceId: f.identity.workspaceId,
+              instanceId: f.identity.employeeInstanceId,
+              counts: {
+                pending: pending.length,
+                active: active.length,
+                maxActive: 100,
+              },
+              pending,
+              active,
+            }),
+          );
+        }
+        if (
+          memoryRefresh &&
+          request.method === 'POST' &&
+          url.pathname === `/api/v1/memories/${candidate.id}/promote`
+        ) {
+          expect(memoryRow).toEqual(candidate);
+          memoryRow = { ...candidate, state: 'active', revision: 2 };
+          return await copy(
+            Response.json({
+              schemaVersion: 2,
+              memory: memoryRow,
+              counts: { pending: 0, active: 1, maxActive: 100 },
+            }),
+          );
+        }
         if (outerCreate && url.pathname.endsWith('/api/present.host'))
           return await copy(headlessPresentedHost());
         if (outerCreate && url.pathname === panelPath + 'deliverables/native') {
@@ -2027,6 +2100,57 @@ it
       );
     }
     expect(await editor.isEditable()).toBe(true);
+    if (memoryRefresh) {
+      const entry = workbench.getByLabel('工作台入口');
+      const noPending = entry.getByRole('button', {
+        name: '记忆',
+        exact: true,
+      });
+      const hasPending = entry.getByRole('button', {
+        name: '记忆，有待确认记忆',
+        exact: true,
+      });
+      await noPending.click();
+      const panel = workbench.getByRole('region', { name: '个人记忆' });
+      const empty = panel.getByText('还没有记忆', { exact: true });
+      await empty.waitFor();
+      const root = summary('root').sessionId;
+      f.host.host.emit('api-session/status', root, true);
+      await workbench
+        .getByRole('button', { name: /停止生成|Stop generating/ })
+        .first()
+        .waitFor();
+      // The synthetic API now observes a committed candidate. A real DSH
+      // status event ends the turn through the existing browser carrier.
+      memoryRow = candidate;
+      f.host.host.emit('api-session/status', root, false);
+      await candidateRead.promise;
+      expect(await empty.isVisible()).toBe(true);
+      expect(await panel.getByText('正在读取记忆…').count()).toBe(0);
+      releaseCandidate.resolve();
+      await hasPending.waitFor();
+      const dot = hasPending.locator(':scope > span[aria-hidden=true]');
+      expect(await dot.isVisible()).toBe(true);
+      expect(
+        await dot.evaluate(
+          (element) => getComputedStyle(element).backgroundColor,
+        ),
+      ).not.toBe('rgba(0, 0, 0, 0)');
+      const pending = panel.getByRole('region', {
+        name: '待确认',
+        exact: true,
+      });
+      await pending.getByText(candidate.summary, { exact: true }).waitFor();
+      await pending.getByRole('button', { name: '确认', exact: true }).click();
+      await noPending.waitFor();
+      await pending.waitFor({ state: 'detached' });
+      await panel
+        .getByRole('region', { name: '生效中' })
+        .getByText(candidate.summary, { exact: true })
+        .waitFor();
+      await context.close();
+      return;
+    }
     if (reopening || scenario === 'native-title') {
       const row = workbench.locator(
         `[data-row-key="session:${f.selection.threadId}"]`,

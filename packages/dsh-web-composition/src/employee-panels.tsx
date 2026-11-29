@@ -102,6 +102,7 @@ type EmployeePanelContentProps = {
   snapshot: EmployeePanelsSnapshot;
   signal: AbortSignal;
   kind: EmployeePanelKind;
+  active?: boolean;
 };
 
 type PublicationActions = {
@@ -152,6 +153,7 @@ function EmployeePersonalMemoryPanel({
   snapshot: { scopeKey },
   signal,
   management,
+  active = true,
 }: EmployeePanelContentProps & {
   management: React.ComponentProps<typeof EmployeeMemoryManager>;
 }) {
@@ -162,7 +164,7 @@ function EmployeePersonalMemoryPanel({
   return (
     <EmployeeMemoryManager
       {...management}
-      active
+      active={active}
       lifetimeSignal={signal}
       assertCurrent={assertCurrent}
     />
@@ -374,18 +376,28 @@ export function EmployeePanelBody({
 }) {
   const snapshot = useOwner(binding, sessionId);
   const { tab } = useTabInfo();
+  const keepMemory = Boolean(
+    kind === 'experience' &&
+    snapshot?.experience &&
+    'management' in snapshot.experience,
+  );
+  const attached = keepMemory || tab.visible;
   const lifetime = useMemo(
     () => new AbortController(),
-    [sessionId, snapshot?.scopeKey, tab.signal, tab.visible],
+    [sessionId, snapshot?.scopeKey, tab.signal, attached],
   );
   useEffect(() => () => lifetime.abort(), [lifetime]);
   const signal = useMemo(
     () => AbortSignal.any([binding.signal, tab.signal, lifetime.signal]),
     [binding.signal, tab.signal, lifetime],
   );
-  if (!snapshot || !tab.visible || signal.aborted) return null;
+  if (!snapshot || !attached || signal.aborted) return null;
   return (
-    <div className={`${css.surface} ${css.body}`} key={snapshot.scopeKey}>
+    <div
+      className={`${css.surface} ${css.body}`}
+      key={snapshot.scopeKey}
+      hidden={!tab.visible}
+    >
       <EmployeePanelContent
         ctx={ctx}
         binding={binding}
@@ -393,6 +405,7 @@ export function EmployeePanelBody({
         snapshot={snapshot}
         signal={signal}
         kind={kind}
+        active={tab.visible}
       />
     </div>
   );
@@ -408,6 +421,16 @@ export function EmployeePanelsHeader({
 }) {
   const snapshot = useOwner(binding, sessionId);
   const filesUnread = useEmployeePanelsUnread(snapshot);
+  const experience = snapshot?.experience;
+  const memory =
+    experience && 'management' in experience
+      ? experience.management.listSource
+      : undefined;
+  const memoryPending = useSyncExternalStore(
+    memory?.subscribe ?? noUnreadSubscription,
+    () => memory?.getSnapshot().page?.counts.pending ?? 0,
+    () => 0,
+  );
   return snapshot ? (
     <div className={`${css.surface} ${css.header}`}>
       <EmployeePanelsEntries
@@ -416,6 +439,7 @@ export function EmployeePanelsHeader({
         sessionId={sessionId}
         snapshot={snapshot}
         filesUnread={filesUnread}
+        memoryPending={memoryPending > 0}
       />
     </div>
   ) : null;
@@ -442,12 +466,14 @@ export function EmployeePanelsEntries({
   sessionId,
   snapshot,
   filesUnread = snapshot.filesUnread,
+  memoryPending = false,
 }: {
   ctx: Context;
   binding: EmployeePanelsBinding;
   sessionId: SessionIdOf;
   snapshot: EmployeePanelsSnapshot;
   filesUnread?: number | null;
+  memoryPending?: boolean;
 }) {
   return (
     <WorkbenchEntries
@@ -458,6 +484,7 @@ export function EmployeePanelsEntries({
         workflow: 0,
       }}
       experience={!!snapshot.experience}
+      memoryPending={memoryPending}
       workflow={!!snapshot.workflow}
       open={ctx.sidebarRight.isExpanded()}
       showToggle={false}

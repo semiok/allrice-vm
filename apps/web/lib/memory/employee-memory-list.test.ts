@@ -1,0 +1,98 @@
+import { expect, it, vi } from 'vitest';
+import { MemoryAccessLost, type MemoryList } from './employee-memory-client';
+import {
+  createEmployeeMemoryList,
+  trackEmployeeMemoryTurn,
+} from './employee-memory-list';
+
+const pending: MemoryList = {
+  schemaVersion: 2,
+  workspaceId: '00000000-0000-4000-8000-000000000001',
+  instanceId: '00000000-0000-4000-8000-000000000002',
+  counts: { active: 0, pending: 1, maxActive: 100 },
+  active: [],
+  pending: [
+    {
+      id: '00000000-0000-4000-8000-000000000003',
+      summary: '以后喊我哥',
+      hasDetails: false,
+      state: 'pending',
+      revision: 1,
+      pairDigest: `sha256:${'a'.repeat(64)}`,
+      capturedAt: '2026-11-28T00:00:00.000Z',
+      updatedAt: '2026-11-28T00:00:00.000Z',
+    },
+  ],
+};
+const empty: MemoryList = {
+  ...pending,
+  counts: { ...pending.counts, pending: 0 },
+  pending: [],
+};
+
+it('keeps the last list visible during a refresh and a transient error', async () => {
+  const list = vi
+    .fn()
+    .mockResolvedValueOnce(empty)
+    .mockRejectedValueOnce(Error('Temporary failure'));
+  const source = createEmployeeMemoryList(list);
+  await source.refresh();
+  const first = source.getSnapshot();
+  const refresh = source.refresh();
+  expect(source.getSnapshot()).toBe(first);
+  await refresh;
+  expect(source.getSnapshot()).toBe(first);
+  expect(first).toMatchObject({ page: empty, loading: false, error: '' });
+});
+
+it('discards an older in-flight response after a new receipt or revoked access', async () => {
+  const stale = Promise.withResolvers<MemoryList>();
+  const list = vi
+    .fn()
+    .mockResolvedValueOnce(pending)
+    .mockReturnValueOnce(stale.promise)
+    .mockRejectedValueOnce(new MemoryAccessLost());
+  const source = createEmployeeMemoryList(list);
+  await source.refresh();
+  const obsolete = source.refresh();
+  await source.refresh();
+  stale.resolve(pending);
+  await obsolete;
+  expect(source.getSnapshot()).toMatchObject({
+    page: null,
+    loading: false,
+    accessRevision: 1,
+  });
+});
+
+it('publishes pending, confirmed and cleared states through the same snapshot', async () => {
+  const source = createEmployeeMemoryList(
+    vi.fn().mockResolvedValueOnce(pending).mockResolvedValueOnce(empty),
+  );
+  const counts: (number | undefined)[] = [];
+  source.subscribe(() =>
+    counts.push(source.getSnapshot().page?.counts.pending),
+  );
+  await source.refresh();
+  await source.refresh();
+  source.clear();
+  expect(counts.filter((count) => count !== undefined)).toEqual([1, 0]);
+  expect(source.getSnapshot().page).toBeNull();
+});
+
+it('refreshes once when the same root stops and ignores selection changes and baseline idle', () => {
+  const completed = vi.fn();
+  const observe = trackEmployeeMemoryTurn(completed);
+  observe({ root: 'a', running: false });
+  observe({ root: 'a', running: true });
+  observe({ root: 'b', running: false });
+  observe({ root: 'b', running: true });
+  observe(undefined);
+  observe({ root: 'b', running: false });
+  expect(completed).not.toHaveBeenCalled();
+  observe({ root: 'b', running: true });
+  observe({ root: 'b', running: true });
+  observe({ root: 'b', running: false });
+  observe({ root: 'b', running: false });
+  expect(completed).toHaveBeenCalledOnce();
+});
