@@ -20,6 +20,7 @@ const nativeUnaryByteLimits: Partial<Record<NativeOwnedUnary, number>> = {
   'session/create': 16 * 1024,
   'session/list': nativeActivityHistoryByteLimit,
   'session/projections': nativeActivityHistoryByteLimit,
+  'schedule/history': nativeActivityHistoryByteLimit,
 };
 
 export type NativeOwnedUnary =
@@ -29,7 +30,8 @@ export type NativeOwnedUnary =
   | 'session/projections'
   | 'workspace/create'
   | 'goals/get'
-  | 'schedule/catalog';
+  | 'schedule/catalog'
+  | 'schedule/history';
 
 /** Dedicated outbound resources; never the global fetch pool or a listener. */
 export function nativeWebTransport(

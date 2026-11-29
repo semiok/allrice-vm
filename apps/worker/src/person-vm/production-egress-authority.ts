@@ -127,30 +127,33 @@ export function createProductionEgressAuthority(input: {
           employeeInstanceId: endpoint.employeeInstanceId,
           threadId: call.allriceThreadRef,
         };
-        const pin = await getDEntryNativeRootPin(context, selection);
-        active.throwIfAborted();
-        if (
-          pin.vmId !== binding.vmId ||
-          pin.rootNativeSessionId !== call.native.rootSessionId ||
-          !sameDEntryIdentity(pin.identity, {
-            ...selection,
-            personId: binding.personId,
-            organizationId: binding.organizationId,
-            employeeRevision: endpoint.employeeRevision,
-            employeeVersionId: endpoint.employeeVersionId,
-          })
-        )
-          throw denied();
-
-        // The existing model owner checks the actual Run, native ancestry,
-        // employee/gateway release and configured route on this same call.
+        if (!call.native.scheduledOnly) {
+          const pin = await getDEntryNativeRootPin(context, selection);
+          active.throwIfAborted();
+          if (
+            pin.vmId !== binding.vmId ||
+            pin.rootNativeSessionId !== call.native.rootSessionId ||
+            !sameDEntryIdentity(pin.identity, {
+              ...selection,
+              personId: binding.personId,
+              organizationId: binding.organizationId,
+              employeeRevision: endpoint.employeeRevision,
+              employeeVersionId: endpoint.employeeVersionId,
+            })
+          )
+            throw denied();
+        }
+        // Scheduled calls prove the same exact pin without a browser login.
+        // Both paths must still prove the actual attempt and configured route.
         await input.modelAuthority.assertCall(call, active);
         active.throwIfAborted();
-        await requireCurrentWorkspaceWriteAuthority(
-          context,
-          selection.workspaceId,
-        );
-        active.throwIfAborted();
+        if (!call.native.scheduledOnly) {
+          await requireCurrentWorkspaceWriteAuthority(
+            context,
+            selection.workspaceId,
+          );
+          active.throwIfAborted();
+        }
         const current = input.startup.catalog(binding, call.employeeInstanceId);
         current.revoked.throwIfAborted();
         if (

@@ -42,6 +42,9 @@ export type ModelCallBinding = ModelRouteKey &
       attemptKind?: 'assistant' | 'compaction' | 'session-title';
       attemptTurn?: number | null;
       attemptCursor?: number;
+      /** Host-attested native schedule message IDs for this root turn. */
+      scheduledMessageIds?: readonly string[];
+      scheduledOnly?: true;
     }>;
     executionGeneration: string;
     gatewayRelease: string;
@@ -62,7 +65,11 @@ export type ResolveModelRoute = (
 export interface ModelGatewayAuthority {
   /** Current membership, managed VM epoch, employee release, root/child tree,
    * Run/call and exact route. Never authorize by parsing this shape alone. */
-  assertCall(binding: ModelCallBinding, signal: AbortSignal): Promise<void>;
+  assertCall(
+    binding: ModelCallBinding,
+    signal: AbortSignal,
+    checkpoint?: 'before-wire',
+  ): Promise<void>;
   /** Trusted continuously watched exact call evidence, established at redeem.
    * A caller without a watcher retains the full authority check on delivery. */
   deliverySignal?(binding: ModelCallBinding): AbortSignal;

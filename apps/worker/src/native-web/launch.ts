@@ -385,6 +385,7 @@ export function apply(ctx, config) {
           ...(modelAdapter
             ? [
                 { id: 'llm-pi-ai', disabled: true },
+                { id: 'schedule', inject: ['allriceManagedScheduleReady'] },
                 { id: 'web-search-deepseek', disabled: true },
                 {
                   id: 'agent-default-model',

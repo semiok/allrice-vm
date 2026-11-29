@@ -354,6 +354,7 @@ async function setup(
         },
         catalog: () => profile,
         runJournalOwners,
+        hasLocalOwner: () => false,
       },
     } as unknown as Parameters<Attach>[0],
     {
