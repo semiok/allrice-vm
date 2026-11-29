@@ -46,7 +46,10 @@ import type {
   PersonVmDiskIdentity,
   PersonVmDiskPort,
 } from './encrypted-disk.ts';
-import type { PersonVmDiskPool } from './disk-pool.ts';
+import {
+  DiskPoolPredecessorUnverified,
+  type PersonVmDiskPool,
+} from './disk-pool.ts';
 import type { DiskPoolOwner } from './disk-pool-platform.ts';
 import type { PersonVmNativePort } from './microsandbox.ts';
 import {
@@ -721,6 +724,7 @@ export class PersonVmService
     lease: VmLease,
     signal: AbortSignal,
     allocating = false,
+    verifyAbsentWithoutAudit = false,
   ) {
     return this.options.diskPool?.status(
       row,
@@ -728,12 +732,27 @@ export class PersonVmService
       async (previous) => {
         // Both the exact delete audit and independent disk/key absence must
         // agree before a durable owner can be replaced with a different VM.
-        if (!(await lease.hasCompletedDiskDeletion?.(previous))) return false;
+        const audited =
+          (await lease.hasCompletedDiskDeletion?.(previous)) === true;
+        if (!audited && !verifyAbsentWithoutAudit) return 'unconfirmed';
         signal.throwIfAborted();
-        return (
-          (await this.options.disk.confirmAbsence?.(previous.vmId, signal)) ===
-          true
-        );
+        // Join this extra read-only proof even if the scan is cancelled.
+        // hdiutil reports an interrupted inspection as a provider error.
+        const proofSignal = audited ? signal : AbortSignal.timeout(6_000);
+        try {
+          if (
+            (await this.options.disk.confirmAbsence?.(
+              previous.vmId,
+              proofSignal,
+            )) !== true
+          )
+            return 'unconfirmed';
+        } catch (error) {
+          if (audited) throw error;
+          throw new PersonVmError('CLEANUP_INCOMPLETE', { cause: error });
+        }
+        signal.throwIfAborted();
+        return audited ? 'retired' : 'audit-missing';
       },
       allocating,
     );
@@ -780,10 +799,23 @@ export class PersonVmService
   ) {
     const pool = this.options.diskPool;
     const assertTicket = input.assertPrewarmAuthority;
-    const catalog = await this.creationCatalog(row, lease, signal, true);
+    const needsCandidate = input.lane === 'admin' && !lease.row;
+    const catalog = await this.creationCatalog(
+      row,
+      lease,
+      signal,
+      true,
+      needsCandidate,
+    )?.catch((error: unknown) => {
+      if (needsCandidate && error instanceof DiskPoolPredecessorUnverified)
+        return 'predecessor-unverified' as const;
+      throw error;
+    });
+    // Report this inside the lease so the store can still surface a failure
+    // to release the lease or its connection as its own error.
+    if (catalog === 'predecessor-unverified') return catalog;
     const audit = { requestId: input.requestId, action: input.action };
     const newIdentity = lease.row?.vmId !== row.vmId;
-    const needsCandidate = input.lane === 'admin' && !lease.row;
     if (catalog === 'pending' && !pool?.enabled)
       throw new PersonVmError('CLEANUP_INCOMPLETE');
     if (newIdentity) await this.assertAccountedFormalDisks(lease, signal);

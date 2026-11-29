@@ -23,6 +23,7 @@ import {
 } from './image-cache.ts';
 import { MicrosandboxPersonVm } from './microsandbox.ts';
 import { DiskPoolLedger } from './disk-pool-ledger.ts';
+import { PersonVmDiskPool } from './disk-pool.ts';
 import { DiskPoolForegroundDeferred } from './disk-pool-platform.ts';
 import { MacosPersonVmDiskPool } from './disk-pool-macos.ts';
 import { ApfsPersonVmDisk, FilePersonVmKeyStore } from './encrypted-disk.ts';
@@ -845,3 +846,108 @@ it('keeps the ordinary unbudgeted seed cancellation reason when copy cleanup als
     seedPublicImageCache(f.source, f.image, person.native, stop.signal),
   ).rejects.toBe(reason);
 });
+
+it.skipIf(
+  process.platform !== 'darwin' ||
+    process.env.ALLRICE_RUN_APFS_DISK_POOL !== '1',
+)(
+  'fills all three encrypted APFS stocks, claims one offline and refills the exact vacancy',
+  { tags: ['manual:ALLRICE_RUN_APFS_DISK_POOL'], timeout: 240_000 },
+  async () => {
+    const f = await fixture();
+    const root = join(f.root, 'disks');
+    const keyRoot = join(f.root, 'keys');
+    const keys = new FilePersonVmKeyStore(keyRoot);
+    const disk = new ApfsPersonVmDisk({ root, keys, capacityGiB: 8 });
+    const platform = new MacosPersonVmDiskPool({
+      root,
+      keyRoot,
+      keys,
+      disk,
+      capacityGiB: 8,
+      image: f.image,
+      imageCache: f.source,
+    });
+    const pool = new PersonVmDiskPool(
+      root,
+      {
+        withLock: (_kind, signal, work) =>
+          work({
+            signal,
+            ownerSignal: signal,
+            assertOwned: async () => {},
+            foregroundStarting: async () => false,
+          }),
+      },
+      () => {},
+      {
+        platform,
+        source: platform.source,
+        minimumFreeBytes: 0n,
+        reserveBytes: 512n * 1024n ** 2n,
+        cleanupTimeoutMs: 30_000,
+      },
+    );
+    const ledger = new DiskPoolLedger(root);
+    const signal = AbortSignal.timeout(215_000);
+    const owner = {
+      vmId: randomUUID(),
+      organizationId: randomUUID(),
+      personId: randomUUID(),
+    };
+    async function verifyCleanup() {
+      try {
+        // A failed test must not recursively remove a possibly mounted image.
+        const cleanup = AbortSignal.timeout(20_000);
+        for (const { entry } of (await ledger.read(cleanup)).slots)
+          if (entry) await platform.unmountDisk(entry.ref, cleanup);
+        await disk.verifyOffline({ vmId: owner.vmId, tier: 'warm' }, cleanup);
+      } catch (error) {
+        roots.splice(roots.indexOf(f.root), 1);
+        throw new Error('Isolated APFS cleanup unconfirmed: ' + f.root, {
+          cause: error,
+        });
+      }
+    }
+    try {
+      for (let i = 0; i < 3; i++) await pool.refill(signal);
+      const initial = (await ledger.read(signal)).slots;
+      expect(initial.map(({ entry }) => entry?.state)).toEqual([
+        'ready',
+        'ready',
+        'ready',
+      ]);
+      for (const { entry } of initial) {
+        if (entry?.state !== 'ready') throw Error('Stock proof missing');
+        expect(await platform.inspectStock(entry, signal)).toBe(entry.proof);
+      }
+      expect(
+        await pool.claim(owner, randomUUID(), 'admin', {
+          signal,
+          assertCurrent: async () => {},
+          assertOwner: async () => {},
+        }),
+      ).toBe(true);
+      const { bound, slots } = await ledger.read(signal);
+      const claim = bound.get(owner.vmId)!;
+      expect(claim).toMatchObject({
+        ref: slots[0]?.entry?.ref,
+        intent: { owner },
+      });
+      expect(await platform.inspectBinding(claim, signal)).toBe('bound');
+
+      await pool.refill(signal);
+      const refilled = await ledger.read(signal);
+      expect(refilled.slots.map(({ entry }) => entry?.state)).toEqual([
+        'ready',
+        'ready',
+        'ready',
+      ]);
+      expect(refilled.slots[0]?.entry?.ref).not.toBe(claim.ref);
+      expect(refilled.slots.slice(1)).toEqual(initial.slice(1));
+      expect(refilled.bound.get(owner.vmId)).toEqual(claim);
+    } finally {
+      await verifyCleanup();
+    }
+  },
+);

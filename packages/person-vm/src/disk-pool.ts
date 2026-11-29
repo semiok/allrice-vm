@@ -55,6 +55,13 @@ type PoolEvent = Readonly<{
 function incomplete(cause?: unknown): never {
   throw new PersonVmError('CLEANUP_INCOMPLETE', { cause });
 }
+
+/** A historical owner blocks a replacement before any new disk work starts. */
+export class DiskPoolPredecessorUnverified extends PersonVmError {
+  constructor() {
+    super('CLEANUP_INCOMPLETE');
+  }
+}
 function pendingFor(slots: DiskPoolSlot[], personId: string, vmId?: string) {
   const matches = slots.filter(
     ({ entry }) =>
@@ -107,12 +114,16 @@ export class PersonVmDiskPool {
   async status(
     owner: DiskPoolOwner,
     signal: AbortSignal,
-    verifyPriorRetirement?: (previous: DiskPoolOwner) => Promise<boolean>,
+    verifyPriorRetirement?: (
+      previous: DiskPoolOwner,
+    ) => Promise<'retired' | 'audit-missing' | 'unconfirmed'>,
     allocating = false,
   ) {
     const { slots, bound, boundByPerson, ordinaryOwners } =
       await this.ledger.read(signal, allocating);
     const ordinary = ordinaryOwners.get(owner.vmId);
+    const slot = pendingFor(slots, owner.personId, owner.vmId);
+    let missingPredecessorAudit = false;
     if (verifyPriorRetirement) {
       for (const previous of [
         ...(boundByPerson.get(owner.personId) ?? []).map(
@@ -124,17 +135,17 @@ export class PersonVmDiskPool {
       ]) {
         if (previous.organizationId !== owner.organizationId)
           throw new PersonVmError('ORGANIZATION_CONFLICT');
-        if (
-          previous.vmId !== owner.vmId &&
-          !(await verifyPriorRetirement(previous))
-        )
-          incomplete();
+        if (previous.vmId === owner.vmId) continue;
+        const retirement = await verifyPriorRetirement(previous);
+        if (retirement === 'retired') continue;
+        if (retirement !== 'audit-missing') incomplete();
+        missingPredecessorAudit = true;
       }
     }
-    const slot = pendingFor(slots, owner.personId, owner.vmId);
     if (slot) {
       const entry = slot.entry!;
       if (
+        missingPredecessorAudit ||
         ordinary ||
         entry.state !== 'claiming' ||
         !sameDiskPoolOwner(entry.intent.owner, owner)
@@ -144,10 +155,15 @@ export class PersonVmDiskPool {
     }
     const saved = bound.get(owner.vmId);
     if (saved && !sameDiskPoolOwner(saved.intent.owner, owner)) incomplete();
-    if (ordinary) {
-      if (saved || !sameDiskPoolOwner(ordinary, owner)) incomplete();
-      return 'ordinary' as const;
+    if (ordinary && (saved || !sameDiskPoolOwner(ordinary, owner)))
+      incomplete();
+    // A missing audit cannot mask another predecessor, a pending claim, or
+    // an existing owner for the requested VM.
+    if (missingPredecessorAudit) {
+      if (saved || ordinary) incomplete();
+      throw new DiskPoolPredecessorUnverified();
     }
+    if (ordinary) return 'ordinary' as const;
     return saved ? ('bound' as const) : ('none' as const);
   }
 

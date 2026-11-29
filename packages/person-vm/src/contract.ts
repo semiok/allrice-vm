@@ -100,7 +100,8 @@ export interface PersonVmDiskPreparationPort {
    * side effects and completion, and capacity before allocating bytes. This
    * operation prepares only an offline disk and sealed public cache. Reject
    * with PersonVmError('CLEANUP_INCOMPLETE') if cleanup remains unconfirmed,
-   * including when cancellation initiated that cleanup. */
+   * including when cancellation initiated that cleanup. A fresh allocation
+   * blocked by an unverified predecessor may return without starting disk I/O. */
   prepare(
     target: PersonVmDiskPreparationTarget,
     guard: Readonly<{
@@ -108,7 +109,9 @@ export interface PersonVmDiskPreparationPort {
       assertCurrent(): Promise<void>;
       assertCapacity(): Promise<void>;
     }>,
-  ): Promise<'prepared' | 'already-prepared' | 'deferred'>;
+  ): Promise<
+    'prepared' | 'already-prepared' | 'deferred' | 'predecessor-unverified'
+  >;
 }
 
 export type PersonVmActivity = Readonly<{

@@ -40,6 +40,7 @@ rules:
     - apps/worker/src/repository-repair/
 files:
   native:
+    - packages/person-vm/src/image-cache.test.ts
     - apps/worker/src/business-runtime/native-catalog.test.ts
     - apps/worker/src/native-web/composition.test.ts
     - packages/person-vm/src/native-web-auth.test.ts
@@ -159,6 +160,9 @@ tags:
     platforms: [linux]
     reason: Native delivery capture needs Linux /proc/self/fd.
     command: pnpm exec vitest run {file}
+  manual:ALLRICE_RUN_APFS_DISK_POOL:
+    reason: Real macOS hdiutil requires an APFS host with room for temporary encrypted images. Uses synthetic public cache bytes and never starts a VM.
+    command: ALLRICE_RUN_APFS_DISK_POOL=1 pnpm exec vitest run {file} --maxWorkers=1
   manual:ALLRICE_NATIVE_WEB_TEST_CLI:
     reason: Complete compatible-OS public DSH 0.2.1-rc.2 package artifact with pinned CLI hash; starts its actual Web profile in a synthetic HOME. No dummy protocol server, credentials, model or shared Dev.
     command: >-
