@@ -781,9 +781,29 @@ it
     }
     let finishSkillTurn: (() => void) | undefined;
     let ongoingSkillPromptCount = 0;
-    if (outerCreate || skillsRefresh) {
+    let memoryPromptCount = 0;
+    const memoryTurn = deferred<readonly SessionHistoryRecord[]>();
+    const completeMemoryTurn = deferred();
+    const memoryRoot = summary('root').sessionId;
+    const setMemoryRunning = (running: boolean) => {
+      f.host.catalog.items = f.host.catalog.items.map((row) =>
+        row.sessionId === memoryRoot ? { ...row, running } : row,
+      );
+      f.host.host.emit('api-session/status', memoryRoot, running);
+    };
+    if (memoryRefresh) {
+      f.host.catalog.followFrames = async function* (sessionId) {
+        if (sessionId !== memoryRoot) return;
+        const records = await memoryTurn.promise;
+        yield* records.slice(0, 4);
+        await completeMemoryTurn.promise;
+        yield* records.slice(4);
+      };
+    }
+    if (outerCreate || skillsRefresh || memoryRefresh) {
       let records: readonly SessionHistoryRecord[] = [];
-      f.host.catalog.snapshotRecords = (id) => (id === 'root' ? records : []);
+      if (!memoryRefresh)
+        f.host.catalog.snapshotRecords = (id) => (id === 'root' ? records : []);
       f.host.catalog.onPrompt = ({ sessionId, content, requestId }) => {
         expect(sessionId).toBe('root');
         expect(content).toEqual([{ type: 'text', text: '你好' }]);
@@ -849,9 +869,18 @@ it
           );
         const answer = events.map((event, index): SessionHistoryRecord => ({
           type: 'event',
-          event: { ...event, seq: index + 1, time: Date.now() },
+          // The live memory follow starts at the empty journal cursor (-1).
+          event: {
+            ...event,
+            seq: memoryRefresh ? index : index + 1,
+            time: Date.now(),
+          },
         }));
-        if (skillsRefresh) {
+        if (memoryRefresh) {
+          memoryPromptCount++;
+          memoryTurn.resolve(answer);
+          setMemoryRunning(true);
+        } else if (skillsRefresh) {
           records = answer.slice(0, 3);
           finishSkillTurn = () => {
             records = answer;
@@ -2028,6 +2057,11 @@ it
       executablePath: browserExecutable,
     });
     closes.push(() => browser.close());
+    if (memoryRefresh)
+      closes.push(async () => {
+        memoryTurn.resolve([]);
+        completeMemoryTurn.resolve();
+      });
     const context = await browser.newContext({
       viewport: { width: 1440, height: 1000 },
       ...(automation && { locale: 'zh-CN' }),
@@ -2241,11 +2275,13 @@ it
         const frame = JSON.parse(payload.toString());
         if (
           memoryRefresh &&
+          attachedScope !== undefined &&
+          attachedScope === lastScopeId &&
           streams.get(frame.streamId) === '$events' &&
           frame.type === 'item' &&
           frame.value.type === 'emit' &&
           frame.value.event === 'api-session/status' &&
-          frame.value.args[0] === summary('root').sessionId &&
+          frame.value.args[0] === memoryRoot &&
           typeof frame.value.args[1] === 'boolean'
         )
           memoryStatusDelivered = frame.value.args[1];
@@ -2874,37 +2910,49 @@ it
       const panel = workbench.getByRole('region', { name: '个人记忆' });
       const empty = panel.getByText('还没有记忆', { exact: true });
       await empty.waitFor();
-      await editor.fill('');
-      await expect.poll(() => nativeEventOpens).toBeGreaterThan(0);
-      const root = summary('root').sessionId;
       await expect
-        .poll(() => followed.has(`${root}/${lastScopeId}`))
-        .toBe(true);
-      const setRunning = (running: boolean) => {
-        f.host.catalog.items = f.host.catalog.items.map((row) =>
-          row.sessionId === root ? { ...row, running } : row,
-        );
-        f.host.host.emit('api-session/status', root, running);
-      };
-      // Wait for the actual subscription, not only its transmitted open.
-      await expect
-        .poll(() => {
-          if (memoryStatusDelivered === undefined) setRunning(false);
-          return memoryStatusDelivered;
+        .poll(() => followed.has(`${memoryRoot}/${lastScopeId}`), {
+          timeout: 15_000,
         })
+        .toBe(true);
+      // Prove the native remote-event stream is forwarding this root before
+      // sending a real prompt. The first active status belongs to that turn.
+      await expect
+        .poll(
+          () => {
+            if (memoryStatusDelivered === undefined) setMemoryRunning(false);
+            return memoryStatusDelivered;
+          },
+          { timeout: 15_000 },
+        )
         .toBe(false);
-      setRunning(true);
-      await expect.poll(() => memoryStatusDelivered).toBe(true);
+      await editor.fill('你好');
+      await editor.press('Enter');
+      await expect.poll(() => memoryPromptCount, { timeout: 15_000 }).toBe(1);
+      await expect
+        .poll(() => memoryStatusDelivered, { timeout: 15_000 })
+        .toBe(true);
+      const running = workbench.locator('[data-chat-running]');
+      await running.waitFor();
       await workbench
-        .getByRole('button', { name: /停止生成|Stop generating/ })
-        .first()
+        .getByText('隔离会话的首条回复', { exact: true })
         .waitFor();
-      // The synthetic API now observes a committed candidate. A real DSH
-      // status event ends the turn through the existing browser carrier.
+      // Make the candidate readable before the transcript settles. A turn
+      // footer without an idle status must not trigger a memory read.
+      const readsWhileRunning = memoryReads;
       memoryRow = candidate;
-      setRunning(false);
-      await expect.poll(() => memoryStatusDelivered).toBe(false);
-      await expect.poll(() => candidateReads).toBe(1);
+      completeMemoryTurn.resolve();
+      await workbench
+        .locator('[data-turn-tail="1"][data-actions-reveal]')
+        .waitFor();
+      expect(await running.isVisible()).toBe(true);
+      expect(memoryReads).toBe(readsWhileRunning);
+      setMemoryRunning(false);
+      await expect
+        .poll(() => memoryStatusDelivered, { timeout: 15_000 })
+        .toBe(false);
+      await running.waitFor({ state: 'detached' });
+      await expect.poll(() => candidateReads, { timeout: 15_000 }).toBe(1);
       expect(await empty.isVisible()).toBe(true);
       expect(await panel.getByText('正在读取记忆…').count()).toBe(0);
       releaseCandidate.resolve();
@@ -2970,6 +3018,7 @@ it
       await draft.waitFor();
       await expect.poll(() => memoryReads).toBe(readsBeforeSwitch + 1);
       expect(await draft.inputValue()).toBe('原样保留的编辑草稿');
+      expect(memoryPromptCount).toBe(1);
       await context.close();
       return;
     }
