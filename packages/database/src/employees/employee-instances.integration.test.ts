@@ -34,6 +34,7 @@ import {
 import { getEmployeeDetails } from './employee-content.ts';
 import {
   preparePersonNativeWebRoster,
+  readPersonAutomationRoster,
   readPersonNativeWebRoster,
 } from './native-web-roster.ts';
 import { randomUUID } from 'node:crypto';
@@ -760,6 +761,36 @@ suite('MET179 employee instances (isolated PostgreSQL; no model)', () => {
       (select count(*)::int from allrice_runs) runs,
       (select count(*)::int from allrice_jobs) jobs`;
     expect(after).toEqual(before);
+  });
+  it('lists only authorized active automation employees without preparing other workspaces', async () => {
+    const f = await setup();
+    const own = await f.custom('我的定时员工');
+    const archived = await f.custom('已归档员工');
+    await fixture.db`update allrice_employee_instances
+      set archived_at=clock_timestamp() where id=${archived.id}`;
+    const signal = new AbortController().signal;
+    const directory = await readPersonAutomationRoster(f.a.context, signal);
+    expect(directory).toContainEqual({
+      id: own.id,
+      name: '我的定时员工',
+      workspaceId: f.a.workspaceId,
+    });
+    const visible = directory.map(({ id }) => id);
+    expect(visible).not.toContain(archived.id);
+    expect(visible).not.toContain(f.bAssignment.id);
+    expect(
+      await readPersonAutomationRoster(f.b.context, signal),
+    ).not.toContainEqual(expect.objectContaining({ id: own.id }));
+    await f.change('withdraw');
+    expect(
+      await readPersonAutomationRoster(f.a.context, signal),
+    ).not.toContainEqual(expect.objectContaining({ id: own.id }));
+    await revokeSession(f.a.context.sessionId);
+    await expect(
+      readPersonAutomationRoster(f.a.context, signal),
+    ).rejects.toMatchObject({
+      code: 'authorization_denied',
+    });
   });
   it('roster遵守当前发布撤回、实例归档与workspace现权；不从历史或伪造memberships补清单', async () => {
     const f = await setup(),

@@ -80,6 +80,7 @@ export async function readPersonAutomationRoster(
   };
   return sql.begin('isolation level repeatable read read only', async (tx) => {
     const workspaces = await rosterWorkspaces(tx, owner);
+    if (!workspaces.length) throw new DataAccessError('authorization_denied');
     const result: { id: string; name: string; workspaceId: string }[] = [];
     for (const workspace of workspaces) {
       signal.throwIfAborted();
