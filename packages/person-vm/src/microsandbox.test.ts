@@ -161,20 +161,13 @@ else if(a[0]==='exec'){
  const workdir=cmd.join(' ')==='/bin/mkdir -p -- /work';
  if(workdir&&(v.status!=='Running'||a[a.indexOf('--workdir')+1]!=='/bin'||a[a.indexOf('--timeout')+1]!=='10s'))process.exit(46);
  const code=workdir&&mode==='workdir-init-error'?47:init&&mode==='init-error'?23:mode==='sandbox-stage-error'&&cmd[2]?.includes('invalid-dsh-sandbox-input')?24:0;
- const probe=cmd[2]?.includes('Unverified employee home path')
-  ? require('node:child_process').spawnSync(process.execPath, [
-    '-e', cmd[2].replace("const base = '/work'", 'const base = '+JSON.stringify(p.join(home,'guest-work'))),
-    cmd[3]
-  ], {encoding:'utf8'})
-  : null;
- (v.jobs??={})[id]={cmd,code:probe?probe.status??1:code,output:probe?.stdout};save();
+ (v.jobs??={})[id]={cmd,code};save();
  if(workdir&&mode==='workdir-dispatch-failed')process.exit(48);
  if(!(init&&mode.startsWith('lost-id'))&&!(workdir&&mode.startsWith('workdir-lost-id')))console.log(id);
 }
 else if(a[0]==='kill')v.jobs[a[a.indexOf('--job')+1]].code=137;
 else if(a[0]==='logs'){
- const id=a[a.indexOf('--job')+1],{cmd,output:probeOutput}=v.jobs[id];
- if(probeOutput!==undefined){console.log(JSON.stringify({id,s:'stdout',e:null,d:probeOutput}));return;}
+ const id=a[a.indexOf('--job')+1],cmd=v.jobs[id].cmd;
  if(cmd[1]==='journal-read-fixture'){console.log(JSON.stringify({id,s:'stdout',e:null,d:'{"terminal":true}'}));return;}
  const config=JSON.parse(cmd[3]);
  const childPath=config.commandsGroup+'/command-'+config.pid;
@@ -530,37 +523,6 @@ describe('Microsandbox public CLI protocol through real child processes (no actu
       );
     },
   );
-
-  it('reads only the exact guest namespace and joins missing, present and aliased home probes', async () => {
-    const f = await bootstrapFixture();
-    const absentId = randomUUID();
-    const retainedId = randomUUID();
-    const aliasedId = randomUUID();
-    f.h.runtime.start = async (_binding, _signal, scope) => {
-      const work = join(f.mount, 'host-home/guest-work');
-      const employees = join(work, '.allrice/employees');
-      const retained = join(employees, retainedId);
-      await mkdir(join(retained, 'dsh'), { recursive: true });
-      await symlink(retained, join(employees, aliasedId));
-      await expect(
-        f.native.readEmployeeHomeAbsent(scope, absentId),
-      ).resolves.toBe(true);
-      await expect(
-        f.native.readEmployeeHomeAbsent(scope, retainedId),
-      ).resolves.toBe(false);
-      await expect(
-        f.native.readEmployeeHomeAbsent(scope, aliasedId),
-      ).rejects.toMatchObject({
-        code: 'ACTIVITY_UNKNOWN',
-      });
-    };
-    await f.service.prewarm(f.rc, { trigger: 'page' }, signal());
-    const calls = await f.calls();
-    expect(
-      calls.filter((args) => args[0] === 'exec' && args.includes(absentId)),
-    ).toHaveLength(1);
-    expect(calls.filter((args) => args[0] === 'logs')).toHaveLength(2);
-  });
 
   const readerConfiguration = {
     nodeExecutable: '/fixed-node/bin/node',

@@ -5,7 +5,6 @@ import type {
   PersonVmBootstrapScope,
   PersonVmEditorSelection,
   PersonVmGuestBootstrapPort,
-  PersonVmNativePort,
   PersonVmPort,
   PersonVmRuntimePort,
   PersonVmWebEndpointReceipt,
@@ -86,18 +85,6 @@ export type AssignedNativeWebCatalog = Readonly<{
   revoked: AbortSignal;
   owner: NativeWebOwner;
 }>;
-/** Stop coverage can include a native owner or a verified unused guest home. */
-export type NativeWebActivityCatalog = Omit<
-  AssignedNativeWebCatalog,
-  'endpoint' | 'owner'
-> &
-  Readonly<{
-    endpoint: PersonVmWebRoster['entries'][number];
-    owner: Pick<
-      NativeWebOwner,
-      'nativeActivityRevision' | 'readNativeActivity' | 'readScheduleCatalog'
-    >;
-  }>;
 /** Bind the real database producer; cancellation still joins its SQL operation. */
 export const personNativeWebRoster: PersonVmWebRosterPort = {
   async prepare(context, signal) {
@@ -115,7 +102,6 @@ export function createAssignedNativeWebStartup(input: {
   memoryGuestPlan: PersonVmRuntimePort['memoryGuestPlan'];
   hotGuest?: {
     bootstrap: PersonVmGuestBootstrapPort['bootstrap'];
-    readEmployeeHomeAbsent?: PersonVmNativePort['readEmployeeHomeAbsent'];
     assertWebEndpoints(
       receipt: PersonVmWebEndpointReceipt,
       signal: AbortSignal,
@@ -182,7 +168,6 @@ export function createAssignedNativeWebStartup(input: {
       binding: PersonVmBinding;
       receipt: PersonVmWebEndpointReceipt;
       census: PersonVmWebRoster['entries'];
-      dormant: Map<string, NativeWebActivityCatalog>;
       slots?: PersonVmWebEndpointReceipt['slots'];
       runtimeLimit?: number;
       bindingRef: string;
@@ -322,90 +307,6 @@ export function createAssignedNativeWebStartup(input: {
     group.capacityChanged = new AbortController();
     changed.abort();
   }
-  function setCensus(
-    group: RunningGroup,
-    entries: PersonVmWebRoster['entries'],
-  ) {
-    group.census = entries;
-    for (const [id, catalog] of group.dormant) {
-      if (!entries.some((entry) => sameEmployee(catalog.endpoint, entry)))
-        group.dormant.delete(id);
-    }
-  }
-  function dormantActivity(
-    group: RunningGroup,
-    endpoint: PersonVmWebRoster['entries'][number],
-    guest: NonNullable<typeof input.hotGuest>,
-  ): NativeWebActivityCatalog {
-    const { binding } = group;
-    const id = endpoint.employeeInstanceId;
-    const previous = group.dormant.get(id);
-    if (previous && sameEmployee(previous.endpoint, endpoint)) return previous;
-
-    const revoked = AbortSignal.any([lifetime, group.revoked.signal]);
-    const read = (
-      guard: (signal: AbortSignal) => Promise<void>,
-      caller: AbortSignal,
-    ) =>
-      track(async () => {
-        const signal = AbortSignal.any([caller, revoked]);
-        const assertCurrent = async () => {
-          signal.throwIfAborted();
-          await guard(signal);
-          signal.throwIfAborted();
-          if (
-            running.get(binding.vmId) !== group ||
-            !group.ready ||
-            group.retiring ||
-            group.updating ||
-            group.unjoinedGuest ||
-            group.unjoinedOpen ||
-            group.startingEmployees.size ||
-            group.blockedEmployees.size ||
-            group.owners.has(id) ||
-            group.dormant.get(id) !== catalog ||
-            !group.census.some((entry) => sameEmployee(entry, endpoint))
-          )
-            throw new PersonVmError('ACTIVITY_UNKNOWN');
-        };
-        await assertCurrent();
-        let absent: boolean | undefined;
-        try {
-          absent = await guest.readEmployeeHomeAbsent?.(
-            { binding, signal, assertCurrent },
-            id,
-          );
-        } catch (error) {
-          if (
-            error instanceof PersonVmError &&
-            error.code === 'CLEANUP_INCOMPLETE'
-          )
-            group.unjoinedGuest = true;
-          throw error;
-        }
-        await assertCurrent();
-        if (!absent) throw new PersonVmError('ACTIVITY_UNKNOWN');
-      });
-    const catalog = Object.freeze({
-      receipt: group.receipt,
-      endpoint,
-      bindingRef: group.bindingRef,
-      revoked,
-      owner: Object.freeze({
-        nativeActivityRevision: () => 0,
-        async readScheduleCatalog(guard, signal) {
-          await read(guard, signal);
-          return [];
-        },
-        async readNativeActivity(guard, signal) {
-          await read(guard, signal);
-          return { work: new Set<never>(), complete: true };
-        },
-      } satisfies NativeWebActivityCatalog['owner']),
-    });
-    group.dormant.set(id, catalog);
-    return catalog;
-  }
   function ownerEndpoint(group: RunningGroup, employeeInstanceId: string) {
     return (
       group.added.get(employeeInstanceId) ?? group.receipt
@@ -437,10 +338,7 @@ export function createAssignedNativeWebStartup(input: {
     }
     return false;
   }
-  function confirmArchive(
-    group: RunningGroup,
-    endpoint: PersonVmWebRoster['entries'][number],
-  ) {
+  function confirmArchive(group: RunningGroup, endpoint: Endpoint) {
     return input.archive?.confirm({
       ...endpoint,
       organizationId: group.binding.organizationId,
@@ -479,30 +377,8 @@ export function createAssignedNativeWebStartup(input: {
               await retireEmployee(group, endpoint, owner, () =>
                 joinEmployeeOwner(group, owner),
               );
-              setCensus(
-                group,
-                group.census.filter(
-                  ({ employeeInstanceId }) => employeeInstanceId !== employeeId,
-                ),
-              );
-            }
-          }
-          for (const entry of group.census) {
-            const employeeId = entry.employeeInstanceId;
-            if (
-              (id !== null && id !== employeeId) ||
-              group.owners.has(employeeId) ||
-              group.blockedEmployees.has(employeeId)
-            )
-              continue;
-            if (!group.ready || signal.aborted) return;
-            if (await confirmArchive(group, entry)) {
-              if (!group.ready || signal.aborted) return;
-              setCensus(
-                group,
-                group.census.filter(
-                  ({ employeeInstanceId }) => employeeInstanceId !== employeeId,
-                ),
+              group.census = group.census.filter(
+                ({ employeeInstanceId }) => employeeInstanceId !== employeeId,
               );
             }
           }
@@ -589,16 +465,6 @@ export function createAssignedNativeWebStartup(input: {
       closing ||
       !web ||
       !sameVmBinding(web.receipt.binding, binding) ||
-      (web.roster &&
-        (web.roster.personId !== binding.personId ||
-          web.roster.organizationId !== binding.organizationId ||
-          web.roster.digest !== web.receipt.rosterDigest ||
-          web.receipt.endpoints.some(
-            (endpoint) =>
-              !web.roster!.entries.some((entry) =>
-                sameEmployee(endpoint, entry),
-              ),
-          ))) ||
       (web.purpose !== 'scheduled-wake' &&
         (web.context.actor.type !== 'user' ||
           web.context.actor.id !== binding.personId ||
@@ -806,12 +672,7 @@ export function createAssignedNativeWebStartup(input: {
         const group: RunningGroup = {
           binding,
           receipt,
-          census: Object.freeze(
-            (web.roster?.entries ?? receipt.endpoints).map((entry) =>
-              Object.freeze({ ...entry }),
-            ),
-          ),
-          dormant: new Map(),
+          census: receipt.endpoints,
           slots: web.receipt.slots,
           runtimeLimit: plan.runtimeLimit,
           bindingRef: randomUUID(),
@@ -1265,7 +1126,7 @@ export function createAssignedNativeWebStartup(input: {
           if (!prior) throw new PersonVmError('CLEANUP_INCOMPLETE');
           const sameRevision = sameEmployee(selected, prior);
           if (sameRevision && existing.controlReady()) {
-            setCensus(group, roster.entries);
+            group.census = roster.entries;
             return;
           }
           slot = physicalSlot(prior);
@@ -1382,7 +1243,6 @@ export function createAssignedNativeWebStartup(input: {
         await scope.assertCurrent();
         let owner: NativeWebOwner | undefined;
         let openingOwner = false;
-        group.dormant.delete(employeeId);
         group.startingEmployees.add(employeeId);
         try {
           const launcher = await guest.bootstrap(scope, memory, {
@@ -1421,7 +1281,7 @@ export function createAssignedNativeWebStartup(input: {
             }),
           );
           group.owners.set(endpoint.employeeInstanceId, owner);
-          setCensus(group, current.entries);
+          group.census = current.entries;
         } catch (error) {
           try {
             await owner?.close();
@@ -1552,30 +1412,21 @@ export function createAssignedNativeWebStartup(input: {
     activityCatalogs(binding: PersonVmBinding, signal: AbortSignal) {
       this.assertAuthenticatedGroup(binding, signal);
       const group = running.get(binding.vmId)!;
-      const guest = input.hotGuest;
-      const expected = new Map(
-        group.census.map((entry) => [entry.employeeInstanceId, entry]),
-      );
       if (
         group.updating ||
         group.startingEmployees.size ||
         group.blockedEmployees.size ||
-        group.unjoinedGuest ||
-        group.unjoinedOpen ||
-        expected.size !== group.census.length ||
-        [...group.owners.keys()].some((id) => {
-          const entry = expected.get(id);
-          const endpoint = ownerEndpoint(group, id);
-          return !entry || !endpoint || !sameEmployee(endpoint, entry);
+        group.owners.size !== group.census.length ||
+        group.census.some((entry) => {
+          if (!group.owners.has(entry.employeeInstanceId)) return true;
+          const endpoint = ownerEndpoint(group, entry.employeeInstanceId);
+          return !endpoint || !sameEmployee(endpoint, entry);
         })
       )
         throw new PersonVmError('RUNTIME_NOT_READY');
-      return [...expected.keys()].sort().map((id) => {
-        if (group.owners.has(id)) return this.catalog(binding, id);
-        if (!group.slots || !guest?.readEmployeeHomeAbsent)
-          throw new PersonVmError('RUNTIME_NOT_READY');
-        return dormantActivity(group, expected.get(id)!, guest);
-      });
+      return [...group.owners.keys()]
+        .sort()
+        .map((employeeInstanceId) => this.catalog(binding, employeeInstanceId));
     },
     /** Authenticated owners already present in this Worker. Ledger reads
      * separately verify the durable scope and never start a profile. */
@@ -1689,7 +1540,7 @@ export function createAssignedNativeWebStartup(input: {
     activityCatalogs(
       binding: PersonVmBinding,
       signal: AbortSignal,
-    ): readonly NativeWebActivityCatalog[];
+    ): readonly AssignedNativeWebCatalog[];
     runJournalOwners(): AssignedNativeWebCatalog[];
     hasLocalOwner(binding: PersonVmBinding): boolean;
     owner(

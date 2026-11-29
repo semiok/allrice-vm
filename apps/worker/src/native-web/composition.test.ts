@@ -22,7 +22,6 @@ import {
 import { createVmMemoryGuestPlan } from '@allrice/vm-memory/guest-plan';
 import { readPlatformPersonVmConfiguration } from '@allrice/contracts';
 import type { NativeWebOwner, openNativeWebOwner } from './owner.js';
-import { createProductionNativeActivity } from '../person-vm/production-native-activity.js';
 import { createProductionEmployeeRuntime } from '../person-vm/production-employee-runtime.js';
 import {
   harness,
@@ -166,9 +165,6 @@ function capacityFixture(
   employeeInstructions?: Parameters<
     typeof createAssignedNativeWebStartup
   >[0]['employeeInstructions'],
-  readEmployeeHomeAbsent?: NonNullable<
-    Parameters<typeof createAssignedNativeWebStartup>[0]['hotGuest']
-  >['readEmployeeHomeAbsent'],
 ) {
   const bootstrap = vi.fn();
   const assertWebEndpoints = vi.fn(async () => {});
@@ -178,7 +174,7 @@ function capacityFixture(
   const f = fixture(undefined, undefined, {
     employeeRuntime,
     employeeInstructions,
-    hotGuest: { bootstrap, assertWebEndpoints, readEmployeeHomeAbsent },
+    hotGuest: { bootstrap, assertWebEndpoints },
     readRoster,
     archive: {
       async subscribe(_identity, notify) {
@@ -2003,98 +1999,6 @@ it('scheduled bootstrap starts the native scheduler and obtains editor proof onl
     await f.service.close();
   }
 });
-it('samples the full census after lazy boot, hot enrollment and archive', async () => {
-  const readEmployeeHomeAbsent = vi.fn(async () => true);
-  const f = capacityFixture(
-    createProductionEmployeeRuntime({}, 20)!,
-    undefined,
-    readEmployeeHomeAbsent,
-  );
-  const [opened, dormant] = f.web.receipt.endpoints;
-  const temporary = { ...dormant!, employeeInstanceId: randomUUID() };
-  const census = {
-    personId: f.binding.personId,
-    organizationId: f.binding.organizationId,
-    entries: [opened!, dormant!],
-    digest: f.web.receipt.rosterDigest,
-  };
-  const web = {
-    ...f.web,
-    selectedEmployee: { ...opened!, ...f.binding },
-    roster: census,
-    receipt: {
-      ...f.web.receipt,
-      endpoints: [opened!],
-      slots: f.web.receipt.slots,
-    },
-  };
-  const owner = {
-    ...catalogOwner(),
-    nativeActivityRevision: () => 1,
-    readNativeActivity: vi.fn(async () => ({
-      complete: true,
-      work: new Set<never>(),
-    })),
-    readScheduleCatalog: vi.fn(async () => []),
-  };
-  const archived = catalogOwner();
-  open.mockResolvedValueOnce(owner).mockResolvedValueOnce(archived);
-  f.readRoster.mockResolvedValue({
-    ...census,
-    entries: [...census.entries, temporary],
-  });
-  try {
-    await f.service.memoryGuestPlan(f.binding, signal(), web);
-    await f.service.start(f.binding, signal(), f.scope, web);
-    expect(open).toHaveBeenCalledOnce();
-    expect(f.service.activityCatalogs(f.binding, signal())).toHaveLength(2);
-
-    await f.enroll(temporary);
-    expect(open).toHaveBeenCalledTimes(2);
-    expect(
-      f.service.catalog(f.binding, temporary.employeeInstanceId).owner,
-    ).toBe(archived);
-    f.confirmArchive.mockResolvedValue(true);
-    await f.notifyArchive(temporary.employeeInstanceId);
-    expect(f.confirmArchive).toHaveBeenCalledWith(
-      expect.objectContaining({
-        employeeInstanceId: temporary.employeeInstanceId,
-      }),
-    );
-    expect(archived.close).toHaveBeenCalledOnce();
-    expect(
-      f.service.owner(f.binding, dormant!.employeeInstanceId),
-    ).toBeUndefined();
-
-    const activity = createProductionNativeActivity(f.service, signal(), {
-      sampleIntervalMs: 60_000,
-      scheduleGuardMs: 120_000,
-    });
-    const sample = await activity.observe(f.binding, signal());
-    expect(sample.coverage.state).toBe('sampled');
-    expect(sample.scheduleFingerprints).toHaveLength(2);
-    expect(owner.readScheduleCatalog).toHaveBeenCalledOnce();
-    expect(readEmployeeHomeAbsent).toHaveBeenCalledWith(
-      expect.objectContaining({ binding: f.binding }),
-      dormant!.employeeInstanceId,
-    );
-    // Never opened in this boot is insufficient for a retained home.
-    readEmployeeHomeAbsent.mockResolvedValue(false);
-    expect((await activity.observe(f.binding, signal())).coverage.state).toBe(
-      'unknown',
-    );
-    expect(() =>
-      activity.assertSampleCurrent(
-        f.binding,
-        sample.coverage.cursor!,
-        signal(),
-      ),
-    ).toThrow('ACTIVITY_UNKNOWN');
-  } finally {
-    await f.service.close();
-  }
-});
-
 it.each(['scheduled', 'foreground'] as const)(
   'opens only exact scheduled demand from a retained five-profile census: %s',
   async (source) => {
