@@ -816,18 +816,37 @@ suite('real AllRice sidebar in installed native profiles', () => {
         'open-archive',
       ]),
     );
-    await sidebar
-      .getByRole('button', { name: '自动化任务', exact: true })
-      .click();
-    await page
-      .getByText('还没有自动化任务，在会话中创建的任务会显示在这里', {
-        exact: true,
-      })
-      .waitFor();
-    await page.evaluate(
-      (id) => window.__allriceSidebarTest!.openSession(id),
-      processSession,
+    const automations = sidebar.getByRole('button', {
+      name: '自动化任务',
+      exact: true,
+    });
+    const emptySchedules = page.getByText(
+      '还没有自动化任务，在会话中创建的任务会显示在这里',
+      { exact: true },
     );
+    await automations.click();
+    await emptySchedules.waitFor();
+    await sidebar
+      .getByRole('button', { name: '和 Rice 开新会话', exact: true })
+      .click();
+    await emptySchedules.waitFor({ state: 'hidden' });
+    expect(await automations.getAttribute('aria-current')).toBeNull();
+    expect(
+      await page.evaluate(() => window.__allriceSidebarTest!.commands.at(-1)),
+    ).toEqual({ name: 'new-thread', id: 'rice' });
+
+    await automations.click();
+    await emptySchedules.waitFor();
+    await sidebar
+      .getByRole('button', { name: '查看归档', exact: true })
+      .click();
+    expect(await automations.getAttribute('aria-current')).toBe('page');
+    await sidebar
+      .getByRole('button', { name: '返回当前工作', exact: true })
+      .click();
+    await sidebar.locator('[data-row-key="session:thread-0"]').click();
+    await emptySchedules.waitFor({ state: 'hidden' });
+    expect(await automations.getAttribute('aria-current')).toBeNull();
     for (const state of ['loading', 'error', 'denied', 'empty', 'ready']) {
       await page.evaluate(
         (kind) => window.__allriceSidebarTest!.setState(kind),
