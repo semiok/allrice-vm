@@ -14,6 +14,11 @@ import { tmpdir } from 'node:os';
 import { dirname, resolve, join } from 'node:path';
 import { parseArgs } from 'node:util';
 import ts from 'typescript';
+import { parse } from 'yaml';
+import {
+  readPatchedDshLayout,
+  verifyDshControlledPatch,
+} from './verify-dsh-controlled-patches.mjs';
 
 const root = resolve(import.meta.dirname, '..');
 const ledgerPath = join(root, 'apps/web/app/dsh-upstream/upstream.json');
@@ -65,6 +70,18 @@ async function dependencyMetadata(resolver, name) {
     directory = parent;
   }
 }
+const { version: installedVersion } = JSON.parse(
+  await readFile(join(root, 'apps/worker/dsh/upstream.json'), 'utf8'),
+);
+await readPatchedDshLayout(
+  root,
+  await verifyDshControlledPatch({
+    root,
+    version: installedVersion,
+    workspace: parse(await readFile(join(root, 'pnpm-workspace.yaml'), 'utf8')),
+    lock: parse(await readFile(join(root, 'pnpm-lock.yaml'), 'utf8')),
+  }),
+);
 const staged = await mkdtemp(join(tmpdir(), 'allrice-dsh-ui-'));
 const writes = new Map();
 const probes = [];

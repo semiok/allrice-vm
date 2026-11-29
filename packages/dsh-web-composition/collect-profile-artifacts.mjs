@@ -109,6 +109,13 @@ export async function collectProfileArtifacts({
       (await realpath(join(packageRoot, 'dist/client.js')))
     )
       throw new Error('Profile did not select the source-built AllRice client');
+    const layoutEntry = modules.clientPath('@deepseek-ai/dsh-client-ui-layout');
+    if (
+      !layoutEntry ||
+      (await realpath(layoutEntry)) !==
+        (await realpath(join(packageRoot, 'dist/native-layout/lib/client.js')))
+    )
+      throw new Error('Profile did not select the sealed controlled layout');
     if (web.host !== host)
       throw new Error('Employee profile listener mismatch');
     const graph = modules.graph();

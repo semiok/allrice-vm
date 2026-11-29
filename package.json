@@ -10,6 +10,7 @@
     "pnpm": ">=10.33.3"
   },
   "scripts": {
+    "postinstall": "node scripts/verify-dsh-controlled-patches.mjs",
     "build": "pnpm -r --if-present run build",
     "clean": "pnpm -r --if-present run clean",
     "content:sync": "pnpm --filter @allrice/database content:sync",

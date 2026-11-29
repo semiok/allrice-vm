@@ -1,0 +1,411 @@
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { build } from 'esbuild';
+import { chromium } from 'playwright-core';
+import { expect, it } from 'vitest';
+import { startInstalledProfile } from './installed-profile';
+import type {} from './fixtures/embed-layout-client';
+
+const enabled = process.env.ALLRICE_RUN_BROWSER_INTEGRATION === '1';
+
+it.skipIf(!enabled)(
+  'keeps the default Web layout and embeds without a left rail',
+  { timeout: 150_000 },
+  async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'allrice-embed-gate-'));
+    const output = process.env.ALLRICE_EMBED_GATE_ARTIFACT_DIR ?? directory;
+    try {
+      await mkdir(output, { recursive: true });
+      const bundle = await build({
+        entryPoints: [
+          fileURLToPath(
+            new URL('./fixtures/embed-layout-client.tsx', import.meta.url),
+          ),
+        ],
+        bundle: true,
+        write: false,
+        outdir: directory,
+        format: 'cjs',
+        platform: 'browser',
+        jsx: 'automatic',
+        external: [
+          'react',
+          'react-dom',
+          'react/jsx-runtime',
+          '@deepseek-ai/dsh-client-ui-primitives',
+          'zod',
+        ],
+      });
+      const js = bundle.outputFiles.find((file) => file.path.endsWith('.js'))!;
+      const css = bundle.outputFiles.find((file) => file.path.endsWith('.css'));
+      const fixture = join(directory, 'client.js');
+      await writeFile(
+        fixture,
+        `window.__ModuleLoader__.load({id:'@allrice/composition-test-fixture',factory:(require)=>{
+const module={exports:{}},exports=module.exports;${js.text}
+const fixture=module.exports.createEmbedGate(require);
+const apply=fixture.apply;
+fixture.apply=(ctx)=>{
+ctx.effect(()=>{const node=document.createElement('style'); node.textContent=${JSON.stringify(css?.text ?? '')};
+document.head.append(node);return()=>node.remove();});
+apply(ctx);
+};
+return fixture;
+}});`,
+      );
+      const host = await startInstalledProfile(pathToFileURL(fixture));
+      try {
+        const browser = await chromium.launch({
+          executablePath: process.env.ALLRICE_BROWSER_EXECUTABLE,
+        });
+        try {
+          const login = await browser.newPage();
+          await login.goto(host.authUrl);
+          const proceed = login.getByRole('button', {
+            name: /^(Continue|继续)$/,
+          });
+          if (await proceed.isVisible()) await proceed.click();
+          const storageState = await login.context().storageState();
+          await login.close();
+          const pageErrors: string[] = [];
+          async function openProbe(width: number, embed: boolean) {
+            const page = await browser.newPage({
+              storageState,
+              viewport: { width, height: 900 },
+              deviceScaleFactor: 1,
+            });
+            page.setDefaultTimeout(4000);
+            const consoleErrors: string[] = [];
+            page.on('pageerror', (error) => pageErrors.push(error.message));
+            page.on('console', (message) => {
+              if (message.type() === 'error')
+                consoleErrors.push(message.text());
+            });
+            const shell = host.origin + '/__embed_gate_outer';
+            await page.route(shell, (route) =>
+              route.fulfill({
+                contentType: 'text/html',
+                body: '<!doctype html><title>Embed gate</title><body style="margin:0"><iframe title="workbench" src="/" style="border:0;width:100%;height:100dvh;display:block"></iframe></body>',
+              }),
+            );
+            if (embed) {
+              await page.addInitScript(() => {
+                if (window === window.top) return;
+                const mark = () =>
+                  document.documentElement?.setAttribute(
+                    'data-allrice-embed-no-sidebar',
+                    '',
+                  );
+                if (document.documentElement) mark();
+                else {
+                  const observer = new MutationObserver(() => {
+                    if (!document.documentElement) return;
+                    observer.disconnect();
+                    mark();
+                  });
+                  observer.observe(document, { childList: true });
+                }
+              });
+            }
+            await page.goto(shell);
+            const workbench = page.frameLocator('iframe[title="workbench"]');
+            const frame = await workbench
+              .owner()
+              .elementHandle()
+              .then(async (element) => (await element.contentFrame())!);
+            try {
+              await frame.waitForFunction(
+                () =>
+                  !!window.__embedGate && !!window.__allricePanelsIntegration,
+              );
+            } catch (error) {
+              throw new Error(
+                JSON.stringify({
+                  width,
+                  embed,
+                  pageErrors,
+                  consoleErrors,
+                  flags: await frame.evaluate(() => ({
+                    optIn: document.documentElement.hasAttribute(
+                      'data-allrice-embed-no-sidebar',
+                    ),
+                    app: !!document.getElementById('app'),
+                    test: !!window.__embedGate,
+                  })),
+                }),
+                { cause: error },
+              );
+            }
+            const chat = workbench.locator('[data-conversation-region="chat"]');
+            await chat.waitFor();
+            return { page, frame, workbench, chat };
+          }
+          let { page, frame, workbench, chat } = await openProbe(1440, false);
+          const geometry = () =>
+            chat.evaluate((element) => {
+              const bottom = document.querySelector('[data-shell-bottom]');
+              const grid = bottom?.parentElement;
+              if (!grid) throw Error('Missing original AppFrame grid');
+              let column = element;
+              while (column.parentElement !== grid && column.parentElement)
+                column = column.parentElement;
+              const rect = column.getBoundingClientRect();
+              const gridX = grid.getBoundingClientRect().left;
+              return {
+                mainLeft: rect.left - gridX,
+                mainWidth: rect.width,
+                tracks: getComputedStyle(grid).gridTemplateColumns,
+                viewport: window.innerWidth,
+                platform: document.documentElement.dataset.platform ?? null,
+                theme: document.documentElement.style.colorScheme,
+              };
+            });
+          const mount = async (width: number, theme: 'light' | 'dark') => {
+            await frame.evaluate(
+              (mode) => window.__embedGate!.theme(mode),
+              theme,
+            );
+            await frame.waitForFunction(
+              ([width, mode]) =>
+                window.innerWidth === width &&
+                document.documentElement.style.colorScheme === mode,
+              [width, theme] as const,
+            );
+            await frame.evaluate(
+              () =>
+                new Promise<void>((done) =>
+                  requestAnimationFrame(() =>
+                    requestAnimationFrame(() => done()),
+                  ),
+                ),
+            );
+          };
+          const expanded = await geometry();
+          expect(expanded.mainLeft).toBe(280);
+          expect(await workbench.locator('#chat-sidebar').count()).toBe(1);
+          await frame.evaluate(() => window.__embedGate!.toggleLeft());
+          await expect.poll(async () => (await geometry()).mainLeft).toBe(56);
+
+          const checks: Array<{ name: string; result: string }> = [];
+          async function observe(name: string, run: () => Promise<void>) {
+            try {
+              await run();
+              checks.push({ name, result: 'pass' });
+            } catch (error) {
+              checks.push({
+                name,
+                result: String(error).replaceAll(host.origin, '<probe-origin>'),
+              });
+            }
+          }
+          const rows = [];
+          for (const embed of [false, true])
+            for (const width of [1440, 390])
+              for (const mode of ['light', 'dark'] as const) {
+                await page.close();
+                ({ page, frame, workbench, chat } = await openProbe(
+                  width,
+                  embed,
+                ));
+                await mount(width, mode);
+                const prefix = `${embed ? 'embed' : 'default'}-${width}-${mode}`;
+                const left = embed ? 0 : width === 1440 ? 280 : 56;
+                await expect
+                  .poll(async () => (await geometry()).tracks)
+                  .toBe(`${left}px ${width - left}px 0px`);
+                const settled = await geometry();
+                rows.push({
+                  ...settled,
+                  embed,
+                  settingsProviders: await frame.evaluate(() =>
+                    window.__embedGate!.settingsEntries(),
+                  ),
+                  sidebarContentCount: await workbench
+                    .locator('#chat-sidebar')
+                    .count(),
+                });
+                await page.screenshot({
+                  path: join(output, prefix + '-layout.png'),
+                  animations: 'disabled',
+                });
+
+                await observe(prefix + ' settings and focus', async () => {
+                  const button = workbench.getByRole('button', {
+                    name: '设置',
+                    exact: true,
+                  });
+                  await button.click();
+                  const dialog = workbench.getByRole('dialog');
+                  await dialog.waitFor();
+                  await dialog
+                    .getByText('通用设置', { exact: true })
+                    .first()
+                    .waitFor();
+                  await page.screenshot({
+                    path: join(output, prefix + '-settings.png'),
+                  });
+                  await page.keyboard.press('Tab');
+                  expect(
+                    await dialog.evaluate((node) =>
+                      node.contains(document.activeElement),
+                    ),
+                  ).toBe(true);
+                  await page.keyboard.press('Escape');
+                  await dialog.waitFor({ state: 'hidden' });
+                  await expect
+                    .poll(() =>
+                      button.evaluate(
+                        (element) => element === document.activeElement,
+                      ),
+                    )
+                    .toBe(true);
+                  await page.keyboard.press('Alt+Meta+Comma');
+                  await dialog.waitFor();
+                  await page.keyboard.press('Escape');
+                  await dialog.waitFor({ state: 'hidden' });
+                });
+
+                await observe(prefix + ' rightbar', async () => {
+                  const toggle = workbench.getByRole('button', {
+                    name: '打开右侧边栏',
+                    exact: true,
+                  });
+                  if (await toggle.isVisible()) await toggle.click();
+                  else
+                    await frame.evaluate(() =>
+                      window.__embedGate!.toggleRight(),
+                    );
+                  const panel = workbench
+                    .locator(
+                      '[data-sidebar-right-panel][data-sidebar-right-open]',
+                    )
+                    .first();
+                  await panel.waitFor();
+                  for (const [label, title] of [
+                    ['交付成果', '交付成果'],
+                    ['企业资料', '企业资料'],
+                    ['记忆', 'Rice · 记忆'],
+                    ['能力', 'Rice · 能力'],
+                  ]) {
+                    if (width === 1440)
+                      await workbench
+                        .getByLabel('工作台入口')
+                        .getByRole('button', {
+                          name: new RegExp('^' + label + '(?:，|$)'),
+                        })
+                        .click();
+                    else {
+                      let entry = workbench
+                        .getByRole('button')
+                        .filter({
+                          has: workbench
+                            .locator('strong')
+                            .getByText(label, { exact: true }),
+                        })
+                        .first();
+                      if (!(await entry.isVisible())) {
+                        const guide = workbench
+                          .getByRole('tab', { name: /^开始/ })
+                          .first();
+                        if (await guide.isVisible()) await guide.click();
+                        else
+                          await workbench
+                            .getByRole('button', {
+                              name: '新标签页',
+                              exact: true,
+                            })
+                            .click();
+                        entry = workbench
+                          .getByRole('button')
+                          .filter({
+                            has: workbench
+                              .locator('strong')
+                              .getByText(label, { exact: true }),
+                          })
+                          .first();
+                      }
+                      await entry.click();
+                    }
+                    await workbench
+                      .getByRole('region', { name: title, exact: true })
+                      .filter({ visible: true })
+                      .first()
+                      .waitFor();
+                  }
+                  await page.screenshot({
+                    path: join(output, prefix + '-rightbar.png'),
+                  });
+                  await frame.evaluate(() => window.__embedGate!.toggleRight());
+                  await panel.waitFor({ state: 'hidden' });
+                });
+              }
+
+          await observe('shell.overlay mount and unmount', async () => {
+            const output = workbench.locator('[data-embed-overlay]');
+            const toggle = () =>
+              frame.evaluate(() => window.__embedGate!.overlay());
+            await toggle();
+            await output.waitFor();
+            await toggle();
+            await output.waitFor({ state: 'detached' });
+            const lifecycle = await frame.evaluate(() => ({
+              mounted: window.__embedGate!.overlayMounts,
+              unmounted: window.__embedGate!.overlayUnmounts,
+            }));
+            expect(lifecycle).toEqual({ mounted: 1, unmounted: 1 });
+          });
+          await observe(
+            'AllRice account settings entry reaches its bound owner',
+            async () => {
+              await workbench
+                .getByRole('button', { name: '设置', exact: true })
+                .click();
+              const dialog = workbench.getByRole('dialog');
+              await dialog
+                .getByRole('button', { name: 'AllRice 账号', exact: true })
+                .click();
+              await page.screenshot({
+                path: join(output, 'embed-390-dark-account-entry.png'),
+              });
+              await dialog
+                .getByRole('button', { name: '打开账号设置', exact: true })
+                .click();
+              await expect
+                .poll(() =>
+                  frame.evaluate(() => window.__embedGate!.accountCalls),
+                )
+                .toBe(1);
+            },
+          );
+          const result = {
+            browser: browser.version(),
+            expanded,
+            rows,
+            checks,
+            pageErrors,
+          };
+          await writeFile(
+            join(output, 'chromium.json'),
+            JSON.stringify(result, null, 2) + '\n',
+          );
+          expect(rows.map(({ mainLeft }) => mainLeft)).toEqual([
+            280, 280, 56, 56, 0, 0, 0, 0,
+          ]);
+          expect(
+            rows.map(({ sidebarContentCount }) => sidebarContentCount),
+          ).toEqual([1, 1, 1, 1, 0, 0, 0, 0]);
+          expect(checks.filter(({ result }) => result !== 'pass')).toEqual([]);
+          expect(pageErrors).toEqual([]);
+        } finally {
+          await browser.close();
+        }
+      } finally {
+        await host.close();
+      }
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  },
+);

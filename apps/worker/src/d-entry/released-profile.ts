@@ -378,13 +378,25 @@ const guestFiles = [
     'node_modules/@allrice/dsh-web-composition/host/plugin-manager.mjs',
   ],
   [
+    'guest/dist/native-layout/package.json',
+    'node_modules/@allrice/dsh-web-composition/dist/native-layout/package.json',
+  ],
+  [
+    'guest/dist/native-layout/lib/index.js',
+    'node_modules/@allrice/dsh-web-composition/dist/native-layout/lib/index.js',
+  ],
+  [
+    'guest/dist/native-layout/lib/client.js',
+    'node_modules/@allrice/dsh-web-composition/dist/native-layout/lib/client.js',
+  ],
+  [
     'allrice/client.js',
     'node_modules/@allrice/dsh-web-composition/dist/client.js',
   ],
 ] as const;
 
 /** Material for the exact employee profile under the existing guest bootstrap.
- * In-box bundles continue to resolve from the sealed rc.2 CLI installation. */
+ * Other in-box bundles continue to resolve from the sealed rc.2 CLI installation. */
 export async function readReleasedGuestProfile(
   seal: EmployeeWebReleaseSeal,
   signal: AbortSignal,
