@@ -30,6 +30,7 @@ import {
   sameModelRoute,
   type ModelCallBinding,
   type ModelDispatchAuthority,
+  type ModelGatewayAuthority,
 } from '@allrice/model-gateway';
 import {
   executeProductionNativeMemoryTool,
