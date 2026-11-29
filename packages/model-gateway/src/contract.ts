@@ -11,6 +11,7 @@ import type {
 } from '@allrice/person-vm';
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { Sql } from 'postgres';
 
 export const MODEL_GATEWAY_CONTRACT_VERSION = 1 as const;
 export const MODEL_STREAMS_PER_PERSON = 8 as const;
@@ -42,6 +43,9 @@ export type ModelCallBinding = ModelRouteKey &
       attemptKind?: 'assistant' | 'compaction' | 'session-title';
       attemptTurn?: number | null;
       attemptCursor?: number;
+      /** Host-attested native schedule message IDs for this root turn. */
+      scheduledMessageIds?: readonly string[];
+      scheduledOnly?: true;
     }>;
     executionGeneration: string;
     gatewayRelease: string;
@@ -63,6 +67,13 @@ export interface ModelGatewayAuthority {
   /** Current membership, managed VM epoch, employee release, root/child tree,
    * Run/call and exact route. Never authorize by parsing this shape alone. */
   assertCall(binding: ModelCallBinding, signal: AbortSignal): Promise<void>;
+  /** Holds scheduled authority only until the verified first upstream write. */
+  withScheduledDispatch?(
+    binding: ModelCallBinding,
+    signal: AbortSignal,
+    dispatch: (signal: AbortSignal) => Promise<void>,
+    transaction?: Sql,
+  ): Promise<void>;
   /** Trusted continuously watched exact call evidence, established at redeem.
    * A caller without a watcher retains the full authority check on delivery. */
   deliverySignal?(binding: ModelCallBinding): AbortSignal;

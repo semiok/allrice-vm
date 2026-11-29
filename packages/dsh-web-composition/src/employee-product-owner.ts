@@ -32,7 +32,15 @@ import {
 } from '../../../apps/web/lib/d-entry/page-messages';
 import { readEmployeeDocument } from '../../../apps/web/lib/d-entry/profile-browser';
 import { readEmployeeMemoryPageWrites } from '../../../apps/web/lib/memory/employee-memory-page-writes';
-import { personalEmployeeMemorySourceReader } from '../../../apps/web/lib/memory/employee-memory-client';
+import {
+  employeeMemoryClient,
+  personalEmployeeMemorySourceReader,
+  type MemoryWriteStore,
+} from '../../../apps/web/lib/memory/employee-memory-client';
+import {
+  createEmployeeMemoryList,
+  trackEmployeeMemoryTurn,
+} from '../../../apps/web/lib/memory/employee-memory-list';
 import {
   bindEmployeeSidebar,
   type EmployeeSidebarSnapshot,
@@ -42,6 +50,7 @@ import {
   type EmployeePanelsSnapshot,
 } from './employee-panels';
 import { bindEmployeeSettings } from './employee-settings-port';
+import { bindEmployeeAutomations } from './employee-automations';
 
 import {
   rememberNativeTitle,
@@ -95,6 +104,7 @@ export function installEmployeeProductOwner(ctx: Context) {
   let openRegisteredSession: ((thread: string) => boolean) | undefined;
   let startNativeSession: ((onError: () => void) => boolean) | undefined;
   let reflectNativeTitle: (() => void) | undefined;
+  let observeMemoryTurn: (() => void) | undefined;
   let beginNativeNavigation: (() => AbortSignal) | undefined;
   let activeNativeSession: string | undefined;
   let resourceScopeId = scopeId;
@@ -266,11 +276,41 @@ export function installEmployeeProductOwner(ctx: Context) {
     }
   }
 
+  const memoryTarget = {
+    scopeId: ownerKey,
+    workspaceId: selection.workspaceId,
+    instanceId: selection.employeeInstanceId,
+    headers: requestHeaders,
+  };
+  const memoryWrites: MemoryWriteStore = new Map();
+  const memory =
+    pageWrites || parent === window
+      ? createEmployeeMemoryList(
+          employeeMemoryClient(memoryTarget, memoryWrites).list,
+          signal,
+        )
+      : undefined;
+  if (memory)
+    ctx.effect(() => {
+      if (pageWrites)
+        return pageWrites.subscribe(() =>
+          memory.refresh(undefined, { silent: false }),
+        );
+      const onChanged = (event: Event) => {
+        const detail = (event as CustomEvent).detail;
+        if (detail?.scopeId === ownerKey)
+          void memory.refresh(undefined, { silent: false });
+      };
+      window.addEventListener('allrice:memory-changed', onChanged, { signal });
+      return () =>
+        window.removeEventListener('allrice:memory-changed', onChanged);
+    });
   function navigate(
     employeeInstanceId: string,
     target?: string,
     reopen = false,
     resumeEmployee = false,
+    workspaceId = selection.workspaceId,
   ) {
     signal!.throwIfAborted();
     beginNativeNavigation?.();
@@ -281,7 +321,7 @@ export function installEmployeeProductOwner(ctx: Context) {
         ...(reopen && { reopen }),
         ...(resumeEmployee && { resumeEmployee }),
         selection: {
-          workspaceId: selection.workspaceId,
+          workspaceId,
           employeeInstanceId,
           threadId: target,
         },
@@ -357,6 +397,7 @@ export function installEmployeeProductOwner(ctx: Context) {
         activeNativeSession = native.sidebarRight.mounted.getSnapshot();
         followSelection();
         reflectNativeTitle?.();
+        observeMemoryTurn?.();
       };
       const unsubscribe = native.sidebarRight.mounted.subscribe(update);
       update();
@@ -379,6 +420,26 @@ export function installEmployeeProductOwner(ctx: Context) {
     native.effect(() => {
       const list = native.sessions.list;
       const seenTitles = new Map<string, string>();
+      const observe = trackEmployeeMemoryTurn(() => void memory?.refresh());
+      function observeTurn() {
+        const id = activeNativeSession;
+        const root = id && panelSelection(id);
+        const catalog = list.getSnapshot();
+        const row = root && catalog.ids.find((candidate) => candidate === id);
+        const running = row && catalog.byId[row]?.running;
+        observe(
+          typeof running === 'boolean' && id
+            ? { root: `${resourceScopeId}/${id}`, running }
+            : undefined,
+        );
+      }
+      const unsubscribeMemoryTurn = memory
+        ? list.subscribe(observeTurn)
+        : undefined;
+      if (memory) {
+        observeMemoryTurn = observeTurn;
+        observeTurn();
+      }
       const beginNavigation = () => native.layout.beginNavigation();
       beginNativeNavigation = beginNavigation;
       const reflect = () => {
@@ -518,6 +579,8 @@ export function installEmployeeProductOwner(ctx: Context) {
         if (beginNativeNavigation === beginNavigation)
           beginNativeNavigation = undefined;
         unsubscribeTitle();
+        unsubscribeMemoryTurn?.();
+        if (observeMemoryTurn === observeTurn) observeMemoryTurn = undefined;
         unsubscribe();
       };
     }, 'AllRice employee native root');
@@ -551,6 +614,7 @@ export function installEmployeeProductOwner(ctx: Context) {
           activeNativeSession = next.nativeSessionId;
           selectThread(next.threadId);
           void refreshDirectory();
+          observeMemoryTurn?.();
           parent.postMessage(
             {
               type: pageThreadSelected,
@@ -571,6 +635,7 @@ export function installEmployeeProductOwner(ctx: Context) {
           });
           switchingScope = true;
           directoryRead?.controller.abort();
+          observeMemoryTurn?.();
           pending = {
             scope: next,
             opened: false,
@@ -630,6 +695,35 @@ export function installEmployeeProductOwner(ctx: Context) {
       throw Error('Employee catalog changed');
     return workspace;
   });
+  ctx.inject(['layout'], (native) =>
+    bindEmployeeAutomations(native, {
+      create(employee) {
+        if (signal.aborted || switchingScope) return;
+        native.layout.selectPanel(null);
+        if (
+          employee.id === selection.employeeInstanceId &&
+          startNativeSession?.(() => {
+            const current = sidebar.getSnapshot();
+            if (!signal.aborted && current)
+              sidebar.update({ ...current, error: '暂时无法新建会话。' });
+          })
+        )
+          return;
+        navigate(employee.id, undefined, false, false, employee.workspaceId);
+      },
+      open(employee, target) {
+        if (signal.aborted || switchingScope) return;
+        native.layout.selectPanel(null);
+        if (
+          employee.id === selection.employeeInstanceId &&
+          target === activeThreadId
+        ) {
+          return;
+        }
+        navigate(employee.id, target, false, false, employee.workspaceId);
+      },
+    }),
+  );
 
   function registerThread(event: Event) {
     if (signal!.aborted) return;
@@ -1039,23 +1133,19 @@ export function installEmployeeProductOwner(ctx: Context) {
             });
           },
         },
-        experience:
-          pageWrites || parent === window
-            ? {
-                management: {
-                  scopeId: ownerKey,
-                  workspaceId: selection.workspaceId,
-                  instanceId: selection.employeeInstanceId,
-                  employeeName: employee.currentVersion.manifest.name,
-                  headers: requestHeaders,
-                  ownerSignal: signal,
-                  pageWrites,
-                  writes: pageWrites ? undefined : new Map(),
-                  readSource:
-                    personalEmployeeMemorySourceReader(requestHeaders),
-                },
-              }
-            : undefined,
+        experience: memory
+          ? {
+              management: {
+                ...memoryTarget,
+                employeeName,
+                ownerSignal: signal,
+                pageWrites,
+                writes: memoryWrites,
+                listSource: memory,
+                readSource: personalEmployeeMemorySourceReader(requestHeaders),
+              },
+            }
+          : undefined,
       };
       panels.update(initial);
       await bindEmployeePanelsHttp(
@@ -1068,6 +1158,7 @@ export function installEmployeeProductOwner(ctx: Context) {
         panelSelection,
       );
       refreshUnread();
+      void memory?.refresh(undefined, { joinInitial: true });
     })
     .catch(() => {});
   return true;

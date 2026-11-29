@@ -222,7 +222,7 @@ export function createProductionFileMentionContext(
           pins,
           active,
           (identity) => requireModules(identity, active),
-          async (current) => {
+          async (current, tx) => {
             for (const [i, file] of current.entries()) {
               const earlier = files[i]!;
               if (
@@ -235,7 +235,7 @@ export function createProductionFileMentionContext(
               )
                 throw deny();
             }
-            await dispatch();
+            await dispatch(tx);
           },
           { transaction, codex },
         );

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { Context } from '@deepseek-ai/cordis';
@@ -25,7 +26,12 @@ import type {
   DEntryPrincipalIssue,
   DEntryScopeIssue,
 } from '@allrice/d-entry-principal/types';
-import { UuidSchema, type RequestContext } from '@allrice/contracts';
+import {
+  UuidSchema,
+  type DEntryIdentity,
+  type RequestContext,
+} from '@allrice/contracts';
+import { REMOTE_EVENT_STREAM_PAYLOAD } from '@deepseek-ai/dsh-api-gateway/stream-protocol';
 import {
   DEntryNativeTurnEndSchema,
   type DEntryNativeDeliveryClaim,
@@ -57,7 +63,12 @@ import {
   isNativeActivityProjection,
   readNativeProfileActivity,
 } from './activity.js';
-import { nativeWebTransport, type NativeOwnedUnary } from './transport.js';
+import {
+  nativePageRpcByteLimit,
+  nativeWebTransport,
+  type NativeOwnedUnary,
+} from './transport.js';
+import type { NativeScheduleAction } from '../d-entry/schedules.js';
 import { nativeSetupError, nativeSetupTarget } from './startup-diagnostic.js';
 import {
   deferredPromptFact,
@@ -69,6 +80,7 @@ import {
   type NativeToolObservation,
   type PublishNativeMemoryCall,
 } from './prompt-observation.js';
+
 import type { DEntryFixedProfileSource } from '../d-entry/released-profile.js';
 import { nativeWebSkillSource } from './skill-source.js';
 import { DEntryNativeRootRejected } from '../d-entry/native-owner.js';
@@ -88,6 +100,29 @@ type EditorEvidence<T> = (
 
 export type NativeModelAttemptKind =
   'assistant' | 'compaction' | 'session-title';
+
+const scheduledMessages = z
+  .array(
+    z
+      .object({
+        messageId: z.string().min(1).max(256),
+        scheduleIds: z
+          .array(z.string().min(1).max(256))
+          .min(1)
+          .refine((ids) => new Set(ids).size === ids.length),
+        digest: z.string().regex(/^[a-f0-9]{64}$/),
+      })
+      .strict(),
+  )
+  .min(1)
+  .max(64)
+  .refine(
+    (messages) =>
+      new Set(messages.map(({ messageId }) => messageId)).size ===
+      messages.length,
+  );
+
+export type NativeScheduledMessage = z.infer<typeof scheduledMessages>[number];
 
 const nativePrompts = z
   .array(NativePromptOccurrenceSchema)
@@ -603,6 +638,7 @@ export async function openNativeWebOwner(input: {
     method: NativeOwnedUnary,
     args: object,
     signal: AbortSignal,
+    maxBytes?: number,
   ) {
     const rpcId = randomUUID();
     const body = JSON.stringify(
@@ -613,7 +649,7 @@ export async function openNativeWebOwner(input: {
         payload: { args },
       }),
     );
-    const wire = await transport.readUnaryReply(method, body, signal);
+    const wire = await transport.readUnaryReply(method, body, signal, maxBytes);
     const reply = serverResponseSchema.parse(JSON.parse(wire));
     if (reply.rpcId !== rpcId) throw new PersonVmError('PROVIDER_FAILED');
     return reply.result;
@@ -621,6 +657,78 @@ export async function openNativeWebOwner(input: {
   function replyValue(result: Awaited<ReturnType<typeof readUnaryReply>>) {
     if (result.ok) return result.value;
     throw new PersonVmError('PROVIDER_FAILED');
+  }
+  let scheduleChanges: Promise<void> | undefined;
+  function watchScheduleChanges(identity: DEntryIdentity, notify: () => void) {
+    if (scheduleChanges) return scheduleChanges;
+    const initial = deferredPromptFact<void>();
+    scheduleChanges = initial.promise;
+    async function observeChanges() {
+      const scopeId = randomUUID();
+      const readiness = new AbortController();
+      const current = AbortSignal.any([signal, readiness.signal]);
+      const timeout = setTimeout(
+        () => readiness.abort(new PersonVmError('RUNTIME_NOT_READY')),
+        input.launch.auth.timeoutMs,
+      ).unref();
+      const activity = principals.acquire(
+        {
+          access: 'page',
+          scopeId,
+          identity: { ...identity, threadId: null },
+        },
+        current,
+      );
+      let observed = false;
+      try {
+        const scope = await activity.run(current);
+        const events = scope.stream(
+          { kind: 'events', scopeId, payload: REMOTE_EVENT_STREAM_PAYLOAD },
+          current,
+        );
+        for await (const event of events) {
+          current.throwIfAborted();
+          const value = event.value;
+          if (!value || typeof value !== 'object' || !('type' in value))
+            continue;
+          if (value.type === 'ready' && !observed) {
+            clearTimeout(timeout);
+            observed = true;
+            initial.resolve(undefined);
+            // Close gaps before first admission and after reconnecting.
+            notify();
+          } else if (
+            value.type === 'emit' &&
+            'event' in value &&
+            value.event === 'schedule/changed'
+          ) {
+            notify();
+          }
+        }
+      } catch {
+        // The next joined attempt resynchronizes the current catalog.
+      } finally {
+        clearTimeout(timeout);
+        // Do not reacquire if this scope's release could not be confirmed.
+        await activity.close();
+      }
+    }
+    const work = own(
+      Promise.resolve().then(async () => {
+        while (!signal.aborted) {
+          await observeChanges();
+          // The connector is optional for catalog reads. Retry a joined
+          // watcher on the running owner, independent of further page reads.
+          if (!signal.aborted)
+            await delay(1_000, undefined, { signal, ref: false });
+        }
+      }),
+    );
+    void work.then(
+      () => initial.reject(signal.reason),
+      (error: unknown) => initial.reject(error),
+    );
+    return initial.promise;
   }
   // The same exported object is used by startup proof and admitted page reads.
   // It is replaced with the actual native owner at every new VM epoch.
@@ -1097,6 +1205,7 @@ export async function openNativeWebOwner(input: {
         );
       },
       nativeActivityRevision: () => activityRevision,
+      watchScheduleChanges,
       /** Activity samples from this authenticated, exact Host. None of
        * these public queries activates or waits for a Session's runtime. */
       readNativeActivity(
@@ -1186,6 +1295,82 @@ export async function openNativeWebOwner(input: {
           if (!isDeepStrictEqual(value, parsed))
             throw new PersonVmError('PROVIDER_FAILED');
           return parsed;
+        });
+      },
+      readScheduleDelivery(
+        sessionId: string,
+        id: string,
+        messageId: string,
+        assertCurrent: (signal: AbortSignal) => Promise<void>,
+        caller: AbortSignal,
+      ) {
+        const method = SCHEDULE_REMOTE.methods['schedule/history'];
+        const current = AbortSignal.any([
+          caller,
+          AbortSignal.timeout(input.launch.auth.timeoutMs),
+        ]);
+        return readCurrent(current, assertCurrent, async (active) => {
+          const seen = new Set<string>();
+          let before: string | undefined;
+          do {
+            active.throwIfAborted();
+            const args = method
+              .input({ strict: true })
+              .create()
+              .parse({
+                request: {
+                  sessionId,
+                  id,
+                  limit: 16,
+                  ...(before && { before }),
+                },
+              });
+            const result = await readUnaryReply(
+              'schedule/history',
+              args,
+              active,
+            );
+            const value = replyValue(result);
+            const page = method.result.create().parse(value);
+            if (page.id !== id || !isDeepStrictEqual(value, page))
+              throw new PersonVmError('PROVIDER_FAILED');
+            if (!('records' in page)) return;
+            const receipt = page.records.find(
+              (row) => row.messageId === messageId,
+            );
+            if (receipt) return receipt;
+            before = page.nextBefore;
+            if (before && seen.has(before))
+              throw new PersonVmError('PROVIDER_FAILED');
+            if (before) seen.add(before);
+          } while (before);
+        });
+      },
+      runSchedule(
+        endpoint: NativeScheduleAction,
+        args: Record<string, unknown>,
+        assertCurrent: (signal: AbortSignal) => Promise<void>,
+        caller: AbortSignal,
+      ) {
+        const method = SCHEDULE_REMOTE.methods[endpoint];
+        const parsed = method.input({ strict: true }).create().parse(args);
+        const current = AbortSignal.any([
+          caller,
+          AbortSignal.timeout(input.launch.auth.timeoutMs),
+        ]);
+        return readCurrent(current, assertCurrent, async (active) => {
+          const result = await readUnaryReply(
+            endpoint,
+            parsed,
+            active,
+            nativePageRpcByteLimit,
+          );
+          return result.ok
+            ? {
+                ok: true as const,
+                value: method.result.create().parse(result.value),
+              }
+            : result;
         });
       },
       /** The existing native index supplies the running Host's own graph.
@@ -1348,146 +1533,157 @@ export async function openNativeWebOwner(input: {
         address: SessionAddress,
         caller: AbortSignal,
         kind: NativeModelAttemptKind = 'assistant',
+        assertCurrent = (active: AbortSignal) =>
+          input.vm.assertCurrentBinding(context, binding, active),
       ) {
         const current = AbortSignal.any([
           caller,
           AbortSignal.timeout(input.launch.auth.timeoutMs),
         ]);
-        return readCurrent(
-          current,
-          (active) => input.vm.assertCurrentBinding(context, binding, active),
-          async (active) => {
-            const protocol = TYPERT_REMOTE.methods['session/follow'];
-            const { request } = protocol
-              .input({ strict: true })
-              .create()
-              .parse({
-                request: {
-                  address,
-                  maxMessages: 32,
-                  turnWindow: { minMessages: 1, minTurns: 1 },
-                  assistantStream: true,
-                },
-              });
-            const follow = root.remote.session.follow(request, active);
-            const frames = follow[Symbol.asyncIterator]();
-            try {
-              const first = await frames.next();
-              active.throwIfAborted();
-              if (first.done) throw new PersonVmError('RUNTIME_NOT_READY');
-              const snapshot = protocol.result.create().parse(first.value);
-              if (snapshot.type !== 'snapshot')
-                throw new PersonVmError('RUNTIME_NOT_READY');
-              const attempt = readNativeModelAttempt(snapshot, kind);
-              if (!attempt) return null;
-              if (!installedModelAdapter)
-                return {
-                  ...attempt,
-                  recipient: undefined,
-                  promptIds: [] as string[],
-                  prompts: [],
-                  sourceTurn: null,
-                  rootSessionId: null,
-                  delegated: false,
-                  inheritedPromptIndexes: [] as number[],
-                  observation: null,
-                };
-              const proof = await transport.readManagedModelProof(
-                JSON.stringify({
-                  adapterId: installedModelAdapter,
-                  sessionId:
-                    address.kind === 'session'
-                      ? address.sessionId
-                      : address.childSessionId,
-                  purpose: kind,
-                  ...(kind === 'assistant' && { nativeAttemptId: attempt.id }),
-                  cursor: attempt.cursor,
-                  turn: attempt.turn,
-                }),
-                active,
-              );
-              if (!proof) return null;
-              const value = JSON.parse(proof) as {
-                id?: unknown;
-                recipient?: unknown;
-                sourceTurn?: unknown;
-                prompts?: unknown;
-                rootSessionId?: unknown;
-                delegated?: unknown;
-                inheritedPromptIndexes?: unknown;
-                observation?: unknown;
-              };
-              const id = UuidSchema.safeParse(value?.id);
-              const prompts = nativePrompts.safeParse(value?.prompts);
-              const inherited = z
-                .array(z.number().int().nonnegative())
-                .max(64)
-                .safeParse(value?.inheritedPromptIndexes);
-              if (
-                !id.success ||
-                typeof value.recipient !== 'string' ||
-                !/^[A-Za-z0-9_-]{43}$/.test(value.recipient) ||
-                Object.keys(value).length !==
-                  (Object.hasOwn(value, 'observation') ? 8 : 7) ||
-                !Number.isSafeInteger(value.sourceTurn) ||
-                (attempt.turn !== null && value.sourceTurn !== attempt.turn) ||
-                typeof value.rootSessionId !== 'string' ||
-                !value.rootSessionId ||
-                value.rootSessionId.length > 256 ||
-                (address.kind === 'session' &&
-                  value.rootSessionId !== address.sessionId) ||
-                typeof value.delegated !== 'boolean' ||
-                (address.kind === 'subagent' && !value.delegated) ||
-                !prompts.success ||
-                !prompts.data.length ||
-                !inherited.success ||
-                (value.delegated &&
-                  address.kind === 'session' &&
-                  !inherited.data.length)
-              )
-                throw new PersonVmError('PROVIDER_FAILED');
-              const observation =
-                NativeRequestObservationSchema.nullable().safeParse(
-                  value.observation ?? null,
-                );
-              const references = new Set(inherited.data);
-              if (
-                references.size !== inherited.data.length ||
-                inherited.data.some((index) => index >= prompts.data.length) ||
-                prompts.data.some((prompt, index) => {
-                  if (references.has(index))
-                    return (
-                      (prompt.sessionId === value.rootSessionId) ===
-                      !!prompt.parentSessionId
-                    );
-                  return address.kind === 'session'
-                    ? prompt.sessionId !== address.sessionId ||
-                        prompt.parentSessionId !== undefined
-                    : prompt.sessionId !== address.childSessionId ||
-                        prompt.parentSessionId !== address.parentSessionId;
-                })
-              )
-                throw new PersonVmError('PROVIDER_FAILED');
+        return readCurrent(current, assertCurrent, async (active) => {
+          const protocol = TYPERT_REMOTE.methods['session/follow'];
+          const { request } = protocol
+            .input({ strict: true })
+            .create()
+            .parse({
+              request: {
+                address,
+                maxMessages: 32,
+                turnWindow: { minMessages: 1, minTurns: 1 },
+                assistantStream: true,
+              },
+            });
+          const follow = root.remote.session.follow(request, active);
+          const frames = follow[Symbol.asyncIterator]();
+          try {
+            const first = await frames.next();
+            active.throwIfAborted();
+            if (first.done) throw new PersonVmError('RUNTIME_NOT_READY');
+            const snapshot = protocol.result.create().parse(first.value);
+            if (snapshot.type !== 'snapshot')
+              throw new PersonVmError('RUNTIME_NOT_READY');
+            const attempt = readNativeModelAttempt(snapshot, kind);
+            if (!attempt) return null;
+            if (!installedModelAdapter)
               return {
                 ...attempt,
-                id: kind === 'assistant' ? attempt.id : id.data,
-                recipient: value.recipient,
-                sourceTurn: value.sourceTurn as number,
-                rootSessionId: value.rootSessionId,
-                delegated: value.delegated,
-                inheritedPromptIndexes: inherited.data,
-                observation: observation.success ? observation.data : null,
-                promptIds: prompts.data.map(({ requestId }) => requestId),
-                prompts: prompts.data,
+                recipient: undefined,
+                promptIds: [] as string[],
+                prompts: [],
+                scheduled: undefined,
+                sourceTurn: null,
+                rootSessionId: null,
+                delegated: false,
+                inheritedPromptIndexes: [] as number[],
+                observation: null,
               };
-            } finally {
-              // Dispose this logical read on its original carrier. The
-              // shared owner still owns actual socket close at retirement.
-              follow.dispose();
-              await frames.return?.();
-            }
-          },
-        );
+            const proof = await transport.readManagedModelProof(
+              JSON.stringify({
+                adapterId: installedModelAdapter,
+                sessionId:
+                  address.kind === 'session'
+                    ? address.sessionId
+                    : address.childSessionId,
+                purpose: kind,
+                ...(kind === 'assistant' && { nativeAttemptId: attempt.id }),
+                cursor: attempt.cursor,
+                turn: attempt.turn,
+              }),
+              active,
+            );
+            if (!proof) return null;
+            const value = JSON.parse(proof) as {
+              id?: unknown;
+              recipient?: unknown;
+              sourceTurn?: unknown;
+              prompts?: unknown;
+              scheduled?: unknown;
+              rootSessionId?: unknown;
+              delegated?: unknown;
+              inheritedPromptIndexes?: unknown;
+              observation?: unknown;
+            };
+            const id = UuidSchema.safeParse(value?.id);
+            const prompts = nativePrompts.safeParse(value?.prompts);
+            const scheduled = scheduledMessages
+              .optional()
+              .safeParse(value?.scheduled);
+            const inherited = z
+              .array(z.number().int().nonnegative())
+              .max(64)
+              .safeParse(value?.inheritedPromptIndexes);
+            if (
+              !id.success ||
+              typeof value.recipient !== 'string' ||
+              !/^[A-Za-z0-9_-]{43}$/.test(value.recipient) ||
+              Object.keys(value).length !==
+                (Object.hasOwn(value, 'observation') ? 8 : 7) +
+                  (Object.hasOwn(value, 'scheduled') ? 1 : 0) ||
+              !Number.isSafeInteger(value.sourceTurn) ||
+              (attempt.turn !== null && value.sourceTurn !== attempt.turn) ||
+              typeof value.rootSessionId !== 'string' ||
+              !value.rootSessionId ||
+              value.rootSessionId.length > 256 ||
+              (address.kind === 'session' &&
+                value.rootSessionId !== address.sessionId) ||
+              typeof value.delegated !== 'boolean' ||
+              (address.kind === 'subagent' && !value.delegated) ||
+              !prompts.success ||
+              !scheduled.success ||
+              (scheduled.data
+                ? kind === 'session-title' ||
+                  address.kind !== 'session' ||
+                  value.delegated
+                : !prompts.data.length) ||
+              !inherited.success ||
+              (value.delegated &&
+                address.kind === 'session' &&
+                !inherited.data.length)
+            )
+              throw new PersonVmError('PROVIDER_FAILED');
+            const observation =
+              NativeRequestObservationSchema.nullable().safeParse(
+                value.observation ?? null,
+              );
+            const references = new Set(inherited.data);
+            if (
+              references.size !== inherited.data.length ||
+              (scheduled.data && inherited.data.length !== 0) ||
+              inherited.data.some((index) => index >= prompts.data.length) ||
+              prompts.data.some((prompt, index) => {
+                if (references.has(index))
+                  return (
+                    (prompt.sessionId === value.rootSessionId) ===
+                    !!prompt.parentSessionId
+                  );
+                return address.kind === 'session'
+                  ? prompt.sessionId !== address.sessionId ||
+                      prompt.parentSessionId !== undefined
+                  : prompt.sessionId !== address.childSessionId ||
+                      prompt.parentSessionId !== address.parentSessionId;
+              })
+            )
+              throw new PersonVmError('PROVIDER_FAILED');
+            return {
+              ...attempt,
+              id: kind === 'assistant' ? attempt.id : id.data,
+              recipient: value.recipient,
+              sourceTurn: value.sourceTurn as number,
+              rootSessionId: value.rootSessionId,
+              delegated: value.delegated,
+              inheritedPromptIndexes: inherited.data,
+              observation: observation.success ? observation.data : null,
+              promptIds: prompts.data.map(({ requestId }) => requestId),
+              prompts: prompts.data,
+              scheduled: scheduled.data,
+            };
+          } finally {
+            // Dispose this logical read on its original carrier. The
+            // shared owner still owns actual socket close at retirement.
+            follow.dispose();
+            await frames.return?.();
+          }
+        });
       },
       waitNativeTurnEnd(
         context: RequestContext,
@@ -1581,6 +1777,7 @@ export async function openNativeWebOwner(input: {
           delegated?: boolean;
           parentSessionId?: string | null;
           forkedFromNativeSessionId?: string;
+          scheduledMessageIds?: readonly string[];
         },
         assertCurrent: (active: AbortSignal) => Promise<void>,
         caller: AbortSignal,

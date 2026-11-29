@@ -25,6 +25,9 @@ export function dEntryNativeRunJournalSelection({
     cursor: attempt.cursor,
     turn: attempt.turn,
     delegated: prompt.source === 'dsh-native-delegation',
+    ...(prompt.source === 'dsh-native-schedule' && {
+      scheduledMessageIds: prompt.scheduledMessageIds,
+    }),
     parentSessionId: attempt.parentSessionId,
     ...(attempt.sessionId === prompt.rootSessionId &&
       prompt.forkedFromNativeSessionId && {
