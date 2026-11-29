@@ -19,7 +19,11 @@ import { Readable } from 'node:stream';
 import { expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
 import { z } from 'zod';
-import { DataAccessError, EmployeeInstanceError } from '@allrice/database';
+import {
+  DataAccessError,
+  DEntryAuthoritySetupCleanupUnknown,
+  EmployeeInstanceError,
+} from '@allrice/database';
 import { PersonVmError } from '@allrice/person-vm';
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol';
 import Llm from '@deepseek-ai/dsh-llm';
@@ -201,108 +205,122 @@ it.each([
   },
 );
 
-it('requires the old scope to retire and rejects recovery with a changed login or VM binding', async () => {
-  const f = await fixture();
-  const old = await open(f);
-  const proof = {
-    scopeId: old.scopeId,
-    sessionId: f.context.sessionId,
-    identity: f.identity,
-    bindingRef: f.owner.bindingRef,
-  };
-  const reconnect = async (
-    changes: Partial<typeof proof> = {},
-    token = sessionToken,
-  ) => {
-    const socket = f.connect(undefined, token);
-    await once(socket, 'open');
-    const joined = once(socket, 'close');
-    const next = messages(socket);
-    send(socket, {
-      type: 'open',
-      streamId: 'life',
-      endpoint: '$d-entry/page',
-      payload: {
-        args: { reuseEmployee: true, reconnect: { ...proof, ...changes } },
-      },
+it.each(['confirmed', 'unknown'] as const)(
+  'requires exact login, binding and cleanup for reconnect (watcher cleanup %s)',
+  async (cleanup) => {
+    const f = await fixture();
+    const old = await open(f);
+    const proof = {
+      scopeId: old.scopeId,
+      sessionId: f.context.sessionId,
+      identity: f.identity,
+      bindingRef: f.owner.bindingRef,
+    };
+    const reconnect = async (
+      changes: Partial<typeof proof> = {},
+      token = sessionToken,
+    ) => {
+      const socket = f.connect(undefined, token);
+      await once(socket, 'open');
+      const joined = once(socket, 'close');
+      const next = messages(socket);
+      send(socket, {
+        type: 'open',
+        streamId: 'life',
+        endpoint: '$d-entry/page',
+        payload: {
+          args: { reuseEmployee: true, reconnect: { ...proof, ...changes } },
+        },
+      });
+      return { socket, next, joined, result: await next() };
+    };
+    const pending = await reconnect();
+    expect(pending.result).toMatchObject({ type: 'error' });
+    expect((await f.invoke(old.scopeId)).status).toBe(200);
+    closePage(old.peer);
+    await old.receive();
+    await old.receive();
+    await once(old.peer, 'close');
+    expect((await reconnect({}, otherToken)).result).toMatchObject({
+      type: 'error',
+      error: { message: 'ENTRY_LOGIN_REQUIRED' },
     });
-    return { socket, next, joined, result: await next() };
-  };
-  const pending = await reconnect();
-  expect(pending.result).toMatchObject({ type: 'error' });
-  expect((await f.invoke(old.scopeId)).status).toBe(200);
-  closePage(old.peer);
-  await old.receive();
-  await old.receive();
-  await once(old.peer, 'close');
-  expect((await reconnect({}, otherToken)).result).toMatchObject({
-    type: 'error',
-    error: { message: 'ENTRY_LOGIN_REQUIRED' },
-  });
-  expect((await reconnect({ bindingRef: 'other-epoch' })).result).toMatchObject(
-    {
+    expect(
+      (await reconnect({ bindingRef: 'other-epoch' })).result,
+    ).toMatchObject({
       type: 'error',
       error: { code: 'gateway/forbidden' },
-    },
-  );
-  const admit = vi.mocked(f.data.resolveAdmissionOwner);
-  admit.mockRejectedValueOnce(Error('temporary admission dependency failure'));
-  const unavailable = await reconnect();
-  expect(unavailable.result).toMatchObject({ type: 'error' });
-  await unavailable.joined;
-
-  const siblingOwnsClaim = deferred();
-  const resolveAdmission = admit.getMockImplementation()!;
-  admit.mockImplementationOnce(async (input) => {
-    siblingOwnsClaim.resolve();
-    return resolveAdmission(input);
-  });
-  const readRoot = f.selectedRoot.getMockImplementation()!;
-  f.selectedRoot
-    .mockImplementationOnce(readRoot) // The upgrade preflight precedes the two opens.
-    .mockImplementationOnce(async () => {
-      await siblingOwnsClaim.promise;
-      throw Error('temporary history read failure');
     });
-  const withoutRoot = await reconnect();
-  expect(withoutRoot.result).toMatchObject({ type: 'error' });
-  await withoutRoot.joined;
+    const admit = vi.mocked(f.data.resolveAdmissionOwner);
+    admit.mockRejectedValueOnce(
+      Error('temporary admission dependency failure'),
+    );
+    const unavailable = await reconnect();
+    expect(unavailable.result).toMatchObject({ type: 'error' });
+    await unavailable.joined;
 
-  const siblingWatching = deferred();
-  admit.mockImplementationOnce(async (input) => {
-    siblingWatching.resolve();
-    return resolveAdmission(input);
-  });
-  const watch = f.watch.getMockImplementation()!;
-  f.watch.mockImplementation(async (...args) => {
-    if (DEntrySelectionInputSchema.parse(args[1]).threadId) {
-      await siblingWatching.promise;
-      throw Error(
-        'temporary authority watcher setup failure with confirmed cleanup',
-      );
+    const siblingOwnsClaim = deferred();
+    const resolveAdmission = admit.getMockImplementation()!;
+    admit.mockImplementationOnce(async (input) => {
+      siblingOwnsClaim.resolve();
+      return resolveAdmission(input);
+    });
+    const readRoot = f.selectedRoot.getMockImplementation()!;
+    f.selectedRoot
+      .mockImplementationOnce(readRoot) // The upgrade preflight precedes the two opens.
+      .mockImplementationOnce(async () => {
+        await siblingOwnsClaim.promise;
+        throw Error('temporary history read failure');
+      });
+    const withoutRoot = await reconnect();
+    expect(withoutRoot.result).toMatchObject({ type: 'error' });
+    await withoutRoot.joined;
+
+    const siblingWatching = deferred();
+    admit.mockImplementationOnce(async (input) => {
+      siblingWatching.resolve();
+      return resolveAdmission(input);
+    });
+    const watch = f.watch.getMockImplementation()!;
+    f.watch.mockImplementation(async (...args) => {
+      if (DEntrySelectionInputSchema.parse(args[1]).threadId) {
+        await siblingWatching.promise;
+        const setup = new AggregateError(
+          [Error('temporary PG connection failure')],
+          'temporary watcher setup failure',
+        );
+        throw cleanup === 'unknown'
+          ? new DEntryAuthoritySetupCleanupUnknown(setup, Error('join unknown'))
+          : setup;
+      }
+      return watch(...args);
+    });
+    try {
+      const withoutAuthority = await reconnect();
+      expect(withoutAuthority.result).toMatchObject({ type: 'error' });
+      await withoutAuthority.joined;
+    } finally {
+      f.watch.mockImplementation(watch);
     }
-    return watch(...args);
-  });
-  try {
-    const withoutAuthority = await reconnect();
-    expect(withoutAuthority.result).toMatchObject({ type: 'error' });
-    await withoutAuthority.joined;
-  } finally {
-    f.watch.mockImplementation(watch);
-  }
-  const recovered = await reconnect();
-  expect(recovered.result).toMatchObject({
-    type: 'item',
-    value: { type: 'opened' },
-  });
-  expect(recovered.result.value.scopeReference.scopeId).not.toBe(old.scopeId);
-  // A browser that never got the opened frame still retries the original
-  // scope. It must wait for this replacement to finish, too.
-  expect((await reconnect()).result).toMatchObject({ type: 'error' });
-  closePage(recovered.socket);
-  await recovered.next();
-  await recovered.next();
-});
+    const recovered = await reconnect();
+    if (cleanup === 'unknown') {
+      expect(recovered.result).toMatchObject({ type: 'error' });
+      await recovered.joined;
+      return;
+    }
+    expect(recovered.result).toMatchObject({
+      type: 'item',
+      value: { type: 'opened' },
+    });
+    expect(recovered.result.value.scopeReference.scopeId).not.toBe(old.scopeId);
+    // A browser that never got the opened frame still retries the original
+    // scope. It must wait for this replacement to finish, too.
+    expect((await reconnect()).result).toMatchObject({ type: 'error' });
+    closePage(recovered.socket);
+    await recovered.next();
+    await recovered.next();
+  },
+);
 
 it('reads the sealed language default and persists a native language preference without opening platform settings', async () => {
   const f = await fixture();

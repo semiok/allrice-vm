@@ -402,6 +402,14 @@ export class DEntryTicketObserverClosed extends DataAccessError {
   }
 }
 
+export class DEntryAuthoritySetupCleanupUnknown extends AggregateError {
+  constructor(error: unknown, cleanupError: unknown) {
+    super([error, cleanupError], 'D entry authority cleanup unknown', {
+      cause: error,
+    });
+  }
+}
+
 export type DEntryAuthoritySubscription = Readonly<{
   revoked: AbortSignal;
   readonly expiresAt: string;
@@ -656,11 +664,7 @@ async function watchDEntryAuthority(
     try {
       await close();
     } catch (cleanupError) {
-      throw new AggregateError(
-        [error, cleanupError],
-        'D entry authority cleanup unknown',
-        { cause: error },
-      );
+      throw new DEntryAuthoritySetupCleanupUnknown(error, cleanupError);
     }
     throw error;
   }

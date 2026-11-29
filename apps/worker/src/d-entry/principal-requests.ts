@@ -10,6 +10,7 @@ import {
 } from '@allrice/contracts';
 import {
   DataAccessError,
+  DEntryAuthoritySetupCleanupUnknown,
   EmployeeInstanceError,
   getDEntryHistoryRootPin,
   getDEntryPageNativeRoot,
@@ -427,8 +428,9 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
       )
       .catch((error: unknown) => {
         // The watcher joins failed setup before rethrowing the original
-        // failure. AggregateError means setup cleanup could not be proved.
-        if (!(error instanceof AggregateError)) onRetired?.();
+        // failure. Only its explicit cleanup receipt can leave a live join.
+        if (!(error instanceof DEntryAuthoritySetupCleanupUnknown))
+          onRetired?.();
         throw error;
       });
     let failure: { error: unknown } | undefined;
