@@ -1,5 +1,6 @@
 'use client';
 
+import { beginEmployeePageWrite } from '../../lib/d-entry/page-write-safety';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   EmployeeInstanceLifecycleInputSchema,
@@ -306,6 +307,8 @@ export function useEmployeeArchive({
     let knownFailure = false;
     let denied = false;
     let attempted = false;
+    let settle: ReturnType<typeof beginEmployeePageWrite>;
+    let confirmed = false;
     setMutation({
       scope,
       instanceId,
@@ -335,6 +338,7 @@ export function useEmployeeArchive({
         });
         requests.current.set(key, input);
       }
+      settle = beginEmployeePageWrite(document);
       attempted = true;
       const response = await fetch(
         `/api/v1/employee-instances/${encodeURIComponent(instanceId)}/lifecycle`,
@@ -361,6 +365,7 @@ export function useEmployeeArchive({
         throw new Error('归档列表读取失败，请重试。');
       if (controller.signal.aborted || currentScope.current !== scope)
         return false;
+      confirmed = true;
       remember(current);
       requests.current.delete(key);
       await changed.current(current);
@@ -408,6 +413,7 @@ export function useEmployeeArchive({
         current &&
         Boolean(current.archivedAt) === (operation === 'archive')
       ) {
+        confirmed = true;
         requests.current.delete(key);
         await changed.current(current);
         reload();
@@ -415,6 +421,7 @@ export function useEmployeeArchive({
       }
       if (knownFailure) requests.current.delete(key);
       const confirmedFailure = knownFailure && current !== undefined;
+      confirmed = confirmedFailure || denied;
       let refreshedTarget: EmployeeDetailsProfile | undefined;
       if (confirmedFailure && operation === 'archive' && !current?.archivedAt) {
         try {
@@ -457,6 +464,7 @@ export function useEmployeeArchive({
       });
       return false;
     } finally {
+      settle?.(confirmed);
       if (write.current === controller) {
         write.current = null;
         setMutation((old) =>

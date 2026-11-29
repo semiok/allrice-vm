@@ -21,20 +21,23 @@ export function borrowPageMux(
   const { port1, port2 } = new MessageChannel();
   const events = new EventTarget();
   let readyState: number = WebSocket.CONNECTING;
-  function finish(suspended = false) {
+  let suspended = false;
+  function finish() {
     if (readyState === WebSocket.CLOSED) return;
     readyState = WebSocket.CLOSED;
     port1.close();
     events.dispatchEvent(
-      new CloseEvent('close', {
-        wasClean: !suspended,
-        code: suspended ? 1012 : 1000,
-      }),
+      new CloseEvent('close', { wasClean: true, code: 1000 }),
     );
   }
   port1.onmessage = ({ data }) => {
-    if (data?.type === 'close' || data?.type === 'suspend') {
-      finish(data.type === 'suspend');
+    if (data?.type === 'suspend') {
+      // The parent has fenced this document. Disconnect the port now, but
+      // leave native presentation intact until the document is retired.
+      suspended = true;
+      port1.close();
+    } else if (data?.type === 'close') {
+      finish();
     } else if (data?.type === 'scope' && readyState === WebSocket.OPEN) {
       applyScope?.(data.issued);
     } else if (data?.type === 'open' && readyState === WebSocket.CONNECTING) {
@@ -72,6 +75,7 @@ export function borrowPageMux(
       if (
         typeof data !== 'string' ||
         readyState !== WebSocket.OPEN ||
+        suspended ||
         (!canSendInput() &&
           parseRemoteStreamClientMessage(data).type === 'item')
       )
@@ -87,7 +91,7 @@ export function borrowPageMux(
     },
     close() {
       if (readyState === WebSocket.CLOSED) return;
-      port1.postMessage({ type: 'close' });
+      if (!suspended) port1.postMessage({ type: 'close' });
       finish();
     },
   };

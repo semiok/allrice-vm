@@ -1,4 +1,5 @@
 import type { DEntryIdentity } from '@allrice/contracts';
+import { beginEmployeePageWrite } from '../d-entry/page-write-safety';
 import {
   employeeMemoryClient,
   type MemoryPair,
@@ -111,6 +112,7 @@ export function createEmployeeMemoryPageWrites() {
     const bridge: EmployeeMemoryPageWrites = {
       async mutate(intent, assertTab, source) {
         const client = employeeMemoryClient(target, state.writes, {
+          beginWrite: () => beginEmployeePageWrite(frame?.()?.document),
           assertCurrent() {
             if (!isCurrent() || !visible())
               throw new DOMException('Employee page is closed', 'AbortError');

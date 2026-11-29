@@ -73,6 +73,10 @@ export function isBridgeRuntimeAssetPath(pathname: string) {
 }
 
 export function proxy(request: NextRequest) {
+  return portalGate(request) ?? NextResponse.next();
+}
+
+export function portalGate(request: NextRequest) {
   const destination = legacyPortalNavigation(request);
   if (destination) {
     const response = NextResponse.redirect(destination);
@@ -86,7 +90,7 @@ export function proxy(request: NextRequest) {
     /^\/runtime-console(\/|$)/.test(request.nextUrl.pathname)
   )
     return NextResponse.redirect(new URL('/chatflow', request.url));
-  if (!portalAuthEnabled() && !unified) return NextResponse.next();
+  if (!portalAuthEnabled() && !unified) return undefined;
 
   const portal = resolvePortal(request.headers.get('host'));
   if (!portal && !unified) {
@@ -110,14 +114,13 @@ export function proxy(request: NextRequest) {
       /^\/api\/v1\/files\/[0-9a-f-]{36}$/.test(request.nextUrl.pathname)) ||
     isBridgeDeviceApiPath(request.nextUrl.pathname)
   ) {
-    return NextResponse.next();
+    return undefined;
   }
 
   // This is only a navigation gate. Every API verifies the database session and
   // current authority; possession of a cookie never grants platform admin access.
   if (unified) {
-    if (request.cookies.get('allrice_session')?.value)
-      return NextResponse.next();
+    if (request.cookies.get('allrice_session')?.value) return undefined;
     if (request.nextUrl.pathname.startsWith('/api/'))
       return authenticationRequiredProblem();
     const login = new URL('/login', request.url);
@@ -154,7 +157,7 @@ export function proxy(request: NextRequest) {
       }
       return NextResponse.redirect(new URL(portal.homePath, request.url));
     }
-    return NextResponse.next();
+    return undefined;
   }
 
   if (request.nextUrl.pathname.startsWith('/api/')) {
@@ -174,5 +177,9 @@ export function proxy(request: NextRequest) {
 }
 
 export const config = {
-  matcher: ['/((?!_next/static|_next/image|favicon.ico).*)'],
+  matcher: [
+    // Publications enforce their own bounded body after the same portal gate.
+    // Next Proxy otherwise clones JSON and can truncate the downstream body.
+    '/((?!_next/static|_next/image|favicon.ico|api/v1/d-entry/panels/[^/]+/materials/publications/?$).*)',
+  ],
 };

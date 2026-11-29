@@ -4,6 +4,7 @@ import type { SettingsLauncherOwnerProps } from '@deepseek-ai/dsh-client-ui-sett
 import { useLayoutEffect, useState, useSyncExternalStore } from 'react';
 import { AccountPasswordSettings } from '../../../apps/web/app/chatflow/account-password-settings';
 import { SidebarSettingsButton } from '../../../apps/web/app/chatflow/sidebar-settings-trigger';
+import { beginEmployeePageWrite } from '../../../apps/web/lib/d-entry/page-write-safety';
 import styles from './employee-settings.module.css';
 
 async function goToLogin(signal: AbortSignal) {
@@ -30,7 +31,10 @@ function AccountActions({
     if (pending || signal.aborted) return;
     setPending(true);
     setFailed(false);
+    let settle: ReturnType<typeof beginEmployeePageWrite>;
+    let confirmed = false;
     try {
+      settle = beginEmployeePageWrite(document);
       const response = await fetch('/api/v1/auth/logout', {
         method: 'POST',
         credentials: 'same-origin',
@@ -38,12 +42,18 @@ function AccountActions({
         signal,
       });
       if (signal.aborted) return;
-      if (!response.ok) throw Error('Logout failed');
+      if (!response.ok) {
+        confirmed = response.status === 401;
+        throw Error('Logout failed');
+      }
       await goToLogin(signal);
+      confirmed = true;
     } catch {
       if (signal.aborted) return;
       setFailed(true);
       setPending(false);
+    } finally {
+      settle?.(confirmed);
     }
   }
   return (

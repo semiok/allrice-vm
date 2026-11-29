@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter, on } from 'node:events';
 import { cp, mkdir, mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
 import type { ServerResponse } from 'node:http';
+import type { Duplex } from 'node:stream';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { extname, join } from 'node:path';
@@ -17,6 +18,7 @@ import type {
 import * as database from '@allrice/database';
 import { chromium, type Page } from 'playwright-core';
 import { expect, it, vi } from 'vitest';
+import { WebSocket as NodeWebSocket } from 'ws';
 import {
   dEntryRegisteredThreadHeader,
   dEntryWarmIdentityHeader,
@@ -164,6 +166,8 @@ it
   .each([
     'refresh',
     'reconnect-background',
+    'reconnect-pending-write',
+    'reconnect-pending-logout',
     'reconnect-401',
     'reconnect-403',
     'reconnect-archived',
@@ -280,18 +284,39 @@ it
       '.css': 'text/css',
       '.wasm': 'application/wasm',
     };
-    const f = await fixture({ ...live, directory: release.directory });
+    let legacyUpstream = scenario === 'reconnect-background';
+    const heartbeatPeers = new Set<NodeWebSocket>();
+    if (legacyUpstream) {
+      const emit = NodeWebSocket.prototype.emit;
+      const spy = vi
+        .spyOn(NodeWebSocket.prototype, 'emit')
+        .mockImplementation(function (this: NodeWebSocket, event, ...args) {
+          if (event === 'pong') heartbeatPeers.add(this);
+          return emit.call(this, event, ...args);
+        });
+      closes.push(async () => {
+        spy.mockRestore();
+      });
+    }
+    const f = await fixture(
+      { ...live, directory: release.directory },
+      false,
+      false,
+      undefined,
+      () => legacyUpstream,
+    );
     let dropTransport: (() => void) | undefined;
-    let dropParkedTransport: (() => void) | undefined;
+    const pageSockets = new Map<string, Duplex>();
     if (parkedLoginChange)
       f.web.on('upgrade', (request, socket) => {
         const query = new URL(request.url!, f.origin).searchParams;
+        const employee = query.get('employeeInstanceId');
         if (
-          query.get('employeeInstanceId') === f.selection.employeeInstanceId &&
+          employee &&
           query.get('carrier') === 'page' &&
           !query.has('scopeId')
         )
-          dropParkedTransport = () => socket.destroy();
+          pageSockets.set(employee, socket);
       });
     if (reconnect) {
       f.web.on('upgrade', (request, socket) => {
@@ -1560,7 +1585,7 @@ it
           unary.push(input.endpoint);
           const result = await f.invoke(input.scopeId, sessionToken, input);
           if (
-            scenario === 'reconnect-background' &&
+            scenario === 'reconnect-pending-write' &&
             input.endpoint === 'session/prompt'
           ) {
             expect(result.status).toBe(200);
@@ -1941,7 +1966,7 @@ it
     const page = await context.newPage();
     if (scenario === 'reconnect-foreground-probe') {
       await page.addInitScript(() => {
-        const BrowserWebSocket = WebSocket;
+        const BrowserWebSocket = window.WebSocket;
         window.WebSocket = class extends BrowserWebSocket {
           override send(data: Parameters<WebSocket['send']>[0]) {
             if (typeof data === 'string' && JSON.parse(data).value === 'ping')
@@ -2493,10 +2518,48 @@ it
       const app = workbench.locator('#app');
       const oldScope = (await app.getAttribute('data-scope-id'))!;
       const before = { documentLoads, socketCount };
+      const sidebar = workbench.locator('#chat-sidebar');
       if (scenario === 'reconnect-background') {
+        await expect
+          .poll(() => heartbeatPeers.size, { timeout: 32_000 })
+          .toBe(2);
+        expect({ documentLoads, socketCount }).toEqual(before);
+        expect(await editor.isEditable()).toBe(true);
+        expect(await sidebar.textContent()).toContain('第一条已存在对话');
+      }
+      let logoutRequests = 0;
+      if (scenario === 'reconnect-pending-logout') {
+        await page.route('**/api/v1/auth/logout', async (route) => {
+          logoutRequests++;
+          await holdPromptReply.promise;
+          await route.fulfill({ status: 204 }).catch(() => {});
+        });
+        await workbench
+          .locator('#chat-sidebar')
+          .getByRole('button', {
+            name: '设置',
+            exact: true,
+          })
+          .click();
+        const settings = workbench.getByRole('dialog', {
+          name: '设置',
+          exact: true,
+        });
+        await settings
+          .getByRole('button', { name: '账号管理', exact: true })
+          .click();
+        await settings
+          .getByRole('button', { name: '退出登录', exact: true })
+          .click();
+        await expect.poll(() => logoutRequests).toBe(1);
+      }
+      if (scenario === 'reconnect-pending-write') {
         await editor.press('Enter');
         await expect.poll(() => promptWasAccepted).toBe(true);
       }
+      // The original Worker did not negotiate reconnect. A replacement
+      // must still negotiate it with the current Worker before rejoining.
+      legacyUpstream = false;
       reconnectDenied = true;
       if (scenario === 'reconnect-foreground-probe') {
         await page.evaluate(() => window.dispatchEvent(new Event('online')));
@@ -2509,15 +2572,54 @@ it
         );
         dropTransport!();
       }
+      if (
+        scenario === 'reconnect-pending-write' ||
+        scenario === 'reconnect-pending-logout'
+      ) {
+        await page
+          .getByRole('alert')
+          .getByText('无法确认旧连接已关闭。', { exact: true })
+          .waitFor();
+        await page.evaluate(() => {
+          Reflect.deleteProperty(document, 'hidden');
+          document.dispatchEvent(new Event('visibilitychange'));
+          window.dispatchEvent(new Event('online'));
+        });
+        expect(
+          await page.getByRole('button', { name: '刷新页面' }).count(),
+        ).toBe(1);
+        expect({ documentLoads, socketCount }).toEqual(before);
+        holdPromptReply.resolve();
+        expect(
+          unary.filter((method) => method === 'session/prompt'),
+        ).toHaveLength(scenario === 'reconnect-pending-write' ? 1 : 0);
+        expect(logoutRequests).toBe(
+          scenario === 'reconnect-pending-logout' ? 1 : 0,
+        );
+        await context.close();
+        return;
+      }
       const banner = page.getByText('连接已断开，正在自动重连…', {
         exact: true,
       });
-      await banner.waitFor();
+      await banner.waitFor({ timeout: 15_000 }).catch(async (cause) => {
+        throw Error(
+          JSON.stringify({
+            errors,
+            unary,
+            streams: [...streams.values()],
+            status: await page.getByRole('alert').allInnerTexts(),
+          }),
+          { cause },
+        );
+      });
       expect(
         await page.getByText('无法确认旧连接已关闭。', { exact: true }).count(),
       ).toBe(0);
       expect(await page.locator('iframe[inert]:visible').count()).toBe(1);
       expect(await app.getAttribute('data-scope-id')).toBe(oldScope);
+      if (scenario === 'reconnect-background')
+        expect(await sidebar.textContent()).toContain('第一条已存在对话');
       expect({ documentLoads, socketCount }).toEqual(before);
       await expect.poll(() => f.pageSignals.get(oldScope)?.aborted).toBe(true);
       expect(
@@ -2577,7 +2679,7 @@ it
         holdPromptReply.resolve();
         expect(
           unary.filter((method) => method === 'session/prompt'),
-        ).toHaveLength(scenario === 'reconnect-background' ? 1 : 0);
+        ).toHaveLength(0);
       } else {
         if (scenario === 'reconnect-401') {
           await page.waitForURL(
@@ -3360,8 +3462,13 @@ it
       ]);
       // The background slot is the first and only owner to notice the new
       // login during recovery. The visible slot must also be withdrawn.
-      if (parkedLoginChange) dropParkedTransport!();
-      else f.loginRevoked.abort();
+      const parkedSocket = pageSockets.get(a);
+      const visibleSocket = pageSockets.get(d);
+      if (parkedLoginChange) {
+        expect(parkedSocket?.destroyed).toBe(false);
+        expect(visibleSocket?.destroyed).toBe(false);
+        parkedSocket!.destroy();
+      } else f.loginRevoked.abort();
       await page.waitForURL(
         (url) => url.pathname === '/chatflow/4.0' && !url.search,
       );
@@ -3370,10 +3477,12 @@ it
       expect(f.pageSignals.get(firstScope)?.aborted).toBe(true);
       expect(f.pageSignals.get(fourthScope)?.aborted).toBe(true);
       await expect
-        .poll(
-          () => closedSockets.has(firstScope) && closedSockets.has(fourthScope),
+        .poll(() =>
+          parkedLoginChange
+            ? [parkedSocket?.destroyed, visibleSocket?.destroyed]
+            : [closedSockets.has(firstScope), closedSockets.has(fourthScope)],
         )
-        .toBe(true);
+        .toEqual([true, true]);
       expect((await borrow(firstScope, f.identity)).status).toBe(401);
       expect((await borrow(fourthScope, fourth!.identity)).status).toBe(401);
       expect((await borrow(firstScope, f.identity, otherToken)).status).toBe(
