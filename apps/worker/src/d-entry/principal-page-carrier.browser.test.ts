@@ -923,6 +923,7 @@ it
     const unary: string[] = [];
     const startupReplies = new Map<string, unknown>();
     let nativeEventOpens = 0;
+    const nativeStatusFrames: boolean[] = [];
     let readyNativeEvents = 0;
     const startupMethods = new Set([
       'session/list',
@@ -2163,10 +2164,17 @@ it
         const frame = JSON.parse(payload.toString());
         if (
           streams.get(frame.streamId) === '$events' &&
-          frame.type === 'item' &&
-          frame.value.type === 'ready'
-        )
-          readyNativeEvents++;
+          frame.type === 'item'
+        ) {
+          if (frame.value.type === 'ready') readyNativeEvents++;
+          if (
+            memoryRefresh &&
+            frame.value.type === 'emit' &&
+            frame.value.event === 'api-session/status' &&
+            frame.value.args[0] === 'root'
+          )
+            nativeStatusFrames.push(frame.value.args[1]);
+        }
         if (frame.type === 'item' && frame.value.type === 'directory-changed')
           directoryNotices.push(frame.value.scopeId);
         if (
@@ -2768,7 +2776,21 @@ it
       await editor.fill('');
       await expect.poll(() => readyNativeEvents).toBeGreaterThan(0);
       const root = summary('root').sessionId;
-      f.host.host.emit('api-session/status', root, true);
+      await expect
+        .poll(() => followed.has(root + '/' + lastScopeId))
+        .toBe(true);
+      function publishRunning(running: boolean) {
+        // The simulated host's catalog and event source describe the same
+        // turn, including if the native client refreshes the list mid-turn.
+        f.host.catalog.items = f.host.catalog.items.map((row) =>
+          row.sessionId === root
+            ? { ...row, agentAvailable: true, running }
+            : row,
+        );
+        f.host.host.emit('api-session/status', root, running);
+      }
+      publishRunning(true);
+      await expect.poll(() => nativeStatusFrames).toEqual([true]);
       await workbench
         .getByRole('button', { name: /停止生成|Stop generating/ })
         .first()
@@ -2776,7 +2798,8 @@ it
       // The synthetic API now observes a committed candidate. A real DSH
       // status event ends the turn through the existing browser carrier.
       memoryRow = candidate;
-      f.host.host.emit('api-session/status', root, false);
+      publishRunning(false);
+      await expect.poll(() => nativeStatusFrames).toEqual([true, false]);
       await expect.poll(() => candidateReads).toBe(1);
       expect(await empty.isVisible()).toBe(true);
       expect(await panel.getByText('正在读取记忆…').count()).toBe(0);
