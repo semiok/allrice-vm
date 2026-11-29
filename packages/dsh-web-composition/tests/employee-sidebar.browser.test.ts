@@ -746,13 +746,29 @@ suite('real AllRice sidebar in installed native profiles', () => {
     });
     expect(first).not.toHaveProperty('assignmentId');
     expect(retries.slice(0, 2)).toEqual([first, first]);
+  });
 
+  it('keeps the mobile create dialog focused when opened from the collapsed rail', async () => {
+    personalCreationPage = page;
+    const workspace = {
+      organizationId: randomUUID(),
+      workspaceId: randomUUID(),
+      viewerId: randomUUID(),
+    };
+    await page.evaluate(
+      (scope) => window.__allriceSidebarTest!.setPersonalCreation(scope),
+      workspace,
+    );
+    const sidebar = page.locator('#chat-sidebar');
+    const dialog = page.getByRole('dialog', { name: '创建 AI 员工' });
     await page.setViewportSize({ width: 390, height: 900 });
     try {
       await sidebar
         .getByRole('button', { name: '收起侧边栏', exact: true })
-        .click();
-      await create.click();
+        .click({ timeout: 3000 });
+      await sidebar
+        .getByRole('button', { name: '创建员工', exact: true })
+        .click({ timeout: 3000 });
       const name = dialog.locator('[data-employee-name]');
       await expect
         .poll(() => name.evaluate((field) => field === document.activeElement))
@@ -760,11 +776,14 @@ suite('real AllRice sidebar in installed native profiles', () => {
       await page.keyboard.press('Escape');
       await dialog.waitFor({ state: 'detached' });
       expect(await sidebar.getAttribute('aria-modal')).toBe('true');
-      expect(createRequests).toHaveLength(4);
     } finally {
       await page.setViewportSize({ width: 1440, height: 1000 });
+      await page.evaluate(() =>
+        window.__allriceSidebarTest!.setPersonalCreation(),
+      );
+      personalCreationPage = undefined;
     }
-  });
+  }, 10_000);
   it('preserves the real brand, employee cards, pagination and command entrypoints without any 3.x reader', async () => {
     const sidebar = page.locator('#chat-sidebar');
     expect(

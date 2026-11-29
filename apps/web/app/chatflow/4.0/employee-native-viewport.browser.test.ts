@@ -466,6 +466,20 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         width: 1440,
         height: 900,
       });
+      expect(
+        await page
+          .locator('iframe')
+          .first()
+          .evaluate(
+            (frame: HTMLIFrameElement) =>
+              frame.contentDocument?.documentElement.inert,
+          ),
+      ).toBe(true);
+      await page.mouse.click(100, 94);
+      await page.keyboard.press('Tab');
+      expect(
+        await waiting.evaluate((node) => node.contains(document.activeElement)),
+      ).toBe(true);
       await capture('awaiting-native-editor');
       const firstReady = page.evaluate(
         ({ employeeId, name }) =>
@@ -473,6 +487,7 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             hero: boolean;
             editor: boolean;
             sidebar: boolean;
+            header: boolean;
           }>((resolve, reject) => {
             const timeout = setTimeout(
               () => reject(new Error('Target frame never became interactive')),
@@ -499,6 +514,9 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
                     target
                       .getElementById('chat-sidebar')
                       ?.textContent?.includes(name) ?? false,
+                  header: !!target.querySelector(
+                    '[data-conversation-header-leading]',
+                  ),
                 });
                 return;
               }
@@ -510,7 +528,12 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       );
       allowCreatedDocument.resolve();
       const firstFrame = await firstReady;
-      expect(firstFrame).toEqual({ hero: true, editor: true, sidebar: true });
+      expect(firstFrame).toEqual({
+        hero: true,
+        editor: true,
+        sidebar: true,
+        header: true,
+      });
       const target = page.frameLocator('iframe:visible');
       await target.locator('[data-allrice-hero-brand]').waitFor();
       const next = target.locator('[role="textbox"][data-composer-input]');

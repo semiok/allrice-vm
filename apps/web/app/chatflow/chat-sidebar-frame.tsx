@@ -162,6 +162,7 @@ export function ChatSidebarFrame({
             className={`${sidebarUi.newSession} ${!collapsed ? archiveCss.newWorkButton : ''}`}
             onClick={onCreateEmployee}
             type="button"
+            aria-label="创建员工"
           >
             <span aria-hidden="true">＋</span>
             <span className={sidebarUi.newSessionLabel}>创建员工</span>
