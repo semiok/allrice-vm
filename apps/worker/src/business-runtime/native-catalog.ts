@@ -1,4 +1,4 @@
-import type { RequestContext } from '@allrice/contracts';
+import type { DEntryIdentity, RequestContext } from '@allrice/contracts';
 import { sameDEntryIdentity } from '@allrice/contracts';
 import {
   DataAccessError,
@@ -18,6 +18,7 @@ import {
   type DEntryNativeOwnerPort,
   type ResolvedDEntryNativeOwner,
 } from '../d-entry/native-owner.js';
+import { notifyScheduleChange } from '../d-entry/schedule-changes.js';
 
 type Endpoint = ResolvedDEntryNativeOwner['endpoint'];
 /** The existing startup owner publishes this exact receipt, never a guest DTO. */
@@ -30,6 +31,18 @@ export type PublishedNativeCatalog = Readonly<{
     revoked: AbortSignal;
     profileVerificationOwner?: object;
     controlReady(): boolean;
+    watchScheduleChanges?(
+      identity: DEntryIdentity,
+      notify: () => void,
+    ): Promise<void>;
+    runSchedule?(
+      endpoint: Parameters<
+        NonNullable<ResolvedDEntryNativeOwner['runSchedule']>
+      >[0],
+      args: Record<string, unknown>,
+      assertCurrent: (signal: AbortSignal) => Promise<void>,
+      signal: AbortSignal,
+    ): ReturnType<NonNullable<ResolvedDEntryNativeOwner['runSchedule']>>;
     acquirePrincipal(
       issue: DEntryScopeIssue,
       signal: AbortSignal,
@@ -156,6 +169,7 @@ export function createDEntryNativeCatalogPort(input: {
           owner.revoked,
           owner.owner.revoked,
         ]);
+        const runSchedule = owner.owner.runSchedule?.bind(owner.owner);
         const readGraph = owner.owner.readImmutableGraphFor?.bind(owner.owner);
         const readBundle = owner.owner.readImmutableBundleFor?.bind(
           owner.owner,
@@ -208,6 +222,53 @@ export function createDEntryNativeCatalogPort(input: {
               context = who;
             });
           },
+          ...(runSchedule && {
+            runSchedule(
+              endpoint: Parameters<
+                NonNullable<ResolvedDEntryNativeOwner['runSchedule']>
+              >[0],
+              args: Record<string, unknown>,
+              caller: AbortSignal,
+            ) {
+              const who = context;
+              return own(async () => {
+                const active = AbortSignal.any([caller, revoked]);
+                await current(who, active);
+                if (endpoint === 'schedule/catalog')
+                  void owner.owner
+                    .watchScheduleChanges?.(identity, () =>
+                      notifyScheduleChange(
+                        view.receipt.binding,
+                        identity.employeeInstanceId,
+                      ),
+                    )
+                    .catch(() => {
+                      if (!revoked.aborted)
+                        console.error(
+                          '[d-entry] native schedule notification unavailable',
+                        );
+                    });
+                const result = await runSchedule(
+                  endpoint,
+                  args,
+                  async (active) => {
+                    await current(who, active);
+                  },
+                  active,
+                );
+                if (
+                  result.ok &&
+                  (endpoint === 'schedule/update' ||
+                    endpoint === 'schedule/delete')
+                )
+                  notifyScheduleChange(
+                    view.receipt.binding,
+                    identity.employeeInstanceId,
+                  );
+                return result;
+              });
+            },
+          }),
           acquirePrincipal(who, issue, caller) {
             if (!sameDEntryIdentity(issue.identity, identity)) deny();
             return principalChildren.acquire({

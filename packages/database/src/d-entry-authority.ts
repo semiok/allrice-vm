@@ -249,6 +249,7 @@ export async function subscribeDEntryEmployeeArchive(
   scope: Pick<DEntryIdentity, 'organizationId' | 'personId'>,
   changed: (employeeInstanceId: string | null) => Promise<void>,
   signal: AbortSignal,
+  rosterChanged?: () => void,
 ) {
   const pending = new Set<Promise<void>>();
   let unsubscribe: (() => void) | undefined;
@@ -273,7 +274,10 @@ export async function subscribeDEntryEmployeeArchive(
       if (!stopped())
         tracked(async () => {
           await attach();
-          if (!stopped()) await changed(null); // Reconcile commits missed on the old feed.
+          if (!stopped()) {
+            rosterChanged?.();
+            await changed(null); // Reconcile commits missed on the old feed.
+          }
         });
     }, 2000);
     retry.unref();
@@ -282,8 +286,16 @@ export async function subscribeDEntryEmployeeArchive(
     const stop = await defaultFeed().subscribe(
       {
         changed(change) {
+          if (stopped()) return;
           if (
-            !stopped() &&
+            affectsRoster(change, scope) ||
+            (change.table === 'allrice_chat_sessions' &&
+              change.organizationId === scope.organizationId &&
+              change.personId === scope.personId)
+          ) {
+            rosterChanged?.();
+          }
+          if (
             change.table === 'allrice_employee_instances' &&
             change.organizationId === scope.organizationId &&
             change.personId === scope.personId &&
@@ -356,7 +368,10 @@ function affects(
   return true;
 }
 
-function affectsRoster(change: Change, identity: DEntryIdentity) {
+function affectsRoster(
+  change: Change,
+  identity: Pick<DEntryIdentity, 'organizationId' | 'personId'>,
+) {
   const { table, id, organizationId, personId } = change;
   switch (table) {
     case 'allrice_settings': // The trigger publishes only d_entry_rollout_policy.

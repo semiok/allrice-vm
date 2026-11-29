@@ -554,6 +554,21 @@ it.skipIf(!cli).each([
       throw Error('The native Session list did not include the reminder');
     expect(expected).toMatchObject({ id: task.id, title, prompt });
     const selector = { sessionId, id: task.id };
+    let scheduleNotifications = 0;
+    await owner.watchScheduleChanges({ ...identity, threadId: null }, () => {
+      scheduleNotifications++;
+    });
+    const assertCurrent = async (active: AbortSignal) => {
+      active.throwIfAborted();
+    };
+    expect(
+      await owner.runSchedule(
+        'schedule/history',
+        { request: { ...selector, limit: 10 } },
+        assertCurrent,
+        signal,
+      ),
+    ).toMatchObject({ ok: true, value: { id: task.id, records: [] } });
     expect(
       await invoke('schedule/history', { request: { ...selector, limit: 10 } }),
     ).toMatchObject({ id: task.id, records: [] });
@@ -621,21 +636,29 @@ it.skipIf(!cli).each([
       await page.close();
       return;
     }
+    const beforeUpdate = scheduleNotifications;
     const at = new Date(Date.now() + 1_200_000).toISOString();
     expect(
-      await invoke('schedule/update', {
-        request: {
-          ...selector,
-          expected,
-          change: { kind: 'at', at },
+      await owner.runSchedule(
+        'schedule/update',
+        {
+          request: {
+            ...selector,
+            expected,
+            change: { kind: 'at', at },
+          },
         },
-      }),
+        assertCurrent,
+        signal,
+      ),
     ).toMatchObject({
-      id: task.id,
-      updated: true,
-      record: { scheduledAt: at },
+      ok: true,
+      value: { id: task.id, updated: true, record: { scheduledAt: at } },
     });
     await nextChange();
+    await expect
+      .poll(() => scheduleNotifications)
+      .toBeGreaterThan(beforeUpdate);
     const updated = await hostCatalog();
     expect(updated).toMatchObject([{ ...selector, scheduledAt: at }]);
     expect(await catalog()).toEqual(updated);
@@ -648,9 +671,16 @@ it.skipIf(!cli).each([
       }),
     ).toEqual({ id: task.id, deleted: false, code: 'schedule_not_found' });
     expect(await hostCatalog()).toEqual(updated);
-    expect(await invoke('schedule/delete', { request: selector })).toEqual({
-      id: task.id,
-      deleted: true,
+    expect(
+      await owner.runSchedule(
+        'schedule/delete',
+        { request: selector },
+        assertCurrent,
+        signal,
+      ),
+    ).toEqual({
+      ok: true,
+      value: { id: task.id, deleted: true },
     });
     await nextChange();
     expect(await catalog()).toEqual([]);

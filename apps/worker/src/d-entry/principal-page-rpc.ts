@@ -31,6 +31,7 @@ import { createDEntryHttpReplies } from './http-replies.js';
 import { authorizeDEntryNativeInvocation } from './native-invocation.js';
 import { pageRemoteFailure } from './principal-profile-mux.js';
 import type { createDEntryPageRequests } from './principal-requests.js';
+import { scheduleEndpoints } from './schedules.js';
 
 const reply = (rpcId: string, result: object) => ({
   type: 'server-response',
@@ -189,8 +190,21 @@ export function createDEntryPageRpc(
                 await page.assertCurrent(active);
                 let native: Response;
                 let created: string | undefined;
+                let authorizeSchedule:
+                  ((signal: AbortSignal) => Promise<void>) | undefined;
                 try {
-                  if (attachment) {
+                  const schedule = scheduleEndpoints.find(
+                    (name) => name === endpoint,
+                  );
+                  if (schedule && page.schedule && page.root) {
+                    const { result, directory, authorize } =
+                      await page.schedule(schedule, args, active);
+                    authorizeSchedule = authorize;
+                    native = Response.json({
+                      ...reply(rpcId, result),
+                      ...(directory && { scheduleDirectory: directory }),
+                    });
+                  } else if (attachment) {
                     const result = await page.scope.invoke(
                       {
                         scopeId: input.scopeId,
@@ -284,6 +298,7 @@ export function createDEntryPageRpc(
                       .end(bytes),
                   async () => {
                     await page.assertCurrent(active);
+                    await authorizeSchedule?.(active);
                     if (!attachment) return;
                     const next = await authorizeAttachment();
                     if (
@@ -299,7 +314,9 @@ export function createDEntryPageRpc(
               if (
                 endpoint === 'session/create' ||
                 endpoint === 'session/fork' ||
-                endpoint === 'session/rename'
+                endpoint === 'session/rename' ||
+                endpoint === 'schedule/update' ||
+                endpoint === 'schedule/delete'
               )
                 await page.runThreadWrite(invoke);
               else await invoke();

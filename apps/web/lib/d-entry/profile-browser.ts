@@ -11,6 +11,7 @@ import {
   decodeDEntryRegisteredThread,
 } from '@allrice/contracts';
 import { z } from 'zod';
+import { publishScheduleDirectory } from './schedule-directory';
 import type { EarlyProfileBundles } from './initial-document';
 import {
   findPublicProfileBundle,
@@ -258,6 +259,7 @@ export function nativeProfileDocument(
     ReturnType<typeof DEntryProfileBootstrapSchema.parse> | undefined;
   let closing: Promise<void> | undefined;
   let peer: NativePageSocket | undefined;
+  let scheduleRead = 0;
   const receive = (event: MessageEvent) => {
     const data = readPageMessage(event, parent, scopeId);
     if (!data) return;
@@ -427,7 +429,10 @@ export function nativeProfileDocument(
     transport: {
       fetch(input: string | URL, init: RequestInit) {
         const isThreadWrite =
-          input === 'api/session/create' || input === 'api/session/fork';
+          input === 'api/session/create' ||
+          input === 'api/session/fork' ||
+          input === 'api/schedule/update' ||
+          input === 'api/schedule/delete';
         if (isThreadWrite && switching)
           return Promise.reject(
             new DOMException(
@@ -457,6 +462,10 @@ export function nativeProfileDocument(
             const request = sender.parse(JSON.parse(init.body));
             if (endpoint.data !== request.method)
               return new Response(null, { status: 403 });
+            const catalogRead =
+              request.method === 'schedule/catalog'
+                ? ++scheduleRead
+                : undefined;
             return fetch('/api/v1/d-entry/native-rpc?carrier=page', {
               method: 'POST',
               credentials: 'same-origin',
@@ -473,6 +482,26 @@ export function nativeProfileDocument(
             }).then(async (reply) => {
               const bytes = await reply.arrayBuffer();
               signal.throwIfAborted();
+              if (catalogRead !== undefined) {
+                try {
+                  const decoded = JSON.parse(new TextDecoder().decode(bytes));
+                  const { scheduleDirectory, ...native } = decoded;
+                  if (catalogRead === scheduleRead)
+                    publishScheduleDirectory(
+                      reply.ok &&
+                        decoded.type === 'server-response' &&
+                        decoded.rpcId === request.rpcId &&
+                        decoded.result?.ok === true
+                        ? scheduleDirectory
+                        : null,
+                    );
+                  if (scheduleDirectory)
+                    return Response.json(native, { status: reply.status });
+                } catch {
+                  if (catalogRead === scheduleRead)
+                    publishScheduleDirectory(null);
+                }
+              }
               if (
                 request.method === 'session/create' ||
                 request.method === 'session/fork'

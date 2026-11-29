@@ -32,6 +32,7 @@ import {
 } from '@allrice/contracts';
 import { createPersonVmDshCommandMemoryPatch } from '@allrice/vm-memory/guest-plan';
 import { readNativeScheduleObservations } from '../native-schedule-observation.js';
+import { notifyScheduleChange } from '../d-entry/schedule-changes.js';
 import {
   nativeWebLaunchOnGuest,
   prepareNativeWebLaunch,
@@ -401,6 +402,11 @@ export function createAssignedNativeWebStartup(input: {
         });
       },
       signal,
+      () => {
+        // The hint can change both roster visibility and linked thread access.
+        if (group.ready && !signal.aborted)
+          notifyScheduleChange(group.binding, '');
+      },
     );
   }
   async function prepareEmployee(

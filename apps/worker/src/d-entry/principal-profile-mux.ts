@@ -37,6 +37,7 @@ import { DataAccessError, EmployeeInstanceError } from '@allrice/database';
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
 import { dEntryBearer, dEntryHttpProblem } from './http.js';
 import { controlTitleTargets, snapshotTitleTarget } from './native-title.js';
+import { subscribeScheduleChanges } from './schedule-changes.js';
 import {
   DEntryNativeRootRejected,
   DEntryNativeUnavailable,
@@ -834,6 +835,46 @@ function pageStreams(
     let verifyRegistration: (() => Promise<void>) | undefined;
     const followedId = exactRoot ? followedSessionId(frame) : undefined;
     let openingSent = false;
+    let scheduleNotification: Promise<void> | undefined;
+    let scheduleReady = false;
+    let anotherScheduleChange = false;
+    function forwardScheduleChange() {
+      if (
+        !scheduleReady ||
+        scheduleNotification ||
+        !anotherScheduleChange ||
+        settled ||
+        child.aborted
+      )
+        return;
+      scheduleNotification = (async () => {
+        do {
+          anotherScheduleChange = false;
+          await page.assertCurrent(child);
+          child.throwIfAborted();
+          await send({
+            type: 'item',
+            streamId: id,
+            value: { type: 'emit', event: 'schedule/changed', args: [] },
+          });
+        } while (anotherScheduleChange && !settled && !child.aborted);
+      })()
+        .catch((error: unknown) => {
+          if (!child.aborted) stop.abort(error);
+        })
+        .finally(() => {
+          scheduleNotification = undefined;
+          forwardScheduleChange();
+        });
+    }
+    const unsubscribeSchedule =
+      frame.endpoint === '$events'
+        ? subscribeScheduleChanges(page.vmBinding, (employeeId) => {
+            if (employeeId === page.identity.employeeInstanceId) return;
+            anotherScheduleChange = true;
+            forwardScheduleChange();
+          })
+        : undefined;
     let buffered = 0;
     let input = Promise.resolve();
     let inputError = Promise.resolve();
@@ -916,6 +957,10 @@ function pageStreams(
           child.throwIfAborted();
           openingSent = true;
           await send({ type: 'item', streamId: id, value: item.value });
+          if (unsubscribeSchedule && !scheduleReady) {
+            scheduleReady = true;
+            forwardScheduleChange();
+          }
           if (frame.endpoint === 'session/control') {
             for (const nativeId of controlTitleTargets(item.value))
               requestNativeTitle(nativeId);
@@ -956,7 +1001,13 @@ function pageStreams(
       .finally(async () => {
         settled = true;
         controller.abort();
-        await Promise.allSettled([input, inputError, follow?.close()]);
+        unsubscribeSchedule?.();
+        await Promise.allSettled([
+          input,
+          inputError,
+          follow?.close(),
+          scheduleNotification,
+        ]);
         streams.delete(id);
       });
     streams.set(id, {

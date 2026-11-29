@@ -42,6 +42,7 @@ import {
   type EmployeePanelsSnapshot,
 } from './employee-panels';
 import { bindEmployeeSettings } from './employee-settings-port';
+import { bindEmployeeAutomations } from './employee-automations';
 
 import {
   rememberNativeTitle,
@@ -271,6 +272,7 @@ export function installEmployeeProductOwner(ctx: Context) {
     target?: string,
     reopen = false,
     resumeEmployee = false,
+    workspaceId = selection.workspaceId,
   ) {
     signal!.throwIfAborted();
     beginNativeNavigation?.();
@@ -281,7 +283,7 @@ export function installEmployeeProductOwner(ctx: Context) {
         ...(reopen && { reopen }),
         ...(resumeEmployee && { resumeEmployee }),
         selection: {
-          workspaceId: selection.workspaceId,
+          workspaceId,
           employeeInstanceId,
           threadId: target,
         },
@@ -630,6 +632,35 @@ export function installEmployeeProductOwner(ctx: Context) {
       throw Error('Employee catalog changed');
     return workspace;
   });
+  ctx.inject(['layout'], (native) =>
+    bindEmployeeAutomations(native, {
+      create(employee) {
+        if (signal.aborted || switchingScope) return;
+        native.layout.selectPanel(null);
+        if (
+          employee.id === selection.employeeInstanceId &&
+          startNativeSession?.(() => {
+            const current = sidebar.getSnapshot();
+            if (!signal.aborted && current)
+              sidebar.update({ ...current, error: '暂时无法新建会话。' });
+          })
+        )
+          return;
+        navigate(employee.id, undefined, false, false, employee.workspaceId);
+      },
+      open(employee, target) {
+        if (signal.aborted || switchingScope) return;
+        native.layout.selectPanel(null);
+        if (
+          employee.id === selection.employeeInstanceId &&
+          target === activeThreadId
+        ) {
+          return;
+        }
+        navigate(employee.id, target, false, false, employee.workspaceId);
+      },
+    }),
+  );
 
   function registerThread(event: Event) {
     if (signal!.aborted) return;

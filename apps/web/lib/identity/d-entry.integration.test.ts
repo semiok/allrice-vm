@@ -1041,6 +1041,15 @@ suite(
             created.nativeSessionId,
           ),
         ).toEqual(firstRoot);
+        expect(
+          await getDEntryPageNativeRoot(
+            f.context,
+            identity,
+            binding.vmId,
+            created.nativeSessionId,
+            { includeTitle: true },
+          ),
+        ).toEqual({ ...firstRoot, sessionTitle: directoryRow.title });
 
         const forked = {
           ...created,
@@ -4376,6 +4385,8 @@ suite(
                   readNativeActivity: unexpectedOwnerOperation,
                   readScheduleCatalog: unexpectedOwnerOperation,
                   readScheduleDelivery: unexpectedOwnerOperation,
+                  watchScheduleChanges: unexpectedOwnerOperation,
+                  runSchedule: unexpectedOwnerOperation,
                   retireAfterJobExit: unexpectedOwnerOperation,
                   retireAfterNativeStop: unexpectedOwnerOperation,
                   close: unexpectedOwnerOperation,

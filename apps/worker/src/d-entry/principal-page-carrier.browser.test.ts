@@ -39,6 +39,7 @@ import { publicProfileBundles } from '../../../web/lib/d-entry/public-profile-bu
 import { headlessPresentedHost } from '../../../web/lib/d-entry/presented-host.js';
 import { publicProfileModules } from '../../../web/lib/d-entry/public-profile-warmup.js';
 import { recordRefreshWaterfall } from './refresh-waterfall.fixture.js';
+import { notifyScheduleChange } from './schedule-changes.js';
 import {
   fixture,
   buildProfileFixture,
@@ -185,6 +186,8 @@ it
     'sidebar-create-after-switch',
     'native-title',
     'native-title-reopen',
+    'native-automations',
+    'native-automations-single',
     'wallet-storage',
     'wallet-write',
     'wallet-messages',
@@ -205,7 +208,10 @@ it
     const coldAssets = scenario === 'cold-assets';
     const bench = coldAssets && process.env.ALLRICE_RUN_ASSET_BENCH;
     const stall = scenario === 'stall';
-    const switching = scenario === 'switch' || scenario === 'baseline';
+    const automation = scenario.startsWith('native-automations');
+    const oneEmployee = scenario === 'native-automations-single';
+    const switching =
+      scenario === 'switch' || scenario === 'baseline' || automation;
     const outerCreate = scenario === 'outer-create';
     const sidebarCreate = scenario === 'sidebar-create-after-switch';
     const nativeCreate =
@@ -397,12 +403,14 @@ it
       ]);
     let otherThread = randomUUID();
     let outerCreated = false;
+    let automationCreatedThread: string | undefined;
+    let automationMissingLink = false;
     const revokeOther =
       switching || createAfterSwitch
         ? f.registerThread(otherThread)
         : undefined;
     const cross =
-      scenario === 'switch' || crossRetain
+      scenario === 'switch' || crossRetain || (automation && !oneEmployee)
         ? await f.registerOtherEmployee()
         : undefined;
     const employees = cross ? [cross] : [];
@@ -411,6 +419,127 @@ it
         await f.registerOtherEmployee(),
         await f.registerOtherEmployee(),
       );
+    const employeeNames = new Map(
+      [
+        f.selection.employeeInstanceId,
+        ...employees.map(({ identity }) => identity.employeeInstanceId),
+      ].map((id, index) => [id, index === 0 ? '小夯哥' : '大航哥']),
+    );
+    const scheduleWrites: {
+      employeeId: string;
+      endpoint: string;
+      request: unknown;
+    }[] = [];
+    if (automation) {
+      const taskId = randomUUID();
+      let tasks = new Map(
+        [...employeeNames].map(([employeeId]) => [
+          employeeId,
+          {
+            id: taskId,
+            sessionId:
+              employeeId === f.selection.employeeInstanceId
+                ? 'root-' + otherThread
+                : 'root',
+            kind: 'every' as const,
+            title: '喝水提醒',
+            prompt: '合成记录',
+            everySeconds: 300,
+            scheduledAt: '2028-01-01T00:00:00.000Z',
+            status: 'active' as const,
+          },
+        ]),
+      );
+      f.findRoot.mockImplementation(
+        async (context, identity, _vm, nativeId) => {
+          if (automationMissingLink && nativeId === 'root-' + otherThread)
+            return undefined;
+          const employee = employees.find(
+            (item) =>
+              item.identity.employeeInstanceId === identity.employeeInstanceId,
+          );
+          const thread =
+            employee && nativeId === 'root'
+              ? employee.identity.threadId
+              : nativeId === 'root-' + otherThread
+                ? otherThread
+                : nativeId === 'root'
+                  ? f.selection.threadId
+                  : undefined;
+          if (!thread) return undefined;
+          const root = await f.selectedRoot(context, {
+            workspaceId: identity.workspaceId,
+            employeeInstanceId: identity.employeeInstanceId,
+            threadId: thread,
+          });
+          return (
+            root && {
+              ...root,
+              sessionTitle: employee ? '另一个员工的对话' : '第二条已存在对话',
+            }
+          );
+        },
+      );
+      f.setFixtureSchedules(
+        async () =>
+          [...employeeNames].map(([id, name]) => ({
+            id,
+            name,
+            workspaceId: f.identity.workspaceId,
+          })),
+        async (employeeId, endpoint, args, signal) => {
+          signal.throwIfAborted();
+          const task = tasks.get(employeeId);
+          if (endpoint === 'schedule/catalog')
+            return { ok: true, value: task ? [task] : [] };
+          const request = args.request as {
+            id: string;
+            sessionId: string;
+            title?: string;
+          };
+          expect(request).toMatchObject({
+            id: task?.id,
+            sessionId: task?.sessionId,
+          });
+          scheduleWrites.push({ employeeId, endpoint, request });
+          if (endpoint === 'schedule/history')
+            return {
+              ok: true,
+              value: {
+                id: request.id,
+                records: [],
+                earlierRecordsUnavailable: false,
+                earlierRecordsPruned: false,
+                retention: { days: 7, records: 100 },
+              },
+            };
+          if (endpoint === 'schedule/delete') {
+            tasks.delete(employeeId);
+            return { ok: true, value: { id: request.id, deleted: true } };
+          }
+          const record = {
+            id: task!.id,
+            kind: task!.kind,
+            title: request.title,
+            prompt: task!.prompt,
+            everySeconds: task!.everySeconds,
+            scheduledAt: task!.scheduledAt,
+          };
+          tasks = new Map(tasks).set(employeeId, {
+            ...task!,
+            title: request.title!,
+          });
+          return {
+            ok: true,
+            value: {
+              id: record.id,
+              updated: true,
+              record,
+            },
+          };
+        },
+      );
+    }
     const fromComposition = createRequire(
       new URL(
         '../../../../packages/dsh-web-composition/package.json',
@@ -697,14 +826,20 @@ it
     let holdCreatedResponse = false;
     let switchProofRequests = 0;
     let loseNextSwitchProofReply = false;
-    if (nativeCreate) {
+    if (nativeCreate || automation) {
       const registerFixture = f.registerRoot.getMockImplementation()!;
       const nativeRoots = new Map<
         string,
         Awaited<ReturnType<typeof registerFixture>>
       >();
-      f.findRoot.mockImplementation(async (_request, _identity, _vm, id) =>
-        nativeRoots.get(id),
+      const findAutomationLink =
+        automation && f.findRoot.getMockImplementation();
+      f.findRoot.mockImplementation(
+        async (request, identity, vm, id) =>
+          nativeRoots.get(identity.employeeInstanceId + '/' + id) ||
+          (findAutomationLink
+            ? findAutomationLink(request, identity, vm, id)
+            : undefined),
       );
       f.registerRoot.mockImplementation(
         async (context, identity, receipt, active) => {
@@ -728,8 +863,9 @@ it
             thread: { ...registeredFixture.thread, id: threadId },
           };
           registered = true;
+          if (automation) automationCreatedThread = threadId;
           f.rememberRoot(root);
-          nativeRoots.set(nativeId, root);
+          nativeRoots.set(identity.employeeInstanceId + '/' + nativeId, root);
           nativeIdsByThread.set(threadId, nativeId);
           const created = f.host.catalog.items.find(
             ({ sessionId }) => sessionId === nativeId,
@@ -1240,13 +1376,19 @@ it
               Response.json({ state: ready ? 'ready' : 'starting' }),
             );
           }
-          if (outerCreate && url.pathname === '/api/v1/sessions') {
+          if (
+            (outerCreate || automation) &&
+            url.pathname === '/api/v1/sessions'
+          ) {
             const chunks: Buffer[] = [];
             for await (const chunk of request) chunks.push(chunk);
             const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-            otherThread = body.operationId;
-            f.registerThread(otherThread);
-            const nativeId = 'root-' + otherThread;
+            const targetThread = body.operationId;
+            if (automation) automationCreatedThread = targetThread;
+            else otherThread = targetThread;
+            f.registerThread(targetThread);
+            const nativeId = 'root-' + targetThread;
+            if (automation) nativeIdsByThread.set(targetThread, nativeId);
             const row = f.host.catalog.items.find(
               (item) => item.sessionId === nativeId,
             );
@@ -1254,13 +1396,13 @@ it
             nativeWorkspace.sessionIds.push(nativeId);
             outerCreated = true;
             return await copy(
-              Response.json({ ...f.selection, threadId: otherThread }),
+              Response.json({ ...f.selection, threadId: targetThread }),
             );
           }
           if (url.pathname === '/chatflow/4.0') {
             return response
               .writeHead(200, {
-                'content-type': 'text/html',
+                'content-type': 'text/html; charset=utf-8',
                 'cache-control': 'private, no-store',
               })
               .end(
@@ -1601,7 +1743,9 @@ it
             id,
             employeeId: id,
             isDefault: id === f.selection.employeeInstanceId,
-            currentVersion: version,
+            currentVersion: automation
+              ? { ...version, manifest: { name: employeeNames.get(id)! } }
+              : version,
             versions: [version],
           })),
           sessions: (switching ||
@@ -1612,6 +1756,7 @@ it
                 f.selection.threadId,
                 ...(crossRetain ? [] : [otherThread]),
                 ...employees.map(({ identity }) => identity.threadId!),
+                ...(automationCreatedThread ? [automationCreatedThread] : []),
               ]
             : [selection.threadId]
           ).map((id) => ({
@@ -1673,7 +1818,7 @@ it
         const encoded = refreshBenchmark ? gzipSync(html) : undefined;
         response
           .writeHead(200, {
-            'content-type': 'text/html',
+            'content-type': 'text/html; charset=utf-8',
             'cache-control': 'private, no-store',
             'referrer-policy': 'no-referrer',
             ...(encoded && {
@@ -1699,6 +1844,7 @@ it
     closes.push(() => browser.close());
     const context = await browser.newContext({
       viewport: { width: 1440, height: 1000 },
+      ...(automation && { locale: 'zh-CN' }),
     });
     await context.addCookies([
       { name: 'allrice_session', value: sessionToken, url: f.origin },
@@ -2586,6 +2732,209 @@ it
           )
           .toBe(JSON.stringify(['wallet-visible-preference']));
       }
+      await context.close();
+      return;
+    }
+    if (automation) {
+      const currentWorkbench = () =>
+        page.locator('iframe:visible').contentFrame();
+      const openManager = async () => {
+        await currentWorkbench()
+          .locator('#chat-sidebar')
+          .getByRole('button', { name: '自动化任务', exact: true })
+          .click();
+        await currentWorkbench().getByTestId('task-manager-page').waitFor();
+      };
+      const taskRow = (name: string) =>
+        currentWorkbench()
+          .getByRole('button', { name: '喝水提醒', exact: true })
+          .filter({ hasText: name });
+      await editor.waitFor();
+      await openManager();
+      await taskRow('小夯哥').waitFor();
+      if (cross) {
+        await taskRow('大航哥').waitFor();
+        if (process.env.ALLRICE_RUN_AUTOMATION_SHOTS === '1') {
+          const output = await mkdtemp(
+            join(tmpdir(), 'allrice-automation-shots-'),
+          );
+          console.log('AUTOMATION_SHOTS', output);
+          for (const width of [1440, 390]) {
+            await page.setViewportSize({
+              width,
+              height: width === 390 ? 844 : 900,
+            });
+            for (const theme of ['light', 'dark'] as const) {
+              await page.emulateMedia({ colorScheme: theme });
+              await expect
+                .poll(
+                  async () =>
+                    (await currentWorkbench()
+                      .locator('body')
+                      .getAttribute('data-ds-dark-theme')) !== null,
+                )
+                .toBe(theme === 'dark');
+              await page.screenshot({
+                path: join(output, `automation-${width}-${theme}.png`),
+                animations: 'disabled',
+              });
+              await currentWorkbench()
+                .getByTestId('task-manager-page')
+                .getByRole('button', { name: /新建/ })
+                .first()
+                .click();
+              const picker = currentWorkbench().getByRole('dialog', {
+                name: '选择员工',
+              });
+              await picker
+                .getByRole('button', { name: '大航哥', exact: true })
+                .waitFor();
+              await page.screenshot({
+                path: join(output, `picker-${width}-${theme}.png`),
+                animations: 'disabled',
+              });
+              await picker
+                .getByRole('button', { name: '关闭', exact: true })
+                .click();
+            }
+          }
+          await page.emulateMedia({ colorScheme: 'light' });
+          await page.setViewportSize({ width: 1440, height: 1000 });
+        }
+        await taskRow('大航哥').click();
+        const title = currentWorkbench().getByRole('textbox', {
+          name: '自动化任务名称',
+        });
+        expect(await title.inputValue()).toBe('喝水提醒');
+        await title.fill('饭后喝水提醒');
+        await currentWorkbench()
+          .getByRole('button', { name: '保存修改' })
+          .click();
+        await expect
+          .poll(() =>
+            scheduleWrites.find(
+              ({ endpoint }) => endpoint === 'schedule/update',
+            ),
+          )
+          .toMatchObject({
+            employeeId: cross.identity.employeeInstanceId,
+            request: { title: '饭后喝水提醒', expected: { title: '喝水提醒' } },
+          });
+        await currentWorkbench()
+          .getByRole('tab', { name: '任务运行记录' })
+          .click();
+        await currentWorkbench().getByText('暂无任务运行记录').waitFor();
+        expect(scheduleWrites.at(-1)?.employeeId).toBe(
+          cross.identity.employeeInstanceId,
+        );
+        await currentWorkbench().getByRole('tab', { name: '规则' }).click();
+        await title.fill('喝水提醒');
+        await currentWorkbench()
+          .getByRole('button', { name: '保存修改' })
+          .click();
+        await taskRow('大航哥').waitFor();
+      }
+      await taskRow('小夯哥').click();
+      const linked = () =>
+        currentWorkbench().getByRole('button', {
+          name: /关联会话.*打开原会话|linked session.*open original session/i,
+        });
+      try {
+        await linked().click({ timeout: 5_000 });
+      } catch (cause) {
+        throw Error(
+          JSON.stringify({
+            buttons: await currentWorkbench()
+              .getByTestId('task-manager-page')
+              .locator('button[aria-label]')
+              .evaluateAll((rows) =>
+                rows.map((row) => row.getAttribute('aria-label')),
+              ),
+            errors,
+          }),
+          { cause },
+        );
+      }
+      await page.waitForURL(
+        (url) => url.searchParams.get('threadId') === otherThread,
+      );
+      await currentWorkbench()
+        .locator('#app')
+        .getByRole('textbox')
+        .first()
+        .waitFor();
+      await openManager();
+      if (cross) {
+        await taskRow('大航哥').click();
+        await linked().click();
+        await page.waitForURL(
+          (url) => url.searchParams.get('threadId') === cross.identity.threadId,
+        );
+        await expect
+          .poll(() =>
+            currentWorkbench()
+              .locator(`[data-row-key="session:${cross.identity.threadId}"]`)
+              .getAttribute('aria-selected'),
+          )
+          .toBe('true');
+        await openManager();
+        await taskRow('小夯哥').waitFor();
+        await taskRow('大航哥').waitFor();
+        automationMissingLink = true;
+        await taskRow('小夯哥').click();
+        notifyScheduleChange(f.binding, f.selection.employeeInstanceId);
+        await expect.poll(() => linked().isDisabled()).toBe(true);
+        await currentWorkbench()
+          .getByRole('button', { name: '自动化任务操作' })
+          .click();
+        await currentWorkbench()
+          .getByRole('menuitem', { name: '删除任务' })
+          .click();
+        await currentWorkbench()
+          .getByRole('button', { name: '确认删除' })
+          .click();
+        await taskRow('小夯哥').waitFor({ state: 'detached' });
+        expect(scheduleWrites.at(-1)).toMatchObject({
+          employeeId: f.selection.employeeInstanceId,
+          endpoint: 'schedule/delete',
+        });
+      }
+      expect(errors.join('\n')).not.toContain('ENTRY_ACTION_UNAVAILABLE');
+      if (!cross) expect(scheduleWrites).toEqual([]);
+      const newTask = currentWorkbench()
+        .getByTestId('task-manager-page')
+        .getByRole('button', { name: /新建/ })
+        .first();
+      await newTask.click();
+      const picker = currentWorkbench().getByRole('dialog', {
+        name: '选择员工',
+      });
+      if (cross) {
+        await picker
+          .getByRole('button', { name: '小夯哥', exact: true })
+          .click();
+        await page.waitForURL(
+          (url) =>
+            url.searchParams.get('employeeInstanceId') ===
+            f.selection.employeeInstanceId,
+        );
+      } else {
+        expect(await picker.count()).toBe(0);
+      }
+      await page.waitForURL((url) => {
+        const thread = url.searchParams.get('threadId');
+        return (
+          !!thread &&
+          thread !== f.selection.threadId &&
+          thread !== otherThread &&
+          thread !== cross?.identity.threadId
+        );
+      });
+      await currentWorkbench()
+        .locator(
+          '[role="textbox"][data-composer-input][contenteditable="true"]',
+        )
+        .waitFor();
       await context.close();
       return;
     }
