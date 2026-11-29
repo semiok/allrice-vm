@@ -274,7 +274,11 @@ async function runOwner(
             .catch(fail);
         },
         borrowable,
-        reconnect,
+        reconnect && {
+          ...reconnect,
+          priorScopeIsActive: () =>
+            !!reconnect && ownerScopes.has(reconnect.scopeId),
+        },
       ),
     };
     return generation;
@@ -503,10 +507,6 @@ async function runOwner(
             reconnect.identity.threadId !== input.selection.threadId
           )
             throw denied();
-          // This is a wait condition only. A caller cannot revoke or acquire
-          // any other scope by naming it; the new page must pass its own auth.
-          if (ownerScopes.has(reconnect.scopeId))
-            throw new DEntryNativeUnavailable();
         }
         const sharedPage = args.reuseEmployee
           ? new Promise<DEntryPageHandle>((resolve, reject) => {

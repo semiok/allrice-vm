@@ -304,8 +304,15 @@ export function openNativePageCarrier(
         joined.resolve();
         return;
       }
-      const error = failure ?? Error('Native page close is unconfirmed');
-      fail(error, ![1008, 4401, 4403].includes(event.code));
+      const denial =
+        event.code === 4401
+          ? new EmployeeEntryError(401)
+          : [1008, 4403].includes(event.code)
+            ? new EmployeeEntryError(403)
+            : undefined;
+      const error =
+        failure ?? denial ?? Error('Native page close is unconfirmed');
+      fail(error, !denial);
       joined.reject(error);
     },
     { once: true },

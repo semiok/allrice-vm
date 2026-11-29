@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { EmployeeEntryError } from './entry-client';
+import { pendingPageResult } from './page-carrier';
 import { startPageReconnect } from './page-reconnect';
 
 const documentState = Object.assign(new EventTarget(), { hidden: false });
@@ -28,7 +29,7 @@ afterEach(() => {
 
 it('waits in a hidden tab and attempts immediately on visibility or online without overlapping', async () => {
   documentState.hidden = true;
-  const hold = Promise.withResolvers<void>();
+  const hold = pendingPageResult<void>();
   const attempt = vi.fn(() => hold.promise);
   const done = vi.fn();
   startPageReconnect(lifecycle.signal, attempt, done);

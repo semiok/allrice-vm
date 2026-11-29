@@ -58,6 +58,7 @@ export function startPageReconnect(
   let count = 0;
   let running = false;
   let stopped = false;
+  let retryable = false;
   const available = () => !document.hidden && navigator.onLine;
   const clear = () => window.clearTimeout(timer);
   function schedule() {
@@ -67,6 +68,7 @@ export function startPageReconnect(
   }
   function settle(outcome: Parameters<typeof done>[0]) {
     stopped = true;
+    retryable = outcome === 'failed';
     clear();
     done(outcome);
   }
@@ -103,8 +105,9 @@ export function startPageReconnect(
   signal.addEventListener('abort', clear, { once: true });
   schedule();
   return () => {
-    if (!stopped || signal.aborted) return;
+    if (!retryable || signal.aborted) return;
     stopped = false;
+    retryable = false;
     count = 0;
     schedule();
   };

@@ -349,6 +349,7 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
       sessionId: string;
       identity: DEntryIdentity;
       bindingRef: string;
+      priorScopeIsActive(): boolean;
     },
   ) {
     if (!borrowable && (previous || input.selection.threadId)) throw denied();
@@ -424,8 +425,12 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
         ),
       );
       if (!current.owner.controlReady()) throw new DEntryNativeUnavailable();
-      if (reconnect && current.view.bindingRef !== reconnect.bindingRef)
-        throw denied();
+      if (reconnect) {
+        if (current.view.bindingRef !== reconnect.bindingRef) throw denied();
+        // The client may name an old scope only as a waiting condition,
+        // after its own session, selection and VM binding are verified.
+        if (reconnect.priorScopeIsActive()) throw new DEntryNativeUnavailable();
+      }
       if (
         previous &&
         (previous.signal.aborted ||
