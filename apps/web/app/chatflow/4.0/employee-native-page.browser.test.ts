@@ -1304,13 +1304,22 @@ suite('4.0 browser cold entry', () => {
         await firstStart
           .getByText('给员工起个名字，建好后就能打开工作台。', { exact: true })
           .waitFor();
-        await firstStart
-          .getByRole('button', { name: '创建员工', exact: true })
-          .click();
+        const create = firstStart.getByRole('button', {
+          name: '创建员工',
+          exact: true,
+        });
+        await create.click();
         const dialog = firstStart.getByRole('dialog', {
           name: '创建 AI 员工',
           exact: true,
         });
+        await dialog.locator('[data-employee-name]').waitFor();
+        await firstStart.keyboard.press('Escape');
+        await dialog.waitFor({ state: 'detached' });
+        expect(
+          await create.evaluate((button) => button === document.activeElement),
+        ).toBe(true);
+        await create.click();
         await dialog
           .getByPlaceholder('例如：文案专家、财务专员', { exact: true })
           .fill('文案专家');

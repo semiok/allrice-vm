@@ -546,6 +546,9 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         .locator('#chat-sidebar')
         .getByText(createdName, { exact: true })
         .waitFor();
+      await next.fill('验收新员工的输入框');
+      expect(await next.textContent()).toBe('验收新员工的输入框');
+      await next.fill('');
       expect(createPosts).toBe(1);
       expect(sessionPosts).toBe(1);
       await capture('native-brand-hero-ready', true);

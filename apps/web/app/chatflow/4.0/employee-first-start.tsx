@@ -1,6 +1,6 @@
 'use client';
 
-import { useMemo, useState } from 'react';
+import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Button,
   IconArchiveOutlineRegular,
@@ -26,6 +26,13 @@ export function EmployeeFirstStart({
   const [open, setOpen] = useState(false);
   const [starting, setStarting] = useState(false);
   const [showArchive, setShowArchive] = useState(false);
+  const createButton = useRef<HTMLButtonElement>(null);
+  const restoreCreateFocus = useRef(false);
+  useLayoutEffect(() => {
+    if (open || starting || !restoreCreateFocus.current) return;
+    restoreCreateFocus.current = false;
+    createButton.current?.focus({ preventScroll: true });
+  }, [open, starting]);
   const workspace = useMemo<Workspace>(
     () => ({
       organizationId,
@@ -59,7 +66,11 @@ export function EmployeeFirstStart({
           <h1>新建你的第一个员工</h1>
           <p>给员工起个名字，建好后就能打开工作台。</p>
           <div className={archiveStyles.newWorkActions}>
-            <Button variant="primary" onClick={() => setOpen(true)}>
+            <Button
+              ref={createButton}
+              variant="primary"
+              onClick={() => setOpen(true)}
+            >
               创建员工
             </Button>
             <Tooltip label="查看归档">
@@ -79,7 +90,10 @@ export function EmployeeFirstStart({
             personal
             workspace={{ organizationId, workspaceId, viewerId }}
             headers={headers}
-            onClose={() => setOpen(false)}
+            onClose={() => {
+              restoreCreateFocus.current = true;
+              setOpen(false);
+            }}
             onCreated={(instance) => {
               const query = new URLSearchParams({
                 workspaceId: instance.workspaceId,
