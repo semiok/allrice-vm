@@ -78,15 +78,16 @@ it.each(['close', 'error', 'shutdown'] as const)(
       const pong = once(serverPeer, 'pong');
       expect(await control).toEqual([Buffer.alloc(0)]);
       expect(await pong).toEqual([Buffer.alloc(0)]);
-      // Advance past the reported idle period with no application traffic.
-      for (let tick = 0; tick < 4; tick++) {
+      const idlePings = (30 * 60_000) / 25_000;
+      // Advance through the reported idle period with no application traffic.
+      for (let tick = 1; tick < idlePings; tick++) {
         const nextPing = once(peer, 'ping');
         const nextPong = once(serverPeer, 'pong');
         vi.advanceTimersByTime(25_000);
         expect(await nextPing).toEqual([Buffer.alloc(0)]);
         expect(await nextPong).toEqual([Buffer.alloc(0)]);
       }
-      expect(ping).toHaveBeenCalledTimes(5);
+      expect(ping).toHaveBeenCalledTimes(idlePings);
       expect(messages).not.toHaveBeenCalled();
 
       const closed = once(peer, 'close');
@@ -109,7 +110,7 @@ it.each(['close', 'error', 'shutdown'] as const)(
       await closed;
       expect(cleared).toHaveBeenCalledWith(timer);
       vi.advanceTimersByTime(50_000);
-      expect(ping).toHaveBeenCalledTimes(5);
+      expect(ping).toHaveBeenCalledTimes(idlePings);
     } finally {
       ping.mockRestore();
       intervals.mockRestore();
@@ -152,7 +153,7 @@ it('requires the old scope to retire and rejects recovery with a changed login o
     changes: Partial<typeof proof> = {},
     token = sessionToken,
   ) => {
-    const socket = f.connect(token);
+    const socket = f.connect(undefined, token);
     await once(socket, 'open');
     const next = messages(socket);
     send(socket, {
@@ -188,6 +189,9 @@ it('requires the old scope to retire and rejects recovery with a changed login o
     value: { type: 'opened' },
   });
   expect(recovered.result.value.scopeReference.scopeId).not.toBe(old.scopeId);
+  // A browser that never got the opened frame still retries the original
+  // scope. It must wait for this replacement to finish, too.
+  expect((await reconnect()).result).toMatchObject({ type: 'error' });
   closePage(recovered.socket);
   await recovered.next();
   await recovered.next();

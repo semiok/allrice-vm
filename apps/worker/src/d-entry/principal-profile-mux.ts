@@ -170,12 +170,14 @@ async function runOwner(
   peer: WebSocket,
   connected: AbortSignal,
   ownerScopes: Set<string>,
+  reconnectingOwners: Set<string>,
 ) {
   const send = sendTo(peer);
   let streamId: string | undefined;
   let publishedScopeId: string | undefined;
   let firstScopeId: string | undefined;
   let reconnect: DEntryPageReconnect | undefined;
+  let reconnectKey: string | undefined;
   let current: OwnedPage | undefined;
   let staged: OwnedPage | undefined;
   let transport: OwnedPage | undefined;
@@ -276,8 +278,20 @@ async function runOwner(
         borrowable,
         reconnect && {
           ...reconnect,
-          priorScopeIsActive: () =>
-            !!reconnect && ownerScopes.has(reconnect.scopeId),
+          priorScopeIsActive: () => {
+            if (!reconnect || reconnectKey) return false;
+            const key = reconnect.sessionId + '/' + reconnect.scopeId;
+            if (
+              ownerScopes.has(reconnect.scopeId) ||
+              reconnectingOwners.has(key)
+            )
+              return true;
+            // Keep owning the attempt even if its opened reply never got to
+            // the browser. The sibling employee/root opens share this claim.
+            reconnectKey = key;
+            reconnectingOwners.add(key);
+            return false;
+          },
         },
       ),
     };
@@ -722,6 +736,7 @@ async function runOwner(
     stopPages(connected.reason);
     await Promise.allSettled([joinPages(), handoff, terminal]);
     if (firstScopeId) ownerScopes.delete(firstScopeId);
+    if (reconnectKey) reconnectingOwners.delete(reconnectKey);
   }
 }
 
@@ -990,6 +1005,7 @@ export function createDEntryPageMux(
   const lifetime = new AbortController();
   const pending = new Set<Promise<void>>();
   const ownerScopes = new Set<string>();
+  const reconnectingOwners = new Set<string>();
   let closing: Promise<void> | undefined;
   const matches = (request: IncomingMessage) =>
     request.url?.split('?')[0] === '/internal/d-entry/native-mux' &&
@@ -1078,6 +1094,7 @@ export function createDEntryPageMux(
               await accept(),
               connected,
               ownerScopes,
+              reconnectingOwners,
             );
           }
         })

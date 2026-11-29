@@ -1498,8 +1498,6 @@ function EmployeeNativePane({
         let ready = false;
         try {
           const opened = await candidate.ready;
-          // Future attempts must wait for this issued scope too.
-          proof.scopeId = opened.scopeReference.scopeId;
           signal.throwIfAborted();
           if (opened.bindingRef !== proof.bindingRef)
             throw new EmployeeEntryError(403);
