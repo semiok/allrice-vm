@@ -460,6 +460,7 @@ export class PersonVmService
     options: {
       allowClosed?: boolean;
       joinOfflinePreparation?: boolean;
+      localEntryRecovery?: PersonVmBinding;
       beforeLease?(identity: {
         personId: string;
         organizationId: string;
@@ -480,6 +481,7 @@ export class PersonVmService
         {
           now: this.now,
           ttlMs: this.options.leaseTtlMs,
+          localEntryRecovery: options.localEntryRecovery,
           ...(options.beforeClaim && { beforeClaim: options.beforeClaim }),
           ...(options.observeRelease && {
             observeRelease: options.observeRelease,
@@ -2704,6 +2706,7 @@ export class PersonVmService
           throw new PersonVmError('PROVIDER_FAILED');
         return true;
       },
+      retained ? undefined : { localEntryRecovery: binding },
     );
   }
   hasStoppedEntryWork(binding: PersonVmBinding) {

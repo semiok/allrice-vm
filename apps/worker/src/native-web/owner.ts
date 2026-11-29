@@ -519,7 +519,12 @@ export async function openNativeWebOwner(input: {
           throw error;
         }
         const result = readSettled
-          ? await readOwnedSessions(current, readSettled)
+          ? await readOwnedSessions(current, readSettled).catch(() =>
+              GatewayClient.carrierFailure(
+                'session/list',
+                new Error('Native catalog reply could not be verified'),
+              ),
+            )
           : await root.remote.session.list({}, current);
         await assertCurrent(current);
         current.throwIfAborted();

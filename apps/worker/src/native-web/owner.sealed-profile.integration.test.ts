@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import {
   access,
   mkdir,
@@ -73,7 +74,7 @@ it(
     timeout: 30_000,
   },
   async () => {
-    let sendCatalogFault = false;
+    let catalogReply: 'normal' | 'matched fault' | 'wrong id' = 'normal';
     const fault = {
       code: 'gateway/internal',
       message: 'Fixture native catalog fault',
@@ -88,11 +89,13 @@ it(
           ...transport,
           async readUnaryReply(...request) {
             const wire = await transport.readUnaryReply(...request);
-            if (!sendCatalogFault || request[0] !== 'session/list') return wire;
-            return JSON.stringify({
-              ...JSON.parse(wire),
-              result: { ok: false, error: fault },
-            });
+            if (catalogReply === 'normal' || request[0] !== 'session/list')
+              return wire;
+            return JSON.stringify(
+              catalogReply === 'wrong id'
+                ? { ...JSON.parse(wire), rpcId: randomUUID() }
+                : { ...JSON.parse(wire), result: { ok: false, error: fault } },
+            );
           },
         };
       });
@@ -128,13 +131,22 @@ it(
     ).rejects.toBe(revoked);
     expect(readSettled).toHaveBeenCalledOnce();
     expect(f.owner.controlReady()).toBe(true);
-    sendCatalogFault = true;
+    catalogReply = 'matched fault';
     const faultSettled = vi.fn();
     await expect(
       f.owner.readSessionsFor(f.context, active, faultSettled),
     ).resolves.toMatchObject({ ok: false, error: fault });
     expect(faultSettled).toHaveBeenCalledOnce();
-    sendCatalogFault = false;
+    catalogReply = 'wrong id';
+    const wrongIdSettled = vi.fn();
+    await expect(
+      f.owner.readSessionsFor(f.context, active, wrongIdSettled),
+    ).resolves.toMatchObject({
+      ok: false,
+      error: { code: 'gateway/internal' },
+    });
+    expect(wrongIdSettled).not.toHaveBeenCalled();
+    catalogReply = 'normal';
     await expect(
       f.owner.readScheduleCatalog(async () => {
         throw revoked;

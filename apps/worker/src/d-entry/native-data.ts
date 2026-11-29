@@ -159,7 +159,10 @@ export function ownDEntryCatalog(
       }
       reads.add(read);
       void read.then(
-        () => reads.delete(read),
+        (result) => {
+          reads.delete(read);
+          if (!result.ok && !joined) failures.push(result.error);
+        },
         (error) => {
           reads.delete(read);
           if (!joined) failures.push(error);

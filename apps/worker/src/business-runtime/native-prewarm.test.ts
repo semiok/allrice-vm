@@ -1847,6 +1847,52 @@ it.each([false, true])(
   },
 );
 
+it('refreshes the generation after local recovery of a running row with a durable lease owner', async () => {
+  const f = fixture();
+  const { context, identity } = f.base;
+  const vm = {
+    vmId: randomUUID(),
+    instanceId: randomUUID(),
+    leaseEpoch: 5,
+    phase: 'running' as const,
+    leaseOwner: randomUUID(),
+  };
+  let recovered = false;
+  const reconcileStoppedEntry = vi.fn(async () => {
+    recovered = true;
+    return true;
+  });
+  const assembly = createDEntryNativePrewarmPort({
+    prewarmCurrent: f.prewarmCurrent,
+    lifetime: f.lifetime.signal,
+    reconcileStoppedEntry,
+    readCoordination: async () => ({
+      authorityRevision: 'release-1',
+      vm: recovered ? { ...vm, phase: 'stopped', leaseOwner: null } : vm,
+    }),
+  });
+  cleanups.push(assembly.close);
+  const active = signal();
+  const plan = await assembly.port.prepare!(context, identity, active);
+  expect(reconcileStoppedEntry).toHaveBeenCalledExactlyOnceWith(
+    context,
+    identity,
+    {
+      personId: identity.personId,
+      organizationId: identity.organizationId,
+      vmId: vm.vmId,
+      instanceId: vm.instanceId,
+      leaseEpoch: vm.leaseEpoch,
+    },
+    active,
+    false,
+  );
+  expect(plan).toMatchObject({
+    target: { vmId: vm.vmId, instanceId: null, leaseEpoch: vm.leaseEpoch + 1 },
+    running: false,
+  });
+});
+
 it('returns a ticket for a running VM with slow editor proof and keeps just one owned job', async () => {
   const f = fixture(),
     proof = deferred<AbortSignal>();

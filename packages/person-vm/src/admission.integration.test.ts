@@ -485,9 +485,9 @@ suite(
       },
     );
 
-    it.each([false, true])(
-      'drains an ordinary entry after exact native stop (lease lost %s)',
-      async (loseLease) => {
+    it.each(['drain', 'drain after lease loss', 'prewarm after lease loss'])(
+      'recovers an ordinary entry after exact native stop: %s',
+      async (route) => {
         const f = await setup();
         const item = await permit(f, 'entry');
         await expect(
@@ -510,21 +510,28 @@ suite(
           f.mounts.has(vmId) ? '/synthetic/' + vmId : null;
         f.native.readAttachedStatus = (binding, _mount, active) =>
           f.native.status(binding, active);
-        const restore = f.service.fenceWorkerStartup();
+        const foreground = route === 'prewarm after lease loss';
+        const restore = foreground ? undefined : f.service.fenceWorkerStartup();
         try {
-          const drain = () =>
-            f.service.stopRunningForUpgrade(
-              f.binding,
-              randomUUID(),
-              signal(),
-              async (active) => active.throwIfAborted(),
-              async () => {
-                throw Error(
-                  'ordinary stopped recovery must not reopen the guest',
+          const recover = () =>
+            foreground
+              ? f.service.reconcileStoppedEntryForPrewarm(
+                  f.rc,
+                  f.binding,
+                  signal(),
+                )
+              : f.service.stopRunningForUpgrade(
+                  f.binding,
+                  randomUUID(),
+                  signal(),
+                  async (active) => active.throwIfAborted(),
+                  async () => {
+                    throw Error(
+                      'ordinary stopped recovery must not reopen the guest',
+                    );
+                  },
                 );
-              },
-            );
-          if (loseLease) {
+          if (route !== 'drain') {
             const stop = f.native.stop;
             f.native.stop = vi
               .fn(stop)
@@ -541,7 +548,7 @@ suite(
                   .poll(() => f.physical.events)
                   .toContain(backend.application_name + ':close');
               });
-            await expect(drain()).rejects.toBeDefined();
+            await expect(recover()).rejects.toBeDefined();
             expect(await counts(f.binding.personId)).toEqual([
               { count: 1, disposition: 'active' },
             ]);
@@ -549,13 +556,13 @@ suite(
               (await f.store.read(f.binding.personId))?.leaseOwner,
             ).toEqual(expect.any(String));
           }
-          await drain();
+          await recover();
           expect(await counts(f.binding.personId)).toEqual([]);
           expect((await f.store.read(f.binding.personId))?.phase).toBe(
             'stopped',
           );
         } finally {
-          restore();
+          restore?.();
         }
       },
     );
