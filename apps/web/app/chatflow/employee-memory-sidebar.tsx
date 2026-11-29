@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { Button, Modal } from '@deepseek-ai/dsh-client-ui-primitives';
+import { Button, Input, Modal } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
   PersonalMemoryPairSchema,
   type EmployeeMemoryRecord,
@@ -16,6 +16,7 @@ import {
 import { EmployeeMemoryDeleteConfirmation } from './employee-memory-delete-confirmation';
 import { EmployeeMemorySource } from './employee-memory-source';
 import type { EmployeeMemoryPageWrites } from '../../lib/memory/employee-memory-page-writes';
+import { DshTextarea } from '../../components/dsh-textarea';
 import css from './employee-memory-sidebar.module.css';
 
 export type MemorySidebarRow = MemoryRow;
@@ -428,7 +429,7 @@ function Sidebar(props: Props) {
                   <span>一句话</span>
                   <span>{size(summary)} / 40 字</span>
                 </span>
-                <input
+                <Input
                   value={summary}
                   disabled={busy}
                   data-modal-autofocus
@@ -449,7 +450,7 @@ function Sidebar(props: Props) {
                   <span>详细说明（选填）</span>
                   <span>{size(details)} / 2000 字</span>
                 </span>
-                <textarea
+                <DshTextarea
                   value={details}
                   disabled={busy}
                   onChange={(event) => {
