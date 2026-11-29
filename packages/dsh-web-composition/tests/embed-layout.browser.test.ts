@@ -3,7 +3,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
-import { chromium } from 'playwright-core';
+import {
+  chromium,
+  type Frame,
+  type FrameLocator,
+  type Page,
+} from 'playwright-core';
 import { expect, it } from 'vitest';
 import { startInstalledProfile } from './installed-profile';
 import type {} from './fixtures/embed-layout-client';
@@ -70,7 +75,11 @@ return fixture;
           const storageState = await login.context().storageState();
           await login.close();
           const pageErrors: string[] = [];
-          async function openProbe(width: number, embed: boolean) {
+          async function openProbe(
+            width: number,
+            embed: boolean,
+            shortcutPlatform?: string,
+          ) {
             const page = await browser.newPage({
               storageState,
               viewport: { width, height: 900 },
@@ -83,6 +92,13 @@ return fixture;
               if (message.type() === 'error')
                 consoleErrors.push(message.text());
             });
+            if (shortcutPlatform)
+              await page.addInitScript((platform) => {
+                Object.defineProperty(Navigator.prototype, 'platform', {
+                  configurable: true,
+                  get: () => platform,
+                });
+              }, shortcutPlatform);
             const shell = host.origin + '/__embed_gate_outer';
             await page.route(shell, (route) =>
               route.fulfill({
@@ -162,7 +178,11 @@ return fixture;
                 theme: document.documentElement.style.colorScheme,
               };
             });
-          const mount = async (width: number, theme: 'light' | 'dark') => {
+          const mount = async (
+            frame: Frame,
+            width: number,
+            theme: 'light' | 'dark',
+          ) => {
             await frame.evaluate(
               (mode) => window.__embedGate!.theme(mode),
               theme,
@@ -200,16 +220,59 @@ return fixture;
               });
             }
           }
+          async function exerciseSettings(
+            page: Page,
+            workbench: FrameLocator,
+            options: { screenshot?: string; reopenChord?: string },
+          ) {
+            const button = workbench.getByRole('button', {
+              name: '设置',
+              exact: true,
+            });
+            const dialog = workbench.getByRole('dialog');
+            const general = dialog
+              .getByText('通用设置', { exact: true })
+              .first();
+            await button.click();
+            await general.waitFor();
+            if (options.screenshot)
+              await page.screenshot({ path: options.screenshot });
+            await page.keyboard.press('Tab');
+            expect(
+              await dialog.evaluate((node) =>
+                node.contains(document.activeElement),
+              ),
+            ).toBe(true);
+            await page.keyboard.press('Escape');
+            await dialog.waitFor({ state: 'hidden' });
+            await expect
+              .poll(() =>
+                button.evaluate(
+                  (element) => element === document.activeElement,
+                ),
+              )
+              .toBe(true);
+            if (options.reopenChord) {
+              await page.keyboard.press(options.reopenChord);
+              await general.waitFor();
+              await page.keyboard.press('Escape');
+              await dialog.waitFor({ state: 'hidden' });
+            }
+          }
+
+          const layouts = [false, true];
+          const widths = [1440, 390];
+          const themes = ['light', 'dark'] as const;
           const rows = [];
-          for (const embed of [false, true])
-            for (const width of [1440, 390])
-              for (const mode of ['light', 'dark'] as const) {
+          for (const embed of layouts)
+            for (const width of widths)
+              for (const mode of themes) {
                 await page.close();
                 ({ page, frame, workbench, chat } = await openProbe(
                   width,
                   embed,
                 ));
-                await mount(width, mode);
+                await mount(frame, width, mode);
                 const prefix = `${embed ? 'embed' : 'default'}-${width}-${mode}`;
                 const left = embed ? 0 : width === 1440 ? 280 : 56;
                 await expect
@@ -247,35 +310,9 @@ return fixture;
                       composer!.y + composer!.height,
                     );
                   }
-                  await button.click();
-                  const dialog = workbench.getByRole('dialog');
-                  await dialog.waitFor();
-                  await dialog
-                    .getByText('通用设置', { exact: true })
-                    .first()
-                    .waitFor();
-                  await page.screenshot({
-                    path: join(output, prefix + '-settings.png'),
+                  await exerciseSettings(page, workbench, {
+                    screenshot: join(output, prefix + '-settings.png'),
                   });
-                  await page.keyboard.press('Tab');
-                  expect(
-                    await dialog.evaluate((node) =>
-                      node.contains(document.activeElement),
-                    ),
-                  ).toBe(true);
-                  await page.keyboard.press('Escape');
-                  await dialog.waitFor({ state: 'hidden' });
-                  await expect
-                    .poll(() =>
-                      button.evaluate(
-                        (element) => element === document.activeElement,
-                      ),
-                    )
-                    .toBe(true);
-                  await page.keyboard.press('Alt+Meta+Comma');
-                  await dialog.waitFor();
-                  await page.keyboard.press('Escape');
-                  await dialog.waitFor({ state: 'hidden' });
                 });
 
                 await observe(prefix + ' rightbar', async () => {
@@ -365,6 +402,30 @@ return fixture;
                   await panel.waitFor({ state: 'hidden' });
                 });
               }
+
+          // Exercise both rc.2 Web bindings after Escape restores launcher
+          // focus. The main layout matrix still runs on the actual platform.
+          for (const [platform, chord] of [
+            ['MacIntel', 'Alt+Meta+Comma'],
+            ['Win32', 'Alt+Control+Comma'],
+          ])
+            for (const embed of layouts)
+              for (const width of widths)
+                for (const mode of themes)
+                  await observe(
+                    `${embed ? 'embed' : 'default'}-${width}-${mode} ${platform} settings shortcut`,
+                    async () => {
+                      const probe = await openProbe(width, embed, platform);
+                      try {
+                        await mount(probe.frame, width, mode);
+                        await exerciseSettings(probe.page, probe.workbench, {
+                          reopenChord: chord,
+                        });
+                      } finally {
+                        await probe.page.close();
+                      }
+                    },
+                  );
 
           await observe('shell.overlay mount and unmount', async () => {
             const output = workbench.locator('[data-embed-overlay]');

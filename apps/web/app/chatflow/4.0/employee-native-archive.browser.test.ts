@@ -867,23 +867,32 @@ suite('4.0 archive while viewing a session', () => {
             .getAttribute('data-scope-id');
           await page.evaluate(
             ({ type, scopeId }) => {
-              const post = window.postMessage;
-              window.postMessage = function (
-                message: unknown,
-                ...options: unknown[]
-              ) {
-                const data = message as {
-                  type?: string;
-                  scopeId?: string;
-                } | null;
-                if (data?.type === type && data.scopeId === scopeId) {
-                  window.postMessage = post;
-                  document.documentElement.dataset.fixtureLegacyNoticeDropped =
-                    'yes';
+              const sender = Array.from(
+                document.querySelectorAll('iframe'),
+              ).find(
+                (frame) =>
+                  frame.contentDocument?.getElementById('app')?.dataset
+                    .scopeId === scopeId,
+              )?.contentWindow;
+              if (!scopeId || !sender)
+                throw Error('Missing reviewer workbench for the legacy notice');
+              // Simulate a shell that discards this one genuine notice,
+              // regardless of which realm supplied the native send method.
+              const dropLegacyNotice = (event: MessageEvent) => {
+                if (
+                  !event.isTrusted ||
+                  event.source !== sender ||
+                  event.origin !== location.origin ||
+                  event.data?.type !== type ||
+                  event.data.scopeId !== scopeId
+                )
                   return;
-                }
-                Reflect.apply(post, window, [message, ...options]);
+                window.removeEventListener('message', dropLegacyNotice, true);
+                event.stopImmediatePropagation();
+                document.documentElement.dataset.fixtureLegacyNoticeDropped =
+                  'yes';
               };
+              window.addEventListener('message', dropLegacyNotice, true);
             },
             { type: pageDirectoryChanged, scopeId: reviewerScope },
           );
