@@ -5,6 +5,7 @@ import type {
   PersonVmBootstrapScope,
   PersonVmEditorSelection,
   PersonVmGuestBootstrapPort,
+  PersonVmGuestLaunchDispatch,
   PersonVmPort,
   PersonVmRuntimePort,
   PersonVmWebEndpointReceipt,
@@ -45,6 +46,10 @@ import { openNativeWebOwner, type NativeWebOwner } from './owner.js';
 type Endpoint = PersonVmWebEndpointReceipt['endpoints'][number];
 type EmployeeProfile = Omit<DEntryIdentity, 'threadId'>;
 type ReportCapacity = (limit: number | undefined) => void;
+type ActivityRosterAuthority = Readonly<{
+  read(signal: AbortSignal): Promise<PersonVmWebRoster>;
+  dispatch(roster: PersonVmWebRoster): PersonVmGuestLaunchDispatch;
+}>;
 function sameEmployee(
   a: Pick<
     Endpoint,
@@ -172,6 +177,7 @@ export function createAssignedNativeWebStartup(input: {
       runtimeLimit?: number;
       bindingRef: string;
       scheduledWake?: boolean;
+      openedForStop?: boolean;
       revoked: AbortController;
       ready: boolean;
       verifiedBy?: StartingEditorProof;
@@ -561,6 +567,274 @@ export function createAssignedNativeWebStartup(input: {
     // the initial lifetime drain. Only that group's successful retirement
     // removes the obligation. Unjoined local work still blocks shutdown.
     if (running.size) throw new PersonVmError('CLEANUP_INCOMPLETE');
+  }
+  function launchEmployeeInSlot(
+    group: RunningGroup,
+    slots: NonNullable<RunningGroup['slots']>,
+    guest: NonNullable<typeof input.hotGuest>,
+    binding: PersonVmBinding,
+    identity: EmployeeProfile,
+    check: (signal: AbortSignal) => Promise<void>,
+    caller: AbortSignal,
+    authorization:
+      { context: RequestContext } | { stopAuthority: ActivityRosterAuthority },
+    reportCapacity?: ReportCapacity,
+  ) {
+    const context =
+      'context' in authorization ? authorization.context : undefined;
+    const stopAuthority =
+      'stopAuthority' in authorization
+        ? authorization.stopAuthority
+        : undefined;
+    const signal = AbortSignal.any([caller, lifetime, group.revoked.signal]);
+    const startSelectedEmployee = async (
+      setWaiting: ReportCapacity,
+    ): Promise<void | 'wait-for-capacity'> => {
+      const rosterFor = () =>
+        'context' in authorization
+          ? (input.readRoster ?? readPersonNativeWebRoster)(
+              authorization.context,
+            )
+          : authorization.stopAuthority.read(signal);
+      const scope = {
+        binding,
+        signal,
+        async assertCurrent() {
+          signal.throwIfAborted();
+          if (
+            running.get(binding.vmId) !== group ||
+            !group.ready ||
+            group.retiring ||
+            !sameVmBinding(group.binding, binding)
+          )
+            throw new PersonVmError('LEASE_LOST');
+          await check(signal);
+          signal.throwIfAborted();
+        },
+      };
+      await scope.assertCurrent();
+      const employeeId = identity.employeeInstanceId;
+      if (group.blockedEmployees.has(employeeId))
+        throw new PersonVmError('WEB_ENDPOINTS_PREPARING');
+      const roster = await rosterFor();
+      const selected = roster.entries.find((entry) =>
+        sameEmployee(entry, identity),
+      );
+      if (
+        !selected ||
+        roster.personId !== binding.personId ||
+        roster.organizationId !== binding.organizationId ||
+        identity.personId !== binding.personId ||
+        identity.organizationId !== binding.organizationId
+      )
+        throw new PersonVmError('AUTHORIZATION_DENIED');
+      await guest.assertWebEndpoints({ ...group.receipt, slots }, signal);
+      await scope.assertCurrent();
+      const physicalSlot = (endpoint: Endpoint) =>
+        slots.find(
+          (slot) =>
+            slot.hostPort === endpoint.hostPort &&
+            slot.guestPort === endpoint.guestPort,
+        );
+      const existing = group.owners.get(employeeId);
+      let slot: (typeof slots)[number] | undefined;
+      if (existing) {
+        const prior = ownerEndpoint(group, employeeId);
+        if (!prior) throw new PersonVmError('CLEANUP_INCOMPLETE');
+        const sameRevision = sameEmployee(selected, prior);
+        if (sameRevision && existing.controlReady()) {
+          group.census = roster.entries;
+          return;
+        }
+        slot = physicalSlot(prior);
+        if (!slot) throw new PersonVmError('CLEANUP_INCOMPLETE');
+        const joined = existing.retireAfterJobExit(binding);
+        if (joined) {
+          await retireEmployee(group, prior, existing, () => joined);
+        } else {
+          const instructions = input.employeeInstructions;
+          if (
+            !instructions ||
+            prior.workspaceId !== selected.workspaceId ||
+            prior.employeeRevision >= selected.employeeRevision ||
+            prior.employeeVersionId !== selected.employeeVersionId
+          )
+            throw new PersonVmError(
+              sameRevision ? 'RUNTIME_NOT_READY' : 'WEB_ENDPOINTS_PREPARING',
+            );
+          const assertIdle = async () => {
+            const revision = existing.nativeActivityRevision();
+            const schedule = await readNativeScheduleObservations(
+              {
+                catalog: () =>
+                  existing.readScheduleCatalog(scope.assertCurrent, signal),
+              },
+              signal,
+            );
+            const activity = await existing.readNativeActivity(
+              scope.assertCurrent,
+              signal,
+            );
+            await scope.assertCurrent();
+            if (
+              !activity.complete ||
+              activity.work.size ||
+              revision !== existing.nativeActivityRevision() ||
+              // A running VM with no employee owner has no wake handoff.
+              // Keep this scheduler live even if its next reminder is far away.
+              schedule.items.some(({ status }) => status === 'active')
+            )
+              throw new PersonVmError('WEB_ENDPOINTS_PREPARING');
+          };
+          // Close the old scopes only once the owner appears idle. A
+          // previously admitted RPC can still commit during scope close,
+          // so take the decisive activity and schedule sample after join.
+          await assertIdle();
+          await existing.joinStaleProfilePrincipals();
+          await assertIdle();
+          await retireEmployee(group, prior, existing, () =>
+            joinEmployeeOwner(group, existing),
+          );
+        }
+        await scope.assertCurrent();
+      }
+      if (
+        fullEmployeeCapacity(group) !== undefined &&
+        (await retireOneExitedEmployee(group))
+      )
+        await scope.assertCurrent();
+      // A roster can omit an occupied sibling. Only an exact committed
+      // archive can retire a different employee under this allocation lock.
+      const occupied = new Set(group.blockedEmployees.values());
+      for (const id of group.owners.keys()) {
+        const endpoint = ownerEndpoint(group, id);
+        if (!endpoint) throw new PersonVmError('CLEANUP_INCOMPLETE');
+        occupied.add(endpoint.hostPort);
+      }
+      slot ??= slots.find((slot) => !occupied.has(slot.hostPort));
+      if (!slot && input.archive) {
+        for (const [id, owner] of group.owners) {
+          if (group.blockedEmployees.has(id)) continue;
+          const prior = ownerEndpoint(group, id);
+          if (!prior) throw new PersonVmError('CLEANUP_INCOMPLETE');
+          const candidate = physicalSlot(prior);
+          if (!candidate || !(await confirmArchive(group, prior))) continue;
+          await scope.assertCurrent();
+          try {
+            await retireEmployee(group, prior, owner, () =>
+              joinEmployeeOwner(group, owner),
+            );
+          } catch {
+            // The archived owner's quarantine retains this slot. B has not
+            // dispatched work and does not own A's unknown cleanup.
+            continue;
+          }
+          slot = candidate;
+          await scope.assertCurrent();
+          break;
+        }
+      }
+      // The sealed employee idle timer stays disabled. Demand starts are
+      // capped, only exact exit or archive releases a running slot, and
+      // physical idle stop remains a separate conservative VM operation (#59).
+      const limit = fullEmployeeCapacity(group);
+      if (limit !== undefined) {
+        if (!context) throw new PersonVmError('ACTIVITY_UNKNOWN');
+        setWaiting(limit);
+        return 'wait-for-capacity';
+      }
+      setWaiting(undefined);
+      signal.throwIfAborted();
+      if (!slot) throw new PersonVmError('WEB_ENDPOINTS_PREPARING');
+      const endpoint = Object.freeze({ ...selected, ...slot });
+      const profile = await input.readEmployeeProfile(signal);
+      const memory = await input.memoryGuestPlan(binding, signal);
+      const model = await modelAdapter?.(binding, signal);
+      const launch = await prepareEmployee(
+        binding,
+        endpoint,
+        profile,
+        memory,
+        signal,
+        model,
+      );
+      await scope.assertCurrent();
+      let owner: NativeWebOwner | undefined;
+      let openingOwner = false;
+      if (!context) group.openedForStop = true;
+      group.startingEmployees.add(employeeId);
+      try {
+        const launcher = await guest.bootstrap(scope, memory, {
+          employeeInstanceId: endpoint.employeeInstanceId,
+          files: launch.files,
+        });
+        if (!launcher.readNativeWebGuestAddress)
+          throw new PersonVmError('PROVIDER_FAILED');
+        const guestAddress = await launcher.readNativeWebGuestAddress(
+          AbortSignal.any([
+            signal,
+            AbortSignal.timeout(input.configuration.startupTimeoutMs),
+          ]),
+        );
+        openingOwner = true;
+        owner = await openEmployee(
+          { ...scope, ...launcher },
+          nativeWebLaunchOnGuest(launch, guestAddress),
+          context,
+          stopAuthority && { dispatchLaunch: stopAuthority.dispatch(roster) },
+        );
+        await scope.assertCurrent();
+        const current = await rosterFor();
+        if (
+          current.personId !== binding.personId ||
+          current.organizationId !== binding.organizationId ||
+          !current.entries.some((entry) => sameEmployee(entry, endpoint))
+        )
+          throw new PersonVmError('AUTHORIZATION_DENIED');
+        await scope.assertCurrent();
+        group.added.set(
+          endpoint.employeeInstanceId,
+          Object.freeze({
+            binding: group.binding,
+            rosterDigest: roster.digest,
+            endpoints: Object.freeze([endpoint]),
+          }),
+        );
+        group.owners.set(endpoint.employeeInstanceId, owner);
+        group.census = current.entries;
+      } catch (error) {
+        try {
+          await owner?.close();
+        } catch (cause) {
+          group.blockedEmployees.set(employeeId, slot.hostPort);
+          if (owner) group.unpublished.set(slot.hostPort, owner);
+          throw new PersonVmError('CLEANUP_INCOMPLETE', { cause });
+        }
+        if (
+          error instanceof PersonVmError &&
+          error.code === 'CLEANUP_INCOMPLETE'
+        ) {
+          group.blockedEmployees.set(employeeId, slot.hostPort);
+          // A physical stop proves guest work exited, but cannot join local
+          // transport resources from an owner open that returned no handle.
+          if (
+            !openingOwner ||
+            error instanceof NativeWebGuestLaunchUnacknowledged
+          )
+            group.unjoinedGuest = true;
+          else if (!owner) group.unjoinedOpen = true;
+        }
+        throw error;
+      } finally {
+        group.startingEmployees.delete(employeeId);
+      }
+    };
+    return withEmployeeCapacity(
+      group,
+      signal,
+      reportCapacity,
+      startSelectedEmployee,
+    );
   }
   const abort = () => {
     void close().catch(() => {});
@@ -1074,247 +1348,109 @@ export function createAssignedNativeWebStartup(input: {
         !this.needsEmployee(context, binding, identity)
       )
         return Promise.resolve();
-      const signal = AbortSignal.any([caller, lifetime, group.revoked.signal]);
-      const startSelectedEmployee = async (
-        setWaiting: ReportCapacity,
-      ): Promise<void | 'wait-for-capacity'> => {
-        const rosterFor = input.readRoster ?? readPersonNativeWebRoster;
-        const scope = {
-          binding,
-          signal,
-          async assertCurrent() {
-            signal.throwIfAborted();
-            if (
-              running.get(binding.vmId) !== group ||
-              !group.ready ||
-              group.retiring ||
-              !sameVmBinding(group.binding, binding)
-            )
-              throw new PersonVmError('LEASE_LOST');
-            await check(signal);
-            signal.throwIfAborted();
-          },
-        };
-        await scope.assertCurrent();
-        const employeeId = identity.employeeInstanceId;
-        if (group.blockedEmployees.has(employeeId))
-          throw new PersonVmError('WEB_ENDPOINTS_PREPARING');
-        const roster = await rosterFor(context);
-        const selected = roster.entries.find((entry) =>
-          sameEmployee(entry, identity),
-        );
-        if (
-          !selected ||
-          roster.personId !== binding.personId ||
-          roster.organizationId !== binding.organizationId ||
-          identity.personId !== binding.personId ||
-          identity.organizationId !== binding.organizationId
-        )
-          throw new PersonVmError('AUTHORIZATION_DENIED');
-        await guest.assertWebEndpoints({ ...group.receipt, slots }, signal);
-        await scope.assertCurrent();
-        const physicalSlot = (endpoint: Endpoint) =>
-          slots.find(
-            (slot) =>
-              slot.hostPort === endpoint.hostPort &&
-              slot.guestPort === endpoint.guestPort,
-          );
-        const existing = group.owners.get(employeeId);
-        let slot: (typeof slots)[number] | undefined;
-        if (existing) {
-          const prior = ownerEndpoint(group, employeeId);
-          if (!prior) throw new PersonVmError('CLEANUP_INCOMPLETE');
-          const sameRevision = sameEmployee(selected, prior);
-          if (sameRevision && existing.controlReady()) {
-            group.census = roster.entries;
-            return;
-          }
-          slot = physicalSlot(prior);
-          if (!slot) throw new PersonVmError('CLEANUP_INCOMPLETE');
-          const joined = existing.retireAfterJobExit(binding);
-          if (joined) {
-            await retireEmployee(group, prior, existing, () => joined);
-          } else {
-            const instructions = input.employeeInstructions;
-            if (
-              !instructions ||
-              prior.workspaceId !== selected.workspaceId ||
-              prior.employeeRevision >= selected.employeeRevision ||
-              prior.employeeVersionId !== selected.employeeVersionId
-            )
-              throw new PersonVmError(
-                sameRevision ? 'RUNTIME_NOT_READY' : 'WEB_ENDPOINTS_PREPARING',
-              );
-            const assertIdle = async () => {
-              const revision = existing.nativeActivityRevision();
-              const schedule = await readNativeScheduleObservations(
-                {
-                  catalog: () =>
-                    existing.readScheduleCatalog(scope.assertCurrent, signal),
-                },
-                signal,
-              );
-              const activity = await existing.readNativeActivity(
-                scope.assertCurrent,
-                signal,
-              );
-              await scope.assertCurrent();
-              if (
-                !activity.complete ||
-                activity.work.size ||
-                revision !== existing.nativeActivityRevision() ||
-                // A running VM with no employee owner has no wake handoff.
-                // Keep this scheduler live even if its next reminder is far away.
-                schedule.items.some(({ status }) => status === 'active')
-              )
-                throw new PersonVmError('WEB_ENDPOINTS_PREPARING');
-            };
-            // Close the old scopes only once the owner appears idle. A
-            // previously admitted RPC can still commit during scope close,
-            // so take the decisive activity and schedule sample after join.
-            await assertIdle();
-            await existing.joinStaleProfilePrincipals();
-            await assertIdle();
-            await retireEmployee(group, prior, existing, () =>
-              joinEmployeeOwner(group, existing),
-            );
-          }
-          await scope.assertCurrent();
-        }
-        if (
-          fullEmployeeCapacity(group) !== undefined &&
-          (await retireOneExitedEmployee(group))
-        )
-          await scope.assertCurrent();
-        // A roster can omit an occupied sibling. Only an exact committed
-        // archive can retire a different employee under this allocation lock.
-        const occupied = new Set(group.blockedEmployees.values());
-        for (const id of group.owners.keys()) {
-          const endpoint = ownerEndpoint(group, id);
-          if (!endpoint) throw new PersonVmError('CLEANUP_INCOMPLETE');
-          occupied.add(endpoint.hostPort);
-        }
-        slot ??= slots.find((slot) => !occupied.has(slot.hostPort));
-        if (!slot && input.archive) {
-          for (const [id, owner] of group.owners) {
-            if (group.blockedEmployees.has(id)) continue;
-            const prior = ownerEndpoint(group, id);
-            if (!prior) throw new PersonVmError('CLEANUP_INCOMPLETE');
-            const candidate = physicalSlot(prior);
-            if (!candidate || !(await confirmArchive(group, prior))) continue;
-            await scope.assertCurrent();
-            try {
-              await retireEmployee(group, prior, owner, () =>
-                joinEmployeeOwner(group, owner),
-              );
-            } catch {
-              // The archived owner's quarantine retains this slot. B has not
-              // dispatched work and does not own A's unknown cleanup.
-              continue;
-            }
-            slot = candidate;
-            await scope.assertCurrent();
-            break;
-          }
-        }
-        // The sealed employee idle timer stays disabled. Demand starts are
-        // capped, only exact exit or archive releases a running slot, and
-        // physical idle stop remains a separate conservative VM operation (#59).
-        const limit = fullEmployeeCapacity(group);
-        if (limit !== undefined) {
-          setWaiting(limit);
-          return 'wait-for-capacity';
-        }
-        setWaiting(undefined);
-        signal.throwIfAborted();
-        if (!slot) throw new PersonVmError('WEB_ENDPOINTS_PREPARING');
-        const endpoint = Object.freeze({ ...selected, ...slot });
-        const profile = await input.readEmployeeProfile(signal);
-        const memory = await input.memoryGuestPlan(binding, signal);
-        const model = await modelAdapter?.(binding, signal);
-        const launch = await prepareEmployee(
-          binding,
-          endpoint,
-          profile,
-          memory,
-          signal,
-          model,
-        );
-        await scope.assertCurrent();
-        let owner: NativeWebOwner | undefined;
-        let openingOwner = false;
-        group.startingEmployees.add(employeeId);
-        try {
-          const launcher = await guest.bootstrap(scope, memory, {
-            employeeInstanceId: endpoint.employeeInstanceId,
-            files: launch.files,
-          });
-          if (!launcher.readNativeWebGuestAddress)
-            throw new PersonVmError('PROVIDER_FAILED');
-          const guestAddress = await launcher.readNativeWebGuestAddress(
-            AbortSignal.any([
-              signal,
-              AbortSignal.timeout(input.configuration.startupTimeoutMs),
-            ]),
-          );
-          openingOwner = true;
-          owner = await openEmployee(
-            { ...scope, ...launcher },
-            nativeWebLaunchOnGuest(launch, guestAddress),
-            context,
-          );
-          await scope.assertCurrent();
-          const current = await rosterFor(context);
-          if (
-            current.personId !== binding.personId ||
-            current.organizationId !== binding.organizationId ||
-            !current.entries.some((entry) => sameEmployee(entry, endpoint))
-          )
-            throw new PersonVmError('AUTHORIZATION_DENIED');
-          await scope.assertCurrent();
-          group.added.set(
-            endpoint.employeeInstanceId,
-            Object.freeze({
-              binding: group.binding,
-              rosterDigest: roster.digest,
-              endpoints: Object.freeze([endpoint]),
-            }),
-          );
-          group.owners.set(endpoint.employeeInstanceId, owner);
-          group.census = current.entries;
-        } catch (error) {
-          try {
-            await owner?.close();
-          } catch (cause) {
-            group.blockedEmployees.set(employeeId, slot.hostPort);
-            if (owner) group.unpublished.set(slot.hostPort, owner);
-            throw new PersonVmError('CLEANUP_INCOMPLETE', { cause });
-          }
-          if (
-            error instanceof PersonVmError &&
-            error.code === 'CLEANUP_INCOMPLETE'
-          ) {
-            group.blockedEmployees.set(employeeId, slot.hostPort);
-            // A physical stop proves guest work exited, but cannot join local
-            // transport resources from an owner open that returned no handle.
-            if (
-              !openingOwner ||
-              error instanceof NativeWebGuestLaunchUnacknowledged
-            )
-              group.unjoinedGuest = true;
-            else if (!owner) group.unjoinedOpen = true;
-          }
-          throw error;
-        } finally {
-          group.startingEmployees.delete(employeeId);
-        }
-      };
-      return withEmployeeCapacity(
+      return launchEmployeeInSlot(
         group,
-        signal,
+        slots,
+        guest,
+        binding,
+        identity,
+        check,
+        caller,
+        { context },
         reportCapacity,
-        startSelectedEmployee,
       );
+    },
+    async completeActivityRoster(
+      binding: PersonVmBinding,
+      authority: ActivityRosterAuthority,
+      check: (signal: AbortSignal) => Promise<void>,
+      caller: AbortSignal,
+    ) {
+      const group = running.get(binding.vmId);
+      const slots = group?.slots;
+      // Fixed groups launch their entire census. Previous Workers' VMs
+      // belong to the separate native physical-takeover path.
+      if (!group || !slots) return;
+      const guest = input.hotGuest;
+      if (!guest || !sameVmBinding(group.binding, binding))
+        throw new PersonVmError('ACTIVITY_UNKNOWN');
+      const signal = AbortSignal.any([caller, lifetime, group.revoked.signal]);
+      const assertGroup = () => {
+        signal.throwIfAborted();
+        if (
+          running.get(binding.vmId) !== group ||
+          !group.ready ||
+          group.retiring ||
+          group.unjoinedGuest ||
+          group.unjoinedOpen ||
+          group.blockedEmployees.size
+        )
+          throw new PersonVmError('ACTIVITY_UNKNOWN');
+      };
+      await check(signal);
+      const roster = await authority.read(signal);
+      if (
+        roster.personId !== binding.personId ||
+        roster.organizationId !== binding.organizationId
+      )
+        throw new PersonVmError('AUTHORIZATION_DENIED');
+      await update(group, async () => {
+        assertGroup();
+        for (const [id, owner] of group.owners) {
+          const endpoint = ownerEndpoint(group, id);
+          const entry = roster.entries.find(
+            ({ employeeInstanceId }) => employeeInstanceId === id,
+          );
+          if (entry && endpoint && sameEmployee(entry, endpoint)) continue;
+          if (entry || !endpoint || !(await confirmArchive(group, endpoint)))
+            throw new PersonVmError('ACTIVITY_UNKNOWN');
+          await check(signal);
+          assertGroup();
+          await retireEmployee(group, endpoint, owner, () =>
+            joinEmployeeOwner(group, owner),
+          );
+        }
+        group.census = roster.entries;
+        if (roster.entries.length > (group.runtimeLimit ?? slots.length))
+          throw new PersonVmError('ACTIVITY_UNKNOWN');
+      });
+      for (const entry of roster.entries) {
+        assertGroup();
+        if (group.owners.get(entry.employeeInstanceId)?.controlReady())
+          continue;
+        await launchEmployeeInSlot(
+          group,
+          slots,
+          guest,
+          binding,
+          {
+            ...entry,
+            organizationId: binding.organizationId,
+            personId: binding.personId,
+          },
+          check,
+          signal,
+          { stopAuthority: authority },
+        );
+      }
+      await check(signal);
+      assertGroup();
+      // Use the ordinary exact catalogue. A changed roster or an owner that
+      // disappeared during preparation is a bounded retry, never idle proof.
+      try {
+        this.activityCatalogs(binding, signal);
+      } catch (cause) {
+        if (
+          !(cause instanceof PersonVmError) ||
+          cause.code !== 'RUNTIME_NOT_READY'
+        )
+          throw cause;
+        throw new PersonVmError('ACTIVITY_UNKNOWN', { cause });
+      }
+    },
+    openedActivityOwnerForStop(binding: PersonVmBinding) {
+      const group = running.get(binding.vmId);
+      return !!group?.openedForStop && sameVmBinding(group.binding, binding);
     },
     ensureVerifiedEditor(
       context: RequestContext,
@@ -1494,6 +1630,13 @@ export function createAssignedNativeWebStartup(input: {
       editor: PersonVmEditorSelection,
       signal: AbortSignal,
     ): AbortSignal;
+    completeActivityRoster(
+      binding: PersonVmBinding,
+      authority: ActivityRosterAuthority,
+      check: (signal: AbortSignal) => Promise<void>,
+      caller: AbortSignal,
+    ): Promise<void>;
+    openedActivityOwnerForStop(binding: PersonVmBinding): boolean;
     needsEmployee(
       context: RequestContext,
       binding: PersonVmBinding,

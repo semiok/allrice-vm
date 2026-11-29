@@ -472,6 +472,7 @@ export {
   readCompletePersonVmWakeRoster,
   readPersonVmEmployeeInstructions,
   readPersonVmWakeRoster,
+  readCurrentPersonVmWakeRoster,
   withOwnedPersonVmAuthorityTransaction,
   type ScheduledWakeClaim,
 } from './capabilities/person-vm-scheduled-wake.ts';

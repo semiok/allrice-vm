@@ -140,6 +140,10 @@ export class PersonVmAdmissionHost
       nativeActivity?: PersonVmNativeActivityPort;
       activityMaxAgeMs: number;
       prepareIdleStop?: PersonVmPrepareIdleStop;
+      completeIdleActivityRoster?(
+        request: PersonVmIdleStopSource,
+        signal: AbortSignal,
+      ): Promise<void>;
       scheduledIdleAuthority?: PersonVmScheduledIdleAuthority;
       recoverIdleStop(
         binding: PersonVmBinding,
@@ -1374,6 +1378,24 @@ export class PersonVmAdmissionHost
       },
     );
   }
+  /** Caller owns the exact physical VM lease. Activity preparation must not
+   * compete with an admitted foreground operation or a deferred request. */
+  async assertIdleRosterCanOpen(binding: PersonVmBinding, signal: AbortSignal) {
+    await this.options.shared.transaction(
+      binding.personId,
+      signal,
+      async (tx) => {
+        checkAdmissionBinding(tx, binding);
+        for (const participant of ['entry', 'gateway'] as const) {
+          const counts = await this.options.shared.counts(tx, participant);
+          if (counts.active || counts.queued || counts.deferred)
+            throw new PersonVmError('VM_ACTIVE');
+        }
+      },
+      true,
+    );
+  }
+
   private async readIdleCandidate(
     binding: PersonVmBinding,
     row: VmRecord | null,
@@ -1536,16 +1558,20 @@ export class PersonVmAdmissionHost
       this.idle.delete(binding.personId);
       return;
     }
-    const candidate = await this.readIdleCandidate(
-      binding,
-      await this.options.store.read(binding.personId),
-      this.idle.get(binding.personId),
-      signal,
-      'inspection',
-    ).catch((error: unknown) => {
+    let candidate: IdleCandidate | undefined;
+    try {
+      await this.options.completeIdleActivityRoster?.(request, signal);
+      candidate = await this.readIdleCandidate(
+        binding,
+        await this.options.store.read(binding.personId),
+        this.idle.get(binding.personId),
+        signal,
+        'inspection',
+      );
+    } catch (error) {
       this.idle.delete(binding.personId);
       throw error;
-    });
+    }
     if (!candidate) {
       this.idle.delete(binding.personId);
       return;

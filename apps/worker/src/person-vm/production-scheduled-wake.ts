@@ -212,6 +212,9 @@ export function createProductionScheduledWake(input: {
     'activityCatalogs'
   >;
   database: ReturnType<typeof getDatabase>;
+  /** Without an existing coverage window for a newly opened owner, keep
+   * future reminders on the running VM rather than staging a new wake plan. */
+  openedActivityOwnerForStop?(binding: PersonVmBinding): boolean;
   source: ProductionScheduledWakeSource;
   lifetime: AbortSignal;
   minimumLeadMs?: number;
@@ -384,6 +387,8 @@ export function createProductionScheduledWake(input: {
             );
           },
           async assertDeliverable(batches, signal) {
+            if (input.openedActivityOwnerForStop?.(binding))
+              throw new PersonVmError('RUNTIME_NOT_READY');
             await input.source.assertDeliverable(
               request,
               profiles.map(({ origin }, index) => ({

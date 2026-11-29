@@ -115,21 +115,14 @@ function hasInvalidation(sql: ISql, receiptIds: readonly string[]) {
         where lower(invalidated.id)=original.receipt_id::text))`;
 }
 
-/** Read the current authority for every employee covered by the observations. */
-export async function readPersonVmWakeRoster(
+async function readWakeRosterEntries(
   tx: TransactionSql,
   binding: PersonVmBinding,
-  expected: readonly Pick<
-    NativeScheduleLedgerOrigin,
-    | 'workspaceId'
-    | 'employeeInstanceId'
-    | 'employeeVersionId'
-    | 'employeeRevision'
-  >[],
-  lock = false,
+  ids: readonly string[],
+  lock: boolean,
 ): Promise<PersonVmWebRoster | null> {
   const { personId, organizationId } = binding;
-  if (!expected.length) return null;
+  if (!ids.length) return null;
   const rows = await tx<
     {
       workspace_id: string;
@@ -153,12 +146,12 @@ export async function readPersonVmWakeRoster(
         and (m.workspace_id is null or m.workspace_id=ws.id)
       order by m.id limit 1 ${lock ? tx`for share of m nowait` : tx``}
     ) membership on true
-    where i.id=any(${expected.map((entry) => entry.employeeInstanceId)}::uuid[])
+    where i.id=any(${ids}::uuid[])
       and i.organization_id=${organizationId} and i.owner_id=${personId} and i.archived_at is null
       and not exists(select 1 from allrice_platform_employee_tenant_assignments d
         where d.organization_id=o.id and d.workspace_id=ws.id and d.tenant_employee_id=e.id and not d.active)
     ${lock ? tx`for share of i,a,u,o,ws nowait for update of e nowait` : tx``}`;
-  if (rows.length !== expected.length) return null;
+  if (rows.length !== ids.length) return null;
   if (lock) {
     // The employee key lock also excludes new matching deployments through
     // the foreign key. Tenant withdrawal locks the deployment before the
@@ -168,7 +161,7 @@ export async function readPersonVmWakeRoster(
       join allrice_employee_assignments a on a.employee_id=d.tenant_employee_id
         and a.organization_id=d.organization_id and a.workspace_id=d.workspace_id
       join allrice_employee_instances i on i.assignment_id=a.id
-      where i.id=any(${expected.map((entry) => entry.employeeInstanceId)}::uuid[])
+      where i.id=any(${ids}::uuid[])
       order by d.id for share of d nowait`;
     if (deployments.some(({ active }) => !active)) return null;
   }
@@ -181,25 +174,16 @@ export async function readPersonVmWakeRoster(
       employeeVersionId: row.version_id,
     }))
     .sort((a, b) => a.employeeInstanceId.localeCompare(b.employeeInstanceId));
-  const wanted = new Map(
-    expected.map((entry) => [entry.employeeInstanceId, entry]),
-  );
   if (
-    entries.some((entry) => {
-      const previous = wanted.get(entry.employeeInstanceId);
-      return (
-        !previous ||
-        previous.workspaceId !== entry.workspaceId ||
-        previous.employeeRevision !== entry.employeeRevision ||
-        previous.employeeVersionId !== entry.employeeVersionId ||
+    entries.some(
+      (entry) =>
         selectDEntryGeneration(policy, {
           ...entry,
           personId,
           organizationId,
           threadId: null,
-        }) !== '4.0'
-      );
-    })
+        }) !== '4.0',
+    )
   )
     return null;
   const facts = { personId, organizationId, entries };
@@ -207,6 +191,51 @@ export async function readPersonVmWakeRoster(
     ...facts,
     digest: `sha256:${createHash('sha256').update(JSON.stringify(facts)).digest('hex')}`,
   };
+}
+
+/** Read the current authority for every employee covered by the observations. */
+export async function readPersonVmWakeRoster(
+  tx: TransactionSql,
+  binding: PersonVmBinding,
+  expected: readonly Pick<
+    NativeScheduleLedgerOrigin,
+    | 'workspaceId'
+    | 'employeeInstanceId'
+    | 'employeeVersionId'
+    | 'employeeRevision'
+  >[],
+  lock = false,
+): Promise<PersonVmWebRoster | null> {
+  const wanted = new Map(
+    expected.map((entry) => [entry.employeeInstanceId, entry]),
+  );
+  if (wanted.size !== expected.length) return null;
+  const roster = await readWakeRosterEntries(
+    tx,
+    binding,
+    [...wanted.keys()],
+    lock,
+  );
+  return roster?.entries.every((entry) => {
+    const prior = wanted.get(entry.employeeInstanceId);
+    return (
+      prior?.workspaceId === entry.workspaceId &&
+      prior.employeeRevision === entry.employeeRevision &&
+      prior.employeeVersionId === entry.employeeVersionId
+    );
+  })
+    ? roster
+    : null;
+}
+
+/** Read the complete roster for an exact running VM without creating employees.
+ * Any expected assignment that has yet to materialize makes the read unknown. */
+export async function readCurrentPersonVmWakeRoster(
+  tx: TransactionSql,
+  binding: PersonVmBinding,
+) {
+  const census = await readNativeWebEmployeeIds(tx, binding);
+  return readWakeRosterEntries(tx, binding, [...census.keys()], false);
 }
 
 /** Stop needs a current census, including employees with no local owner. */

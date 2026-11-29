@@ -36,6 +36,7 @@ import type {
   PersonVmActivityCursor,
   PersonVmIdleStopDispatch,
   PersonVmIdleStopRequest,
+  PersonVmIdleStopSource,
   PersonVmNativeActivityPort,
   PersonVmPrepareIdleStop,
   PersonVmScheduledIdleAuthority,
@@ -311,6 +312,10 @@ export class PersonVmService
     idleMs?: number;
     nativeActivity?: PersonVmNativeActivityPort;
     prepareIdleStop?: PersonVmPrepareIdleStop;
+    completeIdleActivityRoster?(
+      request: PersonVmIdleStopSource,
+      signal: AbortSignal,
+    ): Promise<void>;
     scheduledIdleAuthority?: PersonVmScheduledIdleAuthority;
     monotonic?: () => number;
   }) {
