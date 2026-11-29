@@ -329,6 +329,7 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       viewport: { width: 1440, height: 900 },
       reducedMotion: 'reduce',
     });
+    context.setDefaultTimeout(12_000);
     await context.addCookies([
       { name: 'allrice_session', value: sessionToken, url: f.origin },
     ]);
@@ -538,7 +539,25 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           ),
         );
     } catch (error) {
-      throw Error(JSON.stringify(errors), { cause: error });
+      const state = await page.evaluate(() => ({
+        wait: [...document.querySelectorAll('[role="dialog"]')].map(
+          (dialog) => ({
+            title: dialog.getAttribute('aria-label'),
+            labelledBy: dialog.getAttribute('aria-labelledby'),
+            heading: dialog.querySelector('h1')?.textContent,
+          }),
+        ),
+      }));
+      throw Error(
+        JSON.stringify({
+          errors,
+          createPosts,
+          sessionPosts,
+          documentRequested,
+          state,
+        }),
+        { cause: error },
+      );
     } finally {
       allowCreate.resolve();
       allowCreatedDocument.resolve();
