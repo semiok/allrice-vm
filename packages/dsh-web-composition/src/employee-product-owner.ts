@@ -136,13 +136,11 @@ export function installEmployeeProductOwner(ctx: Context) {
     if (!signal!.aborted && current) sidebar.update({ ...current, error });
   }
 
-  function directoryChanged() {
+  function directoryChanged(refreshLocally = false) {
     if (directorySignal.aborted || !loginSessionId) return;
     directoryRead?.abort();
-    if (window === parent) {
-      void refreshDirectory();
-      return;
-    }
+    if (refreshLocally || window === parent) void refreshDirectory();
+    if (window === parent) return;
     parent.postMessage(
       { type: pageDirectoryChanged, scopeId },
       location.origin,
@@ -156,6 +154,7 @@ export function installEmployeeProductOwner(ctx: Context) {
     directoryRead = read;
     const active = AbortSignal.any([directorySignal, read.signal]);
     const restoring = employeeToRestore;
+    const nativeTitlesAtRequest = new Map(pendingNativeTitles);
     let restored = false;
     const query = new URLSearchParams({
       ...selection,
@@ -198,7 +197,11 @@ export function installEmployeeProductOwner(ctx: Context) {
         .map((session) => {
           const pending = pendingNativeTitles.get(session.id);
           if (!pending) return session;
-          if (session.title !== pending.previous) {
+          if (
+            session.title === pending.title ||
+            (pending === nativeTitlesAtRequest.get(session.id) &&
+              session.title !== pending.previous)
+          ) {
             pendingNativeTitles.delete(session.id);
             return session;
           }
@@ -776,9 +779,11 @@ export function installEmployeeProductOwner(ctx: Context) {
             )
               return;
             const workspace = current.tree.workspace;
-            if (!instance.archivedAt && !employeeChoice(workspace, instance.id))
-              employeeToRestore = instance.id;
-            directoryChanged();
+            const restoring =
+              !instance.archivedAt && !employeeChoice(workspace, instance.id);
+            if (restoring) employeeToRestore = instance.id;
+            // A still-loaded shell from the previous version may ignore the notice.
+            directoryChanged(restoring);
             if (
               instance.archivedAt &&
               instance.id === selection.employeeInstanceId

@@ -198,10 +198,13 @@ suite('4.0 archive while viewing a session', () => {
                           detail: { ...receipt, scopeId: owner.scopeId, resourceScopeId: owner.scopeId },
                         }));
                       }}>夹具登记原生会话</button>
-                      <button onClick={async () => {
-                        const { instance } = await fetch('/fixture/archive-employee', { method: 'PATCH' }).then((response) => response.json());
+                      {[true, false].map((archived) => <button key={String(archived)} onClick={async () => {
+                        const { instance } = await fetch('/fixture/archive-employee', {
+                          method: 'PATCH',
+                          body: JSON.stringify({ archived }),
+                        }).then((response) => response.json());
                         port.management.onEmployeeChanged(instance);
-                      }}>夹具归档新员工</button>
+                      }}>{archived ? '夹具归档新员工' : '夹具恢复新员工'}</button>)}
                     </>}
                     <label>消息<input /></label>
                   </>;
@@ -570,8 +573,9 @@ suite('4.0 archive while viewing a session', () => {
             });
           });
           await page.route('**/fixture/archive-employee', async (route) => {
-            newEmployee.archivedAt = stamp;
-            await withdrawEmployees.get(firstNewSession.id)!();
+            const { archived } = route.request().postDataJSON();
+            newEmployee.archivedAt = archived ? stamp : null;
+            if (archived) await withdrawEmployees.get(firstNewSession.id)!();
             return route.fulfill({ json: { instance: newEmployee } });
           });
           await page.route(
@@ -803,6 +807,21 @@ suite('4.0 archive while viewing a session', () => {
               .locator('html')
               .getAttribute('data-fixture-workbench-failed'),
           ).toBeNull();
+
+          await switchEmployee(reviewer.name, reviewer.employeeInstanceId);
+          await page.evaluate((type) => {
+            const legacyShell = (event: MessageEvent) => {
+              if (event.data?.type !== type) return;
+              event.stopImmediatePropagation();
+              window.removeEventListener('message', legacyShell, true);
+            };
+            window.addEventListener('message', legacyShell, true);
+          }, pageDirectoryChanged);
+          await frame.getByRole('button', { name: '夹具恢复新员工' }).click();
+          await frame.getByText(newEmployeeName, { exact: true }).waitFor();
+          expect(await originalEmployee.count()).toBe(0);
+          await switchEmployee('文案助手', originalId);
+          await originalEmployee.waitFor();
 
           currentLogin = randomUUID();
           await frame

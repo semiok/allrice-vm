@@ -26,10 +26,13 @@ export async function GET(request: Request) {
         Object.fromEntries(query),
       );
       const context = await getRequestContext(request);
+      const expectedSession = request.headers.get(
+        'x-allrice-expected-session-id',
+      );
+      // Older iframe bundles use this same authorized read after a restore.
       if (
         !context ||
-        request.headers.get('x-allrice-expected-session-id') !==
-          context.sessionId
+        (expectedSession !== null && expectedSession !== context.sessionId)
       )
         throw new DataAccessError('authentication_required');
       if (

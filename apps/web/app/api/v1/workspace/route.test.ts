@@ -80,7 +80,7 @@ describe('workspace viewer identity for layout preferences', () => {
   });
 });
 
-it('serves the 4.0 directory only to the expected viewer and exact login', async () => {
+it('enforces the expected viewer and any pinned login while retaining older restore reads', async () => {
   const viewerId = randomUUID();
   const organizationId = randomUUID();
   const sessionId = randomUUID();
@@ -107,7 +107,6 @@ it('serves the 4.0 directory only to the expected viewer and exact login', async
         ...(expected && { 'x-allrice-expected-session-id': expected }),
       },
     });
-  expect((await GET(request(undefined))).status).toBe(401);
   expect((await GET(request(randomUUID()))).status).toBe(401);
   expect((await GET(request(sessionId, randomUUID()))).status).toBe(403);
   expect(mocks.directory).not.toHaveBeenCalled();
@@ -122,4 +121,8 @@ it('serves the 4.0 directory only to the expected viewer and exact login', async
     selection,
     matching.signal,
   );
+  const olderBundle = await GET(request(undefined));
+  expect(olderBundle.status).toBe(200);
+  expect(await olderBundle.json()).toEqual(directory);
+  expect((await GET(request(undefined, randomUUID()))).status).toBe(403);
 });
