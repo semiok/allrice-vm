@@ -570,7 +570,7 @@ export function installEmployeeProductOwner(ctx: Context) {
             scopeId: next.scopeId,
           });
           switchingScope = true;
-          directoryRead?.abort();
+          directoryRead?.controller.abort();
           pending = {
             scope: next,
             opened: false,

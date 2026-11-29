@@ -128,6 +128,9 @@ suite('4.0 archive while viewing a session', () => {
       const originalReadCancelled = deferred<void>();
       const originalReadStarted = deferred<void>();
       const releaseOriginalRead = deferred<void>();
+      let holdReplacementRead = false;
+      const replacementReadStarted = deferred<void>();
+      const releaseReplacementRead = deferred<void>();
       const closedThreads: (string | null)[] = [];
       let archived = false;
       let created = false;
@@ -564,6 +567,11 @@ suite('4.0 archive while viewing a session', () => {
               await route.fulfill({ json: directory }).catch(() => {});
               return;
             }
+            if (holdReplacementRead && id === employee.employeeInstanceId) {
+              holdReplacementRead = false;
+              replacementReadStarted.resolve();
+              await releaseReplacementRead.promise;
+            }
             await route.fulfill({ json: directory });
           });
           await page.route('**/api/v1/employee-instances', (route) => {
@@ -784,6 +792,7 @@ suite('4.0 archive while viewing a session', () => {
           expect(closedThreads).toEqual([]);
 
           await switchEmployee(reviewer.name, reviewer.employeeInstanceId);
+          holdReplacementRead = true;
           const freshRead = page.waitForRequest((request) => {
             const url = new URL(request.url());
             return (
@@ -794,6 +803,37 @@ suite('4.0 archive while viewing a session', () => {
           await switchEmployee('文案助手', originalId);
           await freshRead;
           await originalReadCancelled.promise;
+          await replacementReadStarted.promise;
+          const originalReads = () =>
+            directoryRequests.filter((id) => id === originalId).length;
+          const readsBeforeBurst = originalReads();
+          try {
+            await page.evaluate(
+              async ({ scopeId, type }) => {
+                const target = Array.from(
+                  document.querySelectorAll('iframe'),
+                ).find(
+                  (frame) =>
+                    frame.contentDocument?.getElementById('app')?.dataset
+                      .scopeId === scopeId,
+                );
+                if (!target?.contentWindow)
+                  throw Error('Missing retained workbench');
+                for (let index = 0; index < 6; index++)
+                  target.contentWindow.postMessage(
+                    { type, scopeId },
+                    location.origin,
+                  );
+                for (let index = 0; index < 2; index++)
+                  await new Promise(requestAnimationFrame);
+              },
+              { scopeId: originalScope, type: pageDirectoryRefresh },
+            );
+            expect(originalReads()).toBe(readsBeforeBurst);
+          } finally {
+            releaseReplacementRead.resolve();
+          }
+          await expect.poll(originalReads).toBe(readsBeforeBurst + 1);
           await switchEmployee(reviewer.name, reviewer.employeeInstanceId);
           await frame.getByRole('button', { name: '夹具归档新员工' }).click();
           await originalEmployee.waitFor({ state: 'detached' });
