@@ -5,12 +5,14 @@ import ts from 'typescript';
 const composition = 'packages/dsh-web-composition';
 const web = 'apps/web';
 const extensions = ['.ts', '.tsx', '.js', '.jsx', '.cjs', '.mjs', '.css'];
-export const ownSource = (file) =>
+export const traceableSource = (file) =>
   /^(?:apps\/web\/|packages\/(?:dsh-web-composition|ui)\/src\/)/.test(file) &&
-  !/(?:\/(?:dsh-upstream|tests?|fixtures|dist|node_modules)\/|\.(?:test|spec|fixture)\.)/.test(
+  !/(?:\/(?:tests?|fixtures|dist|node_modules)\/|\.(?:test|spec|fixture)\.)/.test(
     file,
   ) &&
   extensions.some((ext) => file.endsWith(ext));
+export const ownSource = (file) =>
+  traceableSource(file) && !file.includes('/dsh-upstream/');
 
 export function sourceFile(path, source) {
   return ts.createSourceFile(path, source, ts.ScriptTarget.Latest, true);
@@ -39,11 +41,26 @@ export function productionRoots(root) {
       },
     );
   }
-  const build = readFileSync(join(root, composition, 'build.mjs'), 'utf8');
-  const contributions = [
-    ...build.matchAll(/export \* as \w+ from '\.\/(src\/[^']+)'/g),
-  ].map((match) => `${composition}/${match[1]}`);
-  if (!contributions.length)
+  const buildFile = `${composition}/build.mjs`;
+  const build = sourceFile(
+    buildFile,
+    readFileSync(join(root, buildFile), 'utf8'),
+  );
+  const contributions = new Set();
+  visitNodes(build, (node) => {
+    if (
+      !ts.isPropertyAssignment(node) ||
+      node.name.getText(build) !== 'contents' ||
+      !ts.isStringLiteralLike(node.initializer)
+    )
+      return;
+    const bundle = sourceFile('contributions.ts', node.initializer.text);
+    for (const value of importsOf(bundle)) {
+      if (value.startsWith('./src/'))
+        contributions.add(`${composition}/${value.slice(2)}`);
+    }
+  });
+  if (!contributions.size)
     throw Error('Missing managed profile contribution entry points');
   return [
     ...routes(routeDir),
@@ -59,12 +76,24 @@ export function createResolver(root) {
   const config = JSON.parse(
     readFileSync(join(root, 'tsconfig.base.json'), 'utf8'),
   );
+  const workspaceExports = new Map();
+  for (const directory of [composition, 'packages/ui']) {
+    const { name, exports } = JSON.parse(
+      readFileSync(join(root, directory, 'package.json'), 'utf8'),
+    );
+    for (const [key, file] of Object.entries(exports)) {
+      if (typeof file !== 'string') continue;
+      workspaceExports.set(name + key.slice(1), [join(directory, file)]);
+    }
+  }
   return (path, specifier) => {
     const candidates = specifier.startsWith('.')
       ? [resolve(root, dirname(path), specifier)]
-      : (config.compilerOptions.paths[specifier] ?? []).map((name) =>
-          resolve(root, name),
-        );
+      : (
+          config.compilerOptions.paths[specifier] ??
+          workspaceExports.get(specifier) ??
+          []
+        ).map((name) => resolve(root, name));
     for (const candidate of candidates) {
       const implicit = extensions.flatMap((ext) => [
         candidate + ext,

@@ -29,7 +29,7 @@ description: 用于任何改动 AllRice 用户可见界面的 PR，包括插件�
 - 按钮、输入、下拉、搜索、焦点、文件行、标签、徽标、弹框、抽屉和外框先用已有共用组件及公开参数。找不到时先提出共用组件方案，不在页面另画一套。
 - AllRice 新增颜色、字号、间距、圆角、阴影使用所属区域现有 token。查 `packages/ui/src/tokens.css`、DSH 的 `design-platform.css` 与 `ui-*-tokens.css`；管理页另遵守 [管理端设计规范](../../../docs/development/admin-design-system.md)。缺 token 先列缺口，不任意造数值或修改上游同步文件，不宣称旧硬编码已清零。
 - 浮层及 portal 验证实际主题作用域：弹框、下拉、提示必须与所在区域一致；同时检查文字、边框、遮罩、焦点和禁用态。
-- token 检查脚本尚待单独任务实现；目前靠代码检查和视觉证据，不能把脚本计划写成已通过的检查。
+- 4.0 使用 [DSH 原生前端规范](../../../docs/development/allrice-4.0-dsh-ui.md) 和 `node scripts/dsh-ui-style-gate.mjs` 检查公开原语、CSS Modules 键与新增视觉值。继续保留真实宿主的视觉验收。
 
 ## 3. 布局与状态
 
@@ -85,4 +85,4 @@ description: 用于任何改动 AllRice 用户可见界面的 PR，包括插件�
 
 ## 12. 待后续工具任务
 
-组件预览页、token/组件登记检查、页面测试覆盖检查、回执检查均另派，本次只有规范文档。脚本需区分批准例外、上游源码与 AllRice 样式；未就位前人工检查，不虚报自动拦截。落地后补入口，不复制 AGENTS.md。
+4.0 的静态检查见 [DSH 原生前端规范](../../../docs/development/allrice-4.0-dsh-ui.md#5-静态门禁)。此处的视觉验收与回执清单仍用于人工核对。

@@ -684,14 +684,14 @@ suite(
         try {
           await page.goto(origin + '/?theme=' + theme);
           await row.waitFor();
-          await page.evaluate(() =>
-            window.__panelDataFixture.holdReferencePreparation(),
-          );
-
+          let usedCount = 0;
           for (const kind of ['files', 'materials'] as const) {
             await control(page, 'list', kind);
             await row.waitFor();
             expect(await rows.count()).toBeGreaterThan(1);
+            await page.evaluate(() =>
+              window.__panelDataFixture.holdReferencePreparation(),
+            );
             const baseline = await layout();
             const quote = row.getByRole('button', { name: /^引用到对话/ });
             await screenshot(kind + '-before');
@@ -731,9 +731,81 @@ suite(
                 )
                 .at(-1)?.aborted,
             ).toBe(true);
-            expect((await evidence(page)).used).toEqual([]);
+            expect((await evidence(page)).used).toHaveLength(usedCount);
+
+            await quote.click();
+            await status.waitFor();
+            expect(await layout()).toEqual(baseline);
+            await page.evaluate(() =>
+              window.__panelDataFixture.finishReferencePreparation(),
+            );
+            await cancel.waitFor({ state: 'detached' });
+            expect(await layout()).toEqual(baseline);
+            expect((await evidence(page)).used).toHaveLength(++usedCount);
+            await screenshot(kind + '-complete');
           }
 
+          await control(page, 'list', 'materials');
+          await page
+            .context()
+            .grantPermissions(['clipboard-read', 'clipboard-write']);
+          await page.evaluate(() => {
+            window.__panelDataFixture.setReferenceExcerpt(
+              '销售正文与统计口径对齐，确认每季项目和经营数据。'.repeat(5),
+            );
+            window.__panelDataFixture.holdReferencePreparation();
+          });
+          const search = panel.getByRole('searchbox');
+          await search.fill('销售正文');
+          await row.locator('mark').first().waitFor();
+          const searchIdle = await layout();
+          const excerptWidth = () =>
+            row
+              .locator('mark')
+              .first()
+              .evaluate(
+                (node) =>
+                  node.parentElement!.parentElement!.getBoundingClientRect()
+                    .width,
+              );
+          const idleExcerptWidth = await excerptWidth();
+          const quoteSearchResult = row.getByRole('button', {
+            name: '引用到对话',
+            exact: true,
+          });
+          await quoteSearchResult.click();
+          await cancel.waitFor();
+          expect(await layout()).toEqual(searchIdle);
+          expect(await excerptWidth()).toBe(idleExcerptWidth);
+          await screenshot('materials-search-pending');
+
+          await row
+            .getByRole('button', { name: '资料选项 ' + firstFile })
+            .click();
+          await page
+            .getByRole('menuitem', { name: '复制链接', exact: true })
+            .click();
+          await expect
+            .poll(
+              async () =>
+                await page.evaluate(() => navigator.clipboard.readText()),
+            )
+            .toContain('reference');
+          expect(await cancel.isVisible()).toBe(true);
+          expect(await quoteSearchResult.isDisabled()).toBe(true);
+          await cancel.click();
+          expect(await cancel.count()).toBe(0);
+          expect(await quoteSearchResult.isEnabled()).toBe(true);
+          expect(
+            (await evidence(page)).calls
+              .filter(({ method }) => method === 'selectMaterial')
+              .at(-1)?.aborted,
+          ).toBe(true);
+          expect((await evidence(page)).used).toHaveLength(usedCount);
+
+          await page.evaluate(() =>
+            window.__panelDataFixture.holdReferencePreparation(),
+          );
           await control(page, 'list', 'files');
           await row
             .getByRole('button', { name: firstFile, exact: true })
@@ -752,7 +824,7 @@ suite(
           await screenshot('preview-pending');
           await cancel.click();
           await cancel.waitFor({ state: 'detached' });
-          expect((await evidence(page)).used).toEqual([]);
+          expect((await evidence(page)).used).toHaveLength(usedCount);
         } finally {
           await page.close();
         }

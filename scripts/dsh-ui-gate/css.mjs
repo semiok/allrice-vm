@@ -19,18 +19,18 @@ const keywords =
 const allowedToken =
   /^(?:--(?:dsw-|ar-)[\w-]+|--ds-font-family-code|--dsh-content-font-size(?:-delta)?)$/;
 
+const visualProperty = (property) =>
+  colors.test(property) ||
+  sizes.test(property) ||
+  /^font(?:-family)?$/.test(property);
+const tokenNames = (value) =>
+  [...value.matchAll(/var\(\s*(--[\w-]+)/g)].map((match) => match[1]);
+
 export function hardcodedVisual(property, value) {
-  if (!(
-    colors.test(property) ||
-    sizes.test(property) ||
-    property === 'font-family'
-  )) {
-    return false;
-  }
+  if (!visualProperty(property)) return false;
   const withoutImportance = value.replace(/\s*!important\s*$/i, '').trim();
   if (keywords.test(withoutImportance)) return false;
-  const variables = [...value.matchAll(/var\(\s*(--[\w-]+)/g)];
-  if (variables.some((match) => !allowedToken.test(match[1]))) return true;
+  if (tokenNames(value).some((name) => !allowedToken.test(name))) return true;
   // Inspect var() fallbacks too. A valid token must not hide a new raw value.
   const literal = withoutImportance
     .replace(/var\(\s*--[\w-]+\s*,?/g, '(')
@@ -48,8 +48,12 @@ export function hardcodedVisual(property, value) {
       )
     );
   }
-  if (property === 'font-family') {
-    return literal.replace(/[(),\s]/g, '').length > 0;
+  if (/^font(?:-family)?$/.test(property)) {
+    return (
+      !/^(?:caption|icon|menu|message-box|small-caption|status-bar)$/.test(
+        literal,
+      ) && literal.replace(/[(),\s]/g, '').length > 0
+    );
   }
   if (
     /#[\da-f]{3,8}\b|\b(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)\s*\(/i.test(
@@ -64,6 +68,45 @@ export function hardcodedVisual(property, value) {
       .replace(/-?(?:\d*\.)?\d+(?:[a-z%]+)?/g, '')
       .match(/[a-z][a-z-]*/g) ?? [];
   return words.some((word) => !colorSyntax.has(word));
+}
+
+/** Follow authored custom properties across the reachable stylesheets and
+ * inline declarations. An alias must not hide a literal visual value. */
+export function createVisualTracker() {
+  const definitions = new Map();
+  const references = [];
+  return {
+    inspect(property, value, report) {
+      if (property.startsWith('--')) {
+        const declarations = definitions.get(property) ?? [];
+        declarations.push({ value, report });
+        definitions.set(property, declarations);
+      } else if (visualProperty(property)) {
+        if (hardcodedVisual(property, value)) report();
+        for (const name of tokenNames(value)) references.push([property, name]);
+      }
+    },
+    finish() {
+      const seen = new Set();
+      const reported = new Set();
+      for (const [property, name] of references) {
+        const key = property + ':' + name;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        for (const definition of definitions.get(name) ?? []) {
+          if (
+            !reported.has(definition) &&
+            hardcodedVisual(property, definition.value)
+          ) {
+            reported.add(definition);
+            definition.report();
+          }
+          for (const alias of tokenNames(definition.value))
+            references.push([property, alias]);
+        }
+      }
+    },
+  };
 }
 
 function selectorText(css, rule) {
@@ -118,7 +161,8 @@ function readClasses(node, local, classes, restore) {
   }
 }
 
-export function scanCss(css, report = () => {}) {
+export function scanCss(css, report = () => {}, tracker) {
+  const visuals = tracker ?? createVisualTracker();
   const tree = parser.parse(css);
   const classes = new Set();
   const imports = [];
@@ -149,14 +193,14 @@ export function scanCss(css, report = () => {}) {
     }
     if (node.type === 'css-decl') {
       const value = node.value?.text?.trim() ?? '';
-      if (hardcodedVisual(node.prop, value)) {
+      visuals.inspect(node.prop, value, () =>
         report(
           'visual-token',
           [...scope, node.prop, value],
           node.source.start.line,
           `${node.prop}: ${value}`,
-        );
-      }
+        ),
+      );
       if (node.prop === 'composes' || node.prop === 'compose-with') {
         const specifier = value.match(/\bfrom\s+["']([^"']+)["']/)?.[1];
         if (specifier) imports.push(specifier);
@@ -165,5 +209,6 @@ export function scanCss(css, report = () => {}) {
     for (const child of node.nodes ?? []) visit(child, scope);
   }
   visit(tree, []);
+  if (!tracker) visuals.finish();
   return { classes, imports };
 }

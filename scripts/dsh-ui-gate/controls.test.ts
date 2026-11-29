@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { scanControls } from './controls.mjs';
-import { scanCss } from './css.mjs';
-import { importsOf, ownSource, sourceFile } from './scope.mjs';
+import { createVisualTracker, scanCss } from './css.mjs';
+import { createResolver, importsOf, ownSource, sourceFile } from './scope.mjs';
 import { newExceptions, unapproved } from '../dsh-ui-style-gate.mjs';
 
 const css = scanCss(String.raw`
@@ -60,14 +60,22 @@ describe('DSH UI gate', () => {
     `);
     expect(issues.map(({ rule }) => rule)).toEqual(Array(4).fill('css-member'));
     expect(issues[0]?.detail).toContain('style.nameInput');
+    expect(
+      audit(`
+      import style from './view.module.css';
+      const {form, ['procedureItem']: procedure} = style;
+    `).map(({ detail }) => detail),
+    ).toEqual([
+      "['procedureItem']: procedure is absent from ./view.module.css",
+    ]);
   });
 
   it('rejects raw values in style objects and in CSS including a token fallback', () => {
     expect(
       audit(`
-      const a = <div style={{backgroundColor: 'rgb(8, 8, 8)', fontSize: 14, borderRadius: 'var(--dsw-radius-md)'}} />;
+      const a = <div style={{backgroundColor: 'rgb(8, 8, 8)', ['fontSize']: 14, font: '20px Arial', borderRadius: 'var(--dsw-radius-md)'}} />;
     `).map(({ rule }) => rule),
-    ).toEqual(['visual-token', 'visual-token']);
+    ).toEqual(['visual-token', 'visual-token', 'visual-token']);
     const diagnostics: string[] = [];
     scanCss(
       `
@@ -87,6 +95,70 @@ describe('DSH UI gate', () => {
     ]);
   });
 
+  it('rejects a raw value passed through custom token chains across files and JSX', () => {
+    const tracker = createVisualTracker();
+    const diagnostics: string[] = [];
+    const report = (
+      _rule: string,
+      _identity: unknown,
+      _line: number,
+      detail: string,
+    ) => diagnostics.push(detail);
+    scanCss(
+      `
+      .row {
+        --ar-row-ink: #a00;
+        --ar-row-tone: var(--ar-row-ink);
+        --ar-row-trim: var(--dsw-radius-sm);
+        --ar-row-width: 185px;
+        inline-size: var(--ar-row-width);
+      }
+    `,
+      report,
+      tracker,
+    );
+    scanControls(
+      sourceFile(
+        'face.tsx',
+        `
+      const node = <div style={{color:'var(--ar-row-tone)',
+        borderRadius:'var(--ar-row-trim)', '--ar-test-type': '16px Arial',
+      }} />;
+    `,
+      ),
+      () => css,
+      report,
+      { tracker },
+    );
+    scanCss('.row {font: var(--ar-test-type)}', report, tracker);
+    tracker.finish();
+    expect(diagnostics.sort()).toEqual([
+      '--ar-row-ink: #a00',
+      '--ar-test-type: 16px Arial',
+    ]);
+  });
+
+  it('checks the owned CSS members used by a synchronized upstream component', () => {
+    const diagnostics: string[] = [];
+    scanControls(
+      sourceFile(
+        'Copied.tsx',
+        `
+      import host from '../../file-row.module.css';
+      import upstream from './FileRow.module.css';
+      const node = <button className={upstream.core + host.form + host.missing} />;
+    `,
+      ),
+      (specifier: string) => (specifier.startsWith('../') ? css : undefined),
+      (rule: string, _identity: unknown, _line: number, detail: string) =>
+        diagnostics.push(rule + ' ' + detail),
+      { cssOnly: true },
+    );
+    expect(diagnostics).toEqual([
+      'css-member host.missing is absent from ../../file-row.module.css',
+    ]);
+  });
+
   it('includes static and lazy code imports and excludes synchronized or test source', () => {
     expect([
       ...importsOf(
@@ -100,6 +172,12 @@ describe('DSH UI gate', () => {
         ),
       ),
     ]).toEqual(['./wrapper', './export', './delayed', './view.module.css']);
+    expect(
+      createResolver(process.cwd())(
+        'apps/web/app/layout.tsx',
+        '@allrice/ui/tokens.css',
+      ),
+    ).toBe('packages/ui/src/tokens.css');
     expect(ownSource('apps/web/app/chatflow/4.0/page.tsx')).toBe(true);
     expect(ownSource('apps/web/app/chatflow/dsh-upstream/FileRow.tsx')).toBe(
       false,

@@ -4,13 +4,14 @@ import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { scanControls } from './dsh-ui-gate/controls.mjs';
-import { scanCss } from './dsh-ui-gate/css.mjs';
+import { createVisualTracker, scanCss } from './dsh-ui-gate/css.mjs';
 import {
   createResolver,
   importsOf,
   ownSource,
   productionRoots,
   sourceFile,
+  traceableSource,
 } from './dsh-ui-gate/scope.mjs';
 
 const baselinePath = 'scripts/dsh-ui-gate/baseline.json';
@@ -20,6 +21,7 @@ export function inspectUi(root) {
   const issues = [];
   const visited = new Set();
   const css = new Map();
+  const tracker = createVisualTracker();
   const resolveLocal = createResolver(root);
   function reportFor(file) {
     return (rule, identity, line, detail) => {
@@ -30,15 +32,19 @@ export function inspectUi(root) {
     };
   }
   function readCss(file) {
-    if (!css.has(file))
+    if (!css.has(file)) {
+      const input = readFileSync(join(root, file), 'utf8');
       css.set(
         file,
-        scanCss(readFileSync(join(root, file), 'utf8'), reportFor(file)),
+        ownSource(file)
+          ? scanCss(input, reportFor(file), tracker)
+          : scanCss(input),
       );
+    }
     return css.get(file);
   }
   function trace(file) {
-    if (!ownSource(file) || visited.has(file)) return;
+    if (!traceableSource(file) || visited.has(file)) return;
     visited.add(file);
     if (file.endsWith('.css')) {
       for (const specifier of readCss(file).imports) follow(file, specifier);
@@ -46,18 +52,16 @@ export function inspectUi(root) {
     }
     const source = sourceFile(file, readFileSync(join(root, file), 'utf8'));
     for (const specifier of importsOf(source)) follow(file, specifier);
+    const cssOnly = !ownSource(file);
     scanControls(
       source,
       (specifier) => {
         const path = resolveLocal(file, specifier);
-        return (
-          path &&
-          (ownSource(path)
-            ? readCss(path)
-            : scanCss(readFileSync(join(root, path), 'utf8')))
-        );
+        if (path && (ownSource(path) || !cssOnly)) return readCss(path);
+        if (!path && !cssOnly) return { classes: new Set() };
       },
       reportFor(file),
+      { tracker, cssOnly },
     );
   }
   function follow(file, specifier) {
@@ -65,7 +69,8 @@ export function inspectUi(root) {
     if (path) trace(path);
   }
   for (const entry of productionRoots(root)) trace(entry);
-  return { issues, files: visited.size };
+  tracker.finish();
+  return { issues, files: [...visited].filter(ownSource).length };
 }
 
 function entries(baseline, includeGroupA) {

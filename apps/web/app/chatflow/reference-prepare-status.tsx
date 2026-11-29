@@ -7,17 +7,27 @@ export function ReferencePrepareStatus({
   fileName,
   onCancel,
   inline = false,
+  reserved = false,
   className,
 }: {
   fileName: string;
   onCancel: () => void;
   inline?: boolean;
+  reserved?: boolean;
   className?: string;
 }) {
   const message = `正在准备“${fileName}”…`;
   return (
-    <span className={inline ? css.inline : className}>
-      <span role="status" aria-label={inline ? message : undefined}>
+    <span
+      className={inline ? css.inline : className}
+      data-reserved={reserved || undefined}
+      aria-hidden={reserved || undefined}
+      inert={reserved || undefined}
+    >
+      <span
+        role={reserved ? undefined : 'status'}
+        aria-label={inline && !reserved ? message : undefined}
+      >
         {inline ? '准备中…' : message}
       </span>{' '}
       <Button

@@ -1,6 +1,6 @@
 # AllRice 4.0 DSH 原生前端规范
 
-本文依据锁定的 DSH `0.2.1-rc.2` 已发布包源码和类型声明。更新 DSH 时同步核对公开原语和 token。
+本文依据锁定的 DSH `0.2.1-rc.2` 已发布包源码和类型声明。更新 DSH 时同步核对公开原语和 token。设计确认、视觉验收和交付回执按现有 [AllRice 前端规范与验收清单](../../.agents/skills/allrice-frontend/SKILL.md) 执行。
 
 ## 1. 从真实宿主和公开导出开始
 
@@ -52,9 +52,9 @@
 
 在仓库根目录运行 `node scripts/dsh-ui-style-gate.mjs`。CI validate 把同一次运行的 PR 基线传给 `--base`，限制既有例外只能减少。检查不需要启动服务或浏览器。
 
-- 范围从 Next 的 4.0 页与 route、两层宿主 layout 和实际构建的员工 profile 贡献入口开始。继续读取静态导入、导出、字面 lazy import、require 及本地 CSS import。上游同步文件另由 `pnpm dsh-ui:verify` 验证。
+- 范围从 Next 的 4.0 页与 route、两层宿主 layout 和实际构建的员工 profile 贡献入口开始。继续读取静态导入、导出、字面 lazy import、require 及本地 CSS import，检查上游组件引用的自有样式。上游同步文件另由 `pnpm dsh-ui:verify` 验证。
 - 可见的自有 `button`、`input`、`select` 和 `textarea` 使用 DSH 原语或已有语义包装。保留有可访问可见触发器的隐藏文件选择器；单选保留浏览器键盘语义并使用主题样式。例外记录包含文件与精确语法指纹，复制或更改节点后重新校验。
 - 静态 CSS Modules 成员必须存在于样式表。检查点号和字面下标，含本地选择器、组合样式和转义类名。动态成员用受控键映射及对应浏览器回归。
-- 新增的颜色、背景色、描边色、阴影、字体和圆角使用 DSH 或 AllRice 的语义 token。视觉字面量检查 CSS 声明和静态 JSX 样式。已核的历史声明按文件、选择器、属性和值保留指纹。正常内容尺寸、断点、图片和 SVG 几何由所在组件控制。
+- 新增的颜色、背景色、描边色、阴影、字体和圆角使用 DSH 或 AllRice 的语义 token。视觉字面量检查 CSS 声明和静态 JSX 样式，并沿实际用于视觉属性的自有 token 定义追查字面量。已核的历史声明按文件、选择器、属性和值保留指纹。正常内容尺寸、断点、图片和 SVG 几何由所在组件控制。
 - 临时 `group-a-pending` 条目记录 A 组仍待替换的原始控件与缺失成员。A+B 合流时删除该组并运行 `node scripts/dsh-ui-style-gate.mjs --without-group-a-pending`，剩余节点按文件和行号定位。字号或颜色历史值的精确基线也随相应模块收敛。
 - 静态检查无法验证运行期的 slot、计算样式、可访问名和键盘行为。对应改动在实际受管 iframe 或正式产品组件里留 1440/390 × 亮/暗原图，保留主题、浏览器版本、设备像素比和焦点／取消／重试等断言。

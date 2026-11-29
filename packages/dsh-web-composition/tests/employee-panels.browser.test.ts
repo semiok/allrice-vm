@@ -1104,6 +1104,10 @@ suite('installed native employee panels with synthetic business owner', () => {
     async (width, theme) => {
       await page.setViewportSize({ width, height: 1000 });
       await command('setTheme', theme);
+      await page.waitForFunction(
+        (dark) => document.body.hasAttribute('data-ds-dark-theme') === dark,
+        theme === 'dark',
+      );
       let reads = 0;
       await page.route('**/api/present.host', (route) => {
         reads++;
@@ -1124,6 +1128,7 @@ suite('installed native employee panels with synthetic business owner', () => {
       const group = card.locator('..');
       const error = group.getByText('无法读取主机桌面信息', { exact: true });
       await error.waitFor();
+      await group.scrollIntoViewIfNeeded();
       const retry = group.getByRole('button', { name: '重试', exact: true });
       expect(await retry.isVisible()).toBe(true);
       expect(
@@ -1154,8 +1159,13 @@ suite('installed native employee panels with synthetic business owner', () => {
         path: join(artifacts, `b-${width}-${theme}-delivery-headless.png`),
       });
       await card.evaluate((node) => {
-        node.addEventListener('click', () =>
-          node.setAttribute('data-fixture-bubbled', 'true'),
+        document.addEventListener(
+          'click',
+          (event) => {
+            if (event.composedPath().includes(node))
+              node.setAttribute('data-fixture-bubbled', 'true');
+          },
+          { once: true },
         );
       });
       await action.click();

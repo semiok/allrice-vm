@@ -857,7 +857,7 @@ function PublicationForm({
             <Button
               type="button"
               variant="outline"
-              className={css.download}
+              size="md"
               onClick={() =>
                 void download.download(
                   (signal) =>

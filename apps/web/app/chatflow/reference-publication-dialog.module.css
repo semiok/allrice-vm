@@ -174,16 +174,12 @@
   margin-top: 24px;
   flex-wrap: wrap;
 }
-.actions > button,
 .download {
   min-height: 36px;
   padding: 7px 14px;
-  border-radius: 12px;
-  font-size: 14px;
-  line-height: 20px;
+  border-radius: var(--dsw-radius-md);
+  font: var(--dsw-font-s-14, var(--ar-font-body));
   font-weight: 500;
-}
-.download {
   display: inline-flex;
   align-items: center;
   gap: 6px;

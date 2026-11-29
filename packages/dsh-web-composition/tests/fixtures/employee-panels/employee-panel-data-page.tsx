@@ -53,7 +53,8 @@ files[2]!.sources[0]!.employeeName = 'Mika';
 files[2]!.favorite = true;
 let references = structuredClone(sample.references);
 let state: PanelDataState = 'list';
-let holdReferencePreparation = false;
+let referenceExcerpt = '销售正文与统计口径';
+let referencePreparationGate: PromiseWithResolvers<void> | undefined;
 let metadataStatus: number | undefined;
 let metadataCode: string | undefined;
 let publicationReplyLost = false;
@@ -84,15 +85,18 @@ async function call(
     },
     { once: true },
   );
-  if (
-    state === 'loading' ||
-    (holdReferencePreparation && name === 'selectMaterial')
-  )
-    await new Promise<never>((_resolve, reject) => {
-      signal.addEventListener('abort', () => reject(signal.reason), {
-        once: true,
-      });
-    });
+  const gate = name === 'selectMaterial' ? referencePreparationGate : undefined;
+  if (state === 'loading' || gate) {
+    const aborted = Promise.withResolvers<never>();
+    const onAbort = () => aborted.reject(signal.reason);
+    signal.throwIfAborted();
+    signal.addEventListener('abort', onAbort, { once: true });
+    try {
+      await Promise.race([aborted.promise, ...(gate ? [gate.promise] : [])]);
+    } finally {
+      signal.removeEventListener('abort', onAbort);
+    }
+  }
   signal.throwIfAborted();
   if (state === 'denied')
     throw Object.assign(Error('当前权限已撤销或不允许此操作。'), {
@@ -125,9 +129,9 @@ const bound = createEmployeePanelDataClient({
       matches: q.query
         ? visible.map((r) => ({
             revisionId: r.revisionId,
-            content: '销售正文与统计口径',
+            content: referenceExcerpt,
             start: 0,
-            end: 10,
+            end: referenceExcerpt.length,
             locations: [],
             warnings: [],
           }))
@@ -193,7 +197,7 @@ const bound = createEmployeePanelDataClient({
     const reference =
       sample.references[files.findIndex((f) => f.objectId === input.objectId)]!;
     return {
-      reference: holdReferencePreparation
+      reference: referencePreparationGate
         ? { ...reference, processing: 'processing' }
         : reference,
     };
@@ -203,7 +207,7 @@ const bound = createEmployeePanelDataClient({
     const reference = references.find(
       (r) => r.revisionId === input.revisionId,
     )!;
-    return holdReferencePreparation
+    return referencePreparationGate
       ? { ...reference, processing: 'processing' }
       : reference;
   },
@@ -408,8 +412,15 @@ function Fixture() {
       rejectNextPublication(status = 409) {
         publicationRejected = status;
       },
+      setReferenceExcerpt(value) {
+        referenceExcerpt = value;
+      },
       holdReferencePreparation() {
-        holdReferencePreparation = true;
+        referencePreparationGate = Promise.withResolvers<void>();
+      },
+      finishReferencePreparation() {
+        referencePreparationGate?.resolve();
+        referencePreparationGate = undefined;
       },
       holdPublication() {
         publicationGate = Promise.withResolvers<void>();

@@ -379,21 +379,23 @@ export function EnterpriseMaterialsPanel(props: {
       if (current.current === identity && active.current) {
         const notice = '链接已复制，查看仍需资料访问权限';
         props.onNotice?.(notice);
-        setAction({
-          key: identity,
+        setAction((prior) => ({
           busy: '',
+          ...(prior.key === identity && prior),
+          key: identity,
           error: '',
           notice: props.onNotice ? '' : notice,
-        });
+        }));
       }
     } catch {
       if (current.current === identity && active.current)
-        setAction({
-          key: identity,
+        setAction((prior) => ({
           busy: '',
+          ...(prior.key === identity && prior),
+          key: identity,
           error: '操作未完成，请重试。',
           notice: '',
-        });
+        }));
     }
   }
   async function retry(r: ReferenceRevision) {
@@ -709,6 +711,15 @@ export function EnterpriseMaterialsPanel(props: {
                 .filter((r) => r.publication)
                 .map((r) => {
                   const subtitle = `${r.purpose} · ${r.publication!.publisherId === props.viewerId ? '我' : r.publication!.publisherName} · ${formatFileListDate(r.createdAt)}`;
+                  const searchMatches = query.trim()
+                    ? catalog.matches.filter(
+                        (match) => match.revisionId === r.revisionId,
+                      )
+                    : [];
+                  const preparing =
+                    !!activeAction?.quoting &&
+                    activeAction.busy === r.revisionId;
+                  const reservePreparation = searchMatches.length > 0;
                   return (
                     <FileRow
                       key={r.revisionId}
@@ -732,32 +743,21 @@ export function EnterpriseMaterialsPanel(props: {
                       }
                       subtitle={subtitle}
                       subtitleTitle={subtitle}
-                      supplement={
-                        query.trim()
-                          ? catalog.matches
-                              .filter(
-                                (match) => match.revisionId === r.revisionId,
-                              )
-                              .map((match) => (
-                                <span
-                                  className={css.excerpt}
-                                  key={match.revisionId}
-                                >
-                                  <MarkedExcerpt
-                                    content={match.content}
-                                    query={query.trim()}
-                                  />
-                                </span>
-                              ))
-                          : undefined
-                      }
+                      supplement={searchMatches.map((match) => (
+                        <span className={css.excerpt} key={match.revisionId}>
+                          <MarkedExcerpt
+                            content={match.content}
+                            query={query.trim()}
+                          />
+                        </span>
+                      ))}
                       actions={
                         <>
                           {!props.readOnly &&
-                            activeAction?.quoting &&
-                            activeAction.busy === r.revisionId && (
+                            (preparing || reservePreparation) && (
                               <ReferencePrepareStatus
                                 inline
+                                reserved={!preparing}
                                 fileName={r.fileName}
                                 onCancel={cancelQuote}
                               />
