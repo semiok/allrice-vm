@@ -2795,7 +2795,7 @@ suite(
         expect(await readPersonNativeWebRoster(owner)).toEqual(roster);
         const readRoster = (
           sessionId?: string,
-          viewerId = ownerId,
+          viewerId: string = ownerId,
           employeeInstanceId = instance.id,
         ) =>
           readWorkspace(

@@ -41,12 +41,19 @@ export async function GET(request: Request) {
         request.headers.get('x-allrice-expected-viewer-id') !== context.actor.id
       )
         throw new DataAccessError('authorization_denied');
-      return Response.json(
-        await readDEntryEmployeeDirectory(context, selection, request.signal, {
-          allowEmployeeOnly: expectedSession !== null,
-        }),
-        { headers: { 'cache-control': 'private, no-store' } },
-      );
+      const directory = selection.threadId
+        ? await readDEntryEmployeeDirectory(context, selection, request.signal)
+        : await readDEntryEmployeeDirectory(
+            context,
+            selection,
+            request.signal,
+            {
+              allowEmployeeOnly: true,
+            },
+          );
+      return Response.json(directory, {
+        headers: { 'cache-control': 'private, no-store' },
+      });
     } catch (error) {
       return dEntryErrorResponse(error);
     }
