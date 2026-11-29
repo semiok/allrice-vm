@@ -490,7 +490,6 @@ async function exerciseMultiEmployeeNavigation(
       const conversation = document.querySelector<HTMLElement>(
         '[data-conversation-content]',
       )!;
-      conversation.dataset.contentPhase = 'settling';
       conversation
         .querySelector('input')!
         .setAttribute('data-composer-input', '');
@@ -562,7 +561,7 @@ suite('4.0 browser cold entry', () => {
                 {snapshot.error && <p role="alert">{snapshot.error}</p>}
                 <button onClick={() => setCreating(true)}>创建员工</button>
                 {creating && <EmployeeCreateDialog {...port.createEmployee} personal onClose={() => setCreating(false)}/>}
-                <div data-conversation-region="chat" data-conversation-content data-content-phase="active"><span data-allrice-hero-brand>AllRice</span><div data-composer-seat>{question && <div data-plan-review-key="continued"><button onClick={() => setQuestion(false)}>回答已有问题</button></div>}<label hidden={question}>消息<input data-composer-input={!window.__waitForEditor || undefined} value={draft} onChange={e => {
+                <div data-conversation-region="chat" data-conversation-content data-content-phase={window.__waitForEditor ? 'settling' : 'active'}><span data-allrice-hero-brand>AllRice</span><div data-composer-seat>{question && <div data-plan-review-key="continued"><button onClick={() => setQuestion(false)}>回答已有问题</button></div>}<label hidden={question}>消息<input data-composer-input={!window.__waitForEditor || undefined} value={draft} onChange={e => {
                   setDraft(e.target.value); localStorage.setItem(storageKey, e.target.value);
                 }}/></label></div></div></>;
             }
