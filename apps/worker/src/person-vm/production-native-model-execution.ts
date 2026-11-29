@@ -230,6 +230,9 @@ async function persistExecution(
     cursor: native.attemptCursor!,
     turn: native.attemptTurn ?? null,
     contributingRequestIds,
+    ...(native.scheduledMessageIds && {
+      scheduledMessageIds: native.scheduledMessageIds,
+    }),
     ...(delegated && directRequestIds.length ? { directRequestIds } : {}),
   };
   signal.throwIfAborted();
@@ -352,6 +355,8 @@ async function assertPersistedExecution(
     prompt.vmId !== call.vm.vmId ||
     attempt.vmInstanceId !== call.vm.instanceId ||
     attempt.leaseEpoch !== call.vm.leaseEpoch ||
+    JSON.stringify(attempt.scheduledMessageIds) !==
+      JSON.stringify(call.native.scheduledMessageIds) ||
     attempt.nativeInstanceId !== call.native.instanceId ||
     attempt.profile !== call.native.profile ||
     attempt.sessionId !== call.native.sessionId ||
@@ -424,6 +429,15 @@ type Installed = Awaited<
 const reject = (): never => {
   throw new ModelGatewayError('AUTHORIZATION_DENIED');
 };
+const rejectScheduleEgress = (error: unknown): never => {
+  if (
+    (error instanceof ModelGatewayError &&
+      error.code === 'AUTHORIZATION_DENIED') ||
+    (error instanceof DataAccessError && error.code === 'authorization_denied')
+  )
+    throw new EgressError('DENIED');
+  throw error;
+};
 
 export function createProductionNativeModelExecution(
   deliveryStorage?: StoragePort,
@@ -432,9 +446,9 @@ export function createProductionNativeModelExecution(
 
   return {
     authority: {
-      async assertCall(call, signal) {
+      async assertCall(call, signal, checkpoint) {
         if (!installed) return reject();
-        await installed.assertCall(call, signal);
+        await installed.assertCall(call, signal, checkpoint);
       },
       deliverySignal(call) {
         if (!installed) return reject();
@@ -1631,6 +1645,7 @@ export function createProductionNativeModelExecution(
       async function readAuthorizedCall(
         call: ModelCallBinding,
         signal: AbortSignal,
+        checkpoint?: 'before-wire',
       ) {
         return run(signal, async (active) => {
           const owned = calls.get(call.native.callId);
@@ -1680,9 +1695,28 @@ export function createProductionNativeModelExecution(
           const route = await assertCallRoute(call, active);
           if (owned.scheduled) {
             const final = AbortSignal.any([active, route, profile.revoked]);
+            // Keep async SQL and route work ahead of the final native read.
+            // The wire fence still owns the unreleased request body here.
+            if (checkpoint === 'before-wire')
+              await owned.scope.assertCurrent(final);
             await assertOwnerSchedule(
               profile.owner,
-              (current) => owned.scope.assertCurrent(current),
+              async (current) => {
+                if (checkpoint !== 'before-wire')
+                  return owned.scope.assertCurrent(current);
+                current.throwIfAborted();
+                const now = host.startup.catalog(
+                  call.vm,
+                  call.employeeInstanceId,
+                );
+                now.revoked.throwIfAborted();
+                if (
+                  now.owner !== profile.owner ||
+                  now.bindingRef !== profile.bindingRef ||
+                  calls.get(call.native.callId) !== owned
+                )
+                  return reject();
+              },
               call.native.sessionId,
               owned.scheduled,
               final,
@@ -1692,8 +1726,12 @@ export function createProductionNativeModelExecution(
           return { owner: profile.owner, attempt };
         });
       }
-      async function assertCall(call: ModelCallBinding, signal: AbortSignal) {
-        await readAuthorizedCall(call, signal);
+      async function assertCall(
+        call: ModelCallBinding,
+        signal: AbortSignal,
+        checkpoint?: 'before-wire',
+      ) {
+        await readAuthorizedCall(call, signal, checkpoint);
       }
 
       const webSearch = input.webSearch;
@@ -2038,7 +2076,7 @@ export function createProductionNativeModelExecution(
                   attempt.scheduled,
                   active,
                   true,
-                );
+                ).catch(rejectScheduleEgress);
               let scopeExecutions = executions.get(scope);
               if (!scopeExecutions) {
                 scopeExecutions = new Map();
@@ -2108,16 +2146,7 @@ export function createProductionNativeModelExecution(
                 binding,
                 kind,
                 active,
-              ).catch((error: unknown) => {
-                if (
-                  (error instanceof ModelGatewayError &&
-                    error.code === 'AUTHORIZATION_DENIED') ||
-                  (error instanceof DataAccessError &&
-                    error.code === 'authorization_denied')
-                )
-                  throw new EgressError('DENIED');
-                throw error;
-              });
+              ).catch(rejectScheduleEgress);
             if (!matched) return reject();
             const {
               scope,
@@ -2292,6 +2321,7 @@ export function createProductionNativeModelExecution(
                     response.end(JSON.stringify({ reference }));
                   } catch (error) {
                     revoke();
+                    if (scheduled) return rejectScheduleEgress(error);
                     throw error;
                   } finally {
                     signal.removeEventListener('abort', abort);

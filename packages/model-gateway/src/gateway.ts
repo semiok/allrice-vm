@@ -390,11 +390,20 @@ export function createModelGateway(options: {
           controller.abort(new Error('model_gateway_client_disconnected'));
       };
       response.on('close', onClose);
-      const assertCurrent = async (currentSignal: AbortSignal) => {
+      const assertCurrent = async (
+        currentSignal: AbortSignal,
+        checkpoint?: 'before-wire',
+      ) => {
         currentSignal.throwIfAborted();
         if (closed || revoked.has(key))
           throw new ModelGatewayError('ADMISSION_CLOSED');
-        await options.authority.assertCall(binding, currentSignal);
+        if (checkpoint)
+          await options.authority.assertCall(
+            binding,
+            currentSignal,
+            checkpoint,
+          );
+        else await options.authority.assertCall(binding, currentSignal);
         currentSignal.throwIfAborted();
       };
       try {

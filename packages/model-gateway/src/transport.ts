@@ -186,7 +186,7 @@ export function createMeteredTransport(options: {
   store: ModelGatewayStore;
   provider: GatewayProvider;
   signal: AbortSignal;
-  assertCurrent(signal: AbortSignal): Promise<void>;
+  assertCurrent(signal: AbortSignal, checkpoint?: 'before-wire'): Promise<void>;
   withContextCurrent?(
     signal: AbortSignal,
     authority: ModelDispatchAuthority | void,
@@ -452,7 +452,8 @@ export function createMeteredTransport(options: {
               requestSignal,
               authority,
               async () => {
-                if (scheduled) await options.assertCurrent(requestSignal);
+                if (scheduled)
+                  await options.assertCurrent(requestSignal, 'before-wire');
                 requestSignal.throwIfAborted();
                 authority?.assertCurrent();
                 if (authorized)
@@ -486,7 +487,7 @@ export function createMeteredTransport(options: {
           }
           response = await sending;
         } else {
-          if (scheduled) await options.assertCurrent(requestSignal);
+          if (scheduled) throw new ModelGatewayError('UNSUPPORTED_UPSTREAM');
           requestSignal.throwIfAborted();
           authority?.assertCurrent();
           dispatched = true;

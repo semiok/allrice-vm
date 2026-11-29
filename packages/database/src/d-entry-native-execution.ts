@@ -62,6 +62,11 @@ const attempt = z
     cursor: z.number().int().nonnegative(),
     turn: z.number().int().nullable(),
     contributingRequestIds: z.array(z.string().min(1)),
+    scheduledMessageIds: z
+      .array(z.string().min(1).max(256))
+      .min(1)
+      .max(64)
+      .optional(),
     directRequestIds: z.array(z.string().min(1)).optional(),
   })
   .strict();
@@ -545,6 +550,7 @@ async function checkCurrentRunJournal(
   signal: AbortSignal,
   leaseOwner?: string,
   lock = false,
+  terminal = false,
 ) {
   signal.throwIfAborted();
   const { prompt } = candidate;
@@ -562,8 +568,10 @@ async function checkCurrentRunJournal(
   // A current local owner may close its own previously admitted scheduled
   // Run after membership revocation. Retained disk reads keep their gate.
   const localScheduleTerminal =
+    terminal &&
     !leaseOwner &&
-    prompt.source === 'dsh-native-schedule' &&
+    (prompt.source === 'dsh-native-schedule' ||
+      candidate.attempt.scheduledMessageIds) &&
     candidate.attempt.vmInstanceId === owner.vmInstanceId &&
     candidate.attempt.leaseEpoch === owner.leaseEpoch;
   if ((lock || leaseOwner) && !localScheduleTerminal) {
@@ -708,6 +716,7 @@ export async function publishDEntryNativeRunTerminal(
         authority.owner,
         signal,
         authority.leaseOwner,
+        true,
         true,
       ))
     )
