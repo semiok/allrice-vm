@@ -17,7 +17,7 @@ const sizes =
 const keywords =
   /^(?:none|transparent|currentcolor|inherit|initial|revert(?:-layer)?|unset|auto|normal)$/i;
 const allowedToken =
-  /^(?:--(?:dsw-|ar-)[\w-]+|--ds-font-family-code|--dsh-content-font-size(?:-delta)?)$/;
+  /^(?:--(?:dsw-|ar-)[\w-]+|--ds-font-family-code|--dsh-(?:content|code|terminal)-font-(?:size|delta)(?:-secondary)?)$/;
 
 const visualProperty = (property) =>
   colors.test(property) ||

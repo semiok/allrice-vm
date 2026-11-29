@@ -7,7 +7,11 @@ import {
   ownedSource,
   sourceFile,
 } from './scope.mjs';
-import { newExceptions, unapproved } from '../dsh-ui-style-gate.mjs';
+import {
+  nativeVisualTokens,
+  newExceptions,
+  unapproved,
+} from '../dsh-ui-style-gate.mjs';
 
 const css = scanCss(String.raw`
 .form, .box:hover, :local(.native) :global(.excluded), .\31 row {
@@ -182,8 +186,10 @@ describe('DSH UI gate', () => {
       const defaults = { Submit: 'button' as const, classes: styles };
       const kit = { ...defaults, Submit: Button, classes: { nameInput: '' } };
       const order = { Submit: 'button' as const, ...{Submit: Button} };
+      const submitKey = 'Submit' as const;
+      const computed = { ...defaults, [submitKey]: Button };
       const replaced = { ...{ style: {color: 'red'} }, style: { color: 'var(--ar-text)' } };
-      const view = <><kit.Submit className={kit.classes.nameInput} /><order.Submit {...replaced}/></>;
+      const view = <><kit.Submit className={kit.classes.nameInput} /><order.Submit {...replaced}/><computed.Submit /></>;
     `),
     ).toEqual([]);
     expect(
@@ -196,6 +202,24 @@ describe('DSH UI gate', () => {
       '<button> needs a DSH primitive or a reviewed styled exception',
       '<input> needs a DSH primitive or a reviewed styled exception',
     ]);
+  });
+
+  it('checks only the effective JSX style attribute for known overrides', () => {
+    expect(
+      audit(
+        `<div {...{style: {color: 'red'}}} style={{color: 'var(--ar-text)'}} />`,
+      ),
+    ).toEqual([]);
+    expect(
+      audit(
+        `<div style={{color: 'red'}} {...{style: {color: 'var(--ar-text)'}}} />`,
+      ),
+    ).toEqual([]);
+    expect(
+      audit(
+        `const override = enabled ? {style: {color: 'var(--ar-text)'}} : {}; const div = <div style={{color: 'red'}} {...override} />`,
+      ).map(({ detail }) => detail),
+    ).toEqual(['color: red']);
   });
 
   it('rejects a raw value passed through custom token chains across files and JSX', () => {
@@ -259,6 +283,27 @@ describe('DSH UI gate', () => {
     expect(diagnostics).toEqual([
       'background: var(--dsw-alias-bg-l1) uses undefined token --dsw-alias-bg-l1',
       '--ar-bad: var(--dsw-alias-bg-l1) uses undefined token --dsw-alias-bg-l1',
+    ]);
+  });
+
+  it('reads the locked runtime font settings and CSS font deltas', () => {
+    const tracker = createVisualTracker(nativeVisualTokens());
+    const diagnostics: string[] = [];
+    scanCss(
+      `
+      .content { font-size: var(--dsh-content-font-size); }
+      .code { font-size: var(--dsh-code-font-size); }
+      .secondary { font-size: var(--dsh-content-font-size-secondary); }
+      .heading { font-size: calc(var(--dsw-font-l-20-font-size) + var(--dsh-content-font-delta)); }
+      .typo { font-size: var(--dsh-content-font-size-delta); }
+      `,
+      (_rule: string, _identity: unknown, _line: number, detail: string) =>
+        diagnostics.push(detail),
+      tracker,
+    );
+    tracker.finish();
+    expect(diagnostics).toEqual([
+      'font-size: var(--dsh-content-font-size-delta)',
     ]);
   });
 
@@ -358,6 +403,13 @@ describe('DSH UI gate', () => {
         ?.identity;
     expect(foreground('<main><aside style={style}/></main>')).not.toEqual(
       foreground('<main><section style={style}/></main>'),
+    );
+    const slot = (name: string) =>
+      audit(
+        `ctx.slots.inject('${name}', () => React.createElement('div', { style: { fontSize: 12 } }));`,
+      )[0]?.identity;
+    expect(slot('conversation.composer')).not.toEqual(
+      slot('sidebar.right.pane.tab.title'),
     );
   });
 });

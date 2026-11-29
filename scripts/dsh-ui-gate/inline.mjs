@@ -87,12 +87,22 @@ export function staticExpressions(source) {
     ) {
       const [object, key] = member(node);
       if (key !== undefined)
-        for (const [property, value] of properties(object, ancestors)) {
-          if (nameOf(property.name, source) === key)
-            yield* values(value, ancestors);
-        }
+        for (const [, value] of lookup(object, key, ancestors).assignments)
+          yield* values(value, ancestors);
     } else yield node;
   }
+  function resolveProperty(records, prior) {
+    const survives =
+      !records.length || records.some((entry) => !entry || entry.optional);
+    return {
+      optional: survives && (!prior || prior.optional),
+      assignments: [
+        ...(survives && prior ? prior.assignments : []),
+        ...records.flatMap((entry) => entry?.assignments ?? []),
+      ],
+    };
+  }
+
   function* propertyTables(input, visited) {
     for (const candidate of values(input, visited)) {
       const table = new Map();
@@ -106,21 +116,18 @@ export function staticExpressions(source) {
             );
             for (const key of keys) {
               const replacements = options.map((option) => option.get(key));
-              const survives = replacements.some(
-                (entry) => !entry || entry.optional,
-              );
-              const prior = table.get(key);
-              table.set(key, {
-                optional: survives && (!prior || prior.optional),
-                assignments: [
-                  ...(survives && prior ? prior.assignments : []),
-                  ...replacements.flatMap((entry) => entry?.assignments ?? []),
-                ],
-              });
+              table.set(key, resolveProperty(replacements, table.get(key)));
             }
             continue;
           }
-          const key = property.name && nameOf(property.name, source);
+          if (!property.name) continue;
+          const keys = ts.isComputedPropertyName(property.name)
+            ? new Set(
+                [...values(property.name.expression, ancestors)].map(literal),
+              )
+            : new Set([nameOf(property.name, source)]);
+          if (keys.size !== 1) continue;
+          const [key] = keys;
           if (key === undefined) continue;
           // Last own property wins. Accessors and methods have a known key
           // but do not expose a static data value.
@@ -131,20 +138,24 @@ export function staticExpressions(source) {
               : undefined;
           table.set(key, {
             optional: false,
-            assignments: value ? [[property, value]] : [],
+            assignments: value ? [[property, value, key]] : [],
           });
         }
       }
       yield table;
     }
   }
-  function* properties(input, visited) {
-    for (const table of propertyTables(input, visited))
+  function lookup(input, key, visited) {
+    return resolveProperty(
+      [...propertyTables(input, visited)].map((table) => table.get(key)),
+    );
+  }
+  function* properties(input) {
+    for (const table of propertyTables(input))
       for (const entry of table.values()) yield* entry.assignments;
   }
   function* styles(object) {
-    for (const [property, initializer] of properties(object)) {
-      const key = nameOf(property.name, source);
+    for (const [property, initializer, key] of properties(object)) {
       if (!key) continue;
       const name = key.startsWith('--')
         ? key
@@ -161,5 +172,5 @@ export function staticExpressions(source) {
       }
     }
   }
-  return { declarationOf, values, properties, styles };
+  return { declarationOf, values, lookup, styles };
 }

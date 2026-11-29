@@ -74,6 +74,17 @@ function contextOf(node, source) {
         cursor.operatorToken.getText(source),
         tokens(cursor.left, source),
       ]);
+    } else if (ts.isCallExpression(cursor)) {
+      const position = cursor.arguments.indexOf(child);
+      if (position >= 0)
+        context.push([
+          'call',
+          tokens(cursor.expression, source),
+          position,
+          cursor.arguments
+            .slice(0, position)
+            .map((argument) => tokens(argument, source)),
+        ]);
     } else if (ts.isJsxElement(cursor)) {
       context.push(tokens(cursor.openingElement, source));
     } else if (
@@ -136,24 +147,29 @@ export function scanControls(
 
   function inspectProps(props, consumer) {
     if (!props) return;
+    let styles = [];
     if (ts.isJsxAttributes(props)) {
       for (const attribute of props.properties) {
-        if (ts.isJsxSpreadAttribute(attribute))
-          inspectProps(attribute.expression, consumer);
-        else if (nameOf(attribute.name, source) === 'style') {
-          const value = attribute.initializer;
-          inspectStyleObject(
-            value && ts.isJsxExpression(value) ? value.expression : value,
-            consumer,
+        if (ts.isJsxSpreadAttribute(attribute)) {
+          const { optional, assignments } = expressions.lookup(
+            attribute.expression,
+            'style',
           );
+          if (!optional) styles = [];
+          styles.push(...assignments.map(([, value]) => value));
+        } else if (nameOf(attribute.name, source) === 'style') {
+          const value = attribute.initializer;
+          styles = [
+            value && ts.isJsxExpression(value) ? value.expression : value,
+          ];
         }
       }
     } else {
-      for (const [property, value] of expressions.properties(props)) {
-        if (nameOf(property.name, source) === 'style')
-          inspectStyleObject(value, consumer);
-      }
+      styles = expressions
+        .lookup(props, 'style')
+        .assignments.map(([, value]) => value);
     }
+    for (const value of styles) inspectStyleObject(value, consumer);
   }
 
   function cssAliases(object) {

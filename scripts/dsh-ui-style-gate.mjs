@@ -21,7 +21,7 @@ const resolveNative = createRequire(
   join(repository, 'packages/dsh-web-composition/package.json'),
 ).resolve;
 
-function nativeVisualTokens() {
+export function nativeVisualTokens() {
   const tokens = new Set();
   for (const entry of [
     '@deepseek-ai/dsh-client-ui-theme/client',
@@ -33,6 +33,10 @@ function nativeVisualTokens() {
     for (const match of source.matchAll(
       /\.setProperty\(\s*["'](--[\w-]+)["']/g,
     ))
+      tokens.add(match[1]);
+    // The published theme's font-size settings provide the variable name
+    // in a role spec. The applier consumes that spec rather than literals.
+    for (const match of source.matchAll(/\bvariable:\s*["'](--[\w-]+)["']/g))
       tokens.add(match[1]);
   }
   return tokens;

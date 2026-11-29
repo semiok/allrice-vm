@@ -12,7 +12,7 @@
         "11e7e2e3dbec9da6188441482f31c318304e5c586351fda44a927573a674c37d"
       ],
       "apps/web/app/chatflow/4.0/employee-native-frame-shell.tsx": [
-        "079b5e05dc1fec1fd3b9d05dd238cdc22eac3845acc9dbfcec43d69cb1f49ac8"
+        "3e87d9fa68c021a439d42b023cec8bd35a5be30c91bac8039cbcb7dec5bd38ae"
       ],
       "apps/web/app/chatflow/4.0/employee-native-page.tsx": [
         "d5e8d187e024ff5dc16229da1f664d50e73fe59d6ca52af76450a9f54e2ca93e",
@@ -35,7 +35,7 @@
       ],
       "apps/web/app/chatflow/employee-archive.tsx": [
         "e505c0436af5da4a83e5a3238ce6a3d9824b10a4c68a3b04b4106f92c5fd1608",
-        "50238627cf980c1418d4c82477fad83573530468729abf12ffb52361faa48047"
+        "769c5e141bf5ed97df9c801ef294ef80562b3fc85287715fe45862b7e052068c"
       ],
       "apps/web/app/chatflow/employee-details-dialog.tsx": [
         "9fef00904d69907f41fc1af1aad5aef2e7601a44ac367364f8aa03aa255ff9ba",
@@ -46,16 +46,16 @@
       ],
       "apps/web/app/chatflow/employee-profile-details.tsx": [
         "091fc980eea4846d844cd166cdc520fd22080132910951ad5f243e6716707e89",
-        "17445f7745bbc34f3ff212496d57f69bd40dfc739b00d2b4c68e86f10c67c641",
+        "fcf606347924ba7891bdeb0b7a26341201ea0cc9cc005eaf4f75ea0e0ac50b57",
         "3a17b56ae639e13ff4bc3bdbb5e1993f0064bbc147adbdee148fb112844eeac5",
-        "d17d28ec4b63426511f4a8d0f281b0beaa54632046d5e95ad3e47e706d223d86",
+        "ddbf14cdf38730eb8e34be1af1ee6aec311d7a1ecbdb272dc8a6dfea3f0a1fa3",
         "60d51bc128ac3acde5aa02ea23a6a5f23b8274f645dc90f9fa10178e2b3991eb",
         "76837e7402ef9f1df364531fa2e7084ea4ebbff718a55ec9a1e9d8746ff7d893",
         "5ec94e24a6c89ae10270cb911cb20049263fa3b8b68eccf6bfe23dbea135bbb1"
       ],
       "apps/web/app/chatflow/employee-profile-form.tsx": [
         "367741be09e97a23e49d0dc2a0bfa72ba36644fec9cfc9c9503525a6be94a719",
-        "4fc75785b20c4db04ddea7b8954fbc1e0e53ec2da642fd109866a151bf5ce3e1",
+        "0aeb1380f7275385cf674a788e605e4220b3641b66e8414f8f8f0c934d3023cf",
         "9ec526df00c05db8968130fd7c8f1f3aad8f70638e8bd9c1f1b89f16500f3ec3",
         "88198ff9e849e64268e1ec32f8e91e9aed3a3dcab2bed87aa9eb4fd781fbfcf1",
         "0cfbbb96d3f8a5430cef6632cb1d8614966d2a670d1115c510a54331aa2aef3f",
@@ -63,14 +63,14 @@
         "0fb0486ac997624ae1c151525dd0a3acce8fbcf48928324e34f619f536989276"
       ],
       "apps/web/app/chatflow/employee-sidebar-view.tsx": [
-        "6c8e18e0c73755e8451cd146d274c0c3f14af61f5f93297ab3cbc3036b1ff5b5",
-        "db4fc4086334c059b7c5b2ace83e37333d930bc8d59ad12765d8c813ab415c99",
-        "3cf94c96de172c7038eed2ca9e4c24b297ec1cafc0386132ba0abfc26ba0f8f9",
-        "db3e3a1a09011909d635f88f9a0790a2ccb1eece8655e64660cae246a2a49e72",
-        "53ce03081e4d87331185aad27c1dae95933c39eb7a14b36cdf308f009929fad5",
-        "ab7fd4dd2aa0a605bf23b5d097698f2ffcd4e6ade332f77649c01791b06a5ac2",
-        "ad2a4a4324c4aec9e0f98b0d5f0112293b110c1483c8b643a78ee78d2ea544c3",
-        "a10afb3e695b1b0cd4ff59ce6a6e2f9a9d1d478fe4f76ae53bbd80a768047659"
+        "3145f5839f534653d97880fee106dbcfc439e8f2e6193ddba50e423846e8bbe0",
+        "9cfc102ba8762139246adfde39a2b4f09aed2d1c47a16ca87368209d1e537aa8",
+        "b7941f7917736b29ab3d4de963252be6c5b97492c91270fd8b644d44233638d9",
+        "e2db89256b929c2043434491bb059e3e15db37e51aab340ac5052e9f0a554b54",
+        "8aecfa1ad19c8f922b245526b065dac12b0ee6022cbd41a912f062f0944b9beb",
+        "4912f71d0dbfde3da338ebb0a6f741bd471531b450dd18e1322fc0d918728ad2",
+        "25233e7471b62fb5cfe20624b25cce16fb8d6f693dbb2990b0709aa9c51db806",
+        "09212eb2c7521c478a2f748e5009799031d25b5828fa7eaae048f2df2c44c244"
       ],
       "apps/web/app/chatflow/session-rename-dialog.tsx": [
         "f4e33a97e54acb446ae5df63ad3bb80beba9a6e492493d145fc10249ddd04bff",
@@ -84,25 +84,25 @@
     },
     "styled-controls": {
       "apps/web/app/chatflow/document-reader.tsx": [
-        "05c18f8e387cae9b4468663d5554ecb65e5f0c3b5feb989e957b41939d5f8277",
-        "f882f7408f326894d8cbffd4c25525f0bf53099a4aa0325ec505309126e4da3c"
+        "48f26e44d635f8604c41c9bbef2f16a56441d29f5e4aea2812899371da4a700d",
+        "154a58d6336f94f50b2ccda14149718ae39708a3bafd868235a91faf1e40d4e2"
       ],
       "apps/web/app/chatflow/dsh-upstream/Dialog.tsx": [
-        "a4a9cb2ff0481f99caa0d79736350091719b6d7037bdd395a9e4a0c5770ef0e4"
+        "13e48f8dfc1b5dfc0b50068cca337f1cb169c0fc420ff36a36f3fbfd2da08846"
       ],
       "apps/web/app/chatflow/employee-capability-presentation.tsx": [
         "a09a4b22faf76510034d48de26a202f83482642a3e02c3f9238f386206c65113",
         "66324cc24671027c7e6e2fc785de0788e4687c29233bf10d0ea649bc3b476156",
-        "1488d96a05fa8f6b01108f2382e1eae013d91603fb87e1819a4b4bcec293b3ba"
+        "bf29032ea3ad5fef13f093e409d61bbf2d80f63b792ff97fa05d07289b46fd39"
       ],
       "apps/web/app/chatflow/employee-memory-entry.tsx": [
         "9cf6c31e5928bad32bb2bf24458f08687fd8676ba8ff0f98849c6f20e69f89cf",
         "dde6c5c7ff411b46e1874965f41287841a80e16e6f15023425a67f93895d4feb"
       ],
       "apps/web/app/chatflow/employee-memory-sidebar.tsx": [
-        "9ecf2f322198d2f37969282f51d51d5201d4f44105f6c29d15a12f0055942b13",
-        "0c8a16d3458d48338d3184fc04af8f21fb3d079c80034c89faac05735971b52f",
-        "060059aec55b1415d36ba0fe05268935a579d74cb2194d9de1c415f6ffa93966",
+        "c710189c0bc2873ce4ce3e432c035365188b35a0819fc5e1f3b28fd4fd588050",
+        "b71d32d1586ae602a9ef0b17f28f05db9288128c666f78a68785f0386a4236b6",
+        "e31c660458d3ad20854836df47c00764f76a8002a4b6c4a87f145d319334f602",
         "5cdd6d99e2b9889742b880be3fbd7fe43f9d52e720f907542fa5b892ab1d56ad",
         "c3725062a0d1105ff6111505c181d6c403b42710de3c1cb610f94056bf6c4fbc",
         "0713339506fbb0eaf4d04f16961985ef13ea1d80a64ceecd3c61f708a2e5f67d",
@@ -124,11 +124,11 @@
         "55c14936c0e11e5af30147d588305755748b2ca8a6a78c256c68da8ca9475d23",
         "cc2efeaa89796c1ff3de9bda3aa553bf7d98ec7331805330d460f9b2e76942c2",
         "5d99a0e866b33d3f7383dfe5a9dfacf00ada45917b52830253b2f04fa5ea124f",
-        "a79e820ab5bd08ac7beb6b939a9b03d18ad67a6d208ca3de446c302a3e3a231f",
+        "c45043f69c4c85ca88ea89330ea4a4d6424977bbbe22881ea64ea01fa572a6a9",
         "1cb26b4c1b283deb51aab6bee28d18e4884d2b7d1d3073367d492d508af3e44f"
       ],
       "apps/web/app/chatflow/reference-publication-dialog.tsx": [
-        "b261d9ee4e0895935f1457ab8561d103c5c818db79ff462ebf757fef9589f13e"
+        "ab017e32b7c0258ac6f4305213c9642252dd183f3af588a1a423bea416ae7b58"
       ],
       "apps/web/app/chatflow/sidebar-settings-trigger.tsx": [
         "fc9200657fc89e0ae3997ec389417a63607007a52703b13f80bbfc6776ce2c85"
@@ -137,12 +137,12 @@
         "f9516762a9e4214f2a203aa8a16681b945fceb04e85bb742dd1fdf8ae9522843"
       ],
       "apps/web/app/chatflow/workbench-files-panel.tsx": [
-        "f52ff478a5613c09f2c72eb5b43d51954284178e57d54a653763eedd7f0ba285",
+        "19aa25762e52e50518f6bf9d8075db09ccdd49b735a13e11afb13a94540adaf2",
         "fba6b387c94ff3abd48c07de086d540c06a45348d789874f983c323cfed0dfcd",
         "c111fd1a87ac0cefe975fbfdbc4ac94c105d798538cbe47699b9b85dbde799bf"
       ],
       "apps/web/app/chatflow/workspace-file-preview.tsx": [
-        "bef1ac30342f2bf93e8293151d20f956b903d0c81d4fb2875475e807d867b1bb",
+        "2e4959f1da1e3bc28dd86a145e38ecfd1437f02cab8f0a5ddc0297e4b20fcd6c",
         "1879c686048b380902f92b6364f137517363d67203d395d7d96dc3cf15dcdc2d",
         "b8969b83ada466337ab18298146b4b4af088f59fd821d24f3de104d59446c94d",
         "cdd2e4dfe7fb46511fbc80acfe745e6c7e42a9132c7c8c78e393d14459882174",
@@ -157,10 +157,10 @@
         "33dd8731d5eb5e513b3e8681c4891b4b7960be79150f43485988436fdb6c7812"
       ],
       "apps/web/components/search-field.tsx": [
-        "40378824fbf9a458727ed46d4ad89bc5bcb80c1021008bdf298fa8a1eb9f4c2e"
+        "94ccf9396729c7d1d45955a8bc5a72622b7f4955008fe4cf96690e75fde4786c"
       ],
       "apps/web/components/select-field.tsx": [
-        "6d10ca92aed87648015f7eff91aeac6b654b166d28f687030daa938255a39c4a"
+        "f4ca656eb7cf866545d01d62345941860f4a4fda8dd67c35aa14982938aeb777"
       ]
     },
     "retained-visual-values": {
@@ -1362,7 +1362,7 @@
         "ecb4a33d1536be43ca4ed318a6c7360d6a1d52e9e7d29c60ad536d101dd8e595"
       ],
       "packages/dsh-web-composition/src/child-pane.cjs": [
-        "b5aebb0e61399c3e0322bd84aff0a2df3f49dd7056ff1317d5b71ecbffdc67b1"
+        "0dffc7ff1f1ce0f23a49996ef875f198a34d4f43c1bf1ddf3c3ab10b0a506b20"
       ],
       "packages/dsh-web-composition/src/employee-brand.css": [
         "229326b74900afff51a0a235bc84739b2ea25cbe01ed00f6c02447c2d7a547f8",
