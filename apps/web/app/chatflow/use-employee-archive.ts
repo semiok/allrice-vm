@@ -308,7 +308,7 @@ export function useEmployeeArchive({
     let denied = false;
     let attempted = false;
     let settle: ReturnType<typeof beginEmployeePageWrite>;
-    let confirmed: boolean | 'recorded' = false;
+    let confirmed = false;
     setMutation({
       scope,
       instanceId,
@@ -363,12 +363,15 @@ export function useEmployeeArchive({
         Boolean(receipt.archivedAt) !== (operation === 'archive')
       )
         throw new Error('归档列表读取失败，请重试。');
+      if (controller.signal.aborted || currentScope.current !== scope)
+        return false;
+      settle?.('recorded');
+      settle = undefined;
       const current = await readInstance(instanceId, controller.signal);
       if (Boolean(current.archivedAt) !== (operation === 'archive'))
         throw new Error('归档列表读取失败，请重试。');
       if (controller.signal.aborted || currentScope.current !== scope)
         return false;
-      confirmed = 'recorded';
       remember(current);
       requests.current.delete(key);
       await changed.current(current);
