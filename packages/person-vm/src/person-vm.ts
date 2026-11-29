@@ -2549,6 +2549,7 @@ export class PersonVmService
       identity.organizationId !== binding.organizationId
     )
       throw new PersonVmError('AUTHORIZATION_DENIED');
+    await host?.recoverJoinedPermits(binding.personId, signal, true);
     if (!retained) {
       const state = await this.options.native.status(binding, signal);
       if (state !== 'stopped' && state !== 'absent') return false;
@@ -2870,12 +2871,13 @@ export class PersonVmService
       return stopped;
     };
     if (previousWorker) {
-      const receipt = this.receipt(binding, row.egressReceipt);
       if (
+        !row.egressReceipt ||
         !this.needsUpgradeStop(row) ||
         !this.options.withPreviousGatewayFenced
       )
         throw new PersonVmError('LEASE_LOST');
+      const receipt = this.receipt(binding, row.egressReceipt);
       if (
         receipt.gatewayPorts.some(
           (port, index) => port !== row.gatewayPorts[index],
