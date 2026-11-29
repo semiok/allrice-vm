@@ -2260,7 +2260,8 @@ export class PersonVmService
   ) {
     const { idle, onDetached } = completion ?? {};
     const predecessor = completion?.predecessorStop;
-    const predecessorReceipt = predecessor ? row.egressReceipt : null;
+    const predecessorCleanup = predecessor || idle?.verifyPredecessorNames;
+    const predecessorReceipt = predecessorCleanup ? row.egressReceipt : null;
     const retainedDeletion = reason === 'delete' && row.phase === 'deleted';
     const platformDetach = reason === 'delete' && onDetached !== undefined;
     let failed = false;
@@ -2429,7 +2430,7 @@ export class PersonVmService
             detaching,
             onDetached ? (mount) => onDetached(mount, detaching) : undefined,
           );
-          if (predecessor && lease.ownerToken)
+          if (predecessorCleanup && lease.ownerToken)
             await lease.audit(row, {
               requestId: lease.ownerToken,
               action: 'stop.upgrade-detach',

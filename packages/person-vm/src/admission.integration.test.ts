@@ -1105,7 +1105,7 @@ suite(
       expect(stops).toEqual([{ result: 'started' }, { result: 'succeeded' }]);
     });
 
-    it.each(['foreground', 'release'] as const)(
+    it.each(['foreground', 'release', 'foreground detach'] as const)(
       'recovers a previous-worker stop after its terminal readback fails: %s',
       async (entry) => {
         const h = await setup();
@@ -1113,6 +1113,7 @@ suite(
         let ownEpoch = 0;
         let fenced = false;
         let rejectRead = false;
+        let detached = false;
         const joins: boolean[] = [];
         const vm = new PersonVmService({
           ...h.options,
@@ -1121,6 +1122,13 @@ suite(
             ...h.options.disk,
             async verifyAttachedMount({ vmId }) {
               return h.mounts.has(vmId) ? '/synthetic/' + vmId : null;
+            },
+            async detach(...args) {
+              await h.options.disk.detach(...args);
+              if (entry === 'foreground detach' && !detached) {
+                detached = true;
+                throw Error('fixture lost foreground detach reply');
+              }
             },
           },
           native: {
@@ -1137,7 +1145,8 @@ suite(
               expect(fenced).toBe(true);
               if (rejectRead) throw new PersonVmError('PROVIDER_FAILED');
               await h.native.stopIdle!(...args);
-              throw new Error('synthetic failure after joined native stop');
+              if (entry !== 'foreground detach')
+                throw new Error('synthetic failure after joined native stop');
             },
             async stop(binding, active, options) {
               joins.push(options?.requireStopped === true);
@@ -1193,6 +1202,15 @@ suite(
         await expect(open('page')).rejects.toMatchObject({
           code: 'UPGRADE_OPEN_REQUIRED',
         });
+        if (entry === 'foreground detach') {
+          expect(h.mounts.has(h.binding.vmId)).toBe(false);
+          await expect(open('open')).resolves.toMatchObject({
+            phase: 'running',
+            vmId: h.binding.vmId,
+            leaseEpoch: h.binding.leaseEpoch + 1,
+          });
+          return;
+        }
         h.states.set(h.binding.vmId, 'running');
         rejectRead = true;
         await expect(open('open')).rejects.toMatchObject({
