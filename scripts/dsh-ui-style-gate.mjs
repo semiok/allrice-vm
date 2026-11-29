@@ -99,21 +99,19 @@ export function inspectUi(root) {
   return { issues, files: [...visited].filter(ownSource).length };
 }
 
-function entries(baseline, includeGroupA) {
+function entries(baseline) {
   return Object.entries(baseline.exceptions).flatMap(([group, paths]) =>
-    group === 'group-a-pending' && !includeGroupA
-      ? []
-      : Object.entries(paths).flatMap(([file, fingerprints]) =>
-          fingerprints.map((fingerprint) =>
-            JSON.stringify([group, file, fingerprint]),
-          ),
-        ),
+    Object.entries(paths).flatMap(([file, fingerprints]) =>
+      fingerprints.map((fingerprint) =>
+        JSON.stringify([group, file, fingerprint]),
+      ),
+    ),
   );
 }
 
 export function newExceptions(baseline, previous) {
-  const allowance = counts(entries(previous, true));
-  return entries(baseline, true).filter((key) => !consume(allowance, key));
+  const allowance = counts(entries(previous));
+  return entries(baseline).filter((key) => !consume(allowance, key));
 }
 
 function counts(keys) {
@@ -128,9 +126,9 @@ function consume(count, key) {
   return true;
 }
 
-export function unapproved(issues, baseline, includeGroupA = true) {
+export function unapproved(issues, baseline) {
   const allowance = counts(
-    entries(baseline, includeGroupA).map((entry) => {
+    entries(baseline).map((entry) => {
       const [, file, fingerprint] = JSON.parse(entry);
       return JSON.stringify([file, fingerprint]);
     }),
@@ -148,11 +146,7 @@ function check() {
     readFileSync(join(repository, baselinePath), 'utf8'),
   );
   const { issues, files } = inspectUi(repository);
-  const violations = unapproved(
-    issues,
-    baseline,
-    !args.includes('--without-group-a-pending'),
-  );
+  const violations = unapproved(issues, baseline);
   const head = execFileSync('git', ['rev-parse', 'HEAD'], {
     cwd: repository,
     encoding: 'utf8',

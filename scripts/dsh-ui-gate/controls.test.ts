@@ -375,18 +375,18 @@ describe('DSH UI gate', () => {
     );
   });
 
-  it('uses counted, path-bound allowances and can drop A independently', () => {
+  it('uses counted, path-bound allowances and rejects an issue after removal', () => {
     const issue = { file: 'view.tsx', fingerprint: 'first' };
     const elsewhere = { ...issue, file: 'other.tsx' };
     const baseline = {
-      exceptions: { 'group-a-pending': { 'view.tsx': ['first'] } },
+      exceptions: { 'styled-controls': { 'view.tsx': ['first'] } },
     };
     expect(unapproved([issue], baseline)).toEqual([]);
     expect(unapproved([issue, issue, elsewhere], baseline)).toEqual([
       issue,
       elsewhere,
     ]);
-    expect(unapproved([issue], baseline, false)).toEqual([issue]);
+    expect(unapproved([issue], { exceptions: {} })).toEqual([issue]);
     expect(newExceptions(baseline, { exceptions: {} })).toHaveLength(1);
     expect(newExceptions({ exceptions: {} }, baseline)).toEqual([]);
     expect(

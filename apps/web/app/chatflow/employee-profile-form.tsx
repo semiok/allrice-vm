@@ -2,6 +2,7 @@
 
 import { useId, useRef, useState, type ReactNode } from 'react';
 import { Button, Input } from '@deepseek-ai/dsh-client-ui-primitives';
+import { DshTextarea } from '../../components/dsh-textarea';
 import { SelectField } from '../../components/select-field';
 import {
   EmployeeInstanceProfileSchema,
@@ -363,7 +364,8 @@ export function EmployeeProfileForm({
                   Object.keys(employeeColorPalette) as EmployeePaletteColor[]
                 ).map((color) => (
                   <label key={color} className={css.colorChoice}>
-                    <input
+                    <Input
+                      className={css.colorInput}
                       type="radio"
                       name={`${id}-color`}
                       value={color}
@@ -396,7 +398,7 @@ export function EmployeeProfileForm({
                   </span>
                 )}
               </label>
-              <textarea
+              <DshTextarea
                 id={`${id}-mission`}
                 value={values.mission}
                 rows={2}
@@ -407,7 +409,7 @@ export function EmployeeProfileForm({
             </div>
             <div className={css.field}>
               <label htmlFor={`${id}-work-style`}>工作方式</label>
-              <textarea
+              <DshTextarea
                 id={`${id}-work-style`}
                 value={values.workStyle}
                 rows={2}

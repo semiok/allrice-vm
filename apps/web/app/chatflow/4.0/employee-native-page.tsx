@@ -2059,9 +2059,13 @@ function EmployeeNativePane({
             ? '连接已断开，正在自动重连…'
             : '连接暂未恢复'}
           {reconnectStatus === 'failed' && (
-            <button type="button" onClick={() => retryReconnect.current?.()}>
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => retryReconnect.current?.()}
+            >
               重试连接
-            </button>
+            </Button>
           )}
         </div>
       )}

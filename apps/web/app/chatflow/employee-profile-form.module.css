@@ -101,8 +101,7 @@
   background: var(--dsw-alias-bg-layer-1);
   color: var(--dsw-alias-label-primary);
   font: inherit;
-  font-size: 14px;
-  line-height: 20px;
+  font-size: var(--dsw-font-s-14-font-size);
 }
 .field textarea {
   min-height: 60px;
@@ -135,7 +134,11 @@
 .colorChoice:hover {
   background: var(--allrice-sidebar-hover);
 }
-.colorChoice input {
+.colorChoice .colorInput {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
   position: absolute;
   inset: 0;
   width: 100%;
@@ -153,12 +156,12 @@
   color: #090d16;
   font-size: 16px;
 }
-.colorChoice input:checked + .swatch {
+.colorChoice:has(input:checked) .swatch {
   outline: 2px solid var(--dsw-alias-label-primary);
   outline-offset: 3px;
 }
-.colorChoice input:focus-visible + .swatch {
-  outline: 2px solid #4678e9;
+.colorChoice:has(input:focus-visible) .swatch {
+  outline: 2px solid var(--ar-focus-ring);
   outline-offset: 3px;
 }
 .settings {
@@ -369,7 +372,7 @@
   outline: 2px solid var(--ar-focus-ring);
   outline-offset: 2px;
 }
-.editForm .colorChoice input:focus-visible + .swatch {
+.editForm .colorChoice:has(input:focus-visible) .swatch {
   outline: 2px solid var(--ar-focus-ring);
   outline-offset: 3px;
 }
@@ -499,7 +502,7 @@
   border-color: var(--ar-border);
 }
 .createForm .actions button:focus-visible,
-.createForm .colorChoice input:focus-visible + .swatch {
+.createForm .colorChoice:has(input:focus-visible) .swatch {
   outline: 2px solid var(--ar-focus-ring);
   outline-offset: 3px;
 }

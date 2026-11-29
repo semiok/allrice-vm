@@ -42,8 +42,8 @@
 
 .status h1 {
   margin: 0 0 8px;
-  font-size: var(--dsw-font-l-20-font-size, 20px);
-  line-height: var(--dsw-font-l-20-line-height, 28px);
+  font-size: var(--dsw-font-l-20-font-size);
+  line-height: var(--dsw-font-l-20-line-height);
   font-weight: 600;
 }
 

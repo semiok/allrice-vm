@@ -9,6 +9,7 @@ import type {
   ContentOwnership,
 } from '@allrice/contracts';
 import {
+  Button,
   IconSparkleRegular,
   IconShieldOutlineRegular,
 } from '@deepseek-ai/dsh-client-ui-primitives';
@@ -246,16 +247,18 @@ export function EmployeeProfileDetails({
         <aside className={css.sceneRail} aria-label="工作场景导航">
           <h4>工作场景</h4>
           <div className={css.sceneList} role="group" aria-label="工作场景">
-            <button
+            <Button
+              size="sm"
               type="button"
               className={css.sceneButton}
               aria-pressed={!scene}
               onClick={() => setSceneId('')}
             >
               通用内容
-            </button>
+            </Button>
             {content.scenes.map((entry) => (
-              <button
+              <Button
+                size="sm"
                 key={entry.id}
                 type="button"
                 className={css.sceneButton}
@@ -263,12 +266,13 @@ export function EmployeeProfileDetails({
                 onClick={() => setSceneId(entry.id)}
               >
                 {entry.name}
-              </button>
+              </Button>
             ))}
           </div>
           {personal && onPrepare && (
             <div className={css.sceneFooter}>
-              <button
+              <Button
+                size="sm"
                 className={css.action}
                 type="button"
                 aria-label="AI新增工作场景"
@@ -276,7 +280,7 @@ export function EmployeeProfileDetails({
               >
                 <IconSparkleRegular size={16} />
                 AI 新增
-              </button>
+              </Button>
             </div>
           )}
         </aside>
@@ -284,7 +288,8 @@ export function EmployeeProfileDetails({
           <div className={css.tabs} role="tablist" aria-label="工作内容">
             {(Object.entries(sectionNames) as [Section, string][]).map(
               ([key, name], index, entries) => (
-                <button
+                <Button
+                  size="sm"
                   key={key}
                   type="button"
                   role="tab"
@@ -313,7 +318,7 @@ export function EmployeeProfileDetails({
                   }}
                 >
                   {name}
-                </button>
+                </Button>
               ),
             )}
           </div>
@@ -446,13 +451,14 @@ function ContentItem({
         <div className={css.itemHeading}>
           <h4>
             {source.referenceFile && !procedure ? (
-              <button
+              <Button
+                size="sm"
                 className={css.file}
                 type="button"
                 onClick={() => onPreview(source.referenceFile!)}
               >
                 {source.title}
-              </button>
+              </Button>
             ) : (
               source.title
             )}
@@ -477,7 +483,8 @@ function ContentItem({
         {onPrepare &&
           source.canMaintain &&
           source.ownership?.scope === 'personal' && (
-            <button
+            <Button
+              size="sm"
               type="button"
               className={css.action}
               aria-label={`AI调整${source.title}`}
@@ -485,7 +492,7 @@ function ContentItem({
             >
               <IconSparkleRegular size={16} />
               AI 调整
-            </button>
+            </Button>
           )}
       </header>
       <p className={procedure ? css.procedureBody : css.excerpt}>

@@ -5,6 +5,7 @@ import {
   type NativeSubagentRead,
 } from './native-subagent-presentation';
 import {
+  Button,
   IconChevronDownOutlineRegular,
   IconChevronRightOutlineRegular,
   IconClockOutlineRegular,
@@ -223,7 +224,8 @@ export function EmployeeSidebarView({
                   setRail(null);
               }}
             >
-              <button
+              <Button
+                size="sm"
                 type="button"
                 className={css.avatar}
                 data-accent={accent}
@@ -237,7 +239,7 @@ export function EmployeeSidebarView({
                 }}
               >
                 {Array.from(group.label)[0]}
-              </button>
+              </Button>
               {rail === group.key && (
                 <div
                   className={css.flyout}
@@ -246,7 +248,8 @@ export function EmployeeSidebarView({
                 >
                   <strong>{group.label}</strong>
                   {onNewSession && employee && (
-                    <button
+                    <Button
+                      size="sm"
                       type="button"
                       onClick={() => {
                         setRail(null);
@@ -254,10 +257,11 @@ export function EmployeeSidebarView({
                       }}
                     >
                       和 {group.label} 开新会话
-                    </button>
+                    </Button>
                   )}
                   {history.slice(0, 3).map((session) => (
-                    <button
+                    <Button
+                      size="sm"
                       type="button"
                       key={session.id}
                       onPointerEnter={() => onPrepareSession?.(session.id)}
@@ -268,12 +272,16 @@ export function EmployeeSidebarView({
                       }}
                     >
                       {session.title}
-                    </button>
+                    </Button>
                   ))}
                   {onDetails && (profile || group.sessionCount > 0) && (
-                    <button type="button" onClick={() => onDetails(group.key)}>
+                    <Button
+                      size="sm"
+                      type="button"
+                      onClick={() => onDetails(group.key)}
+                    >
                       查看员工详情
-                    </button>
+                    </Button>
                   )}
                 </div>
               )}
@@ -334,7 +342,8 @@ export function EmployeeSidebarView({
                     side="bottom"
                     align="end"
                   >
-                    <button
+                    <Button
+                      size="sm"
                       type="button"
                       className={css.newChat}
                       aria-label={`和 ${group.label} 开新会话`}
@@ -347,11 +356,12 @@ export function EmployeeSidebarView({
                       }}
                     >
                       <IconPlusOutlineRegular size={16} />
-                    </button>
+                    </Button>
                   </Tooltip>
                 )}
                 {onDetails && (profile || group.sessionCount > 0) && (
-                  <button
+                  <Button
+                    size="sm"
                     type="button"
                     className={css.info}
                     aria-label={`查看${group.label}详情`}
@@ -360,7 +370,7 @@ export function EmployeeSidebarView({
                   >
                     <span>详情</span>
                     <IconChevronRightOutlineRegular size={13} />
-                  </button>
+                  </Button>
                 )}
               </div>
             </div>
@@ -441,7 +451,8 @@ export function EmployeeSidebarView({
                 {((!needsPreview &&
                   (group.sessions.length > rows.length || hasMore)) ||
                   pagination?.error) && (
-                  <button
+                  <Button
+                    size="sm"
                     className={css.more}
                     type="button"
                     disabled={archive?.loading || pagination?.loading}
@@ -461,7 +472,7 @@ export function EmployeeSidebarView({
                         : remaining > 0
                           ? `展开其余 ${remaining} 个会话`
                           : '展开更多会话'}
-                  </button>
+                  </Button>
                 )}
                 {pagination?.error && (
                   <span role="alert" className={css.empty}>
@@ -469,7 +480,8 @@ export function EmployeeSidebarView({
                   </span>
                 )}
                 {all[group.key] && preview.hiddenCount > 0 && (
-                  <button
+                  <Button
+                    size="sm"
                     className={css.more}
                     type="button"
                     onClick={() =>
@@ -477,7 +489,7 @@ export function EmployeeSidebarView({
                     }
                   >
                     收起更多会话
-                  </button>
+                  </Button>
                 )}
               </div>
             )}

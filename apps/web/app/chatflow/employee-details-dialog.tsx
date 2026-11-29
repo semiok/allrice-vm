@@ -673,21 +673,22 @@ export function EmployeeReferencePreview({
   }, [base, query, headers, key]);
   return (
     <section className={css.preview} aria-label="参考资料预览">
-      <button type="button" className={css.back} onClick={onBack}>
+      <Button size="sm" type="button" className={css.back} onClick={onBack}>
         ← 返回员工详情
-      </button>
+      </Button>
       {current?.failed ? (
         <>
           <p role="alert">
             无法读取该版本的参考资料。资料可能已停用或当前无权访问。
           </p>
-          <button
+          <Button
+            size="sm"
             type="button"
             className={css.retry}
             onClick={() => setAttempt((value) => value + 1)}
           >
             重新读取
-          </button>
+          </Button>
         </>
       ) : !current?.preview ? (
         <p role="status">正在读取参考资料…</p>

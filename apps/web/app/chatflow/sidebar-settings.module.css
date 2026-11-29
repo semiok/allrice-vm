@@ -79,12 +79,12 @@
 .nativePasswordRow {
   padding: 16px 0;
   color: var(--dsw-alias-label-primary);
-  font-size: 14px;
-  line-height: 22px;
+  font-size: var(--dsw-font-s-14-font-size);
+  line-height: var(--dsw-font-s-14-line-height);
 }
 .nativePasswordTitle {
   color: var(--dsw-alias-label-primary);
-  font-size: 14px;
+  font-size: var(--dsw-font-s-14-font-size);
 }
 .nativePasswordBody {
   padding-top: 8px;
