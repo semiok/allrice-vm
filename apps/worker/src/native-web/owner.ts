@@ -1473,7 +1473,6 @@ export async function openNativeWebOwner(input: {
             endpoint,
             parsed,
             active,
-            nativeFullSessionCatalogByteLimit,
             nativePageRpcByteLimit,
           );
           return result.ok
