@@ -264,6 +264,29 @@ it('requires the old scope to retire and rejects recovery with a changed login o
   const withoutRoot = await reconnect();
   expect(withoutRoot.result).toMatchObject({ type: 'error' });
   await withoutRoot.joined;
+
+  const siblingWatching = deferred();
+  admit.mockImplementationOnce(async (input) => {
+    siblingWatching.resolve();
+    return resolveAdmission(input);
+  });
+  const watch = f.watch.getMockImplementation()!;
+  f.watch.mockImplementation(async (...args) => {
+    if (DEntrySelectionInputSchema.parse(args[1]).threadId) {
+      await siblingWatching.promise;
+      throw Error(
+        'temporary authority watcher setup failure with confirmed cleanup',
+      );
+    }
+    return watch(...args);
+  });
+  try {
+    const withoutAuthority = await reconnect();
+    expect(withoutAuthority.result).toMatchObject({ type: 'error' });
+    await withoutAuthority.joined;
+  } finally {
+    f.watch.mockImplementation(watch);
+  }
   const recovered = await reconnect();
   expect(recovered.result).toMatchObject({
     type: 'item',

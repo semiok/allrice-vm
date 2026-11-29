@@ -20,6 +20,7 @@ import {
   summary,
 } from '../../../../packages/d-entry-principal/test/host-fixture.js';
 import { createDEntryNativeGateway } from '../../../web/server/d-entry-native.mjs';
+import type { DEntryHttpDependencies } from './http.js';
 import { nativeEntryFixture } from './native-entry.fixture.js';
 import { createDEntryPrincipalControl } from './principal-control.js';
 import { createDEntryPageRpc } from './principal-page-rpc.js';
@@ -365,6 +366,18 @@ export async function fixture(
         proof: f.owner.revoked,
       }) as { binding: typeof f.binding; proof: AbortSignal } | undefined,
   );
+  const watch = vi.fn<DEntryHttpDependencies['watch']>(
+    async (_context, selection) => {
+      const authority = await f.deps.watch();
+      const { threadId } = DEntrySelectionInputSchema.parse(selection);
+      const revoked = threadId && threadRevocations.get(threadId);
+      const signals = [authority.revoked];
+      if (_context.sessionId === f.context.sessionId)
+        signals.push(loginRevoked.signal);
+      if (revoked) signals.push(revoked.signal);
+      return { ...authority, revoked: AbortSignal.any(signals) };
+    },
+  );
   const pages = createDEntryPageRequests({
     ...f.deps,
     owners: {
@@ -388,16 +401,7 @@ export async function fixture(
       ...(newRoot && { prepareEditorRoot }),
     }),
     authenticate,
-    async watch(_context, selection) {
-      const authority = await f.deps.watch();
-      const { threadId } = DEntrySelectionInputSchema.parse(selection);
-      const revoked = threadId && threadRevocations.get(threadId);
-      const signals = [authority.revoked];
-      if (_context.sessionId === f.context.sessionId)
-        signals.push(loginRevoked.signal);
-      if (revoked) signals.push(revoked.signal);
-      return { ...authority, revoked: AbortSignal.any(signals) };
-    },
+    watch,
     async identity(_context, selection) {
       return selectionIdentity(selection);
     },
@@ -701,6 +705,7 @@ export async function fixture(
     profileUrl,
     authenticate,
     historyIdentity,
+    watch,
     pageSignals,
     profileCompletion,
     closeWebGateway: gateway.close,

@@ -419,11 +419,18 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
         throw error;
       },
     );
-    const authority = await timing.run('watch-authority', () =>
-      readDEntryPageAuthority(() =>
-        deps.watch(auth.context, input.selection, auth.identity, signal),
-      ),
-    );
+    const authority = await timing
+      .run('watch-authority', () =>
+        readDEntryPageAuthority(() =>
+          deps.watch(auth.context, input.selection, auth.identity, signal),
+        ),
+      )
+      .catch((error: unknown) => {
+        // The watcher joins failed setup before rethrowing the original
+        // failure. AggregateError means setup cleanup could not be proved.
+        if (!(error instanceof AggregateError)) onRetired?.();
+        throw error;
+      });
     let failure: { error: unknown } | undefined;
     let admissionSettled = true;
     try {
