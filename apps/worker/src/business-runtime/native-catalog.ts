@@ -1,4 +1,4 @@
-import type { RequestContext } from '@allrice/contracts';
+import type { DEntryIdentity, RequestContext } from '@allrice/contracts';
 import { sameDEntryIdentity } from '@allrice/contracts';
 import {
   DataAccessError,
@@ -31,7 +31,10 @@ export type PublishedNativeCatalog = Readonly<{
     revoked: AbortSignal;
     profileVerificationOwner?: object;
     controlReady(): boolean;
-    watchScheduleChanges?(notify: () => void): Promise<void>;
+    watchScheduleChanges?(
+      identity: DEntryIdentity,
+      notify: () => void,
+    ): Promise<void>;
     runSchedule?(
       endpoint: Parameters<
         NonNullable<ResolvedDEntryNativeOwner['runSchedule']>
@@ -232,14 +235,20 @@ export function createDEntryNativeCatalogPort(input: {
                 const active = AbortSignal.any([caller, revoked]);
                 await current(who, active);
                 if (endpoint === 'schedule/catalog')
-                  await owner.owner.watchScheduleChanges?.(() =>
-                    notifyScheduleChange(
-                      view.receipt.binding,
-                      identity.workspaceId,
-                      identity.employeeInstanceId,
-                    ),
-                  );
-                return runSchedule(
+                  void owner.owner
+                    .watchScheduleChanges?.(identity, () =>
+                      notifyScheduleChange(
+                        view.receipt.binding,
+                        identity.employeeInstanceId,
+                      ),
+                    )
+                    .catch(() => {
+                      if (!revoked.aborted)
+                        console.error(
+                          '[d-entry] native schedule notification unavailable',
+                        );
+                    });
+                const result = await runSchedule(
                   endpoint,
                   args,
                   async (active) => {
@@ -247,6 +256,16 @@ export function createDEntryNativeCatalogPort(input: {
                   },
                   active,
                 );
+                if (
+                  result.ok &&
+                  (endpoint === 'schedule/update' ||
+                    endpoint === 'schedule/delete')
+                )
+                  notifyScheduleChange(
+                    view.receipt.binding,
+                    identity.employeeInstanceId,
+                  );
+                return result;
               });
             },
           }),

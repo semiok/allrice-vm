@@ -25,7 +25,12 @@ import type {
   DEntryPrincipalIssue,
   DEntryScopeIssue,
 } from '@allrice/d-entry-principal/types';
-import { UuidSchema, type RequestContext } from '@allrice/contracts';
+import {
+  UuidSchema,
+  type DEntryIdentity,
+  type RequestContext,
+} from '@allrice/contracts';
+import { REMOTE_EVENT_STREAM_PAYLOAD } from '@deepseek-ai/dsh-api-gateway/stream-protocol';
 import {
   DEntryNativeTurnEndSchema,
   type DEntryNativeDeliveryClaim,
@@ -71,11 +76,6 @@ import {
   type PublishNativeMemoryCall,
 } from './prompt-observation.js';
 
-declare module '@deepseek-ai/dsh-typert-protocol' {
-  interface TypertRemoteEventSelection {
-    'schedule/changed': true;
-  }
-}
 import type { DEntryFixedProfileSource } from '../d-entry/released-profile.js';
 import { nativeWebSkillSource } from './skill-source.js';
 import { DEntryNativeRootRejected } from '../d-entry/native-owner.js';
@@ -630,18 +630,55 @@ export async function openNativeWebOwner(input: {
     throw new PersonVmError('PROVIDER_FAILED');
   }
   let scheduleChanges: Promise<void> | undefined;
-  function watchScheduleChanges(notify: () => void) {
+  function watchScheduleChanges(identity: DEntryIdentity, notify: () => void) {
     if (!scheduleChanges) {
-      scheduleChanges = own(
-        Promise.resolve(root.remote.$mount(SCHEDULE_REMOTE)).then(() => {
-          signal.throwIfAborted();
-          const off = root.remote.$on('schedule/changed', notify);
-          signal.addEventListener('abort', off, { once: true });
+      const initial = Promise.withResolvers<void>();
+      scheduleChanges = initial.promise;
+      const scopeId = randomUUID();
+      const work = own(
+        Promise.resolve().then(async () => {
+          const activity = principals.acquire(
+            {
+              access: 'page',
+              scopeId,
+              identity: { ...identity, threadId: null },
+            },
+            signal,
+          );
+          try {
+            const scope = await activity.run(signal);
+            const events = scope.stream(
+              { kind: 'events', scopeId, payload: REMOTE_EVENT_STREAM_PAYLOAD },
+              signal,
+            );
+            for await (const event of events) {
+              signal.throwIfAborted();
+              const value = event.value;
+              if (!value || typeof value !== 'object' || !('type' in value))
+                continue;
+              if (value.type === 'ready') initial.resolve();
+              if (
+                value.type === 'emit' &&
+                'event' in value &&
+                value.event === 'schedule/changed'
+              )
+                notify();
+            }
+          } finally {
+            await activity.close();
+          }
         }),
       );
-      void scheduleChanges.catch(() => {
-        scheduleChanges = undefined;
-      });
+      void work.then(
+        () => {
+          scheduleChanges = undefined;
+          initial.reject(new PersonVmError('RUNTIME_NOT_READY'));
+        },
+        (error: unknown) => {
+          scheduleChanges = undefined;
+          initial.reject(error);
+        },
+      );
     }
     return scheduleChanges;
   }
@@ -1220,7 +1257,11 @@ export async function openNativeWebOwner(input: {
       ) {
         const method = SCHEDULE_REMOTE.methods[endpoint];
         const parsed = method.input({ strict: true }).create().parse(args);
-        return readCurrent(caller, assertCurrent, async (active) => {
+        const current = AbortSignal.any([
+          caller,
+          AbortSignal.timeout(input.launch.auth.timeoutMs),
+        ]);
+        return readCurrent(current, assertCurrent, async (active) => {
           const result = await readUnaryReply(endpoint, parsed, active);
           return result.ok
             ? {

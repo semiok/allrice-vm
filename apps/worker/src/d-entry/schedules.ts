@@ -41,6 +41,7 @@ type ScheduleReply = {
       sessionId: string;
       employeeId: string;
       threadId?: string;
+      sessionTitle?: string;
     }[];
   };
   authorize(active: AbortSignal): Promise<void>;
@@ -130,6 +131,7 @@ export function createDEntryScheduleReader(
       context,
       signal: target.signal,
       run,
+      readSessions: target.owner.readSessions.bind(target.owner),
       async authorize(caller: AbortSignal) {
         const active = AbortSignal.any([caller, target.signal]);
         await source.assertCurrent(active);
@@ -142,12 +144,39 @@ export function createDEntryScheduleReader(
   async function readCatalog(employee: Employee, signal: AbortSignal) {
     try {
       const target = await getTarget(employee, signal);
-      const result = await target.run('schedule/catalog', {}, target.signal);
+      const result = await target
+        .run('schedule/catalog', {}, target.signal)
+        .catch((error: unknown) => {
+          target.signal.throwIfAborted();
+          if (
+            (error instanceof PersonVmError &&
+              error.code === 'PROVIDER_FAILED') ||
+            (error instanceof DOMException && error.name === 'TimeoutError')
+          )
+            throw new DEntryNativeUnavailable();
+          throw error;
+        });
       if (!result.ok) throw new DEntryNativeUnavailable();
       const records = TYPERT_REMOTE.methods['schedule/catalog'].result
         .create()
         .parse(result.value);
       const ids = [...new Set(records.map(({ sessionId }) => sessionId))];
+      const titles = new Map<string, string>();
+      if (ids.length && employee.id !== local) {
+        const sessions = await target
+          .readSessions(target.signal)
+          .catch((error: unknown) => {
+            target.signal.throwIfAborted();
+            if (!(
+              error instanceof PersonVmError && error.code === 'PROVIDER_FAILED'
+            ))
+              throw error;
+            return undefined;
+          });
+        if (sessions?.ok)
+          for (const { sessionId, title } of sessions.value.items)
+            if (title) titles.set(sessionId, title);
+      }
       const links = new Map(
         await joinAll(
           ids.map(async (nativeId) => {
@@ -206,6 +235,10 @@ export function createDEntryScheduleReader(
               sessionId: translated.sessionId,
               employeeId: employee.id,
               threadId: links.get(record.sessionId),
+              sessionTitle:
+                employee.id !== local && links.get(record.sessionId)
+                  ? (titles.get(record.sessionId) ?? record.sessionId)
+                  : undefined,
             },
           };
         }),

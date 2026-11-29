@@ -106,18 +106,23 @@ function wrapSchedule(
       ids: [...sessions.ids],
       byId: { ...sessions.byId },
     };
-    for (const { sessionId, threadId, employeeId } of links.values()) {
+    for (const {
+      sessionId,
+      threadId,
+      employeeId,
+      sessionTitle,
+    } of links.values()) {
       if (!threadId) {
         projected.ids = projected.ids.filter((id) => id !== sessionId);
         continue;
       }
       if (!projected.ids.includes(sessionId)) projected.ids.push(sessionId);
-      const title = projected.byId[sessionId]?.title;
+      const title = sessionTitle ?? projected.byId[sessionId]?.title;
       projected.byId[sessionId] = {
         ...projected.byId[sessionId],
-        title: [employees.get(employeeId)?.name, title]
-          .filter(Boolean)
-          .join(' · '),
+        title: title
+          ? [employees.get(employeeId)?.name, title].filter(Boolean).join(' · ')
+          : undefined,
       };
     }
     useEffect(() => {
@@ -175,6 +180,15 @@ function wrapSchedule(
                 {failure
                   ? '暂时无法打开，请重试。'
                   : `暂未取得任务清单：${offline?.map(({ name }) => name).join('、')}`}
+                <Button
+                  size="sm"
+                  onClick={() => {
+                    setFailure(false);
+                    void props.onRetry().catch(() => setFailure(true));
+                  }}
+                >
+                  重试
+                </Button>
               </div>
             )}
             {native}

@@ -15,6 +15,7 @@ const schema = z.object({
       sessionId: z.string(),
       employeeId: z.uuid(),
       threadId: z.uuid().optional(),
+      sessionTitle: z.string().optional(),
     }),
   ),
 });

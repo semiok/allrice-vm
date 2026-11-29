@@ -259,6 +259,7 @@ export function nativeProfileDocument(
     ReturnType<typeof DEntryProfileBootstrapSchema.parse> | undefined;
   let closing: Promise<void> | undefined;
   let peer: NativePageSocket | undefined;
+  let scheduleRead = 0;
   const receive = (event: MessageEvent) => {
     const data = readPageMessage(event, parent, scopeId);
     if (!data) return;
@@ -461,6 +462,10 @@ export function nativeProfileDocument(
             const request = sender.parse(JSON.parse(init.body));
             if (endpoint.data !== request.method)
               return new Response(null, { status: 403 });
+            const catalogRead =
+              request.method === 'schedule/catalog'
+                ? ++scheduleRead
+                : undefined;
             return fetch('/api/v1/d-entry/native-rpc?carrier=page', {
               method: 'POST',
               credentials: 'same-origin',
@@ -477,15 +482,24 @@ export function nativeProfileDocument(
             }).then(async (reply) => {
               const bytes = await reply.arrayBuffer();
               signal.throwIfAborted();
-              if (request.method === 'schedule/catalog') {
+              if (catalogRead !== undefined) {
                 try {
                   const decoded = JSON.parse(new TextDecoder().decode(bytes));
                   const { scheduleDirectory, ...native } = decoded;
-                  publishScheduleDirectory(scheduleDirectory);
+                  if (catalogRead === scheduleRead)
+                    publishScheduleDirectory(
+                      reply.ok &&
+                        decoded.type === 'server-response' &&
+                        decoded.rpcId === request.rpcId &&
+                        decoded.result?.ok === true
+                        ? scheduleDirectory
+                        : null,
+                    );
                   if (scheduleDirectory)
                     return Response.json(native, { status: reply.status });
                 } catch {
-                  publishScheduleDirectory(null);
+                  if (catalogRead === scheduleRead)
+                    publishScheduleDirectory(null);
                 }
               }
               if (

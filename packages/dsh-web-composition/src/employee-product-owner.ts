@@ -465,33 +465,35 @@ export function installEmployeeProductOwner(ctx: Context) {
       throw Error('Employee catalog changed');
     return workspace;
   });
-  bindEmployeeAutomations(ctx, {
-    create(employee) {
-      if (signal.aborted || switchingScope) return;
-      ctx.layout.selectPanel(null);
-      if (
-        employee.id === selection.employeeInstanceId &&
-        startNativeSession?.(() => {
-          const current = sidebar.getSnapshot();
-          if (!signal.aborted && current)
-            sidebar.update({ ...current, error: '暂时无法新建会话。' });
-        })
-      )
-        return;
-      navigate(employee.id, undefined, false, false, employee.workspaceId);
-    },
-    open(employee, target) {
-      if (signal.aborted || switchingScope) return;
-      ctx.layout.selectPanel(null);
-      if (
-        employee.id === selection.employeeInstanceId &&
-        target === activeThreadId
-      ) {
-        return;
-      }
-      navigate(employee.id, target, false, false, employee.workspaceId);
-    },
-  });
+  ctx.inject(['layout'], (native) =>
+    bindEmployeeAutomations(native, {
+      create(employee) {
+        if (signal.aborted || switchingScope) return;
+        native.layout.selectPanel(null);
+        if (
+          employee.id === selection.employeeInstanceId &&
+          startNativeSession?.(() => {
+            const current = sidebar.getSnapshot();
+            if (!signal.aborted && current)
+              sidebar.update({ ...current, error: '暂时无法新建会话。' });
+          })
+        )
+          return;
+        navigate(employee.id, undefined, false, false, employee.workspaceId);
+      },
+      open(employee, target) {
+        if (signal.aborted || switchingScope) return;
+        native.layout.selectPanel(null);
+        if (
+          employee.id === selection.employeeInstanceId &&
+          target === activeThreadId
+        ) {
+          return;
+        }
+        navigate(employee.id, target, false, false, employee.workspaceId);
+      },
+    }),
+  );
 
   function registerThread(event: Event) {
     if (signal!.aborted) return;

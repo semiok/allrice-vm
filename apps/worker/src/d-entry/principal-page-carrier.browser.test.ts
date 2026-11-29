@@ -39,6 +39,7 @@ import { publicProfileBundles } from '../../../web/lib/d-entry/public-profile-bu
 import { headlessPresentedHost } from '../../../web/lib/d-entry/presented-host.js';
 import { publicProfileModules } from '../../../web/lib/d-entry/public-profile-warmup.js';
 import { recordRefreshWaterfall } from './refresh-waterfall.fixture.js';
+import { notifyScheduleChange } from './schedule-changes.js';
 import {
   fixture,
   buildProfileFixture,
@@ -350,6 +351,7 @@ it
     let otherThread = randomUUID();
     let outerCreated = false;
     let automationCreatedThread: string | undefined;
+    let automationMissingLink = false;
     const revokeOther =
       switching || createAfterSwitch
         ? f.registerThread(otherThread)
@@ -397,6 +399,8 @@ it
       );
       f.findRoot.mockImplementation(
         async (context, identity, _vm, nativeId) => {
+          if (automationMissingLink && nativeId === 'root-' + otherThread)
+            return undefined;
           const employee = employees.find(
             (item) =>
               item.identity.employeeInstanceId === identity.employeeInstanceId,
@@ -1287,7 +1291,7 @@ it
           if (url.pathname === '/chatflow/4.0') {
             return response
               .writeHead(200, {
-                'content-type': 'text/html',
+                'content-type': 'text/html; charset=utf-8',
                 'cache-control': 'private, no-store',
               })
               .end(
@@ -1652,7 +1656,7 @@ it
         const encoded = refreshBenchmark ? gzipSync(html) : undefined;
         response
           .writeHead(200, {
-            'content-type': 'text/html',
+            'content-type': 'text/html; charset=utf-8',
             'cache-control': 'private, no-store',
             'referrer-policy': 'no-referrer',
             ...(encoded && {
@@ -2014,6 +2018,7 @@ it
                 .toBe(theme === 'dark');
               await page.screenshot({
                 path: join(output, `automation-${width}-${theme}.png`),
+                animations: 'disabled',
               });
               await currentWorkbench()
                 .getByTestId('task-manager-page')
@@ -2028,6 +2033,7 @@ it
                 .waitFor();
               await page.screenshot({
                 path: join(output, `picker-${width}-${theme}.png`),
+                animations: 'disabled',
               });
               await picker
                 .getByRole('button', { name: '关闭', exact: true })
@@ -2106,9 +2112,34 @@ it
         await page.waitForURL(
           (url) => url.searchParams.get('threadId') === cross.identity.threadId,
         );
+        await expect
+          .poll(() =>
+            currentWorkbench()
+              .locator(`[data-row-key="session:${cross.identity.threadId}"]`)
+              .getAttribute('aria-selected'),
+          )
+          .toBe('true');
         await openManager();
         await taskRow('小夯哥').waitFor();
         await taskRow('大航哥').waitFor();
+        automationMissingLink = true;
+        await taskRow('小夯哥').click();
+        notifyScheduleChange(f.binding, f.selection.employeeInstanceId);
+        await expect.poll(() => linked().isDisabled()).toBe(true);
+        await currentWorkbench()
+          .getByRole('button', { name: '自动化任务操作' })
+          .click();
+        await currentWorkbench()
+          .getByRole('menuitem', { name: '删除任务' })
+          .click();
+        await currentWorkbench()
+          .getByRole('button', { name: '确认删除' })
+          .click();
+        await taskRow('小夯哥').waitFor({ state: 'detached' });
+        expect(scheduleWrites.at(-1)).toMatchObject({
+          employeeId: f.selection.employeeInstanceId,
+          endpoint: 'schedule/delete',
+        });
       }
       expect(errors.join('\n')).not.toContain('ENTRY_ACTION_UNAVAILABLE');
       if (!cross) expect(scheduleWrites).toEqual([]);
@@ -2141,6 +2172,11 @@ it
           thread !== cross?.identity.threadId
         );
       });
+      await currentWorkbench()
+        .locator(
+          '[role="textbox"][data-composer-input][contenteditable="true"]',
+        )
+        .waitFor();
       await context.close();
       return;
     }

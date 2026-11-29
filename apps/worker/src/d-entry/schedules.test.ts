@@ -226,24 +226,12 @@ it('marks a missing owner explicitly and does not dispatch to a different user',
 it('fans out only inside the exact physical lease and releases listeners', () => {
   const { f } = setup();
   const notify = vi.fn();
-  const release = subscribeScheduleChanges(
-    f.binding,
-    f.identity.workspaceId,
-    notify,
-  );
-  notifyScheduleChange(
-    { ...f.binding, personId: randomUUID() },
-    f.identity.workspaceId,
-    'foreign',
-  );
-  notifyScheduleChange(
-    { ...f.binding, leaseEpoch: 2 },
-    f.identity.workspaceId,
-    'retired',
-  );
-  notifyScheduleChange(f.binding, f.identity.workspaceId, 'current');
+  const release = subscribeScheduleChanges(f.binding, notify);
+  notifyScheduleChange({ ...f.binding, personId: randomUUID() }, 'foreign');
+  notifyScheduleChange({ ...f.binding, leaseEpoch: 2 }, 'retired');
+  notifyScheduleChange(f.binding, 'current');
   expect(notify.mock.calls).toEqual([['current']]);
   release();
-  notifyScheduleChange(f.binding, f.identity.workspaceId, 'after-close');
+  notifyScheduleChange(f.binding, 'after-close');
   expect(notify).toHaveBeenCalledOnce();
 });

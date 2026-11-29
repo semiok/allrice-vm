@@ -723,22 +723,25 @@ function pageStreams(
     const followedId = exactRoot ? followedSessionId(frame) : undefined;
     let openingSent = false;
     let scheduleNotification: Promise<void> | undefined;
+    let anotherScheduleChange = false;
     const unsubscribeSchedule =
       frame.endpoint === '$events'
-        ? subscribeScheduleChanges(
-            page.vmBinding,
-            page.identity.workspaceId,
-            (employeeId) => {
-              // The original native event stream covers this employee.
-              if (
-                employeeId === page.identity.employeeInstanceId ||
-                !openingSent ||
-                settled ||
-                child.aborted ||
-                scheduleNotification
-              )
-                return;
-              scheduleNotification = (async () => {
+        ? subscribeScheduleChanges(page.vmBinding, (employeeId) => {
+            // The original native event stream covers this employee.
+            if (
+              employeeId === page.identity.employeeInstanceId ||
+              !openingSent ||
+              settled ||
+              child.aborted
+            )
+              return;
+            if (scheduleNotification) {
+              anotherScheduleChange = true;
+              return;
+            }
+            scheduleNotification = (async () => {
+              do {
+                anotherScheduleChange = false;
                 await page.assertCurrent(child);
                 child.throwIfAborted();
                 await send({
@@ -746,15 +749,15 @@ function pageStreams(
                   streamId: id,
                   value: { type: 'emit', event: 'schedule/changed', args: [] },
                 });
-              })()
-                .catch((error: unknown) => {
-                  if (!child.aborted) stop.abort(error);
-                })
-                .finally(() => {
-                  scheduleNotification = undefined;
-                });
-            },
-          )
+              } while (anotherScheduleChange && !settled && !child.aborted);
+            })()
+              .catch((error: unknown) => {
+                if (!child.aborted) stop.abort(error);
+              })
+              .finally(() => {
+                scheduleNotification = undefined;
+              });
+          })
         : undefined;
     let buffered = 0;
     let input = Promise.resolve();
