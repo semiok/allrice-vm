@@ -224,7 +224,11 @@ const controls: Record<string, FocusControl[]> = {
     },
   ],
   'employee-edit': [
-    { id: 'name', label: '名字' },
+    {
+      id: 'name',
+      label: '名字',
+      ownerSelector: ':has(> input[data-employee-name])',
+    },
     { id: 'mission', label: '使命' },
     { id: 'work-style', label: '工作方式', capture: false },
     {
