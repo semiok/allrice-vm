@@ -585,7 +585,11 @@ suite(
             active.throwIfAborted();
             if (mode === 'unfenced') throw new PersonVmError('LEASE_CONFLICT');
             fenced = true;
-            return stop();
+            try {
+              return await stop();
+            } finally {
+              fenced = false;
+            }
           },
         });
         const next = vm.createAdmissionHost({ openSql: h.physical.open });
@@ -720,6 +724,57 @@ suite(
           });
           expect(h.mounts.has(vmId)).toBe(false);
           expect(h.disks.has(vmId)).toBe(true);
+        } finally {
+          restore();
+        }
+      },
+    );
+
+    it.each([false, true])(
+      'releases a lost terminal upgrade acknowledgement only on the original published row (rewritten %s)',
+      async (rewritten) => {
+        const h = await setup();
+        const store = new PostgresPersonVmStore(h.physical.open);
+        const vm = new PersonVmService({ ...h.options, store });
+        const { personId, vmId, organizationId, leaseEpoch } = h.binding;
+        const owner = randomUUID();
+        await db.begin(async (sql) => {
+          await sql`update person_virtual_machines
+            set phase='stopped',egress_receipt=null,lease_owner=${owner},
+              lease_expires_at=now()+interval '5 minutes'
+            where person_id=${personId}`;
+          await sql`insert into person_vm_audit
+            (request_id,person_id,vm_id,organization_id,lease_epoch,action,result)
+            values (${randomUUID()},${personId},${vmId},${organizationId},${leaseEpoch},
+              'stop.upgrade','succeeded')`;
+        });
+        if (rewritten)
+          await db`update person_virtual_machines set updated_at=clock_timestamp()
+            where person_id=${personId}`;
+        h.mounts.delete(vmId);
+        h.states.set(vmId, 'stopped');
+        const effects = h.log.length;
+        const restore = vm.fenceWorkerStartup();
+        try {
+          const result = vm.stopRunningForUpgrade(
+            h.binding,
+            randomUUID(),
+            signal(),
+            async (active) => active.throwIfAborted(),
+            async () => {
+              throw Error('must not reopen a terminal native binding');
+            },
+          );
+          if (rewritten)
+            await expect(result).rejects.toMatchObject({
+              code: 'LEASE_CONFLICT',
+            });
+          else await result;
+          expect(await store.read(personId)).toMatchObject({
+            phase: 'stopped',
+            leaseOwner: rewritten ? owner : null,
+          });
+          expect(h.log).toHaveLength(effects);
         } finally {
           restore();
         }

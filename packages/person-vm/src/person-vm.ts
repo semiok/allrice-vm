@@ -3150,6 +3150,18 @@ export class PersonVmService
     if (!snapshot?.instanceId || !sameVmBinding(bindingOf(snapshot), binding))
       throw new PersonVmError('LEASE_LOST');
     if (
+      snapshot.phase === 'stopped' &&
+      !snapshot.egressReceipt &&
+      snapshot.leaseOwner &&
+      this.options.store instanceof PostgresPersonVmStore
+    ) {
+      await assertAuthority?.(signal);
+      if (
+        await this.options.store.releaseJoinedUpgradeStopLease(binding, signal)
+      )
+        return;
+    }
+    if (
       (snapshot.phase === 'running' || snapshot.phase === 'failed') &&
       this.needsUpgradeStop(snapshot)
     ) {

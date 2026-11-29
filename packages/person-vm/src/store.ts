@@ -1386,11 +1386,27 @@ export class PostgresPersonVmStore implements PersonVmStore {
 
   /** Clear only a lease carried by the atomically published terminal row.
    * No replacement owner is needed because this path does no physical work. */
-  async releaseJoinedIdleStopLease(
+  releaseJoinedIdleStopLease(
     binding: PersonVmBinding,
     requestId: string,
     now: Date,
     signal: AbortSignal,
+  ) {
+    return this.releaseJoinedTerminalLease(binding, 'stop', signal, {
+      requestId,
+      now,
+    });
+  }
+
+  releaseJoinedUpgradeStopLease(binding: PersonVmBinding, signal: AbortSignal) {
+    return this.releaseJoinedTerminalLease(binding, 'stop.upgrade', signal);
+  }
+
+  private async releaseJoinedTerminalLease(
+    binding: PersonVmBinding,
+    action: 'stop' | 'stop.upgrade',
+    signal: AbortSignal,
+    idle?: Readonly<{ requestId: string; now: Date }>,
   ) {
     signal.throwIfAborted();
     const sql = this.openSql();
@@ -1409,13 +1425,15 @@ export class PostgresPersonVmStore implements PersonVmStore {
           where vm.person_id=${binding.personId} and vm.organization_id=${binding.organizationId}
             and vm.vm_id=${binding.vmId} and vm.instance_id=${binding.instanceId}
             and vm.lease_epoch=${binding.leaseEpoch} and vm.lease_owner is not null
-            and vm.lease_expires_at<=${now} and vm.phase in ('stopped','cold')
+            and (${idle?.now ?? null}::timestamptz is null or vm.lease_expires_at<=${idle?.now ?? null})
+            and vm.phase in ('stopped','cold')
             and vm.disk_retained and vm.egress_receipt is null
             and exists (select 1 from person_vm_audit a
               where a.vm_id=vm.vm_id and a.person_id=vm.person_id
                 and a.organization_id=vm.organization_id and a.lease_epoch=vm.lease_epoch
-                and a.xmin=vm.xmin and a.request_id=${requestId}
-                and a.action='stop' and a.result='succeeded')
+                and a.xmin=vm.xmin
+                and (${idle?.requestId ?? null}::uuid is null or a.request_id=${idle?.requestId ?? null})
+                and a.action=${action} and a.result='succeeded')
           returning vm.vm_id`;
         return row !== undefined;
       });
