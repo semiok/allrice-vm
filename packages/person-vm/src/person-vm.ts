@@ -312,6 +312,7 @@ export class PersonVmService
     idleMs?: number;
     nativeActivity?: PersonVmNativeActivityPort;
     prepareIdleStop?: PersonVmPrepareIdleStop;
+    idleReconcileTimeoutMs?: number;
     completeIdleActivityRoster?(
       request: PersonVmIdleStopSource,
       signal: AbortSignal,

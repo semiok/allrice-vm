@@ -140,6 +140,7 @@ export class PersonVmAdmissionHost
       nativeActivity?: PersonVmNativeActivityPort;
       activityMaxAgeMs: number;
       prepareIdleStop?: PersonVmPrepareIdleStop;
+      idleReconcileTimeoutMs?: number;
       completeIdleActivityRoster?(
         request: PersonVmIdleStopSource,
         signal: AbortSignal,
@@ -1561,6 +1562,13 @@ export class PersonVmAdmissionHost
     let candidate: IdleCandidate | undefined;
     try {
       await this.options.completeIdleActivityRoster?.(request, signal);
+      // Native owner startup may use its own budget before inspection. Once
+      // sampling begins, preserve the existing stop and wake lead budget.
+      if (this.options.idleReconcileTimeoutMs !== undefined)
+        signal = AbortSignal.any([
+          signal,
+          AbortSignal.timeout(this.options.idleReconcileTimeoutMs),
+        ]);
       candidate = await this.readIdleCandidate(
         binding,
         await this.options.store.read(binding.personId),

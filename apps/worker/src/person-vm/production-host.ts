@@ -1087,6 +1087,7 @@ export function createProductionPersonVmHost(input: {
         ...(providers.configuration.lifecycle.idleStopEnabled === true && {
           scheduledIdleAuthority,
           completeIdleActivityRoster: completeIdleRoster,
+          idleReconcileTimeoutMs: IDLE_RECONCILE_TIMEOUT_MS,
           async prepareIdleStop(request, signal) {
             const wake = scheduledWake;
             if (!wake) return { blocked: true };
@@ -1425,6 +1426,16 @@ export function createProductionPersonVmHost(input: {
           active.throwIfAborted();
         };
         await check(signal);
+        // Normal idle samples on a complete running group never need an
+        // extra physical lease. The later native/SQL sample rechecks it.
+        if (
+          nativeStartup.activityRosterIsCurrent(
+            binding,
+            await readActivityRoster(binding, signal),
+            signal,
+          )
+        )
+          return;
         await store.withLease(
           binding.personId,
           {
@@ -1448,9 +1459,18 @@ export function createProductionPersonVmHost(input: {
             await nativeStartup.completeActivityRoster(
               binding,
               activityRosterAuthority(binding, async (tx, checking) => {
-                if (scheduledRoster)
+                if (scheduledRoster) {
                   scheduledIdleAuthority.assertOwned(binding, scheduledRoster);
-                else if (
+                  const current = await readCompletePersonVmWakeRoster(
+                    tx,
+                    binding,
+                    scheduledRoster.entries,
+                    true,
+                  );
+                  if (current?.digest !== scheduledRoster.digest)
+                    throw new PersonVmError('AUTHORIZATION_DENIED');
+                  scheduledIdleAuthority.assertOwned(binding, scheduledRoster);
+                } else if (
                   !context ||
                   !(await readContentPrincipal(context, tx, true))
                 )
@@ -1470,6 +1490,7 @@ export function createProductionPersonVmHost(input: {
       function inspectIdle(
         binding: PersonVmBinding,
         inspect: (signal: AbortSignal) => Promise<void>,
+        timeoutMs = IDLE_RECONCILE_TIMEOUT_MS,
       ) {
         if (pauseIdle || inspectingIdle.has(binding.personId)) return;
         inspectingIdle.add(binding.personId);
@@ -1477,10 +1498,7 @@ export function createProductionPersonVmHost(input: {
           try {
             if (pauseIdle || lifetime.aborted) return;
             await inspect(
-              AbortSignal.any([
-                lifetime,
-                AbortSignal.timeout(IDLE_RECONCILE_TIMEOUT_MS),
-              ]),
+              AbortSignal.any([lifetime, AbortSignal.timeout(timeoutMs)]),
             );
           } catch (error) {
             if (!lifetime.aborted && !(error instanceof PersonVmError))
@@ -1554,20 +1572,25 @@ export function createProductionPersonVmHost(input: {
               idleContext,
               scheduledIdleRoster,
             } of ownedVms.values()) {
-              void inspectIdle(binding, async (active) => {
-                if (scheduledIdleRoster)
-                  await admission.reconcileScheduledIdle(
-                    binding,
-                    scheduledIdleRoster,
-                    active,
-                  );
-                else if (idleContext)
-                  await admission.reconcileIdle(
-                    { ...idleContext, requestId: randomUUID() },
-                    binding,
-                    active,
-                  );
-              });
+              void inspectIdle(
+                binding,
+                async (active) => {
+                  if (scheduledIdleRoster)
+                    await admission.reconcileScheduledIdle(
+                      binding,
+                      scheduledIdleRoster,
+                      active,
+                    );
+                  else if (idleContext)
+                    await admission.reconcileIdle(
+                      { ...idleContext, requestId: randomUUID() },
+                      binding,
+                      active,
+                    );
+                },
+                IDLE_RECONCILE_TIMEOUT_MS +
+                  providers!.configuration.web.startupTimeoutMs,
+              );
             }
           }
         }).catch((error: unknown) => {

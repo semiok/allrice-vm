@@ -1360,6 +1360,34 @@ export function createAssignedNativeWebStartup(input: {
         reportCapacity,
       );
     },
+    activityRosterIsCurrent(
+      binding: PersonVmBinding,
+      roster: PersonVmWebRoster,
+      signal: AbortSignal,
+    ) {
+      signal.throwIfAborted();
+      if (
+        roster.personId !== binding.personId ||
+        roster.organizationId !== binding.organizationId
+      )
+        return false;
+      try {
+        const catalogs = this.activityCatalogs(binding, signal);
+        return (
+          catalogs.length === roster.entries.length &&
+          catalogs.every(({ endpoint }) =>
+            roster.entries.some((entry) => sameEmployee(endpoint, entry)),
+          )
+        );
+      } catch (error) {
+        if (
+          !(error instanceof PersonVmError) ||
+          error.code !== 'RUNTIME_NOT_READY'
+        )
+          throw error;
+        return false;
+      }
+    },
     async completeActivityRoster(
       binding: PersonVmBinding,
       authority: ActivityRosterAuthority,
@@ -1394,6 +1422,7 @@ export function createAssignedNativeWebStartup(input: {
         roster.organizationId !== binding.organizationId
       )
         throw new PersonVmError('AUTHORIZATION_DENIED');
+      if (this.activityRosterIsCurrent(binding, roster, signal)) return;
       await update(group, async () => {
         assertGroup();
         for (const [id, owner] of group.owners) {
@@ -1630,6 +1659,11 @@ export function createAssignedNativeWebStartup(input: {
       editor: PersonVmEditorSelection,
       signal: AbortSignal,
     ): AbortSignal;
+    activityRosterIsCurrent(
+      binding: PersonVmBinding,
+      roster: PersonVmWebRoster,
+      signal: AbortSignal,
+    ): boolean;
     completeActivityRoster(
       binding: PersonVmBinding,
       authority: ActivityRosterAuthority,
