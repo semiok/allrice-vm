@@ -227,6 +227,7 @@ export interface PersonVmNativePort extends PersonVmGuestBootstrapPort {
     signal: AbortSignal,
     assertCurrent: () => Promise<void>,
     dispatch?: PersonVmIdleStopDispatch,
+    options?: Readonly<{ verifyPredecessorNames: true }>,
   ): Promise<void>;
   assertStopped?(binding: PersonVmBinding, signal: AbortSignal): Promise<void>;
   releaseDiskHome?(
@@ -1489,13 +1490,31 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     signal: AbortSignal,
     assertCurrent: () => Promise<void>,
     dispatch?: PersonVmIdleStopDispatch,
+    options?: Readonly<{ verifyPredecessorNames: true }>,
   ) {
-    if ((await this.rawStatus(binding, signal)) !== 'Running')
-      throw new PersonVmError('ACTIVITY_UNKNOWN');
+    const paths = this.homes.get(binding.vmId);
+    if (options && !paths) throw new PersonVmError('PROVIDER_FAILED');
+    const prior = options
+      ? await this.predecessorStatuses(binding, paths!, signal)
+      : undefined;
+    const status =
+      prior?.selected ??
+      this.lifecycleState(await this.rawStatus(binding, signal));
+    if (status !== 'running') throw new PersonVmError('ACTIVITY_UNKNOWN');
     await assertCurrent();
     signal.throwIfAborted();
     let commandJoined = false;
     const stop = async (active: AbortSignal) => {
+      if (prior?.retainedLegacy) {
+        await this.command(binding, ['stop', prior.retainedLegacy], active);
+        const state = await this.namedStatus(
+          binding,
+          prior.retainedLegacy,
+          active,
+        );
+        if (state !== 'stopped' && state !== 'absent')
+          throw new PersonVmError('CLEANUP_INCOMPLETE');
+      }
       await this.command(binding, ['stop', this.name(binding)], active);
       commandJoined = true;
     };

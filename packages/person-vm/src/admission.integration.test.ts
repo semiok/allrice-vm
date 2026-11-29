@@ -434,9 +434,10 @@ suite(
           const detach = f.disk.detach;
           f.disk.detach = vi
             .fn(detach)
-            .mockRejectedValueOnce(
-              new Error('fixture detach fails after egress revocation'),
-            );
+            .mockImplementationOnce(async (...args) => {
+              await detach(...args);
+              throw Error('fixture detach committed without acknowledgement');
+            });
           const reopen = f.service.fenceWorkerStartup();
           const drain = () =>
             f.service.stopRunningForUpgrade(
@@ -453,9 +454,10 @@ suite(
             });
             expect(await store.read(f.binding.personId)).toMatchObject({
               phase: 'failed',
-              egressReceipt: null,
+              egressReceipt: expect.any(Object),
               diskRetained: true,
             });
+            expect(f.mounts.has(f.binding.vmId)).toBe(false);
             await drain();
             expect(await store.read(f.binding.personId)).toMatchObject({
               phase: 'stopped',
@@ -482,6 +484,47 @@ suite(
         ).resolves.toHaveLength(0);
       },
     );
+
+    it('drains an ordinary entry whose guest launch remained unacknowledged until native stop', async () => {
+      const f = await setup();
+      const item = await permit(f, 'entry');
+      await expect(
+        f.host.activate(
+          item,
+          async () => {
+            throw new NativeWebGuestLaunchUnacknowledged(
+              f.binding,
+              new PersonVmError('CLEANUP_INCOMPLETE'),
+            );
+          },
+          signal(),
+        ),
+      ).rejects.toMatchObject({ code: 'CLEANUP_INCOMPLETE' });
+      await expect(f.host.finish(item)).rejects.toMatchObject({
+        code: 'CLEANUP_INCOMPLETE',
+      });
+      f.states.set(f.binding.vmId, 'stopped');
+      f.disk.verifyAttachedMount = async ({ vmId }) =>
+        f.mounts.has(vmId) ? '/synthetic/' + vmId : null;
+      f.native.readAttachedStatus = (binding, _mount, active) =>
+        f.native.status(binding, active);
+      const restore = f.service.fenceWorkerStartup();
+      try {
+        await f.service.stopRunningForUpgrade(
+          f.binding,
+          randomUUID(),
+          signal(),
+          async (active) => active.throwIfAborted(),
+          async () => {
+            throw Error('ordinary stopped recovery must not reopen the guest');
+          },
+        );
+        expect(await counts(f.binding.personId)).toEqual([]);
+        expect((await f.store.read(f.binding.personId))?.phase).toBe('stopped');
+      } finally {
+        restore();
+      }
+    });
 
     it('bounds roster SQL lock waits and recovers only the joined permit', async () => {
       const f = await setup();
@@ -762,9 +805,10 @@ suite(
       },
     );
 
-    it.each([false, true])(
-      'releases a lost terminal upgrade acknowledgement only on the original published row (rewritten %s)',
-      async (rewritten) => {
+    it.each(['original', 'rewritten', 'lost release reply'] as const)(
+      'releases a lost terminal upgrade acknowledgement only on the original published row: %s',
+      async (mode) => {
+        const rewritten = mode === 'rewritten';
         const h = await setup();
         const store = new PostgresPersonVmStore(h.physical.open);
         const observeOwnedStop = vi.fn();
@@ -792,6 +836,16 @@ suite(
         h.states.set(vmId, 'stopped');
         const effects = h.log.length;
         const restore = vm.fenceWorkerStartup();
+        if (mode === 'lost release reply') {
+          const release = store.releaseJoinedUpgradeStopLease.bind(store);
+          vi.spyOn(
+            store,
+            'releaseJoinedUpgradeStopLease',
+          ).mockImplementationOnce(async (...args) => {
+            expect(await release(...args)).toBe(true);
+            throw Error('fixture lost terminal lease release acknowledgement');
+          });
+        }
         try {
           const result = vm.stopRunningForUpgrade(
             h.binding,

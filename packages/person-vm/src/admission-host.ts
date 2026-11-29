@@ -62,6 +62,7 @@ type OwnedPermit = {
   joined: boolean;
   unsafe?: 'entry-guest-launch' | 'unknown';
   entryLaunchListenerJoined?: true;
+  entryLaunchNativeJoined?: true;
   rosterIdleBefore?: number;
   detach(): void;
 };
@@ -169,7 +170,11 @@ export class PersonVmAdmissionHost
         signal: AbortSignal,
       ): Promise<PersonVmView>;
       assertStopSafe(lease: VmLease, signal: AbortSignal): Promise<void>;
-      joinStoppedEntry(lease: VmLease, signal: AbortSignal): Promise<void>;
+      joinStoppedEntry(
+        lease: VmLease,
+        signal: AbortSignal,
+        authorize?: (signal: AbortSignal) => Promise<void>,
+      ): Promise<void>;
       stopIdleOwned(
         requestId: string,
         lease: VmLease,
@@ -1228,6 +1233,15 @@ export class PersonVmAdmissionHost
       (permit) => sameBinding(binding, permit.binding),
     );
   }
+  stoppedEntryLaunchJoined(binding: PersonVmBinding) {
+    const entries = [
+      ...(this.stoppedEntryPermits.get(binding.personId) ?? []),
+    ].filter((permit) => sameBinding(binding, permit.binding));
+    return (
+      entries.length > 0 &&
+      entries.every((permit) => this.owned(permit).entryLaunchNativeJoined)
+    );
+  }
   hasStoppedRosterRecovery(personId: string) {
     return [...(this.stoppedEntryPermits.get(personId) ?? [])].some(
       (permit) =>
@@ -1254,6 +1268,7 @@ export class PersonVmAdmissionHost
     lease: VmLease,
     signal: AbortSignal,
     expected?: PersonVmBinding,
+    authorize?: (signal: AbortSignal) => Promise<void>,
   ) {
     if (!lease.row?.instanceId) return false;
     const binding = bindingOf(lease.row);
@@ -1293,12 +1308,16 @@ export class PersonVmAdmissionHost
       true,
       true,
     );
-    try {
-      await this.options.joinStoppedEntry(lease, active);
-    } catch (error) {
-      if (error instanceof PersonVmError && error.code === 'ACTIVITY_UNKNOWN')
-        return false;
-      throw error;
+    if (!this.stoppedEntryLaunchJoined(binding)) {
+      try {
+        await this.options.joinStoppedEntry(lease, active, authorize);
+      } catch (error) {
+        if (error instanceof PersonVmError && error.code === 'ACTIVITY_UNKNOWN')
+          return false;
+        throw error;
+      }
+      for (const permit of permits)
+        this.owned(permit).entryLaunchNativeJoined = true;
     }
     await guard();
     for (const permit of permits) {
