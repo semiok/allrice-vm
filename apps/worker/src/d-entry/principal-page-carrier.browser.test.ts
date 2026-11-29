@@ -209,6 +209,8 @@ const holdFirstMuxAttach = String.raw`(() => {
     const node = document.querySelector('iframe[data-page-mux]');
     const app = node?.contentDocument?.getElementById('app');
     if (
+      event.isTrusted &&
+      event.origin === location.origin &&
       event.source === node?.contentWindow &&
       offer.scopeId === app?.dataset.scopeId &&
       offer.resourceScopeId === app?.dataset.scopeId &&
@@ -217,6 +219,7 @@ const holdFirstMuxAttach = String.raw`(() => {
     ) {
       window.__firstMuxOffer = offer;
       window.__muxOfferAttempts = (window.__muxOfferAttempts ?? 0) + 1;
+      document.documentElement.dataset.muxOfferObserved = '';
       if (!window.__acceptMuxOffer) event.stopImmediatePropagation();
     }
   }, true);
@@ -2355,7 +2358,11 @@ it
         page.evaluate(() =>
           Number(Reflect.get(window, '__muxOfferAttempts') ?? 0),
         );
-      await expect.poll(getAttempts).toBeGreaterThanOrEqual(1);
+      // The outer page can finish loading before the iframe offers its port.
+      await page.locator('html[data-mux-offer-observed]').waitFor({
+        state: 'attached',
+        timeout: 15_000,
+      });
       await page.clock.runFor(250);
       await expect.poll(getAttempts).toBeGreaterThanOrEqual(2);
       expect(lastScopeId).toBeDefined();
