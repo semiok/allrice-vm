@@ -56,6 +56,15 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Build generated test dependencies
         run: pnpm build:test-sources
+      - name: Verify entry permit retirement with a sealed native profile
+        # The production profile seal requires the exact clean checkout.
+        # Run this suite before other integration tests generate local files.
+        env:
+          ALLRICE_RUN_DB_INTEGRATION: 1
+          ALLRICE_TEST_DATABASE_URL: postgres://allrice:allrice@127.0.0.1:54329/allrice
+        run: |
+          trap 'git status --short' EXIT
+          node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 apps/worker/src/d-entry/entry-retirement.integration.test.ts
       - name: Read locked browser and runner cache identities
         id: browser-cache-identity
         run: |

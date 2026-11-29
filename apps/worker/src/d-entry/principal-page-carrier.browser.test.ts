@@ -2795,17 +2795,21 @@ it
         await workbench
           .getByRole('button', { name: /停止生成|Stop generating/ })
           .first()
-          .waitFor({ timeout: 10_000 });
+          .waitFor();
       } catch (cause) {
         const composer = await editor
-          .evaluate((node) => ({
-            contents: node.textContent,
-            controls: [
-              ...(node
-                .closest('[data-conversation-input]')
-                ?.querySelectorAll('button[aria-label]') ?? []),
-            ].map((control) => control.getAttribute('aria-label')),
-          }))
+          .evaluate(
+            (node) => ({
+              contents: node.textContent,
+              controls: [
+                ...(node
+                  .closest('[data-conversation-input]')
+                  ?.querySelectorAll('button[aria-label]') ?? []),
+              ].map((control) => control.getAttribute('aria-label')),
+            }),
+            undefined,
+            { timeout: 1_000 },
+          )
           .catch(() => undefined);
         throw Error(
           JSON.stringify({
