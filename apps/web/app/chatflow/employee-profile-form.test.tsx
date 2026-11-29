@@ -137,7 +137,9 @@ describe('shared employee profile form', () => {
       expect(html).toContain(
         mode === 'create' ? '确认创建</button>' : '保存</button>',
       );
-      expect(html).toContain('type="submit" disabled=""');
+      expect(html).toMatch(
+        /<button(?=[^>]*type="submit")(?=[^>]*disabled="")[^>]*>/,
+      );
       expect(html).not.toContain('基础员工');
     }
   });
