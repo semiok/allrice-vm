@@ -417,7 +417,7 @@ async function readSelection(request: IncomingMessage, signal: AbortSignal) {
 type Installed = Awaited<
   ReturnType<ProductionNativeModelExecution['attach']>
 > & {
-  assertCall(call: ModelCallBinding, signal: AbortSignal): Promise<void>;
+  assertCall: ModelGatewayAuthority['assertCall'];
   deliverySignal(call: ModelCallBinding): AbortSignal;
   assertDeliveryObserved(
     call: ModelCallBinding,
