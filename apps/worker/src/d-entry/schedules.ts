@@ -169,6 +169,7 @@ export function createDEntryScheduleReader(
                 target.identity,
                 source.binding.vmId,
                 nativeId,
+                { includeTitle: true },
               );
               target.signal.throwIfAborted();
               return [

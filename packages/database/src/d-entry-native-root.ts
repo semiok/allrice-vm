@@ -417,6 +417,7 @@ export async function getDEntryPageNativeRoot(
   identity: DEntryIdentity,
   vmId: string,
   nativeSessionId: string,
+  options?: { includeTitle?: boolean },
 ): Promise<
   | (Awaited<ReturnType<typeof getDEntryNativeRootPin>> & {
       sessionTitle?: string;
@@ -441,6 +442,7 @@ export async function getDEntryPageNativeRoot(
     employeeInstanceId: identity.employeeInstanceId,
     threadId: registered.identity.threadId,
   });
+  if (!options?.includeTitle) return currentPin;
   if (currentPin.rootOriginDigest !== registered.rootOriginDigest)
     return deny();
   return { ...currentPin, sessionTitle: registered.sessionTitle };
