@@ -54,6 +54,7 @@ export function borrowPageMux(
   const { port1, port2 } = new MessageChannel();
   const events = new EventTarget();
   let readyState: number = connecting;
+  let suspended = false;
   let offer: ReturnType<typeof offerPageMuxPort> | undefined;
   let retry: number | undefined;
   function stopOffering() {
