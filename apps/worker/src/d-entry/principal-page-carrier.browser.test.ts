@@ -2250,8 +2250,26 @@ it
             });
         const bootJson = JSON.stringify(published).replaceAll('<', '\\u003c');
         const lifecycle = `<script data-scope-id="${scopeId}" data-public-startup-bundles='${JSON.stringify(earlyUrls)}'>${initialDocumentLifecycle}</script>`;
+        const interruptOuterSelection =
+          outerSidebar && automation
+            ? `<script>window.addEventListener('message', (event) => {
+                const frame = window.frameElement;
+                const threadId = frame?.dataset.selectionToInterrupt;
+                if (!threadId || event.source !== parent ||
+                    event.origin !== location.origin ||
+                    event.data?.type !== ${JSON.stringify(pageWorkbenchCommand)})
+                  return;
+                if (event.data.action === 'conversation')
+                  event.stopImmediatePropagation();
+                if (event.data.action === 'select-session' && event.data.threadId === threadId) {
+                  event.stopImmediatePropagation();
+                  frame.dataset.interruptedSelection = threadId;
+                }
+              }, true);</script>`
+            : '';
         const html = `<!doctype html>
           ${outerSidebar && url.searchParams.get('embed') === '1' ? '<html data-allrice-embed-no-sidebar data-allrice-outer-sidebar>' : ''}
+          ${interruptOuterSelection}
           ${wrapsChildSocket ? iframeSocketInterference : ''}
           ${bindsChildPostMessage ? iframeBoundPostMessage : ''}
           ${wallet ? '<script>' + walletInterference(true, scenario === 'wallet-storage' || scenario === 'wallet-port-transfer' || losesFirstAttach, scenario === 'wallet-owned-error', scenario === 'wallet-write', dropsPorts) + '</script>' : ''}
@@ -3939,26 +3957,10 @@ it
         const currentThread = new URL(page.url()).searchParams.get('threadId')!;
         expect(await app.getAttribute('data-scope-id')).toBe(originalScope);
         await page.getByRole('button', { name: '展开其余 1 个会话' }).click();
-        await frame.evaluate(
-          (element, { type, threadId }) => {
-            const iframe = element as HTMLIFrameElement;
-            iframe.contentWindow!.addEventListener(
-              'message',
-              (event) => {
-                if (
-                  event.data?.type !== type ||
-                  event.data.action !== 'select-session' ||
-                  event.data.threadId !== threadId
-                )
-                  return;
-                event.stopImmediatePropagation();
-                iframe.dataset.interruptedSelection = threadId;
-              },
-              { capture: true },
-            );
-          },
-          { type: pageWorkbenchCommand, threadId: previousThread },
-        );
+        await frame.evaluate((element, threadId) => {
+          (element as HTMLIFrameElement).dataset.selectionToInterrupt =
+            threadId;
+        }, previousThread);
         const row = (id: string) =>
           page.locator(`[data-row-key="session:${id}"]`);
         await row(previousThread).click();
@@ -3967,6 +3969,9 @@ it
           .toBe(previousThread);
         expect(await row(previousThread).getAttribute('aria-selected')).toBe(
           'true',
+        );
+        expect(new URL(page.url()).searchParams.get('threadId')).toBe(
+          currentThread,
         );
         pageSockets.get(employee)!.destroy();
         try {
