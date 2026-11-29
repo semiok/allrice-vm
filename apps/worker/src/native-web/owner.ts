@@ -89,6 +89,30 @@ type EditorEvidence<T> = (
 export type NativeModelAttemptKind =
   'assistant' | 'compaction' | 'session-title';
 
+const scheduledMessages = z
+  .array(
+    z
+      .object({
+        messageId: z.string().min(1).max(256),
+        scheduleIds: z
+          .array(z.string().min(1).max(256))
+          .min(1)
+          .max(64)
+          .refine((ids) => new Set(ids).size === ids.length),
+        digest: z.string().regex(/^[a-f0-9]{64}$/),
+      })
+      .strict(),
+  )
+  .min(1)
+  .max(64)
+  .refine(
+    (messages) =>
+      new Set(messages.map(({ messageId }) => messageId)).size ===
+      messages.length,
+  );
+
+export type NativeScheduledMessage = z.infer<typeof scheduledMessages>[number];
+
 const nativePrompts = z
   .array(NativePromptOccurrenceSchema)
   .max(64)
@@ -1348,146 +1372,157 @@ export async function openNativeWebOwner(input: {
         address: SessionAddress,
         caller: AbortSignal,
         kind: NativeModelAttemptKind = 'assistant',
+        assertCurrent = (active: AbortSignal) =>
+          input.vm.assertCurrentBinding(context, binding, active),
       ) {
         const current = AbortSignal.any([
           caller,
           AbortSignal.timeout(input.launch.auth.timeoutMs),
         ]);
-        return readCurrent(
-          current,
-          (active) => input.vm.assertCurrentBinding(context, binding, active),
-          async (active) => {
-            const protocol = TYPERT_REMOTE.methods['session/follow'];
-            const { request } = protocol
-              .input({ strict: true })
-              .create()
-              .parse({
-                request: {
-                  address,
-                  maxMessages: 32,
-                  turnWindow: { minMessages: 1, minTurns: 1 },
-                  assistantStream: true,
-                },
-              });
-            const follow = root.remote.session.follow(request, active);
-            const frames = follow[Symbol.asyncIterator]();
-            try {
-              const first = await frames.next();
-              active.throwIfAborted();
-              if (first.done) throw new PersonVmError('RUNTIME_NOT_READY');
-              const snapshot = protocol.result.create().parse(first.value);
-              if (snapshot.type !== 'snapshot')
-                throw new PersonVmError('RUNTIME_NOT_READY');
-              const attempt = readNativeModelAttempt(snapshot, kind);
-              if (!attempt) return null;
-              if (!installedModelAdapter)
-                return {
-                  ...attempt,
-                  recipient: undefined,
-                  promptIds: [] as string[],
-                  prompts: [],
-                  sourceTurn: null,
-                  rootSessionId: null,
-                  delegated: false,
-                  inheritedPromptIndexes: [] as number[],
-                  observation: null,
-                };
-              const proof = await transport.readManagedModelProof(
-                JSON.stringify({
-                  adapterId: installedModelAdapter,
-                  sessionId:
-                    address.kind === 'session'
-                      ? address.sessionId
-                      : address.childSessionId,
-                  purpose: kind,
-                  ...(kind === 'assistant' && { nativeAttemptId: attempt.id }),
-                  cursor: attempt.cursor,
-                  turn: attempt.turn,
-                }),
-                active,
-              );
-              if (!proof) return null;
-              const value = JSON.parse(proof) as {
-                id?: unknown;
-                recipient?: unknown;
-                sourceTurn?: unknown;
-                prompts?: unknown;
-                rootSessionId?: unknown;
-                delegated?: unknown;
-                inheritedPromptIndexes?: unknown;
-                observation?: unknown;
-              };
-              const id = UuidSchema.safeParse(value?.id);
-              const prompts = nativePrompts.safeParse(value?.prompts);
-              const inherited = z
-                .array(z.number().int().nonnegative())
-                .max(64)
-                .safeParse(value?.inheritedPromptIndexes);
-              if (
-                !id.success ||
-                typeof value.recipient !== 'string' ||
-                !/^[A-Za-z0-9_-]{43}$/.test(value.recipient) ||
-                Object.keys(value).length !==
-                  (Object.hasOwn(value, 'observation') ? 8 : 7) ||
-                !Number.isSafeInteger(value.sourceTurn) ||
-                (attempt.turn !== null && value.sourceTurn !== attempt.turn) ||
-                typeof value.rootSessionId !== 'string' ||
-                !value.rootSessionId ||
-                value.rootSessionId.length > 256 ||
-                (address.kind === 'session' &&
-                  value.rootSessionId !== address.sessionId) ||
-                typeof value.delegated !== 'boolean' ||
-                (address.kind === 'subagent' && !value.delegated) ||
-                !prompts.success ||
-                !prompts.data.length ||
-                !inherited.success ||
-                (value.delegated &&
-                  address.kind === 'session' &&
-                  !inherited.data.length)
-              )
-                throw new PersonVmError('PROVIDER_FAILED');
-              const observation =
-                NativeRequestObservationSchema.nullable().safeParse(
-                  value.observation ?? null,
-                );
-              const references = new Set(inherited.data);
-              if (
-                references.size !== inherited.data.length ||
-                inherited.data.some((index) => index >= prompts.data.length) ||
-                prompts.data.some((prompt, index) => {
-                  if (references.has(index))
-                    return (
-                      (prompt.sessionId === value.rootSessionId) ===
-                      !!prompt.parentSessionId
-                    );
-                  return address.kind === 'session'
-                    ? prompt.sessionId !== address.sessionId ||
-                        prompt.parentSessionId !== undefined
-                    : prompt.sessionId !== address.childSessionId ||
-                        prompt.parentSessionId !== address.parentSessionId;
-                })
-              )
-                throw new PersonVmError('PROVIDER_FAILED');
+        return readCurrent(current, assertCurrent, async (active) => {
+          const protocol = TYPERT_REMOTE.methods['session/follow'];
+          const { request } = protocol
+            .input({ strict: true })
+            .create()
+            .parse({
+              request: {
+                address,
+                maxMessages: 32,
+                turnWindow: { minMessages: 1, minTurns: 1 },
+                assistantStream: true,
+              },
+            });
+          const follow = root.remote.session.follow(request, active);
+          const frames = follow[Symbol.asyncIterator]();
+          try {
+            const first = await frames.next();
+            active.throwIfAborted();
+            if (first.done) throw new PersonVmError('RUNTIME_NOT_READY');
+            const snapshot = protocol.result.create().parse(first.value);
+            if (snapshot.type !== 'snapshot')
+              throw new PersonVmError('RUNTIME_NOT_READY');
+            const attempt = readNativeModelAttempt(snapshot, kind);
+            if (!attempt) return null;
+            if (!installedModelAdapter)
               return {
                 ...attempt,
-                id: kind === 'assistant' ? attempt.id : id.data,
-                recipient: value.recipient,
-                sourceTurn: value.sourceTurn as number,
-                rootSessionId: value.rootSessionId,
-                delegated: value.delegated,
-                inheritedPromptIndexes: inherited.data,
-                observation: observation.success ? observation.data : null,
-                promptIds: prompts.data.map(({ requestId }) => requestId),
-                prompts: prompts.data,
+                recipient: undefined,
+                promptIds: [] as string[],
+                prompts: [],
+                scheduled: undefined,
+                sourceTurn: null,
+                rootSessionId: null,
+                delegated: false,
+                inheritedPromptIndexes: [] as number[],
+                observation: null,
               };
-            } finally {
-              // Dispose this logical read on its original carrier. The
-              // shared owner still owns actual socket close at retirement.
-              follow.dispose();
-              await frames.return?.();
-            }
-          },
-        );
+            const proof = await transport.readManagedModelProof(
+              JSON.stringify({
+                adapterId: installedModelAdapter,
+                sessionId:
+                  address.kind === 'session'
+                    ? address.sessionId
+                    : address.childSessionId,
+                purpose: kind,
+                ...(kind === 'assistant' && { nativeAttemptId: attempt.id }),
+                cursor: attempt.cursor,
+                turn: attempt.turn,
+              }),
+              active,
+            );
+            if (!proof) return null;
+            const value = JSON.parse(proof) as {
+              id?: unknown;
+              recipient?: unknown;
+              sourceTurn?: unknown;
+              prompts?: unknown;
+              scheduled?: unknown;
+              rootSessionId?: unknown;
+              delegated?: unknown;
+              inheritedPromptIndexes?: unknown;
+              observation?: unknown;
+            };
+            const id = UuidSchema.safeParse(value?.id);
+            const prompts = nativePrompts.safeParse(value?.prompts);
+            const scheduled = scheduledMessages
+              .optional()
+              .safeParse(value?.scheduled);
+            const inherited = z
+              .array(z.number().int().nonnegative())
+              .max(64)
+              .safeParse(value?.inheritedPromptIndexes);
+            if (
+              !id.success ||
+              typeof value.recipient !== 'string' ||
+              !/^[A-Za-z0-9_-]{43}$/.test(value.recipient) ||
+              Object.keys(value).length !==
+                (Object.hasOwn(value, 'observation') ? 8 : 7) +
+                  (Object.hasOwn(value, 'scheduled') ? 1 : 0) ||
+              !Number.isSafeInteger(value.sourceTurn) ||
+              (attempt.turn !== null && value.sourceTurn !== attempt.turn) ||
+              typeof value.rootSessionId !== 'string' ||
+              !value.rootSessionId ||
+              value.rootSessionId.length > 256 ||
+              (address.kind === 'session' &&
+                value.rootSessionId !== address.sessionId) ||
+              typeof value.delegated !== 'boolean' ||
+              (address.kind === 'subagent' && !value.delegated) ||
+              !prompts.success ||
+              !scheduled.success ||
+              (scheduled.data
+                ? kind !== 'assistant' ||
+                  address.kind !== 'session' ||
+                  value.delegated ||
+                  prompts.data.length !== 0
+                : !prompts.data.length) ||
+              !inherited.success ||
+              (value.delegated &&
+                address.kind === 'session' &&
+                !inherited.data.length)
+            )
+              throw new PersonVmError('PROVIDER_FAILED');
+            const observation =
+              NativeRequestObservationSchema.nullable().safeParse(
+                value.observation ?? null,
+              );
+            const references = new Set(inherited.data);
+            if (
+              references.size !== inherited.data.length ||
+              inherited.data.some((index) => index >= prompts.data.length) ||
+              prompts.data.some((prompt, index) => {
+                if (references.has(index))
+                  return (
+                    (prompt.sessionId === value.rootSessionId) ===
+                    !!prompt.parentSessionId
+                  );
+                return address.kind === 'session'
+                  ? prompt.sessionId !== address.sessionId ||
+                      prompt.parentSessionId !== undefined
+                  : prompt.sessionId !== address.childSessionId ||
+                      prompt.parentSessionId !== address.parentSessionId;
+              })
+            )
+              throw new PersonVmError('PROVIDER_FAILED');
+            return {
+              ...attempt,
+              id: kind === 'assistant' ? attempt.id : id.data,
+              recipient: value.recipient,
+              sourceTurn: value.sourceTurn as number,
+              rootSessionId: value.rootSessionId,
+              delegated: value.delegated,
+              inheritedPromptIndexes: inherited.data,
+              observation: observation.success ? observation.data : null,
+              promptIds: prompts.data.map(({ requestId }) => requestId),
+              prompts: prompts.data,
+              scheduled: scheduled.data,
+            };
+          } finally {
+            // Dispose this logical read on its original carrier. The
+            // shared owner still owns actual socket close at retirement.
+            follow.dispose();
+            await frames.return?.();
+          }
+        });
       },
       waitNativeTurnEnd(
         context: RequestContext,

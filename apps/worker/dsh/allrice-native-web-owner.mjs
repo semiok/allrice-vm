@@ -266,6 +266,43 @@ export function nativePromptOccurrence(session, message, turn) {
   };
 }
 
+// The native schedule source is stamped by the runtime, not a user message.
+export function readScheduledMessage(message) {
+  if (
+    message.source?.kind !== 'schedule' ||
+    typeof message.id !== 'string' ||
+    !message.id ||
+    message.id.length > 256 ||
+    message.content?.length !== 1 ||
+    message.content[0]?.type !== 'text'
+  )
+    return null;
+  const text = message.content[0].text;
+  if (typeof text !== 'string' || text.length > 256_000) return null;
+  const lines = text.split('\n');
+  const payload = 'reminders_json: ';
+  // r1-exempt(external-text): This is the rc.2 schedule runtime's fixed machine framing. Host independently compares the exact bytes using its public renderer and current delivery receipts.
+  if (lines.length !== 3 || !lines[2].startsWith(payload)) return null;
+  try {
+    const batch = JSON.parse(lines[2].slice(payload.length));
+    if (!Array.isArray(batch) || !batch.length || batch.length > 64)
+      return null;
+    const ids = batch.map((row) => row?.schedule_id);
+    if (
+      ids.some((id) => typeof id !== 'string' || !id || id.length > 256) ||
+      new Set(ids).size !== ids.length
+    )
+      return null;
+    return {
+      messageId: message.id,
+      scheduleIds: ids,
+      digest: createHash('sha256').update(text).digest('hex'),
+    };
+  } catch {
+    return null;
+  }
+}
+
 function collectPrompt(occurrences, occurrence) {
   occurrences.set(JSON.stringify(occurrence), occurrence);
 }
@@ -330,12 +367,20 @@ export function readPromptOrigins(
   );
   if (!start) return null;
   const inherited = new Map();
+  const scheduled = [];
   let delegated = false;
   for (let seq = start.seq + 1; seq <= cursor; seq++) {
     const event = events[seq];
     if (event.type === 'turn/end' || event.type === 'turn/start') return null;
-    if (event.type !== 'user/message' || !nativeOriginInput(event.data.source))
+    if (event.type !== 'user/message') continue;
+    if (event.data.source?.kind === 'schedule') {
+      const delivery =
+        purpose === 'assistant' && readScheduledMessage(event.data);
+      if (!delivery || scheduled.length === 64) return null;
+      scheduled.push(delivery);
       continue;
+    }
+    if (!nativeOriginInput(event.data.source)) continue;
     if (isNativeRpcPrompt(event.data.source)) {
       const occurrence = readDirect(event, turn);
       if (!occurrence) return null;
@@ -350,11 +395,14 @@ export function readPromptOrigins(
       collectPrompt(prompts, occurrence);
     }
   }
+  if (scheduled.length && (prompts.size || inherited.size || delegated))
+    return null;
   return {
     turn,
     prompts: [...prompts.values()],
     delegated,
     inherited: [...inherited.values()],
+    ...(scheduled.length > 0 && { scheduled }),
   };
 }
 
@@ -401,7 +449,11 @@ async function observePromptOrigins(
       (event, sourceTurn) =>
         nativePromptOccurrence(live, event.data, sourceTurn),
     );
-    return origin?.prompts.length > 0 && origin.prompts.length <= 64
+    return origin &&
+      ((origin.prompts.length > 0 && origin.prompts.length <= 64) ||
+        (origin.scheduled?.length &&
+          isNativeOrdinaryRoot(header) &&
+          root.id === id))
       ? {
           ...origin,
           rootSessionId: root.id,
@@ -2060,6 +2112,7 @@ export function applyNativeWebOwner(
                     rootSessionId: origin.rootSessionId,
                     sourceTurn: origin.turn,
                     prompts: origin.prompts,
+                    ...(origin.scheduled && { scheduled: origin.scheduled }),
                     delegated: origin.delegated,
                     observation: origin.request && {
                       request: origin.request.request,

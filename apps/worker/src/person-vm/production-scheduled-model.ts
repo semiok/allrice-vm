@@ -1,0 +1,86 @@
+import { createHash } from 'node:crypto';
+import { setTimeout as wait } from 'node:timers/promises';
+import {
+  isRecurringScheduleRecord,
+  renderRecurringReminderBatchFraming,
+  type ScheduleCatalogEntry,
+} from '@deepseek-ai/dsh-schedule';
+import { ModelGatewayError } from '@allrice/model-gateway';
+import type { NativeScheduledMessage } from '../native-web/owner.js';
+
+function deny(): never {
+  throw new ModelGatewayError('AUTHORIZATION_DENIED');
+}
+
+/** A current active row alone is not a delivery proof. Every entry in a
+ * coalesced native message must still belong to its original session, and
+ * its committed delivery and exact canonical content must match the journal. */
+export function checkScheduledDelivery(
+  catalog: readonly ScheduleCatalogEntry[],
+  sessionId: string,
+  messages: readonly NativeScheduledMessage[],
+) {
+  const tasks = new Map(catalog.map((entry) => [String(entry.id), entry]));
+  if (tasks.size !== catalog.length || messages.length === 0) return deny();
+  let pending = false;
+  for (const message of messages) {
+    const reminders: Parameters<
+      typeof renderRecurringReminderBatchFraming
+    >[0][number][] = [];
+    for (const id of message.scheduleIds) {
+      const record = tasks.get(id);
+      if (
+        !record ||
+        record.sessionId !== sessionId ||
+        record.status !== 'active' ||
+        !isRecurringScheduleRecord(record)
+      )
+        return deny();
+      if (record.lastDelivery?.messageId !== message.messageId) {
+        pending = true;
+        continue;
+      }
+      reminders.push({ record, occurrenceAt: record.lastDelivery.scheduledAt });
+    }
+    if (reminders.length !== message.scheduleIds.length) continue;
+    const digest = createHash('sha256')
+      .update(renderRecurringReminderBatchFraming(reminders))
+      .digest('hex');
+    if (digest !== message.digest) return deny();
+  }
+  return !pending;
+}
+
+export async function assertScheduledDelivery(
+  read: () => Promise<readonly ScheduleCatalogEntry[]>,
+  sessionId: string,
+  messages: readonly NativeScheduledMessage[],
+  signal: AbortSignal,
+  issuing: boolean,
+) {
+  // Native followup adopts the message before the scheduler persists its
+  // receipt. Bound just this readback wait, never replay the native message.
+  for (const delay of issuing ? [0, 50, 100, 200, 400, 800] : [0]) {
+    if (delay) await wait(delay, undefined, { signal, ref: false });
+    signal.throwIfAborted();
+    const catalog = await read();
+    signal.throwIfAborted();
+    if (checkScheduledDelivery(catalog, sessionId, messages)) return;
+  }
+  return deny();
+}
+
+/** Stable correlation for all sequential model attempts in one exact turn. */
+export function scheduledRunId(fields: readonly unknown[]) {
+  const bytes = createHash('sha256').update(JSON.stringify(fields)).digest();
+  bytes[6] = (bytes[6]! & 15) | 80;
+  bytes[8] = (bytes[8]! & 63) | 128;
+  const hex = bytes.subarray(0, 16).toString('hex');
+  return [
+    hex.slice(0, 8),
+    hex.slice(8, 12),
+    hex.slice(12, 16),
+    hex.slice(16, 20),
+    hex.slice(20),
+  ].join('-');
+}

@@ -42,6 +42,8 @@ export type ModelCallBinding = ModelRouteKey &
       attemptKind?: 'assistant' | 'compaction' | 'session-title';
       attemptTurn?: number | null;
       attemptCursor?: number;
+      /** Host-attested native schedule message IDs for this root turn. */
+      scheduledMessageIds?: readonly string[];
     }>;
     executionGeneration: string;
     gatewayRelease: string;
