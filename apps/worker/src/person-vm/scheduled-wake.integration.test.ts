@@ -25,6 +25,7 @@ import {
   createNativeModelCallReferences,
   createPostgresModelGatewayStore,
   MODEL_GATEWAY_CONTRACT_VERSION,
+  type ModelCallBinding,
 } from '@allrice/model-gateway';
 import {
   closeServer,
@@ -40,6 +41,7 @@ import {
   PersonVmService,
   PostgresPersonVmStore,
   PERSON_VM_WAKE_RESUME_AUDIT,
+  type PersonVmBinding,
   type PersonVmBootstrapScope,
 } from '@allrice/person-vm';
 import {
@@ -388,7 +390,7 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
           values (${threadId},${f.binding.organizationId},${workspaceId},${f.binding.personId},'Scheduled reminder',${employeeInstanceId},'4.0',${tx.json(original)})`;
         await tx`update allrice_chat_sessions set d_entry_native_root=${tx.json({ ...original, nativeSessionId: sessionId })} where id=${threadId}`;
       });
-      let binding = f.binding;
+      let binding: PersonVmBinding = f.binding;
       if (retained) {
         await retained.makeDue();
         expect(await retained.runDue()).toBe(true);
@@ -556,7 +558,7 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
           route,
           routeRevoked: release.signal,
           assertRouteCurrent: async () => release.signal,
-          bindReference: (call, active) =>
+          bindReference: (call: ModelCallBinding, active: AbortSignal) =>
             egress.bindModelCall(call, active, 'model-reference'),
           issueCall: refs.issue,
         } as unknown as Parameters<Attach>[1],

@@ -16,7 +16,7 @@ import {
 const sessionId = SessionId('test-native-root');
 const messageId = MessageId('test-schedule-message');
 const occurrenceAt = '2026-11-28T22:00:00.000Z';
-const rows: ScheduleCatalogEntry[] = ['one', 'two'].map((id) => ({
+const rows = ['one', 'two'].map((id) => ({
   ...createEveryScheduleRecord(
     ScheduleId(id),
     'Reminder ' + id,
@@ -25,13 +25,13 @@ const rows: ScheduleCatalogEntry[] = ['one', 'two'].map((id) => ({
     id,
   ),
   sessionId,
-  status: 'active',
+  status: 'active' as const,
   lastDelivery: {
     messageId,
     scheduledAt: occurrenceAt,
     deliveredAt: occurrenceAt,
   },
-}));
+})) satisfies ScheduleCatalogEntry[];
 const proof = {
   messageId,
   scheduleIds: rows.map(({ id }) => id),
