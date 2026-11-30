@@ -120,6 +120,7 @@ files:
     - apps/worker/src/native-web/employee-task-queue.integration.test.ts
     - apps/worker/src/d-entry/entry-retirement.integration.test.ts
     - apps/worker/src/d-entry/business-attribution.integration.test.ts
+    - apps/worker/src/person-vm/production-account-idle.integration.test.ts
     - apps/worker/src/person-vm/scheduled-wake.integration.test.ts
     - apps/worker/src/person-vm/production-disk-preprovision.integration.test.ts
     - apps/web/lib/d-entry/history-authority.integration.test.ts
