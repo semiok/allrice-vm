@@ -398,6 +398,7 @@ export function createDEntryPrincipalControl(
       let detachRun = () => {};
       let published = false;
       const terminalHolds = new Map<string, TerminalHold>();
+      let untrackedPending = 0;
       let unknownTerminal = false;
       const opened = deferred<Extract<ScopeFrame, { type: 'opened' }>>();
       function reserveTerminal(key: string | undefined) {
@@ -407,8 +408,11 @@ export function createDEntryPrincipalControl(
           !key ||
           (!existing && terminalHolds.size >= maxTrackedTerminalHolds)
         ) {
-          unknownTerminal = true;
-          return;
+          untrackedPending++;
+          return (unallocated: boolean) => {
+            untrackedPending--;
+            if (!unallocated) unknownTerminal = true;
+          };
         }
         const hold = existing ?? {
           pending: 0,
@@ -416,11 +420,13 @@ export function createDEntryPrincipalControl(
           revision: 0,
         };
         hold.pending++;
-        hold.revision++;
         terminalHolds.set(key, hold);
         return (unallocated: boolean) => {
           hold.pending--;
-          if (!unallocated) hold.possiblyAllocated = true;
+          if (!unallocated) {
+            hold.possiblyAllocated = true;
+            hold.revision++;
+          }
           if (!hold.pending && !hold.possiblyAllocated)
             terminalHolds.delete(key);
         };
@@ -428,19 +434,23 @@ export function createDEntryPrincipalControl(
       const activity = {
         holdsTerminal() {
           return (
-            (terminalHolds.size > 0 || unknownTerminal) &&
+            (terminalHolds.size > 0 ||
+              untrackedPending > 0 ||
+              unknownTerminal) &&
             !relay?.acknowledgedClose
           );
         },
         prepareTerminalClose(key: string) {
           const hold = terminalHolds.get(key);
-          // The remote close may complete before an unpublished create
-          // reaches the Guest. Only settled reservations can use this ACK.
-          if (!hold || hold.pending) return;
+          if (!hold) return;
           const revision = hold.revision;
           return () => {
-            if (terminalHolds.get(key) === hold && hold.revision === revision)
-              terminalHolds.delete(key);
+            if (terminalHolds.get(key) !== hold || hold.revision !== revision)
+              return;
+            // A close can acknowledge the previous PTY while a later create
+            // is still in flight. Leave those pending dispatches protected.
+            hold.possiblyAllocated = false;
+            if (!hold.pending) terminalHolds.delete(key);
           };
         },
         fence(reason?: unknown) {

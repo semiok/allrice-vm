@@ -84,6 +84,7 @@ type TerminalReservation = {
   ref: TerminalRef;
   pending: number;
   possiblyAllocated: boolean;
+  revision: number;
 };
 const terminalKey = ({ agentId, id }: TerminalRef) =>
   JSON.stringify([agentId, id]);
@@ -1386,9 +1387,10 @@ class PrincipalService extends TypertRemoteService {
           endpoint === 'terminal/close'
             ? terminalKey(terminalRef.parse(args))
             : undefined;
-        const closingTerminal =
-          closingKey &&
-          this.terminalOwners.get(closingKey)?.terminals.get(closingKey);
+        const closingTerminal = closingKey
+          ? this.terminalOwners.get(closingKey)?.terminals.get(closingKey)
+          : undefined;
+        const closingRevision = closingTerminal?.revision;
         let terminal: TerminalReservation | undefined;
         if (endpoint === 'terminal/create') {
           if (scope.issue.access !== 'page' || !scope.issue.terminalOwner)
@@ -1404,6 +1406,7 @@ class PrincipalService extends TypertRemoteService {
             ref,
             pending: 0,
             possiblyAllocated: false,
+            revision: 0,
           };
           terminal.pending++;
           scope.terminals.set(key, terminal);
@@ -1425,7 +1428,10 @@ class PrincipalService extends TypertRemoteService {
             : nativeArgs === args
               ? dispatch()
               : scope.current(dispatch, active));
-          if (terminal) terminal.possiblyAllocated = true;
+          if (terminal) {
+            terminal.possiblyAllocated = true;
+            terminal.revision++;
+          }
         } catch (error) {
           // These rc.2 failures occur before any allocation. A success or
           // ambiguous failure from a concurrent create still keeps ownership.
@@ -1434,8 +1440,10 @@ class PrincipalService extends TypertRemoteService {
             terminal &&
             code !== 'terminal/limit-reached' &&
             code !== 'gateway/arguments-invalid'
-          )
+          ) {
             terminal.possiblyAllocated = true;
+            terminal.revision++;
+          }
           throw error;
         } finally {
           if (terminal) {
@@ -1444,7 +1452,12 @@ class PrincipalService extends TypertRemoteService {
               this.forgetTerminal(terminal);
           }
         }
-        if (closingTerminal) this.forgetTerminal(closingTerminal);
+        if (closingTerminal && closingTerminal.revision === closingRevision) {
+          // Confirm the previous allocation, but retain any unresolved
+          // create until it settles or the owning scope joins it.
+          closingTerminal.possiblyAllocated = false;
+          if (!closingTerminal.pending) this.forgetTerminal(closingTerminal);
+        }
         active.throwIfAborted();
         const visible =
           endpoint === 'settings/describe'
