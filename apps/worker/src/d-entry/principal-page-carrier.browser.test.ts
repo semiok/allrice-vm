@@ -5126,27 +5126,24 @@ it
               !event.data.creationSelectionToken
             )
               return;
-            event.stopImmediatePropagation();
             window.removeEventListener('message', receive, true);
-            Reflect.set(window, 'fixturePublishCreation', () =>
-              window.dispatchEvent(event),
+            const button = document.querySelector<HTMLButtonElement>(
+              'button[aria-label="和 大航哥 开新会话"]',
             );
+            button?.click();
+            document.documentElement.dataset.fixtureCreationRepeated =
+              String(!!button);
           };
           window.addEventListener('message', receive, true);
         }, pageNativeThreadSelected);
         await newB.click();
-        await page.waitForFunction(
-          () =>
-            typeof Reflect.get(window, 'fixturePublishCreation') === 'function',
-        );
+        await expect
+          .poll(() =>
+            page.locator('html').getAttribute('data-fixture-creation-repeated'),
+          )
+          .toBe('true');
         expect(warmCreated).toHaveLength(warmed.created + 3);
         const awaitingParent = warmCreated.at(-1)!.threadId!;
-        await newB.click();
-        await page.evaluate(() => {
-          const publish = Reflect.get(window, 'fixturePublishCreation');
-          Reflect.deleteProperty(window, 'fixturePublishCreation');
-          publish();
-        });
         await page.waitForURL(
           (url) => url.searchParams.get('threadId') === awaitingParent,
         );
