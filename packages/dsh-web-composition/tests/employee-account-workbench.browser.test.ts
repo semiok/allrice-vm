@@ -1091,6 +1091,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const unexpected = vi.fn(async () => {
             throw Error('An occupied account must not dispatch this fixture');
           });
+          const observed = new Map<string, Set<string | undefined>>();
           const runtime = (taskRuntime = createAccountTaskRuntime({
             host: hostKey,
             lifetime: active,
@@ -1121,7 +1122,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               recoveryAuthority: { withCurrent: unexpected },
               nativeInbox: {
                 send: unexpected,
-                observe: unexpected,
+                async observe(task) {
+                  // The headless authority may observe the existing A attempt,
+                  // but neither task queued by B may dispatch or be observed.
+                  const attempts = observed.get(task.id) ?? new Set();
+                  attempts.add(task.attempt?.attemptId);
+                  observed.set(task.id, attempts);
+                  return { kind: 'unknown' };
+                },
                 resume: unexpected,
               },
             },
@@ -1486,6 +1494,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await queue.waitFor({ state: 'hidden' });
           expect(await states(submitted!)).toEqual([{ state: 'cancelled' }]);
           expect(unexpected).not.toHaveBeenCalled();
+          expect(observed).toEqual(
+            new Map([[armed.id, new Set([armed.attempt?.attemptId])]]),
+          );
           await expect(
             readFile(join(host.root, 'fixture-plugin', 'model-requests.json')),
           ).rejects.toMatchObject({ code: 'ENOENT' });
