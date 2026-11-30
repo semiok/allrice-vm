@@ -18,16 +18,20 @@ suite('4.1 single-document workbench entry', () => {
     } = await build({
       stdin: {
         contents: `
-          import { useState } from 'react';
-          import { createRoot } from 'react-dom/client';
-          import { EmployeeAccountOpening } from './employee-entry-transition';
-          function Fixture() {
-            const [waiting, setWaiting] = useState(false);
-            return waiting
-              ? <EmployeeAccountOpening href="/chatflow/4.0/account?employeeInstanceId=fixture" />
-              : <button onClick={() => setWaiting(true)}>打开工作台</button>;
+          import { createRoot, hydrateRoot } from 'react-dom/client';
+          import { renderToString } from 'react-dom/server.browser';
+          import { EmployeeAccountOpening, EmployeeEntryTransition } from './employee-entry-transition';
+          import { EntryStatus } from './employee-entry-status';
+          const root = document.getElementById('root');
+          if (location.pathname === '/portal') {
+            createRoot(root).render(<EmployeeEntryTransition>
+              <EntryStatus status="warming" settled={false} retry={() => {}} />
+            </EmployeeEntryTransition>);
+          } else {
+            const view = <EmployeeAccountOpening href="/chatflow/4.0/account?employeeInstanceId=fixture" />;
+            root.innerHTML = renderToString(view);
+            window.hydrateEntryFixture = () => { hydrateRoot(root, view); };
           }
-          createRoot(document.getElementById('root')).render(<Fixture />);
         `,
         resolveDir: process.cwd() + '/apps/web/app/chatflow/4.0',
         loader: 'tsx',
@@ -60,16 +64,11 @@ suite('4.1 single-document workbench entry', () => {
         const errors: string[] = [];
         page.on('pageerror', (error) => errors.push(error.message));
         let requests = 0;
-        let releaseAccount!: () => void;
-        const accountReady = new Promise<void>((resolve) => {
-          releaseAccount = resolve;
-        });
         try {
-          await page.route('http://entry.test/**', async (route) => {
+          await page.route('http://entry.test/**', (route) => {
             const path = new URL(route.request().url()).pathname;
             if (path === '/chatflow/4.0/account') {
               requests++;
-              await accountReady;
               return route.fulfill({
                 contentType: 'text/html',
                 body: '<!doctype html><h1>员工工作台</h1>',
@@ -93,55 +92,34 @@ suite('4.1 single-document workbench entry', () => {
                 <script type="module" src="/entry.js"></script>`,
             });
           });
-          await page.goto('http://entry.test/');
-          expect(
-            await page
-              .locator('html')
-              .evaluate((root) => getComputedStyle(root).scrollbarGutter),
-          ).toBe('stable');
-          phase = 'waiting for the account request';
-          const sent = page.waitForRequest(
-            (request) =>
-              new URL(request.url()).pathname === '/chatflow/4.0/account',
-          );
-          await page
-            .getByRole('button', { name: '打开工作台' })
-            .dispatchEvent('click');
-          await sent;
-          phase = 'measuring the waiting dialog';
-          // Playwright locators wait for pending document navigations. Read
-          // the still-visible old document while the account response is held.
-          const inspector = await page.context().newCDPSession(page);
-          await expect
-            .poll(
-              async () => {
-                const { result } = await inspector.send('Runtime.evaluate', {
-                  returnByValue: true,
-                  expression: `(() => {
-                  const dialog = document.querySelector('[role="dialog"]');
-                  if (!dialog) return null;
-                  const { left, width } = dialog.getBoundingClientRect();
-                  return {
-                    title: dialog.querySelector('h1')?.textContent,
-                    gutter: getComputedStyle(document.documentElement).scrollbarGutter,
-                    left, width, frames: window.frames.length
-                  };
-                })()`,
-                });
-                return result.value;
-              },
-              { timeout: 5_000 },
-            )
-            .toEqual({
-              title: '正在打开对话',
-              gutter: 'auto',
-              left: 0,
-              width,
-              frames: 0,
+          for (const stage of ['portal', 'before-hydration']) {
+            phase = 'measuring ' + stage;
+            await page.goto('http://entry.test/' + stage);
+            const heading = page.getByRole('heading', { name: '正在打开对话' });
+            await heading.waitFor();
+            const viewport = await heading.evaluate((element) => {
+              const box = element.getBoundingClientRect();
+              return {
+                center: box.left + box.width / 2,
+                gutter: getComputedStyle(document.documentElement)
+                  .scrollbarGutter,
+                width: document.documentElement.clientWidth,
+              };
             });
-          await inspector.detach();
+            expect(viewport).toEqual({
+              center: width / 2,
+              gutter: 'auto',
+              width,
+            });
+            expect(page.frames()).toHaveLength(1);
+          }
+          expect(requests).toBe(0);
           phase = 'opening the returned account document';
-          releaseAccount();
+          await page.evaluate(() => {
+            (
+              window as unknown as { hydrateEntryFixture(): void }
+            ).hydrateEntryFixture();
+          });
           await page.getByRole('heading', { name: '员工工作台' }).waitFor();
           expect(requests).toBe(1);
         } catch (cause) {
@@ -152,7 +130,6 @@ suite('4.1 single-document workbench entry', () => {
             },
           );
         } finally {
-          releaseAccount();
           await page.close();
         }
       }
