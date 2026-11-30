@@ -293,6 +293,16 @@ export function bindEmployeeAccountWorkbench(
           current.signal,
           ...(initial ? [] : [native.layout.beginNavigation()]),
         ]);
+        if (initial) {
+          const openedPanel = () => {
+            if (native.layout.panelInfo.getSnapshot().activePanelId !== null)
+              current.abort();
+          };
+          const off = native.layout.panelInfo.subscribe(openedPanel);
+          signal.addEventListener('abort', off, { once: true });
+          openedPanel();
+          if (signal.aborted) return;
+        }
         error = undefined;
         const failed = () => {
           if (signal.aborted) return;
