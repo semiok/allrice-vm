@@ -85,6 +85,7 @@ type TerminalReservation = {
   pending: number;
   possiblyAllocated: boolean;
   revision: number;
+  retiring: boolean;
 };
 const terminalKey = ({ agentId, id }: TerminalRef) =>
   JSON.stringify([agentId, id]);
@@ -817,11 +818,21 @@ class PrincipalService extends TypertRemoteService {
     try {
       const results = await Promise.allSettled(
         [...scope.terminals.values()].map(async (reservation) => {
+          const key = terminalKey(reservation.ref);
+          reservation.retiring = true;
           let backoff = 100;
           // Preserve the same cleanup and downlink across provider failures.
           // Only an exact confirmation completes the remote scope's close.
           while (!active.aborted) {
-            if (await this.confirmTerminalClosed(reservation.ref, peer)) {
+            if (
+              this.terminalOwners.get(key) !== scope ||
+              scope.terminals.get(key) !== reservation
+            )
+              return;
+            if (
+              (!reservation.pending && !reservation.possiblyAllocated) ||
+              (await this.confirmTerminalClosed(reservation.ref, peer))
+            ) {
               this.forgetTerminal(reservation);
               return;
             }
@@ -1399,7 +1410,10 @@ class PrincipalService extends TypertRemoteService {
           const ref = { agentId, id: request.id };
           const key = terminalKey(ref);
           const existing = this.terminalOwners.get(key);
-          if (existing && existing !== scope)
+          if (
+            existing &&
+            (existing !== scope || existing.terminals.get(key)?.retiring)
+          )
             throw new RemoteError(
               'gateway/arguments-invalid',
               'Terminal identity is unavailable for this scope',
@@ -1411,6 +1425,7 @@ class PrincipalService extends TypertRemoteService {
             pending: 0,
             possiblyAllocated: false,
             revision: 0,
+            retiring: false,
           };
           terminal.pending++;
           scope.terminals.set(key, terminal);
@@ -1452,7 +1467,11 @@ class PrincipalService extends TypertRemoteService {
         } finally {
           if (terminal) {
             terminal.pending--;
-            if (!terminal.pending && !terminal.possiblyAllocated)
+            if (
+              !terminal.pending &&
+              !terminal.possiblyAllocated &&
+              !terminal.retiring
+            )
               this.forgetTerminal(terminal);
           }
         }
@@ -1460,7 +1479,8 @@ class PrincipalService extends TypertRemoteService {
           // Confirm the previous allocation, but retain any unresolved
           // create until it settles or the owning scope joins it.
           closingTerminal.possiblyAllocated = false;
-          if (!closingTerminal.pending) this.forgetTerminal(closingTerminal);
+          if (!closingTerminal.pending && !closingTerminal.retiring)
+            this.forgetTerminal(closingTerminal);
         }
         active.throwIfAborted();
         const visible =

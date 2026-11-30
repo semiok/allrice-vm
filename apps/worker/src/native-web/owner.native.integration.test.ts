@@ -7,8 +7,9 @@ import {
   deferred,
   listen,
 } from '../../../../packages/model-gateway/src/gateway.fixture.js';
-import { rm } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { afterEach, expect, it, vi, type MockInstance } from 'vitest';
 import { serverResponseSchema } from '@deepseek-ai/dsh-client-connection';
 import * as Database from '@allrice/database';
@@ -23,6 +24,8 @@ import { ReasoningEffortId } from '@deepseek-ai/dsh-llm';
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment';
 import type WebSocket from 'ws';
 import { hostFixture } from '../../../../packages/d-entry-principal/test/host-fixture.js';
+import { bootstrapMicrosandbox } from '../../../../packages/person-vm/src/microsandbox-bootstrap.ts';
+import { runCommand } from '../../../../packages/person-vm/src/process.ts';
 import * as PrincipalControl from '../d-entry/principal-control.js';
 import { holdReleasedProfile } from '../d-entry/released-profile.js';
 import {
@@ -71,6 +74,93 @@ function setup(
   ) => void,
 ) {
   return setupNativeWebFixture(cli, roots, cleanup, prepareScope);
+}
+
+async function attachCliWaitRecovery(
+  scope: PersonVmBootstrapScope,
+  job: PersonVmManagedJob,
+  afterCarrierLoss: () => void,
+) {
+  const stagingRoot = await mkdtemp(join(tmpdir(), 'native-wait-recovery-'));
+  roots.push(stagingRoot);
+  const launcher = '/work/fixture/launch.sh';
+  const initializer = '/work/fixture/init.cjs';
+  const fixtureJob = 'fixture-bootstrap-step';
+  let waitCount = 0;
+  const sandbox = await bootstrapMicrosandbox({
+    scope,
+    name: 'fixture-sandbox',
+    stagingRoot,
+    cleanupTimeoutMs: 5000,
+    plan: {
+      files: [
+        { path: launcher, contents: '#!/bin/sh\nexec "$@"\n', mode: 0o700 },
+        { path: initializer, contents: 'process.exit(0);\n', mode: 0o700 },
+      ],
+      initialize: { executable: 'node', args: [initializer] },
+      launcher,
+      env: {},
+    },
+    async command(args, signal, readNonzeroExit) {
+      if (args[0] === 'cp') return '';
+      if (args[0] === 'exec')
+        return args.at(-1) === 'fixture-retained' ? job.jobId : fixtureJob;
+      if (args[0] === 'wait' && args[3] === fixtureJob)
+        return JSON.stringify({ code: 0, success: true, timed_out: false });
+      expect(args.slice(1)).toEqual([
+        'fixture-sandbox',
+        '--job',
+        job.jobId,
+        '--format',
+        'json',
+      ]);
+      if (args[0] === 'inspect')
+        return JSON.stringify({
+          version: 1,
+          id: job.jobId,
+          pid: 1,
+          runtime_boot_id: 'fixture-boot',
+          state: 'running',
+          timed_out: false,
+        });
+      expect(args[0]).toBe('wait');
+      const attempt = waitCount++;
+      if (attempt === 0)
+        return runCommand({
+          executable: process.execPath,
+          args: ['-e', 'setInterval(() => {}, 1000)'],
+          env: {},
+          signal,
+        });
+      if (attempt <= 2) {
+        if (attempt === 1) afterCarrierLoss();
+        return runCommand({
+          executable: join(stagingRoot, 'unavailable-msb'),
+          args,
+          env: {},
+          signal,
+          readNonzeroExit,
+        });
+      }
+      const { exitCode, timedOut } = await job.wait(signal);
+      return runCommand({
+        executable: process.execPath,
+        args: [
+          '-e',
+          'const value = JSON.parse(process.argv[1]); process.stdout.write(JSON.stringify(value)); process.exitCode = Number(!value.success);',
+          JSON.stringify({
+            code: exitCode,
+            success: exitCode === 0,
+            timed_out: timedOut,
+          }),
+        ],
+        env: {},
+        signal,
+        readNonzeroExit,
+      });
+    },
+  });
+  return sandbox.launch({ executable: 'fixture-retained', args: [] });
 }
 
 async function openPromptScope(
@@ -2104,16 +2194,19 @@ it
       const launch = scope.launch.bind(scope);
       scope.launch = async (...args) => {
         const job = await launch(...args);
+        const cliRecovery =
+          reason === 'retry recovered wait'
+            ? await attachCliWaitRecovery(scope, job, waitingAfterLoss.resolve)
+            : undefined;
         return {
           ...job,
           async wait(active) {
             const starting = waitSignals.length === 0;
             waitSignals.push(active);
-            if (reason === 'retry recovered wait' && waitSignals.length === 2)
-              throw new Error('exact waiter temporarily could not start');
-            if (!starting) resumeExactWait.resolve(active);
+            if (!starting && (!cliRecovery || waitSignals.length > 2))
+              resumeExactWait.resolve(active);
             try {
-              return await job.wait(active);
+              return await (cliRecovery ?? job).wait(active);
             } finally {
               if (starting) expect(active.aborted).toBe(true);
             }
@@ -2126,11 +2219,11 @@ it
               await invalidObservation.promise;
               throw new Error('invalid job state from the observer');
             }
+            if (cliRecovery)
+              return cliRecovery.observeExit!(active, connectionLost);
             if (!connectionLost.aborted)
               await once(connectionLost, 'abort', { signal: active });
             waitingAfterLoss.resolve();
-            if (reason === 'retry recovered wait')
-              throw new Error('exact waiter temporarily could not start');
             return job.wait(active);
           },
         };

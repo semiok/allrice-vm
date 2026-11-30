@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { z } from 'zod';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import { RemoteError, remoteErrorOf } from '@deepseek-ai/dsh-typert-protocol';
 import * as PrincipalHost from '@allrice/d-entry-principal/host';
@@ -47,6 +48,137 @@ async function close(
   });
   expect(await iterator.next()).toMatchObject({ done: true });
 }
+
+it('keeps the native terminal reservation while a create or login cleanup is still in flight', async () => {
+  const fixture = await setup();
+  const local = fixture.host.typert.local;
+  const lookup = local.get.bind(local);
+  const methods = new Set(['terminal/create', 'terminal/close']);
+  const lookupSpy = vi.spyOn(local, 'get').mockImplementation((endpoint) =>
+    methods.has(endpoint)
+      ? {
+          id: `@deepseek-ai/dsh-fixture#${endpoint}`,
+          namespace: 'terminal',
+          method: endpoint.slice('terminal/'.length),
+          service: 'terminalController',
+          invocation: { kind: 'direct' },
+          parameters: [],
+          result: {
+            mode: 'strict',
+            typeSymbol: 'FixtureTerminal',
+            create: () => z.unknown(),
+          },
+        }
+      : lookup(endpoint),
+  );
+  const beforeCreate = deferred(),
+    finishCreate = deferred();
+  const beforeCleanupProof = deferred(),
+    finishCleanupProof = deferred();
+  let createCount = 0;
+  let allocated = false;
+  let blockCleanup = false;
+  const gateway = fixture.host.typertGateway;
+  const original = gateway.invoke.bind(gateway);
+  const invokeSpy = vi
+    .spyOn(gateway, 'invoke')
+    .mockImplementation(async (request) => {
+      if (request.namespace !== 'terminal') return original(request);
+      if (request.method === 'create') {
+        if (++createCount === 1) {
+          beforeCreate.resolve();
+          await finishCreate.promise;
+        }
+        allocated = true;
+        return { state: 'running' };
+      }
+      if (request.method === 'close') {
+        if (blockCleanup) {
+          blockCleanup = false;
+          throw Error('temporary native stop failure');
+        }
+        allocated = false;
+        return;
+      }
+      if (request.method === 'list') {
+        beforeCleanupProof.resolve();
+        await finishCleanupProof.promise;
+        return allocated ? [{ id: 'fixture-pty' }] : [];
+      }
+      throw Error('Unexpected native terminal method');
+    });
+  const signal = AbortSignal.timeout(7500);
+  async function login() {
+    const scopeId = randomUUID();
+    const handle = TYPERT_REMOTE.methods['allricePrincipal/openScope'].invoke(
+      fixture.node.remote,
+      {
+        issue: {
+          access: 'page',
+          scopeId,
+          terminalOwner: true,
+          identity: { ...fixture.selected.identity, threadId: null },
+        },
+      },
+      signal,
+    );
+    const iterator = handle[Symbol.asyncIterator]();
+    expect(await iterator.next()).toMatchObject({ value: { type: 'opened' } });
+    const run = (endpoint: 'terminal/create' | 'terminal/close') =>
+      TYPERT_REMOTE.methods['allricePrincipal/invokeScoped'].invoke(
+        fixture.node.remote,
+        {
+          call: {
+            kind: 'page',
+            scopeId,
+            endpoint,
+            args:
+              endpoint === 'terminal/create'
+                ? { agentId: 'root', request: { id: 'fixture-pty' } }
+                : { agentId: 'root', id: 'fixture-pty' },
+          },
+        },
+        signal,
+      );
+    return { run, join: () => close(handle, iterator) };
+  }
+  try {
+    const first = await login();
+    const other = await login();
+    const creating = first.run('terminal/create');
+    await beforeCreate.promise;
+    expect(await other.run('terminal/close')).toMatchObject({ ok: true });
+    expect(await other.run('terminal/create')).toMatchObject({
+      ok: false,
+      error: { code: 'gateway/arguments-invalid' },
+    });
+    finishCreate.resolve();
+    expect(await creating).toMatchObject({ ok: true });
+    expect(allocated).toBe(true);
+
+    blockCleanup = true;
+    const joining = first.join();
+    void joining.catch(() => {});
+    await beforeCleanupProof.promise;
+    expect(await other.run('terminal/close')).toMatchObject({ ok: true });
+    expect(await other.run('terminal/create')).toMatchObject({
+      ok: false,
+      error: { code: 'gateway/arguments-invalid' },
+    });
+    finishCleanupProof.resolve();
+    await joining;
+    expect(allocated).toBe(false);
+    expect(await other.run('terminal/create')).toMatchObject({ ok: true });
+    await other.join();
+    expect(allocated).toBe(false);
+    expect(createCount).toBe(2);
+  } finally {
+    finishCreate.resolve();
+    finishCleanupProof.resolve();
+    lookupSpy.mockRestore();
+    invokeSpy.mockRestore();
+  }
+}, 10_000);
 function page(fixture: Fixture, scopeId = fixture.selected.scopeId) {
   return TYPERT_REMOTE.methods['allricePrincipal/invokeScoped'].invoke(
     fixture.node.remote,
