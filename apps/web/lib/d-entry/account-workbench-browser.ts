@@ -100,11 +100,46 @@ export function createAccountWorkbenchBrowser(
       status.setAttribute('data-allrice-account-reconnect-status', '');
       status.setAttribute('role', 'status');
       status.textContent = '正在重新连接';
-      document.body.setAttribute('data-allrice-account-rechecking', '');
+      const hidden = new Map<
+        HTMLElement,
+        { display: string; priority: string; inert: boolean }
+      >();
+      const hidePrivateContent = () => {
+        for (const child of document.body.children) {
+          if (!(child instanceof HTMLElement) || child === status) continue;
+          if (!hidden.has(child))
+            hidden.set(child, {
+              display: child.style.getPropertyValue('display'),
+              priority: child.style.getPropertyPriority('display'),
+              inert: child.inert,
+            });
+          if (
+            child.style.display !== 'none' ||
+            child.style.getPropertyPriority('display') !== 'important'
+          )
+            child.style.setProperty('display', 'none', 'important');
+          if (!child.inert) child.inert = true;
+        }
+      };
+      const observer = new MutationObserver(hidePrivateContent);
+      const stop = () => observer.disconnect();
+      signal.addEventListener('abort', stop, { once: true });
       document.body.append(status);
+      hidePrivateContent();
+      observer.observe(document.body, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['style', 'inert'],
+      });
       restoreVisibility = () => {
+        stop();
+        signal.removeEventListener('abort', stop);
         status.remove();
-        document.body.removeAttribute('data-allrice-account-rechecking');
+        for (const [child, state] of hidden) {
+          child.style.setProperty('display', state.display, state.priority);
+          child.inert = state.inert;
+        }
         restoreVisibility = undefined;
       };
     }

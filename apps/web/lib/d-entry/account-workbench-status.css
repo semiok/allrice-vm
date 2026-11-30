@@ -1,8 +1,3 @@
-body[data-allrice-account-rechecking]
-  > :not([data-allrice-account-reconnect-status]) {
-  display: none !important;
-}
-
 [data-allrice-account-reconnect-status] {
   display: grid;
   place-items: center;

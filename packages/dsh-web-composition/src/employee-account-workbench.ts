@@ -352,7 +352,7 @@ export function bindEmployeeAccountWorkbench(
           const tryOpen = () => {
             if (signal.aborted || committing) return;
             const root = rootFor(target);
-            if (!root) return;
+            if (!root) return failed();
             // Retaining a native root can synchronously publish the catalog.
             // The same listener must never retain again during that call.
             committing = true;

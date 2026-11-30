@@ -813,6 +813,7 @@ suite('A8 managed account transport with genuine rc.2', () => {
           new URL('../../../apps/web/package.json', import.meta.url),
         )('ws');
         let wire: InstanceType<typeof nativeConnect> | undefined;
+        let authorityStatus = 200;
         const exchanges: string[] = [];
         await new Promise<void>((resolve) =>
           listener.listen(0, '127.0.0.1', resolve),
@@ -966,7 +967,11 @@ suite('A8 managed account transport with genuine rc.2', () => {
                 await page.request.get(host.origin + url.pathname),
               );
             if (url.pathname === '/api/v1/d-entry/account/status')
-              return send(JSON.stringify(directory), 'application/json');
+              return send(
+                JSON.stringify(directory),
+                'application/json',
+                authorityStatus,
+              );
             if (
               url.pathname === '/api/v1/d-entry/account/bundle' ||
               url.pathname === '/api/v1/d-entry/account/rpc'
@@ -1085,6 +1090,48 @@ suite('A8 managed account transport with genuine rc.2', () => {
           }
         }
         expect(wire).toBeDefined();
+        await page.evaluate(() => {
+          const stylesheet = document.querySelector<HTMLLinkElement>(
+            'link[href="/managed/employee-account-entry.css"]',
+          );
+          if (!stylesheet) throw Error('Managed stylesheet is missing');
+          stylesheet.disabled = true;
+        });
+        authorityStatus = 503;
+        const firstWire = wire;
+        firstWire?.close(1011);
+        await page
+          .getByRole('status')
+          .filter({ hasText: '正在重新连接' })
+          .waitFor();
+        await editor(roots[1]!).waitFor({ state: 'hidden' });
+        await page.evaluate(() => {
+          const portal = document.createElement('div');
+          portal.id = 'late-private-fixture';
+          portal.textContent = 'Private portal during revalidation';
+          document.body.append(portal);
+        });
+        await page.waitForFunction(() => {
+          const portal = document.getElementById('late-private-fixture');
+          return portal?.inert && !portal.getClientRects().length;
+        });
+        await vi.waitFor(() => {
+          expect(wire).not.toBe(firstWire);
+          expect(wire?.readyState).toBe(1);
+        });
+        wire?.emit(
+          'message',
+          Buffer.from(
+            'allrice-account-v1 ' +
+              JSON.stringify({
+                type: 'directory',
+                directory: { ...directory, revision: 2 },
+              }),
+          ),
+          false,
+        );
+        await editor(roots[1]!).waitFor();
+        expect(sockets).toHaveLength(2);
         wire?.emit(
           'message',
           Buffer.from('allrice-account-v1 {"type":"revoked"}'),
