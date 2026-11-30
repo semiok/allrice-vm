@@ -1,12 +1,13 @@
 -- MET-299 A4: the quota row serializes all root-task admissions for one person.
 create table allrice_d_entry_task_quotas (
   person_id uuid primary key references allrice_users(id) on delete cascade,
-  active_limit smallint not null default 4 check (active_limit between 1 and 32)
+  active_limit smallint not null default 4 check (active_limit between 1 and 32),
+  next_position bigint not null default 0 check (next_position >= 0)
 );
 
 create table allrice_d_entry_task_queue (
   id uuid primary key default gen_random_uuid(),
-  position bigint generated always as identity unique,
+  position bigint not null check (position > 0),
   person_id uuid not null references allrice_d_entry_task_quotas(person_id) on delete cascade,
   organization_id uuid not null,
   workspace_id uuid not null,
@@ -32,6 +33,7 @@ create table allrice_d_entry_task_queue (
   enqueued_at timestamptz not null default clock_timestamp(),
   updated_at timestamptz not null default clock_timestamp(),
   unique (person_id, organization_id, source, request_id),
+  unique (person_id, position),
   check ((source = 'prompt') = (login_session_id is not null)),
   check ((claim_id is null) = (claim_instance_id is null)),
   check ((claim_id is null) = (claim_epoch is null)),

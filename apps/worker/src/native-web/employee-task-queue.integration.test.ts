@@ -357,6 +357,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     ).toThrow('authorization_denied');
     const other = await b.prompt(b.a, request);
     expect(other.id).not.toBe(original.id);
+    const positions = await isolated.db<{ position: string }[]>`select position
+      from allrice_d_entry_task_queue where id in ${isolated.db([other.id, original.id])}`;
+    expect(positions.map(({ position }) => position)).toEqual(['1', '1']);
     await a.queue.configureAccount(a.initial.personId, 1);
     await b.queue.configureAccount(b.initial.personId, 1);
     const rows = await Promise.all([

@@ -207,15 +207,21 @@ export function createDEntryTaskQueue(db = getDatabase()) {
       if (!available) return deny();
       await tx`insert into allrice_d_entry_task_quotas(person_id)
         values (${binding.personId}) on conflict (person_id) do nothing`;
-      if ((await lockQuota(tx, binding.personId)) === null) return deny();
+      // Allocate a cursor within the account; a queue reader cannot infer
+      // submissions in unrelated accounts from gaps in a global sequence.
+      const [quota] = await tx<
+        { next_position: string }[]
+      >`update allrice_d_entry_task_quotas
+        set next_position=next_position+1 where person_id=${binding.personId} returning next_position`;
+      if (!quota) return deny();
       signal.throwIfAborted();
       const [inserted] = await tx<
         { id: string; state: DEntryTaskQueueState }[]
       >`
         insert into allrice_d_entry_task_queue
-          (person_id,organization_id,workspace_id,employee_instance_id,thread_id,vm_id,native_session_id,
+          (person_id,position,organization_id,workspace_id,employee_instance_id,thread_id,vm_id,native_session_id,
            source,request_id,login_session_id,input)
-        values (${binding.personId},${binding.organizationId},${binding.workspaceId},
+        values (${binding.personId},${quota.next_position},${binding.organizationId},${binding.workspaceId},
           ${binding.employeeInstanceId},${binding.threadId},${binding.vmId},${binding.nativeSessionId},
           ${source},${input.requestId},${login},${tx.json(input.input)})
         on conflict (person_id,organization_id,source,request_id) do nothing
