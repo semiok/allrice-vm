@@ -1,6 +1,7 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { isIPv4 } from 'node:net';
 import { dirname, isAbsolute, join, posix } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { PersonVmError } from './contract.ts';
 import { NativeWebGuestLaunchUnacknowledged } from './admission-boundary.ts';
 import {
@@ -263,6 +264,53 @@ async function spawnMicrosandboxJob(
       timedOut: result.timed_out,
     });
   }
+  async function observeExit(
+    jobId: string,
+    signal: AbortSignal,
+    connectionLost: AbortSignal,
+  ) {
+    let recheck: AbortSignal | undefined = connectionLost;
+    for (;;) {
+      signal.throwIfAborted();
+      if (recheck?.aborted) {
+        recheck = undefined;
+        // The guest can close its socket just before recording the exit.
+        // Briefly use the exact waiter to preserve prompt crash detection.
+        const deadline = AbortSignal.timeout(1_000);
+        try {
+          return await nativeWait(jobId, AbortSignal.any([signal, deadline]));
+        } catch (error) {
+          signal.throwIfAborted();
+          if (!deadline.aborted) throw error;
+        }
+      }
+      const result: unknown = JSON.parse(
+        await command(
+          ['inspect', name, '--job', jobId, '--format', 'json'],
+          signal,
+        ),
+      );
+      signal.throwIfAborted();
+      if (
+        !result ||
+        typeof result !== 'object' ||
+        !('id' in result) ||
+        result.id !== jobId ||
+        !('state' in result)
+      )
+        throw new PersonVmError('PROVIDER_FAILED');
+      if (result.state === 'exited') return nativeWait(jobId, signal);
+      if (result.state !== 'running' && result.state !== 'starting')
+        throw new PersonVmError('PROVIDER_FAILED');
+      const wake = recheck ? AbortSignal.any([signal, recheck]) : signal;
+      try {
+        await sleep(60_000, undefined, { signal: wake, ref: false });
+      } catch (error) {
+        signal.throwIfAborted();
+        if (!recheck?.aborted) throw error;
+      }
+    }
+  }
   async function cancelAndWait(jobId: string, signal: AbortSignal) {
     signal.throwIfAborted();
     try {
@@ -306,6 +354,10 @@ async function spawnMicrosandboxJob(
     binding: scope.binding,
     jobId,
     wait: (signal: AbortSignal) => nativeWait(jobId, signal),
+    ...(lifetime !== 'probe-operation' && {
+      observeExit: (signal: AbortSignal, connectionLost: AbortSignal) =>
+        observeExit(jobId, signal, connectionLost),
+    }),
     stdout: async (signal: AbortSignal) => {
       signal.throwIfAborted();
       const records = await command(
@@ -464,6 +516,7 @@ export async function bootstrapMicrosandbox(input: {
       binding: job.binding,
       jobId: job.jobId,
       wait: job.wait,
+      observeExit: job.observeExit,
       cancelAndWait: job.cancelAndWait,
     });
   }

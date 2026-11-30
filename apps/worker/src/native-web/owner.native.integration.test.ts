@@ -2020,6 +2020,56 @@ it.skipIf(!cli)(
     expect(f.kills()).toBe(0);
   },
 );
+it.skipIf(!cli).each(['crash', 'close'] as const)(
+  'joins the startup waiter before switching a ready real native owner to observation: %s',
+  { tags: [tag], timeout: 30000 },
+  async (reason) => {
+    const watching = deferred<AbortSignal>();
+    const startupSignals: AbortSignal[] = [];
+    const f = await setup((scope) => {
+      const launch = scope.launch.bind(scope);
+      scope.launch = async (...args) => {
+        const job = await launch(...args);
+        return {
+          ...job,
+          async wait(active) {
+            startupSignals.push(active);
+            try {
+              return await job.wait(active);
+            } finally {
+              expect(active.aborted).toBe(true);
+            }
+          },
+          observeExit(active) {
+            expect(startupSignals).toHaveLength(1);
+            expect(startupSignals[0]?.aborted).toBe(true);
+            watching.resolve(active);
+            return job.wait(active);
+          },
+        };
+      };
+    });
+    const observing = await watching.promise;
+    expect(f.owner.controlReady()).toBe(true);
+    expect(observing.aborted).toBe(false);
+    expect(f.owner.jobExited.aborted).toBe(false);
+    if (reason === 'crash') {
+      const delivered = once(f.owner.jobExited, 'abort');
+      f.child.kill('SIGKILL');
+      await delivered;
+      const retired = f.owner.retireAfterJobExit(f.owner.binding);
+      expect(retired).toBeDefined();
+      await retired;
+      expect(f.kills()).toBe(0);
+    } else {
+      await f.owner.close();
+      expect(observing.aborted).toBe(true);
+      expect(f.child.signalCode).toBe('SIGKILL');
+      expect(f.kills()).toBe(1);
+    }
+  },
+);
+
 it.skipIf(!cli)(
   '真实transport失联仍撤共享owner但不冒guest终止；新请求拒绝，显式close才join原job',
   { tags: [tag], timeout: 30000 },

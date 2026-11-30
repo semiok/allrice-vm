@@ -127,7 +127,7 @@ else if(a[0]==='create'||a[0]==='restore'){
 else if(a[0]==='inspect'){
  if(a.includes('--job')){
   const id=a[a.indexOf('--job')+1],job=v.jobs[id];
-  console.log(JSON.stringify({version:1,id,pid:4242,runtime_boot_id:'fixture-native-boot',state:job.state??'running',exit_code:job.code,timed_out:false}));return;
+  console.log(JSON.stringify({version:1,id:job.inspectId??id,pid:4242,runtime_boot_id:'fixture-native-boot',state:job.state??'running',exit_code:job.code,timed_out:false}));return;
  }
  const ports=v.ports??[],active=(mode.startsWith('web-inspect')||(v.retained&&mode==='retained-web-drift'))?[]:ports;
  const mounts=v.mounts??[],activeMounts=(mode==='artifact-inspect-drift'||(v.retained&&mode==='retained-mount-drift'))?mounts.map(m=>({...m,options:{...m.options,readonly:false}})):mounts;
@@ -563,6 +563,91 @@ describe('Microsandbox public CLI protocol through real child processes (no actu
     procRoot: '/proc',
     receiptDirectory: '/work/memory/receipts',
   };
+  it.each(['exited on loss', 'still running', 'lost', 'mismatch'] as const)(
+    'observes the exact retained job without a steady-state wait: %s',
+    async (result) => {
+      const f = await bootstrapFixture('cancel-retained-command');
+      let launch!: Awaited<ReturnType<PersonVmBootstrapScope['launch']>>;
+      f.h.runtime.start = async (_binding, _signal, scope) => {
+        launch = await scope.launch({
+          executable: 'node',
+          args: ['native-dsh'],
+        });
+      };
+      await f.service.prewarm(f.rc, { trigger: 'page' }, signal());
+      const inspect = [
+        'inspect',
+        'allrice-' + launch.binding.vmId,
+        '--job',
+        launch.jobId,
+        '--format',
+        'json',
+      ];
+      const wait = ['wait', ...inspect.slice(1)];
+      const carrier = new AbortController(),
+        owner = new AbortController();
+      const before = (await f.calls()).length;
+      const stateFile = join(f.mount, 'host-home/state.json');
+      async function setJob(state: string, code: number, inspectId?: string) {
+        const snapshot = JSON.parse(await readFile(stateFile, 'utf8'));
+        Object.assign(snapshot.jobs[launch.jobId], { state, code, inspectId });
+        await writeFile(stateFile, JSON.stringify(snapshot));
+      }
+      if (result === 'lost') await setJob('lost', 0);
+      if (result === 'mismatch') await setJob('exited', 7, 'different-job');
+      const observed = launch.observeExit!(owner.signal, carrier.signal);
+      void observed.catch(() => {});
+      try {
+        if (result === 'lost' || result === 'mismatch') {
+          await expect(observed).rejects.toMatchObject({
+            code: 'PROVIDER_FAILED',
+          });
+          expect((await f.calls()).slice(before)).toEqual([inspect]);
+          return;
+        }
+        await vi.waitFor(async () => {
+          expect((await f.calls()).slice(before)).toEqual([inspect]);
+        });
+        if (result === 'exited on loss') await setJob('exited', 7);
+        carrier.abort();
+        if (result === 'exited on loss') {
+          await expect(observed).resolves.toEqual({
+            exitCode: 7,
+            timedOut: false,
+          });
+          expect((await f.calls()).slice(before)).toEqual([inspect, wait]);
+          return;
+        }
+        await vi.waitFor(
+          async () => {
+            expect((await f.calls()).slice(before)).toEqual([
+              inspect,
+              wait,
+              inspect,
+            ]);
+          },
+          { timeout: 2500 },
+        );
+        owner.abort();
+        await expect(observed).rejects.toBeDefined();
+        await expect(launch.cancelAndWait(signal())).resolves.toEqual({
+          exitCode: 137,
+          timedOut: false,
+        });
+        expect((await f.calls()).slice(before)).toEqual([
+          inspect,
+          wait,
+          inspect,
+          ['kill', ...inspect.slice(1, 4)],
+          wait,
+        ]);
+      } finally {
+        owner.abort();
+        await observed.catch(() => {});
+      }
+    },
+  );
+
   it('provider memory ports必须显式清理预算，缺失时不派发CLI', async () => {
     const f = await bootstrapFixture();
     f.h.runtime.start = async (_binding, _signal, scope) => {

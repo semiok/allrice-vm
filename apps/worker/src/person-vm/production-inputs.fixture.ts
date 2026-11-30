@@ -89,6 +89,7 @@ export async function productionInputsFixture() {
       leaseTtlMs: 30000,
       activityMaxAgeMs: 10000,
       cleanupTimeoutMs: 10000,
+      idleStopEnabled: false,
     },
   };
   const loaded: Awaited<ReturnType<typeof readProductionHostConfiguration>> = {

@@ -337,6 +337,7 @@ export async function openNativeWebOwner(input: {
   const stale = new AbortController(),
     carrier = new AbortController(),
     waitAbort = new AbortController(),
+    serviceReady = new AbortController(),
     jobExited = new AbortController();
   // Business cancellation fences calls; the separate carrier survives to carry
   // typed close/closed/end until normal cleanup, actual loss or exact stop.
@@ -919,7 +920,23 @@ export async function openNativeWebOwner(input: {
     if (!sameVmBinding(started.binding, binding))
       throw new PersonVmError('LEASE_LOST');
     signal.throwIfAborted();
-    nativeWait = Promise.resolve().then(() => started.wait(waitAbort.signal));
+    const observeExit = started.observeExit?.bind(started);
+    const startingWait = observeExit
+      ? AbortSignal.any([waitAbort.signal, serviceReady.signal])
+      : waitAbort.signal;
+    nativeWait = Promise.resolve()
+      .then(() => started.wait(startingWait))
+      .catch((error: unknown) => {
+        if (
+          !observeExit ||
+          !serviceReady.signal.aborted ||
+          waitAbort.signal.aborted
+        )
+          throw error;
+        // The CLI runner has joined the cancelled startup waiter. The ready
+        // service now needs only sparse checks and a check on carrier loss.
+        return observeExit(waitAbort.signal, carrier.signal);
+      });
     void nativeWait.then(
       () => {
         if (waitAbort.signal.aborted) return;
@@ -983,6 +1000,7 @@ export async function openNativeWebOwner(input: {
     stage('awaiting-group-ready');
     startupComplete = true;
     ready = true;
+    serviceReady.abort();
     own(
       (async () => {
         try {
