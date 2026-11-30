@@ -799,7 +799,7 @@ export function createDEntryTaskQueue(
             and vm_id=${host.vmId} and claim_instance_id=${host.instanceId} and claim_epoch=${host.leaseEpoch}
             and claim_generation=${host.generation}
             and (state='uncertain'
-              or (state='dispatching' and no_acceptance_retryable is not null)
+              or (state in ('dispatching','recovering') and no_acceptance_retryable is not null)
               ${
                 joined
                   ? tx`or (state in ('dispatching','running','recovering') and claim_id=${joined.claimId}

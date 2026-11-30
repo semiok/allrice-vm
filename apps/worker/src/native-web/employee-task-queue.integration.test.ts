@@ -774,9 +774,26 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         receiptId: refusal,
       };
     });
-    const worker = f.worker(await f.takeover(true));
+    const current = await f.takeover(true);
+    const worker = f.worker(current);
     expect(await worker.recoverOne(signal)).toBe(true);
     expect(await f.state(job.id)).toBe('dispatching');
+    await isolated.db`update person_virtual_machines set lease_owner=null,lease_expires_at=null
+      where person_id=${f.initial.personId}`;
+    const interrupted = await f.queue.reconcileUncertain(current, job.id);
+    if (!interrupted?.checkpoint) throw Error('fixture_missing_checkpoint');
+    await isolated.db`update person_virtual_machines set lease_owner=${freezeOwner},
+      lease_expires_at=clock_timestamp()+interval '30 seconds' where person_id=${f.initial.personId}`;
+    await expect(
+      f.queue.arm(
+        current,
+        interrupted,
+        'resume',
+        interrupted.checkpoint,
+        refusal,
+      ),
+    ).resolves.toBeNull();
+    expect(await f.state(job.id)).toBe('recovering');
     await isolated.db`update person_virtual_machines set lease_owner=null,lease_expires_at=null
       where person_id=${f.initial.personId}`;
     expect(await worker.recheckUncertain(job.id, signal)).toBe(true);
