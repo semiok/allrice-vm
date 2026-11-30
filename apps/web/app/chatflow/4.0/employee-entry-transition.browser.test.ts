@@ -109,19 +109,37 @@ suite('4.1 single-document workbench entry', () => {
             .dispatchEvent('click');
           await sent;
           phase = 'measuring the waiting dialog';
-          const dialog = page.getByRole('dialog');
-          await dialog.getByText('正在打开对话', { exact: true }).waitFor();
-          const viewport = await dialog.evaluate((element) => {
-            const box = element.getBoundingClientRect();
-            return {
-              gutter: getComputedStyle(document.documentElement)
-                .scrollbarGutter,
-              left: box.left,
-              width: box.width,
-            };
-          });
-          expect(viewport).toEqual({ gutter: 'auto', left: 0, width });
-          expect(page.frames()).toHaveLength(1);
+          // Playwright locators wait for pending document navigations. Read
+          // the still-visible old document while the account response is held.
+          const inspector = await page.context().newCDPSession(page);
+          await expect
+            .poll(
+              async () => {
+                const { result } = await inspector.send('Runtime.evaluate', {
+                  returnByValue: true,
+                  expression: `(() => {
+                  const dialog = document.querySelector('[role="dialog"]');
+                  if (!dialog) return null;
+                  const { left, width } = dialog.getBoundingClientRect();
+                  return {
+                    title: dialog.querySelector('h1')?.textContent,
+                    gutter: getComputedStyle(document.documentElement).scrollbarGutter,
+                    left, width, frames: window.frames.length
+                  };
+                })()`,
+                });
+                return result.value;
+              },
+              { timeout: 5_000 },
+            )
+            .toEqual({
+              title: '正在打开对话',
+              gutter: 'auto',
+              left: 0,
+              width,
+              frames: 0,
+            });
+          await inspector.detach();
           phase = 'opening the returned account document';
           releaseAccount();
           await page.getByRole('heading', { name: '员工工作台' }).waitFor();
