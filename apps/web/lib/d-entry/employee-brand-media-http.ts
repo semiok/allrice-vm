@@ -1,0 +1,262 @@
+import { z } from 'zod';
+import {
+  BrandMediaReadInputSchema,
+  BrandMediaUserCommandSchema,
+  brandMediaRelease,
+  sameDEntryIdentity,
+  WorkbenchFileUploadSchema,
+} from '@allrice/contracts';
+import {
+  commandBrandMediaUser,
+  DataAccessError,
+  EmployeeModuleError,
+  listEmployeeInstanceModules,
+  readBrandMedia,
+  ReferenceLibraryError,
+  requireDEntryBrandMediaUploadAccess,
+  requireDEntryNativeIdentity,
+  uploadWorkbenchFile,
+  watchDEntryNativeAuthority,
+} from '@allrice/database';
+import { brandMediaErrorResponse } from '../brand-media/responses';
+import { getStorageAdapter } from '../storage/runtime';
+import { workbenchFileError, workbenchFileHeaders } from '../workbench-files';
+import { requireEmployeePanelsContext } from './employee-panels-context';
+import type { PanelRoute } from './employee-panels-http';
+
+const bindingRevisionHeader = 'x-allrice-module-binding-revision';
+const bindingRevisionSchema = z
+  .string()
+  .regex(/^[1-9]\d*$/)
+  .transform(Number)
+  .pipe(z.number().int().positive());
+const brandMediaUpload = WorkbenchFileUploadSchema.omit({ workspaceId: true });
+
+// Workspace, employee and thread selectors go through the current server
+// principal. The revision header is a precondition for the business binding.
+async function brandMediaRequest(
+  request: Request,
+  { params }: PanelRoute,
+  write: boolean,
+) {
+  const { panelEmployeeInstanceId } = await params;
+  const scope = await requireEmployeePanelsContext(
+    request,
+    panelEmployeeInstanceId,
+    write,
+  );
+  if (
+    !scope.selection.threadId ||
+    !request.headers.get('x-allrice-expected-viewer-id')
+  )
+    throw new DataAccessError('authorization_denied');
+  const bindingRevision = bindingRevisionSchema.parse(
+    request.headers.get(bindingRevisionHeader),
+  );
+  const target = {
+    workspaceId: scope.selection.workspaceId,
+    instanceId: scope.selection.employeeInstanceId,
+  };
+  async function current() {
+    const { context, identity } = await scope.current();
+    const live = await requireDEntryNativeIdentity(context, scope.selection);
+    if (!sameDEntryIdentity(identity, live))
+      throw new DataAccessError('authorization_denied');
+    request.signal.throwIfAborted();
+    return {
+      context,
+      access: { identity, bindingRevision, signal: request.signal },
+    };
+  }
+  async function assertBinding(signal: AbortSignal) {
+    const { modules } = await listEmployeeInstanceModules(
+      scope.context,
+      target,
+    );
+    signal.throwIfAborted();
+    const entry = modules.find(
+      ({ descriptor }) => descriptor.id === brandMediaRelease.moduleId,
+    );
+    if (!entry?.enabled || !entry.binding)
+      throw new EmployeeModuleError('module_unavailable');
+    if (entry.binding.revision !== bindingRevision)
+      throw new EmployeeModuleError('module_version_conflict');
+  }
+  return { scope, target, current, assertBinding };
+}
+
+function errorResponse(error: unknown) {
+  const response =
+    error instanceof ReferenceLibraryError
+      ? workbenchFileError(error)
+      : brandMediaErrorResponse(error);
+  for (const [header, value] of Object.entries(workbenchFileHeaders))
+    response.headers.set(header, value);
+  return response;
+}
+
+function withTarget(
+  fields: Record<string, unknown>,
+  target: { workspaceId: string; instanceId: string },
+) {
+  if ('workspaceId' in fields || 'instanceId' in fields)
+    throw new DataAccessError('authorization_denied');
+  return { ...fields, ...target };
+}
+
+export async function readEmployeeBrandMedia(
+  request: Request,
+  route: PanelRoute,
+) {
+  try {
+    const { target, current, assertBinding } = await brandMediaRequest(
+      request,
+      route,
+      false,
+    );
+    const query = new URL(request.url).searchParams;
+    query.delete('workspaceId');
+    query.delete('threadId');
+    const { cursor, ...fields } = Object.fromEntries(query);
+    const input = BrandMediaReadInputSchema.parse(
+      withTarget(
+        {
+          ...fields,
+          ...(cursor === undefined ? {} : { cursor: JSON.parse(cursor) }),
+        },
+        target,
+      ),
+    );
+    const { context, access } = await current();
+    const data = await readBrandMedia(context, input, undefined, access);
+    await current();
+    await assertBinding(request.signal);
+    return Response.json(data, { headers: workbenchFileHeaders });
+  } catch (error) {
+    return errorResponse(error);
+  }
+}
+
+export async function commandEmployeeBrandMedia(
+  request: Request,
+  route: PanelRoute,
+) {
+  try {
+    const { target, current, assertBinding } = await brandMediaRequest(
+      request,
+      route,
+      true,
+    );
+    const fields = z
+      .record(z.string(), z.unknown())
+      .parse(await request.json());
+    const input = BrandMediaUserCommandSchema.parse(withTarget(fields, target));
+    const { context, access } = await current();
+    const result = await commandBrandMediaUser(
+      context,
+      input,
+      undefined,
+      access,
+    );
+    await current();
+    await assertBinding(request.signal);
+    return Response.json(result, { headers: workbenchFileHeaders });
+  } catch (error) {
+    return errorResponse(error);
+  }
+}
+
+export async function uploadEmployeeBrandMediaFile(
+  request: Request,
+  route: PanelRoute,
+) {
+  try {
+    const { target, current, assertBinding } = await brandMediaRequest(
+      request,
+      route,
+      true,
+    );
+    const input = brandMediaUpload.parse(await request.json());
+    const { context, access } = await current();
+    const result = await uploadWorkbenchFile(
+      context,
+      { ...input, workspaceId: target.workspaceId },
+      getStorageAdapter(),
+      {
+        signal: request.signal,
+        async current(tx) {
+          if (tx) {
+            await requireDEntryBrandMediaUploadAccess(context, access, tx);
+          } else {
+            await current();
+            await assertBinding(request.signal);
+          }
+        },
+      },
+    );
+    await current();
+    await assertBinding(request.signal);
+    return Response.json(result, { headers: workbenchFileHeaders });
+  } catch (error) {
+    return errorResponse(error);
+  }
+}
+
+/** Establish the exact grant before opening the stream. Either revocation or
+ * an interrupted feed ends the stream. A client must acquire a fresh grant. */
+export async function observeEmployeeBrandMedia(
+  request: Request,
+  route: PanelRoute,
+) {
+  try {
+    const { scope, current, assertBinding } = await brandMediaRequest(
+      request,
+      route,
+      false,
+    );
+    const { context, access } = await current();
+    const authority = await watchDEntryNativeAuthority(
+      context,
+      scope.selection,
+      access.identity,
+      request.signal,
+      undefined,
+      assertBinding,
+    );
+    const { revoked } = authority;
+    let remove: (() => void) | undefined;
+    function close() {
+      remove?.();
+      return authority.close();
+    }
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        function revoke() {
+          controller.close();
+          void close().catch((error) => {
+            console.error('BrandMedia authority cleanup failed', error);
+          });
+        }
+        if (revoked.aborted) {
+          revoke();
+          return;
+        }
+        revoked.addEventListener('abort', revoke, { once: true });
+        remove = () => revoked.removeEventListener('abort', revoke);
+        controller.enqueue(
+          new TextEncoder().encode('event: ready\ndata: {}\n\n'),
+        );
+      },
+      cancel: close,
+    });
+    return new Response(body, {
+      headers: {
+        ...workbenchFileHeaders,
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'X-Accel-Buffering': 'no',
+      },
+    });
+  } catch (error) {
+    return errorResponse(error);
+  }
+}

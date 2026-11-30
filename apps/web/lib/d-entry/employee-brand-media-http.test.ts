@@ -1,0 +1,242 @@
+import { randomUUID } from 'node:crypto';
+import { beforeEach, expect, it, vi } from 'vitest';
+import {
+  brandMediaModule,
+  brandMediaRelease,
+  type DEntryIdentity,
+  type RequestContext,
+} from '@allrice/contracts';
+import { DataAccessError, EmployeeModuleError } from '@allrice/database';
+import type * as Database from '@allrice/database';
+import {
+  GET,
+  POST,
+} from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/workspace/route';
+import { GET as events } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/workspace/events/route';
+import { POST as upload } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/workspace/files/route';
+
+const ports = vi.hoisted(() => ({
+  context: vi.fn(),
+  panelAccess: vi.fn(),
+  liveAccess: vi.fn(),
+  list: vi.fn(),
+  read: vi.fn(),
+  command: vi.fn(),
+  upload: vi.fn<typeof Database.uploadWorkbenchFile>(),
+  qualifyUpload: vi.fn(),
+  observe: vi.fn<typeof Database.watchDEntryNativeAuthority>(),
+}));
+vi.mock('@allrice/database', async (original) => ({
+  ...(await original<typeof Database>()),
+  requireEmployeePanelsAccess: ports.panelAccess,
+  requireDEntryNativeIdentity: ports.liveAccess,
+  listEmployeeInstanceModules: ports.list,
+  readBrandMedia: ports.read,
+  commandBrandMediaUser: ports.command,
+  uploadWorkbenchFile: ports.upload,
+  requireDEntryBrandMediaUploadAccess: ports.qualifyUpload,
+  watchDEntryNativeAuthority: ports.observe,
+}));
+vi.mock('../identity/session', () => ({ getRequestContext: ports.context }));
+
+const selection = {
+  workspaceId: randomUUID(),
+  employeeInstanceId: randomUUID(),
+  threadId: randomUUID(),
+};
+const identity: DEntryIdentity = {
+  ...selection,
+  organizationId: randomUUID(),
+  personId: randomUUID(),
+  employeeRevision: 1,
+  employeeVersionId: randomUUID(),
+};
+const context: RequestContext = {
+  requestId: randomUUID(),
+  sessionId: randomUUID(),
+  actor: { type: 'user', id: identity.personId },
+  organizationId: identity.organizationId,
+  workspaceId: selection.workspaceId,
+  memberships: [],
+  authenticatedAt: new Date().toISOString(),
+};
+const target = {
+  workspaceId: selection.workspaceId,
+  instanceId: selection.employeeInstanceId,
+};
+const route = {
+  params: Promise.resolve({
+    panelEmployeeInstanceId: selection.employeeInstanceId,
+  }),
+};
+const origin = 'https://allrice.test';
+const bindingRevision = 3;
+const publication = {
+  operation: 'article.publication',
+  articleId: randomUUID(),
+  expectedRevision: 1,
+  requestId: randomUUID(),
+  change: { action: 'unschedule' },
+};
+function request(
+  area = '',
+  body?: object,
+  headers: Record<string, string> = {},
+) {
+  const query = new URLSearchParams({
+    workspaceId: selection.workspaceId,
+    threadId: selection.threadId,
+    ...(area === '' && body === undefined ? { view: 'topics' } : {}),
+  });
+  return new Request(
+    `${origin}/api/v1/d-entry/panels/${selection.employeeInstanceId}/brand-media/workspace${area}?${query}`,
+    {
+      method: body ? 'POST' : 'GET',
+      headers: {
+        origin,
+        'x-allrice-expected-viewer-id': identity.personId,
+        'x-allrice-module-binding-revision': String(bindingRevision),
+        ...headers,
+      },
+      body: body && JSON.stringify(body),
+    },
+  );
+}
+
+beforeEach(() => {
+  for (const port of Object.values(ports)) port.mockReset();
+  ports.context.mockResolvedValue(context);
+  ports.panelAccess.mockResolvedValue(identity);
+  ports.liveAccess.mockResolvedValue(identity);
+  ports.list.mockResolvedValue({
+    modules: [
+      {
+        descriptor: brandMediaModule,
+        enabled: true,
+        binding: { revision: bindingRevision, release: brandMediaRelease },
+      },
+    ],
+  });
+});
+
+it('uses the authenticated employee, active thread and exact module revision for reads and commands', async () => {
+  ports.read.mockResolvedValue({ view: 'topics', items: [], nextCursor: null });
+  ports.command.mockResolvedValue({
+    kind: 'article',
+    article: { id: publication.articleId },
+  });
+  const read = request();
+  expect((await GET(read, route)).status).toBe(200);
+  expect(ports.read).toHaveBeenCalledWith(
+    context,
+    { view: 'topics', ...target },
+    undefined,
+    {
+      identity,
+      bindingRevision,
+      signal: read.signal,
+    },
+  );
+  const write = request('', publication);
+  expect((await POST(write, route)).status).toBe(200);
+  expect(ports.command).toHaveBeenCalledWith(
+    context,
+    { ...publication, ...target },
+    undefined,
+    {
+      identity,
+      bindingRevision,
+      signal: write.signal,
+    },
+  );
+});
+
+it('rejects a stale viewer, archived thread, and a cross-origin write', async () => {
+  expect(
+    (
+      await GET(
+        request('', undefined, {
+          'x-allrice-expected-viewer-id': randomUUID(),
+        }),
+        route,
+      )
+    ).ok,
+  ).toBe(false);
+  expect(
+    (
+      await POST(
+        request('', publication, { origin: 'https://other.test' }),
+        route,
+      )
+    ).status,
+  ).toBe(403);
+  ports.liveAccess.mockRejectedValue(
+    new DataAccessError('authorization_denied'),
+  );
+  expect((await POST(request('', publication), route)).status).toBe(403);
+  expect(ports.read).not.toHaveBeenCalled();
+  expect(ports.command).not.toHaveBeenCalled();
+});
+
+it('rejects browser authority fields and generation before calling the PG port', async () => {
+  for (const body of [
+    { ...publication, nativeSessionId: 'pretended' },
+    { ...publication, filePath: '/private/document.md' },
+    { ...publication, instanceId: selection.employeeInstanceId },
+    { operation: 'article' },
+  ])
+    expect((await POST(request('', body), route)).ok).toBe(false);
+  expect(ports.command).not.toHaveBeenCalled();
+});
+
+it('qualifies upload reservation and finalization and rejects a lost binding', async () => {
+  const uploadBody = {
+    requestId: randomUUID(),
+    fileName: 'source.md',
+    mediaType: 'text/markdown',
+    contentBase64: 'dGVzdA==',
+  };
+  ports.upload.mockImplementation(
+    async (_context, data, _storage, qualification) => {
+      expect(data).toEqual({
+        ...uploadBody,
+        workspaceId: selection.workspaceId,
+      });
+      const transaction = {} as Parameters<
+        typeof Database.requireDEntryBrandMediaUploadAccess
+      >[2];
+      await qualification!.current(transaction);
+      ports.qualifyUpload.mockRejectedValueOnce(
+        new EmployeeModuleError('module_unavailable'),
+      );
+      await qualification!.current(transaction);
+      throw Error('revoked upload must not finalize');
+    },
+  );
+  expect((await upload(request('/files', uploadBody), route)).status).toBe(403);
+  expect(ports.qualifyUpload).toHaveBeenCalledTimes(2);
+});
+
+it('closes the ready stream and its observer when the binding is revoked', async () => {
+  const revoke = new AbortController();
+  const close = vi.fn(async () => {});
+  ports.observe.mockImplementation(
+    async (_context, _selected, _identity, _signal, _feed, verify) => {
+      await verify?.(revoke.signal);
+      return {
+        revoked: revoke.signal,
+        expiresAt: '2026-12-01T00:00:00.000Z',
+        close,
+      };
+    },
+  );
+  const response = await events(request('/events'), route);
+  expect(response.status).toBe(200);
+  const reader = response.body!.getReader();
+  expect(new TextDecoder().decode((await reader.read()).value)).toContain(
+    'event: ready',
+  );
+  revoke.abort();
+  expect(await reader.read()).toEqual({ done: true, value: undefined });
+  expect(close).toHaveBeenCalledOnce();
+});

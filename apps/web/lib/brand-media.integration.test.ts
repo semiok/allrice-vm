@@ -42,6 +42,7 @@ import * as client from '../../../packages/database/src/core/client.ts';
 import * as buildIdentity from '../../../packages/database/src/service-build-identity.ts';
 import { readApplicationBuiltinModules } from '../../../packages/database/src/builtin-modules.ts';
 import { requireDEntryNativeIdentity } from '../../../packages/database/src/d-entry.ts';
+import { closeDEntryAuthorityFeeds } from '../../../packages/database/src/d-entry-authority.ts';
 import { readDEntryReleasePolicy } from '../../../packages/database/src/d-entry-release-policy.ts';
 import {
   createStorageMetadata,
@@ -118,6 +119,8 @@ import * as imagePreviewHttp from '../app/api/v1/workbench/files/[id]/preview/ro
 import * as imageDownloadHttp from '../app/api/v1/workbench/files/[id]/download/route';
 import * as catalog from '../app/api/v1/employee-instances/[id]/modules/route';
 import * as business from '../app/api/v1/employee-instances/[id]/brand-media/route';
+import * as nativeBusiness from '../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/workspace/route';
+import * as nativeEvents from '../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/workspace/events/route';
 import * as sessionListHttp from '../app/api/v1/sessions/route';
 
 const jpeg =
@@ -513,6 +516,117 @@ suite(
         (select count(*)::int from allrice_chat_sessions) threads`,
       ).toEqual(before);
     });
+
+    it('keeps BrandMedia writes idempotent and ends the live grant when its PG binding is revoked', async () => {
+      const a = await actor();
+      const { binding } = await install(a);
+      const article = await draft(a);
+      const policy = {
+        revision: randomUUID(),
+        defaultGeneration: '3.x',
+        selections: [
+          {
+            organizationId: a.context.organizationId,
+            personId: a.context.actor.id,
+          },
+        ],
+      };
+      await f.db`insert into allrice_settings(scope_type,key,value) values('system','d_entry_rollout_policy',${f.db.json(policy)})
+        on conflict(scope_type,scope_id,key) do update set value=excluded.value`;
+      const selection = {
+        workspaceId: a.scope.workspaceId,
+        employeeInstanceId: a.scope.instanceId,
+      };
+      const thread = await createChatSession(a.context, selection, {
+        executionGeneration: '4.0',
+      });
+      const route = {
+        params: Promise.resolve({
+          panelEmployeeInstanceId: selection.employeeInstanceId,
+        }),
+      };
+      function nativeRequest(path = '', input?: object, signal?: AbortSignal) {
+        browser.token = a.token;
+        const query = new URLSearchParams({
+          workspaceId: selection.workspaceId,
+          threadId: thread.id,
+        });
+        return new Request(
+          `https://example.test/api/v1/d-entry/panels/${selection.employeeInstanceId}/brand-media/workspace${path}?${query}`,
+          {
+            headers: {
+              origin: 'https://example.test',
+              'content-type': 'application/json',
+              'x-allrice-organization-id': a.context.organizationId,
+              'x-allrice-workspace-id': selection.workspaceId,
+              'x-allrice-expected-viewer-id': a.context.actor.id,
+              'x-allrice-module-binding-revision': String(binding.revision),
+            },
+            method: input ? 'POST' : 'GET',
+            body: input && JSON.stringify(input),
+            signal,
+          },
+        );
+      }
+      const input = {
+        operation: 'article.publication',
+        articleId: article.id,
+        expectedRevision: article.revision,
+        requestId: randomUUID(),
+        change: { action: 'schedule', schedule },
+      };
+      const first = await nativeBusiness.POST(nativeRequest('', input), route);
+      expect(first.status).toBe(200);
+      const saved = await first.json();
+      expect(saved).toMatchObject({
+        replayed: false,
+        result: {
+          kind: 'article',
+          article: {
+            revision: article.revision + 1,
+            publication: { state: 'scheduled' },
+          },
+        },
+      });
+      const retry = await nativeBusiness.POST(nativeRequest('', input), route);
+      expect(await retry.json()).toEqual({ ...saved, replayed: true });
+
+      const stop = new AbortController();
+      const deadline = AbortSignal.timeout(4_000);
+      const databaseUrl = process.env.DATABASE_URL;
+      process.env.DATABASE_URL = process.env.ALLRICE_TEST_DATABASE_URL!;
+      try {
+        const response = await nativeEvents.GET(
+          nativeRequest(
+            '/events',
+            undefined,
+            AbortSignal.any([stop.signal, deadline]),
+          ),
+          route,
+        );
+        expect(response.status).toBe(200);
+        const reader = response.body!.getReader();
+        expect(new TextDecoder().decode((await reader.read()).value)).toContain(
+          'event: ready',
+        );
+        await f.db`update allrice_employee_module_bindings set revoked_at=clock_timestamp(),revision=revision+1
+          where instance_id=${a.scope.instanceId} and module_id=${brandMediaRelease.moduleId}`;
+        expect(await reader.read()).toEqual({ done: true, value: undefined });
+        expect(deadline.aborted).toBe(false);
+        expect(
+          (await nativeEvents.GET(nativeRequest('/events'), route)).status,
+        ).toBe(403);
+        expect(
+          (await nativeBusiness.POST(nativeRequest('', input), route)).status,
+        ).toBe(403);
+      } finally {
+        stop.abort();
+        await closeDEntryAuthorityFeeds();
+        if (databaseUrl === undefined) delete process.env.DATABASE_URL;
+        else process.env.DATABASE_URL = databaseUrl;
+        await f.db`delete from allrice_settings where scope_type='system' and key='d_entry_rollout_policy' and value->>'revision'=${policy.revision}`;
+      }
+    }, 15_000);
 
     it('does not expose application policy for another tenant employee or after current membership removal', async () => {
       const a = await actor(),
