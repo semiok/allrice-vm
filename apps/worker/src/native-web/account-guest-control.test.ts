@@ -2,8 +2,12 @@ import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/t
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session';
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
-import { expect, it } from 'vitest';
-import { nativeInboxFacts } from './account-guest-control.js';
+import { setTimeout as delay } from 'node:timers/promises';
+import { expect, it, vi } from 'vitest';
+import {
+  nativeInboxFacts,
+  submitAccountWriteReceipt,
+} from './account-guest-control.js';
 
 const prompt = createUserMessage({
   content: [{ type: 'text', text: 'original input' }],
@@ -87,4 +91,41 @@ it('does not attach another turn terminal to the accepted message', () => {
   expect(
     nativeInboxFacts(log([insertion, start, used, other]), original),
   ).toMatchObject({ cursor: 0, observedCursor: 3, terminal: null });
+});
+
+it('delivers the original namespace receipt after transient response loss', async () => {
+  const closing = new AbortController();
+  const lost = Error('receipt response lost after commit');
+  const send = vi
+    .fn<(signal: AbortSignal) => Promise<void>>()
+    .mockRejectedValueOnce(lost)
+    .mockRejectedValueOnce(Error('Worker restarting'))
+    .mockResolvedValue(undefined);
+  try {
+    await expect(submitAccountWriteReceipt(send, closing.signal)).rejects.toBe(
+      lost,
+    );
+    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(3));
+    expect(send.mock.calls.every(([signal]) => !signal.aborted)).toBe(true);
+  } finally {
+    closing.abort();
+  }
+});
+
+it('allows one final send during retirement and leaves no retry timer active', async () => {
+  const closing = new AbortController();
+  const lost = Error('old Guest lost egress');
+  const send = vi
+    .fn<(signal: AbortSignal) => Promise<void>>()
+    .mockRejectedValue(lost);
+  await expect(submitAccountWriteReceipt(send, closing.signal)).rejects.toBe(
+    lost,
+  );
+  closing.abort();
+  await expect(submitAccountWriteReceipt(send, closing.signal)).rejects.toBe(
+    lost,
+  );
+  await delay(160);
+  expect(send).toHaveBeenCalledTimes(2);
+  expect(send.mock.calls.every(([signal]) => !signal.aborted)).toBe(true);
 });

@@ -1,4 +1,5 @@
 import { timingSafeEqual } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import type {
   DEntryAccountHostKey,
   DEntryEmployeePresetSnapshot,
@@ -134,6 +135,43 @@ function matches(expected: string, supplied: string | null) {
   );
 }
 
+/** Only the original positive A2 join reaches this reporter. Keep delivering
+ * that exact receipt while the Guest is alive, including after a lost response
+ * to a committed acknowledgement. A failed send does not authorize any write. */
+export async function submitAccountWriteReceipt(
+  send: (signal: AbortSignal) => Promise<void>,
+  lifetime: AbortSignal,
+): Promise<void> {
+  async function resend() {
+    for (let wait = 125; ; wait = Math.min(wait * 2, 5_000)) {
+      try {
+        await delay(wait, undefined, { signal: lifetime, ref: false });
+      } catch (error) {
+        if (lifetime.aborted) return;
+        throw error;
+      }
+      try {
+        await send(AbortSignal.any([lifetime, AbortSignal.timeout(3_000)]));
+        return;
+      } catch {
+        if (lifetime.aborted) return;
+        // The same receipt is still pending. Back off before trying again.
+      }
+    }
+  }
+
+  try {
+    // One final delivery can still use the original egress during retirement.
+    await send(AbortSignal.timeout(3_000));
+  } catch (error) {
+    if (!lifetime.aborted)
+      void resend().catch(() =>
+        console.warn('[d-entry-a2] namespace receipt delivery unconfirmed'),
+      );
+    throw error;
+  }
+}
+
 export async function apply(ctx: Context, config: Configuration) {
   const linuxHome = '/run/allrice-stage-a/linux-account-guest.js';
   const linux: typeof LinuxAccount = await import(linuxHome);
@@ -221,11 +259,9 @@ export async function apply(ctx: Context, config: Configuration) {
         return observeWrite('begin-a2-write', id, operationId, signal);
       },
       finish(id, operationId) {
-        return observeWrite(
-          'finish-a2-write',
-          id,
-          operationId,
-          AbortSignal.timeout(3_000),
+        return submitAccountWriteReceipt(
+          (signal) => observeWrite('finish-a2-write', id, operationId, signal),
+          closing.signal,
         );
       },
     },

@@ -766,7 +766,7 @@ export function createDEntryAccountHostStore(
                 select 1 from person_vm_audit a where a.vm_id=vm.vm_id
                   and a.person_id=vm.person_id and a.organization_id=vm.organization_id
                   and a.lease_epoch=vm.lease_epoch and a.result='succeeded'
-                  and a.action in ('stop','capacity.release')
+                  and a.action in ('stop','stop.upgrade','capacity.release')
               )
             ) as write_namespaces_stopped
             from person_virtual_machines vm
@@ -787,7 +787,7 @@ export function createDEntryAccountHostStore(
           (row.stopReason === 'idle' && proof.kind !== 'vm-stopped')
         )
           return false;
-        if (writeNamespacesStopped && row.jobId)
+        if (writeNamespacesStopped)
           await settleDEntryA2WritesAfterVmStop(tx, key, proof.receiptId);
         if (row.phase === 'stopped') return true;
         await tx`update allrice_d_entry_account_hosts set phase='stopped',

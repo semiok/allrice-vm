@@ -22,17 +22,91 @@ function denied(): never {
   throw new DataAccessError('authorization_denied');
 }
 
-function orderingKey(organizationId: string) {
-  return `allrice-d-entry-a2-write:${organizationId.toLowerCase()}`;
+function scopeAddress(scope: DEntryA2RevocationScope) {
+  return JSON.stringify([
+    scope.organizationId.toLowerCase(),
+    scope.kind,
+    scope.workspaceId?.toLowerCase() ?? null,
+    subject(scope).toLowerCase(),
+  ]);
+}
+
+function orderingKey(scope: DEntryA2RevocationScope) {
+  return `allrice-d-entry-a2-write:${scopeAddress(scope)}`;
+}
+
+async function readEmployeeAssignment(
+  tx: TransactionSql,
+  binding: DEntryEmployeeSessionBinding,
+) {
+  const [target] = await tx<{ employee_id: string }[]>`
+    select a.employee_id from allrice_chat_sessions s
+    join allrice_employee_instances i on i.id=s.employee_instance_id
+      and i.organization_id=s.organization_id and i.workspace_id=s.workspace_id
+      and i.owner_id=s.owner_id and i.archived_at is null
+    join allrice_employee_assignments a on a.id=i.assignment_id
+      and a.organization_id=i.organization_id and a.workspace_id=i.workspace_id
+      and a.user_id=i.owner_id and a.active
+    where s.id=${binding.threadId} and s.organization_id=${binding.organizationId}
+      and s.workspace_id=${binding.workspaceId} and s.owner_id=${binding.personId}
+      and s.employee_instance_id=${binding.employeeInstanceId}
+      and s.archived_at is null and s.visibility='private' and s.execution_generation='4.0'`;
+  if (!target) return denied();
+
+  return target.employee_id;
+}
+
+function writeScopes(
+  binding: DEntryEmployeeSessionBinding,
+  employeeId: string,
+): readonly DEntryA2RevocationScope[] {
+  const { organizationId, workspaceId, employeeInstanceId, personId } = binding;
+  return [
+    { kind: 'instance', organizationId, workspaceId, employeeInstanceId },
+    { kind: 'assignment', organizationId, workspaceId, employeeId },
+    { kind: 'member', organizationId, workspaceId: null, personId },
+    { kind: 'member', organizationId, workspaceId, personId },
+  ];
 }
 
 async function currentWriteTarget(
   tx: TransactionSql,
   binding: DEntryEmployeeSessionBinding,
+  lockedEmployeeId?: string,
 ) {
-  // A mutator can hold its original business row locks before it freezes.
-  // Read current authority without row locks, after the shared ordering lock.
-  await tx`select pg_advisory_xact_lock_shared(hashtextextended(${orderingKey(binding.organizationId)}, 0))`;
+  // Business authority reads do not wait for a revoker's row or advisory locks.
+  // Registration repeats the reads after acquiring its matching scope locks.
+  const employeeId = await readEmployeeAssignment(tx, binding);
+  if (lockedEmployeeId !== undefined && lockedEmployeeId !== employeeId)
+    return denied();
+
+  const [frozen] =
+    await tx`select 1 from allrice_d_entry_a2_revocation_freezes f
+    where f.organization_id=${binding.organizationId}
+    and (
+      (f.scope_kind='instance' and f.workspace_id=${binding.workspaceId}
+        and f.subject_id=${binding.employeeInstanceId})
+      or (f.scope_kind='assignment' and f.workspace_id=${binding.workspaceId}
+        and f.subject_id=${employeeId})
+      or (f.scope_kind='member' and f.subject_id=${binding.personId}
+        and (f.workspace_id is null or f.workspace_id=${binding.workspaceId}))
+    )
+    and (f.retry_until > clock_timestamp() or exists (
+      select 1 from allrice_d_entry_a2_write_operations w
+      where w.organization_id=f.organization_id
+        and w.finished_at is null and w.registration_seq <= f.cutoff
+        and (
+          (f.scope_kind='instance' and w.workspace_id=f.workspace_id
+            and w.employee_instance_id=f.subject_id)
+          or (f.scope_kind='assignment' and w.workspace_id=f.workspace_id
+            and w.employee_id=f.subject_id)
+          or (f.scope_kind='member' and w.person_id=f.subject_id
+            and (f.workspace_id is null or w.workspace_id=f.workspace_id))
+        )
+    ))
+    limit 1`;
+  if (frozen) return denied();
+
   const origin = await readDEntryEmployeeSessionOrigin(binding, tx);
   if (
     !origin ||
@@ -51,32 +125,7 @@ async function currentWriteTarget(
   );
   if (employee?.workspaceId !== binding.workspaceId) return denied();
 
-  const [target] = await tx<{ employee_id: string }[]>`
-    select a.employee_id from allrice_chat_sessions s
-    join allrice_employee_instances i on i.id=s.employee_instance_id
-      and i.organization_id=s.organization_id and i.workspace_id=s.workspace_id
-      and i.owner_id=s.owner_id and i.archived_at is null
-    join allrice_employee_assignments a on a.id=i.assignment_id
-      and a.organization_id=i.organization_id and a.workspace_id=i.workspace_id
-      and a.user_id=i.owner_id and a.active
-    where s.id=${binding.threadId} and s.organization_id=${binding.organizationId}
-      and s.workspace_id=${binding.workspaceId} and s.owner_id=${binding.personId}
-      and s.employee_instance_id=${binding.employeeInstanceId}
-      and s.archived_at is null and s.visibility='private' and s.execution_generation='4.0'`;
-  if (!target) return denied();
-
-  const [frozen] = await tx`select 1 from allrice_d_entry_a2_revocation_freezes
-    where organization_id=${binding.organizationId}
-    and (
-      (scope_kind='instance' and workspace_id=${binding.workspaceId}
-        and subject_id=${binding.employeeInstanceId})
-      or (scope_kind='assignment' and workspace_id=${binding.workspaceId}
-        and subject_id=${target.employee_id})
-      or (scope_kind='member' and subject_id=${binding.personId}
-        and (workspace_id is null or workspace_id=${binding.workspaceId}))
-    )`;
-  if (frozen) return denied();
-  return target.employee_id;
+  return employeeId;
 }
 
 export async function assertDEntryA2WriteOpen(
@@ -128,7 +177,11 @@ export async function recordDEntryA2Write(
     host.vmId !== binding.vmId
   )
     return denied();
-  const employeeId = await currentWriteTarget(tx, binding);
+  const observedEmployeeId = await readEmployeeAssignment(tx, binding);
+  const keys = writeScopes(binding, observedEmployeeId).map(orderingKey).sort();
+  for (const key of keys)
+    await tx`select pg_advisory_xact_lock_shared(hashtextextended(${key}, 0))`;
+  const employeeId = await currentWriteTarget(tx, binding, observedEmployeeId);
   const [accepted] = await tx`insert into allrice_d_entry_a2_write_operations
       (operation_id,organization_id,workspace_id,person_id,employee_instance_id,employee_id,
         vm_id,instance_id,lease_epoch,generation,job_id,native_session_id)
@@ -182,7 +235,7 @@ function subject(scope: DEntryA2RevocationScope) {
   }
 }
 
-async function hasOpenWrites(
+async function openWriteCutoff(
   tx: TransactionSql,
   scope: DEntryA2RevocationScope,
 ) {
@@ -193,16 +246,17 @@ async function hasOpenWrites(
         ? tx`workspace_id=${scope.workspaceId} and employee_id=${scope.employeeId}`
         : tx`person_id=${scope.personId}
             and (${scope.workspaceId}::uuid is null or workspace_id=${scope.workspaceId})`;
-  const [open] = await tx`select 1 from allrice_d_entry_a2_write_operations
-    where organization_id=${scope.organizationId} and finished_at is null and ${matches} limit 1`;
-  return Boolean(open);
+  const [open] = await tx<{ cutoff: string | null }[]>`
+    select max(registration_seq) as cutoff from allrice_d_entry_a2_write_operations
+    where organization_id=${scope.organizationId} and finished_at is null and ${matches}`;
+  return open?.cutoff ?? null;
 }
 
 async function orderRevocation(
   tx: TransactionSql,
   scope: DEntryA2RevocationScope,
 ) {
-  await tx`select pg_advisory_xact_lock(hashtextextended(${orderingKey(scope.organizationId)}, 0))`;
+  await tx`select pg_advisory_xact_lock(hashtextextended(${orderingKey(scope)}, 0))`;
 }
 
 async function releaseFreeze(
@@ -215,6 +269,7 @@ async function releaseFreeze(
       and subject_id=${subject(scope)}`;
 }
 
+const drainWaitMs = 2_500;
 const mutationScopes = new WeakMap<TransactionSql, DEntryA2RevocationScope[]>();
 
 class PendingA2WriteDrain extends Error {
@@ -232,11 +287,14 @@ export async function requireDEntryA2RevocationDrain(
   const scopes = mutationScopes.get(tx);
   if (!scopes) throw new Error('A2 write drain transaction required');
   await orderRevocation(tx, scope);
-  if (await hasOpenWrites(tx, scope)) {
+  const cutoff = await openWriteCutoff(tx, scope);
+  if (cutoff !== null) {
     await tx`insert into allrice_d_entry_a2_revocation_freezes
-      (organization_id,scope_kind,workspace_id,subject_id)
-      values (${scope.organizationId},${scope.kind},${scope.workspaceId},${subject(scope)})
-      on conflict do nothing`;
+      (organization_id,scope_kind,workspace_id,subject_id,cutoff,retry_until)
+      values (${scope.organizationId},${scope.kind},${scope.workspaceId},${subject(scope)},
+        ${cutoff},clock_timestamp()+${drainWaitMs}::double precision*interval '1 millisecond')
+      on conflict (organization_id,scope_kind,workspace_id,subject_id) do update set
+        cutoff=excluded.cutoff,retry_until=excluded.retry_until`;
     throw new PendingA2WriteDrain(scope);
   }
   scopes.push(scope);
@@ -256,7 +314,7 @@ export async function withDEntryA2RevocationDrain<T>(
   run: TransactionRunner,
   mutate: (tx: TransactionSql) => Promise<T>,
 ): Promise<T> {
-  const deadline = performance.now() + 2_500;
+  const deadline = performance.now() + drainWaitMs;
   const committedFreezes = new Map<string, DEntryA2RevocationScope>();
   for (;;) {
     let outcome: DrainAttempt<T>;
@@ -287,7 +345,7 @@ export async function withDEntryA2RevocationDrain<T>(
           try {
             await run(async (tx) => {
               await orderRevocation(tx, scope);
-              if (!(await hasOpenWrites(tx, scope)))
+              if ((await openWriteCutoff(tx, scope)) === null)
                 await releaseFreeze(tx, scope);
               return { value: undefined };
             });
@@ -300,19 +358,13 @@ export async function withDEntryA2RevocationDrain<T>(
     }
     if (outcome.type === 'committed') return outcome.value;
     const { scope } = outcome;
-    const address = [
-      scope.organizationId,
-      scope.kind,
-      scope.workspaceId,
-      subject(scope),
-    ];
-    committedFreezes.set(JSON.stringify(address), scope);
+    committedFreezes.set(scopeAddress(scope), scope);
     do {
       if (performance.now() >= deadline) throw new EmployeeAccessBusyError();
       await delay(50);
     } while (
-      (await run(async (tx) => ({ value: await hasOpenWrites(tx, scope) })))
-        .value
+      (await run(async (tx) => ({ value: await openWriteCutoff(tx, scope) })))
+        .value !== null
     );
   }
 }

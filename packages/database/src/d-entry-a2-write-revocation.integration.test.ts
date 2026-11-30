@@ -227,7 +227,7 @@ suite('A2 durable write admission and revocation on PostgreSQL', () => {
     expect(await hasUnfinishedDEntryA2Writes(host, db)).toBe(false);
   }, 30_000);
 
-  it('retains the organization member freeze after busy or stale authorization and clears it in a fresh authorized transaction', async () => {
+  it('keeps an expired abandoned freeze until exact completion without blocking newer registrations afterward', async () => {
     const { db, f, host, employeeSession } = await setup();
     const a = await employeeSession('A2 member revocation');
     const operationId = randomUUID();
@@ -247,7 +247,17 @@ suite('A2 durable write admission and revocation on PostgreSQL', () => {
         },
       );
     await expect(revoke(() => {})).rejects.toThrow('employee_access_busy');
+    await vi.waitFor(
+      async () => {
+        expect(
+          await db`select retry_until <= clock_timestamp() as expired
+          from allrice_d_entry_a2_revocation_freezes where organization_id=${f.org}`,
+        ).toEqual([{ expired: true }]);
+      },
+      { timeout: 3_500 },
+    );
     await expect(a.open()).rejects.toMatchObject(denied);
+    await expect(a.start(randomUUID())).rejects.toMatchObject(denied);
     expect(await hasUnfinishedDEntryA2Writes(host, db)).toBe(true);
 
     await a.finish(operationId);
@@ -259,12 +269,120 @@ suite('A2 durable write admission and revocation on PostgreSQL', () => {
     expect(
       await db`select workspace_id from allrice_d_entry_a2_revocation_freezes where organization_id=${f.org}`,
     ).toEqual([{ workspace_id: null }]);
-    await expect(a.open()).rejects.toMatchObject(denied);
+    await expect(a.open()).resolves.toBeUndefined();
+    const laterOperationId = randomUUID();
+    await expect(a.start(laterOperationId)).resolves.toBeUndefined();
+    await expect(a.open()).resolves.toBeUndefined();
+    expect(await hasUnfinishedDEntryA2Writes(host, db)).toBe(true);
+    await a.finish(laterOperationId);
+
     await revoke(() => {});
     expect(
       await db`select workspace_id from allrice_d_entry_a2_revocation_freezes where organization_id=${f.org}`,
     ).toEqual([]);
     await expect(a.open()).rejects.toMatchObject(denied);
+  }, 30_000);
+
+  it('keeps an unrelated person writable while the final membership transaction holds its locks', async () => {
+    const { db, f, host, jobId, store, employeeSession } = await setup();
+    const unaffected = await employeeSession('A2 unaffected member');
+    const member = randomUUID();
+    const membership = randomUUID();
+    await db`insert into allrice_users (id,email,display_name,password_hash)
+      values (${member},${member + '@example.test'},'A2 revoked member','not-login')`;
+    await db`insert into allrice_memberships (id,organization_id,workspace_id,user_id,role)
+      values (${membership},${f.org},${f.workspace},${member},'member')`;
+
+    let holding!: () => void;
+    const finalAcquired = new Promise<void>((resolve) => (holding = resolve));
+    let release!: () => void;
+    const allowCommit = new Promise<void>((resolve) => (release = resolve));
+    const revocation = withDEntryA2RevocationDrain(
+      (run) => db.begin(run),
+      async (tx) => {
+        await tx`select id from allrice_memberships where id=${membership} for update`;
+        await requireDEntryA2RevocationDrain(tx, {
+          kind: 'member',
+          organizationId: f.org,
+          workspaceId: f.workspace,
+          personId: member,
+        });
+        await tx`update allrice_memberships set active=false where id=${membership}`;
+        holding();
+        await allowCommit;
+      },
+    );
+    try {
+      await Promise.race([finalAcquired, revocation]);
+      await expect(
+        db.begin(async (tx) => {
+          await tx`set local statement_timeout='500ms'`;
+          await assertDEntryA2WriteOpen(tx, unaffected.binding);
+        }),
+      ).resolves.toBeUndefined();
+      const operation = randomUUID();
+      await expect(
+        store.withWriter(host, async ({ tx }) => {
+          await tx`set local statement_timeout='500ms'`;
+          await recordDEntryA2Write(
+            tx,
+            host,
+            jobId,
+            unaffected.binding,
+            operation,
+          );
+        }),
+      ).resolves.toBeUndefined();
+      await unaffected.finish(operation);
+    } finally {
+      release();
+      await revocation;
+    }
+  }, 30_000);
+
+  it('orders matched new registrations after the final prechecked membership change', async () => {
+    const { db, f, host, jobId, store, employeeSession } = await setup();
+    const employee = await employeeSession('A2 targeted member');
+    let holding!: () => void;
+    const finalAcquired = new Promise<void>((resolve) => (holding = resolve));
+    let release!: () => void;
+    const allowCommit = new Promise<void>((resolve) => (release = resolve));
+    const revocation = withDEntryA2RevocationDrain(
+      (run) => db.begin(run),
+      async (tx) => {
+        await tx`select id from allrice_memberships where id=${f.membership} for update`;
+        await requireDEntryA2RevocationDrain(tx, {
+          kind: 'member',
+          organizationId: f.org,
+          workspaceId: f.workspace,
+          personId: f.user,
+        });
+        holding();
+        await allowCommit;
+        await tx`update allrice_memberships set active=false where id=${f.membership}`;
+      },
+    );
+    const operationId = randomUUID();
+    try {
+      await Promise.race([finalAcquired, revocation]);
+      await expect(
+        store.withWriter(host, async ({ tx }) => {
+          await tx`set local lock_timeout='250ms'`;
+          await recordDEntryA2Write(
+            tx,
+            host,
+            jobId,
+            employee.binding,
+            operationId,
+          );
+        }),
+      ).rejects.toMatchObject({ code: '55P03' });
+      expect(await hasUnfinishedDEntryA2Writes(host, db)).toBe(false);
+    } finally {
+      release();
+      await revocation;
+    }
+    await expect(employee.start(operationId)).rejects.toMatchObject(denied);
   }, 30_000);
 
   it('releases an assignment freeze after a joined write and a confirmed competing revision', async () => {
@@ -332,13 +450,7 @@ suite('A2 durable write admission and revocation on PostgreSQL', () => {
     expect(await hasUnfinishedDEntryA2Writes(host, db)).toBe(true);
     const nextHost = (await store.reserve(host)).record.key;
     expect(nextHost.generation).not.toBe(host.generation);
-    const nextJob = 'a2-fixture-' + nextHost.generation;
-    await store.registerJob(nextHost, nextJob);
-    await store.publishReady(nextHost);
-    const nextOperationId = randomUUID();
-    await store.withWriter(nextHost, ({ tx }) =>
-      recordDEntryA2Write(tx, nextHost, nextJob, a.binding, nextOperationId),
-    );
+    expect((await store.read(host.personId))?.jobId).toBeNull();
     const proveStop = () =>
       store.confirmStopped({
         kind: 'vm-stopped',
@@ -353,9 +465,15 @@ suite('A2 durable write admission and revocation on PostgreSQL', () => {
       where person_id=${host.personId}`;
     await proveStop();
     expect(await hasUnfinishedDEntryA2Writes(host, db)).toBe(true);
-    await db`insert into person_vm_audit
-      (vm_id,person_id,organization_id,request_id,action,result,lease_epoch)
-      values (${host.vmId},${host.personId},${f.org},${randomUUID()},'stop','succeeded',${host.leaseEpoch})`;
+    const audit = (action: string, result: 'started' | 'succeeded') => db`
+      insert into person_vm_audit
+        (vm_id,person_id,organization_id,request_id,action,result,lease_epoch)
+      values (${host.vmId},${host.personId},${f.org},${randomUUID()},${action},${result},${host.leaseEpoch})`;
+    await audit('stop.upgrade-dispatch', 'succeeded');
+    await audit('stop.upgrade', 'started');
+    await proveStop();
+    expect(await hasUnfinishedDEntryA2Writes(host, db)).toBe(true);
+    await audit('stop.upgrade', 'succeeded');
     await expect(
       store.confirmStopped({
         kind: 'vm-stopped',
@@ -381,21 +499,9 @@ suite('A2 durable write admission and revocation on PostgreSQL', () => {
     expect(await hasUnfinishedDEntryA2Writes(host, db)).toBe(false);
     await a.finish(operationId);
     const settled = await db`select job_id,completion_kind,stop_receipt
-      from allrice_d_entry_a2_write_operations where operation_id in (${operationId},${nextOperationId})`;
-    expect(settled).toHaveLength(2);
-    expect(settled).toEqual(
-      expect.arrayContaining([
-        {
-          job_id: jobId,
-          completion_kind: 'vm-stopped',
-          stop_receipt: receiptId,
-        },
-        {
-          job_id: nextJob,
-          completion_kind: 'vm-stopped',
-          stop_receipt: receiptId,
-        },
-      ]),
-    );
+      from allrice_d_entry_a2_write_operations where operation_id=${operationId}`;
+    expect(settled).toEqual([
+      { job_id: jobId, completion_kind: 'vm-stopped', stop_receipt: receiptId },
+    ]);
   }, 30_000);
 });

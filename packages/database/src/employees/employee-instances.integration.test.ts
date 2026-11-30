@@ -1567,7 +1567,7 @@ suite('MET179 employee instances (isolated PostgreSQL; no model)', () => {
       createEmployeeInstance(f.admin.context, f.input('Wrong company')),
     ).rejects.toMatchObject({ code: 'authorization_denied' });
   });
-  it.each(['archive', 'withdraw', 'demote'] as const)(
+  it.each(['archive', 'withdraw', 'demote', 'deactivate'] as const)(
     'freezes writable A2 admission and preserves permissions until the original process joins before %s',
     async (operation) => {
       const f = await setup();
@@ -1689,22 +1689,24 @@ suite('MET179 employee instances (isolated PostgreSQL; no model)', () => {
         expectedRevision: i.revision,
         operation: 'archive',
       };
+      const changeMembership = (active: boolean, role: 'member' | 'viewer') =>
+        updateAdminTenantMember(
+          f.admin.context,
+          f.a.organizationId,
+          member.id,
+          {
+            workspaceId: member.workspaceId,
+            expectedVersion: member.version,
+            active,
+            role,
+          },
+        );
       const mutate = {
         archive: () =>
           changeEmployeeInstanceLifecycle(f.a.context, i.id, archive),
         withdraw: () => f.change('withdraw'),
-        demote: () =>
-          updateAdminTenantMember(
-            f.admin.context,
-            f.a.organizationId,
-            member.id,
-            {
-              workspaceId: member.workspaceId,
-              expectedVersion: member.version,
-              active: true,
-              role: 'viewer',
-            },
-          ),
+        demote: () => changeMembership(true, 'viewer'),
+        deactivate: () => changeMembership(false, 'member'),
       }[operation];
       async function permissionRemains() {
         const [row] = await db<{ allowed: boolean }[]>`select case ${operation}
