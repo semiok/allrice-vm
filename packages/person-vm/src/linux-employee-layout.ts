@@ -4,6 +4,7 @@ import {
   chmodSync,
   closeSync,
   constants,
+  fstatSync,
   chownSync,
   lstatSync,
   mkdirSync,
@@ -12,6 +13,7 @@ import {
   readdirSync,
   realpathSync,
 } from 'node:fs';
+import { lstat, open, readdir, type FileHandle } from 'node:fs/promises';
 import { posix as path } from 'node:path';
 import process from 'node:process';
 
@@ -37,6 +39,10 @@ type Mount = Readonly<{
   root: string;
   device: string;
   ro: boolean;
+  format: string;
+  source: string;
+  superRo: boolean;
+  noexec: boolean;
 }>;
 
 export function linuxEmployeeMounts(): readonly Mount[] {
@@ -44,8 +50,18 @@ export function linuxEmployeeMounts(): readonly Mount[] {
     .trim()
     .split('\n')
     .map((line) => {
-      const [, , device, root, target, options] = line.split(' ');
-      if (!device || !root || !target || !options || !line.includes(' - '))
+      const [local, backing] = line.split(' - ');
+      const [, , device, root, target, options] = local!.split(' ');
+      const [format, source, superOptions] = backing?.split(' ') ?? [];
+      if (
+        !device ||
+        !root ||
+        !target ||
+        !options ||
+        !format ||
+        !source ||
+        !superOptions
+      )
         denyLinuxEmployee('mount table');
       const decode = (value: string) =>
         value.replace(/\\([0-7]{3})/g, (_, octal: string) =>
@@ -56,12 +72,16 @@ export function linuxEmployeeMounts(): readonly Mount[] {
         root: decode(root),
         device,
         ro: options.split(',').includes('ro'),
+        noexec: options.split(',').includes('noexec'),
+        format,
+        source,
+        superRo: superOptions.split(',').includes('ro'),
       };
     });
 }
 
 export function noLinuxEmployeeMountsBelow(
-  mounts: readonly Mount[],
+  mounts: readonly Pick<Mount, 'target'>[],
   root: string,
 ) {
   if (mounts.some(({ target }) => inside(root, target)))
@@ -138,38 +158,64 @@ function checkEmployeeUid(layout: LinuxEmployeeLayout) {
  * inode links stay in this employee's view. During that lifetime the only
  * workspace writers are this UID in the namespace and trusted byte-copy
  * importers. Privileged writers must never introduce links or mount sources. */
-export function verifyLinuxEmployeeWorkspace(cwd: string, uid: number) {
+export async function pinLinuxEmployeeWorkspace(
+  cwd: string,
+  uid: number,
+  signal: AbortSignal,
+) {
+  signal.throwIfAborted();
   const links = new Map<bigint, { seen: bigint; links: bigint }>();
   const flags =
     constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
-  function visit(dir: string, device: bigint) {
-    const fd = openSync(dir, flags);
-    try {
-      const anchor = '/proc/self/fd/' + fd;
-      for (const child of readdirSync(anchor)) {
-        const entry = anchor + '/' + child;
-        const stat = lstatSync(entry, { bigint: true });
-        if (stat.dev !== device || stat.uid !== BigInt(uid))
+  const root = await open(cwd, flags);
+  try {
+    const stat = await root.stat({ bigint: true });
+    if (
+      stat.uid !== BigInt(uid) ||
+      stat.gid !== BigInt(uid) ||
+      stat.mode & 0o7077n
+    )
+      denyLinuxEmployee('pinned workspace ownership');
+    async function visit(directory: FileHandle) {
+      const anchor = '/proc/self/fd/' + directory.fd;
+      const prefix = Buffer.from(anchor + '/');
+      for (const child of await readdir(anchor, { encoding: 'buffer' })) {
+        signal.throwIfAborted();
+        const entry = Buffer.concat([prefix, child]);
+        const item = await lstat(entry, { bigint: true });
+        if (item.dev !== stat.dev || item.uid !== BigInt(uid))
           denyLinuxEmployee('foreign workspace inode');
-        if (stat.isDirectory()) visit(entry, device);
-        else if (stat.isFile() && stat.nlink > 1n) {
-          const previous = links.get(stat.ino);
-          if (previous && previous.links !== stat.nlink)
+        if (item.isDirectory()) {
+          const childDirectory = await open(entry, flags);
+          try {
+            await visit(childDirectory);
+          } finally {
+            await childDirectory.close();
+          }
+        } else if (
+          (item.isFile() || item.isSymbolicLink()) &&
+          item.nlink > 1n
+        ) {
+          const previous = links.get(item.ino);
+          if (previous && previous.links !== item.nlink)
             denyLinuxEmployee('workspace link identity changed');
-          links.set(stat.ino, {
+          links.set(item.ino, {
             seen: (previous?.seen ?? 0n) + 1n,
-            links: stat.nlink,
+            links: item.nlink,
           });
-        } else if (!stat.isFile() && !stat.isSymbolicLink())
+        } else if (!item.isFile() && !item.isSymbolicLink())
           denyLinuxEmployee('unsupported workspace inode');
       }
-    } finally {
-      closeSync(fd);
     }
+    await visit(root);
+    signal.throwIfAborted();
+    if ([...links.values()].some(({ seen, links }) => seen !== links))
+      denyLinuxEmployee('workspace hard link crosses its root');
+    return { root, identity: stat.dev + ':' + stat.ino };
+  } catch (error) {
+    await root.close();
+    throw error;
   }
-  visit(cwd, lstatSync(cwd, { bigint: true }).dev);
-  if ([...links.values()].some(({ seen, links }) => seen !== links))
-    denyLinuxEmployee('workspace hard link crosses its root');
 }
 
 /** Provision only under the person VM's exact work volume and root-owned
@@ -178,6 +224,7 @@ export function verifyLinuxEmployeeWorkspace(cwd: string, uid: number) {
 export function provisionLinuxEmployeeLayout(layout: LinuxEmployeeLayout) {
   const cwd = employeeGuestDirectory(layout.employeeId);
   const { mounts, work } = requireGuest();
+  linuxEmployeeRuntimeMounts(mounts);
   const {
     employees,
     shared,
@@ -218,7 +265,7 @@ export function provisionLinuxEmployeeLayout(layout: LinuxEmployeeLayout) {
     createDirectory(privateRoot, 0, 0o700);
     execFileSync('/usr/bin/mount', ['--bind', privateBacking, privateRoot], {
       cwd: '/',
-      env: {},
+      env: { NODE_ENV: 'production' },
       stdio: ['ignore', 'pipe', 'pipe'],
       timeout: 5_000,
     });
@@ -274,6 +321,8 @@ export function linuxEmployeeRuntimeMounts(mounts: readonly Mount[]) {
     )
       denyLinuxEmployee('runtime alias ' + systemPath);
     noLinuxEmployeeMountsBelow(mounts, actual);
+    if (mounts.some(({ target }) => target !== '/' && inside(target, actual)))
+      denyLinuxEmployee('runtime is outside the Guest image at ' + actual);
     for (let parent = actual; parent !== '/'; parent = path.dirname(parent))
       requireDirectory(parent, 0, 0o7022);
     if (actual !== systemPath) args.push('--symlink', actual, systemPath);
@@ -309,7 +358,8 @@ export function checkLinuxEmployeeSources(
   requireDirectory(LINUX_EMPLOYEE_GUEST.run, 0, 0o7077);
   requireDirectory(LINUX_EMPLOYEE_GUEST.private, 0, 0o7077);
   checkEmployeeUid(layout);
-  const workspace = requireDirectory(cwd, layout.uid, 0o7077);
+  requireDirectory(cwd, layout.uid, 0o7077);
+  const workspace = lstatSync(cwd, { bigint: true });
   noLinuxEmployeeMountsBelow(mounts, LINUX_EMPLOYEE_GUEST.employees);
 
   if (
@@ -324,27 +374,45 @@ export function checkLinuxEmployeeSources(
     sealed.length !== 1 ||
     sealed[0]!.target !== root ||
     sealed[0]!.root !== '/' ||
-    !sealed[0]!.ro
+    !sealed[0]!.ro ||
+    !sealed[0]!.superRo ||
+    sealed[0]!.noexec ||
+    sealed[0]!.format !== 'ext4' ||
+    !/^\/dev\/vd[a-z]+$/.test(sealed[0]!.source)
   )
     denyLinuxEmployee('unsealed bubblewrap mount');
-  const bwrap = root + '/sandbox-bin/bwrap';
-  const stat = lstatSync(bwrap);
-  if (
-    !stat.isFile() ||
-    stat.uid !== 0 ||
-    stat.nlink !== 1 ||
-    (stat.mode & 0o7777) !== 0o555 ||
-    stat.size <= 0 ||
-    stat.size > 128 * 1024 ||
-    realpathSync(bwrap) !== bwrap ||
-    createHash('sha256').update(readFileSync(bwrap)).digest('hex') !==
-      seal.bwrapSha256
-  )
-    denyLinuxEmployee('bubblewrap digest or identity');
   return {
     cwd,
     identity: workspace.dev + ':' + workspace.ino,
-    bwrap,
+    artifact: root,
     runtime: linuxEmployeeRuntimeMounts(mounts),
   };
+}
+
+export function openLinuxEmployeeBwrap(root: string, sha256: string) {
+  const bwrap = root + '/sandbox-bin/bwrap';
+  if (realpathSync(bwrap) !== bwrap)
+    denyLinuxEmployee('bubblewrap canonical path');
+  const fd = openSync(
+    bwrap,
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+  );
+  try {
+    const stat = fstatSync(fd);
+    if (
+      !stat.isFile() ||
+      stat.uid !== 0 ||
+      stat.nlink !== 1 ||
+      stat.dev !== lstatSync(root).dev ||
+      (stat.mode & 0o7777) !== 0o555 ||
+      stat.size <= 0 ||
+      stat.size > 128 * 1024 ||
+      createHash('sha256').update(readFileSync(fd)).digest('hex') !== sha256
+    )
+      denyLinuxEmployee('bubblewrap digest or identity');
+    return fd;
+  } catch (error) {
+    closeSync(fd);
+    throw error;
+  }
 }

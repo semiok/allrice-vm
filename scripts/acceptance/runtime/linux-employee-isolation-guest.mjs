@@ -4,9 +4,13 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import {
+  closeSync,
   lchownSync,
   linkSync,
+  openSync,
   readFileSync,
+  readdirSync,
+  renameSync,
   symlinkSync,
   unlinkSync,
   writeFileSync,
@@ -107,16 +111,17 @@ function owner(layout, revocation, publication, grant = new AbortController()) {
 
 async function run(owner, label, request, stdin = '') {
   const execution = await owner.start(request, signal());
-  let stdout = '',
-    stderr = '';
-  execution.stdout.on('data', (chunk) => {
-    stdout += chunk;
-  });
-  execution.stderr.on('data', (chunk) => {
-    stderr += chunk;
-  });
+  async function collect(stream) {
+    const chunks = [];
+    for await (const chunk of stream) chunks.push(chunk);
+    return Buffer.concat(chunks).toString();
+  }
   execution.stdin.end(stdin);
-  const exit = await execution.done;
+  const [exit, stdout, stderr] = await Promise.all([
+    execution.done,
+    collect(execution.stdout),
+    collect(execution.stderr),
+  ]);
   report.observations.push({ label, ...exit, stdout, stderr });
   return { ...exit, stdout };
 }
@@ -188,6 +193,36 @@ try {
     unlinkSync(ownForeignLink);
     unlinkSync(aExternal);
   }
+  const invalidUtf8 = Buffer.concat([
+    Buffer.from(home(a) + '/'),
+    Buffer.from([255]),
+  ]);
+  const replacement = home(a) + '/\ufffd';
+  writeFileSync(replacement, 'own UTF-8 file');
+  lchownSync(replacement, a.uid, a.uid);
+  writeFileSync(aExternal, 'INACCESSIBLE');
+  lchownSync(aExternal, a.uid, a.uid);
+  linkSync(aExternal, invalidUtf8);
+  const unsafeFilename = owner(a, revokeA, 'AUTHORIZED-B');
+  try {
+    await expectDenied(
+      'raw-filename-hardlink',
+      () =>
+        unsafeFilename.start(
+          {
+            entry: 'shell',
+            command: 'true',
+          },
+          signal(),
+        ),
+      /hard link crosses its root/,
+    );
+  } finally {
+    await unsafeFilename.close();
+    unlinkSync(invalidUtf8);
+    unlinkSync(aExternal);
+  }
+
   const publicationA = new AbortController();
   left = owner(a, revokeA, 'AUTHORIZED-B', publicationA);
   right = owner(b, revokeB, 'AUTHORIZED-A');
@@ -463,18 +498,124 @@ try {
     execFileSync('/usr/bin/umount', [aliasDir]);
   }
 
+  const original = '/work/test-a-original';
+  renameSync(home(a), original);
+  execFileSync('/usr/bin/install', [
+    '-d',
+    '-m',
+    '700',
+    '-o',
+    String(a.uid),
+    '-g',
+    String(a.uid),
+    home(a),
+  ]);
+  try {
+    await expectDenied(
+      'changed-workspace-root',
+      () =>
+        left.start(
+          {
+            entry: 'native-file',
+            ...pathFromOwn('own.txt'),
+          },
+          signal(),
+        ),
+      /workspace root changed/,
+    );
+  } finally {
+    execFileSync('/usr/bin/rmdir', [home(a)]);
+    renameSync(original, home(a));
+  }
+
+  const terminal = await left.start({ entry: 'pty' }, signal());
+  assert.equal(typeof terminal.resize, 'function');
+  await terminal.resize(41, 113);
+  terminal.stdin.end('stty size\nexit\n');
+  let terminalOutput = '';
+  for await (const chunk of terminal.stdout) terminalOutput += chunk;
+  assert.equal((await terminal.done).code, 0);
+  assert.match(terminalOutput, /\r?\n41 113\r?\n/);
+  report.observations.push({
+    label: 'confined-pty-resize',
+    rows: 41,
+    columns: 113,
+  });
+
+  const localSocket = await run(left, 'persistent-workspace-ipc-denied', {
+    entry: 'shell',
+    command:
+      'node -e ' +
+      JSON.stringify(
+        "require('node:net').createServer().listen('scope.sock').on('error', e => { console.error(e.code); process.exitCode = e.code === 'EPERM' ? 23 : 24; })",
+      ),
+  });
+  assert.equal(localSocket.code, 23);
+  assert.throws(() => readFileSync(home(a) + '/scope.sock'), {
+    code: 'ENOENT',
+  });
+
   const ongoing = await left.start(
     {
       entry: 'shell',
-      command: 'printf ready; sleep 60; printf invalid > after-revocation',
+      command:
+        'printf private > /tmp/live-only; printf ready; sleep 60; printf invalid > after-revocation',
     },
     signal(),
   );
-  await new Promise((resolve) => ongoing.stdout.once('data', resolve));
-  publicationA.abort();
-  const exit = await ongoing.done;
-  assert.notEqual(exit.code, 0);
-  report.observations.push({ label: 'inflight-revocation-joined', ...exit });
+  const output = ongoing.stdout[Symbol.asyncIterator]();
+  assert.equal((await output.next()).value.toString(), 'ready');
+  const namespacePids = readdirSync('/proc').filter((entry) => {
+    if (!/^\d+$/.test(entry)) return false;
+    try {
+      const status = readFileSync('/proc/' + entry + '/status', 'utf8');
+      return (
+        new RegExp('^Uid:\\s+' + a.uid + '\\s', 'm').test(status) &&
+        /^NSpid:\s+\d+\s+1$/m.test(status)
+      );
+    } catch (error) {
+      if (error.code === 'ENOENT' || error.code === 'ESRCH') return false;
+      throw error;
+    }
+  });
+  assert.equal(namespacePids.length, 1);
+  const pinnedPid = openSync('/proc/' + namespacePids[0], 'r');
+  try {
+    assert.equal(
+      (
+        await run(right, 'concurrent-temp-isolation', {
+          entry: 'shell',
+          command: 'test ! -e /tmp/live-only',
+        })
+      ).code,
+      0,
+    );
+    publicationA.abort();
+    const exit = await ongoing.done;
+    assert.notEqual(exit.code, 0);
+    assert.equal(exit.revoked, true);
+    await assert.rejects(() => output.next(), { name: 'AbortError' });
+    let namespaceExited;
+    try {
+      namespaceExited = /^State:\s+[ZX]\s/m.test(
+        readFileSync('/proc/self/fd/' + pinnedPid + '/status', 'utf8'),
+      );
+    } catch (error) {
+      if (error.code !== 'ENOENT' && error.code !== 'ESRCH') throw error;
+      namespaceExited = true;
+    }
+    assert.equal(namespaceExited, true);
+    report.observations.push({
+      label: 'inflight-revocation-joined',
+      namespaceExited,
+      ...exit,
+    });
+    assert.throws(() => readFileSync(home(a) + '/after-revocation'), {
+      code: 'ENOENT',
+    });
+  } finally {
+    closeSync(pinnedPid);
+  }
   await expectDenied(
     'revoked-grant',
     () =>

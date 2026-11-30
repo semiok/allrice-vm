@@ -1,23 +1,28 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import {
   closeSync,
   constants,
+  fstatSync,
   mkdtempSync,
   openSync,
   readFileSync,
   rmSync,
+  statfsSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
+import process from 'node:process';
 import type { Duplex, Readable, Writable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
+import { linuxEmployeeSeccomp } from './linux-employee-seccomp.ts';
 import type { PersonVmBinding } from './contract.ts';
 import {
   checkLinuxEmployeeSources,
   denyLinuxEmployee,
   LINUX_EMPLOYEE_GUEST,
+  openLinuxEmployeeBwrap,
   type LinuxEmployeeLayout,
-  verifyLinuxEmployeeWorkspace,
+  pinLinuxEmployeeWorkspace,
 } from './linux-employee-layout.ts';
 
 type View = 'shared' | 'capabilities';
@@ -132,10 +137,23 @@ function checkedRequest(request: LinuxEmployeeRequest) {
     )
   )
     denyLinuxEmployee('unsupported execution request');
-  if ('path' in operation) childPath(operation.path);
-  if ('view' in operation) viewRoot(operation.view, '');
-  if ('command' in operation) boundedArg(operation.command);
-  if ('text' in operation) boundedArg(operation.text);
+  switch (operation.entry) {
+    case 'shell':
+      boundedArg(operation.command);
+      break;
+    case 'pty':
+      break;
+    case 'mcp':
+      childPath(operation.path);
+      break;
+    case 'native-search':
+      viewRoot(operation.view, '');
+      boundedArg(operation.text);
+      break;
+    default:
+      viewRoot(operation.view, '');
+      childPath(operation.path);
+  }
   if ('readOnly' in operation && typeof operation.readOnly !== 'boolean')
     denyLinuxEmployee('invalid write policy');
   return operation;
@@ -237,9 +255,24 @@ try {
 // Exact one-byte start permit. Without it the sandbox exits on EOF, including
 // a crash between spawn and the outer owner recording the namespace witness.
 const launchInView = String.raw`
-const { readSync } = require('node:fs');
+const { closeSync, readFileSync, readlinkSync, readSync, statSync } = require('node:fs');
 const { spawnSync } = require('node:child_process');
-const [uid, ...argv] = process.argv.slice(1);
+const [uid, identity, ...argv] = process.argv.slice(1);
+for (const fd of [4, 5]) {
+  try {
+    const source = readlinkSync('/proc/self/fd/' + fd);
+    if (source.endsWith('/sandbox-bin/bwrap') ||
+        source.startsWith('/run/allrice/view-')) closeSync(fd);
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+}
+const cwd = process.cwd();
+const stat = statSync(cwd, { bigint: true });
+const mounted = readFileSync('/proc/self/mountinfo', 'utf8').trim().split('\n');
+if (stat.dev + ':' + stat.ino !== identity ||
+    mounted.some(line => line.split(' ')[4]?.startsWith(cwd + '/')))
+  process.exit(75);
 const permit = Buffer.alloc(1);
 if (process.getuid() !== Number(uid) || process.getgid() !== Number(uid) ||
     readSync(0, permit, 0, 1, null) !== 1 || permit[0] !== 1)
@@ -274,6 +307,7 @@ function withViewFiles<T>(
   const fds: number[] = [];
   const directory = mkdtempSync(LINUX_EMPLOYEE_GUEST.run + '/view-');
   try {
+    fds.push(openSnapshot(directory, 0, linuxEmployeeSeccomp(process.arch)));
     let total = 0;
     for (const { view, path, bytes } of snapshots) {
       if (view !== 'shared' && view !== 'capabilities')
@@ -295,15 +329,16 @@ function withViewFiles<T>(
         '--perms',
         '0444',
         '--ro-bind-data',
-        String(4 + fds.length),
+        String(5 + fds.length),
         target,
       );
       fds.push(openSnapshot(directory, fds.length, bytes));
     }
+    rmSync(directory, { recursive: true });
     return use(args, fds, paths);
   } finally {
     for (const fd of fds) closeSync(fd);
-    rmSync(directory, { recursive: true });
+    rmSync(directory, { recursive: true, force: true });
   }
 }
 
@@ -373,25 +408,45 @@ async function joinNamespace(fd: number) {
 
 export type LinuxEmployeeExecution = Readonly<{
   stdin: Writable;
-  stdout: Readable;
-  stderr: Readable;
+  stdout: AsyncIterable<Buffer>;
+  stderr: AsyncIterable<Buffer>;
   /** Completes only after the namespace is gone, or rejects on uncertain join. */
   done: Promise<
-    Readonly<{ code: number | null; signal: NodeJS.Signals | null }>
+    Readonly<{
+      code: number | null;
+      signal: NodeJS.Signals | null;
+      revoked: boolean;
+    }>
   >;
+  assertCurrent(): Promise<void>;
+  resize?(rows: number, columns: number): Promise<void>;
   cancelAndWait(): Promise<void>;
 }>;
 
-function connectExecution(child: ChildProcess, signal: AbortSignal) {
+function connectExecution(
+  child: ChildProcess,
+  signal: AbortSignal,
+  pty: boolean,
+  assertCurrent: () => Promise<void>,
+) {
   let namespace: number | undefined;
   let spawnError: Error | undefined;
   const [stdin, stdout, stderr, info] = child.stdio;
   if (!stdin || !stdout || !stderr || !info)
     return denyLinuxEmployee('missing isolated streams');
   const input = stdin as Writable;
+  let cancelExpired!: () => void;
+  const cancelDeadline = new Promise<never>((_, reject) => {
+    cancelExpired = () =>
+      reject(Error('LINUX_EMPLOYEE_CANCEL_JOIN_UNCONFIRMED'));
+  });
+  let stopTimer: NodeJS.Timeout | undefined;
   const stop = () => {
+    stopTimer ??= setTimeout(cancelExpired, joinMs).unref();
     child.kill('SIGKILL');
     input.destroy();
+    (stdout as Readable).destroy();
+    (stderr as Readable).destroy();
   };
   input.on('error', () => stop());
   const exited = new Promise<void>((resolve) => {
@@ -403,46 +458,126 @@ function connectExecution(child: ChildProcess, signal: AbortSignal) {
       child.once('error', (error) => {
         spawnError = error;
       });
-      child.once('close', (code, signal) => resolve({ code, signal }));
+      child.once('close', (code, signal) =>
+        resolve({ code, signal, revoked: false }),
+      );
     },
   );
   signal.addEventListener('abort', stop, { once: true });
   if (signal.aborted) stop();
   const ready = readNamespacePid(
     info as Duplex,
-    AbortSignal.any([signal, AbortSignal.timeout(bootMs)]),
+    AbortSignal.timeout(bootMs),
   ).then((pid) => {
     namespace = pinNamespace(pid, child.pid);
   });
-  const done = (async () => {
+  const joined = (async () => {
     try {
       await exited;
-      await ready.catch(() => undefined);
+      if (spawnError && child.pid === undefined) throw spawnError;
+      await ready.catch((cause: unknown) => {
+        throw new Error('LINUX_EMPLOYEE_NAMESPACE_JOIN_UNCONFIRMED', { cause });
+      });
       if (namespace !== undefined) await joinNamespace(namespace);
-      if (spawnError) throw spawnError;
       const deadline = new AbortController();
       try {
-        return await Promise.race([
+        const exit = await Promise.race([
           closed,
           delay(joinMs, undefined, { signal: deadline.signal }).then(() => {
             throw Error('LINUX_EMPLOYEE_STREAM_JOIN_UNCONFIRMED');
           }),
         ]);
+        return { ...exit, revoked: signal.aborted };
       } finally {
         deadline.abort();
       }
     } finally {
-      if (namespace !== undefined) closeSync(namespace);
-      if (child.exitCode === null && child.signalCode === null) stop();
+      if (namespace !== undefined) {
+        closeSync(namespace);
+        namespace = undefined;
+      }
+      if (stopTimer) clearTimeout(stopTimer);
       signal.removeEventListener('abort', stop);
     }
   })();
+  const done = Promise.race([joined, cancelDeadline]);
   void done.catch(() => undefined);
+  function output(stream: Readable): AsyncIterable<Buffer> {
+    return Object.freeze({
+      async *[Symbol.asyncIterator]() {
+        signal.throwIfAborted();
+        try {
+          for await (const chunk of stream) {
+            signal.throwIfAborted();
+            yield chunk as Buffer;
+          }
+        } catch (error) {
+          signal.throwIfAborted();
+          throw error;
+        }
+        signal.throwIfAborted();
+      },
+    });
+  }
+  async function resize(rows: number, columns: number) {
+    if (
+      ![rows, columns].every(
+        (size) => Number.isInteger(size) && size > 0 && size <= 65_535,
+      )
+    )
+      denyLinuxEmployee('invalid terminal dimensions');
+    await assertCurrent();
+    const active = AbortSignal.any([signal, AbortSignal.timeout(bootMs)]);
+    for (;;) {
+      active.throwIfAborted();
+      if (namespace === undefined)
+        denyLinuxEmployee('PTY namespace is unavailable');
+      const device = '/proc/self/fd/' + namespace + '/root/dev/pts/0';
+      let fd: number;
+      try {
+        fd = openSync(
+          device,
+          constants.O_RDONLY |
+            constants.O_NOFOLLOW |
+            constants.O_NONBLOCK |
+            constants.O_NOCTTY,
+        );
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        await delay(20, undefined, { signal: active });
+        continue;
+      }
+      try {
+        // script owns the first PTY of a fresh devpts instance. Check the
+        // held device before allowing the fixed ioctl command to touch it.
+        if (
+          !fstatSync(fd).isCharacterDevice() ||
+          statfsSync('/proc/self/fd/' + fd).type !== 0x1cd1
+        )
+          denyLinuxEmployee('untrusted PTY device');
+        execFileSync(
+          '/usr/bin/stty',
+          ['rows', String(rows), 'cols', String(columns)],
+          {
+            cwd: '/',
+            env: { NODE_ENV: 'production' },
+            timeout: 2_000,
+            stdio: [fd, 'ignore', 'pipe'],
+          },
+        );
+        return;
+      } finally {
+        closeSync(fd);
+      }
+    }
+  }
   const execution: LinuxEmployeeExecution = Object.freeze({
     stdin: input,
-    stdout: stdout as Readable,
-    stderr: stderr as Readable,
+    stdout: output(stdout as Readable),
+    stderr: output(stderr as Readable),
     done,
+    assertCurrent,
+    ...(pty ? { resize } : {}),
     async cancelAndWait() {
       stop();
       await done;
@@ -463,9 +598,23 @@ export function createLinuxEmployeeIsolation(
   const binding = Object.freeze({ ...authority.binding });
   const lifetime = new AbortController();
   const running = new Set<Promise<unknown>>();
-  let workspaceIdentity: string | undefined;
+  let workspace: ReturnType<typeof pinLinuxEmployeeWorkspace> | undefined;
   let uncertain: unknown;
   let close: Promise<void> | undefined;
+
+  function track(execution: LinuxEmployeeExecution) {
+    running.add(execution.done);
+    void execution.done.then(
+      () => {
+        running.delete(execution.done);
+      },
+      (error: unknown) => {
+        uncertain = error;
+        lifetime.abort(error);
+        running.delete(execution.done);
+      },
+    );
+  }
 
   async function start(request: LinuxEmployeeRequest, caller: AbortSignal) {
     const admission = AbortSignal.any([
@@ -502,16 +651,20 @@ export function createLinuxEmployeeIsolation(
     ]);
     await authority.assertCurrent(operation, signal);
     signal.throwIfAborted();
-    const { cwd, identity, bwrap, runtime } = checkLinuxEmployeeSources(
+    const sources = checkLinuxEmployeeSources(layout, sealed);
+    workspace ??= pinLinuxEmployeeWorkspace(
+      sources.cwd,
+      layout.uid,
+      AbortSignal.any([lifetime.signal, authority.revoked]),
+    );
+    const pinned = await workspace;
+    signal.throwIfAborted();
+    const { cwd, identity, artifact, runtime } = checkLinuxEmployeeSources(
       layout,
       sealed,
     );
-    if (workspaceIdentity === undefined) {
-      verifyLinuxEmployeeWorkspace(cwd, layout.uid);
-      workspaceIdentity = identity;
-    } else if (workspaceIdentity !== identity) {
+    if (pinned.identity !== identity)
       denyLinuxEmployee('workspace root changed during the lease');
-    }
     const { ready, execution } = withViewFiles(views, (mounts, fds, paths) => {
       const write =
         (operation.entry === 'shell' || operation.entry === 'pty') &&
@@ -566,35 +719,45 @@ export function createLinuxEmployeeIsolation(
         cwd,
         '--info-fd',
         '3',
+        '--seccomp',
+        '5',
         '--',
         LINUX_EMPLOYEE_GUEST.node,
         '-e',
         launchInView,
         '--',
         String(layout.uid),
+        identity,
         ...command(operation, cwd, paths),
       ];
-      return connectExecution(
-        spawn(bwrap, args, {
-          cwd: '/',
-          env: {},
-          uid: layout.uid,
-          gid: layout.uid,
-          stdio: ['pipe', 'pipe', 'pipe', 'pipe', ...fds],
-        }),
-        signal,
-      );
+      const executable = openLinuxEmployeeBwrap(artifact, sealed.bwrapSha256);
+      try {
+        const opened = connectExecution(
+          spawn(
+            '/usr/bin/setpriv',
+            ['--no-new-privs', '--', '/proc/self/fd/4', ...args],
+            {
+              cwd: '/',
+              env: { NODE_ENV: 'production' },
+              uid: layout.uid,
+              gid: layout.uid,
+              stdio: ['pipe', 'pipe', 'pipe', 'pipe', executable, ...fds],
+            },
+          ),
+          signal,
+          operation.entry === 'pty',
+          async () => {
+            signal.throwIfAborted();
+            await authority.assertCurrent(operation, signal);
+            signal.throwIfAborted();
+          },
+        );
+        track(opened.execution);
+        return opened;
+      } finally {
+        closeSync(executable);
+      }
     });
-    running.add(execution.done);
-    void execution.done.then(
-      () => {
-        running.delete(execution.done);
-      },
-      (error: unknown) => {
-        uncertain = error;
-        running.delete(execution.done);
-      },
-    );
     try {
       await ready;
       await authority.assertCurrent(operation, signal);
@@ -618,6 +781,8 @@ export function createLinuxEmployeeIsolation(
       lifetime.abort();
       return (close ??= (async () => {
         await Promise.allSettled(running);
+        const pinned = await workspace?.catch(() => undefined);
+        await pinned?.root.close();
         if (uncertain) throw uncertain;
       })());
     },

@@ -60,6 +60,9 @@ it('pins the employee directory and treats a nested mount as an alias', () => {
 });
 
 it.each([
+  { entry: 'shell' },
+  { entry: 'attachment', path: 'file' },
+  { entry: 'native-search', view: 'shared' },
   { entry: 'shell', command: 'test', executable: '/bin/sh' },
   { entry: 'shell', command: 'test', readOnly: 'false' },
   { entry: 'pty', environment: { DSH_HOME: '/private' } },
