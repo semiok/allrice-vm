@@ -31,6 +31,31 @@ export function startAccountDocument(
     assets,
   );
   const entry = start(mount, workbench, profileTransport);
+  let recovering = false;
+  async function recover(reason: 'sign-in' | 'denied' | 'failed') {
+    if (recovering) return;
+    recovering = true;
+    await entry.close();
+    const query = new URLSearchParams(location.search);
+    if (reason === 'sign-in') {
+      const next = '/chatflow/4.0?' + query.toString();
+      location.replace('/login?' + new URLSearchParams({ next }));
+    } else {
+      query.set('openError', reason);
+      location.replace('/chatflow/4.0?' + query.toString());
+    }
+  }
+  workbench.signal.addEventListener(
+    'abort',
+    () => {
+      const reason: unknown = workbench.signal.reason;
+      if (reason === 'sign-in' || reason === 'denied') void recover(reason);
+    },
+    { once: true },
+  );
+  void entry.started.then((result) => {
+    if (result.state === 'failed') void recover('failed');
+  });
   window.addEventListener('pagehide', () => void entry.close(), { once: true });
   window.addEventListener('pageshow', (event) => {
     if (event.persisted) location.reload();

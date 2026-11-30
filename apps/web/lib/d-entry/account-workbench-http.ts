@@ -233,8 +233,9 @@ export async function renderAccountWorkbenchDocument(request: Request) {
     );
   } catch (error) {
     const response = dEntryErrorResponse(error);
+    const query = new URL(request.url).searchParams;
     if (response.status === 401) {
-      const next = '/chatflow/4.0' + new URL(request.url).search;
+      const next = '/chatflow/4.0?' + query.toString();
       return reply(
         new Response(null, {
           status: 307,
@@ -242,6 +243,15 @@ export async function renderAccountWorkbenchDocument(request: Request) {
         }),
       );
     }
-    return reply(response);
+    query.set(
+      'openError',
+      [403, 404].includes(response.status) ? 'denied' : 'failed',
+    );
+    return reply(
+      new Response(null, {
+        status: 307,
+        headers: { location: '/chatflow/4.0?' + query.toString() },
+      }),
+    );
   }
 }

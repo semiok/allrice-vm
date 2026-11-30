@@ -56,9 +56,9 @@ export function createAccountWorkbenchBrowser(
   let scheduleRead = 0;
   let restoreVisibility: (() => void) | undefined;
 
-  function cancel() {
+  function cancel(reason?: 'sign-in' | 'denied') {
     if (signal.aborted) return;
-    owner.abort();
+    owner.abort(reason);
     publishScheduleDirectory(null);
     socket?.close();
   }
@@ -81,7 +81,8 @@ export function createAccountWorkbenchBrowser(
     });
     // A forbidden operation is distinct from a withdrawn account. The Host
     // sends the withdrawn account receipt on the account socket.
-    if (reply.status === 401 || reply.status === 410) cancel();
+    if (reply.status === 401) cancel('sign-in');
+    if (reply.status === 410) cancel('denied');
     active.throwIfAborted();
     return reply;
   }
@@ -102,7 +103,7 @@ export function createAccountWorkbenchBrowser(
     }
     try {
       const reply = await request('status', { workspaceId });
-      if (reply.status === 403 || reply.status === 404) return cancel();
+      if (reply.status === 403 || reply.status === 404) return cancel('denied');
       if (!reply.ok) return;
       const current = accountDirectorySchema.parse(await reply.json());
       signal.throwIfAborted();
@@ -283,20 +284,21 @@ export function createAccountWorkbenchBrowser(
             const frame = accountFrameSchema.parse(
               JSON.parse(event.data.slice(accountFramePrefix.length)),
             );
-            if (frame.type === 'revoked') cancel();
+            if (frame.type === 'revoked') cancel('denied');
             else {
               directory.publish(frame.directory);
               restoreVisibility?.();
             }
           } catch {
-            cancel();
+            cancel('denied');
           }
         });
         closed = new Promise<void>((resolve) => {
           connecting.addEventListener(
             'close',
             (event) => {
-              if (event.code === 4401 || event.code === 4403) cancel();
+              if (event.code === 4401) cancel('sign-in');
+              else if (event.code === 4403) cancel('denied');
               else if (socket === connecting) void revalidate();
               resolve();
             },

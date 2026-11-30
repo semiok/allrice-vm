@@ -27,6 +27,16 @@ export default async function EmployeeNativeEntryPage({
         : [value])
       query.append(key, item);
   }
+  const openError = query.get('openError');
+  if (openError === 'denied' || openError === 'failed') {
+    query.delete('openError');
+    const retryTo =
+      query.size === [...new Set(query.keys())].length &&
+      DEntrySelectionInputSchema.safeParse(Object.fromEntries(query)).success
+        ? '/chatflow/4.0/account?' + query.toString()
+        : '/chatflow/4.0';
+    return <EmployeeAccountUnavailable status={openError} retryTo={retryTo} />;
+  }
   const requestedWorkspace =
     query.size === 1 && query.has('workspaceId')
       ? UuidSchema.safeParse(query.get('workspaceId'))

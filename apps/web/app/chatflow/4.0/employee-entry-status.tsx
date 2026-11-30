@@ -149,10 +149,16 @@ export function EntryStatus({
 
 export function EmployeeAccountUnavailable({
   status,
+  retryTo,
 }: {
   status: 'failed' | 'selection-unavailable' | 'denied';
+  retryTo?: string;
 }) {
   return (
-    <EntryStatus status={status} settled retry={() => location.reload()} />
+    <EntryStatus
+      status={status}
+      settled
+      retry={() => (retryTo ? location.assign(retryTo) : location.reload())}
+    />
   );
 }

@@ -786,6 +786,7 @@ suite('A8 managed account transport with genuine rc.2', () => {
           viewport: { width: 1440, height: 900 },
           reducedMotion: 'reduce',
         });
+        page.setDefaultTimeout(7000);
         await page.goto(host.authUrl);
         const proceed = page.getByRole('button', { name: /^(Continue|继续)$/ });
         if (await proceed.isVisible()) await proceed.click();
@@ -845,10 +846,12 @@ suite('A8 managed account transport with genuine rc.2', () => {
           },
         });
         const relay = gateway;
-        listener.on(
-          'upgrade',
-          (request, socket, head) => void relay.upgrade(request, socket, head),
-        );
+        listener.on('upgrade', (request, socket, head) => {
+          exchanges.push(
+            'web upgrade · cookie ' + Boolean(request.headers.cookie),
+          );
+          void relay.upgrade(request, socket, head);
+        });
         await page.context().addCookies([
           {
             name: 'allrice_session',
@@ -932,6 +935,8 @@ suite('A8 managed account transport with genuine rc.2', () => {
           .filter((path) => path.startsWith('/assets/'));
         await page.route(origin + '/**', async (route) => {
           const url = new URL(route.request().url());
+          if (url.pathname === '/api/v1/d-entry/account-mux')
+            return route.continue();
           if (url.pathname === '/chatflow/4.0/account')
             return route.fulfill({
               contentType: 'text/html; charset=utf-8',
@@ -1050,7 +1055,9 @@ suite('A8 managed account transport with genuine rc.2', () => {
           Buffer.from('allrice-account-v1 {"type":"revoked"}'),
           false,
         );
-        await page.waitForFunction(() => document.documentElement.inert);
+        await page.waitForURL(
+          (url) => url.searchParams.get('openError') === 'denied',
+        );
         await editor(roots[1]!).waitFor({ state: 'hidden' });
         expect(errors).toEqual([]);
       } finally {
