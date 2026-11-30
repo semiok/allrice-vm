@@ -519,6 +519,72 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
         ),
       ).rejects.toThrow();
 
+      await f.db`update allrice_runs set execution_spec=execution_spec || ${f.db.json(
+        {
+          source: 'dsh-native-schedule',
+          personId: f.host.personId,
+          employeeRelease: scheduleCall.employeeRelease,
+          adapterId: scheduleCall.native.profile,
+          nativeRequestId: 'adopted-message',
+          scheduledMessageIds: ['adopted-message'],
+        },
+      )} where id=${scheduleCall.execution.runId}`;
+      const scheduledAttempt = {
+        ...run!.attempt,
+        sessionId: f.b.address.nativeSessionId,
+        turn: 1,
+        attemptId: 'native-schedule-assistant',
+        contributingRequestIds: ['adopted-message'],
+        scheduledMessageIds: ['adopted-message'],
+      };
+      await f.db`insert into allrice_run_events
+        (id,organization_id,workspace_id,run_id,sequence,event_type,payload)
+        values(${scheduleCall.execution.executionId},${f.host.organizationId},${f.b.address.workspaceId},
+          ${scheduleCall.execution.runId},0,'step.started',${f.db.json(scheduledAttempt)})`;
+      const scheduleOwner = {
+        ...journalOwner,
+        employeeInstanceId: f.b.employee.id,
+        employeeRelease: scheduleCall.employeeRelease,
+      };
+      const scheduleRun = (
+        await listDEntryNativeRunCandidates(
+          scheduleOwner,
+          undefined,
+          64,
+          scheduledAttempt,
+        )
+      ).candidates.find(
+        (record) => record.runId === scheduleCall.execution.runId,
+      );
+      expect(scheduleRun?.prompt.source).toBe('dsh-native-schedule');
+      await publishCapturedDEntryDelivery(
+        scheduleRun!,
+        {
+          ticket: randomUUID(),
+          sessionId: f.b.address.nativeSessionId,
+          turn: 1,
+          callId: 'scheduled-delivery',
+          callSequence: 2,
+          attemptId: scheduledAttempt.attemptId,
+          cursor: scheduledAttempt.cursor,
+          files: [
+            {
+              path: '/work/scheduled.txt',
+              base64: Buffer.from('owned scheduled result').toString('base64'),
+            },
+          ],
+        },
+        storage,
+        (tx) =>
+          assertDEntryNativeDeliveryRun(
+            tx,
+            scheduleRun!,
+            scheduleOwner,
+            signal,
+          ),
+        signal,
+      );
+
       const next = { ...f.host, instanceId: randomUUID(), leaseEpoch: 2 };
       await f.db`update person_virtual_machines set instance_id=${next.instanceId},lease_epoch=2 where vm_id=${next.vmId}`;
       await expect(
@@ -541,6 +607,43 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
       expect(recovered.call.execution.runId).toBe(callA.execution.runId);
       expect(recovered.root.rootNativeSessionId).toBe(
         f.a.address.nativeSessionId,
+      );
+      await f.db`update allrice_sessions set revoked_at=now() where id=${f.context!.sessionId}`;
+      const recoveredExecution = recovered.call.execution.executionId;
+      const resumedAttempt = {
+        ...run!.attempt,
+        vmInstanceId: next.instanceId,
+        leaseEpoch: next.leaseEpoch,
+        attemptId: 'resumed-attempt-for-delivery',
+        recoveredAccount: true,
+      };
+      await recovered.persist(signal, async (tx) => {
+        await tx`insert into allrice_run_events
+          (id,organization_id,workspace_id,run_id,sequence,event_type,payload)
+          values(${recoveredExecution},${f.host.organizationId},${f.a.address.workspaceId},
+            ${callA.execution.runId},1,'step.started',${tx.json(resumedAttempt)})`;
+      });
+      const recoveredOwner = {
+        ...journalOwner,
+        vmInstanceId: next.instanceId,
+        leaseEpoch: next.leaseEpoch,
+      };
+      const recoveredRun = (
+        await listDEntryNativeRunCandidates(recoveredOwner, undefined, 64, {
+          sessionId: resumedAttempt.sessionId,
+          turn: 1,
+          attemptId: resumedAttempt.attemptId,
+          cursor: resumedAttempt.cursor,
+        })
+      ).candidates.find((record) => record.executionId === recoveredExecution);
+      expect(recoveredRun?.attempt.recoveredAccount).toBe(true);
+      await f.db.begin((tx) =>
+        assertDEntryNativeDeliveryRun(
+          tx,
+          recoveredRun!,
+          recoveredOwner,
+          signal,
+        ),
       );
       await expect(recovered.assertCurrent(signal)).resolves.toBeUndefined();
       await expect(
@@ -700,6 +803,31 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
       ).resolves.toMatchObject({ object: { id: object } });
       await expect(
         f.business.deliveryVersion(b, delivery, signal),
+      ).resolves.toMatchObject({ object: { id: object } });
+      await expect(
+        f.business.deliveryVersion(b, randomUUID(), signal),
+      ).rejects.toThrow();
+      const receiver = f.call(f.b);
+      await f.issue(b, receiver);
+      const siblingReference = await f.business.bindModel(b, receiver, signal);
+      const deliveryPin = {
+        kind: 'deliverable' as const,
+        objectId: object,
+        checksum,
+      };
+      await expect(
+        siblingReference.withReferences(
+          [deliveryPin],
+          signal,
+          async ([file]) => file?.object.id,
+        ),
+      ).resolves.toBe(object);
+      await expect(
+        siblingReference.withReferences(
+          [{ ...deliveryPin, checksum: 'sha256:' + 'c'.repeat(64) }],
+          signal,
+          async ([file]) => file,
+        ),
       ).rejects.toThrow();
       await expect(
         f.business.enterpriseReference(b, revision, signal),

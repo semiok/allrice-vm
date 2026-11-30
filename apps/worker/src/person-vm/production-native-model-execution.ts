@@ -240,6 +240,7 @@ async function persistExecution(
     cursor: native.attemptCursor!,
     turn: native.attemptTurn ?? null,
     contributingRequestIds,
+    ...(business?.recovering && { recoveredAccount: true }),
     ...(native.scheduledMessageIds && {
       scheduledMessageIds: native.scheduledMessageIds,
     }),

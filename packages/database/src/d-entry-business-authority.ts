@@ -493,18 +493,33 @@ export async function readDEntryBusinessDelivery(
     principal,
     origin: { session },
   } = scope;
-  await assertWorkbenchSession(tx, principal, session.threadId, false, false);
+  const [original] = await tx<{ session_id: string }[]>`
+    select session_id from allrice_deliverable_versions
+    where id=${UuidSchema.parse(versionId)} and platform_test_run_id is null
+      and organization_id=${session.organizationId} and workspace_id=${session.workspaceId}
+      and owner_id=${session.personId}`;
+  if (!original) return deny();
+  // The receiver owns its trusted execution identity. An explicit reference
+  // can name an older or sibling thread under the same account content ACL.
+  await assertWorkbenchSession(
+    tx,
+    principal,
+    original.session_id,
+    false,
+    'share',
+  );
   const [eligible] = await tx`select dv.id
     from allrice_deliverable_versions dv
     join allrice_storage_objects o on o.id=dv.object_id and o.immutable
+      and o.organization_id=dv.organization_id and o.workspace_id=dv.workspace_id and o.owner_id=dv.owner_id
     left join allrice_workbench_artifacts a on a.version_id=dv.id
       and a.organization_id=dv.organization_id and a.workspace_id=dv.workspace_id and a.owner_id=dv.owner_id
-    where dv.id=${UuidSchema.parse(versionId)} and dv.session_id=${session.threadId}
+    where dv.id=${versionId} and dv.session_id=${original.session_id}
       and dv.organization_id=${session.organizationId} and dv.workspace_id=${session.workspaceId}
-      and dv.owner_id=${session.personId}
+      and dv.owner_id=${session.personId} and dv.platform_test_run_id is null
       and ${businessDeliverablePredicate(tx)} for share of dv,o`;
   if (!eligible) return deny();
-  return readArtifact(tx, principal, session.threadId, versionId, true);
+  return readArtifact(tx, principal, original.session_id, versionId, true);
 }
 
 export type DEntryBusinessReference = {
@@ -525,7 +540,7 @@ export async function readDEntryBusinessFileMention(
       select id from allrice_deliverable_versions
       where object_id=${target.objectId} and organization_id=${session.organizationId}
         and workspace_id=${session.workspaceId} and owner_id=${session.personId}
-        and session_id=${session.threadId} for share`;
+        and platform_test_run_id is null order by version desc,id limit 1`;
     if (!version) return deny();
     const {
       object,

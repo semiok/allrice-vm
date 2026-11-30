@@ -70,6 +70,7 @@ const attempt = z
       .max(64)
       .optional(),
     directRequestIds: z.array(z.string().min(1)).optional(),
+    recoveredAccount: z.literal(true).optional(),
   })
   .strict();
 
@@ -320,7 +321,10 @@ function isDeliveryAttempt(
   accountAttributed = false,
 ) {
   return (
-    run.source !== 'dsh-native-schedule' &&
+    (run.source !== 'dsh-native-schedule' ||
+      (accountAttributed &&
+        JSON.stringify(run.scheduledMessageIds) ===
+          JSON.stringify(execution.scheduledMessageIds))) &&
     execution.kind === 'assistant' &&
     execution.turn !== null &&
     execution.turn > 0 &&
@@ -602,7 +606,7 @@ export async function listDEntryNativeRunCandidates(
       and e.payload->>'source'='dsh-native-attempt'
       ${
         delivery
-          ? sql`and r.execution_spec->>'source'<>'dsh-native-schedule'
+          ? sql`and (r.execution_spec->>'source'<>'dsh-native-schedule' or b.run_id is not null)
             and e.payload @> ${sql.json({
               kind: 'assistant',
               sessionId: delivery.sessionId,
@@ -625,7 +629,9 @@ export async function listDEntryNativeRunCandidates(
       !source.success ||
       !step.success ||
       source.data.personId !== row.owner_id ||
-      !matchesRunScope(source.data, step.data, row.account_attributed) ||
+      !(delivery
+        ? isDeliveryAttempt(source.data, step.data, row.account_attributed)
+        : matchesRunScope(source.data, step.data, row.account_attributed)) ||
       !belongsToRetainedDisk(step.data, owner)
     )
       return [];
@@ -720,9 +726,8 @@ export function isDEntryNativeRunJournalCurrent(
   );
 }
 
-/** Live present reads and publishes under the original login, current release
- * policy and exact running VM. The retained-disk ledger may account a terminal
- * event after that login expires. */
+/** Live present uses the original login or an authorized schedule occurrence.
+ * Both require the current roster, release policy and exact running VM. */
 export async function assertDEntryNativeDeliveryRun(
   tx: TransactionSql,
   candidate: DEntryNativeRunCandidate,
@@ -746,18 +751,33 @@ export async function assertDEntryNativeDeliveryRun(
     throw new DataAccessError('not_found');
 
   signal.throwIfAborted();
-  const principal = await readContentPrincipal(
-    {
-      actor: { type: 'user', id: ownerId },
-      organizationId,
-      workspaceId,
-      sessionId: prompt.loginSessionId,
-    },
-    tx,
-    true,
-  );
+  const system =
+    prompt.source === 'dsh-native-schedule' || attempt.recoveredAccount;
+  const authorized = system
+    ? candidate.accountAttributed &&
+      !!(
+        await tx`select 1 from allrice_d_entry_business_run_origins b
+      where b.run_id=${runId}
+        and (${prompt.source !== 'dsh-native-schedule'} or (
+          b.origin#>>'{source,kind}'='schedule'
+          and b.origin#>>'{source,messageId}'=${prompt.nativeRequestId}
+        ))
+      for share`
+      )[0]
+    : !!(
+        await readContentPrincipal(
+          {
+            actor: { type: 'user', id: ownerId },
+            organizationId,
+            workspaceId,
+            sessionId: prompt.loginSessionId,
+          },
+          tx,
+          true,
+        )
+      )?.writable;
   if (
-    !principal?.writable ||
+    !authorized ||
     !hasDEntryPersonRelease(await readDEntryReleasePolicy(tx, true), {
       organizationId,
       personId: ownerId,
