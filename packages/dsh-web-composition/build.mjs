@@ -28,6 +28,7 @@ export * as references from './src/employee-panel-references.tsx';
 export * as childPane from './src/child-pane.cjs';
 export * as brand from './src/employee-brand.tsx';
 export * as product from './src/employee-product-owner.ts';
+export * as account from './src/employee-account-workbench.ts';
 export * as embed from './src/employee-embed-layout.tsx';`,
     resolveDir: new URL('.', import.meta.url).pathname,
     sourcefile: 'allrice-employee-contributions.ts',
@@ -71,7 +72,7 @@ const artifact = `window.__ModuleLoader__.load({
   factory: (require) => {
     const exports = {};
 ${source}
-    const { sidebar, settings, panels, topbar, references, childPane, brand, product, embed } = (() => {
+    const { sidebar, settings, panels, topbar, references, childPane, brand, product, account, embed } = (() => {
       const module = { exports: {} };
       const exports = module.exports;
 ${js}
@@ -90,7 +91,8 @@ ${js}
       if (!embed.applyEmbedLayout(ctx)) sidebar.apply(ctx);
       brand.apply(ctx);
       references.apply(ctx);
-      const workbench = product.installEmployeeProductOwner(ctx);
+      const workbench = account.installEmployeeAccountWorkbench(ctx) ||
+        product.installEmployeeProductOwner(ctx);
       settings.apply(ctx, {
         workbench,
         notifications: false,
@@ -106,6 +108,7 @@ ${js}
     exports.EmployeeSidebarView = sidebar.EmployeeSidebarView;
     exports.SidebarSettingsTrigger = sidebar.SidebarSettingsTrigger;
     exports.bindEmployeeSidebar = sidebar.bindEmployeeSidebar;
+    exports.bindEmployeeAccountWorkbench = account.bindEmployeeAccountWorkbench;
     exports.bindEmployeeSettings = settings.bindEmployeeSettings;
     exports.bindEmployeePanels = panels.bindEmployeePanels;
     exports.bindEmployeePluginCarrier = product.bindEmployeePluginCarrier;

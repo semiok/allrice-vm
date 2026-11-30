@@ -1,0 +1,102 @@
+import { access, mkdir, rename, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { dirname, join } from 'node:path';
+import { argv } from 'node:process';
+import { setTimeout } from 'node:timers/promises';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const require = createRequire(argv[1]);
+const { LlmAdapter, isAgentLoopRequest } = await import(
+  pathToFileURL(require.resolve('@deepseek-ai/dsh-llm')).href
+);
+
+const fixture = dirname(fileURLToPath(import.meta.url));
+export const inject = ['llm', 'sessionController', 'workspaceRegistry'];
+
+async function publish(file, value) {
+  const path = join(fixture, file);
+  await writeFile(path + '.tmp', JSON.stringify(value));
+  await rename(path + '.tmp', path);
+}
+
+export function apply(ctx) {
+  const employeeBySession = new Map();
+  const requests = [];
+
+  class FixtureModel extends LlmAdapter {
+    async listModels(provider) {
+      return [{ provider, id: 'workbench-model', name: 'Workbench fixture' }];
+    }
+
+    async *stream(request) {
+      const { sessionId, signal } = request;
+      const employee = employeeBySession.get(sessionId);
+      if (!isAgentLoopRequest(request) || !employee)
+        throw Error('Unexpected model address in workbench fixture');
+      requests.push(employee);
+      await publish('model-requests.json', requests);
+      const first = 'A6-' + employee + '-start';
+      yield { type: 'block-start', index: 0, blockType: 'text' };
+      yield { type: 'text-delta', index: 0, text: first };
+      for (;;) {
+        try {
+          await access(join(fixture, 'release-' + employee));
+          break;
+        } catch (error) {
+          if (error.code !== 'ENOENT') throw error;
+        }
+        await setTimeout(25, undefined, { signal });
+      }
+      const last = ' A6-' + employee + '-complete';
+      yield { type: 'text-delta', index: 0, text: last };
+      yield {
+        type: 'block-end',
+        index: 0,
+        block: { type: 'text', text: first + last },
+      };
+      yield { type: 'usage', usage: { inputTokens: 3, outputTokens: 4 } };
+      yield { type: 'finish', reason: { kind: 'stop' } };
+    }
+  }
+
+  ctx.effect(() =>
+    ctx.llm.registerAdapter(['account-workbench-fixture'], new FixtureModel()),
+  );
+  ctx.effect(() => {
+    void (async () => {
+      const roots = [];
+      for (const employee of ['a', 'b']) {
+        const cwd = join(fixture, 'employee-' + employee);
+        await mkdir(cwd);
+        const workspace = await ctx.workspaceRegistry.create(
+          cwd,
+          '员工 ' + employee,
+        );
+        const receipt = await ctx.sessionController.create({
+          workspaceId: workspace.id,
+          agentPreset: 'standard',
+        });
+        employeeBySession.set(receipt.sessionId, employee);
+        const reference = await ctx.sessionController.create({
+          workspaceId: workspace.id,
+          agentPreset: 'standard',
+        });
+        const referenceTitle = 'A6 reference ' + employee.toUpperCase();
+        await ctx.sessionController.rename({
+          sessionId: reference.sessionId,
+          title: referenceTitle,
+        });
+        roots.push({
+          employee,
+          nativeWorkspaceId: workspace.id,
+          nativeSessionId: receipt.sessionId,
+          referenceNativeSessionId: reference.sessionId,
+          referenceTitle,
+        });
+      }
+      await publish('account-workbench.json', { roots });
+    })().catch((error) =>
+      publish('account-workbench.json', { error: String(error) }),
+    );
+  });
+}
