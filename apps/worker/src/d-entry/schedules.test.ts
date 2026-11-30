@@ -274,9 +274,27 @@ it('reads a cold target without occupying a slot, retries, and hot-starts only o
       f.signal,
     );
   f.prepareOwner.mockRejectedValueOnce(new PersonVmError('RUNTIME_NOT_READY'));
-  await expect(remove()).rejects.toMatchObject({
-    code: 'schedule/unavailable',
-    message: 'ENTRY_ACTION_UNAVAILABLE',
+  const history = await f.invoke(
+    'schedule/history',
+    {
+      request: { id: foreign.id, sessionId: foreign.sessionId, limit: 10 },
+    },
+    f.signal,
+  );
+  expect(history.result).toMatchObject({
+    ok: false,
+    error: { code: 'schedule/unavailable' },
+  });
+  expect(f.prepareOwner).not.toHaveBeenCalled();
+
+  const unavailable = await remove();
+  await unavailable.authorize(f.signal);
+  expect(unavailable.result).toMatchObject({
+    ok: false,
+    error: {
+      code: 'schedule/unavailable',
+      message: 'ENTRY_ACTION_UNAVAILABLE',
+    },
   });
   expect(f.runTarget).not.toHaveBeenCalled();
 

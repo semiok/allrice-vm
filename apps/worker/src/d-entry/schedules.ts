@@ -12,7 +12,6 @@ import {
 import { PersonVmError } from '@allrice/person-vm';
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-schedule/remote';
 import type { ConnectionRpcResult } from '@deepseek-ai/dsh-client-connection';
-import { RemoteError } from '@deepseek-ai/dsh-typert-protocol';
 import { z } from 'zod';
 import {
   DEntryNativeUnavailable,
@@ -383,22 +382,31 @@ export function createDEntryScheduleReader(
       native.expected = { ...expected, id: id.value };
     }
     const selection = await identifyTarget(employee, signal);
-    const target = await (async () => {
-      const current = await getTarget(selection, signal, true);
-      await current.authorize(signal);
-      return current;
-    })().catch((error: unknown) => {
+    let target;
+    try {
+      target = await getTarget(
+        selection,
+        signal,
+        endpoint !== 'schedule/history',
+      );
+      await target.authorize(signal);
+    } catch (error) {
       signal.throwIfAborted();
+      if (!unavailable(error)) throw error;
       // The native mutation has not been called. A joined unavailable owner
       // gets a definitive retryable reply; unknown cleanup or writes do not.
-      if (unavailable(error))
-        throw new RemoteError(
-          'schedule/unavailable',
-          'ENTRY_ACTION_UNAVAILABLE',
-          {},
-        );
-      throw error;
-    });
+      return {
+        result: {
+          ok: false,
+          error: {
+            code: 'schedule/unavailable',
+            message: 'ENTRY_ACTION_UNAVAILABLE',
+            details: {},
+          },
+        },
+        authorize: source.assertCurrent,
+      };
+    }
     const result = await target.run(
       endpoint,
       { request: native },
