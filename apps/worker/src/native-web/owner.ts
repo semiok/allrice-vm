@@ -360,6 +360,7 @@ export async function openNativeWebOwner(input: {
   const principals = createDEntryPrincipalControl(root, {
     carrier: carrier.signal,
     cleanupTimeoutMs: input.cleanupTimeoutMs,
+    terminalDispatched: () => activityRevision++,
   });
   const operations = new Set<Promise<unknown>>();
   function own<T>(operation: Promise<T>): Promise<T> {
@@ -1382,6 +1383,7 @@ export async function openNativeWebOwner(input: {
         return readCurrent(current, assertCurrent, (active) =>
           readNativeProfileActivity(
             {
+              holdsTerminal: principals.holdsTerminal,
               sessions: async (signal) => {
                 const method = TYPERT_REMOTE.methods['session/list'];
                 const args = method

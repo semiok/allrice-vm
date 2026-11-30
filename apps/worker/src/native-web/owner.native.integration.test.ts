@@ -212,10 +212,10 @@ it.skipIf(!cli)(
   },
 );
 
-it.skipIf(!cli)(
-  'kills the real rc.2 PTY on login-owner withdrawal and keeps the DSH Host available',
+it.skipIf(!cli).each(['terminal close', 'login withdrawal'] as const)(
+  'counts a real rc.2 PTY after its page closes until the native join: %s',
   { tags: [tag], timeout: 30000 },
-  async () => {
+  async (termination) => {
     const f = await setup();
     const signal = AbortSignal.timeout(15000);
     const create = await f.owner.createRootFor(f.context, {}, signal);
@@ -249,32 +249,57 @@ it.skipIf(!cli)(
         signal,
       ),
     ).resolves.toMatchObject({ value: { id, state: 'running' } });
-    const readerId = randomUUID();
-    const reader = f.owner.acquirePrincipal(
-      { ...issue, scopeId: readerId },
-      signal,
-      f.context,
-    );
-    const page = await reader.run(signal);
-    const list = () =>
-      page.invokePage(
-        {
-          kind: 'page',
-          scopeId: readerId,
-          endpoint: 'terminal/list',
-          args: { sessionId: agentId },
-        },
+    async function list() {
+      const readerId = randomUUID();
+      const reader = f.owner.acquirePrincipal(
+        { ...issue, scopeId: readerId },
         signal,
+        f.context,
       );
+      try {
+        const page = await reader.run(signal);
+        return await page.invokePage(
+          {
+            kind: 'page',
+            scopeId: readerId,
+            endpoint: 'terminal/list',
+            args: { sessionId: agentId },
+          },
+          signal,
+        );
+      } finally {
+        await reader.close();
+      }
+    }
+    const readActivity = () =>
+      f.owner.readNativeActivity(async () => {}, signal);
     try {
       expect((await list()).value).toMatchObject([{ id, state: 'running' }]);
-      login.abort();
-      await keeper.close();
+      // Listing joins its page scope. The login-owned shell survived it.
+      await expect(readActivity()).resolves.toEqual({
+        work: new Set(['job']),
+        complete: false,
+      });
+      if (termination === 'terminal close')
+        await held.invokePage(
+          {
+            kind: 'page',
+            scopeId: issue.scopeId,
+            endpoint: 'terminal/close',
+            args: { agentId, id },
+          },
+          signal,
+        );
+      else {
+        login.abort();
+        await keeper.close();
+      }
       expect((await list()).value).toEqual([]);
+      expect((await readActivity()).work.has('job')).toBe(false);
       expect(f.owner.controlReady()).toBe(true);
     } finally {
       login.abort();
-      await Promise.all([keeper.close(), reader.close()]);
+      await keeper.close();
     }
   },
 );

@@ -50,6 +50,24 @@ type FollowDelivery = {
   check?: ReturnType<typeof deferred<void>>;
 };
 const unknown = (cause?: unknown) => Error('PRINCIPAL_JOIN_UNKNOWN', { cause });
+const maxTrackedTerminalHolds = 128;
+
+function nativeTerminalKey(call: DEntryPageNativeCall) {
+  const { agentId, request } = call.args;
+  const id =
+    call.endpoint === 'terminal/create'
+      ? request && typeof request === 'object' && 'id' in request
+        ? request.id
+        : undefined
+      : call.args.id;
+  if (
+    typeof agentId === 'string' &&
+    agentId.length <= 128 &&
+    typeof id === 'string' &&
+    id.length <= 128
+  )
+    return JSON.stringify([agentId, id]);
+}
 
 function boundedSkillResult(
   read: PrincipalSkillRead,
@@ -312,7 +330,11 @@ class Relay<T extends ScopeFrame | StreamFrame> {
  * callback is accepted. The shared owner supplies a separate cleanup carrier. */
 export function createDEntryPrincipalControl(
   root: Context,
-  input: { carrier: AbortSignal; cleanupTimeoutMs: number },
+  input: {
+    carrier: AbortSignal;
+    cleanupTimeoutMs: number;
+    terminalDispatched?(): void;
+  },
 ) {
   if (
     !Number.isSafeInteger(input.cleanupTimeoutMs) ||
@@ -324,6 +346,7 @@ export function createDEntryPrincipalControl(
       local(): Promise<void>;
       fence(reason?: unknown): void;
       hasUnconfirmedTerminalExit(): boolean;
+      holdsTerminal(): boolean;
     }
   >();
   const shutdown = new AbortController();
@@ -370,10 +393,19 @@ export function createDEntryPrincipalControl(
       let detachRun = () => {};
       let published = false;
       let terminalDispatched = false;
+      const terminalHolds = new Map<string, number>();
+      let terminalRevision = 0;
+      let unknownTerminal = false;
       const opened = deferred<Extract<ScopeFrame, { type: 'opened' }>>();
       const activity = {
         hasUnconfirmedTerminalExit() {
           return terminalDispatched && !relay?.acknowledgedClose;
+        },
+        holdsTerminal() {
+          return (
+            (terminalHolds.size > 0 || unknownTerminal) &&
+            !relay?.acknowledgedClose
+          );
         },
         fence(reason?: unknown) {
           revoked.abort(reason);
@@ -615,12 +647,30 @@ export function createDEntryPrincipalControl(
                 try {
                   // A lost create reply can still leave a native PTY. The
                   // owning scope's closed frame means the Guest joined it.
-                  if (
+                  const terminalCall =
+                    'kind' in call &&
                     issue.access === 'page' &&
                     issue.terminalOwner &&
-                    call.endpoint === 'terminal/create'
-                  )
+                    (call.endpoint === 'terminal/create' ||
+                      call.endpoint === 'terminal/close');
+                  const key = terminalCall
+                    ? nativeTerminalKey(call)
+                    : undefined;
+                  const closing =
+                    key && call.endpoint === 'terminal/close'
+                      ? terminalHolds.get(key)
+                      : undefined;
+                  if (terminalCall && call.endpoint === 'terminal/create') {
                     terminalDispatched = true;
+                    if (
+                      key &&
+                      (terminalHolds.has(key) ||
+                        terminalHolds.size < maxTrackedTerminalHolds)
+                    )
+                      terminalHolds.set(key, ++terminalRevision);
+                    else unknownTerminal = true;
+                    input.terminalDispatched?.();
+                  }
                   const result = await TYPERT_REMOTE.methods[
                     'allricePrincipal/invokeScoped'
                   ].invoke(
@@ -650,6 +700,14 @@ export function createDEntryPrincipalControl(
                     .parse(result.value);
                   if (value.endpoint !== call.endpoint)
                     throw Error('PRINCIPAL_REMOTE_RESULT_INVALID');
+                  // The native close joins the process range. Never clear a
+                  // later create's reservation using an older close reply.
+                  if (
+                    key &&
+                    closing !== undefined &&
+                    terminalHolds.get(key) === closing
+                  )
+                    terminalHolds.delete(key);
                   if (protectedCall?.endpoint === 'subagents/prompt') {
                     if (!('kind' in value) || !observation?.assertInserted)
                       throw Error('PRINCIPAL_REMOTE_RESULT_INVALID');
@@ -946,6 +1004,9 @@ export function createDEntryPrincipalControl(
       return [...activities].some((activity) =>
         activity.hasUnconfirmedTerminalExit(),
       );
+    },
+    holdsTerminal() {
+      return [...activities].some((activity) => activity.holdsTerminal());
     },
     async retireAfterJobExit() {
       await control.drainLocal();
