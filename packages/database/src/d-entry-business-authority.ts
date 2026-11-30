@@ -44,6 +44,17 @@ export type DEntryBusinessRequest = Readonly<{
   source: DEntryBusinessSource;
 }>;
 
+export type DEntryScheduledAdmission = Readonly<{
+  kind: 'schedule-admission';
+  occurrenceId: string;
+}>;
+
+export type DEntryBusinessAccessRequest = Omit<
+  DEntryBusinessRequest,
+  'source'
+> &
+  Readonly<{ source: DEntryBusinessSource | DEntryScheduledAdmission }>;
+
 export type DEntryEmployeeBusinessOrigin = Readonly<{
   subject: Extract<DEntryExecutionSubject, { kind: 'employee' }>;
   session: DEntryEmployeeSessionBinding;
@@ -110,18 +121,22 @@ async function readRunOrigin(
   return row.origin;
 }
 
+export type DEntryBusinessTransaction = <T>(
+  use: (tx: TransactionSql) => Promise<T>,
+) => Promise<T>;
+
 /** Caller is the authenticated account Host. The bounded SQL callback must
  * use this transaction for its PG reads/writes. Native observation happens
  * before the lock, then the caller's live Host/lifetime fences dispatch. */
 export async function withDEntryBusinessAuthority<T>(
-  request: DEntryBusinessRequest,
+  request: DEntryBusinessAccessRequest,
   signal: AbortSignal,
   use: (
     scope: DEntryBusinessScope,
     tx: TransactionSql,
     signal: AbortSignal,
   ) => Promise<T>,
-  sql = getDatabase(),
+  withTransaction?: DEntryBusinessTransaction,
 ): Promise<T> {
   const { address, host, source } = request;
   if (
@@ -131,132 +146,144 @@ export async function withDEntryBusinessAuthority<T>(
   )
     return deny();
   signal.throwIfAborted();
-  return (
-    await sql.begin(async (tx) => {
-      const active = AbortSignal.any([signal, AbortSignal.timeout(3_000)]);
-      await tx`set local lock_timeout = '500ms'`;
-      await tx`set local statement_timeout = '1500ms'`;
-      const selected = await readDEntryEmployeeSessionOrigin(address, tx);
-      if (!selected) return deny();
-      const { binding: session } = selected;
-      const root = await readDEntryEmployeeSessionRoot(tx, session);
-      if (
-        !root ||
-        root.binding.employeeInstanceId !== session.employeeInstanceId ||
-        root.binding.workspaceId !== session.workspaceId ||
-        root.binding.nativeWorkspaceId !== session.nativeWorkspaceId ||
-        root.binding.preset.agentPreset !== session.preset.agentPreset
-      )
-        return deny();
+  const transaction: DEntryBusinessTransaction =
+    withTransaction ??
+    (async (run) => {
+      const receipt = await getDatabase().begin(async (tx) => ({
+        value: await run(tx),
+      }));
+      return receipt.value;
+    });
+  return transaction(async (tx) => {
+    const active = AbortSignal.any([signal, AbortSignal.timeout(3_000)]);
+    await tx`set local lock_timeout = '500ms'`;
+    await tx`set local statement_timeout = '1500ms'`;
+    const selected = await readDEntryEmployeeSessionOrigin(address, tx);
+    if (!selected) return deny();
+    const { binding: session } = selected;
+    const root = await readDEntryEmployeeSessionRoot(tx, session);
+    if (
+      !root ||
+      root.binding.employeeInstanceId !== session.employeeInstanceId ||
+      root.binding.workspaceId !== session.workspaceId ||
+      root.binding.nativeWorkspaceId !== session.nativeWorkspaceId ||
+      root.binding.preset.agentPreset !== session.preset.agentPreset
+    )
+      return deny();
 
-      if (source.kind === 'human') {
-        const { context } = source;
-        if (
-          !context.sessionId ||
-          context.actor.type !== 'user' ||
-          context.actor.id !== session.personId ||
-          context.organizationId !== session.organizationId ||
-          (context.workspaceId !== null &&
-            context.workspaceId !== session.workspaceId) ||
-          session.parentNativeSessionId !== null
-        )
-          return deny();
-      } else if (
-        source.kind === 'schedule' &&
-        (session.parentNativeSessionId !== null ||
-          !source.scheduleId ||
-          !source.messageId)
-      )
-        return deny();
-      const principal: ContentIdentity = {
-        actor: { type: 'user', id: session.personId },
-        organizationId: session.organizationId,
-        workspaceId: session.workspaceId,
-        ...(source.kind === 'human' && { sessionId: source.context.sessionId }),
-      };
-      if (!(await readContentPrincipal(principal, tx, true))?.writable)
-        return deny();
-      const employee = await getEmployeeInstance(
-        principal,
-        session.employeeInstanceId,
-        tx,
-      );
+    if (source.kind === 'human') {
+      const { context } = source;
       if (
-        !(await readPersonVmWakeRoster(
-          tx,
-          host,
-          [
-            {
-              workspaceId: session.workspaceId,
-              employeeInstanceId: session.employeeInstanceId,
-              employeeRevision: employee.revision,
-              employeeVersionId: employee.source.employeeVersionId,
-            },
-          ],
-          'dispatch',
-        ))
+        !context.sessionId ||
+        context.actor.type !== 'user' ||
+        context.actor.id !== session.personId ||
+        context.organizationId !== session.organizationId ||
+        (context.workspaceId !== null &&
+          context.workspaceId !== session.workspaceId) ||
+        session.parentNativeSessionId !== null
       )
         return deny();
-      const [assignment] = await tx<{ employee_id: string }[]>`
+    } else if (
+      source.kind === 'schedule' ||
+      source.kind === 'schedule-admission'
+    ) {
+      if (session.parentNativeSessionId !== null) return deny();
+      if (
+        source.kind === 'schedule' &&
+        (!source.scheduleId || !source.messageId)
+      )
+        return deny();
+      if (source.kind === 'schedule-admission' && !source.occurrenceId)
+        return deny();
+    }
+    const principal: ContentIdentity = {
+      actor: { type: 'user', id: session.personId },
+      organizationId: session.organizationId,
+      workspaceId: session.workspaceId,
+      ...(source.kind === 'human' && { sessionId: source.context.sessionId }),
+    };
+    if (!(await readContentPrincipal(principal, tx, true))?.writable)
+      return deny();
+    const employee = await getEmployeeInstance(
+      principal,
+      session.employeeInstanceId,
+      tx,
+    );
+    if (
+      !(await readPersonVmWakeRoster(
+        tx,
+        host,
+        [
+          {
+            workspaceId: session.workspaceId,
+            employeeInstanceId: session.employeeInstanceId,
+            employeeRevision: employee.revision,
+            employeeVersionId: employee.source.employeeVersionId,
+          },
+        ],
+        'dispatch',
+      ))
+    )
+      return deny();
+    const [assignment] = await tx<{ employee_id: string }[]>`
         select employee_id from allrice_employee_assignments
         where id=${employee.assignmentId} and organization_id=${session.organizationId}
           and workspace_id=${session.workspaceId} and user_id=${session.personId} and active`;
-      if (!assignment) return deny();
-      const [vm] = await tx`select vm_id from person_virtual_machines
+    if (!assignment) return deny();
+    const [vm] = await tx`select vm_id from person_virtual_machines
       where vm_id=${host.vmId} and organization_id=${host.organizationId}
       and person_id=${host.personId} and instance_id=${host.instanceId}
       and lease_epoch=${host.leaseEpoch} and phase='running' and disk_retained
       and lease_owner is null for share`;
-      const [thread] = await tx`select id from allrice_chat_sessions
+    const [thread] = await tx`select id from allrice_chat_sessions
       where id=${session.threadId} and organization_id=${session.organizationId}
       and workspace_id=${session.workspaceId} and owner_id=${session.personId}
       and employee_instance_id=${session.employeeInstanceId} and archived_at is null
       and visibility='private' and execution_generation='4.0' for share`;
-      if (!vm || !thread) return deny();
-      const origin: DEntryEmployeeBusinessOrigin = {
-        subject: {
-          kind: 'employee',
-          employeeInstanceId: session.employeeInstanceId,
-        },
-        session,
-        rootNativeSessionId: root.binding.nativeSessionId,
-      };
-      if (source.kind === 'resume') {
-        const old = await readRunOrigin(tx, source.runId, session, true);
-        if (!sameOrigin(origin, old.employee)) return deny();
-      } else if (source.kind === 'child') {
-        if (session.parentNativeSessionId !== source.parentSessionId)
-          return deny();
-        const parent = await readDEntryEmployeeSessionOrigin(
-          { ...address, nativeSessionId: source.parentSessionId },
-          tx,
-        );
-        if (!parent) return deny();
-        const old = await readRunOrigin(tx, source.parentRunId, session, false);
-        if (!sameOrigin({ ...origin, session: parent.binding }, old.employee))
-          return deny();
-      }
-      active.throwIfAborted();
-      const value = await use(
-        {
-          origin,
-          principal,
-          currentEmployeeRelease: employee.source.employeeVersionId,
-          memoryScope: {
-            organizationId: session.organizationId,
-            workspaceId: session.workspaceId,
-            ownerId: session.personId,
-            instanceId: session.employeeInstanceId,
-            employeeId: assignment.employee_id,
-          },
-        },
+    if (!vm || !thread) return deny();
+    const origin: DEntryEmployeeBusinessOrigin = {
+      subject: {
+        kind: 'employee',
+        employeeInstanceId: session.employeeInstanceId,
+      },
+      session,
+      rootNativeSessionId: root.binding.nativeSessionId,
+    };
+    if (source.kind === 'resume') {
+      const old = await readRunOrigin(tx, source.runId, session, true);
+      if (!sameOrigin(origin, old.employee)) return deny();
+    } else if (source.kind === 'child') {
+      if (session.parentNativeSessionId !== source.parentSessionId)
+        return deny();
+      const parent = await readDEntryEmployeeSessionOrigin(
+        { ...address, nativeSessionId: source.parentSessionId },
         tx,
-        active,
       );
-      active.throwIfAborted();
-      return { value };
-    })
-  ).value;
+      if (!parent) return deny();
+      const old = await readRunOrigin(tx, source.parentRunId, session, false);
+      if (!sameOrigin({ ...origin, session: parent.binding }, old.employee))
+        return deny();
+    }
+    active.throwIfAborted();
+    const value = await use(
+      {
+        origin,
+        principal,
+        currentEmployeeRelease: employee.source.employeeVersionId,
+        memoryScope: {
+          organizationId: session.organizationId,
+          workspaceId: session.workspaceId,
+          ownerId: session.personId,
+          instanceId: session.employeeInstanceId,
+          employeeId: assignment.employee_id,
+        },
+      },
+      tx,
+      active,
+    );
+    active.throwIfAborted();
+    return value;
+  });
 }
 
 /** Attach provenance only to the billing Run that already exists. An existing

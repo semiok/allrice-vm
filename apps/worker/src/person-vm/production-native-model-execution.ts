@@ -2498,6 +2498,7 @@ export function createProductionNativeModelExecution(
         if (phase === 'seal' && issued)
           receipts?.set(attemptId, {
             ...memoryEvidence,
+            business: entry.business,
             memoryExecutionRef: issued.executionRef,
           });
         return issued?.memoryIndexDocument;

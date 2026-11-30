@@ -8,9 +8,11 @@ import {
   readDEntryEmployeeSessionOrigin,
   recordDEntryBusinessRunOrigin,
   withDEntryBusinessAuthority,
+  type DEntryBusinessAccessRequest,
   type DEntryBusinessRequest,
   type DEntryBusinessScope,
   type DEntryBusinessSource,
+  type DEntryBusinessTransaction,
 } from '@allrice/database';
 import {
   createDEntryEmployeeSessionGate,
@@ -45,6 +47,13 @@ export type AccountBusinessProof = Readonly<{
     session: DEntryEmployeeSessionBinding,
     signal: AbortSignal,
   ): Promise<void>;
+  /** The native occurrence is eligible to enter the durable inbox. The
+   * adopted message and its persistent receipt are checked later at execution. */
+  assertScheduleAdmission(
+    occurrenceId: string,
+    session: DEntryEmployeeSessionBinding,
+    signal: AbortSignal,
+  ): Promise<void>;
 }>;
 
 /** A8 creates one per authenticated account Host. The port owns no global
@@ -54,18 +63,25 @@ export function createProductionDEntryBusiness(input: {
   lifetime: AbortSignal;
   session: DEntryEmployeeSessionNativePort;
   proof: AccountBusinessProof;
-  assertHostCurrent(signal: AbortSignal): Promise<void>;
+  assertHostCurrent(
+    signal: AbortSignal,
+    tx?: BusinessTransaction,
+  ): Promise<void>;
+  /** A8 supplies its existing account-generation writer for the atomic Run
+   * receipt. The same connection carries the business locks and the ledger. */
+  withHostWriter?: DEntryBusinessTransaction;
 }) {
   const host = Object.freeze({ ...input.host });
   const gate = createDEntryEmployeeSessionGate(input.session);
   async function withCurrent<T>(
-    request: DEntryBusinessRequest,
+    request: DEntryBusinessAccessRequest,
     signal: AbortSignal,
     work: (
       scope: DEntryBusinessScope,
       tx: BusinessTransaction,
       signal: AbortSignal,
     ) => Promise<T>,
+    transaction?: DEntryBusinessTransaction,
   ) {
     if (
       !sameVmBinding(host, request.host) ||
@@ -80,17 +96,24 @@ export function createProductionDEntryBusiness(input: {
     const before = await readDEntryEmployeeSessionOrigin(request.address);
     if (!before) return deny();
     await gate.assertPreset(before.binding, active);
-    await input.proof.assertSource(request.source, before.binding, active);
+    if (request.source.kind === 'schedule-admission')
+      await input.proof.assertScheduleAdmission(
+        request.source.occurrenceId,
+        before.binding,
+        active,
+      );
+    else await input.proof.assertSource(request.source, before.binding, active);
     return withDEntryBusinessAuthority(
       request,
       active,
       async (scope, tx, locked) => {
         if (!isDeepStrictEqual(scope.origin.session, before.binding))
           return deny();
-        await input.assertHostCurrent(locked);
+        await input.assertHostCurrent(locked, tx);
         locked.throwIfAborted();
         return work(scope, tx, locked);
       },
+      transaction,
     );
   }
 
@@ -132,17 +155,22 @@ export function createProductionDEntryBusiness(input: {
     signal: AbortSignal,
     persist: (tx: BusinessTransaction, signal: AbortSignal) => Promise<T>,
   ) {
-    return withCurrent(request, signal, async (scope, tx, active) => {
-      assertModelScope(request, scope, call);
-      const value = await persist(tx, active);
-      await recordDEntryBusinessRunOrigin(
-        tx,
-        scope,
-        call.execution.runId,
-        request.source,
-      );
-      return value;
-    });
+    return withCurrent(
+      request,
+      signal,
+      async (scope, tx, active) => {
+        assertModelScope(request, scope, call);
+        const value = await persist(tx, active);
+        await recordDEntryBusinessRunOrigin(
+          tx,
+          scope,
+          call.execution.runId,
+          request.source,
+        );
+        return value;
+      },
+      input.withHostWriter,
+    );
   }
 
   function assertModelCall(
@@ -162,7 +190,29 @@ export function createProductionDEntryBusiness(input: {
   }
 
   return {
-    withCurrent,
+    scheduleAuthority: {
+      withCurrent<T>(
+        host: PersonVmBinding,
+        binding: DEntryEmployeeSessionBinding,
+        occurrenceId: string,
+        signal: AbortSignal,
+        run: (active: AbortSignal) => Promise<T>,
+      ) {
+        return withCurrent(
+          {
+            address: binding,
+            host,
+            source: { kind: 'schedule-admission', occurrenceId },
+          },
+          signal,
+          (scope, _tx, active) => {
+            if (!isDeepStrictEqual(scope.origin.session, binding))
+              return deny();
+            return run(active);
+          },
+        );
+      },
+    },
     withModelIssue,
     assertModelCall,
     bindModel(

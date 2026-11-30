@@ -111,7 +111,9 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
         { executionGeneration: '4.0' },
       );
       const target = {
-        ...host,
+        organizationId: host.organizationId,
+        personId: host.personId,
+        vmId: host.vmId,
         workspaceId: f.workspace,
         employeeInstanceId: employee.id,
         threadId: thread.id,
@@ -144,6 +146,13 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
         lifetime: signal,
         async assertHostCurrent() {},
         proof: {
+          async assertScheduleAdmission(occurrenceId, session) {
+            if (
+              occurrenceId !== 'pending-task-B' ||
+              session.nativeSessionId !== b.address.nativeSessionId
+            )
+              throw Error('fixture_schedule_admission_denied');
+          },
           async assertSource(source, session) {
             if (adopted.get(source) !== session.nativeSessionId)
               throw Error('fixture_native_occurrence_denied');
@@ -315,6 +324,27 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
           f.call(f.a, child),
         ),
       ).rejects.toThrow();
+      const fire = vi.fn(async () => 'actual inbox ACK');
+      await expect(
+        f.business.scheduleAuthority.withCurrent(
+          f.host,
+          f.a.address,
+          'pending-task-B',
+          signal,
+          fire,
+        ),
+      ).rejects.toThrow('fixture_schedule_admission_denied');
+      expect(fire).not.toHaveBeenCalled();
+      await expect(
+        f.business.scheduleAuthority.withCurrent(
+          f.host,
+          f.b.address,
+          'pending-task-B',
+          signal,
+          fire,
+        ),
+      ).resolves.toBe('actual inbox ACK');
+
       const scheduled = f.request(f.b.address, {
         kind: 'schedule',
         scheduleId: 'official-task',
