@@ -65,6 +65,7 @@ import {
 import {
   acknowledgePageNavigation,
   sealIdlePageWrites,
+  sealParkedPageIfIdle,
 } from '../../../lib/d-entry/page-write-safety';
 import {
   createEmployeeMemoryPageWrites,
@@ -256,6 +257,7 @@ export function EmployeeNativePage(props: EmployeeNativePageProps) {
           }
           owner={owner}
           pendingArea={pendingArea}
+          backgroundSource={frame.backgroundSource}
         />
       )}
       fallback={(status, stop) => (
@@ -279,9 +281,11 @@ function EmployeeNativePane({
   outerSidebar = false,
   owner,
   pendingArea,
+  backgroundSource,
 }: EmployeeNativePageProps & {
   owner?: EmployeeFrameOwner;
   pendingArea?: HTMLElement | null;
+  backgroundSource?: string;
 }) {
   const assetUrls = useRef(startupAssetUrls);
   const frame = useRef<HTMLIFrameElement>(null);
@@ -308,7 +312,8 @@ function EmployeeNativePane({
     retainFrame?: boolean;
     ticket?: DEntryNativePrewarmTicket;
     warmIdentity?: DEntryIdentity;
-  }>({ query, warmIdentity });
+    backgroundSource?: string;
+  }>({ query, warmIdentity, backgroundSource });
   const activeQuery = activation.query;
   const loaded = useRef<((node: HTMLIFrameElement) => void) | undefined>(
     undefined,
@@ -356,6 +361,7 @@ function EmployeeNativePane({
       };
     }
     const lifetime = activation.warmup?.lifetime ?? new AbortController();
+    const speculative = activation.backgroundSource;
     const warmAssetDownloads = new AbortController();
     let carrier: ReturnType<typeof openNativePageCarrier> | undefined;
     let scopeId: string | undefined;
@@ -492,7 +498,7 @@ function EmployeeNativePane({
         if (!mounted || !frame.current) {
           // A dispatched open can be creating the irreversible native root.
           // Stop taking its result into the UI, then close after it settles.
-          if (prepare && carrier?.dispatched)
+          if (!speculative && prepare && carrier?.dispatched)
             await carrier.ready.catch(() => {});
           lifetime.abort();
           const [remote] = await Promise.all([close(), setting]);
@@ -564,6 +570,10 @@ function EmployeeNativePane({
       join?: Promise<void>,
     ) {
       if (navigating || replace.current !== applyQuery) return;
+      if (speculative && owner && !editorMounted) {
+        owner.revoked();
+        return;
+      }
       if (switching?.restored && restoredQuery !== undefined)
         nextQuery.current = restoredQuery;
       navigating = true;
@@ -1802,7 +1812,7 @@ function EmployeeNativePane({
       nextWarmup?.lifetime.abort();
       lifetime.abort();
       send(pageRevoked);
-      if (prepare && carrier?.dispatched && !scopeId)
+      if (!speculative && prepare && carrier?.dispatched && !scopeId)
         void carrier.ready.catch(() => {}).then(close);
       else void close();
     };
@@ -1887,7 +1897,8 @@ function EmployeeNativePane({
             await warmup.result;
           })
         : undefined;
-    let prewarming = activation.warmIdentity ? undefined : startPrewarming();
+    let prewarming =
+      activation.warmIdentity || speculative ? undefined : startPrewarming();
     void prewarming?.catch(() => {}); // setup reports the same rejection.
     const opening = () => {
       ticket = undefined;
@@ -2257,8 +2268,11 @@ function EmployeeNativePane({
         {
           warm,
           reconnect,
+          backgroundSource: reconnect ? undefined : speculative,
           onDisconnected: () =>
-            carrier === connection && beginReconnect(identity),
+            carrier === connection &&
+            (!speculative || !!owner?.visible()) &&
+            beginReconnect(identity),
           onDirectoryChanged(changedScopeId) {
             if (
               carrier === connection &&
@@ -2300,7 +2314,19 @@ function EmployeeNativePane({
       let identity: DEntryIdentity | undefined;
       let opened: Awaited<ReturnType<typeof connect>['ready']> | undefined;
       const warm = activation.warmIdentity;
+      if (speculative) {
+        if (!selection.threadId) throw new EmployeeEntryError(403);
+        await waitForVisibleEntry(lifetime.signal);
+        identity = await readEmployeeEntryIdentity(selection, lifetime.signal);
+        await waitForVisibleEntry(lifetime.signal);
+        lifetime.signal.throwIfAborted();
+        selectedQuery = params.toString();
+        carrier = connect(identity, selection);
+        opened = await carrier.ready;
+        opening();
+      }
       if (
+        !opened &&
         prepare &&
         !entry.operationId &&
         warm &&
@@ -2398,6 +2424,41 @@ function EmployeeNativePane({
     });
     const unregister = owner?.register({
       element: () => frame.current,
+      prewarmSource() {
+        if (
+          !editorMounted ||
+          recovering ||
+          navigating ||
+          detached ||
+          remoteRevoked ||
+          switching ||
+          activeArchive
+        )
+          return;
+        const editor = frame.current?.contentDocument?.querySelector(
+          '[data-composer-input][contenteditable="true"]',
+        );
+        if (
+          editor &&
+          !editor.closest('[inert], [aria-disabled="true"], [hidden]')
+        )
+          return resourceScopeId;
+      },
+      sealParkedIfIdle() {
+        const doc = frame.current?.contentDocument;
+        return (
+          !!doc &&
+          !!resourceScopeId &&
+          editorMounted &&
+          !recovering &&
+          !navigating &&
+          !detached &&
+          !remoteRevoked &&
+          !switching &&
+          !activeArchive &&
+          sealParkedPageIfIdle(doc, resourceScopeId)
+        );
+      },
       command(command) {
         if (command.action === 'cancel-creation-selection') {
           queuedCreation = undefined;

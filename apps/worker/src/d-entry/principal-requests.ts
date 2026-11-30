@@ -358,6 +358,7 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
       priorScopeIsActive(): boolean;
     },
     onRetired?: () => void,
+    backgroundSource?: string,
   ) {
     if (!borrowable && (previous || input.selection.threadId)) throw denied();
     // The explicit editor open may bind a new root on an existing Host.
@@ -406,6 +407,20 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
       if (!data) throw new DEntryNativeUnavailable();
       if (existing && !sameDEntryIdentity(existing.identity, original.identity))
         throw denied();
+      const source = backgroundSource
+        ? pages.get(backgroundSource)?.page
+        : undefined;
+      if (
+        backgroundSource &&
+        (!source ||
+          source.sessionId !== original.context.sessionId ||
+          source.identity.workspaceId !== original.identity.workspaceId ||
+          source.identity.employeeInstanceId ===
+            original.identity.employeeInstanceId ||
+          (borrowable &&
+            (!existing || existing.vmId !== source.vmBinding.vmId)))
+      )
+        throw denied();
       const auth = await timing.run('current-authority', () =>
         readDEntryPageAuthority(() =>
           currentDEntryRequest(deps, token, input, signal),
@@ -416,9 +431,9 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
         !sameDEntryIdentity(auth.identity, original.identity)
       )
         throw denied();
-      return { existing, data, auth };
+      return { existing, data, auth, source };
     }
-    const { existing, data, auth } = await readPreflight().catch(
+    const { existing, data, auth, source } = await readPreflight().catch(
       (error: unknown) => {
         onRetired?.();
         throw error;
@@ -441,6 +456,40 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
     let admissionSettled = true;
     try {
       const active = AbortSignal.any([signal, authority.revoked]);
+      if (source) {
+        const preparing = AbortSignal.any([active, source.signal]);
+        await source.assertCurrent(preparing);
+        if (borrowable) {
+          if (!data.assertEditorReady) throw new DEntryNativeUnavailable();
+          // This readiness operation is owned by the connection and bound to
+          // the running foreground VM. There is no detached prewarm ticket.
+          const capacity = new AbortController();
+          admissionSettled = false;
+          try {
+            const proof = await data.assertEditorReady(
+              auth.context,
+              auth.identity,
+              AbortSignal.any([preparing, capacity.signal]),
+              source.vmBinding,
+              (limit) => {
+                if (limit !== undefined)
+                  capacity.abort(new DEntryNativeUnavailable());
+              },
+            );
+            admissionSettled = true;
+            proof.throwIfAborted();
+          } catch (error) {
+            if (!(
+              error instanceof PersonVmError &&
+              error.code === 'CLEANUP_INCOMPLETE'
+            ))
+              admissionSettled = true;
+            throw error;
+          }
+          await source.assertCurrent(preparing);
+        }
+        preparing.throwIfAborted();
+      }
       const current = await timing.run('host-owner-and-roster', () =>
         readDEntryPageAuthority(() =>
           currentDEntryNativeOwner(
@@ -452,6 +501,11 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
         ),
       );
       if (!current.owner.controlReady()) throw new DEntryNativeUnavailable();
+      if (
+        source &&
+        !sameDEntryVmBinding(current.view.receipt.binding, source.vmBinding)
+      )
+        throw denied();
       if (reconnect) {
         if (current.view.bindingRef !== reconnect.bindingRef) throw denied();
         // The client may name an old scope only as a waiting condition,
