@@ -178,7 +178,12 @@ function wrapSchedule(
       );
     }
 
-    const offline = directory?.employees.filter(({ available }) => !available);
+    const offline = directory?.employees.filter(
+      ({ available, snapshotTooLarge }) => !available && !snapshotTooLarge,
+    );
+    const oversized = directory?.employees.filter(
+      ({ snapshotTooLarge }) => snapshotTooLarge,
+    );
     const native = (
       <Native
         {...props}
@@ -211,7 +216,7 @@ function wrapSchedule(
         {manager ? (
           <div className={styles.panel} ref={container}>
             {((managerReadFinished &&
-              !!offline?.length &&
+              (!!offline?.length || !!oversized?.length) &&
               catalog.status !== 'loading') ||
               failure) && (
               <div className={styles.noticeColumn}>
@@ -220,7 +225,16 @@ function wrapSchedule(
                     <span className={styles.noticeText}>
                       {failure
                         ? '暂时无法打开，请重试。'
-                        : `暂未取得任务清单：${offline?.map(({ name }) => name).join('、')}`}
+                        : [
+                            offline?.length
+                              ? `暂未取得任务清单：${offline.map(({ name }) => name).join('、')}`
+                              : '',
+                            oversized?.length
+                              ? `任务记录较大，请先打开${oversized.map(({ name }) => name).join('、')}的工作台，再重试。`
+                              : '',
+                          ]
+                            .filter(Boolean)
+                            .join(' ')}
                     </span>
                   </Tag>
                   <Button

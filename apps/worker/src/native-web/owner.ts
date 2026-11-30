@@ -1,3 +1,4 @@
+import { projectNativeScheduleSnapshot } from '../d-entry/schedule-snapshot.js';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
@@ -93,6 +94,7 @@ import { nativeWebSkillSource } from './skill-source.js';
 import {
   DEntryNativeRootRejected,
   DEntryScheduleJoinUnknown,
+  DEntryScheduleSnapshotTooLarge,
 } from '../d-entry/native-owner.js';
 
 export class NativeRootJoinUnknown extends Error {
@@ -1490,14 +1492,24 @@ export async function openNativeWebOwner(input: {
             active,
             false,
             undefined,
-            nativePageRpcByteLimit,
+            32 * 1024 * 1024 + 256,
           );
           if (!wire) throw new PersonVmError('RUNTIME_NOT_READY');
           try {
-            return SCHEDULE_REMOTE.methods['schedule/catalog'].result
-              .create()
+            const response = z
+              .discriminatedUnion('kind', [
+                z.strictObject({
+                  kind: z.literal('snapshot'),
+                  document: z.json(),
+                }),
+                z.strictObject({ kind: z.literal('oversized') }),
+              ])
               .parse(JSON.parse(wire));
+            if (response.kind === 'oversized')
+              throw new DEntryScheduleSnapshotTooLarge();
+            return projectNativeScheduleSnapshot(response.document);
           } catch (cause) {
+            if (cause instanceof DEntryScheduleSnapshotTooLarge) throw cause;
             throw new PersonVmError('PROVIDER_FAILED', { cause });
           }
         });

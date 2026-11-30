@@ -6,15 +6,16 @@ import {
   rm,
   symlink,
   writeFile,
+  truncate,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { scheduleDomain } from '@deepseek-ai/dsh-schedule';
 import { expect, it } from 'vitest';
 import {
   readNativeScheduleSnapshot,
-  projectNativeScheduleSnapshot,
+  NativeScheduleSnapshotTooLarge,
 } from '../../dsh/allrice-native-schedule-snapshot.mjs';
+import { projectNativeScheduleSnapshot } from './schedule-snapshot.js';
 
 it('reads only the expected committed schedule domain and projects its native records', async () => {
   const root = await mkdtemp(join(tmpdir(), 'allrice-schedule-snapshot-'));
@@ -50,26 +51,19 @@ it('reads only the expected committed schedule domain and projects its native re
     expect(
       projectNativeScheduleSnapshot(
         await readNativeScheduleSnapshot(root, employee, signal),
-        scheduleDomain,
       ),
     ).toEqual([{ ...record, sessionId: 'retained', status: 'active' }]);
     expect(() =>
-      projectNativeScheduleSnapshot(
-        {
-          ...snapshot,
-          unit: { name: 'schedule', version: 2 },
-        },
-        scheduleDomain,
-      ),
+      projectNativeScheduleSnapshot({
+        ...snapshot,
+        unit: { name: 'schedule', version: 2 },
+      }),
     ).toThrow();
     expect(() =>
-      projectNativeScheduleSnapshot(
-        {
-          ...snapshot,
-          tables: { tasks: { wrongKey: snapshot.tables.tasks.water } },
-        },
-        scheduleDomain,
-      ),
+      projectNativeScheduleSnapshot({
+        ...snapshot,
+        tables: { tasks: { wrongKey: snapshot.tables.tasks.water } },
+      }),
     ).toThrow('NATIVE_SCHEDULE_SNAPSHOT_UNAVAILABLE');
     const prompt = 'x'.repeat(90 * 1024);
     const deliveredAt = record.scheduledAt;
@@ -101,11 +95,14 @@ it('reads only the expected committed schedule domain and projects its native re
     await writeFile(where, largeUnit);
     const projected = projectNativeScheduleSnapshot(
       await readNativeScheduleSnapshot(root, employee, signal),
-      scheduleDomain,
     );
     expect(projected).toEqual([
       { ...record, sessionId: 'retained', status: 'active', lastDelivery },
     ]);
+    await truncate(where, 32 * 1024 * 1024 + 1);
+    await expect(
+      readNativeScheduleSnapshot(root, employee, signal),
+    ).rejects.toBeInstanceOf(NativeScheduleSnapshotTooLarge);
     await writeFile(where, 'null');
     await expect(
       readNativeScheduleSnapshot(root, employee, signal),

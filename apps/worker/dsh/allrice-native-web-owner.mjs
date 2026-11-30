@@ -2,12 +2,11 @@ import { Buffer } from 'node:buffer';
 import { renameSync, write } from 'node:fs';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { Agent, request } from 'node:http';
-import { createRequire } from 'node:module';
 import { isIP } from 'node:net';
 import { dirname } from 'node:path';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { ReadableStream } from 'node:stream/web';
-import { pathToFileURL, URL } from 'node:url';
+import { URL } from 'node:url';
 import { isDeepStrictEqual, TextEncoder } from 'node:util';
 import {
   createNativeRunTerminalAttestations,
@@ -16,8 +15,8 @@ import {
 
 import { observeNativeDeliveries } from './allrice-native-delivery-capture.mjs';
 import {
+  NativeScheduleSnapshotTooLarge,
   readNativeScheduleSnapshot,
-  projectNativeScheduleSnapshot,
 } from './allrice-native-schedule-snapshot.mjs';
 
 export const name = 'allrice-native-web-owner';
@@ -2018,21 +2017,25 @@ export function applyNativeWebOwner(
             { global: true },
           );
           let readingSchedules = Promise.resolve();
-          async function readStoredScheduleCatalog(employeeId, active) {
+          function readStoredScheduleCatalog(employeeId, active) {
             const read = readingSchedules.then(async () => {
               active.throwIfAborted();
               if (!current())
                 throw Error('NATIVE_SCHEDULE_SNAPSHOT_UNAVAILABLE');
-              const require = createRequire(modelAdapter.cliPath);
-              const { scheduleDomain } = await import(
-                pathToFileURL(require.resolve('@deepseek-ai/dsh-schedule')).href
-              );
-              const snapshot = await readNativeScheduleSnapshot(
-                workdir,
-                employeeId,
-                active,
-              );
-              return projectNativeScheduleSnapshot(snapshot, scheduleDomain);
+              try {
+                return {
+                  kind: 'snapshot',
+                  document: await readNativeScheduleSnapshot(
+                    workdir,
+                    employeeId,
+                    active,
+                  ),
+                };
+              } catch (error) {
+                if (error instanceof NativeScheduleSnapshotTooLarge)
+                  return { kind: 'oversized' };
+                throw error;
+              }
             });
             readingSchedules = read.then(
               () => undefined,
@@ -2073,14 +2076,14 @@ export function applyNativeWebOwner(
                   request.signal,
                   signal,
                 ]);
-                const catalog = await readStoredScheduleCatalog(
+                const snapshot = await readStoredScheduleCatalog(
                   value.employeeId,
                   active,
                 );
                 active.throwIfAborted();
                 if (!current())
                   return new globalThis.Response(null, { status: 404 });
-                return globalThis.Response.json(catalog, {
+                return globalThis.Response.json(snapshot, {
                   headers: { 'cache-control': 'no-store' },
                 });
               }

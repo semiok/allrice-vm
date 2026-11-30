@@ -15,6 +15,7 @@ import type { ConnectionRpcResult } from '@deepseek-ai/dsh-client-connection';
 import { z } from 'zod';
 import {
   DEntryNativeUnavailable,
+  DEntryScheduleSnapshotTooLarge,
   type ResolvedDEntryNativeOwner,
   currentDEntryNativeOwner,
   sameDEntryVmBinding,
@@ -37,7 +38,10 @@ type Employee = Awaited<ReturnType<typeof readPersonAutomationRoster>>[number];
 type ScheduleReply = {
   result: ConnectionRpcResult<unknown>;
   directory?: {
-    employees: (Employee & { available: boolean })[];
+    employees: (Employee & {
+      available: boolean;
+      snapshotTooLarge?: boolean;
+    })[];
     tasks: {
       id: string;
       sessionId: string;
@@ -296,9 +300,14 @@ export function createDEntryScheduleReader(
       };
     } catch (error) {
       signal.throwIfAborted();
-      if (!unavailable(error)) throw error;
+      const oversized = error instanceof DEntryScheduleSnapshotTooLarge;
+      if (!oversized && !unavailable(error)) throw error;
       return {
-        employee: { ...employee, available: false },
+        employee: {
+          ...employee,
+          available: false,
+          ...(oversized && { snapshotTooLarge: true }),
+        },
         rows: [],
         authorize: undefined,
       };

@@ -7,6 +7,7 @@ const schema = z.object({
       workspaceId: z.uuid(),
       name: z.string(),
       available: z.boolean(),
+      snapshotTooLarge: z.boolean().optional(),
     }),
   ),
   tasks: z.array(

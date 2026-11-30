@@ -6,6 +6,7 @@ import { expect, it, vi } from 'vitest';
 import { nativeEntryFixture } from './native-entry.fixture.js';
 import {
   DEntryNativeUnavailable,
+  DEntryScheduleSnapshotTooLarge,
   type ResolvedDEntryNativeOwner,
 } from './native-owner.js';
 import { createDEntryScheduleReader } from './schedules.js';
@@ -251,17 +252,25 @@ it('reads a cold target without occupying a slot, retries, and hot-starts only o
       throw new PersonVmError('RUNTIME_NOT_READY');
     return resolve(context, identity);
   });
-  f.readSnapshot.mockRejectedValueOnce(new PersonVmError('PROVIDER_FAILED'));
+  f.readSnapshot
+    .mockRejectedValueOnce(new DEntryScheduleSnapshotTooLarge())
+    .mockRejectedValueOnce(new PersonVmError('PROVIDER_FAILED'));
   const load = () =>
     f.invoke('schedule/catalog', { includeUnopened: true }, f.signal);
-  expect((await load()).directory?.employees[1]?.available).toBe(false);
+  expect((await load()).directory?.employees[1]).toMatchObject({
+    available: false,
+    snapshotTooLarge: true,
+  });
+  expect((await load()).directory?.employees[1]).not.toHaveProperty(
+    'snapshotTooLarge',
+  );
   const retry = await load();
   await retry.authorize(f.signal);
   expect(retry.directory?.employees.every(({ available }) => available)).toBe(
     true,
   );
   expect(retry.directory?.tasks[1]?.threadId).toBe(f.targetThread);
-  expect(f.readSnapshot).toHaveBeenCalledTimes(2);
+  expect(f.readSnapshot).toHaveBeenCalledTimes(3);
   expect(f.prepareOwner).not.toHaveBeenCalled();
 
   const foreign = retry.directory!.tasks[1]!;

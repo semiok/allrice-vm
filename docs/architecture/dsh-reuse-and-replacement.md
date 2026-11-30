@@ -937,7 +937,7 @@ instance/profile、线程配置和导出时机须由MET-273/原生route owner绑
 
 `allrice-native-web-local-auth-v1` 复用 rc.2 的公开 `connection.authenticatedUrl`、`/connect`、Node Connection/Gateway/SessionController 和 Cordis Fiber lifecycle。Host 插件只原子投送0600、宿主 nonce 指定的 native local auth；Microsandbox 固定有界 reader 私下读取。Worker 固定已声明 endpoint 和 VM binding/epoch，独立长期 lifetime，关闭 join 自有 HTTP/WS/iterator 与 exact Job；无私有DSH接口、stdio桥、Agent状态或PG权威。该门卫/租约片不启用4.0流量，不代表 editor-ready、发送许可、完整idle或Linux工件已交付；新增员工端口的三方冻结安全重启另片实现。
 
-自动化管理页沿用上面的 Host 专用认证连接。正在运行的员工直接使用原生 `schedule/catalog`。同一运行中 VM 内未启动的员工由 Host 在核对双方当前权限之后，只读该员工独立 DSH_HOME 中 rc.2 `storage-json` 原子提交的 `storages/schedule.json`，在 Guest 内串行读取并用公开 `scheduleDomain` 校验版本及记录。读取上限与原生页面 RPC 同为 300 MiB，Guest 只回传原生目录字段，不回传留存的投递正文。读目录不启动员工、不改任务文件。编辑及删除仅在受控按需启动后调用原生 RPC，保留并发名额限制。投递历史继续从已经运行的目标员工读取，以保留原生分页和留存语义。升级时须用新版本真实写出的任务文件验证路径、单文件布局和域版本。
+自动化管理页沿用上面的 Host 专用认证连接。正在运行的员工直接使用原生 `schedule/catalog`。同一运行中 VM 内未启动的员工由 Host 在核对双方当前权限之后，只读该员工独立 DSH_HOME 中 rc.2 `storage-json` 原子提交的 `storages/schedule.json`，用公开 `scheduleDomain` 校验版本及记录。快照读取按同一认证 owner 串行，Guest 每次最多读取 32 MiB。超过上限时明确提示先打开该员工工作台，再用原生目录读取。读目录不启动员工、不改任务文件。编辑及删除仅在受控按需启动后调用原生 RPC，保留并发名额限制。投递历史继续从已经运行的目标员工读取，以保留原生分页和留存语义。升级时须用新版本真实写出的任务文件验证路径、单文件布局和域版本。
 
 rc.2 的 Web runtime config 整块替换，须同时保留 `openBrowser:false`、可信 `publicUrl`、`surfaceContext:true` 和 `printUrl:false`。v0.7.16 exec 使用整秒参数并保留独立 host 毫秒预算；CLI close 不替代 guest stop/status。Node owner 通过公开 Agent/finishRequest 跟踪 WS 握手的真实 request/socket close，完整读操作含前后现权均纳入关闭 join。
 
