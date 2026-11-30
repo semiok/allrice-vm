@@ -1,3 +1,4 @@
+import { addAbortListener } from 'node:events';
 import { dEntryStartupTiming } from './startup-timing.js';
 import { sameDEntryIdentity } from '@allrice/contracts';
 import type { Context } from '@deepseek-ai/cordis';
@@ -54,11 +55,12 @@ const maxTrackedTerminalHolds = 128;
 type TerminalHold = {
   pending: number;
   possiblyAllocated: boolean;
-  revision: number;
 };
 type TerminalCreateSettlement = 'allocated' | 'unallocated' | 'unconfirmed';
 
 function nativeTerminalKey(call: DEntryPageNativeCall) {
+  if (call.endpoint !== 'terminal/create' && call.endpoint !== 'terminal/close')
+    return;
   const { agentId, request } = call.args;
   const id =
     call.endpoint === 'terminal/create'
@@ -73,6 +75,24 @@ function nativeTerminalKey(call: DEntryPageNativeCall) {
     id.length <= 128
   )
     return JSON.stringify([agentId, id]);
+}
+
+async function waitForTerminalOperation(
+  previous: Promise<void>,
+  signal: AbortSignal,
+) {
+  signal.throwIfAborted();
+  let listener: Disposable | undefined;
+  try {
+    await Promise.race([
+      previous,
+      new Promise<never>((_, reject) => {
+        listener = addAbortListener(signal, () => reject(signal.reason));
+      }),
+    ]);
+  } finally {
+    listener?.[Symbol.dispose]();
+  }
 }
 
 function boundedSkillResult(
@@ -355,6 +375,7 @@ export function createDEntryPrincipalControl(
       prepareTerminalClose(key: string): (() => void) | undefined;
     }
   >();
+  const terminalOperations = new Map<string, Promise<void>>();
   const shutdown = new AbortController();
   let stopped = false,
     closing: Promise<void> | undefined;
@@ -418,7 +439,6 @@ export function createDEntryPrincipalControl(
         const hold = existing ?? {
           pending: 0,
           possiblyAllocated: false,
-          revision: 0,
         };
         hold.pending++;
         terminalHolds.set(key, hold);
@@ -430,10 +450,7 @@ export function createDEntryPrincipalControl(
             // protected until the Guest acknowledges joining all its work.
             unknownTerminal = true;
           }
-          if (settlement === 'allocated') {
-            hold.possiblyAllocated = true;
-            hold.revision++;
-          }
+          if (settlement === 'allocated') hold.possiblyAllocated = true;
           if (!hold.pending && !hold.possiblyAllocated)
             terminalHolds.delete(key);
         };
@@ -450,14 +467,8 @@ export function createDEntryPrincipalControl(
         prepareTerminalClose(key: string) {
           const hold = terminalHolds.get(key);
           if (!hold) return;
-          const revision = hold.revision;
           return () => {
-            if (terminalHolds.get(key) !== hold || hold.revision !== revision)
-              return;
-            // A close can acknowledge the previous PTY while a later create
-            // is still in flight. Leave those pending dispatches protected.
-            hold.possiblyAllocated = false;
-            if (!hold.pending) terminalHolds.delete(key);
+            if (terminalHolds.get(key) === hold) terminalHolds.delete(key);
           };
         },
         fence(reason?: unknown) {
@@ -678,17 +689,21 @@ export function createDEntryPrincipalControl(
               active.throwIfAborted();
               if (call.scopeId !== issue.scopeId)
                 throw Error('PRINCIPAL_SCOPE_MISMATCH');
+              const terminalKey =
+                'kind' in call ? nativeTerminalKey(call) : undefined;
+              const previous = terminalKey
+                ? terminalOperations.get(terminalKey)
+                : undefined;
+              const invocationSignal = AbortSignal.any([active, business]);
               const task = Promise.resolve().then(async () => {
-                business.throwIfAborted();
-                active.throwIfAborted();
+                if (previous)
+                  await waitForTerminalOperation(previous, invocationSignal);
+                invocationSignal.throwIfAborted();
                 const protectedCall =
                   'kind' in call ? pageModelInput(call) : call;
                 const observation =
                   protectedCall &&
-                  (await beforeInvoke?.(
-                    protectedCall,
-                    AbortSignal.any([active, business]),
-                  ));
+                  (await beforeInvoke?.(protectedCall, invocationSignal));
                 try {
                   business.throwIfAborted();
                   active.throwIfAborted();
@@ -701,11 +716,11 @@ export function createDEntryPrincipalControl(
                   issue.access === 'page' &&
                   issue.terminalOwner &&
                   call.endpoint === 'terminal/create'
-                    ? reserveTerminal(nativeTerminalKey(call))
+                    ? reserveTerminal(terminalKey)
                     : undefined;
                 const closeKey =
                   'kind' in call && call.endpoint === 'terminal/close'
-                    ? nativeTerminalKey(call)
+                    ? terminalKey
                     : undefined;
                 const terminalClosures = closeKey
                   ? [...activities].map((entry) =>
@@ -718,11 +733,7 @@ export function createDEntryPrincipalControl(
                 try {
                   const result = await TYPERT_REMOTE.methods[
                     'allricePrincipal/invokeScoped'
-                  ].invoke(
-                    root.remote,
-                    { call },
-                    AbortSignal.any([active, business]),
-                  );
+                  ].invoke(root.remote, { call }, invocationSignal);
                   if (!result.ok) {
                     const code = String(result.error?.code);
                     if (
@@ -761,7 +772,7 @@ export function createDEntryPrincipalControl(
                       .parse(value.value);
                     await observation.assertInserted(
                       receipt.messageId,
-                      AbortSignal.any([active, business]),
+                      invocationSignal,
                     );
                   }
                   known = true;
@@ -774,6 +785,22 @@ export function createDEntryPrincipalControl(
                   if (!known) observation?.unknown();
                 }
               });
+              if (terminalKey) {
+                // A close receipt can only clear its own allocation. Order
+                // creates and closes for that key across all login scopes.
+                const complete = task.then(
+                  () => {},
+                  () => {},
+                );
+                const tail = previous
+                  ? previous.then(() => complete)
+                  : complete;
+                terminalOperations.set(terminalKey, tail);
+                void tail.then(() => {
+                  if (terminalOperations.get(terminalKey) === tail)
+                    terminalOperations.delete(terminalKey);
+                });
+              }
               operations.add(task);
               void task.then(
                 () => operations.delete(task),

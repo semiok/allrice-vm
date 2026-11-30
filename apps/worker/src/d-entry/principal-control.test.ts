@@ -54,15 +54,20 @@ it(
     const publish = deferred<void>();
     const reentering = deferred<void>();
     const refuse = deferred<void>();
-    const invoke = vi
-      .spyOn(f.host.allricePrincipal, 'invokeScoped')
-      .mockImplementation(async (call) => {
-        if (call.endpoint === 'terminal/create') {
-          pending.resolve();
-          await publish.promise;
-        }
-        return { kind: 'page', endpoint: call.endpoint, attachments: [] };
-      });
+    const nativeReply = <Endpoint extends string>(call: {
+      endpoint: Endpoint;
+    }) => ({
+      kind: 'page' as const,
+      endpoint: call.endpoint,
+      attachments: [],
+    });
+    const invoke = vi.spyOn(f.host.allricePrincipal, 'invokeScoped');
+    invoke.mockImplementation(async (call) => nativeReply(call));
+    invoke.mockImplementationOnce(async (call) => {
+      pending.resolve();
+      await publish.promise;
+      return nativeReply(call);
+    });
     const create = (id: string) =>
       creator.scope.invokePage(
         {
@@ -73,7 +78,7 @@ it(
         },
         signal,
       );
-    const close = (id: string) =>
+    const close = (id: string, active = signal) =>
       closer.scope.invokePage(
         {
           kind: 'page',
@@ -81,18 +86,27 @@ it(
           endpoint: 'terminal/close',
           args: { agentId: 'root', id },
         },
-        signal,
+        active,
       );
     const creating = create('matching-key');
     try {
       await pending.promise;
-      await close('matching-key');
+      const cancelled = new AbortController();
+      const cancelledClose = close('matching-key', cancelled.signal);
+      const closing = close('matching-key');
+      void cancelledClose.catch(() => {});
+      void closing.catch(() => {});
+      await create('other-key');
+      cancelled.abort();
+      await expect(cancelledClose).rejects.toHaveProperty('name', 'AbortError');
+      expect(invoke.mock.calls.map(([call]) => call.endpoint)).toEqual([
+        'terminal/create',
+        'terminal/create',
+      ]);
       expect(f.control.holdsTerminal()).toBe(true);
       publish.resolve();
       await creating;
-      expect(f.control.holdsTerminal()).toBe(true);
-      await create('other-key');
-      await close('matching-key');
+      await closing;
       expect(f.control.holdsTerminal()).toBe(true);
       await close('other-key');
       expect(f.control.holdsTerminal()).toBe(false);
@@ -131,13 +145,15 @@ it(
       const reattempt = create('same-key');
       void reattempt.catch(() => {});
       await reentering.promise;
-      await close('same-key');
+      const closingAfterRefusal = close('same-key');
+      void closingAfterRefusal.catch(() => {});
       expect(f.control.holdsTerminal()).toBe(true);
       refuse.resolve();
       await expect(reattempt).rejects.toHaveProperty(
         'code',
         'gateway/arguments-invalid',
       );
+      await closingAfterRefusal;
       expect(f.control.holdsTerminal()).toBe(false);
 
       const keys = Array.from({ length: 128 }, (_, index) => `held-${index}`);
