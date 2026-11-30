@@ -1,6 +1,10 @@
 import { randomUUID } from 'node:crypto';
+import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
 import { expect, it, vi } from 'vitest';
 import { createLinuxAccountGuest } from './linux-account-guest.ts';
+import { createLinuxEmployeeIsolation } from './linux-employee-isolation.ts';
+
+vi.mock('./linux-employee-isolation.ts', { spy: true });
 
 it('rejects Stage A access to peer artifacts before opening an employee execution view', async () => {
   const signal = new AbortController().signal;
@@ -33,3 +37,100 @@ it('rejects Stage A access to peer artifacts before opening an employee executio
   expect(readCapabilityViews).not.toHaveBeenCalled();
   await guest.close();
 });
+
+function writeFixture() {
+  const lifetime = new AbortController().signal;
+  const host = {
+    personId: randomUUID(),
+    organizationId: randomUUID(),
+    vmId: randomUUID(),
+    instanceId: randomUUID(),
+    leaseEpoch: 1,
+  };
+  const employeeId = randomUUID();
+  const binding = {
+    personId: host.personId,
+    organizationId: host.organizationId,
+    vmId: host.vmId,
+    employeeInstanceId: employeeId,
+    nativeSessionId: randomUUID(),
+    parentNativeSessionId: null,
+    threadId: randomUUID(),
+    workspaceId: randomUUID(),
+    nativeWorkspaceId: randomUUID(),
+    cwd: '/work/employees/' + employeeId,
+    preset: {
+      employeeRevision: 1,
+      employeeVersionId: randomUUID(),
+      agentPreset: 'fixture',
+    },
+  } satisfies DEntryEmployeeSessionBinding;
+  const readSession = vi.fn(async () => ({
+    binding,
+    revoked: lifetime,
+  }));
+  const guest = createLinuxAccountGuest({
+    binding: host,
+    seal: { runtimeDigest: 'a'.repeat(64), bwrapSha256: 'b'.repeat(64) },
+    authority: { readSession, readCapabilityViews: async () => [] },
+    lifetime,
+  });
+  return {
+    guest,
+    host,
+    signal: lifetime,
+    session: binding.nativeSessionId,
+    request: { entry: 'shell', command: 'true' } as const,
+    readSession,
+  };
+}
+
+it('attests a writable admission aborted before constructing an A2 worker', async () => {
+  const h = writeFixture();
+  const joined = vi.fn(async () => {});
+  const revoked = Error('Pending employee freeze');
+  await expect(
+    h.guest.run(h.session, h.request, AbortSignal.abort(revoked), joined),
+  ).rejects.toBe(revoked);
+  expect(h.readSession).not.toHaveBeenCalled();
+  expect(joined).toHaveBeenCalledOnce();
+  await h.guest.close();
+});
+
+it.each([true, false])(
+  'requires the actual A2 close result to attest a rejected startup (close confirmed %s)',
+  async (confirmed) => {
+    const h = writeFixture();
+    const joined = vi.fn(async () => {});
+    const admission = Error('Authority lost after startup');
+    const unjoined = Error('Namespace cleanup unknown');
+    const start = vi.fn(async () => {
+      throw admission;
+    });
+    const close = vi.fn(async () => {
+      if (!confirmed) throw unjoined;
+    });
+    vi.mocked(createLinuxEmployeeIsolation).mockReturnValueOnce({
+      binding: h.host,
+      start,
+      close,
+    });
+    const result = h.guest.run(h.session, h.request, h.signal, joined);
+    if (confirmed) {
+      await expect(result).rejects.toBe(admission);
+      expect(joined).toHaveBeenCalledOnce();
+      expect(close.mock.invocationCallOrder[0]).toBeLessThan(
+        joined.mock.invocationCallOrder[0]!,
+      );
+      await h.guest.close();
+    } else {
+      await expect(result).rejects.toMatchObject({
+        errors: [admission, unjoined],
+      });
+      expect(joined).not.toHaveBeenCalled();
+      await expect(h.guest.close()).rejects.toMatchObject({
+        errors: [unjoined],
+      });
+    }
+  },
+);

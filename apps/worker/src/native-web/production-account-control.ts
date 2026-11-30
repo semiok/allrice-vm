@@ -10,7 +10,9 @@ import {
 } from '@allrice/contracts';
 import {
   DataAccessError,
+  assertDEntryA2WriteOpen,
   dEntryBusinessRootDigest,
+  finishDEntryA2Write,
   getDatabase,
   hasUnsettledDEntryRootEffects,
   pinDEntryEmployeeSession,
@@ -19,6 +21,7 @@ import {
   readCurrentPersonVmWakeRoster,
   readDEntryEmployeeSessionOrigin,
   readPersonVmWakeRoster,
+  recordDEntryA2Write,
   requireDEntryNativeIdentity,
   type DEntryAccountHostStore,
   type DEntryTaskClaim,
@@ -74,6 +77,10 @@ const inboxFacts = z.strictObject({
   observedCursor: z.number().int().nonnegative(),
   terminal: z.enum(['succeeded', 'failed']).nullable(),
 });
+const reverseWriteArgs = z.strictObject({
+  id: nativeId,
+  operationId: z.uuid(),
+});
 const reverseRequest = z.discriminatedUnion('command', [
   z.strictObject({
     command: z.literal('read-session'),
@@ -84,6 +91,16 @@ const reverseRequest = z.discriminatedUnion('command', [
     command: z.literal('register-child'),
     generation: z.uuid(),
     args: z.strictObject({ parent: nativeId, id: nativeId }),
+  }),
+  z.strictObject({
+    command: z.literal('begin-a2-write'),
+    generation: z.uuid(),
+    args: reverseWriteArgs,
+  }),
+  z.strictObject({
+    command: z.literal('finish-a2-write'),
+    generation: z.uuid(),
+    args: reverseWriteArgs,
   }),
 ]);
 type WebGuest = Awaited<
@@ -1005,7 +1022,6 @@ export function createProductionStageAAccountControl(input: {
         !timingSafeEqual(Buffer.from(secret), Buffer.from(entry.secret))
       )
         throw denied();
-      await assertExact(entry, signal, true);
       const chunks: Buffer[] = [];
       let bytes = 0;
       for await (const raw of request.iterator({ destroyOnReturn: false })) {
@@ -1018,33 +1034,71 @@ export function createProductionStageAAccountControl(input: {
       const body = reverseRequest.parse(
         JSON.parse(Buffer.concat(chunks).toString('utf8')),
       );
-      if (body.generation !== entry.host.generation) throw denied();
-      const origin = await currentOrigin(
-        entry,
-        body.command === 'read-session' ? body.args.id : body.args.parent,
-      );
-      if (!origin) throw denied();
-      const { workspaceId, personId, organizationId } = origin.binding;
-      const verify = (active: AbortSignal) => assertExact(entry, active, true);
+      const job = entry.job;
+      if (!job || body.generation !== entry.host.generation) throw denied();
+      const finishing = body.command === 'finish-a2-write';
+      const verify = async (active: AbortSignal) => {
+        if (!finishing) return assertExact(entry, active, true);
+        // Receipt-only access survives business freeze and Host retirement
+        // while the original Guest can still reach its authenticated egress.
+        active.throwIfAborted();
+        if (entries.get(entry.host.personId) !== entry || entry.job !== job)
+          throw denied();
+      };
+      await verify(signal);
+      const id =
+        body.command === 'register-child' ? body.args.parent : body.args.id;
+      const { personId, organizationId } = entry.host;
+      const origin = finishing ? null : await currentOrigin(entry, id);
+      if (!finishing && !origin) throw denied();
       return {
         context: {
           requestId: randomUUID(),
           sessionId: randomUUID(),
           actor: { type: 'user', id: personId },
           organizationId,
-          workspaceId,
+          workspaceId: origin?.binding.workspaceId ?? null,
           memberships: [],
           authenticatedAt: new Date().toISOString(),
         },
         assertCurrent: verify,
         async dispatch(response, active) {
           await verify(active);
-          const latest = await currentOrigin(
-            entry,
-            origin.binding.nativeSessionId,
-          );
+          if (body.command === 'finish-a2-write') {
+            await getDatabase().begin((tx) =>
+              finishDEntryA2Write(
+                tx,
+                entry.host,
+                job.jobId,
+                body.args.id,
+                body.args.operationId,
+              ),
+            );
+            active.throwIfAborted();
+            response.writeHead(204).end();
+            return;
+          }
+          const latest = await currentOrigin(entry, id);
           if (!latest) throw denied();
           let value = latest.binding;
+          if (body.command === 'begin-a2-write') {
+            await input.store.withWriter(entry.host, ({ tx }) =>
+              recordDEntryA2Write(
+                tx,
+                entry.host,
+                job.jobId,
+                value,
+                body.args.operationId,
+              ),
+            );
+            await verify(active);
+            response.writeHead(204).end();
+            return;
+          }
+          if (body.command === 'read-session')
+            await getDatabase().begin((tx) =>
+              assertDEntryA2WriteOpen(tx, value),
+            );
           if (body.command === 'register-child') {
             // The Guest registration request comes from agent/created, but
             // the independently persisted native ancestry still has to agree.

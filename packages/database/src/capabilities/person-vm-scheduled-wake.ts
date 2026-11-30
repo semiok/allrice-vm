@@ -118,7 +118,7 @@ function hasInvalidation(sql: ISql, receiptIds: readonly string[]) {
 
 async function readWakeRosterEntries(
   tx: TransactionSql,
-  binding: PersonVmBinding,
+  binding: Pick<PersonVmBinding, 'organizationId' | 'personId'>,
   ids: readonly string[],
   lock: boolean | 'dispatch',
 ): Promise<PersonVmWebRoster | null> {
@@ -252,7 +252,7 @@ export async function readCurrentPersonVmWakeRoster(
  * assignment is still being materialized for this running account. */
 export async function readCurrentPersonVmWakeEmployee(
   tx: TransactionSql,
-  binding: PersonVmBinding,
+  binding: Pick<PersonVmBinding, 'organizationId' | 'personId'>,
   employeeInstanceId: string,
 ) {
   const roster = await readWakeRosterEntries(

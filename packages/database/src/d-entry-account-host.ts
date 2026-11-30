@@ -14,6 +14,7 @@ import {
 } from '@allrice/contracts';
 import type { TransactionSql } from 'postgres';
 import { getDatabase } from './core/client.ts';
+import { settleDEntryA2WritesAfterVmStop } from './d-entry-a2-write-revocation.ts';
 import { assertDEntryCutoverAdmission } from './d-entry-account-cutover.ts';
 import type { DEntryTaskExecutionTransition } from './d-entry-task-queue.ts';
 
@@ -755,13 +756,26 @@ export function createDEntryAccountHostStore(
     async confirmStopped(proof: DEntryAccountHostStop) {
       return sql.begin(async (tx) => {
         const key = proof.host;
+        let writeNamespacesStopped = false;
         if (proof.kind === 'vm-stopped') {
-          const [physical] = await tx`select phase from person_virtual_machines
-            where person_id=${key.personId} and organization_id=${key.organizationId}
-              and vm_id=${key.vmId} and instance_id=${key.instanceId}
-              and lease_epoch=${key.leaseEpoch} for share`;
+          const [physical] = await tx<
+            { phase: string; write_namespaces_stopped: boolean }[]
+          >`select vm.phase, (
+              vm.phase in ('stopped','cold') and vm.stopped_at is not null
+              and vm.egress_receipt is null and exists (
+                select 1 from person_vm_audit a where a.vm_id=vm.vm_id
+                  and a.person_id=vm.person_id and a.organization_id=vm.organization_id
+                  and a.lease_epoch=vm.lease_epoch and a.result='succeeded'
+                  and a.action in ('stop','capacity.release')
+              )
+            ) as write_namespaces_stopped
+            from person_virtual_machines vm
+            where vm.person_id=${key.personId} and vm.organization_id=${key.organizationId}
+              and vm.vm_id=${key.vmId} and vm.instance_id=${key.instanceId}
+              and vm.lease_epoch=${key.leaseEpoch} for share of vm`;
           if (physical?.phase === 'running' || physical?.phase === 'starting')
             return false;
+          writeNamespacesStopped = physical?.write_namespaces_stopped === true;
         }
         const row = await lockHost(tx, proof.host.personId);
         if (!row || !sameDEntryAccountHost(row.key, proof.host)) return false;
@@ -773,6 +787,8 @@ export function createDEntryAccountHostStore(
           (row.stopReason === 'idle' && proof.kind !== 'vm-stopped')
         )
           return false;
+        if (writeNamespacesStopped && row.jobId)
+          await settleDEntryA2WritesAfterVmStop(tx, key, proof.receiptId);
         if (row.phase === 'stopped') return true;
         await tx`update allrice_d_entry_account_hosts set phase='stopped',
           stop_reason=${row.stopReason ?? 'crash'},stop_receipt=${proof.receiptId}

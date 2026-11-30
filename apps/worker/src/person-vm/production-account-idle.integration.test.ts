@@ -204,7 +204,20 @@ suite('production account idle ownership', () => {
       await observe(3_601_000);
       await observe(4_200_000);
       expect(stopped).not.toHaveBeenCalled();
-      await expect(observe(4_201_000)).resolves.toEqual({
+      const unresolved = randomUUID();
+      await db`insert into allrice_d_entry_a2_write_operations
+        (operation_id,organization_id,workspace_id,person_id,employee_instance_id,employee_id,
+          vm_id,instance_id,lease_epoch,generation,job_id,native_session_id)
+        values (${unresolved},${host.organizationId},${randomUUID()},${host.personId},${randomUUID()},${randomUUID()},
+          ${host.vmId},${host.instanceId},${host.leaseEpoch},${randomUUID()},'old-job','old-session')`;
+      await observe(4_201_000);
+      expect(stopped).not.toHaveBeenCalled();
+      await db`update allrice_d_entry_a2_write_operations
+        set finished_at=clock_timestamp(),completion_kind='guest-joined'
+        where operation_id=${unresolved}`;
+      await observe(4_202_000);
+      await observe(4_802_000);
+      await expect(observe(5_402_000)).resolves.toEqual({
         kind: 'wake-required',
       });
       expect(stopped).toHaveBeenCalledOnce();

@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { posix } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -80,6 +81,15 @@ type ShellAuthority = {
   signal: AbortSignal;
 };
 
+type AccountEmployeeWriteObservation = Readonly<{
+  register(
+    nativeSessionId: string,
+    operationId: string,
+    signal: AbortSignal,
+  ): Promise<void>;
+  finish(nativeSessionId: string, operationId: string): Promise<void>;
+}>;
+
 function outputTail(limit: number) {
   let end = 0;
   let tail = Buffer.alloc(0);
@@ -119,6 +129,7 @@ export function createAccountShellExecutor(
   ShellExecutorBase: ShellExecutorClass,
   current: AsyncLocalStorage<ShellAuthority>,
   linux: Pick<AccountGuest, 'run'>,
+  writes?: AccountEmployeeWriteObservation,
 ): CordisPlugin {
   const resolved = new WeakMap<ShellExecSpec, ShellAuthority>();
   return class AccountShell extends ShellExecutorBase {
@@ -177,15 +188,20 @@ export function createAccountShellExecutor(
         ...(spec.signal ? [spec.signal] : []),
       ]);
       signal.throwIfAborted();
-      const timer = setTimeout(() => deadline.abort(timedOut), spec.timeoutMs);
       const mode = spec.sandboxPolicy!.mode;
+      if (mode === 'workspace-write' && !writes) throw Error(unavailable);
+      const operationId = mode === 'workspace-write' ? randomUUID() : undefined;
+      const timer = setTimeout(() => deadline.abort(timedOut), spec.timeoutMs);
       const stdout = outputTail(spec.stdoutMaxBytes);
       const stderr = outputTail(maximumOutputBytes);
       const sandbox = { mode, denied: false };
       let exitCode: ShellExecution['exitCode'] = null;
       let exitSignal: ShellExecution['signal'] = null;
       let status: ShellExecution['status'] = 'running';
-      const { cwd } = owner.binding;
+      const { cwd, nativeSessionId } = owner.binding;
+      const finish = operationId
+        ? () => writes!.finish(nativeSessionId, operationId)
+        : undefined;
       let execution;
       try {
         // workdir is bound below the authorized employee root. Shell reads
@@ -197,14 +213,17 @@ export function createAccountShellExecutor(
               spec.workdir.replaceAll("'", "'\\''") +
               "' || exit $?\n" +
               spec.command;
+        if (operationId)
+          await writes!.register(nativeSessionId, operationId, signal);
         execution = await linux.run(
-          owner.binding.nativeSessionId,
+          nativeSessionId,
           {
             entry: 'shell',
             command,
             readOnly: mode === 'read-only',
           },
           signal,
+          finish,
         );
       } catch (error) {
         clearTimeout(timer);
@@ -216,7 +235,12 @@ export function createAccountShellExecutor(
           // Foreground Bash accepts no caller input, so send EOF before joining.
           execution.stdin.end();
           const [exit, out, err] = await Promise.allSettled([
-            execution.done,
+            execution.done.then(async (receipt) => {
+              // A positive A2 join includes namespace, stream and directory
+              // cleanup. The operation still needs its receipt on caller abort.
+              await finish?.();
+              return receipt;
+            }),
             stdout.read(execution.stdout),
             stderr.read(execution.stderr),
           ]);
@@ -436,6 +460,7 @@ export async function installAccountEmployeeTools(
     modules: AccountEmployeeToolModules;
     plugins: PresetDefinition['plugins'];
     linux: Pick<AccountGuest, 'run'>;
+    writes: AccountEmployeeWriteObservation;
     readCurrent: ReadCurrent;
     lifetime: AbortSignal;
   },
@@ -449,7 +474,12 @@ export async function installAccountEmployeeTools(
     lifetime: input.lifetime,
   });
   await ctx.plugin(
-    createAccountShellExecutor(input.modules.shell, current, input.linux),
+    createAccountShellExecutor(
+      input.modules.shell,
+      current,
+      input.linux,
+      input.writes,
+    ),
   );
   async function mount(
     scope: Context,

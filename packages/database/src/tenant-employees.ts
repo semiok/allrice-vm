@@ -2,6 +2,7 @@ import {
   cancelEmployeeAccessRuns,
   employeeAccessTransaction,
 } from './employees/employee-access-cancellation.ts';
+import type { TransactionSql } from 'postgres';
 import {
   PlatformEmployeeDefinitionSchema,
   PlatformEmployeeRuntimeProfileSchema,
@@ -11,6 +12,10 @@ import {
   type RequestContext,
 } from '@allrice/contracts';
 import { getDatabase } from './core/client.ts';
+import {
+  requireDEntryA2RevocationDrain,
+  withDEntryA2RevocationDrain,
+} from './d-entry-a2-write-revocation.ts';
 import { DataAccessError } from './data.ts';
 import {
   requireTenantAdministrationAuthority,
@@ -126,7 +131,7 @@ export async function changeAdminTenantEmployee(
   const organizationId = UuidSchema.parse(organizationInput),
     change = TenantEmployeeChangeSchema.parse(input),
     sql = getDatabase();
-  return employeeAccessTransaction(sql, async (tx) => {
+  const mutate = async (tx: TransactionSql) => {
     await requireTenantAdministrationAuthority(context, tx);
     await requireTenantAdministrationTarget(
       tx,
@@ -180,6 +185,12 @@ export async function changeAdminTenantEmployee(
       if (existing.revision_id !== change.revisionId)
         throw new TenantEmployeeError('employee_changed');
       if (change.action === 'withdraw') {
+        await requireDEntryA2RevocationDrain(tx, {
+          kind: 'assignment',
+          organizationId,
+          workspaceId: change.workspaceId,
+          employeeId: existing.tenant_employee_id,
+        });
         await tx`update allrice_platform_employee_tenant_assignments set active=false,is_default=false,updated_at=clock_timestamp() where id=${existing.id}`;
         await tx`update allrice_employee_assignments set active=false,is_default=false,updated_at=clock_timestamp()
           where organization_id=${organizationId} and workspace_id=${change.workspaceId} and employee_id=${existing.tenant_employee_id}`;
@@ -227,5 +238,9 @@ export async function changeAdminTenantEmployee(
       values(${organizationId},${change.workspaceId},${context.actor.id},${`tenant.employee.${change.action}`},'platform_employee',${change.employeeId},'recorded',${change.note || 'tenant_employee_management'},${context.requestId},
         ${tx.json({ actorOrganizationId: context.organizationId, revisionId: change.revisionId, previousVersion: existing?.version ?? null })})`;
     return { changed: true };
-  });
+  };
+  return withDEntryA2RevocationDrain(
+    (run) => employeeAccessTransaction(sql, run),
+    mutate,
+  );
 }

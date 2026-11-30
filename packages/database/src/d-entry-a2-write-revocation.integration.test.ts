@@ -1,0 +1,401 @@
+import { randomUUID } from 'node:crypto';
+import { dEntryEmployeeAgentPresetId } from '@allrice/contracts';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import * as database from './core/client.ts';
+import {
+  assertDEntryA2WriteOpen,
+  finishDEntryA2Write,
+  hasUnfinishedDEntryA2Writes,
+  recordDEntryA2Write,
+  requireDEntryA2RevocationDrain,
+  withDEntryA2RevocationDrain,
+} from './d-entry-a2-write-revocation.ts';
+import { createDEntryAccountHostStore } from './d-entry-account-host.ts';
+import {
+  claimDEntryEmployeeSessionRoot,
+  pinDEntryEmployeeSession,
+} from './d-entry-employee-session.ts';
+import { dEntryReleasePolicyKey } from './d-entry-release-policy.ts';
+import { createEmployeeInstance } from './employees/employee-instances.ts';
+import { authenticateSession, createSession } from './identity.ts';
+import { createRunAuthorityFixture } from './run-authority.fixture.ts';
+import { createRuntimeFixtureDatabase } from './runtime.fixture.ts';
+import { createChatSession } from './workspace/service.ts';
+
+const suite =
+  process.env.ALLRICE_RUN_DB_INTEGRATION === '1' ? describe : describe.skip;
+const denied = { code: 'authorization_denied' };
+
+suite('A2 durable write admission and revocation on PostgreSQL', () => {
+  let fixture: Awaited<ReturnType<typeof createRuntimeFixtureDatabase>>;
+
+  beforeAll(async () => {
+    vi.stubEnv('ALLRICE_DSH_NATIVE_ARTIFACT_ID', 'sha256:' + 'a'.repeat(64));
+    fixture = await createRuntimeFixtureDatabase({ ownSchemaOnly: true });
+    vi.spyOn(database, 'getDatabase').mockReturnValue(fixture.db);
+  }, 120_000);
+
+  afterAll(async () => {
+    try {
+      await fixture?.close();
+    } finally {
+      vi.restoreAllMocks();
+      vi.unstubAllEnvs();
+    }
+  }, 30_000);
+
+  async function setup() {
+    const { db } = fixture;
+    const f = await createRunAuthorityFixture(db, { configure: false });
+    const login = await createSession(f.user);
+    const context = await authenticateSession(login.token, {
+      organizationId: f.org,
+      workspaceId: f.workspace,
+    });
+    if (!context) throw Error('fixture login failed');
+    await db`delete from allrice_settings where scope_type='system' and key=${dEntryReleasePolicyKey}`;
+    await db`insert into allrice_settings(scope_type,key,value)
+      values ('system',${dEntryReleasePolicyKey},${db.json({
+        revision: randomUUID(),
+        defaultGeneration: '3.x',
+        selections: [{ organizationId: f.org, personId: f.user }],
+      })})`;
+
+    const vm = {
+      organizationId: f.org,
+      personId: f.user,
+      vmId: randomUUID(),
+      instanceId: randomUUID(),
+      leaseEpoch: 1,
+    };
+    await db`insert into person_virtual_machines
+      (person_id,organization_id,vm_id,instance_id,lease_epoch,phase,disk_tier,native_created,egress_receipt,verified_web_slot_capacity)
+      values (${vm.personId},${vm.organizationId},${vm.vmId},${vm.instanceId},${vm.leaseEpoch},
+        'running','warm',true,'{}',20)`;
+    const store = createDEntryAccountHostStore(db);
+    const { record } = await store.reserve(vm);
+    const host = record.key;
+    const jobId = 'a2-fixture-' + host.generation;
+    await store.registerJob(host, jobId);
+    await store.publishReady(host);
+
+    async function employeeSession(name: string) {
+      const employee = await createEmployeeInstance(context!, {
+        expectedOwnerId: f.user,
+        workspaceId: f.workspace,
+        requestId: randomUUID(),
+        profile: { name },
+      });
+      const thread = await createChatSession(
+        context!,
+        {
+          workspaceId: f.workspace,
+          employeeInstanceId: employee.id,
+          title: 'A2 write revocation fixture',
+        },
+        { executionGeneration: '4.0' },
+      );
+      const target = {
+        organizationId: f.org,
+        personId: f.user,
+        vmId: vm.vmId,
+        workspaceId: f.workspace,
+        employeeInstanceId: employee.id,
+        threadId: thread.id,
+        nativeWorkspaceId: randomUUID(),
+        cwd: '/work/employees/' + employee.id,
+      };
+      const preset = {
+        agentPreset: dEntryEmployeeAgentPresetId(
+          employee.id,
+          employee.revision,
+          employee.source.employeeVersionId,
+        ),
+        employeeRevision: employee.revision,
+        employeeVersionId: employee.source.employeeVersionId,
+      };
+      const proposed = {
+        ...target,
+        nativeSessionId: randomUUID(),
+        parentNativeSessionId: null,
+        preset,
+      };
+      const binding = await db.begin(async (tx) => {
+        const claim = await claimDEntryEmployeeSessionRoot(tx, target, {
+          ...preset,
+          instructions: 'isolated fixture',
+        });
+        expect(claim).toBeTruthy();
+        return pinDEntryEmployeeSession(tx, proposed);
+      });
+      const [assignment] = await db<{ employee_id: string }[]>`
+        select employee_id from allrice_employee_assignments where id=${employee.assignmentId}`;
+      if (!assignment) throw Error('fixture assignment missing');
+      return {
+        binding,
+        employeeId: assignment.employee_id,
+        assignmentId: employee.assignmentId,
+        start(operationId: string) {
+          return store.withWriter(host, ({ tx }) =>
+            recordDEntryA2Write(tx, host, jobId, binding, operationId),
+          );
+        },
+        finish(operationId: string) {
+          return db.begin((tx) =>
+            finishDEntryA2Write(
+              tx,
+              host,
+              jobId,
+              binding.nativeSessionId,
+              operationId,
+            ),
+          );
+        },
+        open() {
+          return db.begin((tx) => assertDEntryA2WriteOpen(tx, binding));
+        },
+      };
+    }
+    return { db, f, host, jobId, store, employeeSession };
+  }
+
+  it('commits a scoped freeze before waiting, keeps sibling writes open, and commits after the exact namespace join', async () => {
+    const { db, f, host, jobId, employeeSession } = await setup();
+    const a = await employeeSession('A2 revocation A');
+    const b = await employeeSession('A2 revocation B');
+    const operationId = randomUUID();
+    await expect(
+      db.begin((tx) =>
+        recordDEntryA2Write(tx, host, 'wrong-job', a.binding, randomUUID()),
+      ),
+    ).rejects.toMatchObject(denied);
+    await a.start(operationId);
+    await expect(a.start(operationId)).rejects.toMatchObject(denied);
+    expect(await hasUnfinishedDEntryA2Writes(host, db)).toBe(true);
+    await expect(
+      db.begin((tx) =>
+        finishDEntryA2Write(
+          tx,
+          host,
+          jobId,
+          b.binding.nativeSessionId,
+          operationId,
+        ),
+      ),
+    ).rejects.toMatchObject(denied);
+
+    const authorized = vi.fn();
+    const mutation = withDEntryA2RevocationDrain(
+      (run) => db.begin(run),
+      async (tx) => {
+        authorized();
+        await requireDEntryA2RevocationDrain(tx, {
+          kind: 'instance',
+          organizationId: f.org,
+          workspaceId: f.workspace,
+          employeeInstanceId: a.binding.employeeInstanceId,
+        });
+        await tx`update allrice_employee_instances set archived_at=clock_timestamp()
+          where id=${a.binding.employeeInstanceId}`;
+      },
+    );
+    try {
+      await vi.waitFor(async () => {
+        expect(
+          await db`select subject_id from allrice_d_entry_a2_revocation_freezes where organization_id=${f.org}`,
+        ).toEqual([{ subject_id: a.binding.employeeInstanceId }]);
+      });
+      const [archive] =
+        await db`select archived_at from allrice_employee_instances where id=${a.binding.employeeInstanceId}`;
+      expect(archive?.archived_at).toBeNull();
+      await expect(a.open()).rejects.toMatchObject(denied);
+      await expect(a.start(randomUUID())).rejects.toMatchObject(denied);
+      await expect(b.open()).resolves.toBeUndefined();
+      const siblingOperation = randomUUID();
+      await b.start(siblingOperation);
+      await b.finish(siblingOperation);
+    } finally {
+      await a.finish(operationId);
+      await mutation;
+    }
+    expect(authorized).toHaveBeenCalledTimes(2);
+    expect(
+      await db`select subject_id from allrice_d_entry_a2_revocation_freezes where organization_id=${f.org}`,
+    ).toEqual([]);
+    await expect(a.start(randomUUID())).rejects.toMatchObject(denied);
+    await expect(a.finish(operationId)).resolves.toBeUndefined();
+    expect(await hasUnfinishedDEntryA2Writes(host, db)).toBe(false);
+  }, 30_000);
+
+  it('retains the organization member freeze after busy or stale authorization and clears it in a fresh authorized transaction', async () => {
+    const { db, f, host, employeeSession } = await setup();
+    const a = await employeeSession('A2 member revocation');
+    const operationId = randomUUID();
+    await a.start(operationId);
+    const revoke = (authorized: () => void) =>
+      withDEntryA2RevocationDrain(
+        (run) => db.begin(run),
+        async (tx) => {
+          authorized();
+          await requireDEntryA2RevocationDrain(tx, {
+            kind: 'member',
+            organizationId: f.org,
+            workspaceId: null,
+            personId: f.user,
+          });
+          await tx`update allrice_memberships set active=false where id=${f.membership}`;
+        },
+      );
+    await expect(revoke(() => {})).rejects.toThrow('employee_access_busy');
+    await expect(a.open()).rejects.toMatchObject(denied);
+    expect(await hasUnfinishedDEntryA2Writes(host, db)).toBe(true);
+
+    await a.finish(operationId);
+    await expect(
+      revoke(() => {
+        throw Error('fixture_stale_cas');
+      }),
+    ).rejects.toThrow('fixture_stale_cas');
+    expect(
+      await db`select workspace_id from allrice_d_entry_a2_revocation_freezes where organization_id=${f.org}`,
+    ).toEqual([{ workspace_id: null }]);
+    await expect(a.open()).rejects.toMatchObject(denied);
+    await revoke(() => {});
+    expect(
+      await db`select workspace_id from allrice_d_entry_a2_revocation_freezes where organization_id=${f.org}`,
+    ).toEqual([]);
+    await expect(a.open()).rejects.toMatchObject(denied);
+  }, 30_000);
+
+  it('releases an assignment freeze after a joined write and a confirmed competing revision', async () => {
+    const { db, f, employeeSession } = await setup();
+    const a = await employeeSession('A2 assignment revocation');
+    const operationId = randomUUID();
+    const stale = Error('fixture_stale_cas');
+    await a.start(operationId);
+    const [before] = await db<{ revision: number }[]>`
+      select revision from allrice_employee_instances where id=${a.binding.employeeInstanceId}`;
+    const mutation = withDEntryA2RevocationDrain(
+      (run) => db.begin(run),
+      async (tx) => {
+        const [current] = await tx<{ revision: number }[]>`
+          select revision from allrice_employee_instances
+          where id=${a.binding.employeeInstanceId} for update`;
+        if (current?.revision !== before?.revision) throw stale;
+        await requireDEntryA2RevocationDrain(tx, {
+          kind: 'assignment',
+          organizationId: f.org,
+          workspaceId: f.workspace,
+          employeeId: a.employeeId,
+        });
+        await tx`update allrice_employee_assignments set active=false where id=${a.assignmentId}`;
+      },
+    );
+    const rejection = expect(mutation).rejects.toBe(stale);
+    try {
+      await vi.waitFor(async () => {
+        expect(
+          await db`select subject_id from allrice_d_entry_a2_revocation_freezes where organization_id=${f.org}`,
+        ).toEqual([{ subject_id: a.employeeId }]);
+      });
+      await expect(a.open()).rejects.toMatchObject(denied);
+      await db`update allrice_employee_instances set revision=revision+1 where id=${a.binding.employeeInstanceId}`;
+    } finally {
+      await a.finish(operationId);
+      await rejection;
+    }
+    expect(
+      await db`select subject_id from allrice_d_entry_a2_revocation_freezes where organization_id=${f.org}`,
+    ).toEqual([]);
+    await expect(a.open()).resolves.toBeUndefined();
+  }, 30_000);
+
+  it('settles prior Host generations only with exact positive physical stop evidence', async () => {
+    const { db, f, host, jobId, store, employeeSession } = await setup();
+    const a = await employeeSession('A2 physical stop A');
+    const operationId = randomUUID();
+    await a.start(operationId);
+    await expect(
+      store.confirmStopped({
+        kind: 'vm-stopped',
+        host,
+        receiptId: randomUUID(),
+      }),
+    ).resolves.toBe(false);
+    expect(await hasUnfinishedDEntryA2Writes(host, db)).toBe(true);
+    await store.confirmStopped({
+      kind: 'job-joined',
+      host,
+      jobId,
+      receiptId: randomUUID(),
+    });
+    expect(await hasUnfinishedDEntryA2Writes(host, db)).toBe(true);
+    const nextHost = (await store.reserve(host)).record.key;
+    expect(nextHost.generation).not.toBe(host.generation);
+    const nextJob = 'a2-fixture-' + nextHost.generation;
+    await store.registerJob(nextHost, nextJob);
+    await store.publishReady(nextHost);
+    const nextOperationId = randomUUID();
+    await store.withWriter(nextHost, ({ tx }) =>
+      recordDEntryA2Write(tx, nextHost, nextJob, a.binding, nextOperationId),
+    );
+    const proveStop = () =>
+      store.confirmStopped({
+        kind: 'vm-stopped',
+        host: nextHost,
+        receiptId: randomUUID(),
+      });
+    await db`update person_virtual_machines set phase='failed', egress_receipt=null
+      where person_id=${host.personId}`;
+    await proveStop();
+    expect(await hasUnfinishedDEntryA2Writes(host, db)).toBe(true);
+    await db`update person_virtual_machines set phase='stopped', stopped_at=clock_timestamp()
+      where person_id=${host.personId}`;
+    await proveStop();
+    expect(await hasUnfinishedDEntryA2Writes(host, db)).toBe(true);
+    await db`insert into person_vm_audit
+      (vm_id,person_id,organization_id,request_id,action,result,lease_epoch)
+      values (${host.vmId},${host.personId},${f.org},${randomUUID()},'stop','succeeded',${host.leaseEpoch})`;
+    await expect(
+      store.confirmStopped({
+        kind: 'vm-stopped',
+        host,
+        receiptId: randomUUID(),
+      }),
+    ).resolves.toBe(false);
+    await expect(
+      store.confirmStopped({
+        kind: 'vm-stopped',
+        host: { ...nextHost, instanceId: randomUUID() },
+        receiptId: randomUUID(),
+      }),
+    ).resolves.toBe(false);
+    expect(await hasUnfinishedDEntryA2Writes(host, db)).toBe(true);
+
+    const receiptId = randomUUID();
+    await store.confirmStopped({
+      kind: 'vm-stopped',
+      host: nextHost,
+      receiptId,
+    });
+    expect(await hasUnfinishedDEntryA2Writes(host, db)).toBe(false);
+    await a.finish(operationId);
+    const settled = await db`select job_id,completion_kind,stop_receipt
+      from allrice_d_entry_a2_write_operations where operation_id in (${operationId},${nextOperationId})`;
+    expect(settled).toHaveLength(2);
+    expect(settled).toEqual(
+      expect.arrayContaining([
+        {
+          job_id: jobId,
+          completion_kind: 'vm-stopped',
+          stop_receipt: receiptId,
+        },
+        {
+          job_id: nextJob,
+          completion_kind: 'vm-stopped',
+          stop_receipt: receiptId,
+        },
+      ]),
+    );
+  }, 30_000);
+});

@@ -89,7 +89,9 @@ it('keeps the account guard isolated to its owning Cordis scope', async () => {
   }
 });
 
-async function managedFixture() {
+async function managedFixture(
+  mode: 'read-only' | 'workspace-write' = 'read-only',
+) {
   const ctx = new Context();
   await ctx.plugin(SystemPrompt, {});
   await ctx.plugin(SessionProjectionRegistry);
@@ -114,7 +116,12 @@ async function managedFixture() {
       agentPreset: 'fixture-preset',
     },
   } satisfies DEntryEmployeeSessionBinding;
-  const readOnly = { mode: 'read-only' } as const;
+  const register = vi.fn<
+    (id: string, operationId: string, signal: AbortSignal) => Promise<void>
+  >(async () => {});
+  const finish = vi.fn<(id: string, operationId: string) => Promise<void>>(
+    async () => {},
+  );
   const append = vi.fn();
   const agent = {
     id: nativeSessionId,
@@ -209,7 +216,7 @@ async function managedFixture() {
     ensure: async () => binding.cwd,
   } as unknown as Context['workingDirectory']);
   ctx.provide('sandboxPolicy', {
-    resolve: () => readOnly,
+    resolve: () => ({ mode }),
   });
   ctx.provide('userQuestions', {} as Context['userQuestions']);
 
@@ -220,6 +227,7 @@ async function managedFixture() {
       installAccountEmployeeTools(scope, {
         modules,
         linux: { run: shell },
+        writes: { register, finish },
         plugins: [
           { name: '@deepseek-ai/dsh-tool-bash' },
           { name: '@deepseek-ai/dsh-tool-ask-user' },
@@ -253,6 +261,8 @@ async function managedFixture() {
     peer,
     binding,
     shell,
+    register,
+    finish,
     call,
     readCurrent,
     revoke() {
@@ -305,7 +315,7 @@ it('sends EOF to a native foreground Bash command after the A2 startup byte', as
 it.each(['denied', 'unreachable', 'rebound'] as const)(
   'interrupts an installed native Bash tool and waits for its join when running authority is %s',
   async (failure) => {
-    const h = await managedFixture();
+    const h = await managedFixture('workspace-write');
     const started = vi.fn();
     const exited = vi.fn();
     let confirmJoin!: () => void;
@@ -353,6 +363,15 @@ it.each(['denied', 'unreachable', 'rebound'] as const)(
     try {
       await vi.waitFor(() => expect(started).toHaveBeenCalledOnce());
       expect(h.readCurrent).toHaveBeenCalledOnce();
+      expect(h.register).toHaveBeenCalledExactlyOnceWith(
+        h.binding.nativeSessionId,
+        expect.any(String),
+        expect.any(AbortSignal),
+      );
+      expect(h.register.mock.invocationCallOrder[0]).toBeLessThan(
+        h.shell.mock.invocationCallOrder[0]!,
+      );
+      const operationId = h.register.mock.calls[0]![1];
       const proven = await h.readCurrent.mock.results[0]!.value;
       h.readCurrent.mockImplementationOnce(async (_agent, signal) => {
         if (failure === 'unreachable')
@@ -371,11 +390,16 @@ it.each(['denied', 'unreachable', 'rebound'] as const)(
       expect(h.readCurrent).toHaveBeenCalledTimes(2);
       expect(h.readCurrent.mock.calls[1]?.[0]).toBe(h.agent);
       expect(settled).toBe(false);
+      expect(h.finish).not.toHaveBeenCalled();
       expect(await h.call('todo_write', { todos: [] }, h.peer)).toMatchObject({
         isError: false,
       });
       confirmJoin();
       expect(await result).toMatchObject({ isError: true });
+      expect(h.finish).toHaveBeenCalledExactlyOnceWith(
+        h.binding.nativeSessionId,
+        operationId,
+      );
     } finally {
       confirmJoin();
       await h.close();
@@ -383,6 +407,91 @@ it.each(['denied', 'unreachable', 'rebound'] as const)(
     }
   },
 );
+
+it('waits for the write registration acknowledgement before dispatch and settles a joined nonzero exit', async () => {
+  const h = await managedFixture('workspace-write');
+  let confirmRegistration!: () => void;
+  const registration = new Promise<void>((resolve) => {
+    confirmRegistration = resolve;
+  });
+  h.register.mockReturnValueOnce(registration);
+  const start = h.shell.getMockImplementation()!;
+  h.shell.mockImplementationOnce(async (...args) => {
+    const execution = await start(...args);
+    return {
+      ...execution,
+      done: execution.done.then((receipt) => ({ ...receipt, code: 7 })),
+    };
+  });
+  const result = h.call('bash', h.shellArgs);
+  try {
+    await vi.waitFor(() => expect(h.register).toHaveBeenCalledOnce());
+    expect(h.shell).not.toHaveBeenCalled();
+    confirmRegistration();
+    expect(await result).toMatchObject({
+      isError: false,
+      value: { kind: 'foreground', exitCode: 7 },
+    });
+    expect(h.finish).toHaveBeenCalledExactlyOnceWith(
+      h.binding.nativeSessionId,
+      h.register.mock.calls[0]![1],
+    );
+  } finally {
+    confirmRegistration();
+    await h.close();
+    await result;
+  }
+});
+
+it.each(['registration', 'unknown startup', 'unknown join'] as const)(
+  'retains durable write uncertainty when managed Bash has failed %s',
+  async (stage) => {
+    const h = await managedFixture('workspace-write');
+    const failure = Error('Evidence unavailable');
+    try {
+      if (stage === 'registration') h.register.mockRejectedValueOnce(failure);
+      if (stage === 'unknown startup') h.shell.mockRejectedValueOnce(failure);
+      if (stage === 'unknown join') {
+        const start = h.shell.getMockImplementation()!;
+        h.shell.mockImplementationOnce(async (...args) => {
+          const execution = await start(...args);
+          return {
+            ...execution,
+            done: execution.done.then(() => {
+              throw failure;
+            }),
+          };
+        });
+      }
+      expect(await h.call('bash', h.shellArgs)).toMatchObject({
+        isError: true,
+      });
+      expect(h.register).toHaveBeenCalledOnce();
+      expect(h.shell).toHaveBeenCalledTimes(stage === 'registration' ? 0 : 1);
+      expect(h.finish).not.toHaveBeenCalled();
+    } finally {
+      await h.close();
+    }
+  },
+);
+
+it('settles a writable native tool only when A2 attests a joined startup rejection', async () => {
+  const h = await managedFixture('workspace-write');
+  h.shell.mockImplementationOnce(async (_id, _request, _signal, joined) => {
+    await joined?.();
+    throw Error('A2 admission changed before launch');
+  });
+  try {
+    expect(await h.call('bash', h.shellArgs)).toMatchObject({ isError: true });
+    expect(h.register).toHaveBeenCalledOnce();
+    expect(h.finish).toHaveBeenCalledExactlyOnceWith(
+      h.binding.nativeSessionId,
+      h.register.mock.calls[0]![1],
+    );
+  } finally {
+    await h.close();
+  }
+});
 
 it('uses the native Bash contract to run only the authenticated employee shell and keeps native non-file tools', async () => {
   const h = await managedFixture();
@@ -400,7 +509,10 @@ it('uses the native Bash contract to run only the authenticated employee shell a
       h.binding.nativeSessionId,
       { entry: 'shell', command: 'printf valid', readOnly: true },
       expect.any(AbortSignal),
+      undefined,
     );
+    expect(h.register).not.toHaveBeenCalled();
+    expect(h.finish).not.toHaveBeenCalled();
     expect(await h.call('todo_write', { todos: [] })).toMatchObject({
       isError: false,
     });

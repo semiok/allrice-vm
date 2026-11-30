@@ -6,6 +6,7 @@ import {
 } from '@allrice/contracts';
 import {
   createDEntryTaskQueue,
+  hasUnfinishedDEntryA2Writes,
   runDEntryCutoverWrite,
   type DEntryAccountHostStore,
 } from '@allrice/database';
@@ -91,7 +92,11 @@ export function createProductionAccountIdle(input: {
       )
         throw unavailable();
       const sample = await readNative(host, signal);
-      if (!sample.quiet || !quietQueue(await queue.readHostActivity(host))) {
+      if (
+        !sample.quiet ||
+        !quietQueue(await queue.readHostActivity(host)) ||
+        (await hasUnfinishedDEntryA2Writes(host))
+      ) {
         clock.delete(personId);
         return operation(null);
       }
@@ -155,7 +160,8 @@ export function createProductionAccountIdle(input: {
                 if (
                   !sample.quiet ||
                   sample.revision !== window.revision ||
-                  !quietQueue(await queue.readHostActivity(host, owner))
+                  !quietQueue(await queue.readHostActivity(host, owner)) ||
+                  (await hasUnfinishedDEntryA2Writes(host))
                 )
                   throw unavailable();
                 checking.throwIfAborted();

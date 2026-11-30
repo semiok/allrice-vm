@@ -72,75 +72,90 @@ export function createLinuxAccountGuest(input: {
   const closing = new AbortController();
   const workers = new Set<ReturnType<typeof createLinuxEmployeeIsolation>>();
   let pendingClose: Promise<void> | undefined;
+  async function release(
+    worker: ReturnType<typeof createLinuxEmployeeIsolation>,
+  ) {
+    await worker.close();
+    workers.delete(worker);
+  }
   return {
     async run(
       sessionId: string,
       request: LinuxEmployeeRequest,
       caller: AbortSignal,
+      onStartupFailureJoined?: () => Promise<void>,
     ) {
       const signal = AbortSignal.any([input.lifetime, closing.signal, caller]);
-      signal.throwIfAborted();
-      if ('view' in request && request.view === 'shared')
-        throw Error('ACCOUNT_GUEST_SESSION_DENIED');
-      const current = await input.authority.readSession(sessionId, signal);
-      if (
-        !current ||
-        current.revoked.aborted ||
-        current.binding.nativeSessionId !== sessionId ||
-        !scopeMatches(input.binding, current.binding)
-      )
-        throw Error('ACCOUNT_GUEST_SESSION_DENIED');
-      const origin = current.binding;
-      signal.throwIfAborted();
-      const worker = createLinuxEmployeeIsolation(
-        {
-          binding: input.binding,
-          layout: linuxAccountEmployeeLayout(origin.employeeInstanceId),
-          revoked: AbortSignal.any([
-            input.lifetime,
-            closing.signal,
-            current.revoked,
-          ]),
-          async assertCurrent(_request, active) {
-            const live = await input.authority.readSession(sessionId, active);
-            if (
-              !live ||
-              live.revoked.aborted ||
-              !scopeMatches(input.binding, live.binding) ||
-              live.binding.nativeSessionId !== sessionId ||
-              live.binding.employeeInstanceId !== origin.employeeInstanceId ||
-              live.binding.threadId !== origin.threadId ||
-              live.binding.preset.agentPreset !== origin.preset.agentPreset
-            )
-              throw Error('ACCOUNT_GUEST_SESSION_DENIED');
-          },
-          async readViews(operation, active) {
-            const snapshots = await input.authority.readCapabilityViews(
-              origin,
-              operation,
-              active,
-            );
-            // Stage A only mounts capabilities authorized for the current employee.
-            if (snapshots.some(({ view }) => view !== 'capabilities'))
-              throw Error('ACCOUNT_GUEST_SESSION_DENIED');
-            return snapshots;
-          },
-        },
-        input.seal,
-      );
-      workers.add(worker);
-      async function release() {
-        await worker.close();
-        workers.delete(worker);
-      }
+      let worker: ReturnType<typeof createLinuxEmployeeIsolation> | undefined;
       try {
-        const execution = await worker.start(request, signal);
+        signal.throwIfAborted();
+        if ('view' in request && request.view === 'shared')
+          throw Error('ACCOUNT_GUEST_SESSION_DENIED');
+        const current = await input.authority.readSession(sessionId, signal);
+        if (
+          !current ||
+          current.revoked.aborted ||
+          current.binding.nativeSessionId !== sessionId ||
+          !scopeMatches(input.binding, current.binding)
+        )
+          throw Error('ACCOUNT_GUEST_SESSION_DENIED');
+        const origin = current.binding;
+        signal.throwIfAborted();
+        const admitted = createLinuxEmployeeIsolation(
+          {
+            binding: input.binding,
+            layout: linuxAccountEmployeeLayout(origin.employeeInstanceId),
+            revoked: AbortSignal.any([
+              input.lifetime,
+              closing.signal,
+              current.revoked,
+            ]),
+            async assertCurrent(_request, active) {
+              const live = await input.authority.readSession(sessionId, active);
+              if (
+                !live ||
+                live.revoked.aborted ||
+                !scopeMatches(input.binding, live.binding) ||
+                live.binding.nativeSessionId !== sessionId ||
+                live.binding.employeeInstanceId !== origin.employeeInstanceId ||
+                live.binding.threadId !== origin.threadId ||
+                live.binding.preset.agentPreset !== origin.preset.agentPreset
+              )
+                throw Error('ACCOUNT_GUEST_SESSION_DENIED');
+            },
+            async readViews(operation, active) {
+              const snapshots = await input.authority.readCapabilityViews(
+                origin,
+                operation,
+                active,
+              );
+              // Stage A only mounts capabilities authorized for the current employee.
+              if (snapshots.some(({ view }) => view !== 'capabilities'))
+                throw Error('ACCOUNT_GUEST_SESSION_DENIED');
+              return snapshots;
+            },
+          },
+          input.seal,
+        );
+        worker = admitted;
+        workers.add(admitted);
+        const execution = await admitted.start(request, signal);
         // Report completion only after A2 also releases the pinned directory.
-        const done = execution.done.finally(release);
+        const done = execution.done.finally(() => release(admitted));
         void done.catch(() => {});
         return { ...execution, done };
       } catch (error) {
-        await release();
+        try {
+          if (worker) await release(worker);
+          // No worker was opened, or its actual close confirmed the join.
+          // A failed close cannot acknowledge the outstanding write.
+          await onStartupFailureJoined?.();
+        } catch (cleanup) {
+          throw new AggregateError(
+            [error, cleanup],
+            'ACCOUNT_GUEST_RUN_SETTLEMENT_UNCONFIRMED',
+          );
+        }
         throw error;
       }
     },

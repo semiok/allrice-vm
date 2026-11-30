@@ -15,6 +15,15 @@ export * from './identity.ts';
 export * from './d-entry.ts';
 export * from './d-entry-release-policy.ts';
 export * from './d-entry-admission.ts';
+export {
+  assertDEntryA2WriteOpen,
+  finishDEntryA2Write,
+  hasUnfinishedDEntryA2Writes,
+  recordDEntryA2Write,
+  requireDEntryA2RevocationDrain,
+  withDEntryA2RevocationDrain,
+  type DEntryA2RevocationScope,
+} from './d-entry-a2-write-revocation.ts';
 export * from './d-entry-native-root.ts';
 export * from './d-entry-employee-session.ts';
 export * from './d-entry-task-queue.ts';

@@ -143,11 +143,16 @@ export async function apply(ctx: Context, config: Configuration) {
     throw Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE');
 
   function reverse(
-    command: 'read-session' | 'register-child',
+    command:
+      'read-session' | 'register-child' | 'begin-a2-write' | 'finish-a2-write',
     args: object,
     signal: AbortSignal,
   ) {
-    const active = AbortSignal.any([signal, closing.signal]);
+    // A2 joins still need to settle the original receipt during retirement.
+    const active =
+      command === 'finish-a2-write'
+        ? signal
+        : AbortSignal.any([signal, closing.signal]);
     active.throwIfAborted();
     return fetch(new URL('/v1/account-control', reverseOrigin), {
       method: 'POST',
@@ -169,6 +174,19 @@ export async function apply(ctx: Context, config: Configuration) {
     const binding = (await response.json()) as DEntryEmployeeSessionBinding;
     signal.throwIfAborted();
     return { binding, revoked: closing.signal };
+  }
+
+  async function observeWrite(
+    command: 'begin-a2-write' | 'finish-a2-write',
+    id: string,
+    operationId: string,
+    signal: AbortSignal,
+  ) {
+    const response = await reverse(command, { id, operationId }, signal);
+    if (response.status !== 204) {
+      await response.body?.cancel();
+      throw Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE');
+    }
   }
 
   const guest = await createStageAAccountGuest(ctx, {
@@ -198,6 +216,19 @@ export async function apply(ctx: Context, config: Configuration) {
     modules: await loadAccountEmployeeToolModules(config.cliPath),
     plugins: config.plugins,
     linux: guest.linux,
+    writes: {
+      register(id, operationId, signal) {
+        return observeWrite('begin-a2-write', id, operationId, signal);
+      },
+      finish(id, operationId) {
+        return observeWrite(
+          'finish-a2-write',
+          id,
+          operationId,
+          AbortSignal.timeout(3_000),
+        );
+      },
+    },
     lifetime: closing.signal,
     async readCurrent(agent, active) {
       const current = await readSession(agent.id, active);
