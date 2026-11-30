@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import type { TransactionSql } from 'postgres';
 import {
   DEntryEmployeeSessionBindingSchema,
@@ -188,11 +189,25 @@ export async function claimDEntryEmployeeSessionRoot(
       and workspace_id=${target.workspaceId} and person_id=${target.personId}
       and employee_instance_id=${target.employeeInstanceId} and instructions=${instructions}`;
   if (!material) return deny();
+  const operationId = randomUUID();
   const [claim] = await tx`insert into allrice_d_entry_employee_root_claims
-    (thread_id,vm_id,native_workspace_id,preset_id)
-    values (${target.threadId},${target.vmId},${target.nativeWorkspaceId},${agentPreset})
+    (thread_id,operation_id,vm_id,native_workspace_id,preset_id)
+    values (${target.threadId},${operationId},${target.vmId},${target.nativeWorkspaceId},${agentPreset})
     on conflict (thread_id) do nothing returning thread_id`;
-  return Boolean(claim);
+  return claim ? operationId : null;
+}
+
+/** The dispatch owner calls this only if its actual native create was never
+ * invoked. An aborted signal after dispatch is not an unsent receipt. */
+export async function releaseUnsentDEntryEmployeeSessionRoot(
+  target: DEntryEmployeeSessionTarget,
+  operationId: string,
+) {
+  const sql = getDatabase();
+  await sql`delete from allrice_d_entry_employee_root_claims c
+    where c.thread_id=${target.threadId} and c.vm_id=${target.vmId}
+      and c.native_workspace_id=${target.nativeWorkspaceId} and c.operation_id=${operationId}
+      and not exists (select 1 from allrice_d_entry_employee_sessions s where s.thread_id=c.thread_id)`;
 }
 
 /** Persist only a verified native receipt while the trusted owner is current.

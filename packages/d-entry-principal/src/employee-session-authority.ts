@@ -96,11 +96,13 @@ export function createDEntryEmployeeSessionGate(
       snapshot: DEntryEmployeePresetSnapshot,
       signal: AbortSignal,
       assertCurrent: () => Promise<void>,
+      onDispatch: () => void,
     ): Promise<DEntryEmployeeSessionBinding> {
       signal.throwIfAborted();
       await native.ensurePreset(snapshot);
       await assertCurrent();
       signal.throwIfAborted();
+      onDispatch();
       const reply = await native.create({
         workspaceId: target.nativeWorkspaceId,
         agentPreset: snapshot.agentPreset,

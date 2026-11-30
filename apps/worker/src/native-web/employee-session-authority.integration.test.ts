@@ -327,6 +327,19 @@ suite('MET-299 account Host employee origin on real PostgreSQL', () => {
         n.authority.open(context, host, raced, signal),
       ).resolves.toEqual(await first);
 
+      const unsent = await thread(employeeA, targetA.nativeWorkspaceId);
+      n.preset.mockRejectedValueOnce(
+        Error('native preset was temporarily unavailable'),
+      );
+      const beforeUnsent = n.create.mock.calls.length;
+      await expect(
+        n.authority.open(context, host, unsent, signal),
+      ).rejects.toThrow('native preset was temporarily unavailable');
+      expect(n.create).toHaveBeenCalledTimes(beforeUnsent);
+      await expect(
+        n.authority.open(context, host, unsent, signal),
+      ).resolves.toMatchObject({ threadId: unsent.threadId });
+
       const unknown = await thread(employeeA, targetA.nativeWorkspaceId);
       n.create.mockRejectedValueOnce(Error('native create ACK lost'));
       await expect(

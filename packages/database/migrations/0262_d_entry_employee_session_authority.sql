@@ -18,6 +18,7 @@ create table allrice_d_entry_employee_presets (
 -- unknown ACK does not grant a retry and cannot identify an unbound session.
 create table allrice_d_entry_employee_root_claims (
   thread_id uuid primary key references allrice_chat_sessions(id) on delete cascade,
+  operation_id uuid not null,
   vm_id uuid not null,
   native_workspace_id text not null check (length(native_workspace_id) between 1 and 256),
   preset_id text not null references allrice_d_entry_employee_presets(id)

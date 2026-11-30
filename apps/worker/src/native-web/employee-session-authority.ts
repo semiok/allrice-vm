@@ -11,6 +11,7 @@ import {
   readDEntryEmployeeSessionOrigin,
   readDEntryEmployeeSessionRoot,
   readLockedPersonVmEmployeeInstructions,
+  releaseUnsentDEntryEmployeeSessionRoot,
   withDEntryEmployeeSessionAuthority,
 } from '@allrice/database';
 import {
@@ -107,9 +108,13 @@ export function createEmployeeSessionAuthority(
             ),
             instructions: renderEmployeeInstructions(profile),
           };
-          if (!(await claimDEntryEmployeeSessionRoot(tx, target, snapshot)))
-            return deny();
-          return { kind: 'create', snapshot } as const;
+          const operationId = await claimDEntryEmployeeSessionRoot(
+            tx,
+            target,
+            snapshot,
+          );
+          if (!operationId) return deny();
+          return { kind: 'create', snapshot, operationId } as const;
         },
       );
 
@@ -127,16 +132,30 @@ export function createEmployeeSessionAuthority(
           },
         );
       }
-      const { snapshot } = plan;
-      const binding = await gate.create(target, snapshot, signal, () =>
-        withDEntryEmployeeSessionAuthority(
-          context,
-          host,
+      const { snapshot, operationId } = plan;
+      let dispatched = false;
+      const binding = await gate
+        .create(
           target,
+          snapshot,
           signal,
-          async (_tx, current) => assertRevision(snapshot, current),
-        ),
-      );
+          () =>
+            withDEntryEmployeeSessionAuthority(
+              context,
+              host,
+              target,
+              signal,
+              async (_tx, current) => assertRevision(snapshot, current),
+            ),
+          () => {
+            dispatched = true;
+          },
+        )
+        .catch(async (error: unknown) => {
+          if (!dispatched)
+            await releaseUnsentDEntryEmployeeSessionRoot(target, operationId);
+          throw error;
+        });
       return withDEntryEmployeeSessionAuthority(
         context,
         host,

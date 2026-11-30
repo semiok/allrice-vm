@@ -197,8 +197,10 @@ suite('MET-299 Stage A public native upgrade contract', () => {
               window.__allriceStageAContract!.openSession(sessionId),
             passed.original.sessionId,
           );
-          const editor = page.locator('[contenteditable=true]').first();
-          await editor.waitFor({ state: 'visible' });
+          const transcript = page.getByText('Stage A foreground contract', {
+            exact: true,
+          });
+          await transcript.waitFor({ state: 'visible' });
           const nativeSidebar = page.getByRole('button', {
             name: 'Stage A contract panel',
           });
@@ -216,7 +218,7 @@ suite('MET-299 Stage A public native upgrade contract', () => {
           await page
             .getByRole('button', { name: 'Stage A return to conversation' })
             .click();
-          await editor.waitFor({ state: 'visible' });
+          await transcript.waitFor({ state: 'visible' });
           expect(await nativeSidebar.getAttribute('aria-current')).toBeNull();
           expect(carriers.filter((path) => path === '/api/remote.mux')).toEqual(
             ['/api/remote.mux'],
