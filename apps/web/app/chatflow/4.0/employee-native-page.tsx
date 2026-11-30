@@ -2366,6 +2366,10 @@ function EmployeeNativePane({
     const unregister = owner?.register({
       element: () => frame.current,
       command(command) {
+        if (command.action === 'cancel-creation-selection') {
+          queuedCreation = undefined;
+          return postWorkbenchCommand(command);
+        }
         if (
           command.action === 'new-session' &&
           command.requestId &&
