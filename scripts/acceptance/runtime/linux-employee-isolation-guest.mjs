@@ -519,6 +519,16 @@ try {
     execFileSync('/usr/bin/rmdir', [aliasDir]);
   }
 
+  assert.equal(
+    (
+      await run(left, 'prepare-owner-mode-000', {
+        entry: 'shell',
+        command:
+          'mkdir mode000 && printf private > mode000/locked && chmod 000 mode000',
+      })
+    ).code,
+    0,
+  );
   const deep = Array(96).fill('d').join('/');
   assert.equal(
     (
@@ -539,6 +549,15 @@ try {
         })
       ).stdout,
       'deep',
+    );
+    assert.notEqual(
+      (
+        await run(audited, 'audit-does-not-alter-owner-mode', {
+          entry: 'native-file',
+          ...pathFromOwn('mode000/locked'),
+        })
+      ).code,
+      0,
     );
   } finally {
     await audited.close();

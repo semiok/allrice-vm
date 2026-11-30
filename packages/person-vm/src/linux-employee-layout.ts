@@ -159,7 +159,8 @@ function checkEmployeeUid(layout: LinuxEmployeeLayout) {
 const auditWorkspace = String.raw`
 const { fstatSync, constants } = require('node:fs');
 const { lstat, open, opendir } = require('node:fs/promises');
-const uid = BigInt(process.getuid());
+if (process.getuid() !== 0) process.exit(14);
+const uid = BigInt(process.argv[1]);
 const device = fstatSync(3, { bigint: true }).dev;
 const flags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
 
@@ -186,11 +187,20 @@ async function visit(fd) {
   return 0;
 }
 
-void visit(3).then(
-  (result) => { process.exitCode = result; },
-  () => { process.exitCode = 13; },
-);
+// The private input pipe is held only by the supervisor. EOF or an input
+// failure retires this scanner even if the supervisor process dies.
+const parentLost = () => process.exit(14);
+process.stdin.on('end', parentLost);
+process.stdin.on('error', parentLost);
+process.stdin.resume();
+function finish(code) {
+  process.exitCode = code;
+  process.stdin.destroy();
+}
+void visit(3).then(finish, () => finish(13));
 `;
+
+export class LinuxEmployeeAuditJoinUnconfirmed extends Error {}
 
 function inspectWorkspaceTree(root: number, uid: number, signal: AbortSignal) {
   signal.throwIfAborted();
@@ -199,22 +209,34 @@ function inspectWorkspaceTree(root: number, uid: number, signal: AbortSignal) {
     // trees cannot consume the trusted Guest supervisor's descriptors.
     const inspector = spawn(
       LINUX_EMPLOYEE_GUEST.node,
-      ['--max-old-space-size=64', '-e', auditWorkspace],
+      ['--max-old-space-size=64', '-e', auditWorkspace, '--', String(uid)],
       {
         cwd: '/',
         env: { NODE_ENV: 'production' },
-        uid,
-        gid: uid,
-        stdio: ['ignore', 'ignore', 'ignore', root],
+        stdio: ['pipe', 'ignore', 'ignore', root],
         signal,
         killSignal: 'SIGKILL',
       },
     );
     let failure: Error | undefined;
+    let deadline: NodeJS.Timeout | undefined;
     inspector.on('error', (error) => {
       failure = error;
     });
+    const abort = () => {
+      inspector.stdin?.destroy();
+      deadline = setTimeout(() => {
+        reject(
+          new LinuxEmployeeAuditJoinUnconfirmed(
+            'LINUX_EMPLOYEE_AUDIT_JOIN_UNCONFIRMED',
+          ),
+        );
+      }, 8_000).unref();
+    };
     inspector.once('close', (code) => {
+      signal.removeEventListener('abort', abort);
+      if (deadline) clearTimeout(deadline);
+      inspector.stdin?.destroy();
       if (failure) reject(failure);
       else if (code === 0) resolve();
       else {
@@ -229,6 +251,8 @@ function inspectWorkspaceTree(root: number, uid: number, signal: AbortSignal) {
         reject(Error('LINUX_EMPLOYEE_ISOLATION_DENIED: ' + reason));
       }
     });
+    signal.addEventListener('abort', abort, { once: true });
+    if (signal.aborted) abort();
   });
 }
 

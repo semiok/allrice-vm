@@ -21,6 +21,7 @@ import {
   checkLinuxEmployeeSources,
   denyLinuxEmployee,
   LINUX_EMPLOYEE_GUEST,
+  LinuxEmployeeAuditJoinUnconfirmed,
   openLinuxEmployeeBwrap,
   type LinuxEmployeeLayout,
   pinLinuxEmployeeWorkspace,
@@ -759,7 +760,11 @@ export function createLinuxEmployeeIsolation(
         AbortSignal.any([lifetime.signal, authority.revoked]),
       );
       workspace = audit;
-      void audit.catch(() => {
+      void audit.catch((error: unknown) => {
+        if (error instanceof LinuxEmployeeAuditJoinUnconfirmed) {
+          uncertain = error;
+          lifetime.abort(error);
+        }
         if (workspace === audit) workspace = undefined;
       });
     }
