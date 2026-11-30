@@ -150,6 +150,7 @@ function openPeer(
 type OwnedPage = {
   setup: AbortController;
   stop: AbortController;
+  speculative: boolean;
   page?: DEntryPageHandle;
   resources?: ReturnType<typeof pageStreams>;
   stopSkillChanges?: () => void;
@@ -233,7 +234,7 @@ async function runOwner(
     const id = streamId;
     if (backgroundSource && !publishedScopeId && !requestedClose && id) {
       requestedClose = true;
-      stopPages(error);
+      stopPages(new DOMException('Background setup stopped', 'AbortError'));
       backgroundFailure = joinPages(true)
         .then(() =>
           send({
@@ -295,9 +296,11 @@ async function runOwner(
     const setup = new AbortController();
     const stop = new AbortController();
     const signal = AbortSignal.any([connected, setup.signal]);
+    const source = previous ? undefined : backgroundSource;
     const generation: OwnedPage = {
       setup,
       stop,
+      speculative: !!source,
       operation: pages.own(
         token,
         { organizationId: input.organizationId, selection },
@@ -347,7 +350,7 @@ async function runOwner(
         () => {
           generation.retired = true;
         },
-        previous ? undefined : backgroundSource,
+        source,
       ),
     };
     return generation;
@@ -373,6 +376,10 @@ async function runOwner(
       generation.operation,
     ]);
     if (streams.status === 'rejected') throw streams.reason;
+    if (generation.speculative && !generation.retired) {
+      if (scope.status === 'rejected') throw scope.reason;
+      throw Error('Background page retirement is unconfirmed');
+    }
     if (scope.status === 'rejected') {
       const intentional =
         (generation.setup.signal.aborted &&
