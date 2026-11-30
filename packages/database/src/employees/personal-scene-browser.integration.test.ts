@@ -485,6 +485,11 @@ suite('browser exact Workflow source confirmation', () => {
       { name: 'weekly-review', content: originalNative[0]!.content },
     ]);
     expect(currentNative[0]!.revision).not.toBe(originalNative[0]!.revision);
+    await f.db`update allrice_chat_sessions set archived_at=clock_timestamp() where id=${threadId}`;
+    expect(
+      (await readEmployeePanelWorkflows(request('GET'), params)).status,
+    ).toBe(403);
+    expect((await pause()).status).toBe(403);
     browser.context = s.peer.context;
     expect(
       (await readEmployeePanelWorkflows(request('GET'), params)).status,

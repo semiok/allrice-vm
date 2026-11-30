@@ -192,8 +192,8 @@ export function nativeWebSkillSource(
     );
     // Keep catalog and exact body readers on the same bounded selection. A
     // large optional Workflow must never hide an existing, unrelated Skill.
-    const encodedSize = ({ content, ...summary }: Skill) =>
-      Buffer.byteLength(JSON.stringify(summary)) + 1;
+    const encodedSize = (entry: Skill) =>
+      Buffer.byteLength(JSON.stringify({ ...entry, content: undefined })) + 1;
     let bytes =
       Buffer.byteLength('{"kind":"catalog","entries":[]}') +
       found.reduce((total, entry) => total + encodedSize(entry), 0);
