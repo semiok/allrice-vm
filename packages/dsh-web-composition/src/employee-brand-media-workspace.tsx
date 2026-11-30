@@ -484,6 +484,7 @@ export function EmployeeBrandMediaWorkspace({
             ),
             (byte) => byte.toString(16).padStart(2, '0'),
           ).join('');
+        target.signal.throwIfAborted();
         const mediaType = file.type || 'application/octet-stream';
         const fingerprint = JSON.stringify({
           scope: target.scope,

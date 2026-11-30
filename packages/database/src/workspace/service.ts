@@ -2328,13 +2328,20 @@ export async function sendChatMessage(
       set content = ${db.json({ text: 'Rice 正在重试…', citations: [] })},
           status = 'pending', error_code = null, completed_at = null
       where id = ${result.assistantMessage.id} and status='failed'
+        and not exists (select 1 from allrice_employee_runs e
+          where e.assistant_message_id=allrice_messages.id)
       returning *
     `;
     const retries = options.requireLegacyBrowserWriter
       ? await sql.begin(async (tx) => {
           if (
-            !(await readContentPrincipal({ ...context, workspaceId }, tx, true))
-              ?.writable
+            !(
+              await readContentPrincipal(
+                { ...context, workspaceId },
+                tx,
+                'update_user',
+              )
+            )?.writable
           )
             throw new DataAccessError('authorization_denied');
           await assertLegacyBrowserWriter(context, tx);
