@@ -40,6 +40,17 @@ export interface DEntryNativeDataPort {
     expectedBinding?: PersonVmBinding,
     reportCapacity?: ReportPrewarmCapacity,
   ): Promise<AbortSignal>;
+  /** Hot-start only this authorized employee on the page's running binding.
+   * Does not open an editor or provision a VM. */
+  prepareScheduleOwner?(
+    input: {
+      context: RequestContext;
+      identity: DEntryIdentity;
+      binding: PersonVmBinding;
+      assertSource(signal: AbortSignal): Promise<void>;
+    },
+    signal: AbortSignal,
+  ): Promise<void>;
   confirmVerifiedEditor?(
     context: RequestContext,
     identity: DEntryIdentity,

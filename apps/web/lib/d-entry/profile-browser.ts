@@ -17,7 +17,10 @@ import {
 } from '@allrice/contracts';
 import { z } from 'zod';
 import { installPageWriteFence } from './page-write-safety';
-import { publishScheduleDirectory } from './schedule-directory';
+import {
+  publishScheduleDirectory,
+  scheduleManagerSignal,
+} from './schedule-directory';
 import type { EarlyProfileBundles } from './initial-document';
 import {
   findPublicProfileBundle,
@@ -532,11 +535,16 @@ export function nativeProfileDocument(
             ),
           );
         const current = authority;
-        const signal = AbortSignal.any(
-          init.signal
-            ? [lifetime.signal, current.lifetime.signal, init.signal]
-            : [lifetime.signal, current.lifetime.signal],
-        );
+        const manager =
+          input === 'api/schedule/catalog'
+            ? scheduleManagerSignal()
+            : undefined;
+        const signal = AbortSignal.any([
+          lifetime.signal,
+          current.lifetime.signal,
+          ...(init.signal ? [init.signal] : []),
+          ...(manager ? [manager] : []),
+        ]);
         const task = owned(
           Promise.resolve().then(() => {
             signal.throwIfAborted();
@@ -573,7 +581,15 @@ export function nativeProfileDocument(
                 scopeId: current.scopeId,
                 rpcId: request.rpcId,
                 endpoint: request.method,
-                payload: request.payload,
+                payload:
+                  catalogRead !== undefined && manager
+                    ? {
+                        args: {
+                          ...request.payload.args,
+                          includeUnopened: true,
+                        },
+                      }
+                    : request.payload,
               }),
             })
               .then(async (reply) => {

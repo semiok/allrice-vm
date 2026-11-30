@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { readFile, rm } from 'node:fs/promises';
+import { copyFile, mkdir, readFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { finished } from 'node:stream/promises';
@@ -547,6 +547,26 @@ it.skipIf(!cli).each([
     if (!task) throw Error('The native tool did not persist a reminder');
     expect(task).toMatchObject({ sessionId, title, prompt, status: 'active' });
     expect(await catalog()).toEqual([task]);
+    const unopened = randomUUID();
+    const retained = join(
+      roots[0]!,
+      '.allrice',
+      'employees',
+      unopened,
+      'dsh/storages',
+    );
+    await mkdir(retained, { recursive: true });
+    await copyFile(
+      join(roots[0]!, 'dsh/storages/schedule.json'),
+      join(retained, 'schedule.json'),
+    );
+    expect(
+      await owner.readScheduleSnapshot(unopened, async () => {}, signal),
+    ).toEqual([task]);
+    expect(
+      await owner.readScheduleSnapshot(randomUUID(), async () => {}, signal),
+    ).toEqual([]);
+
     const [expected] = Schedule.methods['schedule/list'].result
       .create()
       .parse(await invoke('schedule/list', { request: { sessionId } }));

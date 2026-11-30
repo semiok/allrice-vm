@@ -15,10 +15,13 @@ import type { ConnectionRpcResult } from '@deepseek-ai/dsh-client-connection';
 import { z } from 'zod';
 import {
   DEntryNativeUnavailable,
+  DEntryScheduleSnapshotTooLarge,
+  type ResolvedDEntryNativeOwner,
   currentDEntryNativeOwner,
   sameDEntryVmBinding,
 } from './native-owner.js';
 import type { DEntryHttpDependencies } from './http.js';
+import type { DEntryNativeDataPort } from './native-data.js';
 
 export const scheduleEndpoints = [
   'schedule/catalog',
@@ -35,7 +38,10 @@ type Employee = Awaited<ReturnType<typeof readPersonAutomationRoster>>[number];
 type ScheduleReply = {
   result: ConnectionRpcResult<unknown>;
   directory?: {
-    employees: (Employee & { available: boolean })[];
+    employees: (Employee & {
+      available: boolean;
+      snapshotTooLarge?: boolean;
+    })[];
     tasks: {
       id: string;
       sessionId: string;
@@ -60,6 +66,14 @@ const unavailable = (error: unknown) =>
     error.code === 'instance_archived') ||
   (error instanceof DataAccessError &&
     ['not_found', 'authorization_denied'].includes(error.code));
+
+const missingScheduleOwner = (error: unknown) =>
+  error instanceof DEntryNativeUnavailable ||
+  (error instanceof PersonVmError && error.code === 'RUNTIME_NOT_READY');
+
+const transientNativeFailure = (error: unknown) =>
+  (error instanceof PersonVmError && error.code === 'PROVIDER_FAILED') ||
+  (error instanceof DOMException && error.name === 'TimeoutError');
 
 const aliasPrefix = 'allrice-schedule:';
 const alias = (employee: Employee, value: string) =>
@@ -92,6 +106,8 @@ export function createDEntryScheduleReader(
     identity: DEntryIdentity;
     binding: Binding;
     assertCurrent(signal: AbortSignal): Promise<void>;
+    prepareOwner?: DEntryNativeDataPort['prepareScheduleOwner'];
+    readSnapshot?: ResolvedDEntryNativeOwner['readScheduleSnapshot'];
   },
   directory = readPersonAutomationRoster,
   findRoot = getDEntryPageNativeRoot,
@@ -99,7 +115,7 @@ export function createDEntryScheduleReader(
   const local = source.identity.employeeInstanceId;
   const readDirectory = (signal: AbortSignal) =>
     directory(source.context, signal);
-  async function getTarget(employee: Employee, signal: AbortSignal) {
+  async function identifyTarget(employee: Employee, signal: AbortSignal) {
     const context = { ...source.context, workspaceId: employee.workspaceId };
     const identity = await deps.identity(context, {
       workspaceId: employee.workspaceId,
@@ -113,17 +129,46 @@ export function createDEntryScheduleReader(
       identity.threadId !== null
     )
       throw new DataAccessError('authorization_denied');
-    const target = await currentDEntryNativeOwner(
-      deps.owners,
-      context,
-      identity,
-      signal,
-    );
-    if (
-      !target.view.controlReady ||
-      !target.owner.runSchedule ||
-      !sameDEntryVmBinding(source.binding, target.view.receipt.binding)
-    )
+    signal.throwIfAborted();
+    return { context, identity };
+  }
+
+  async function getTarget(
+    { context, identity }: Awaited<ReturnType<typeof identifyTarget>>,
+    signal: AbortSignal,
+    startUnopened: boolean,
+  ) {
+    const resolve = () =>
+      currentDEntryNativeOwner(deps.owners, context, identity, signal);
+    const target = await resolve().catch(async (error: unknown) => {
+      signal.throwIfAborted();
+      if (
+        !startUnopened ||
+        identity.employeeInstanceId === local ||
+        !source.prepareOwner ||
+        !missingScheduleOwner(error)
+      )
+        throw error;
+      try {
+        await source.prepareOwner(
+          {
+            context,
+            identity,
+            binding: source.binding,
+            assertSource: source.assertCurrent,
+          },
+          signal,
+        );
+      } catch (cause) {
+        signal.throwIfAborted();
+        if (transientNativeFailure(cause)) throw new DEntryNativeUnavailable();
+        throw cause;
+      }
+      return resolve();
+    });
+    if (!sameDEntryVmBinding(source.binding, target.view.receipt.binding))
+      throw new PersonVmError('LEASE_LOST');
+    if (!target.view.controlReady || !target.owner.runSchedule)
       throw new DEntryNativeUnavailable();
     const run = target.owner.runSchedule.bind(target.owner);
     return {
@@ -140,45 +185,70 @@ export function createDEntryScheduleReader(
     };
   }
 
-  async function readCatalog(employee: Employee, signal: AbortSignal) {
+  async function readCatalog(
+    employee: Employee,
+    signal: AbortSignal,
+    includeUnopened: boolean,
+  ) {
     try {
-      const target = await getTarget(employee, signal);
-      const result = await target
-        .run('schedule/catalog', {}, target.signal)
-        .catch((error: unknown) => {
-          target.signal.throwIfAborted();
+      const selection = await identifyTarget(employee, signal);
+      const target = await getTarget(selection, signal, false).catch(
+        (error: unknown) => {
+          signal.throwIfAborted();
           if (
-            (error instanceof PersonVmError &&
-              error.code === 'PROVIDER_FAILED') ||
-            (error instanceof DOMException && error.name === 'TimeoutError')
+            includeUnopened &&
+            source.readSnapshot &&
+            employee.id !== local &&
+            missingScheduleOwner(error)
           )
-            throw new DEntryNativeUnavailable();
+            return undefined;
           throw error;
+        },
+      );
+      const authorize =
+        target?.authorize ??
+        (async (active: AbortSignal) => {
+          await source.assertCurrent(active);
+          const current = await identifyTarget(employee, active);
+          if (!sameDEntryIdentity(current.identity, selection.identity))
+            throw new DataAccessError('authorization_denied');
         });
-      if (!result.ok) throw new DEntryNativeUnavailable();
-      const records = TYPERT_REMOTE.methods['schedule/catalog'].result
-        .create()
-        .parse(result.value);
+      const reading = target?.signal ?? signal;
+      const records = await (async () => {
+        if (!target) {
+          await authorize(reading);
+          return source.readSnapshot!(employee.id, reading);
+        }
+        const result = await target.run('schedule/catalog', {}, reading);
+        if (!result.ok) throw new DEntryNativeUnavailable();
+        return TYPERT_REMOTE.methods['schedule/catalog'].result
+          .create()
+          .parse(result.value);
+      })().catch((error: unknown) => {
+        reading.throwIfAborted();
+        if (transientNativeFailure(error)) throw new DEntryNativeUnavailable();
+        throw error;
+      });
       const ids = [...new Set(records.map(({ sessionId }) => sessionId))];
       const links = new Map(
         await joinAll(
           ids.map(async (nativeId) => {
             try {
               const root = await findRoot(
-                target.context,
-                target.identity,
+                selection.context,
+                selection.identity,
                 source.binding.vmId,
                 nativeId,
                 { includeTitle: true },
               );
-              target.signal.throwIfAborted();
+              reading.throwIfAborted();
               return [
                 nativeId,
                 root &&
                 root.rootNativeSessionId === nativeId &&
                 root.vmId === source.binding.vmId &&
                 sameDEntryIdentity(root.identity, {
-                  ...target.identity,
+                  ...selection.identity,
                   threadId: root.identity.threadId,
                 })
                   ? {
@@ -188,17 +258,17 @@ export function createDEntryScheduleReader(
                   : undefined,
               ] as const;
             } catch (error) {
-              target.signal.throwIfAborted();
+              reading.throwIfAborted();
               if (!unavailable(error)) throw error;
               return [nativeId, undefined] as const;
             }
           }),
         ),
       );
-      await target.authorize(signal);
+      await authorize(signal);
       return {
         employee: { ...employee, available: true },
-        authorize: target.authorize,
+        authorize,
         rows: records.map((record) => {
           // Reserve the adapter namespace, even for local IDs that require
           // no translation. Never let a guest create a cross-owner alias.
@@ -230,9 +300,14 @@ export function createDEntryScheduleReader(
       };
     } catch (error) {
       signal.throwIfAborted();
-      if (!unavailable(error)) throw error;
+      const oversized = error instanceof DEntryScheduleSnapshotTooLarge;
+      if (!oversized && !unavailable(error)) throw error;
       return {
-        employee: { ...employee, available: false },
+        employee: {
+          ...employee,
+          available: false,
+          ...(oversized && { snapshotTooLarge: true }),
+        },
         rows: [],
         authorize: undefined,
       };
@@ -246,13 +321,18 @@ export function createDEntryScheduleReader(
   ): Promise<ScheduleReply> => {
     await source.assertCurrent(signal);
     if (endpoint === 'schedule/catalog') {
+      const { includeUnopened, ...native } = args;
+      const includeSnapshots =
+        z.literal(true).optional().parse(includeUnopened) === true;
       TYPERT_REMOTE.methods[endpoint]
         .input({ strict: true })
         .create()
-        .parse(args);
+        .parse(native);
       const roster = await readDirectory(signal);
       const catalogs = await joinAll(
-        roster.map((employee) => readCatalog(employee, signal)),
+        roster.map((employee) =>
+          readCatalog(employee, signal, includeSnapshots),
+        ),
       );
       const rows = catalogs.flatMap(({ rows }) => rows);
       if (new Set(rows.map(({ fact }) => fact.id)).size !== rows.length)
@@ -294,7 +374,6 @@ export function createDEntryScheduleReader(
       ({ id: employeeId }) => employeeId === id.employee,
     );
     if (!employee) throw new DataAccessError('authorization_denied');
-    const target = await getTarget(employee, signal);
     const native: Record<string, unknown> = {
       ...request,
       id: id.value,
@@ -311,7 +390,32 @@ export function createDEntryScheduleReader(
         throw new DataAccessError('authorization_denied');
       native.expected = { ...expected, id: id.value };
     }
-    await target.authorize(signal);
+    const selection = await identifyTarget(employee, signal);
+    let target;
+    try {
+      target = await getTarget(
+        selection,
+        signal,
+        endpoint !== 'schedule/history',
+      );
+      await target.authorize(signal);
+    } catch (error) {
+      signal.throwIfAborted();
+      if (!unavailable(error)) throw error;
+      // The native mutation has not been called. A joined unavailable owner
+      // gets a definitive retryable reply; unknown cleanup or writes do not.
+      return {
+        result: {
+          ok: false,
+          error: {
+            code: 'schedule/unavailable',
+            message: 'ENTRY_ACTION_UNAVAILABLE',
+            details: {},
+          },
+        },
+        authorize: source.assertCurrent,
+      };
+    }
     const result = await target.run(
       endpoint,
       { request: native },

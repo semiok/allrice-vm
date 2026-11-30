@@ -21,6 +21,7 @@ import { DataAccessError, getDEntryNativeRootPin } from '@allrice/database';
 import { nativeSessionRoot } from '@allrice/d-entry-principal/policy';
 import type { NativeScheduleAction } from './schedules.js';
 import type { ConnectionRpcResult } from '@deepseek-ai/dsh-client-connection';
+import type { projectNativeScheduleSnapshot } from './schedule-snapshot.js';
 
 const endpointSchema = z
   .object({
@@ -71,6 +72,10 @@ export type ResolvedDEntryNativeOwner = Readonly<{
   fixedProfile?: DEntryFixedProfileSource;
   revoked: AbortSignal;
   controlReady(): boolean;
+  readScheduleSnapshot?(
+    employeeId: string,
+    signal: AbortSignal,
+  ): Promise<ReturnType<typeof projectNativeScheduleSnapshot>>;
   runSchedule?(
     endpoint: NativeScheduleAction,
     args: Record<string, unknown>,
@@ -105,6 +110,8 @@ export class DEntryNativeUnavailable extends Error {
 
 /** The native editor root RPC returned a verified, joined failure reply. */
 export class DEntryNativeRootRejected extends DEntryNativeUnavailable {}
+
+export class DEntryScheduleSnapshotTooLarge extends Error {}
 
 export class DEntryScheduleJoinUnknown extends Error {
   constructor(cause: unknown) {

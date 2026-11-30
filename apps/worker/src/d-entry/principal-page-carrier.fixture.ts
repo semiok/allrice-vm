@@ -1,3 +1,5 @@
+import { DEntryNativeUnavailable } from './native-owner.js';
+import type { DEntryNativeDataPort } from './native-data.js';
 import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
@@ -385,6 +387,9 @@ export async function fixture(
         >
       ) => ReturnType<NonNullable<ResolvedDEntryNativeOwner['runSchedule']>>)
     | undefined;
+  let readScheduleSnapshot: ResolvedDEntryNativeOwner['readScheduleSnapshot'];
+  let prepareScheduleOwner: DEntryNativeDataPort['prepareScheduleOwner'];
+  const coldScheduleOwners = new Set<string>();
   const watchTerminal = vi.fn<
     NonNullable<Parameters<typeof createDEntryPageRequests>[0]['watchTerminal']>
   >(async (...args) => {
@@ -414,6 +419,12 @@ export async function fixture(
     ...f.deps,
     owners: {
       async resolve(_context, identity) {
+        if (
+          !identity.threadId &&
+          coldScheduleOwners.has(identity.employeeInstanceId)
+        )
+          throw new DEntryNativeUnavailable();
+
         const other = identity.threadId
           ? otherEmployees.get(identity.threadId)
           : [...otherEmployees.values()].find(
@@ -429,6 +440,7 @@ export async function fixture(
         return runSchedule
           ? {
               ...owner,
+              readScheduleSnapshot,
               runSchedule: (...args) =>
                 runSchedule!(identity.employeeInstanceId, ...args),
             }
@@ -438,6 +450,7 @@ export async function fixture(
     data: () => ({
       ...f.data,
       confirmVerifiedEditor,
+      prepareScheduleOwner,
       ...(newRoot && { prepareEditorRoot }),
     }),
     authenticate,
@@ -752,6 +765,15 @@ export async function fixture(
     ) {
       scheduleDirectory = read;
       runSchedule = invoke;
+    },
+    setFixtureScheduleSnapshot(read: NonNullable<typeof readScheduleSnapshot>) {
+      readScheduleSnapshot = read;
+    },
+    coldScheduleOwners,
+    setFixtureSchedulePreparation(
+      start: NonNullable<typeof prepareScheduleOwner>,
+    ) {
+      prepareScheduleOwner = start;
     },
     profileFailures,
     profileSource,

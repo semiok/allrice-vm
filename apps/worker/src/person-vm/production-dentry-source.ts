@@ -209,12 +209,34 @@ export function installProductionDEntrySource(input: {
     const binding = await vm.resolve(context, signal);
     if (expectedBinding && !sameVmBinding(binding, expectedBinding))
       throw new PersonVmError('LEASE_LOST');
+    return withSelectedEmployee(
+      vm,
+      context,
+      identity,
+      binding,
+      signal,
+      (active) => readyProof(active, binding),
+      reportCapacity,
+    );
+  }
+
+  function withSelectedEmployee<T>(
+    vm: NonNullable<typeof input.vm>,
+    context: RequestContext,
+    identity: DEntryIdentity,
+    binding: PersonVmBinding,
+    signal: AbortSignal,
+    read: (signal: AbortSignal) => Promise<T>,
+    reportCapacity?: ReportPrewarmCapacity,
+    assertSource?: (signal: AbortSignal) => Promise<void>,
+  ) {
     const selection = {
       workspaceId: identity.workspaceId,
       employeeInstanceId: identity.employeeInstanceId,
       ...(identity.threadId && { threadId: identity.threadId }),
     };
     const check = async (active: AbortSignal) => {
+      if (assertSource) await assertSource(active);
       const current = await requireDEntryNativeIdentity(context, selection);
       if (!sameDEntryIdentity(current, identity)) denied();
       await vm.assertCurrentBinding(context, binding, active);
@@ -235,7 +257,7 @@ export function installProductionDEntrySource(input: {
       },
       () => {
         const stop = new AbortController();
-        let work: Promise<AbortSignal> | undefined;
+        let work: Promise<T> | undefined;
         return {
           run(active) {
             const running = AbortSignal.any([active, stop.signal]);
@@ -249,7 +271,7 @@ export function installProductionDEntrySource(input: {
                   running,
                   ...(reportCapacity ? [reportCapacity] : []),
                 );
-              return readyProof(running, binding);
+              return read(running);
             })();
             return work;
           },
@@ -289,6 +311,33 @@ export function installProductionDEntrySource(input: {
           reportCapacity,
         ),
       );
+    },
+    prepareScheduleOwner({ context, identity, binding, assertSource }, signal) {
+      return own(signal, async (active) => {
+        const vm = input.vm;
+        if (
+          !vm ||
+          !input.startup.synchronizeEmployee ||
+          identity.threadId !== null
+        )
+          throw new DEntryNativeUnavailable();
+        // Do not hold a request open waiting for an occupied slot. Keep the
+        // existing cap and never retire an active sibling for a catalog read.
+        const capacity = new AbortController();
+        await withSelectedEmployee(
+          vm,
+          context,
+          identity,
+          binding,
+          AbortSignal.any([active, capacity.signal]),
+          async (current) => current.throwIfAborted(),
+          (limit) => {
+            if (limit !== undefined)
+              capacity.abort(new PersonVmError('RUNTIME_NOT_READY'));
+          },
+          assertSource,
+        );
+      });
     },
     confirmVerifiedEditor(context, identity, signal) {
       return own(signal, async (active) => {

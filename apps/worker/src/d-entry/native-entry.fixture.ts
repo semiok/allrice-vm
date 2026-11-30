@@ -194,7 +194,10 @@ export function nativeEntryFixture(preset?: {
   const data: Required<
     Omit<
       DEntryNativeDataPort,
-      'prepareEditorRoot' | 'assertEditorReady' | 'confirmVerifiedEditor'
+      | 'prepareEditorRoot'
+      | 'assertEditorReady'
+      | 'confirmVerifiedEditor'
+      | 'prepareScheduleOwner'
     >
   > = {
     admission,
