@@ -2952,6 +2952,21 @@ it
     );
     if (backgroundPrewarm) {
       await editor.waitFor();
+      if (closeDuringPrewarm) {
+        await page.evaluate(() => {
+          Object.defineProperty(document, 'visibilityState', {
+            configurable: true,
+            value: 'hidden',
+          });
+          document.dispatchEvent(new Event('visibilitychange'));
+        });
+        await delay(1_100);
+        expect(prewarmStarts).toEqual([]);
+        await page.evaluate(() => {
+          Reflect.deleteProperty(document, 'visibilityState');
+          document.dispatchEvent(new Event('visibilitychange'));
+        });
+      }
       await editor.fill('首屏预热期间保留的草稿');
       const firstUrl = page.url();
       const shell = page.locator('iframe:visible');
