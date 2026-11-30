@@ -1,0 +1,383 @@
+import { access, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { build } from 'esbuild';
+import { chromium, type Browser } from 'playwright-core';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { createBrowserArtifacts } from './browser-artifacts';
+import type {} from './fixtures/employee-plugin-carrier-client';
+import { startInstalledProfile } from './installed-profile';
+import {
+  deliveryName,
+  documentSession,
+  processSession,
+} from './native-history.mjs';
+
+const suite =
+  process.env.ALLRICE_RUN_BROWSER_INTEGRATION === '1'
+    ? describe
+    : describe.skip;
+
+suite('employee plugin carrier on the installed rc.2 Host', () => {
+  let host: Awaited<ReturnType<typeof startInstalledProfile>>;
+  let browser: Browser;
+  let artifacts: string;
+
+  beforeAll(async () => {
+    const evidence = process.env.ALLRICE_RUN_PLUGIN_ARTIFACTS;
+    artifacts = await createBrowserArtifacts(
+      evidence && join(process.env.HOME!, '..', 'evidence', evidence),
+    );
+    console.info('Plugin carrier Chromium evidence:', artifacts);
+    const directory = await mkdtemp(join(tmpdir(), 'allrice-plugin-carrier-'));
+    try {
+      const bundle = await build({
+        entryPoints: [
+          fileURLToPath(
+            new URL(
+              './fixtures/employee-plugin-carrier-client.tsx',
+              import.meta.url,
+            ),
+          ),
+        ],
+        bundle: true,
+        write: false,
+        format: 'cjs',
+        platform: 'browser',
+        jsx: 'automatic',
+        external: [
+          'react',
+          'react/jsx-runtime',
+          '@deepseek-ai/dsh-client-ui-primitives',
+        ],
+      });
+      const client = join(directory, 'client.js');
+      await writeFile(
+        client,
+        `window.__ModuleLoader__.load({id:'@allrice/composition-test-fixture',factory:(require)=>{
+const module={exports:{}},exports=module.exports;
+${bundle.outputFiles[0]!.text}
+return module.exports.createCarrierProbe();
+}});`,
+      );
+      host = await startInstalledProfile(pathToFileURL(client), {
+        hostFixture: {
+          source: new URL(
+            './fixtures/employee-plugin-carrier-host.js',
+            import.meta.url,
+          ),
+          patch: [
+            {
+              id: 'agent-default-model',
+              config: { provider: 'carrier-browser', model: 'carrier-fixture' },
+            },
+          ],
+        },
+      });
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+    browser = await chromium.launch({
+      executablePath: process.env.ALLRICE_BROWSER_EXECUTABLE,
+    });
+    await writeFile(
+      join(artifacts, 'browser.json'),
+      JSON.stringify(
+        {
+          browser: browser.version(),
+          platform: process.platform,
+          dsh: '0.2.1-rc.2',
+          dpr: 1,
+        },
+        null,
+        2,
+      ),
+    );
+  }, 90_000);
+
+  afterAll(async () => {
+    try {
+      await browser?.close();
+    } finally {
+      await host?.close();
+    }
+  });
+
+  async function openWorkbench(
+    width = 1440,
+    theme: 'light' | 'dark' = 'light',
+    session = processSession,
+  ) {
+    const context = await browser.newContext({
+      viewport: { width, height: width === 390 ? 844 : 1000 },
+      deviceScaleFactor: 1,
+      reducedMotion: 'reduce',
+    });
+    const page = await context.newPage();
+    page.setDefaultTimeout(8_000);
+    const sent: string[] = [];
+    page.on('websocket', (socket) =>
+      socket.on('framesent', ({ payload }) => {
+        if (typeof payload === 'string') sent.push(payload);
+      }),
+    );
+    await page.goto(host.authUrl);
+    const proceed = page.getByRole('button', { name: /^(Continue|继续)$/ });
+    await proceed.waitFor({ timeout: 5_000 }).catch(() => {});
+    if (await proceed.isVisible()) await proceed.click();
+    const outer = host.origin + '/__plugin_carrier_outer';
+    await page.route(outer, (route) =>
+      route.fulfill({
+        contentType: 'text/html',
+        body: '<!doctype html><meta name="viewport" content="width=device-width"><body style="margin:0"><iframe title="员工工作台" src="/" style="border:0;width:100%;height:100dvh;display:block"></iframe></body>',
+      }),
+    );
+    await page.goto(outer);
+    const workbench = page.frameLocator('iframe[title="员工工作台"]');
+    const frame = await workbench
+      .owner()
+      .elementHandle()
+      .then(async (node) => (await node.contentFrame())!);
+    await frame.waitForFunction(
+      (id) => window.__carrierProbe?.inspect(id).phase === 'ready',
+      session,
+    );
+    await frame.evaluate(
+      ({ session, theme }) => {
+        window.__carrierProbe!.theme(theme);
+        window.__carrierProbe!.selectThread(session);
+      },
+      { session, theme },
+    );
+    const chat = workbench.locator('[data-conversation-region="chat"]');
+    const editor = workbench.locator(
+      '[data-composer-input][contenteditable="true"]',
+    );
+    await editor.waitFor();
+    const panel = workbench.getByRole('region', {
+      name: /员工插件主区载体验收样例/,
+    });
+    const openPanel = async () => {
+      await frame.evaluate(() => window.__carrierProbe!.open());
+      await panel.waitFor();
+    };
+    const inspect = () =>
+      frame.evaluate((id) => window.__carrierProbe!.inspect(id), session);
+    return {
+      context,
+      page,
+      frame,
+      workbench,
+      chat,
+      editor,
+      panel,
+      openPanel,
+      inspect,
+      sent,
+    };
+  }
+
+  it('preserves selected thread and the complete unsent draft with its native @ reference', async () => {
+    const {
+      context,
+      page,
+      frame,
+      workbench,
+      chat,
+      editor,
+      panel,
+      openPanel,
+      inspect,
+      sent,
+    } = await openWorkbench();
+    try {
+      const before = await inspect();
+      expect(before.mounted).toBe(processSession);
+      expect(before.retain.referenceCount).toBeGreaterThan(0);
+      await editor.fill('请核对保留草稿 ');
+      await editor.press('End');
+      await page.keyboard.insertText('@');
+      await workbench
+        .getByRole('option', { name: deliveryName, exact: false })
+        .click();
+      const draft = await editor.innerHTML();
+      expect(draft).toContain('请核对保留草稿');
+      expect(draft).toContain(deliveryName);
+      expect(
+        await editor.locator('[contenteditable="false"]').count(),
+      ).toBeGreaterThan(0);
+      await openPanel();
+      await chat.waitFor({ state: 'detached' });
+      const during = await inspect();
+      await panel
+        .getByRole('button', { name: '返回聊天', exact: true })
+        .click();
+      await editor.waitFor();
+      const after = await inspect();
+      await writeFile(
+        join(artifacts, 'draft-state.json'),
+        JSON.stringify(
+          {
+            before,
+            during,
+            after,
+            draft,
+            returned: await editor.innerHTML(),
+            sameFrame: page.frames().includes(frame),
+          },
+          null,
+          2,
+        ),
+      );
+      expect(during.retain.referenceCount).toBeGreaterThan(0);
+      expect(after.mounted).toBe(processSession);
+      expect([...after.ids].sort()).toEqual([...before.ids].sort());
+      expect(page.frames().includes(frame)).toBe(true);
+      expect(await editor.innerHTML()).toBe(draft);
+      expect(
+        sent.filter((payload) => payload.includes('请核对保留草稿')),
+      ).toEqual([]);
+    } catch (error) {
+      await page.screenshot({ path: join(artifacts, 'draft-failure.png') });
+      await writeFile(
+        join(artifacts, 'draft-failure.txt'),
+        await workbench.locator('body').ariaSnapshot(),
+      );
+      throw error;
+    } finally {
+      await context.close();
+    }
+  }, 50_000);
+
+  it('returns to the same in-flight native turn and finishes the reply exactly once', async () => {
+    const { context, page, workbench, editor, panel, openPanel, inspect } =
+      await openWorkbench(1440, 'light', documentSession);
+    const fixture = join(host.root, 'fixture-plugin');
+    try {
+      const request = '请保持这次流式回复，不要重发。';
+      const before = await inspect();
+      const model = workbench.getByRole('button', { name: /^请?选择模型/ });
+      await model.click();
+      await workbench
+        .getByRole('menuitemradio', { name: 'Carrier Fixture' })
+        .click();
+      await editor.fill(request);
+      await editor.press('Enter');
+      const reply = workbench.getByText(/切换前的流水标记。/);
+      await reply.waitFor();
+      await openPanel();
+      await writeFile(join(fixture, 'send-while-open'), '');
+      await expect
+        .poll(async () =>
+          access(join(fixture, 'sent-while-open')).then(
+            () => true,
+            () => false,
+          ),
+        )
+        .toBe(true);
+      await panel
+        .getByRole('button', { name: '返回聊天', exact: true })
+        .click();
+      await workbench
+        .getByText('切换前的流水标记。插件打开时的流水标记。', { exact: true })
+        .waitFor();
+      await workbench
+        .getByRole('button', { name: '停止生成', exact: true })
+        .waitFor();
+      await writeFile(join(fixture, 'finish-turn'), '');
+      const complete =
+        '切换前的流水标记。插件打开时的流水标记。返回聊天后的流水标记。';
+      await workbench.getByText(complete, { exact: true }).waitFor();
+      await expect
+        .poll(async () => readFile(join(fixture, 'turns'), 'utf8'))
+        .toBe('start\nfinish\n');
+      expect(await workbench.getByText(complete, { exact: true }).count()).toBe(
+        1,
+      );
+      expect(await workbench.getByText(request, { exact: true }).count()).toBe(
+        1,
+      );
+      const after = await inspect();
+      expect(after.mounted).toBe(documentSession);
+      expect([...after.ids].sort()).toEqual([...before.ids].sort());
+      await writeFile(
+        join(artifacts, 'stream-state.json'),
+        JSON.stringify(
+          {
+            before,
+            after,
+            request,
+            complete,
+            providerCalls: await readFile(join(fixture, 'turns'), 'utf8'),
+          },
+          null,
+          2,
+        ),
+      );
+    } catch (error) {
+      await page.screenshot({ path: join(artifacts, 'stream-failure.png') });
+      await writeFile(
+        join(artifacts, 'stream-failure.txt'),
+        await workbench.locator('body').ariaSnapshot(),
+      );
+      throw error;
+    } finally {
+      await context.close();
+    }
+  }, 55_000);
+
+  it.each([
+    [1440, 'light'],
+    [1440, 'dark'],
+    [390, 'light'],
+    [390, 'dark'],
+  ] as const)(
+    'shows the long title and supports Tab, reverse Tab and Escape at %ipx %s',
+    async (width, theme) => {
+      const { context, page, frame, panel, editor, openPanel } =
+        await openWorkbench(width, theme);
+      try {
+        await openPanel();
+        const back = panel.getByRole('button', {
+          name: '返回聊天',
+          exact: true,
+        });
+        const second = panel.getByRole('button', {
+          name: '检查键盘焦点',
+          exact: true,
+        });
+        const focused = (node: Element) => node === document.activeElement;
+        await expect.poll(() => back.evaluate(focused)).toBe(true);
+        await page.keyboard.press('Tab');
+        expect(await second.evaluate(focused)).toBe(true);
+        await page.keyboard.press('Shift+Tab');
+        expect(await back.evaluate(focused)).toBe(true);
+        const lines = await panel.getByRole('heading').evaluate((heading) => {
+          const range = document.createRange();
+          range.selectNodeContents(heading);
+          return new Set([...range.getClientRects()].map((rect) => rect.top))
+            .size;
+        });
+        if (width === 390) expect(lines).toBeGreaterThan(1);
+        expect(
+          await frame.evaluate(() => document.documentElement.scrollWidth),
+        ).toBeLessThanOrEqual(width);
+        await frame.waitForFunction(
+          (mode) => document.documentElement.style.colorScheme === mode,
+          theme,
+        );
+        await page.screenshot({
+          path: join(artifacts, `main-${width}-${theme}.png`),
+          animations: 'disabled',
+        });
+        await page.keyboard.press('Escape');
+        await panel.waitFor({ state: 'detached' });
+        await editor.waitFor();
+      } finally {
+        await context.close();
+      }
+    },
+    25_000,
+  );
+});
