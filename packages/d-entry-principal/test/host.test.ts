@@ -76,6 +76,7 @@ it('keeps the native terminal reservation while a create or login cleanup is sti
   const beforeCleanupProof = deferred(),
     finishCleanupProof = deferred();
   let createCount = 0;
+  let agentLoaded = false;
   let allocated = false;
   let blockCleanup = false;
   const gateway = fixture.host.typertGateway;
@@ -85,6 +86,15 @@ it('keeps the native terminal reservation while a create or login cleanup is sti
     .mockImplementation(async (request) => {
       if (request.namespace !== 'terminal') return original(request);
       if (request.method === 'create') {
+        if (!agentLoaded)
+          throw new RemoteError(
+            'gateway/lookup-not-found',
+            'Agent not loaded',
+            {
+              endpoint: 'terminal/create',
+              field: 'agentId',
+            },
+          );
         if (++createCount === 1) {
           beforeCreate.resolve();
           await finishCreate.promise;
@@ -145,6 +155,11 @@ it('keeps the native terminal reservation while a create or login cleanup is sti
   try {
     const first = await login();
     const other = await login();
+    expect(await other.run('terminal/create')).toMatchObject({
+      ok: false,
+      error: { code: 'gateway/lookup-not-found' },
+    });
+    agentLoaded = true;
     const creating = first.run('terminal/create');
     await beforeCreate.promise;
     expect(await other.run('terminal/close')).toMatchObject({ ok: true });

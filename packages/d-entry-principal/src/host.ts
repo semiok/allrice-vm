@@ -1454,11 +1454,17 @@ class PrincipalService extends TypertRemoteService {
         } catch (error) {
           // These rc.2 failures occur before any allocation. A success or
           // ambiguous failure from a concurrent create still keeps ownership.
-          const code = String(remoteErrorOf(error)?.code);
+          const failure = remoteErrorOf(error);
+          const code = String(failure?.code);
+          const missingAgent =
+            failure?.code === 'gateway/lookup-not-found' &&
+            failure.details?.endpoint === 'terminal/create' &&
+            failure.details?.field === 'agentId';
           if (
             terminal &&
             code !== 'terminal/limit-reached' &&
-            code !== 'gateway/arguments-invalid'
+            code !== 'gateway/arguments-invalid' &&
+            !missingAgent
           ) {
             terminal.possiblyAllocated = true;
             terminal.revision++;

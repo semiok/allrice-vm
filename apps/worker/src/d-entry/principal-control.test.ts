@@ -136,6 +136,18 @@ it(
       );
       expect(f.control.holdsTerminal()).toBe(false);
 
+      invoke.mockRejectedValueOnce(
+        new RemoteError('gateway/lookup-not-found', 'Agent not loaded', {
+          endpoint: 'terminal/create',
+          field: 'agentId',
+        }),
+      );
+      await expect(create('cold-session')).rejects.toHaveProperty(
+        'code',
+        'gateway/lookup-not-found',
+      );
+      expect(f.control.holdsTerminal()).toBe(false);
+
       await create('same-key');
       invoke.mockImplementationOnce(async () => {
         reentering.resolve();

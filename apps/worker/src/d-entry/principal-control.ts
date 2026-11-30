@@ -772,6 +772,9 @@ export function createDEntryPrincipalControl(
                     if (
                       code === 'terminal/limit-reached' ||
                       code === 'gateway/arguments-invalid' ||
+                      (result.error?.code === 'gateway/lookup-not-found' &&
+                        result.error.details?.endpoint === 'terminal/create' &&
+                        result.error.details?.field === 'agentId') ||
                       (result.error?.code === 'remote-access/denied' &&
                         result.error.details?.action === 'terminal/create' &&
                         result.error.details?.reason === 'method-unavailable')
