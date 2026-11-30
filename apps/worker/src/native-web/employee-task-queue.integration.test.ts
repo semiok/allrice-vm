@@ -598,7 +598,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     ]);
   }, 30_000);
 
-  it('retries a transient A1 physical fence denial without passing a later input in the same Session', async () => {
+  it('retries an expired physical freeze that still holds the A1 fence without passing a later input in the same Session', async () => {
     const f = await setup();
     const first = await f.prompt(f.a);
     const second = await f.prompt(f.a);
@@ -608,7 +608,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       ...args
     ) => {
       await isolated.db`update person_virtual_machines set lease_owner=${owner},
-        lease_expires_at=clock_timestamp()+interval '30 seconds' where person_id=${f.initial.personId}`;
+        lease_expires_at=clock_timestamp()-interval '1 second' where person_id=${f.initial.personId}`;
       return f.sessionAuthority.dispatch(...args);
     };
     await expect(
