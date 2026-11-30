@@ -125,11 +125,6 @@ export async function prepareInstalledProfileLock(
   const importer = { [product.name]: { specifier, version: specifier } };
   if (stockLayout) {
     const id = layoutPackage + '@' + layoutVersion;
-    const [patched] = Object.keys(lock.snapshots).filter((key) =>
-      key.startsWith(id + '(patch_hash='),
-    );
-    const name = patched?.replace(/\(patch_hash=[^)]+\)/, '') ?? id;
-    if (patched) lock.snapshots[name] = lock.snapshots[patched]!;
     const nativeSnapshot = Object.keys(lock.snapshots).filter(
       (key) =>
         key === id ||
@@ -413,13 +408,6 @@ export async function startInstalledProfile(
         { id: 'session-title-llm', disabled: true },
         { id: 'agent-instructions', disabled: true },
         ...composition.patch,
-        ...(options.stockLayout
-          ? [
-              { id: 'ui-layout', disabled: true },
-              { id: 'allrice-controlled-ui-layout', disabled: true },
-              { insert: [{ id: 'a6-stock-ui-layout', name: layoutPackage }] },
-            ]
-          : []),
         ...(options.hostFixture?.patch ?? []),
       ]),
     );

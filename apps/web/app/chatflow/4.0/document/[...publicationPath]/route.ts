@@ -7,7 +7,6 @@ import {
   readProfileDirectory,
 } from '../../../../../lib/d-entry/profile';
 import { dEntryErrorResponse } from '../../../../../lib/d-entry/responses';
-import { renderEmployeeDocument } from '../../../../../lib/d-entry/employee-document';
 import { headlessPresentedHost } from '../../../../../lib/d-entry/presented-host';
 
 export const runtime = 'nodejs';
@@ -36,10 +35,9 @@ export async function GET(request: Request, { params }: Params) {
       await qualifyDocument(input, target);
       return headlessPresentedHost();
     }
-    if (target.path !== 'native/index.html')
-      return await profileStaticFile(input, target, target.path);
-    const address = await qualifyDocument(input, target);
-    return await renderEmployeeDocument(request, input, address);
+    if (target.path === 'native/index.html')
+      throw new DataAccessError('not_found');
+    return await profileStaticFile(input, target, target.path);
   } catch (error) {
     return dEntryErrorResponse(error);
   }

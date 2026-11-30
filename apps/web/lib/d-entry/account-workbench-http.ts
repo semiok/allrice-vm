@@ -1,0 +1,257 @@
+import { DEntrySelectionInputSchema } from '@allrice/contracts';
+import { DataAccessError } from '@allrice/database';
+import { cookies } from 'next/headers';
+import type { z } from 'zod';
+import { requireRequestContext, sessionCookieName } from '../identity/session';
+import { sameOriginBrowserWrite } from '../identity/request-origin';
+import {
+  accountBootstrapSchema,
+  accountDirectorySchema,
+  accountBundleSchema,
+  accountRpcSchema,
+  accountSelectReceiptSchema,
+  accountSelectSchema,
+  accountSocketQuerySchema,
+  accountStatusSchema,
+  type AccountDirectory,
+} from './account-workbench-wire';
+import { readDEntryWorkerJson, requestAccountWorkbench } from './native-worker';
+import { exactProfileQuery } from './profile';
+import { DEntryDependencyUnavailable } from './release-policy';
+import { readReleasedProfileAssets } from './released-profile-assets';
+import { dEntryErrorResponse } from './responses';
+
+async function currentAccountRequest(request: Request) {
+  const context = await requireRequestContext(request);
+  const token = (await cookies()).get(sessionCookieName)?.value;
+  if (!token || context.actor.type !== 'user')
+    throw new DataAccessError('authentication_required');
+  return { context, token, signal: request.signal };
+}
+
+function assertDirectoryIdentity(
+  { context }: Awaited<ReturnType<typeof currentAccountRequest>>,
+  directory: AccountDirectory,
+  workspaceId: string,
+  vmId?: string,
+) {
+  if (
+    directory.workspace.organizationId !== context.organizationId ||
+    directory.workspace.viewerId !== context.actor.id ||
+    directory.workspace.workspaceId !== workspaceId ||
+    directory.workspace.sessions.some(
+      ({ ownerId }) => ownerId !== context.actor.id,
+    ) ||
+    directory.roots.some(
+      (root) =>
+        root.organizationId !== context.organizationId ||
+        root.personId !== context.actor.id ||
+        root.workspaceId !== workspaceId ||
+        (vmId && root.vmId !== vmId),
+    )
+  )
+    throw new DataAccessError('authorization_denied');
+}
+
+const privateHeaders = {
+  'cache-control': 'private, no-store',
+  'referrer-policy': 'no-referrer',
+  'x-content-type-options': 'nosniff',
+};
+
+function reply(response: Response) {
+  for (const [key, value] of Object.entries(privateHeaders))
+    response.headers.set(key, value);
+  return response;
+}
+
+export async function probeAccountWorkbench(request: Request) {
+  try {
+    const query = accountSocketQuerySchema.parse(
+      exactProfileQuery(request.url),
+    );
+    const { context } = await currentAccountRequest(request);
+    if (
+      context.organizationId !== query.organizationId ||
+      (context.workspaceId && context.workspaceId !== query.workspaceId)
+    )
+      throw new DataAccessError('authorization_denied');
+    return reply(new Response(null, { status: 204 }));
+  } catch (error) {
+    return reply(dEntryErrorResponse(error));
+  }
+}
+
+export async function controlAccountWorkbench(
+  request: Request,
+  operation: string,
+) {
+  try {
+    if (!sameOriginBrowserWrite(request))
+      throw new DataAccessError('authorization_denied');
+    const input = await currentAccountRequest(request);
+    switch (operation) {
+      case 'status': {
+        const fields = accountStatusSchema.parse(await request.json());
+        if (
+          input.context.workspaceId &&
+          input.context.workspaceId !== fields.workspaceId
+        )
+          throw new DataAccessError('authorization_denied');
+        const directory = await readDEntryWorkerJson(
+          await requestAccountWorkbench(input, operation, fields),
+          accountDirectorySchema.parse,
+        );
+        assertDirectoryIdentity(input, directory, fields.workspaceId);
+        return reply(Response.json(directory));
+      }
+      case 'select': {
+        const fields = accountSelectSchema.parse(await request.json());
+        if (
+          input.context.workspaceId &&
+          input.context.workspaceId !== fields.selection.workspaceId
+        )
+          throw new DataAccessError('authorization_denied');
+        const receipt = await readDEntryWorkerJson(
+          await requestAccountWorkbench(input, operation, fields),
+          accountSelectReceiptSchema.parse,
+        );
+        assertDirectoryIdentity(
+          input,
+          receipt.directory,
+          fields.selection.workspaceId,
+        );
+        if (
+          fields.selection.threadId &&
+          fields.selection.threadId !== receipt.threadId
+        )
+          throw new DataAccessError('authorization_denied');
+        return reply(Response.json(receipt));
+      }
+      case 'rpc':
+      case 'bundle': {
+        const body: unknown = await request.json();
+        const fields = (
+          operation === 'rpc' ? accountRpcSchema : accountBundleSchema
+        ).parse(body);
+        const upstream = await requestAccountWorkbench(
+          input,
+          operation,
+          fields,
+        );
+        return reply(
+          new Response(upstream.body, {
+            status: upstream.status,
+            headers: {
+              'content-type':
+                operation === 'rpc'
+                  ? (upstream.headers.get('content-type') ?? 'application/json')
+                  : 'application/javascript',
+            },
+          }),
+        );
+      }
+      default:
+        return reply(new Response(null, { status: 404 }));
+    }
+  } catch (error) {
+    return reply(dEntryErrorResponse(error));
+  }
+}
+
+function assertInitialScope(
+  input: Awaited<ReturnType<typeof currentAccountRequest>>,
+  requested: z.infer<typeof DEntrySelectionInputSchema>,
+  bootstrap: z.infer<typeof accountBootstrapSchema>,
+) {
+  const { context } = input;
+  const { initial, directory } = bootstrap;
+  if (
+    (context.workspaceId && context.workspaceId !== requested.workspaceId) ||
+    initial.workspaceId !== requested.workspaceId ||
+    initial.employeeInstanceId !== requested.employeeInstanceId ||
+    (requested.threadId && initial.threadId !== requested.threadId)
+  )
+    throw new DataAccessError('authorization_denied');
+  assertDirectoryIdentity(
+    input,
+    directory,
+    requested.workspaceId,
+    bootstrap.vmId,
+  );
+}
+
+export async function renderAccountWorkbenchDocument(request: Request) {
+  try {
+    const destination = request.headers.get('sec-fetch-dest');
+    if (destination && destination !== 'document')
+      throw new DataAccessError('authorization_denied');
+    const input = await currentAccountRequest(request);
+    const selection = DEntrySelectionInputSchema.parse(
+      exactProfileQuery(request.url),
+    );
+    if (
+      input.context.workspaceId &&
+      input.context.workspaceId !== selection.workspaceId
+    )
+      throw new DataAccessError('authorization_denied');
+    const bootstrap = await readDEntryWorkerJson(
+      await requestAccountWorkbench(input, 'bootstrap', { selection }),
+      accountBootstrapSchema.parse,
+    );
+    assertInitialScope(input, selection, bootstrap);
+    const assets = await readReleasedProfileAssets(
+      bootstrap.profile.manifestSha256,
+    );
+    const required = [
+      'native/assets/index-BxpfOGf3.css',
+      'native/assets/vendor-DV2921Zo.css',
+      'managed/employee-account-entry.css',
+      'managed/employee-account-entry.js',
+    ];
+    if (!assets || required.some((path) => !assets.paths.has(path)))
+      throw new DEntryDependencyUnavailable('native-route');
+    const state = JSON.stringify({
+      bootstrap,
+      loginSessionId: input.context.sessionId,
+      assets: { root: assets.root, bundles: assets.bundles },
+    }).replaceAll('<', '\\u003c');
+    const styles = required
+      .slice(0, -1)
+      .map((path) => `<link rel="stylesheet" href="${assets.root}${path}">`)
+      .join('');
+    request.signal.throwIfAborted();
+    const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>员工工作区</title>${styles}</head><body><div id="app" style="height:100%"></div><script type="application/json" id="allrice-account-bootstrap">${state}</script><script type="module" src="${assets.root}${required.at(-1)}"></script></body></html>`;
+    return reply(
+      new Response(html, {
+        headers: {
+          'content-type': 'text/html; charset=utf-8',
+          'content-security-policy':
+            "frame-ancestors 'none'; base-uri 'none'; object-src 'none'",
+        },
+      }),
+    );
+  } catch (error) {
+    const response = dEntryErrorResponse(error);
+    const query = new URL(request.url).searchParams;
+    if (response.status === 401) {
+      const next = '/chatflow/4.0?' + query.toString();
+      return reply(
+        new Response(null, {
+          status: 307,
+          headers: { location: '/login?' + new URLSearchParams({ next }) },
+        }),
+      );
+    }
+    query.set(
+      'openError',
+      [403, 404].includes(response.status) ? 'denied' : 'failed',
+    );
+    return reply(
+      new Response(null, {
+        status: 307,
+        headers: { location: '/chatflow/4.0?' + query.toString() },
+      }),
+    );
+  }
+}

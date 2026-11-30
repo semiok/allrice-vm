@@ -258,26 +258,6 @@ return module.exports.createCarrierProbe(require);
         },
       );
     }
-    await page.addInitScript(
-      (showSidebar) => {
-        if (window === top || showSidebar) return;
-        const mark = () =>
-          document.documentElement.toggleAttribute(
-            'data-allrice-embed-no-sidebar',
-            true,
-          );
-        if (document.documentElement) mark();
-        else {
-          const observer = new MutationObserver(() => {
-            if (!document.documentElement) return;
-            observer.disconnect();
-            mark();
-          });
-          observer.observe(document, { childList: true });
-        }
-      },
-      Boolean(brand && width === 1440),
-    );
     await page.route(outer, (route) =>
       route.fulfill({
         contentType: 'text/html; charset=utf-8',

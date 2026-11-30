@@ -16,9 +16,9 @@ function watchBrowser(page, origin, muxPath) {
   let opened = 0;
   let active = 0;
   let peak = 0;
-  page.on('framenavigated', (frame) => {
-    if (frame === page.mainFrame()) navigations++;
-  });
+  // Same-document History updates emit framenavigated in Playwright.
+  // DOMContentLoaded counts real main-frame documents, including reloads.
+  page.on('domcontentloaded', () => navigations++);
   page.on('websocket', (socket) => {
     const url = new URL(socket.url());
     if (url.pathname !== muxPath) return;

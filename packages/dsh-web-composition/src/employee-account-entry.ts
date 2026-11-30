@@ -1,30 +1,13 @@
 import { applyIndexInjections } from '@deepseek-ai/dsh-client-web';
-import type { nativeProfileDocument } from '../../../apps/web/lib/d-entry/profile-browser';
+import type { AccountDocumentTransport } from '../../../apps/web/lib/d-entry/account-workbench-transport';
 import type { EmployeeAccountWorkbenchPort } from './employee-account-workbench';
+import { startAccountDocument } from './employee-account-document';
 import { installAccountWorkbenchDraftStorage } from './employee-draft-storage';
 import {
   startEmployeeWebEntry,
   type EmployeeWebEntryClose,
   type EmployeeWebEntryStart,
 } from './employee-web-entry';
-
-interface AccountDocumentTransport {
-  /** Already-account-admitted carrier. The Host fences creation and preset
-   * mutation through A1 before bootstrap, including rc.2 default restoration.
-   * Neither browser catalog filtering nor a navigation abort admits traffic. */
-  readonly transport: ReturnType<typeof nativeProfileDocument>['transport'];
-  bootstrap(
-    signal: AbortSignal,
-  ): Promise<Parameters<typeof applyIndexInjections>[0]>;
-  cancel(): void;
-  close(): Promise<void>;
-}
-
-declare global {
-  interface Window {
-    __ALLRICE_ACCOUNT_WORKBENCH__?: EmployeeAccountWorkbenchPort;
-  }
-}
 
 /** Called by the admitted account document with exactly one native transport.
  * The server owns the account Host generation, authentication and catalog ACL. */
@@ -130,3 +113,6 @@ export function startEmployeeAccountWebEntry(
   });
   return Object.freeze({ started: entry.started, close });
 }
+
+if (typeof document !== 'undefined')
+  startAccountDocument(startEmployeeAccountWebEntry);

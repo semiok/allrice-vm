@@ -1,0 +1,104 @@
+import { describe, expect, it } from 'vitest';
+import { createAccountDirectory } from './account-workbench-directory';
+import type {
+  AccountBootstrap,
+  AccountDirectory,
+} from './account-workbench-wire';
+import { findAccountWorkbenchRoot } from './account-workbench';
+
+const organizationId = '78a9c52e-6fec-4f15-9c0d-f28fb0dfaaa9';
+const viewerId = 'ecd77f28-9ae7-42fd-bbe3-9dc99177183d';
+const workspaceId = 'b2869bec-8b40-434c-b022-e77826b14464';
+const vmId = '42a9b6e8-da07-4c21-87e3-d6e8ae624e6a';
+const employeeInstanceId = 'b929e8c9-c367-4717-badf-ebbbef79cd9b';
+const threadId = '51d41001-3a3e-4542-bd05-66b8cf603023';
+const initial = { workspaceId, employeeInstanceId, threadId };
+const version = { id: viewerId, manifest: { name: '资料整理' } };
+const projection: AccountDirectory = {
+  revision: 1,
+  workspace: {
+    organizationId,
+    viewerId,
+    workspaceId,
+    employees: [
+      {
+        id: employeeInstanceId,
+        instanceId: employeeInstanceId,
+        employeeId: employeeInstanceId,
+        isDefault: true,
+        currentVersion: version,
+        versions: [version],
+      },
+    ],
+    sessions: [
+      {
+        id: threadId,
+        ownerId: viewerId,
+        title: '整理已有材料',
+        employeeAssignmentId: employeeInstanceId,
+        employeeInstanceId,
+        employeeVersionId: version.id,
+        visibility: 'private',
+        updatedAt: '2026-11-30T06:00:00Z',
+        archivedAt: null,
+      },
+    ],
+  },
+  roots: [
+    {
+      organizationId,
+      personId: viewerId,
+      vmId,
+      ...initial,
+      nativeSessionId: 'native-session',
+      nativeWorkspaceId: 'native-workspace',
+    },
+  ],
+};
+
+function fixture() {
+  const owner = new AbortController();
+  const state = createAccountDirectory(
+    {
+      vmId,
+      initial,
+      directory: projection,
+    } as AccountBootstrap,
+    owner.signal,
+  );
+  const root = () =>
+    findAccountWorkbenchRoot(state.principal, state.getDirectory(), initial);
+  return { owner, state, root };
+}
+
+describe('account workbench directory', () => {
+  it('keeps the grant identity for metadata changes and fences stale open receipts after revoke', () => {
+    const { state, root } = fixture();
+    const before = root()!;
+    expect(before.signal.aborted).toBe(false);
+    state.publish({ ...projection, revision: 2 });
+    expect(root()).toBe(before);
+    state.publish({ ...projection, revision: 3, roots: [] });
+    expect(before.signal.aborted).toBe(true);
+    expect(root()).toBeUndefined();
+    state.publish({ ...projection, revision: 2 });
+    expect(root()).toBeUndefined();
+  });
+
+  it('does not publish an unrelated VM root and invalidates grants on account abort', () => {
+    const { owner, state, root } = fixture();
+    const before = root()!;
+    expect(() =>
+      state.publish({
+        ...projection,
+        revision: 2,
+        roots: [{ ...projection.roots[0]!, vmId: viewerId }],
+      }),
+    ).toThrow('Account directory authority changed');
+    expect(root()).toBe(before);
+    owner.abort();
+    expect(before.signal.aborted).toBe(true);
+    expect(state.getDirectory()).toBeNull();
+    expect(() => state.publish({ ...projection, revision: 3 })).toThrow();
+  });
+});

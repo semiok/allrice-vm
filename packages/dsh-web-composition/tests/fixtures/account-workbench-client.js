@@ -46,6 +46,9 @@ window.__ModuleLoader__.load({
               .getSnapshot()
               .ids.map((id) => [id, ctx.sessions.retainInfo(id).getSnapshot()]),
             active: ctx.sidebarRight.mounted.getSnapshot(),
+            account: ctx.get('allriceEmployeeAccountSelection')?.getSnapshot()
+              ?.root.target.threadId,
+            panels: !!ctx.get('allriceEmployeePanels'),
           }),
           generation: () => ctx.connection.generation.getSnapshot()?.id ?? null,
           setTheme: (mode) => ctx.theme.setTheme(mode),
