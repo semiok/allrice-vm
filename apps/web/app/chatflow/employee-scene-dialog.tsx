@@ -312,7 +312,7 @@ export function EmployeeSceneList(props: {
             <Button
               variant="primary"
               aria-label={catalog.setEnabled ? '重试读取工作场景' : undefined}
-              onClick={() => void catalog.load()}
+              onClick={() => void catalog.load(true)}
             >
               重试
             </Button>

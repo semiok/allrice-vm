@@ -453,7 +453,11 @@ export function useEmployeeSceneCatalog(input: Scope) {
           };
       if (catalog.value.instanceId !== instance.id)
         throw Error('target_changed');
-      if (current() && !controller.signal.aborted)
+      if (current() && !controller.signal.aborted) {
+        // Authorization loss redacts the original preview. A deliberate,
+        // verified directory refresh allows a new action using today's CAS.
+        // It does not report a result for the old request or replay it.
+        if (input.nativeThreadId && fresh) unresolved.delete(key);
         setView({
           key,
           loading: false,
@@ -462,6 +466,7 @@ export function useEmployeeSceneCatalog(input: Scope) {
           profile: details.profile,
           catalog,
         });
+      }
     } catch (cause) {
       if (current() && !controller.signal.aborted && !revoked(cause))
         setView((previous) => ({
