@@ -247,6 +247,23 @@ it('uses a retained native selection while the chat is unmounted and exits on it
   expect(f.current()).toBeNull();
 });
 
+it('restores focus only after returning to the same authorized conversation', async () => {
+  const f = fixture();
+  const restoreFocus = vi.fn();
+  await f.carrier.open(f.moduleId, restoreFocus);
+  f.panel().returnToChat();
+  expect(f.current()).toBeNull();
+  expect(restoreFocus).not.toHaveBeenCalled();
+  await Promise.resolve();
+  expect(restoreFocus).toHaveBeenCalledTimes(1);
+
+  await f.carrier.open(f.moduleId, restoreFocus);
+  f.panel().returnToChat();
+  f.resource.abort();
+  await Promise.resolve();
+  expect(restoreFocus).toHaveBeenCalledTimes(1);
+});
+
 it('ignores an unauthorized layout selection and leaves an unrelated panel open on disposal', async () => {
   const f = fixture();
   f.selectPanel('allrice.employee-plugin.plugin-a' as MainPanelId);

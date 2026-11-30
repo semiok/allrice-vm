@@ -2,6 +2,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client';
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client';
 import { createElement, type ComponentType } from 'react';
+import { flushSync } from 'react-dom';
 import {
   EmployeePluginUnavailableError,
   sameEmployeePluginGrant,
@@ -235,8 +236,25 @@ export function bindEmployeePluginCarrier(
                 signal,
                 returnToChat() {
                   if (active !== use) return;
-                  exit(use, true);
-                  restoreFocus?.();
+                  if (!restoreFocus) {
+                    exit(use, true);
+                    return;
+                  }
+                  // The remounted native composer focuses itself on commit.
+                  // Restore the launcher's focus after that effect has run.
+                  flushSync(() => exit(use, true));
+                  queueMicrotask(() => {
+                    const next = getScope();
+                    if (
+                      !ownerSignal.aborted &&
+                      !selection.signal.aborted &&
+                      !pending &&
+                      selected() === null &&
+                      next?.signal === selection.signal &&
+                      sameEmployeePluginScope(scope, next.scope)
+                    )
+                      restoreFocus();
+                  });
                 },
                 async write(submit) {
                   if (active !== use || !current())
