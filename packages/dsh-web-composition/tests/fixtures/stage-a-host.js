@@ -16,6 +16,7 @@ const { LlmAdapter } = await import(
 export const inject = [
   'agentPresets',
   'agents',
+  'sessions',
   'workspaceRegistry',
   'sessionController',
   'subagents',
@@ -172,8 +173,26 @@ async function exercise(ctx, adapter, signal) {
     await child.dispose();
   }
 
+  const coldId = 'session-' + randomUUID();
+  const owned = await ctx.agents.create({
+    sessionId: coldId,
+    meta: { cwd: workspacePath, agentPreset: 'a0-employee-v2' },
+    setup: async (agentCtx) => {
+      await ctx.agentPresets.mount(agentCtx, 'a0-employee-v2');
+    },
+    signal,
+  });
+  try {
+    await workspace.attachSession(coldId);
+    if (!(await ctx.sessions.flush(owned.agent.session)))
+      throw Error('Native session persistence did not acknowledge');
+  } finally {
+    await owned.dispose();
+  }
+  if (ctx.agents.get(coldId))
+    throw Error('Cold fixture still has a live Agent');
   const task = await ctx.schedule.create(
-    b.sessionId,
+    coldId,
     {
       title: 'Stage A delivery receipt',
       prompt: 'Stage A scheduled contract',
@@ -182,17 +201,20 @@ async function exercise(ctx, adapter, signal) {
     signal,
   );
   const history = await until(
-    () =>
-      ctx.schedule.history({ sessionId: b.sessionId, id: task.id, limit: 10 }),
+    () => ctx.schedule.history({ sessionId: coldId, id: task.id, limit: 10 }),
     (result) => result.records?.length === 1,
     signal,
   );
   const receipt = history.records[0];
   const scheduled = await until(
-    () => ctx.sessionController.inspect(b.sessionId, signal),
+    () => ctx.sessionController.inspect(coldId, signal),
     ({ events }) => events.some((event) => event.type === 'turn/end'),
     signal,
   );
+
+  const resumedAgent = ctx.agents.get(coldId);
+  if (!resumedAgent) throw Error('Schedule did not resume its persisted Agent');
+  const resumedPreset = ctx.agentPresets.composedPreset(resumedAgent.ctx);
 
   const sandboxPolicy = ctx.sandboxPolicy.resolve({ session: parent.session });
   const shell = await (
@@ -240,7 +262,8 @@ async function exercise(ctx, adapter, signal) {
     history: page.records.map(({ event }) => event.seq),
     schedule: {
       id: task.id,
-      sessionId: b.sessionId,
+      sessionId: coldId,
+      resumedPreset,
       ...receipt,
       inJournal: scheduled.events.some((event) =>
         JSON.stringify(event.data).includes(receipt.messageId),

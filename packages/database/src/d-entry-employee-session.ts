@@ -143,32 +143,66 @@ export async function withDEntryEmployeeSessionAuthority<T>(
   return result.value;
 }
 
+/** A page retry learns the committed root from the business thread. */
+export async function readDEntryEmployeeSessionRoot(
+  tx: TransactionSql,
+  target: DEntryEmployeeSessionTarget,
+) {
+  const [row] = await tx<{ native_session_id: string }[]>`
+    select native_session_id from allrice_d_entry_employee_sessions
+    where thread_id=${target.threadId} and vm_id=${target.vmId}
+      and organization_id=${target.organizationId} and person_id=${target.personId}
+      and parent_native_session_id is null`;
+  return row
+    ? readDEntryEmployeeSessionOrigin(
+        { ...target, nativeSessionId: row.native_session_id },
+        tx,
+      )
+    : null;
+}
+
+/** The caller receives its exclusive dispatch right only after commit ACK. */
+export async function claimDEntryEmployeeSessionRoot(
+  tx: TransactionSql,
+  target: DEntryEmployeeSessionTarget,
+  snapshot: DEntryEmployeePresetSnapshot,
+) {
+  const { agentPreset, employeeRevision, employeeVersionId, instructions } =
+    snapshot;
+  if (
+    agentPreset !==
+    dEntryEmployeeAgentPresetId(
+      target.employeeInstanceId,
+      employeeRevision,
+      employeeVersionId,
+    )
+  )
+    return deny();
+  await tx`insert into allrice_d_entry_employee_presets
+    (id,organization_id,workspace_id,person_id,employee_instance_id,employee_revision,employee_version_id,instructions)
+    values (${agentPreset},${target.organizationId},${target.workspaceId},${target.personId},${target.employeeInstanceId},
+      ${employeeRevision},${employeeVersionId},${instructions})
+    on conflict (id) do nothing`;
+  const [material] = await tx`select id from allrice_d_entry_employee_presets
+    where id=${agentPreset} and organization_id=${target.organizationId}
+      and workspace_id=${target.workspaceId} and person_id=${target.personId}
+      and employee_instance_id=${target.employeeInstanceId} and instructions=${instructions}`;
+  if (!material) return deny();
+  const [claim] = await tx`insert into allrice_d_entry_employee_root_claims
+    (thread_id,vm_id,native_workspace_id,preset_id)
+    values (${target.threadId},${target.vmId},${target.nativeWorkspaceId},${agentPreset})
+    on conflict (thread_id) do nothing returning thread_id`;
+  return Boolean(claim);
+}
+
 /** Persist only a verified native receipt while the trusted owner is current.
  * An idempotent repeat must describe the exact original birth. */
 export async function pinDEntryEmployeeSession(
   tx: TransactionSql,
   proposed: DEntryEmployeeSessionBinding,
-  snapshot: DEntryEmployeePresetSnapshot,
 ) {
   const pin = DEntryEmployeeSessionBindingSchema.parse(proposed);
   const { preset } = pin;
-  if (
-    snapshot.agentPreset !== preset.agentPreset ||
-    snapshot.employeeRevision !== preset.employeeRevision ||
-    snapshot.employeeVersionId !== preset.employeeVersionId ||
-    preset.agentPreset !==
-      dEntryEmployeeAgentPresetId(
-        pin.employeeInstanceId,
-        preset.employeeRevision,
-        preset.employeeVersionId,
-      )
-  )
-    return deny();
-  await tx`insert into allrice_d_entry_employee_presets
-    (id,organization_id,workspace_id,person_id,employee_instance_id,employee_revision,employee_version_id,instructions)
-    values (${preset.agentPreset},${pin.organizationId},${pin.workspaceId},${pin.personId},${pin.employeeInstanceId},
-      ${preset.employeeRevision},${preset.employeeVersionId},${snapshot.instructions})
-    on conflict (id) do nothing`;
   await tx`insert into allrice_d_entry_employee_sessions
     (vm_id,native_session_id,organization_id,workspace_id,person_id,employee_instance_id,thread_id,
       native_workspace_id,cwd,preset_id,parent_native_session_id)
@@ -183,7 +217,8 @@ export async function pinDEntryEmployeeSession(
     !sameDEntryEmployeeSessionTarget(pin, stored.binding) ||
     stored.binding.parentNativeSessionId !== pin.parentNativeSessionId ||
     stored.preset.agentPreset !== preset.agentPreset ||
-    stored.preset.instructions !== snapshot.instructions
+    stored.preset.employeeRevision !== preset.employeeRevision ||
+    stored.preset.employeeVersionId !== preset.employeeVersionId
   )
     return deny();
   return stored.binding;

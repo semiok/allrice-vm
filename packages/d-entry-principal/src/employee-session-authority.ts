@@ -95,9 +95,11 @@ export function createDEntryEmployeeSessionGate(
       target: DEntryEmployeeSessionTarget,
       snapshot: DEntryEmployeePresetSnapshot,
       signal: AbortSignal,
+      assertCurrent: () => Promise<void>,
     ): Promise<DEntryEmployeeSessionBinding> {
       signal.throwIfAborted();
       await native.ensurePreset(snapshot);
+      await assertCurrent();
       signal.throwIfAborted();
       const reply = await native.create({
         workspaceId: target.nativeWorkspaceId,
@@ -136,6 +138,14 @@ export function createDEntryEmployeeSessionGate(
       };
       if (!presetMatches(child, await inspect(child, signal))) return deny();
       return child;
+    },
+
+    async assertPreset(
+      binding: DEntryEmployeeSessionBinding,
+      signal: AbortSignal,
+    ) {
+      if (!presetMatches(binding, await inspect(binding, signal)))
+        return deny();
     },
 
     async beforeDispatch(

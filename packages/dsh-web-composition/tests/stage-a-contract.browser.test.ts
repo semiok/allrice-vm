@@ -30,6 +30,7 @@ const receipt = z.object({
     id: z.string().min(1),
     sessionId: z.string(),
     messageId: z.string().min(1),
+    resumedPreset: z.literal('a0-employee-v2'),
     scheduledAt: z.iso.datetime(),
     deliveredAt: z.iso.datetime(),
     inJournal: z.literal(true),
@@ -75,7 +76,8 @@ function verifyNativeContract(input: unknown) {
   );
   expect(observed.history).toContain(observed.committed[0]);
   expect(observed.history.at(-1)).toBe(observed.resumed.cursor);
-  expect(observed.schedule.sessionId).toBe(observed.nextRevision.sessionId);
+  expect(observed.schedule.sessionId).not.toBe(root);
+  expect(observed.schedule.sessionId).not.toBe(observed.nextRevision.sessionId);
   expect(Date.parse(observed.schedule.deliveredAt)).toBeGreaterThanOrEqual(
     Date.parse(observed.schedule.scheduledAt),
   );
@@ -119,6 +121,9 @@ suite('MET-299 Stage A public native upgrade contract', () => {
           hostFixture: {
             source: new URL('./fixtures/stage-a-host.js', import.meta.url),
             patch: [
+              { id: 'ui-sidebar', disabled: false },
+              { id: 'ui-layout', disabled: false },
+              { id: 'allrice-controlled-ui-layout', disabled: true },
               { id: 'sandbox-policy', config: { mode: 'workspace-write' } },
               {
                 id: 'agent-default-model',

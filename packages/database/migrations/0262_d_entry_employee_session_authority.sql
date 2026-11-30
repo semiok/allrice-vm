@@ -14,6 +14,15 @@ create table allrice_d_entry_employee_presets (
   unique (id, organization_id, workspace_id, person_id, employee_instance_id)
 );
 
+-- The committed claim authorizes exactly one native create dispatch. An
+-- unknown ACK does not grant a retry and cannot identify an unbound session.
+create table allrice_d_entry_employee_root_claims (
+  thread_id uuid primary key references allrice_chat_sessions(id) on delete cascade,
+  vm_id uuid not null,
+  native_workspace_id text not null check (length(native_workspace_id) between 1 and 256),
+  preset_id text not null references allrice_d_entry_employee_presets(id)
+);
+
 create table allrice_d_entry_employee_sessions (
   vm_id uuid not null,
   native_session_id text not null check (length(native_session_id) between 1 and 256),
@@ -57,12 +66,21 @@ begin
     for share
   ) then
     raise exception 'D entry employee session scope mismatch' using errcode='23514';
+  elsif new.parent_native_session_id is null and not exists (
+    select 1 from allrice_d_entry_employee_root_claims c where c.thread_id=new.thread_id
+      and c.vm_id=new.vm_id and c.native_workspace_id=new.native_workspace_id and c.preset_id=new.preset_id
+  ) then
+    raise exception 'D entry employee session requires its creation claim' using errcode='23514';
   end if;
   return new;
 end $$;
 
 create trigger allrice_d_entry_employee_preset_immutable
   before update on allrice_d_entry_employee_presets
+  for each row execute function allrice_d_entry_employee_origin_guard();
+
+create trigger allrice_d_entry_employee_root_claim_immutable
+  before update on allrice_d_entry_employee_root_claims
   for each row execute function allrice_d_entry_employee_origin_guard();
 
 create trigger allrice_d_entry_employee_session_immutable

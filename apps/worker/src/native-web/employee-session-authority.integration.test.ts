@@ -75,13 +75,18 @@ suite('MET-299 account Host employee origin on real PostgreSQL', () => {
   let fixture: Awaited<ReturnType<typeof createRuntimeFixtureDatabase>>;
 
   beforeAll(async () => {
+    vi.stubEnv('ALLRICE_DSH_NATIVE_ARTIFACT_ID', 'sha256:' + 'a'.repeat(64));
     fixture = await createRuntimeFixtureDatabase({ ownSchemaOnly: true });
     vi.spyOn(database, 'getDatabase').mockReturnValue(fixture.db);
   }, 120_000);
 
   afterAll(async () => {
-    vi.restoreAllMocks();
-    await fixture?.close();
+    try {
+      await fixture?.close();
+    } finally {
+      vi.restoreAllMocks();
+      vi.unstubAllEnvs();
+    }
   }, 30_000);
 
   it(
@@ -285,6 +290,21 @@ suite('MET-299 account Host employee origin on real PostgreSQL', () => {
           send,
         ),
       ).rejects.toMatchObject({ code: 'authorization_denied' });
+      const unknown = await thread(employeeA, targetA.nativeWorkspaceId);
+      n.create.mockRejectedValueOnce(Error('native create ACK lost'));
+      await expect(
+        n.authority.open(context, host, unknown, signal),
+      ).rejects.toThrow('native create ACK lost');
+      const afterLoss = n.create.mock.calls.length;
+      await expect(
+        n.authority.open(context, host, unknown, signal),
+      ).rejects.toThrow('PRINCIPAL_EMPLOYEE_SESSION_DENIED');
+      expect(n.create).toHaveBeenCalledTimes(afterLoss);
+
+      await expect(
+        n.authority.open(context, host, targetA, signal),
+      ).resolves.toEqual(a);
+      expect(n.create).toHaveBeenCalledTimes(afterLoss);
       await revokeSession(login.token);
       await expect(
         n.authority.dispatch(
