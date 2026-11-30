@@ -1,4 +1,23 @@
-import { assertDEntryCutoverOpen } from '@allrice/database';
+import {
+  assertDEntryCutoverOpen,
+  DataAccessError,
+  getDatabase,
+  readDEntryCutoverState,
+} from '@allrice/database';
+
+export async function startCurrentDEntryPersonVmHost<
+  T extends { close(): Promise<void> },
+>(
+  signal: AbortSignal,
+  construct: (lane: 'legacy' | 'account') => Promise<T>,
+): Promise<T> {
+  signal.throwIfAborted();
+  const lane = await getDatabase().begin(readDEntryCutoverState);
+  signal.throwIfAborted();
+  if (lane === 'frozen') throw new DataAccessError('authorization_denied');
+  const owner = lane === 'new-open' ? 'account' : lane;
+  return startDEntryPersonVmHost(owner, signal, () => construct(owner));
+}
 
 /** Inert construction may load artifacts and bind local ports. A Worker
  * starting during a freeze must not construct a legacy owner, and an owner

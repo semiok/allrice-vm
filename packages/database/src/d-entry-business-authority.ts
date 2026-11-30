@@ -3,6 +3,7 @@ import type { TransactionSql } from 'postgres';
 import {
   UuidSchema,
   supportsEmployeeFileMentionText,
+  type DEntryAccountHostKey,
   type DEntryEmployeeSessionAddress,
   type DEntryEmployeeSessionBinding,
   type DEntryIdentity,
@@ -23,6 +24,8 @@ import {
   readDEntryEmployeeSessionRoot,
 } from './d-entry-employee-session.ts';
 import { DataAccessError } from './data.ts';
+import { assertDEntryAccountHostWriter } from './d-entry-account-host.ts';
+import { joinCallerSave } from './business-runtime/caller-transaction.ts';
 import type { DEntryHistoryRootPin } from './d-entry-native-root.ts';
 import { readDEntryReleasePolicy } from './d-entry-release-policy.ts';
 import { getEmployeeInstance } from './employees/employee-instances.ts';
@@ -610,7 +613,7 @@ export async function readDEntryBusinessFileMention(
  * cascaded, previously bound A1 Session. Lookup remains scoped to this Host. */
 export async function withDEntryScheduleRetirement<T>(
   address: DEntryEmployeeSessionAddress,
-  host: PersonVmBinding,
+  host: PersonVmBinding | DEntryAccountHostKey,
   signal: AbortSignal,
   retire: (signal: AbortSignal) => Promise<T>,
   sql = getDatabase(),
@@ -622,10 +625,17 @@ export async function withDEntryScheduleRetirement<T>(
   )
     return deny();
   signal.throwIfAborted();
-  return sql.begin(async (tx) => {
-    const active = AbortSignal.any([signal, AbortSignal.timeout(5_000)]);
+  const ended = new AbortController();
+  async function run(tx: TransactionSql) {
+    const active = AbortSignal.any([
+      signal,
+      ended.signal,
+      AbortSignal.timeout(5_000),
+    ]);
     await tx`set local lock_timeout = '500ms'`;
     await tx`set local statement_timeout = '1500ms'`;
+    if ('generation' in host)
+      await assertDEntryAccountHostWriter(tx, host, true);
     const stored = await readDEntryEmployeeSessionOrigin(address, tx);
     const [tombstone] = stored
       ? []
@@ -715,7 +725,15 @@ export async function withDEntryScheduleRetirement<T>(
     const result = await retire(active);
     active.throwIfAborted();
     return { kind: 'retired', value: result } as const;
-  });
+  }
+  let joined: ReturnType<typeof run> | undefined;
+  const pending = sql
+    .begin((tx) => (joined = run(tx)))
+    .catch((error: unknown) => {
+      ended.abort(error);
+      throw error;
+    });
+  return joinCallerSave(pending, () => joined);
 }
 
 export async function assertDEntryBusinessRunOrigin(

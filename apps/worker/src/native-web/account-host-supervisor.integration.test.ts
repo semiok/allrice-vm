@@ -44,7 +44,10 @@ import {
 } from './account-host-supervisor.js';
 
 import { createStageAAccountRuntime } from './account-runtime.js';
-import { startDEntryPersonVmHost } from '../person-vm/start-dentry-person-vm-host.js';
+import {
+  startCurrentDEntryPersonVmHost,
+  startDEntryPersonVmHost,
+} from '../person-vm/start-dentry-person-vm-host.js';
 
 const suite =
   process.env.ALLRICE_RUN_DB_INTEGRATION === '1' ? describe : describe.skip;
@@ -1243,6 +1246,12 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
     await expect(check('account')).rejects.toMatchObject({
       code: 'authorization_denied',
     });
+    const laneHost = { close: vi.fn(async () => {}) };
+    const selectLane = vi.fn(async (_lane: 'legacy' | 'account') => laneHost);
+    await expect(
+      startCurrentDEntryPersonVmHost(signal(), selectLane),
+    ).resolves.toBe(laneHost);
+    expect(selectLane).toHaveBeenCalledExactlyOnceWith('legacy');
     const constructorEntered = barrier();
     const finishConstruction = barrier();
     const host = { close: vi.fn(async () => {}) };
@@ -1280,6 +1289,10 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
     }
     expect(host.close).toHaveBeenCalledOnce();
     await expect(
+      startCurrentDEntryPersonVmHost(signal(), selectLane),
+    ).rejects.toMatchObject({ code: 'authorization_denied' });
+    expect(selectLane).toHaveBeenCalledTimes(1);
+    await expect(
       startDEntryPersonVmHost('legacy', signal(), construct),
     ).rejects.toMatchObject({ code: 'authorization_denied' });
     expect(construct).toHaveBeenCalledOnce();
@@ -1305,6 +1318,10 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
     ).resolves.toMatchObject({ state: 'new-open' });
     await expect(check('account')).resolves.toBeUndefined();
     const fresh = { close: vi.fn(async () => {}) };
+    await expect(
+      startCurrentDEntryPersonVmHost(signal(), selectLane),
+    ).resolves.toBe(laneHost);
+    expect(selectLane.mock.calls).toEqual([['legacy'], ['account']]);
     await expect(
       startDEntryPersonVmHost('account', signal(), async () => fresh),
     ).resolves.toBe(fresh);
