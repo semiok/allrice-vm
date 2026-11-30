@@ -1160,6 +1160,12 @@ it
       allowInitialCatalog.resolve();
     });
     let holdCreatedResponse = false;
+    let holdSwitchAuth:
+      | {
+          started: ReturnType<typeof deferred>;
+          release: ReturnType<typeof deferred>;
+        }
+      | undefined;
     let switchProofRequests = 0;
     let loseNextSwitchProofReply = false;
     if (automation)
@@ -1829,6 +1835,12 @@ it
             );
           }
           if (url.pathname === '/api/v1/auth/session') {
+            const hold = holdSwitchAuth;
+            if (hold) {
+              holdSwitchAuth = undefined;
+              hold.started.resolve();
+              await hold.release.promise;
+            }
             if (reconnectDenied && scenario === 'reconnect-exhausted') {
               unavailableSessionReads++;
               return response.writeHead(503).end();
@@ -4721,22 +4733,14 @@ it
         await editor.fill('刚建会话的稿件');
         createdResponse = deferred();
         deliverCreatedResponse = deferred();
-        const switchAuthStarted = deferred();
-        const releaseSwitchAuth = deferred();
-        const authRoute = '**/api/v1/auth/session';
-        await page.route(authRoute, async (route) => {
-          if (route.request().frame() === page.mainFrame()) {
-            switchAuthStarted.resolve();
-            await releaseSwitchAuth.promise;
-          }
-          await route.continue();
-        });
+        const auth = { started: deferred(), release: deferred() };
         holdCreatedResponse = true;
         try {
           await newB.click();
           await createdResponse.promise;
+          holdSwitchAuth = auth;
           await bRow(f.selection.threadId).click();
-          await switchAuthStarted.promise;
+          await auth.started.promise;
           deliverCreatedResponse.resolve();
           await expect.poll(() => warmCreated.length).toBe(warmed.created + 2);
           await bRow(warmCreated.at(-1)!.threadId!).waitFor({
@@ -4749,8 +4753,8 @@ it
           );
         } finally {
           deliverCreatedResponse.resolve();
-          releaseSwitchAuth.resolve();
-          await page.unroute(authRoute);
+          holdSwitchAuth = undefined;
+          auth.release.resolve();
         }
         await expect.poll(scope).toBe(firstScope);
         await page.waitForURL(
