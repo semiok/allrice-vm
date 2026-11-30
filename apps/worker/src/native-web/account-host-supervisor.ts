@@ -23,7 +23,13 @@ type ReadyProcess = Readonly<{
 export type DEntryAccountProcessObservation =
   | ReadyProcess
   | { kind: 'waiting' }
-  | { kind: 'stopped'; proof: DEntryAccountHostStop };
+  | { kind: 'stopped'; proof: DEntryAccountHostStop }
+  | Readonly<{
+      kind: 'idle-undispatched';
+      host: DEntryAccountHostKey;
+      jobId: string;
+      stopId: string;
+    }>;
 
 export type DEntryAccountNativeRecoveryProof = Readonly<{
   executionId: string;
@@ -70,8 +76,11 @@ export interface DEntryAccountHostProcessPort {
     host: DEntryAccountHostKey,
     lifetime: AbortSignal,
   ): Promise<DEntryAccountProcessObservation>;
+  /** To withdraw an interrupted idle intent, the provider must prove that
+   * this stop id never dispatched and fence that id against late dispatch.
+   * Return idle-undispatched only with a still-live exact Host job. */
   observe(
-    host: DEntryAccountHostKey,
+    record: DEntryAccountHostRecord,
     signal: AbortSignal,
   ): Promise<DEntryAccountProcessObservation>;
   /** Trusted A1 + A5 readback from the original native inbox/journal and
@@ -100,7 +109,7 @@ type Admission =
 function observing(
   record: DEntryAccountHostRecord,
   vm: DEntryAccountVm,
-  live: ReadyProcess,
+  live: Pick<ReadyProcess, 'host' | 'jobId'>,
 ) {
   return (
     sameDEntryAccountVm(vm, record.key) &&
@@ -189,6 +198,15 @@ export function createAccountHostSupervisor(input: {
       if (sameDEntryAccountHost(record.key, native.proof.host))
         await store.confirmStopped(native.proof);
     } else if (
+      native.kind === 'idle-undispatched' &&
+      record.phase === 'stopping' &&
+      record.stopReason === 'idle' &&
+      record.stopId === native.stopId &&
+      observing(record, vm, native)
+    ) {
+      await store.withdrawIdleStop(record.key, native.stopId);
+      return { kind: 'ready', host: record.key };
+    } else if (
       native.kind === 'ready' &&
       record.phase !== 'stopping' &&
       observing(record, vm, native)
@@ -208,15 +226,18 @@ export function createAccountHostSupervisor(input: {
     if (reservation.kind === 'launch') {
       // Only the PG winner can invoke launch. A page disconnect cannot drop
       // the exact job receipt and must not create a second launch.
+      if (lifetime.aborted) {
+        await store.confirmStopped({
+          kind: 'launch-fenced',
+          host: record.key,
+          receiptId: record.key.generation,
+        });
+        lifetime.throwIfAborted();
+      }
       const native = await port.launch(record.key, lifetime);
       return observe(record, vm, native, lifetime);
     }
-    return observe(
-      record,
-      vm,
-      await port.observe(record.key, checking),
-      checking,
-    );
+    return observe(record, vm, await port.observe(record, checking), checking);
   }
 
   async function stopIdle(
@@ -273,7 +294,7 @@ export function createAccountHostSupervisor(input: {
       if (row?.stopReason === 'crash') return acquire(vm, checking);
       return { kind: 'wake-required' };
     }
-    const native = await port.observe(row.key, checking);
+    const native = await port.observe(row, checking);
     const status = await observe(row, vm, native, checking);
     if (native.kind === 'stopped') {
       const after = await store.read(vm.personId);

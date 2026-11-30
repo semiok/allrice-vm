@@ -69,7 +69,7 @@ function stubProcess() {
       return observation;
     }),
     observe: vi.fn<DEntryAccountHostProcessPort['observe']>(
-      async (host) => jobs.get(host.generation) ?? { kind: 'waiting' },
+      async ({ key }) => jobs.get(key.generation) ?? { kind: 'waiting' },
     ),
     recover: vi.fn<DEntryAccountHostProcessPort['recover']>(async () => null),
     withIdleFence: async (_host, _signal, run) => run(null),
@@ -83,7 +83,7 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
   beforeAll(async () => {
     vi.stubEnv('ALLRICE_DSH_NATIVE_ARTIFACT_ID', 'sha256:' + 'a'.repeat(64));
     fixture = await createRuntimeFixtureDatabase({
-      throughMigration: '0263_d_entry_account_host.sql',
+      ownSchemaOnly: true,
     });
     vi.spyOn(database, 'getDatabase').mockReturnValue(fixture.db);
   }, 120_000);
@@ -303,6 +303,9 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
       // A5 has durable accounting even when its external ACK is lost.
       await writer.tx`insert into a3_fixture_external_effects values (${external.executionId},120)`;
     });
+    await expect(
+      store.readRecoveryFor(origin.binding, external.executionId),
+    ).resolves.toBe('needs-reconciliation');
     port.recover.mockImplementation(
       async (_new, row: DEntryAccountExecutionFence) => {
         const forged = row.executionId === foreignReceipt.executionId;
@@ -428,7 +431,7 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
       { queued: 1 },
       { active: 1 },
       { activePtys: 1 },
-      { cleanup: 'unknown' },
+      { cleanup: 'unknown' as const },
       { activeSchedules: 1 },
       { nextWakeAt: new Date(now) },
     ])
@@ -472,6 +475,53 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
     expect(newHost).toMatchObject({ host: { leaseEpoch: 2 } });
     expect(port.launch).toHaveBeenCalledTimes(2);
     expect(await store.confirmStopped(proof)).toBe(false);
+  }, 20_000);
+
+  it('withdraws only the exact idle intent that a restarted Worker proves never dispatched', async () => {
+    const time = Date.parse('2026-12-01T00:00:00Z');
+    let now = time;
+    const store = createDEntryAccountHostStore(fixture.db, () => new Date(now));
+    const vm = await makeVm();
+    const { port, jobs } = stubProcess();
+    const oldWorker = createAccountHostSupervisor({
+      store,
+      process: port,
+      lifetime: signal(),
+    });
+    const current = await oldWorker.acquire(vm, signal());
+    if (current.kind !== 'ready') throw Error('missing Host');
+    now += PERSON_VM_IDLE_MS;
+    const stopId = await store.beginIdleStop(current.host, {
+      continuousSince: new Date(time),
+      continuousMs: PERSON_VM_IDLE_MS,
+      nextWakeAt: null,
+    });
+    expect(stopId).toEqual(expect.any(String));
+    const restartedWorker = createAccountHostSupervisor({
+      store,
+      process: port,
+      lifetime: signal(),
+    });
+    await expect(
+      restartedWorker.reconcile(vm, signal()),
+    ).resolves.toMatchObject({ kind: 'waiting' });
+    const observation = {
+      kind: 'idle-undispatched',
+      host: current.host,
+      jobId: 'job-' + current.host.generation,
+    } as const;
+    jobs.set(current.host.generation, { ...observation, stopId: randomUUID() });
+    await expect(
+      restartedWorker.reconcile(vm, signal()),
+    ).resolves.toMatchObject({ kind: 'waiting' });
+    jobs.set(current.host.generation, { ...observation, stopId: stopId! });
+    await expect(restartedWorker.reconcile(vm, signal())).resolves.toEqual(
+      current,
+    );
+    await expect(
+      store.withWriter(current.host, async () => true),
+    ).resolves.toBe(true);
+    expect(port.launch).toHaveBeenCalledTimes(1);
   }, 20_000);
 
   it('supervises a real rc.2 DSH process through SIGKILL and starts only one replacement', async () => {
@@ -591,7 +641,7 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
           if (listener.listening) listener.close();
         }
       },
-      async observe(host, checking) {
+      async observe({ key: host }, checking) {
         const row = live.get(host.generation);
         if (!row) return { kind: 'waiting' };
         if (!row.reaped()) return ready(host);

@@ -27,6 +27,7 @@ type HostRow = {
   phase: HostPhase;
   job_id: string | null;
   stop_reason: StopReason | null;
+  stop_id: string | null;
   last_activity_at: Date;
 };
 
@@ -43,6 +44,7 @@ function hostRecord(row: HostRow) {
     phase: row.phase,
     jobId: row.job_id,
     stopReason: row.stop_reason,
+    stopId: row.stop_id,
     lastActivityAt: row.last_activity_at,
   };
 }
@@ -463,6 +465,7 @@ export function createDEntryAccountHostStore(
         where person_id=${binding.personId} and organization_id=${binding.organizationId}
           and vm_id=${binding.vmId} and native_session_id=${binding.nativeSessionId}
           and execution_id=${executionId} and superseded_by is null`;
+      if (row?.stage === 'effect-unknown') return 'needs-reconciliation';
       return row?.recovery ?? null;
     },
   };
