@@ -13,6 +13,7 @@ COPY packages/contracts/package.json packages/contracts/package.json
 COPY packages/office-runtime/package.json packages/office-runtime/package.json
 COPY packages/person-vm/package.json packages/person-vm/package.json
 COPY packages/database/package.json packages/database/package.json
+COPY packages/dsh-web-composition/package.json packages/dsh-web-composition/package.json
 COPY packages/file-archives/package.json packages/file-archives/package.json
 COPY packages/skill-import/package.json packages/skill-import/package.json
 COPY packages/storage/package.json packages/storage/package.json

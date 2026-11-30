@@ -57,7 +57,7 @@
     "build:test-sources": "pnpm --filter @allrice/worker... --filter @allrice/dsh-web-composition build",
     "test": "pnpm build:test-sources && node --test --test-concurrency=1 scripts/ci-integration-tests.node.test.mjs && vitest run",
     "test:compose": "bash scripts/compose-smoke.sh",
-    "typecheck": "pnpm build:d-entry-sources && pnpm -r --if-present run typecheck && pnpm typecheck:integration",
+    "typecheck": "pnpm build:d-entry-sources && pnpm --filter @allrice/person-vm build && pnpm -r --if-present run typecheck && pnpm typecheck:integration",
     "typecheck:integration": "tsc -p tests/integration/tsconfig.json",
     "dsh-ui:verify": "node scripts/dsh-ui.mjs verify",
     "design-tokens": "tsx packages/ui/scripts/design-tokens.ts",

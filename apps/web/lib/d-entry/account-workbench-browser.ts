@@ -1,4 +1,7 @@
-import { DEntryPageUnarySchema } from '@allrice/contracts';
+import {
+  DEntryPageUnarySchema,
+  type EmployeeInstance,
+} from '@allrice/contracts';
 import type { EmployeeAccountWorkbenchPort } from '../../../../packages/dsh-web-composition/src/employee-account-workbench';
 import type { AccountDocumentTransport } from './account-workbench-transport';
 import { createAccountDirectory } from './account-workbench-directory';
@@ -187,7 +190,7 @@ export function createAccountWorkbenchBrowser(
       createEmployee: {
         workspace: { organizationId, workspaceId, viewerId },
         headers,
-        onCreated(instance) {
+        onCreated(instance: EmployeeInstance) {
           if (
             signal.aborted ||
             instance.organizationId !== organizationId ||
