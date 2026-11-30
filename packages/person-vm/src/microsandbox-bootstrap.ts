@@ -270,6 +270,7 @@ async function spawnMicrosandboxJob(
     connectionLost: AbortSignal,
   ) {
     const watch = AbortSignal.any([signal, connectionLost]);
+    let retry = false;
     while (!watch.aborted) {
       const probe = AbortSignal.any([
         watch,
@@ -280,9 +281,13 @@ async function spawnMicrosandboxJob(
         probe,
       ).catch(() => undefined);
       if (watch.aborted) break;
-      // A failed or slow probe is missing evidence. The healthy control
-      // channel still observes service loss, so leave the owner in place.
-      if (output !== undefined && !probe.aborted) {
+      if (output === undefined || probe.aborted) {
+        // Permit one transient CLI failure. If the retry also fails, let
+        // the owner fence access and restore exact waiting for this job.
+        if (retry) throw new PersonVmError('PROVIDER_FAILED');
+        retry = true;
+      } else {
+        retry = false;
         const result: unknown = JSON.parse(output);
         if (
           !result ||
@@ -297,7 +302,10 @@ async function spawnMicrosandboxJob(
           throw new PersonVmError('PROVIDER_FAILED');
       }
       try {
-        await sleep(60_000, undefined, { signal: watch, ref: false });
+        await sleep(retry ? 1_000 : 60_000, undefined, {
+          signal: watch,
+          ref: false,
+        });
       } catch (error) {
         if (!watch.aborted) throw error;
       }

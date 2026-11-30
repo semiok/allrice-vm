@@ -2020,14 +2020,34 @@ it.skipIf(!cli)(
     expect(f.kills()).toBe(0);
   },
 );
-it.skipIf(!cli).each(['crash', 'close', 'invalid observation'] as const)(
+it
+  .skipIf(!cli)
+  .each(['crash', 'close', 'invalid observation', 'carrier loss'] as const)(
   'joins the startup waiter before switching a ready real native owner to observation: %s',
   { tags: [tag], timeout: 30000 },
   async (reason) => {
     const watching = deferred<AbortSignal>();
     const resumeExactWait = deferred<AbortSignal>();
+    const waitingAfterLoss = deferred<void>();
     const invalidObservation = deferred<void>();
     const waitSignals: AbortSignal[] = [];
+    const disconnect: (() => void)[] = [];
+    if (reason === 'carrier loss') {
+      const create = NativeTransport.nativeWebTransport;
+      vi.spyOn(NativeTransport, 'nativeWebTransport').mockImplementation(
+        (...args) => {
+          const transport = create(...args);
+          return {
+            ...transport,
+            createWebSocket(input) {
+              const socket = transport.createWebSocket(input);
+              disconnect.push(() => socket.close());
+              return socket;
+            },
+          };
+        },
+      );
+    }
     const f = await setup((scope) => {
       const launch = scope.launch.bind(scope);
       scope.launch = async (...args) => {
@@ -2054,7 +2074,9 @@ it.skipIf(!cli).each(['crash', 'close', 'invalid observation'] as const)(
             }
             if (!connectionLost.aborted)
               await once(connectionLost, 'abort', { signal: active });
-            return job.wait(active);
+            const exact = job.wait(active);
+            waitingAfterLoss.resolve();
+            return exact;
           },
         };
       };
@@ -2065,6 +2087,20 @@ it.skipIf(!cli).each(['crash', 'close', 'invalid observation'] as const)(
     expect(f.owner.jobExited.aborted).toBe(false);
     if (reason !== 'close') {
       const delivered = once(f.owner.jobExited, 'abort');
+      if (reason === 'carrier loss') {
+        expect(disconnect.length).toBeGreaterThan(0);
+        disconnect.forEach((close) => close());
+        await waitingAfterLoss.promise;
+        expect(f.owner.revoked.aborted).toBe(true);
+        expect(f.owner.controlReady()).toBe(false);
+        expect(f.owner.jobExited.aborted).toBe(false);
+        expect(f.owner.retireAfterJobExit(f.owner.binding)).toBeUndefined();
+        expect(f.child.exitCode).toBeNull();
+        expect(f.kills()).toBe(0);
+        await expect(
+          f.owner.readSessionsFor(f.context, new AbortController().signal),
+        ).rejects.toBeDefined();
+      }
       if (reason === 'invalid observation') {
         invalidObservation.resolve();
         expect(await resumeExactWait.promise).toBe(observing);

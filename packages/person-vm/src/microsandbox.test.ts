@@ -128,6 +128,7 @@ else if(a[0]==='create'||a[0]==='restore'){
 else if(a[0]==='inspect'){
  if(a.includes('--job')){
   const id=a[a.indexOf('--job')+1],job=v.jobs[id];
+  if(job.inspectFails)process.exit(45);
   if(job.inspectHangs){fs.writeFileSync(p.join(home,'inspecting'),String(process.pid));setInterval(()=>{},1000);}
   else console.log(JSON.stringify({version:1,id:job.inspectId??id,pid:4242,runtime_boot_id:'fixture-native-boot',state:job.state??'running',exit_code:job.code,timed_out:false}));
   return;
@@ -581,6 +582,7 @@ describe('Microsandbox public CLI protocol through real child processes (no actu
     'late exit after loss',
     'hanging inspection',
     'inspection times out',
+    'inspection remains unavailable',
     'still running',
     'lost',
     'mismatch',
@@ -620,6 +622,7 @@ describe('Microsandbox public CLI protocol through real child processes (no actu
         code?: number;
         inspectId?: string;
         inspectHangs?: boolean;
+        inspectFails?: boolean;
         liveWait?: boolean;
       }) {
         const snapshot = JSON.parse(await readFile(stateFile, 'utf8'));
@@ -642,15 +645,26 @@ describe('Microsandbox public CLI protocol through real child processes (no actu
       if (result === 'exited status')
         await setJob({ state: 'exited', code: 7 });
       if (hangs) await setJob({ inspectHangs: true });
+      if (result === 'inspection remains unavailable')
+        await setJob({ inspectFails: true });
       if (result === 'late exit after loss') await setJob({ liveWait: true });
       const observed = launch.observeExit!(owner.signal, carrier.signal);
       void observed.catch(() => {});
       try {
-        if (result === 'lost' || result === 'mismatch') {
+        if (
+          result === 'lost' ||
+          result === 'mismatch' ||
+          result === 'inspection remains unavailable'
+        ) {
           await expect(observed).rejects.toMatchObject({
             code: 'PROVIDER_FAILED',
           });
-          expect((await f.calls()).slice(before)).toEqual([inspect]);
+          expect((await f.calls()).slice(before)).toEqual(
+            result === 'inspection remains unavailable'
+              ? [inspect, inspect]
+              : [inspect],
+          );
+          expect(carrier.signal.aborted).toBe(false);
           return;
         }
         const probe = hangs ? await childPid('inspecting') : undefined;
@@ -659,8 +673,11 @@ describe('Microsandbox public CLI protocol through real child processes (no actu
             () => expect(() => process.kill(probe!, 0)).toThrow(),
             { timeout: 4500 },
           );
+          // The carrier remains open across the transient failure. The
+          // second exact probe can still prove the original job has exited.
+          await setJob({ state: 'exited', code: 7, inspectHangs: false });
         }
-        if (result !== 'exited status') {
+        if (result !== 'exited status' && result !== 'inspection times out') {
           await vi.waitFor(async () => {
             expect((await f.calls()).slice(before)).toEqual([inspect]);
           });
@@ -687,7 +704,11 @@ describe('Microsandbox public CLI protocol through real child processes (no actu
             exitCode: 7,
             timedOut: false,
           });
-          expect((await f.calls()).slice(before)).toEqual([inspect, wait]);
+          expect((await f.calls()).slice(before)).toEqual(
+            result === 'inspection times out'
+              ? [inspect, inspect, wait]
+              : [inspect, wait],
+          );
           if (probe) expect(() => process.kill(probe, 0)).toThrow();
           return;
         }
