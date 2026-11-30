@@ -49,6 +49,16 @@ export function EmployeeCapabilitiesWorkflow(props: {
         onChoose={(entry) => setInitial({ page: 'detail', entry })}
         onCreate={() => setInitial({ page: 'source' })}
       />
+      {catalog.needsAuthorityRead && !initial && !catalog.error && (
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={catalog.loading}
+          onClick={() => void catalog.load(true)}
+        >
+          重新读取工作场景
+        </Button>
+      )}
       {catalog.mutation?.uncertain && !initial && (
         <Button size="sm" variant="outline" onClick={() => setInitial(true)}>
           核对上次操作

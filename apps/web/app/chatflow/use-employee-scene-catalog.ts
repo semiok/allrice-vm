@@ -957,6 +957,7 @@ export function useEmployeeSceneCatalog(input: Scope) {
     loading: visible.loading,
     error: visible.error,
     accessUnavailable: Boolean(visible.error && !visible.profile),
+    needsAuthorityRead: Boolean(input.nativeThreadId && unresolved.has(key)),
     detail,
     canMaintain,
     mutation,
