@@ -1,0 +1,473 @@
+import { randomUUID } from 'node:crypto';
+import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
+import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
+import type { ModelCallBinding } from '@allrice/model-gateway';
+import {
+  authenticateSession,
+  createChatSession,
+  createEmployeeInstance,
+  createSession,
+  dEntryReleasePolicyKey,
+  type DEntryBusinessRequest,
+  type DEntryBusinessSource,
+} from '@allrice/database';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import * as database from '../../../../packages/database/src/core/client.ts';
+import { createRunAuthorityFixture } from '../../../../packages/database/src/run-authority.fixture.ts';
+import { createRuntimeFixtureDatabase } from '../../../../packages/database/src/runtime.fixture.ts';
+import { createEmployeeSessionAuthority } from '../native-web/employee-session-authority.js';
+import { createProductionDEntryBusiness } from '../person-vm/production-dentry-business.js';
+import { createDEntryBusinessScheduleRetirement } from './business-schedule-retirement.js';
+
+const suite =
+  process.env.ALLRICE_RUN_DB_INTEGRATION === '1' ? describe : describe.skip;
+
+suite('4.1 account Host business attribution on PostgreSQL', () => {
+  let fixture: Awaited<ReturnType<typeof createRuntimeFixtureDatabase>>;
+  const signal = new AbortController().signal;
+
+  beforeAll(async () => {
+    vi.stubEnv('ALLRICE_DSH_NATIVE_ARTIFACT_ID', 'sha256:' + 'a'.repeat(64));
+    fixture = await createRuntimeFixtureDatabase({ ownSchemaOnly: true });
+    vi.spyOn(database, 'getDatabase').mockReturnValue(fixture.db);
+  }, 120_000);
+
+  afterAll(async () => {
+    try {
+      await fixture?.close();
+    } finally {
+      vi.restoreAllMocks();
+      vi.unstubAllEnvs();
+    }
+  }, 30_000);
+
+  async function setup() {
+    const { db } = fixture;
+    const f = await createRunAuthorityFixture(db, { configure: false });
+    const login = await createSession(f.user);
+    const context = await authenticateSession(login.token, {
+      organizationId: f.org,
+      workspaceId: f.workspace,
+    });
+    if (!context) throw Error('fixture_login');
+    // Each test has a fresh fixture account. Keep all established 4.0 cases.
+    await db`insert into allrice_settings(scope_type,key,value)
+      values ('system',${dEntryReleasePolicyKey},${db.json({
+        revision: randomUUID(),
+        defaultGeneration: '3.x',
+        selections: [{ organizationId: f.org, personId: f.user }],
+      })}) on conflict (scope_type,scope_id,key) do update set value=excluded.value`;
+    const host = {
+      organizationId: f.org,
+      personId: f.user,
+      vmId: randomUUID(),
+      instanceId: randomUUID(),
+      leaseEpoch: 1,
+    };
+    await db`insert into person_virtual_machines
+      (person_id,vm_id,organization_id,phase,disk_tier,native_created,instance_id,lease_epoch,egress_receipt)
+      values (${host.personId},${host.vmId},${host.organizationId},'running','warm',true,${host.instanceId},1,'{}')`;
+    const sessions = new Map<
+      string,
+      Awaited<ReturnType<DEntryEmployeeSessionNativePort['inspect']>>
+    >();
+    const paths = new Map<string, string>();
+    const session: DEntryEmployeeSessionNativePort = {
+      async ensurePreset() {},
+      async create({ workspaceId, agentPreset }) {
+        const sessionId = randomUUID();
+        sessions.set(sessionId, {
+          nativeSessionId: sessionId,
+          nativeWorkspaceId: workspaceId,
+          cwd: paths.get(workspaceId),
+          agentPreset,
+          liveAgentPreset: agentPreset,
+          parentNativeSessionId: null,
+          started: false,
+          subagent: false,
+        });
+        return { sessionId, agentPreset };
+      },
+      async inspect(id) {
+        const observed = sessions.get(id);
+        if (!observed) throw Error('fixture_unknown_session');
+        return observed;
+      },
+      async selectBlankPreset() {},
+    };
+    const authority = createEmployeeSessionAuthority(session);
+    async function create(name: string) {
+      const employee = await createEmployeeInstance(context!, {
+        expectedOwnerId: f.user,
+        workspaceId: f.workspace,
+        requestId: randomUUID(),
+        profile: { name },
+      });
+      const thread = await createChatSession(
+        context!,
+        {
+          workspaceId: f.workspace,
+          employeeInstanceId: employee.id,
+          title: name,
+        },
+        { executionGeneration: '4.0' },
+      );
+      const target = {
+        ...host,
+        workspaceId: f.workspace,
+        employeeInstanceId: employee.id,
+        threadId: thread.id,
+        nativeWorkspaceId: randomUUID(),
+        cwd: '/work/employees/' + employee.id,
+      };
+      paths.set(target.nativeWorkspaceId, target.cwd);
+      const address = await authority.open(context!, host, target, signal);
+      const [assignment] = await db<{ employee_id: string }[]>`
+        select employee_id from allrice_employee_assignments where id=${employee.assignmentId}`;
+      return { employee, employeeId: assignment!.employee_id, address, target };
+    }
+    const a = await create('employee A');
+    const b = await create('employee B');
+    const adopted = new WeakMap<DEntryBusinessSource, string>();
+    function requests(currentHost: typeof host) {
+      return createProductionDEntryBusiness({
+        host: currentHost,
+        session,
+        lifetime: signal,
+        async assertHostCurrent() {},
+        proof: {
+          async assertSource(source, session) {
+            if (adopted.get(source) !== session.nativeSessionId)
+              throw Error('fixture_native_occurrence_denied');
+          },
+        },
+      });
+    }
+    function request(
+      address: DEntryEmployeeSessionBinding,
+      source: DEntryBusinessSource = { kind: 'human', context: context! },
+      currentHost = host,
+    ): DEntryBusinessRequest {
+      adopted.set(source, address.nativeSessionId);
+      return { address, host: currentHost, source };
+    }
+    function call(
+      member: typeof a,
+      address = member.address,
+      currentHost = host,
+      runId: string = randomUUID(),
+    ): ModelCallBinding {
+      return {
+        provider: 'deepseek',
+        model: 'test',
+        context: context!,
+        vm: currentHost,
+        execution: { runId, executionId: randomUUID() },
+        employeeInstanceId: member.employee.id,
+        employeeRelease: member.employee.source.employeeVersionId,
+        allriceThreadRef: address.threadId,
+        native: {
+          instanceId: 'authenticated-test-host',
+          profile: 'account-host',
+          sessionId: address.nativeSessionId,
+          rootSessionId: member.address.nativeSessionId,
+          parentSessionId: address.parentNativeSessionId,
+          callId: randomUUID(),
+        },
+        executionGeneration: '4.0',
+        gatewayRelease: 'test',
+      };
+    }
+    const business = requests(host);
+    function issue(
+      request: DEntryBusinessRequest,
+      call: ModelCallBinding,
+      owner = business,
+    ) {
+      return owner.withModelIssue(request, call, signal, async (tx) => {
+        const { runId } = call.execution;
+        await tx`insert into allrice_runs(id,organization_id,workspace_id,owner_id,state,execution_spec)
+          values (${runId},${f.org},${f.workspace},${f.user},'running',${tx.json(
+            {
+              generation: '4.0',
+              threadId: call.allriceThreadRef,
+              employeeInstanceId: call.employeeInstanceId,
+              vmId: host.vmId,
+              rootSessionId: call.native.rootSessionId,
+            },
+          )}) on conflict (id) do nothing`;
+        return runId;
+      });
+    }
+    async function seedMemory(member: typeof a, summary: string) {
+      const id = randomUUID();
+      await db`insert into allrice_memories(id,organization_id,workspace_id,employee_id,owner_id,instance_id,
+        content,summary,details,source_type,lifecycle_state,trust_level)
+        values(${id},${f.org},${f.workspace},${member.employeeId},${f.user},${member.employee.id},
+        ${summary + '\nprivate detail'},${summary},'private detail','user','durable','user_confirmed')`;
+      return id;
+    }
+    async function child() {
+      const parent = a.address.nativeSessionId;
+      const id = randomUUID();
+      sessions.set(id, {
+        ...sessions.get(parent)!,
+        nativeSessionId: id,
+        parentNativeSessionId: parent,
+        subagent: true,
+      });
+      return authority.inherit(context!, host, a.target, parent, id, signal);
+    }
+    return {
+      db,
+      a,
+      b,
+      host,
+      business,
+      requests,
+      request,
+      call,
+      issue,
+      seedMemory,
+      child,
+    };
+  }
+
+  it(
+    'interleaves two employees, and binds model admission, recovery, child, and schedule to the real origin',
+    { timeout: 30_000 },
+    async () => {
+      const f = await setup();
+      const reqA = f.request(f.a.address);
+      const reqB = f.request(f.b.address);
+      const callA = f.call(f.a);
+      const callB = f.call(f.b);
+      await Promise.all([f.issue(reqA, callA), f.issue(reqB, callB)]);
+      await Promise.all([
+        f.business.assertModelCall(reqA, callA, signal),
+        f.business.assertModelCall(reqB, callB, signal),
+      ]);
+      const [ma, mb] = await Promise.all([
+        f.seedMemory(f.a, 'employee A only'),
+        f.seedMemory(f.b, 'employee B only'),
+      ]);
+      const [a, b] = await Promise.all([
+        f.business.memoryIndex(reqA, signal),
+        f.business.memoryIndex(reqB, signal),
+      ]);
+      expect(a).toEqual([
+        { id: ma, summary: 'employee A only', details: null, revision: 1 },
+      ]);
+      expect(b).toEqual([
+        { id: mb, summary: 'employee B only', details: null, revision: 1 },
+      ]);
+      await expect(f.business.memoryDetail(reqA, mb, signal)).rejects.toThrow();
+      await expect(
+        f.business.memoryDetail({ ...reqA, address: f.b.address }, mb, signal),
+      ).rejects.toThrow('fixture_native_occurrence_denied');
+      await expect(
+        f.business.assertModelCall(reqA, callB, signal),
+      ).rejects.toThrow();
+      await expect(
+        f.business.assertModelCall(
+          reqA,
+          { ...callA, employeeRelease: randomUUID() },
+          signal,
+        ),
+      ).rejects.toThrow();
+      await expect(
+        f.business.memoryIndex(
+          {
+            ...reqA,
+            address: { ...reqA.address, organizationId: randomUUID() },
+          },
+          signal,
+        ),
+      ).rejects.toThrow();
+      const child = await f.child();
+      const childReq = f.request(child, {
+        kind: 'child',
+        parentSessionId: f.a.address.nativeSessionId,
+        parentRunId: callA.execution.runId,
+      });
+      const childCall = f.call(f.a, child);
+      await expect(f.issue(childReq, childCall)).resolves.toBe(
+        childCall.execution.runId,
+      );
+      await expect(
+        f.business.memoryDetail(childReq, ma, signal),
+      ).resolves.toMatchObject({ id: ma, details: 'private detail' });
+      await expect(
+        f.issue(
+          f.request(child, {
+            kind: 'child',
+            parentSessionId: f.a.address.nativeSessionId,
+            parentRunId: callB.execution.runId,
+          }),
+          f.call(f.a, child),
+        ),
+      ).rejects.toThrow();
+      const scheduled = f.request(f.b.address, {
+        kind: 'schedule',
+        scheduleId: 'official-task',
+        messageId: 'adopted-message',
+      });
+      const scheduleBase = f.call(f.b);
+      const scheduleCall = {
+        ...scheduleBase,
+        native: {
+          ...scheduleBase.native,
+          scheduledMessageIds: ['adopted-message'],
+        },
+      };
+      await f.issue(scheduled, scheduleCall);
+      await expect(
+        f.business.memoryDetail(scheduled, mb, signal),
+      ).resolves.toMatchObject({ id: mb });
+      await expect(
+        f.business.assertModelCall(
+          f.request(f.b.address, {
+            kind: 'schedule',
+            scheduleId: 'different-task',
+            messageId: 'adopted-message',
+          }),
+          scheduleCall,
+          signal,
+        ),
+      ).rejects.toThrow();
+
+      const next = { ...f.host, instanceId: randomUUID(), leaseEpoch: 2 };
+      await f.db`update person_virtual_machines set instance_id=${next.instanceId},lease_epoch=2 where vm_id=${next.vmId}`;
+      await expect(
+        f.business.assertModelCall(reqA, callA, signal),
+      ).rejects.toThrow();
+      const resumed = f.requests(next);
+      const resumedRequest = f.request(
+        f.a.address,
+        { kind: 'resume', runId: callA.execution.runId },
+        next,
+      );
+      await expect(
+        resumed.assertModelCall(
+          resumedRequest,
+          f.call(f.a, f.a.address, next, callA.execution.runId),
+          signal,
+        ),
+      ).resolves.toBeUndefined();
+      await expect(
+        resumed.assertModelCall(
+          f.request(
+            f.b.address,
+            {
+              kind: 'resume',
+              runId: callA.execution.runId,
+            },
+            next,
+          ),
+          f.call(f.b, f.b.address, next, callA.execution.runId),
+          signal,
+        ),
+      ).rejects.toThrow();
+      const rows = await f.db<
+        { count: string }[]
+      >`select count(*) from allrice_d_entry_business_run_origins
+      where run_id in (${callA.execution.runId},${callB.execution.runId},${childCall.execution.runId},${scheduleCall.execution.runId})`;
+      expect(Number(rows[0]?.count)).toBe(4);
+    },
+  );
+
+  it(
+    'refuses new work after effective withdrawal and retires exact native tasks with readback',
+    { timeout: 30_000 },
+    async () => {
+      const f = await setup();
+      const reqA = f.request(f.a.address);
+      const reqB = f.request(f.b.address);
+      const addressA = {
+        id: 'occurrence-A',
+        sessionId: f.a.address.nativeSessionId,
+      };
+      const addressB = {
+        id: 'occurrence-B',
+        sessionId: f.b.address.nativeSessionId,
+      };
+      const unknown = { id: 'unattributed', sessionId: randomUUID() };
+      let catalog = [addressA, addressB, unknown];
+      const remove = vi.fn(async (address: typeof addressA) => {
+        expect(address).toEqual(addressA);
+        catalog = catalog.filter(({ id }) => id !== address.id);
+        throw Error('native acknowledgement lost after commit');
+      });
+      const sweep = createDEntryBusinessScheduleRetirement({
+        host: f.host,
+        async assertHostCurrent() {},
+        native: { active: async () => catalog, delete: remove },
+      });
+      await sweep(signal);
+      expect(remove).not.toHaveBeenCalled();
+      await f.db`update allrice_employee_assignments set active=false where id=${f.a.employee.assignmentId}`;
+      await expect(f.business.memoryIndex(reqA, signal)).rejects.toThrow();
+      const blockedCall = f.call(f.a);
+      await expect(f.issue(reqA, blockedCall)).rejects.toThrow();
+      expect(
+        await f.db`select id from allrice_runs where id=${blockedCall.execution.runId}`,
+      ).toEqual([]);
+      await expect(f.business.memoryIndex(reqB, signal)).resolves.toEqual([]);
+      expect(await sweep(signal)).toContainEqual({
+        nativeSessionId: addressA.sessionId,
+        kind: 'retired',
+        value: 1,
+      });
+      expect(catalog).toEqual([addressB, unknown]);
+      await sweep(signal);
+      expect(remove).toHaveBeenCalledTimes(1);
+      await expect(f.issue(reqB, f.call(f.b))).resolves.toBeDefined();
+    },
+  );
+  it(
+    'preserves delivery thread ACL and the current enterprise reference policy',
+    { timeout: 30_000 },
+    async () => {
+      const f = await setup();
+      const { db } = f;
+      const { organizationId, personId } = f.host;
+      const { workspaceId, threadId } = f.a.address;
+      const object = randomUUID();
+      const referenceObject = randomUUID();
+      const delivery = randomUUID();
+      const source = randomUUID();
+      const revision = randomUUID();
+      const checksum = 'sha256:' + 'b'.repeat(64);
+      await db`insert into allrice_storage_objects
+      (id,organization_id,workspace_id,owner_id,object_key,category,media_type,size_bytes,checksum,state,immutable)
+      values (${object},${organizationId},${workspaceId},${personId},${object},'artifacts','text/plain',1,${checksum},'ready',true),
+        (${referenceObject},${organizationId},${workspaceId},${personId},${referenceObject},'uploads','text/plain',1,${checksum},'ready',true)`;
+      await db`insert into allrice_deliverable_versions
+      (id,organization_id,workspace_id,owner_id,object_id,series_id,version,session_id,file_name,format)
+      values (${delivery},${organizationId},${workspaceId},${personId},${object},${randomUUID()},1,${threadId},'a.txt','text')`;
+      await db`insert into allrice_knowledge_sources (id,organization_id,workspace_id,slug,name,description,created_by,ownership)
+      values (${source},${organizationId},${workspaceId},${'test-' + source},'company reference','',
+        ${personId},${db.json({ organizationId, scope: 'company' })})`;
+      await db`insert into allrice_knowledge_revisions
+      (id,organization_id,workspace_id,knowledge_source_id,revision,name,description,definition,checksum,created_by,
+        published_at,file_object_id,file_name,request_id,request_input)
+      values (${revision},${organizationId},${workspaceId},${source},1,'test','','{}',${checksum},${personId},
+        now(),${referenceObject},'source.txt',${randomUUID()},'{}')`;
+      const a = f.request(f.a.address);
+      const b = f.request(f.b.address);
+      await expect(
+        f.business.deliveryVersion(a, delivery, signal),
+      ).resolves.toMatchObject({ object: { id: object } });
+      await expect(
+        f.business.deliveryVersion(b, delivery, signal),
+      ).rejects.toThrow('artifact_not_found');
+      await expect(
+        f.business.enterpriseReference(b, revision, signal),
+      ).resolves.toMatchObject({ object: { id: referenceObject } });
+      await db`update allrice_knowledge_sources set status='archived' where id=${source}`;
+      await expect(
+        f.business.enterpriseReference(b, revision, signal),
+      ).rejects.toThrow('not_found');
+    },
+  );
+});

@@ -1,3 +1,7 @@
+import type {
+  BusinessTransaction,
+  NativeModelBusinessAdmission,
+} from './production-dentry-business.js';
 import { createProductionFileMentionContext } from './production-file-mentions.js';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { SessionId } from '@deepseek-ai/dsh-session';
@@ -182,6 +186,7 @@ async function persistExecution(
     recoveredOriginalRequestId?: string;
   },
   signal: AbortSignal,
+  business?: NativeModelBusinessAdmission,
 ) {
   const { context, vm, native, execution } = call;
   const identity = prompt.identity;
@@ -239,8 +244,8 @@ async function persistExecution(
     ...(delegated && directRequestIds.length ? { directRequestIds } : {}),
   };
   signal.throwIfAborted();
-  const receipt = await getDatabase().begin(async (tx) => {
-    signal.throwIfAborted();
+  const write = async (tx: BusinessTransaction, active: AbortSignal) => {
+    active.throwIfAborted();
     if (!provenance.recoveredOriginalRequestId)
       await tx`insert into allrice_runs(id,organization_id,workspace_id,owner_id,state,execution_spec,started_at)
       values (${execution.runId},${vm.organizationId},${identity.workspaceId},${vm.personId},'running',${tx.json(runSource)},clock_timestamp())
@@ -330,9 +335,12 @@ async function persistExecution(
             observed?.originalHuman,
           )
         : null;
-    signal.throwIfAborted();
+    active.throwIfAborted();
     return evidence;
-  });
+  };
+  const receipt = business
+    ? await business.persist(write)
+    : await getDatabase().begin((tx) => write(tx, signal));
   signal.throwIfAborted();
   return receipt;
 }
@@ -447,6 +455,12 @@ const rejectScheduleEgress = (error: unknown): never => {
 
 export function createProductionNativeModelExecution(
   deliveryStorage?: StoragePort,
+  /** Account Host only. Resolve the accepted occurrence from the original
+   * Host transport, never from the wire selection or gateway DTO alone. */
+  business?: (
+    call: ModelCallBinding,
+    signal: AbortSignal,
+  ) => Promise<NativeModelBusinessAdmission>,
 ): ProductionNativeModelExecution {
   let installed: Installed | undefined;
 
@@ -525,6 +539,7 @@ export function createProductionNativeModelExecution(
           route: AbortSignal;
           delivery?: AbortSignal;
           persisted?: boolean;
+          business?: NativeModelBusinessAdmission;
           memoryEvidence?: EvidenceReceipt;
           memoryAuthor?: PromptOwner;
           delegated: boolean;
@@ -1676,8 +1691,10 @@ export function createProductionNativeModelExecution(
           )
             return reject();
           await assertCallRoute(call, active);
-          if (owned.persisted)
+          if (owned.persisted) {
+            await owned.business?.assertCurrent(active);
             await assertPersistedExecution(call, active, owned.scope.scheduled);
+          }
           const { resource, profile, attempt } = owned.scope.scheduled
             ? await readScheduledAttempt(
                 owned.scope.context,
@@ -2293,6 +2310,7 @@ export function createProductionNativeModelExecution(
                           call,
                           admitted,
                         );
+                        entry.business = await business?.(call, admitted);
                         const evidence = await persistExecution(
                           call,
                           scope,
@@ -2315,6 +2333,7 @@ export function createProductionNativeModelExecution(
                             recoveredOriginalRequestId,
                           },
                           admitted,
+                          entry.business,
                         );
                         entry.persisted = true;
                         await assertPersistedExecution(

@@ -442,24 +442,25 @@ export async function listReferenceRevisions(
 }
 
 export async function getReferenceFile(
-  contextInput: RequestContext,
+  contextInput: ContentIdentity,
   workspaceId: string,
   revisionId: string,
   sql: Sql = getDatabase(),
   sharedReader?: OrganizationSharedReader,
+  lockRead = false,
 ) {
   const context = scoped(contextInput, workspaceId);
   const [r] = await sql<
     { knowledge_source_id: string; file_name: string; file_object_id: string }[]
   >`select knowledge_source_id,file_name,file_object_id
-    from allrice_knowledge_revisions where id=${UuidSchema.parse(revisionId)} and file_object_id is not null and status='published'`;
+    from allrice_knowledge_revisions where id=${UuidSchema.parse(revisionId)} and file_object_id is not null and status='published' ${lockRead ? sql`for share` : sql``}`;
   if (!r) throw new DataAccessError('not_found');
   const { source, legacy } = await referenceSourceAccess(
     context,
     r.knowledge_source_id,
     sql,
     false,
-    false,
+    lockRead,
     false,
     sharedReader,
   );
@@ -467,7 +468,7 @@ export async function getReferenceFile(
   if (legacy) await assertLegacyReferenceRevision(sql, revisionId, legacy.id);
   const [o] = await sql<
     FileRow[]
-  >`select * from allrice_storage_objects where id=${r.file_object_id} and state='ready' and deleted_at is null`;
+  >`select * from allrice_storage_objects where id=${r.file_object_id} and state='ready' and deleted_at is null ${lockRead ? sql`for share` : sql``}`;
   if (!o) throw new DataAccessError('not_found');
   return {
     object: referenceStorageObject(o),
