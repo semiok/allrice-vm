@@ -4,6 +4,7 @@ import type {
 } from '@allrice/contracts';
 import {
   DataAccessError,
+  DEntryEmployeeVmUnavailableError,
   EmployeeInstanceError,
   readDEntryEmployeeSessionOrigin,
   type DEntryTaskCheckpoint,
@@ -97,6 +98,7 @@ function assertWitness(task: DEntryTaskClaim, witness: Witness) {
 }
 
 function isDenied(error: unknown) {
+  if (error instanceof DEntryEmployeeVmUnavailableError) return false;
   return (
     error instanceof ApiSessionNotFound ||
     (error instanceof DataAccessError &&

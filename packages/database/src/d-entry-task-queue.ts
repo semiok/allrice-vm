@@ -491,6 +491,13 @@ export function createDEntryTaskQueue(
 
     reserve(host: DEntryTaskHost) {
       return hostTransaction(host, async ({ tx }, limit) => {
+        // Under A3's exact current VM fence, an old VM identifier cannot
+        // write on this account. Retire only work that never reached intake.
+        await tx`update allrice_d_entry_task_queue set state='failed',
+          claim_id=null,claim_instance_id=null,claim_epoch=null,claim_generation=null,
+          updated_at=clock_timestamp()
+          where person_id=${host.personId} and organization_id=${host.organizationId}
+            and vm_id<>${host.vmId} and state in ('queued','reserved')`;
         const [count] = await tx<
           { used: number }[]
         >`select count(*)::integer as used
@@ -507,7 +514,8 @@ export function createDEntryTaskQueue(
                 and q.vm_id=${host.vmId} and q.state='queued' and q.eligible_at<=clock_timestamp()
                 and not exists (select 1 from allrice_d_entry_task_queue incoming
                   where incoming.vm_id=q.vm_id and incoming.native_session_id=q.native_session_id
-                    and incoming.state in ${tx(active)})
+                    and (incoming.state in ${tx(active)}
+                      or (incoming.state='queued' and incoming.position<q.position)))
               order by q.position limit 1
             ) returning *`;
           if (next) return claim(next);
@@ -672,7 +680,7 @@ export function createDEntryTaskQueue(
             and claim_generation=${host.generation}
             and (state='uncertain' ${
               joined
-                ? tx`or (state in ('dispatching','recovering') and claim_id=${joined.claimId}
+                ? tx`or (state in ('dispatching','running','recovering') and claim_id=${joined.claimId}
                 and native_attempt_id=${joined.attempt?.attemptId ?? null})`
                 : tx``
             })

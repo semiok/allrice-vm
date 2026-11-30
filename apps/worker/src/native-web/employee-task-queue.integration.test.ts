@@ -213,13 +213,13 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       acceptance(task),
     );
     const scheduled = new Map<string, string>();
-    const worker = (lease = host) =>
+    const worker = (lease = host, dispatch = sessionAuthority.dispatch) =>
       createEmployeeTaskDispatcher({
         host: lease,
         lifetime: signal,
         queue: createDEntryTaskQueue(db, fence),
         sessionNative,
-        sessionAuthority,
+        sessionAuthority: { dispatch },
         nativeInbox: { send, observe, resume },
         recoveryAuthority: {
           async withCurrent(
@@ -279,6 +279,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       queue,
       fence,
       journal,
+      sessionAuthority,
       context,
       initial,
       login,
@@ -565,6 +566,37 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         }),
       },
     ]);
+  }, 30_000);
+
+  it('retries a transient A1 physical fence denial without passing a later input in the same Session', async () => {
+    const f = await setup();
+    const first = await f.prompt(f.a);
+    const second = await f.prompt(f.a);
+    const other = await f.prompt(f.b);
+    const owner = randomUUID();
+    const withFrozenVm: typeof f.sessionAuthority.dispatch = async (
+      ...args
+    ) => {
+      await isolated.db`update person_virtual_machines set lease_owner=${owner},
+        lease_expires_at=clock_timestamp()+interval '30 seconds' where person_id=${f.initial.personId}`;
+      try {
+        return await f.sessionAuthority.dispatch(...args);
+      } finally {
+        await isolated.db`update person_virtual_machines set lease_owner=null,lease_expires_at=null
+          where person_id=${f.initial.personId}`;
+      }
+    };
+    await expect(
+      f.worker(f.initial, withFrozenVm).dispatchOne(signal),
+    ).rejects.toThrow('authorization_denied');
+    expect(await f.state(first.id)).toBe('queued');
+    expect(f.send).not.toHaveBeenCalled();
+    await isolated.db`update allrice_d_entry_task_queue set eligible_at=clock_timestamp()+interval '1 minute'
+      where id=${first.id} and eligible_at>enqueued_at`;
+    const worker = f.worker();
+    expect(await worker.dispatchOne(signal)).toBe(true);
+    expect(f.send.mock.lastCall?.[0].id).toBe(other.id);
+    expect(await f.state(second.id)).toBe('queued');
   }, 30_000);
 
   it('recovers a joined lost ACK in the same generation and settles a late matching native terminal', async () => {

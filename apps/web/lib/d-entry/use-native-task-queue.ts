@@ -157,6 +157,16 @@ export function useNativeTaskQueue(
         show({ loadingMore: false });
       }
     }
+    function removeTask(id: string) {
+      if (current.view)
+        show({
+          view: {
+            ...current.view,
+            tasks: current.view.tasks.filter((task) => task.id !== id),
+          },
+        });
+    }
+
     async function cancel(id: string) {
       if (!permitted || signal.aborted || cancellation) return;
       cancellation = id;
@@ -173,6 +183,10 @@ export function useNativeTaskQueue(
           },
         );
         if (withdrawn(response)) return;
+        if (response.status === 404) {
+          removeTask(id);
+          return;
+        }
         if (!response.ok) throw Error('queue_cancel_failed');
         const { outcome } = DEntryTaskCancellationSchema.parse(
           await response.json(),
@@ -180,13 +194,7 @@ export function useNativeTaskQueue(
         if (!permitted || signal.aborted) return;
         if (outcome === 'already_started')
           show({ error: '任务已开始，无法从队列取消。' });
-        if (outcome === 'cancelled' && current.view)
-          show({
-            view: {
-              ...current.view,
-              tasks: current.view.tasks.filter((task) => task.id !== id),
-            },
-          });
+        if (outcome === 'cancelled') removeTask(id);
       } catch {
         if (permitted) show({ error: '暂时无法确认取消结果，请重试。' });
       } finally {
