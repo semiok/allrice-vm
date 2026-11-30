@@ -209,6 +209,7 @@ export function EmployeeNativeFrameShell({
     kind: 'pointer' | 'focus';
   }>();
   const prewarmed = useRef(new Set<string>());
+  const attemptedInterest = useRef<typeof interest>(undefined);
   const lastForegroundAction = useRef(0);
   const pageLeaving = useRef(false);
   const principalRef = useRef<DirectoryPrincipal | undefined>(undefined);
@@ -1084,7 +1085,9 @@ export function EmployeeNativeFrameShell({
         !occupied.has(employeeInstanceId),
     );
     const hovered =
-      prewarmCatalog.employeeCount > employeeFrameLimit && interest
+      prewarmCatalog.employeeCount > employeeFrameLimit &&
+      interest &&
+      interest !== attemptedInterest.current
         ? catalog.find(
             ({ employeeInstanceId }) =>
               employeeInstanceId === interest.employeeId,
@@ -1156,6 +1159,7 @@ export function EmployeeNativeFrameShell({
         threadId: selection.threadId,
       }).toString();
       prewarmed.current.add(selection.employeeInstanceId);
+      if (hovered) attemptedInterest.current = interest;
       update({ type: 'prewarm', request: { selection, query }, source });
     };
     timer = window.setTimeout(

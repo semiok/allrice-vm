@@ -56,6 +56,78 @@ import {
   type ProfileProof,
 } from './principal-page-carrier.fixture.js';
 
+it.each([
+  'rootless',
+  'unknown-source',
+  'different-login',
+  'readiness-rejected',
+] as const)(
+  'retires rejected speculative admission before closing (%s)',
+  async (reason) => {
+    const f = await fixture();
+    const source = await open(f, true);
+    const employee = await f.registerOtherEmployee();
+    const readiness = vi.fn(async () => {
+      throw Error('fixture readiness rejected');
+    });
+    f.setFixtureBackgroundReadiness(readiness);
+    const params = new URLSearchParams({
+      carrier: 'page',
+      organizationId: f.identity.organizationId,
+      workspaceId: employee.identity.workspaceId,
+      employeeInstanceId: employee.identity.employeeInstanceId,
+    });
+    if (reason !== 'rootless')
+      params.set('threadId', employee.identity.threadId!);
+    const peer = new WebSocket(
+      f.origin.replace('http:', 'ws:') + '/api/v1/d-entry/native-mux?' + params,
+      {
+        headers: {
+          origin: f.origin,
+          cookie:
+            'allrice_session=' +
+            (reason === 'different-login' ? otherToken : sessionToken),
+        },
+      },
+    );
+    closes.push(async () => peer.terminate());
+    await once(peer, 'open');
+    const receive = messages(peer);
+    const retired = once(peer, 'close');
+    send(peer, {
+      type: 'open',
+      streamId: 'life',
+      endpoint: '$d-entry/page',
+      payload: {
+        args: {
+          reuseEmployee: true,
+          backgroundSource:
+            reason === 'unknown-source' ? randomUUID() : source.scopeId,
+        },
+      },
+    });
+    const failure = await receive();
+    expect(failure.type).toBe('error');
+    if (reason !== 'rootless') {
+      expect(failure.error).toMatchObject({
+        code: 'gateway/cancelled',
+        message: 'Background page not opened',
+      });
+    }
+    expect((await retired)[0]).toBe(1000);
+    expect(readiness).toHaveBeenCalledTimes(
+      reason === 'readiness-rejected' ? 1 : 0,
+    );
+    expect(f.pageSignals.size).toBe(2); // Original root and employee streams only.
+    expect(source.revoked.aborted).toBe(false);
+    expect(f.prepareEditorRoot).not.toHaveBeenCalled();
+    expect(employee.host.catalog.creationRequests).toHaveLength(0);
+    const closed = once(source.peer, 'close');
+    closePage(source.peer);
+    await closed;
+  },
+);
+
 it.each(['close', 'error', 'shutdown'] as const)(
   'keeps an idle page on the WebSocket and clears its unrefed timer on %s',
   async (reason) => {
