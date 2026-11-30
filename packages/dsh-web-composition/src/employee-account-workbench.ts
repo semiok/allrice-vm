@@ -81,7 +81,10 @@ export interface EmployeeAccountWorkbenchPort {
     ctx: Context,
     selection: EmployeeAccountSelection,
   ): void;
-  onSelectionCommitted?(selection: DEntrySelectionInput): void;
+  onSelectionCommitted?(
+    selection: DEntrySelectionInput,
+    replace: boolean,
+  ): void;
   readonly queue?: EmployeeAccountQueuePort;
 }
 
@@ -236,7 +239,10 @@ export function bindEmployeeAccountWorkbench(
         native.layout.selectPanel(unavailable);
       }
 
-      function commit(root: AccountWorkbenchRoot, initial: boolean) {
+      function commit(
+        root: AccountWorkbenchRoot,
+        source: 'initial' | 'history' | 'user',
+      ) {
         const { nativeSessionId, nativeWorkspaceId } = root.target;
         const id = native.sessions.list
           .getSnapshot()
@@ -280,7 +286,7 @@ export function bindEmployeeAccountWorkbench(
         selected = { root, signal };
         withdrawn = false;
         try {
-          if (initial) native.layout.beginNavigation();
+          if (source === 'initial') native.layout.beginNavigation();
           native.uiWorkspace.openSession(id);
         } catch (reason) {
           clearSelected();
@@ -289,20 +295,24 @@ export function bindEmployeeAccountWorkbench(
         }
         previous.clearSelected?.();
         publish();
-        port.onSelectionCommitted?.({
-          workspaceId: root.target.workspaceId,
-          employeeInstanceId: root.target.employeeInstanceId,
-          threadId: root.target.threadId,
-        });
+        port.onSelectionCommitted?.(
+          {
+            workspaceId: root.target.workspaceId,
+            employeeInstanceId: root.target.employeeInstanceId,
+            threadId: root.target.threadId,
+          },
+          source !== 'user',
+        );
         return true;
       }
 
       function select(
         selection: DEntrySelectionInput,
         create: boolean,
-        initial = false,
+        source: 'initial' | 'history' | 'user' = 'user',
       ) {
         if (active.aborted) return;
+        const initial = source === 'initial';
         request?.abort();
         const current = new AbortController();
         request = current;
@@ -338,7 +348,7 @@ export function bindEmployeeAccountWorkbench(
             // The same listener must never retain again during that call.
             committing = true;
             try {
-              if (commit(root, initial)) current.abort();
+              if (commit(root, source)) current.abort();
             } catch {
               failed();
             } finally {
@@ -361,7 +371,7 @@ export function bindEmployeeAccountWorkbench(
         }
         try {
           const root = rootFor(selection);
-          if (!create && root && commit(root, initial)) {
+          if (!create && root && commit(root, source)) {
             current.abort();
             return;
           }
@@ -450,13 +460,28 @@ export function bindEmployeeAccountWorkbench(
           },
           { signal: active },
         );
+        window.addEventListener(
+          'popstate',
+          () => {
+            const query = new URLSearchParams(location.search);
+            const result = DEntrySelectionInputSchema.safeParse(
+              Object.fromEntries(query),
+            );
+            if (
+              result.success &&
+              query.size === [...new Set(query.keys())].length
+            )
+              select(result.data, false, 'history');
+          },
+          { signal: active },
+        );
       }
       port.bindWorkspaceContributions?.(native, selection);
       publish();
       // The first catalog may already be loaded. Keep it ahead of the native
       // fallback navigation once the A1 guarded Session becomes visible.
       queueMicrotask(() => {
-        if (!request) select(port.initial, false, true);
+        if (!request) select(port.initial, false, 'initial');
       });
       const clear = () => {
         offDirectory();

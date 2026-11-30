@@ -5,10 +5,14 @@ import { createAccountDirectory } from './account-workbench-directory';
 import {
   accountFramePrefix,
   accountFrameSchema,
+  accountDirectorySchema,
   accountSelectReceiptSchema,
   type AccountBootstrap,
 } from './account-workbench-wire';
-import { profileBundleReference } from './profile-browser';
+import {
+  dEntryNativeRequestEnvelope,
+  profileBundleReference,
+} from './profile-browser';
 import {
   findPublicProfileBundle,
   type publicProfileBundles,
@@ -19,6 +23,10 @@ import {
   sealedProfileBundleFetch,
 } from './profile-download';
 import type { z } from 'zod';
+import {
+  publishScheduleDirectory,
+  scheduleManagerSignal,
+} from './schedule-directory';
 
 const controls = '/api/v1/d-entry/account/';
 type ReleasedAssets = {
@@ -45,14 +53,18 @@ export function createAccountWorkbenchBrowser(
   };
   let socket: WebSocket | undefined;
   let closed: Promise<void> | undefined;
+  let scheduleRead = 0;
+  let restoreVisibility: (() => void) | undefined;
 
   function cancel() {
+    if (signal.aborted) return;
     owner.abort();
+    publishScheduleDirectory(null);
     socket?.close();
   }
 
   async function request(
-    path: 'select' | 'rpc' | 'bundle',
+    path: 'select' | 'rpc' | 'bundle' | 'status',
     fields: Record<string, unknown>,
     caller?: AbortSignal | null,
   ) {
@@ -72,6 +84,33 @@ export function createAccountWorkbenchBrowser(
     if (reply.status === 401 || reply.status === 410) cancel();
     active.throwIfAborted();
     return reply;
+  }
+
+  async function revalidate() {
+    if (signal.aborted) return;
+    if (!restoreVisibility) {
+      const root = document.documentElement;
+      const { inert } = root;
+      const visibility = root.style.visibility;
+      root.inert = true;
+      root.style.visibility = 'hidden';
+      restoreVisibility = () => {
+        root.inert = inert;
+        root.style.visibility = visibility;
+        restoreVisibility = undefined;
+      };
+    }
+    try {
+      const reply = await request('status', { workspaceId });
+      if (reply.status === 403 || reply.status === 404) return cancel();
+      if (!reply.ok) return;
+      const current = accountDirectorySchema.parse(await reply.json());
+      signal.throwIfAborted();
+      directory.publish(current);
+      restoreVisibility?.();
+    } catch {
+      // A new admitted mux projection can restore visibility after a network loss.
+    }
   }
 
   const openThread: EmployeeAccountWorkbenchPort['openThread'] = async (
@@ -130,20 +169,67 @@ export function createAccountWorkbenchBrowser(
       openEmployeeSettings() {},
     },
     openThread,
-    onSelectionCommitted(selection) {
+    onSelectionCommitted(selection, replace) {
       const url = new URL(location.href);
       url.search = new URLSearchParams(
         Object.entries(selection).filter(
           (entry): entry is [string, string] => entry[1] !== undefined,
         ),
       ).toString();
-      history.replaceState(history.state, '', url);
+      if (location.href === url.href) return;
+      if (replace) history.replaceState(history.state, '', url);
+      else history.pushState(history.state, '', url);
     },
   };
 
   function refreshDirectory() {
     // The account Host publishes side effects on its live projection.
     // Sidebar writes retain their existing HTTP owner and write receipts.
+  }
+
+  async function readScheduleCatalog(
+    envelope: string,
+    caller?: AbortSignal | null,
+  ) {
+    const message = dEntryNativeRequestEnvelope.parse(JSON.parse(envelope));
+    const manager = scheduleManagerSignal();
+    const active = AbortSignal.any([
+      signal,
+      ...(caller ? [caller] : []),
+      ...(manager ? [manager] : []),
+    ]);
+    const revision = ++scheduleRead;
+    const response = await request(
+      'rpc',
+      {
+        endpoint: 'schedule/catalog',
+        envelope: manager
+          ? JSON.stringify({
+              ...message,
+              payload: {
+                args: { ...message.payload.args, includeUnopened: true },
+              },
+            })
+          : envelope,
+      },
+      active,
+    );
+    if (!response.ok) {
+      if (revision === scheduleRead) publishScheduleDirectory(null);
+      return response;
+    }
+    const result = await response.json();
+    active.throwIfAborted();
+    const { scheduleDirectory, ...native } = result;
+    if (revision === scheduleRead)
+      publishScheduleDirectory(
+        native.type === 'server-response' &&
+          native.rpcId === message.rpcId &&
+          native.result?.ok === true
+          ? scheduleDirectory
+          : null,
+      );
+    return Response.json(native, { status: response.status });
   }
 
   const profileTransport: AccountDocumentTransport = {
@@ -159,6 +245,8 @@ export function createAccountWorkbenchBrowser(
           typeof init.body !== 'string'
         )
           return Promise.resolve(new Response(null, { status: 403 }));
+        if (endpoint.data === 'schedule/catalog')
+          return readScheduleCatalog(init.body, init.signal);
         return request(
           'rpc',
           { endpoint: endpoint.data, envelope: init.body },
@@ -196,7 +284,10 @@ export function createAccountWorkbenchBrowser(
               JSON.parse(event.data.slice(accountFramePrefix.length)),
             );
             if (frame.type === 'revoked') cancel();
-            else directory.publish(frame.directory);
+            else {
+              directory.publish(frame.directory);
+              restoreVisibility?.();
+            }
           } catch {
             cancel();
           }
@@ -206,6 +297,7 @@ export function createAccountWorkbenchBrowser(
             'close',
             (event) => {
               if (event.code === 4401 || event.code === 4403) cancel();
+              else if (socket === connecting) void revalidate();
               resolve();
             },
             { once: true },

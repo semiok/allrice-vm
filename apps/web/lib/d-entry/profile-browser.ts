@@ -46,7 +46,7 @@ import {
   type PageThreadScope,
 } from './page-messages';
 
-const sender = z.strictObject({
+export const dEntryNativeRequestEnvelope = z.strictObject({
   type: z.literal('client-request'),
   method: DEntryPageUnarySchema,
   rpcId: z.string(),
@@ -554,7 +554,9 @@ export function nativeProfileDocument(
               typeof init.body !== 'string'
             )
               return new Response(null, { status: 403 });
-            const request = sender.parse(JSON.parse(init.body));
+            const request = dEntryNativeRequestEnvelope.parse(
+              JSON.parse(init.body),
+            );
             if (endpoint.data !== request.method)
               return new Response(null, { status: 403 });
             const catalogRead =

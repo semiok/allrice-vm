@@ -106,7 +106,7 @@ function workerBase() {
  * credential. The Worker checks the account admission on every request. */
 export function requestAccountWorkbench(
   input: Pick<WorkerRequest, 'token' | 'context' | 'signal'>,
-  operation: 'bootstrap' | 'select' | 'rpc' | 'bundle',
+  operation: 'bootstrap' | 'select' | 'rpc' | 'bundle' | 'status',
   fields: Record<string, unknown>,
 ) {
   input.signal.throwIfAborted();

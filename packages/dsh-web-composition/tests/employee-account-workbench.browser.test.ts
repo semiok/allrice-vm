@@ -812,6 +812,7 @@ suite('A8 managed account transport with genuine rc.2', () => {
           new URL('../../../apps/web/package.json', import.meta.url),
         )('ws');
         let wire: InstanceType<typeof nativeConnect> | undefined;
+        const exchanges: string[] = [];
         await new Promise<void>((resolve) =>
           listener.listen(0, '127.0.0.1', resolve),
         );
@@ -819,29 +820,42 @@ suite('A8 managed account transport with genuine rc.2', () => {
         const origin = 'http://127.0.0.1:' + port;
         gateway = createDEntryNativeGateway({
           port,
-          probe: async () => new Response(null, { status: 204 }),
-          connect: () =>
-            (wire = new nativeConnect(
+          probe: async () => {
+            exchanges.push('web admission');
+            return new Response(null, { status: 204 });
+          },
+          connect: () => {
+            const nativeSocket = new nativeConnect(
               host.origin.replace('http:', 'ws:') + '/api/remote.mux',
               {
                 headers: { cookie: cookies, origin: host.origin },
               },
-            )),
+            );
+            nativeSocket.on('open', () => exchanges.push('native open'));
+            nativeSocket.on('error', (error: Error) =>
+              exchanges.push(error.message),
+            );
+            nativeSocket.on(
+              'unexpected-response',
+              (_request: unknown, response: { statusCode: number }) =>
+                exchanges.push('native HTTP ' + response.statusCode),
+            );
+            wire = nativeSocket;
+            return nativeSocket;
+          },
         });
         const relay = gateway;
         listener.on(
           'upgrade',
           (request, socket, head) => void relay.upgrade(request, socket, head),
         );
-        await page
-          .context()
-          .addCookies([
-            {
-              name: 'allrice_session',
-              value: 'account_browser_fixture_session',
-              url: origin,
-            },
-          ]);
+        await page.context().addCookies([
+          {
+            name: 'allrice_session',
+            value: 'account_browser_fixture_session',
+            url: origin,
+          },
+        ]);
         const organizationId = randomUUID(),
           viewerId = randomUUID(),
           workspaceId = randomUUID(),
@@ -920,7 +934,7 @@ suite('A8 managed account transport with genuine rc.2', () => {
           const url = new URL(route.request().url());
           if (url.pathname === '/chatflow/4.0/account')
             return route.fulfill({
-              contentType: 'text/html',
+              contentType: 'text/html; charset=utf-8',
               body: `<!doctype html><html lang="zh-CN"><head><meta name="viewport" content="width=device-width, initial-scale=1">${styles.map((src) => `<link rel="stylesheet" href="${src}">`).join('')}<link rel="stylesheet" href="/managed/employee-account-entry.css"></head><body><div id="app" style="height:100%"></div><script id="allrice-account-bootstrap" type="application/json">${JSON.stringify(state).replaceAll('<', '\\u003c')}</script><script type="module" src="/managed/employee-account-entry.js"></script></body></html>`,
             });
           if (url.pathname.startsWith('/managed/')) {
@@ -959,6 +973,8 @@ suite('A8 managed account transport with genuine rc.2', () => {
               ),
             });
           }
+          if (url.pathname === '/api/v1/d-entry/account/status')
+            return route.fulfill({ json: directory });
           return route.fulfill({ status: 403, json: {} });
         });
         const sockets: string[] = [];
@@ -980,11 +996,16 @@ suite('A8 managed account transport with genuine rc.2', () => {
                 errors,
                 ui: await page.locator('body').ariaSnapshot(),
                 sockets,
+                exchanges,
               }),
               { cause },
             );
           });
         await page.getByRole('treeitem', { name: /数据分析.*个工作/ }).click();
+        await editor(roots[1]!).waitFor();
+        await page.evaluate(() => history.back());
+        await editor(roots[0]!).waitFor();
+        await page.evaluate(() => history.forward());
         await editor(roots[1]!).waitFor();
         expect(sockets).toEqual(['/api/v1/d-entry/account-mux']);
         expect(await page.locator('iframe').count()).toBe(0);

@@ -11,7 +11,10 @@ import {
   personalEmployeeMemorySourceReader,
   type MemoryWriteStore,
 } from '../../../apps/web/lib/memory/employee-memory-client';
-import { createEmployeeMemoryList } from '../../../apps/web/lib/memory/employee-memory-list';
+import {
+  createEmployeeMemoryList,
+  trackEmployeeMemoryTurn,
+} from '../../../apps/web/lib/memory/employee-memory-list';
 import type {
   EmployeeAccountActiveRoot,
   EmployeeAccountSelection,
@@ -35,7 +38,7 @@ export function bindEmployeeAccountPanels(
   let snapshot: EmployeePanelsSnapshot | null = null;
   let focus = 0;
   const memoryWrites = new Map<string, MemoryWriteStore>();
-  const skillWrites: EmployeeSkillWriteStore = new Map();
+  const skillWrites = new Map<string, EmployeeSkillWriteStore>();
   let fileKeys: string[] | undefined;
   let fileUnread: number | null = null;
   let fileRead = false;
@@ -192,13 +195,34 @@ export function bindEmployeeAccountPanels(
       { signal: active },
     );
     void memory.refresh(undefined, { joinInitial: true });
+    const observeMemory = trackEmployeeMemoryTurn(() => void memory.refresh());
+    const observeTurn = () => {
+      if (active.aborted) return;
+      const catalog = ctx.sessions.list.getSnapshot();
+      const nativeId = catalog.ids.find(
+        (id) => id === view.root.target.nativeSessionId,
+      );
+      const running = nativeId && catalog.byId[nativeId]?.running;
+      observeMemory(
+        typeof running === 'boolean' ? { root: threadId, running } : undefined,
+      );
+    };
+    const stopObserving = ctx.sessions.list.subscribe(observeTurn);
+    active.addEventListener('abort', stopObserving, { once: true });
+    observeTurn();
 
     const skillScope = {
-      scopeId: scopeKey,
+      scopeId: ownerKey,
       workspaceId,
       instanceId: employeeInstanceId,
       headers,
     };
+    let skills = skillWrites.get(ownerKey);
+    if (!skills) {
+      skills = new Map();
+      skillWrites.set(ownerKey, skills);
+    }
+    const employeeSkillWrites = skills;
     return {
       scopeKey,
       publicationManagement: { organizationId, employeeInstanceId, threadId },
@@ -252,7 +276,7 @@ export function bindEmployeeAccountPanels(
           scope: skillScope,
           ownerView: true,
           employeeName,
-          writes: skillWrites,
+          writes: employeeSkillWrites,
           copy: employeeSkillHostCopy,
           backLabel: '返回能力列表',
           readOnlyCatalog: async (caller) => {

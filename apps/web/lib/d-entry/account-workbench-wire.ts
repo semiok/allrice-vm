@@ -97,6 +97,10 @@ export const accountRpcSchema = z.strictObject({
   envelope: z.string(),
 });
 
+export const accountStatusSchema = accountSocketQuerySchema.omit({
+  organizationId: true,
+});
+
 export const accountBundleSchema = z.strictObject({
   accountId: UuidSchema,
   reference: z.string().startsWith('plugins/').max(16384),

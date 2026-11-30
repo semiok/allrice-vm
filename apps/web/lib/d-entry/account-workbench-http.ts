@@ -6,11 +6,13 @@ import { requireRequestContext, sessionCookieName } from '../identity/session';
 import { sameOriginBrowserWrite } from '../identity/request-origin';
 import {
   accountBootstrapSchema,
+  accountDirectorySchema,
   accountBundleSchema,
   accountRpcSchema,
   accountSelectReceiptSchema,
   accountSelectSchema,
   accountSocketQuerySchema,
+  accountStatusSchema,
   type AccountDirectory,
 } from './account-workbench-wire';
 import { readDEntryWorkerJson, requestAccountWorkbench } from './native-worker';
@@ -89,6 +91,20 @@ export async function controlAccountWorkbench(
       throw new DataAccessError('authorization_denied');
     const input = await currentAccountRequest(request);
     switch (operation) {
+      case 'status': {
+        const fields = accountStatusSchema.parse(await request.json());
+        if (
+          input.context.workspaceId &&
+          input.context.workspaceId !== fields.workspaceId
+        )
+          throw new DataAccessError('authorization_denied');
+        const directory = await readDEntryWorkerJson(
+          await requestAccountWorkbench(input, operation, fields),
+          accountDirectorySchema.parse,
+        );
+        assertDirectoryIdentity(input, directory, fields.workspaceId);
+        return reply(Response.json(directory));
+      }
       case 'select': {
         const fields = accountSelectSchema.parse(await request.json());
         if (
@@ -129,7 +145,7 @@ export async function controlAccountWorkbench(
             headers: {
               'content-type':
                 operation === 'rpc'
-                  ? 'application/json'
+                  ? (upstream.headers.get('content-type') ?? 'application/json')
                   : 'application/javascript',
             },
           }),
@@ -216,6 +232,16 @@ export async function renderAccountWorkbenchDocument(request: Request) {
       }),
     );
   } catch (error) {
-    return reply(dEntryErrorResponse(error));
+    const response = dEntryErrorResponse(error);
+    if (response.status === 401) {
+      const next = '/chatflow/4.0' + new URL(request.url).search;
+      return reply(
+        new Response(null, {
+          status: 307,
+          headers: { location: '/login?' + new URLSearchParams({ next }) },
+        }),
+      );
+    }
+    return reply(response);
   }
 }
