@@ -15,6 +15,7 @@ import { bootInjections } from '@deepseek-ai/dsh-client-modules';
 import { dEntryEmployeeAgentPresetId } from '@allrice/contracts';
 import {
   authenticateSession,
+  claimDEntryEmployeeSessionRoot,
   createChatSession,
   createDEntryAccountHostStore,
   createDEntryCutoverGateStore,
@@ -22,6 +23,7 @@ import {
   createEmployeeInstance,
   createSession,
   dEntryReleasePolicyKey,
+  pinDEntryEmployeeSession,
   readDEntryEmployeeSessionOrigin,
 } from '../../database/src/index';
 import * as database from '../../database/src/core/client';
@@ -965,19 +967,39 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               },
               { executionGeneration: '4.0' },
             );
-            const preset = dEntryEmployeeAgentPresetId(
+            const target = {
+              organizationId,
+              workspaceId,
+              personId: viewerId,
               employeeInstanceId,
-              employee.revision,
-              version.id,
+              threadId,
+              vmId,
+              nativeWorkspaceId: native.nativeWorkspaceId,
+              cwd: '/work/employees/' + employeeInstanceId,
+            };
+            const preset = {
+              agentPreset: dEntryEmployeeAgentPresetId(
+                employeeInstanceId,
+                employee.revision,
+                version.id,
+              ),
+              employeeRevision: employee.revision,
+              employeeVersionId: version.id,
+              instructions: 'Synthetic browser employee',
+            };
+            // The isolated rc.2 fixture has already created the native IDs.
+            const claim = await db.begin((tx) =>
+              claimDEntryEmployeeSessionRoot(tx, target, preset),
             );
-            // Seed the business origin for the native IDs from the rc.2 fixture.
-            // The A4 ticket, cancellation and receipt use the real database.
-            await db`insert into allrice_d_entry_employee_presets
-            (id,organization_id,workspace_id,person_id,employee_instance_id,employee_revision,employee_version_id,instructions)
-            values (${preset},${organizationId},${workspaceId},${viewerId},${employeeInstanceId},${employee.revision},${version.id},'Synthetic browser employee')`;
-            await db`insert into allrice_d_entry_employee_sessions
-            (vm_id,native_session_id,organization_id,workspace_id,person_id,employee_instance_id,thread_id,native_workspace_id,cwd,preset_id)
-            values (${vmId},${native.nativeSessionId},${organizationId},${workspaceId},${viewerId},${employeeInstanceId},${threadId},${native.nativeWorkspaceId},${'/work/employees/' + employeeInstanceId},${preset})`;
+            expect(claim).toBeTruthy();
+            await db.begin((tx) =>
+              pinDEntryEmployeeSession(tx, {
+                ...target,
+                nativeSessionId: native.nativeSessionId,
+                parentNativeSessionId: null,
+                preset,
+              }),
+            );
             directory.workspace.sessions.push({
               id: threadId,
               ownerId: viewerId,

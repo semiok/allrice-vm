@@ -47,6 +47,7 @@ async function fixture(t: {
     Response.json({ native: true }),
   );
   const setConnected = vi.fn<(connected: boolean) => void>();
+  const retire = vi.fn(async () => revoke.abort());
   const document: DEntryAccountDocument = {
     scope,
     personId: original.actor.id,
@@ -54,6 +55,7 @@ async function fixture(t: {
     vmId: randomUUID(),
     revoked: revoke.signal,
     setConnected,
+    retire,
     assertCurrent: async () => {},
     directory: async () => directory,
     select: async () => {
@@ -129,6 +131,7 @@ async function fixture(t: {
     post,
     connect,
     setConnected,
+    retire,
     freeze: () => {
       cutover = false;
     },
@@ -187,4 +190,22 @@ it('publishes one directory on the account socket, rejects the second physical p
   await vi.waitFor(() =>
     expect(f.setConnected.mock.calls).toEqual([[true], [false]]),
   );
+});
+
+it('retires only the admitted document under its original login', async (t) => {
+  const f = await fixture(t);
+  const body = { workspaceId: f.scope.workspaceId };
+  expect(
+    (await f.post('retire', body, 'Bearer fixture-another-web-session')).status,
+  ).toBe(404);
+  expect((await f.post('retire', { workspaceId: randomUUID() })).status).toBe(
+    404,
+  );
+  expect(f.retire).not.toHaveBeenCalled();
+  const open = f.connect();
+  await once(open, 'message');
+  const closed = once(open, 'close');
+  expect((await f.post('retire', body)).status).toBe(204);
+  expect(f.retire).toHaveBeenCalledOnce();
+  expect((await closed)[0]).toBe(4403);
 });
