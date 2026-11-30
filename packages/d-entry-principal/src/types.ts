@@ -65,6 +65,7 @@ export type PrincipalSkillResult =
   | Readonly<{ kind: 'body'; content: string; next?: number }>
   | Readonly<{ kind: 'unavailable' }>;
 export const PRINCIPAL_SKILL_BODY_MAX_LENGTH = 500_000;
+export const PRINCIPAL_SKILL_FRAME_MAX_BYTES = 112 * 1024;
 export type PrincipalScopeCommand =
   | CloseCommand
   | Readonly<{ type: 'skill-result'; id: string; result: PrincipalSkillResult }>

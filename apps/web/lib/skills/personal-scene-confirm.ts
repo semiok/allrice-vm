@@ -6,6 +6,7 @@ import {
   PersonalSceneConfirmResponseSchema,
   UuidSchema,
   personalSkillLimits,
+  isNativeWorkflowMetadataSupported,
   type RequestContext,
 } from '@allrice/contracts';
 import {
@@ -63,6 +64,13 @@ export async function previewPersonalSceneSource(
     sceneId,
     signal,
   );
+  if (
+    instructionOnly &&
+    !isNativeWorkflowMetadataSupported(inspected.frontmatter)
+  )
+    throw new UnsupportedNativeWorkflowResources(
+      '场景名称、描述和适用条件合计不能超过 4 KB。',
+    );
   const view = await previewPersonalSceneFile(context, instanceId, {
     workspaceId: input.workspaceId,
     file: inspected.file,
@@ -139,8 +147,10 @@ export async function previewPersonalSceneSource(
 }
 
 export class UnsupportedNativeWorkflowResources extends Error {
-  constructor() {
-    super('此工作场景包含附加文件。4.0 目前只支持仅含 SKILL.md 的工作场景。');
+  constructor(
+    message = '此工作场景包含附加文件。4.0 目前只支持仅含 SKILL.md 的工作场景。',
+  ) {
+    super(message);
   }
 }
 
@@ -176,12 +186,16 @@ export async function confirmPersonalSceneSource(
     signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
   });
   if (instructionOnly) requireInstructionOnlyWorkflow(files);
-  const { file } = await inspectWorkflowSkillPackage(
+  const { file, frontmatter } = await inspectWorkflowSkillPackage(
     files,
     preview.source,
     preview.target.sceneId,
     signal,
   );
+  if (instructionOnly && !isNativeWorkflowMetadataSupported(frontmatter))
+    throw new UnsupportedNativeWorkflowResources(
+      '场景名称、描述和适用条件合计不能超过 4 KB。',
+    );
   signal?.throwIfAborted();
   const result = await savePersonalSceneSkill(
     context,

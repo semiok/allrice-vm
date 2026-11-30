@@ -9,11 +9,12 @@ import {
   skillBytesChecksum,
   subscribeDEntrySkillChanges,
 } from '@allrice/database';
-import type {
-  DEntryScopeIssue,
-  PrincipalSkillRead,
-  PrincipalSkillResult,
-  PrincipalSkillSummary,
+import {
+  PRINCIPAL_SKILL_FRAME_MAX_BYTES,
+  type DEntryScopeIssue,
+  type PrincipalSkillRead,
+  type PrincipalSkillResult,
+  type PrincipalSkillSummary,
 } from '@allrice/d-entry-principal/types';
 import {
   PersonVmError,
@@ -184,14 +185,23 @@ export function nativeWebSkillSource(
         content: definition.content,
       });
     }
-    found.push(
-      ...(await readDEntryWorkflowSkills(
-        context,
-        identity.employeeInstanceId,
-        signal,
-        name,
-      )),
+    const workflows = await readDEntryWorkflowSkills(
+      context,
+      identity.employeeInstanceId,
+      signal,
     );
+    // Keep catalog and exact body readers on the same bounded selection. A
+    // large optional Workflow must never hide an existing, unrelated Skill.
+    const encodedSize = ({ content, ...summary }: Skill) =>
+      Buffer.byteLength(JSON.stringify(summary)) + 1;
+    let bytes =
+      Buffer.byteLength('{"kind":"catalog","entries":[]}') +
+      found.reduce((total, entry) => total + encodedSize(entry), 0);
+    for (const workflow of workflows) {
+      bytes += encodedSize(workflow);
+      if (bytes > PRINCIPAL_SKILL_FRAME_MAX_BYTES) break;
+      found.push(workflow);
+    }
     const counts = new Map<string, number>();
     for (const entry of found)
       counts.set(entry.name, (counts.get(entry.name) ?? 0) + 1);
@@ -203,11 +213,11 @@ export function nativeWebSkillSource(
   ): Promise<PrincipalSkillResult> => {
     await requireCurrent(signal);
     const name = read.kind === 'body' ? read.name : undefined;
-    const first = await readAll(signal, name);
+    const first = await readAll(signal);
     await requireCurrent(signal);
     // Every read uses current rows again after the last asynchronous authority
     // verification, including policy, enabled state, and exact package pin.
-    const current = await readAll(signal, name);
+    const current = await readAll(signal);
     await requireCurrent(signal);
     const stable = first.filter((entry) =>
       current.some(
@@ -235,7 +245,9 @@ export function nativeWebSkillSource(
           }),
         ),
       };
-    const exact = stable.find((entry) => entry.revision === read.revision);
+    const exact = stable.find(
+      (entry) => entry.name === name && entry.revision === read.revision,
+    );
     return exact ? { kind: 'body', content: exact.content } : unavailable;
   };
 

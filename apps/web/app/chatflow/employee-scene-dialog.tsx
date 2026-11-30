@@ -9,9 +9,10 @@ import {
   Modal,
   SegmentedControl,
 } from '@deepseek-ai/dsh-client-ui-primitives';
-import type {
-  PersonalScenePreviewResponse,
-  PersonalSceneSkill,
+import {
+  isNativeWorkflowMetadataSupported,
+  type PersonalScenePreviewResponse,
+  type PersonalSceneSkill,
 } from '@allrice/contracts';
 import { AssistantMarkdown } from './assistant-markdown';
 import {
@@ -459,18 +460,21 @@ export function EmployeeSceneDialog(props: {
   const writable = catalog.canMaintain && !catalog.loading && !catalog.error;
   const nativeUsageNotice =
     catalog.setEnabled && selected
-      ? selected.personal && selected.value.nativeDisabled
-        ? '工作场景已停用。启用后才能在 4.0 对话中使用。'
-        : selected.value.resources.length
-          ? '此工作场景含附加文件，暂不能在 4.0 对话中使用。'
-          : !selectedNativeName ||
-              !(selected.personal
-                ? selected.value.frontmatter
-                : selected.value.skillPackage.frontmatter)
-            ? '此工作场景缺少原生 Skill 定义，暂不能在 4.0 对话中使用。'
-            : userInvocable === false
-              ? '此工作场景不支持手动启动。'
-              : undefined
+      ? !selected.personal
+        ? '团队发布的工作场景可查看。暂未接入 4.0 对话执行。'
+        : selected.value.nativeDisabled
+          ? '工作场景已停用。启用后才能在 4.0 对话中使用。'
+          : selected.value.resources.length ||
+              selected.value.sources.some(
+                ({ reference }) => reference.sourceKind !== 'procedure',
+              )
+            ? '此工作场景含附加资源，暂不能在 4.0 对话中使用。'
+            : !selected.value.frontmatter ||
+                !isNativeWorkflowMetadataSupported(selected.value.frontmatter)
+              ? '此工作场景的原生 Skill 定义缺失或超出 4.0 的导入范围。'
+              : userInvocable === false
+                ? '此工作场景不支持手动启动。'
+                : undefined
       : undefined;
   const supportsStart = !nativeUsageNotice;
   const activationToConfirm =
@@ -958,8 +962,9 @@ export function EmployeeSceneDialog(props: {
               <section className={css.limits}>
                 <h3>文件要求</h3>
                 <p>
-                  正文不超过 256 KB；资源最多 32 个，每个不超过 128
-                  KB，合计不超过 512 KB。压缩包不超过 8 MB。
+                  {catalog.setEnabled
+                    ? '只支持 SKILL.md，正文不超过 256 KB。名称、描述和适用条件合计不超过 4 KB。'
+                    : '正文不超过 256 KB；资源最多 32 个，每个不超过 128 KB，合计不超过 512 KB。压缩包不超过 8 MB。'}
                 </p>
               </section>
             </>

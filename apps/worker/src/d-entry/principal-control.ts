@@ -13,6 +13,7 @@ import { TYPERT_REMOTE } from '@allrice/d-entry-principal/remote';
 import {
   DEntryScopeIssueSchema,
   PRINCIPAL_SKILL_BODY_MAX_LENGTH,
+  PRINCIPAL_SKILL_FRAME_MAX_BYTES,
   type DEntryPageInput,
   type DEntryPageNativeCall,
   type DEntryPageNativeEnd,
@@ -56,7 +57,7 @@ function boundedSkillResult(
   result: PrincipalSkillResult,
 ): PrincipalSkillResult {
   // Leave room for the rc.2 logical stream envelope and other owner commands.
-  const frameBytes = 112 * 1024;
+  const frameBytes = PRINCIPAL_SKILL_FRAME_MAX_BYTES;
   const unavailable = { kind: 'unavailable' } as const;
   if (result.kind !== 'body' || read.kind !== 'body')
     return Buffer.byteLength(JSON.stringify(result)) <= frameBytes

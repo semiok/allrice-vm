@@ -392,7 +392,7 @@ function employeePanelView(
                     throw Error('当前对话未就绪，请稍后重试。');
                   const frontmatter = scene.personal
                     ? scene.value.frontmatter
-                    : scene.value.skillPackage.frontmatter;
+                    : undefined;
                   if (
                     !frontmatter?.invocation.userInvocable ||
                     scene.value.resources.length
