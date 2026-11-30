@@ -163,7 +163,7 @@ it(
         'code',
         'gateway/arguments-invalid',
       );
-      await Promise.all(keys.map(close));
+      await Promise.all(keys.map((id) => close(id)));
       expect(f.control.holdsTerminal()).toBe(false);
 
       await create('reply-lost');
