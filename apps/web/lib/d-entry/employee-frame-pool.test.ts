@@ -69,6 +69,52 @@ describe('employee workbench frame pool', () => {
     expect(state.pool.visible).toBe(f.id);
   });
 
+  it('reserves one background slot for an existing conversation without changing the foreground', () => {
+    const state = journey();
+    const a = state.open('a');
+    const prewarm = (employeeInstanceId: string, threadId?: string) =>
+      state.apply({
+        type: 'prewarm',
+        request: {
+          query: employeeInstanceId,
+          selection: { workspaceId: 'workspace', employeeInstanceId, threadId },
+        },
+        source: 'current-page',
+      });
+    prewarm('a', 'root');
+    prewarm('empty');
+    expect(state.pool.frames).toHaveLength(1);
+    prewarm('b', 'known-b');
+    prewarm('c', 'known-c');
+    expect(state.pool.visible).toBe(a);
+    expect(state.pool.wanted).toBeUndefined();
+    const b = state.pool.frames.at(-1)!;
+    expect(b).toMatchObject({
+      query: 'b',
+      phase: 'opening',
+      backgroundSource: 'current-page',
+    });
+    state.apply({ type: 'ready', id: b.id });
+    expect(state.pool.visible).toBe(a);
+    for (const name of ['c', 'd', 'e']) {
+      prewarm(name, 'known-' + name);
+      state.apply({ type: 'ready', id: state.pool.frames.at(-1)!.id });
+    }
+    prewarm('f', 'known-f');
+    expect(state.pool.frames.map(({ query }) => query)).toEqual([
+      'a',
+      'b',
+      'c',
+      'd',
+      'e',
+    ]);
+    expect(state.pool.visible).toBe(a);
+    state.apply({ type: 'reset' });
+    expect(state.pool.frames.every(({ phase }) => phase === 'closing')).toBe(
+      true,
+    );
+  });
+
   it('ignores late readiness when the user abandons a cold employee', () => {
     const state = journey();
     const a = state.open('a');
