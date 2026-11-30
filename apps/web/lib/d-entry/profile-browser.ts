@@ -260,9 +260,8 @@ export function nativeProfileDocument(
   onThreadRegistered?: (receipt: PageNativeThreadRegistration) => void,
   onSkillsRefreshed?: () => void,
 ) {
-  const { scopeId, selection, organizationId } = readEmployeeDocument(
-    container.dataset,
-  );
+  const { scopeId, selection, organizationId, viewerId, nativeSessionId } =
+    readEmployeeDocument(container.dataset);
   const bindingRef = container.dataset.bindingRef!;
   const graphRev = container.dataset.graphRev!;
   const releasedBundle = releasedBundleResolver(container.dataset);
@@ -271,7 +270,11 @@ export function nativeProfileDocument(
     scopeId,
     selection,
     lifetime: new AbortController(),
+    pluginLifetime: new AbortController(),
   };
+  let pluginThreads = new Map<string, string>();
+  if (nativeSessionId && selection.threadId)
+    pluginThreads.set(nativeSessionId, selection.threadId);
   const writes = installPageWriteFence(
     container,
     (resourceScopeId) =>
@@ -294,6 +297,7 @@ export function nativeProfileDocument(
   const cancel = () => {
     lifetime.abort();
     authority.lifetime.abort();
+    authority.pluginLifetime.abort();
     earlyBundles?.cancel();
   };
   void done.promise.catch(() => {});
@@ -352,6 +356,7 @@ export function nativeProfileDocument(
       const { requestId } = data;
       const handoff = { requestId, drainsComplete: false };
       switching = handoff;
+      authority.pluginLifetime.abort();
       // A native write stays owned through consumption of its registration
       // header and response body, not just until the guest first replies.
       void Promise.allSettled(threadWrites).then(() => {
@@ -368,8 +373,10 @@ export function nativeProfileDocument(
       data.type === pageThreadSwitchCancel &&
       switching &&
       switching.requestId === data.requestId
-    )
+    ) {
       switching = undefined;
+      authority.pluginLifetime = new AbortController();
+    }
     if (data.type === pageThreadScope) applyThreadScope(data.issued);
   };
   function applyThreadScope(issued: unknown) {
@@ -390,11 +397,14 @@ export function nativeProfileDocument(
     const next = result.data;
     switching = undefined;
     authority.lifetime.abort();
+    authority.pluginLifetime.abort();
     authority = {
       scopeId: next.scopeId,
       selection: { ...selection, threadId: next.threadId },
       lifetime: new AbortController(),
+      pluginLifetime: new AbortController(),
     };
+    pluginThreads = new Map([[next.nativeSessionId, next.threadId]]);
     try {
       onThreadScope(next);
       // Native consumers may reopen synchronously after reading EOF.
@@ -424,6 +434,27 @@ export function nativeProfileDocument(
   }
   return {
     signal: lifetime.signal,
+    resolveEmployeePluginSelection(id: string) {
+      if (
+        !published ||
+        lifetime.signal.aborted ||
+        authority.pluginLifetime.signal.aborted ||
+        switching
+      )
+        return null;
+      const threadId = pluginThreads.get(id);
+      if (!threadId) return null;
+      return {
+        scope: {
+          organizationId,
+          personId: viewerId,
+          workspaceId: selection.workspaceId,
+          employeeInstanceId: selection.employeeInstanceId,
+          threadId,
+        },
+        signal: authority.pluginLifetime.signal,
+      };
+    },
     close: stop,
     cancel,
     async bootstrap(signal: AbortSignal) {
@@ -592,7 +623,22 @@ export function nativeProfileDocument(
                     scopeId,
                     current.scopeId,
                     request.rpcId,
-                    onThreadRegistered,
+                    (receipt) => {
+                      const thread = receipt.thread;
+                      if (
+                        current === authority &&
+                        thread.organizationId === organizationId &&
+                        thread.ownerId === viewerId &&
+                        thread.workspaceId === selection.workspaceId &&
+                        (thread.employeeInstanceId ??
+                          thread.employeeAssignmentId) ===
+                          selection.employeeInstanceId &&
+                        thread.visibility === 'private' &&
+                        thread.archivedAt === null
+                      )
+                        pluginThreads.set(receipt.nativeSessionId, thread.id);
+                      onThreadRegistered?.(receipt);
+                    },
                   );
                 return new Response(bytes, {
                   status: reply.status,

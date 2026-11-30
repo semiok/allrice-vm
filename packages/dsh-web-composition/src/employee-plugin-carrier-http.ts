@@ -1,0 +1,45 @@
+import { EmployeeModuleReleaseSchema } from '@allrice/contracts';
+import { z } from 'zod';
+import type {
+  EmployeePluginGrant,
+  EmployeePluginScope,
+} from './employee-plugin-carrier-authority';
+
+const directory = z.object({
+  instanceId: z.string(),
+  modules: z.array(
+    z.object({
+      release: EmployeeModuleReleaseSchema,
+      revision: z.number().int().positive(),
+    }),
+  ),
+});
+
+/** Same authenticated module directory used by the capability panel. */
+export async function readEmployeePluginGrant(
+  scope: EmployeePluginScope,
+  moduleId: string,
+  signal: AbortSignal,
+): Promise<EmployeePluginGrant | null> {
+  const query = new URLSearchParams({
+    workspaceId: scope.workspaceId,
+    threadId: scope.threadId,
+  });
+  const response = await fetch(
+    `/api/v1/d-entry/panels/${encodeURIComponent(scope.employeeInstanceId)}/modules?${query}`,
+    {
+      signal,
+      credentials: 'same-origin',
+      cache: 'no-store',
+      headers: { 'x-allrice-expected-viewer-id': scope.personId },
+    },
+  );
+  if ([401, 403, 404, 409].includes(response.status)) return null;
+  if (!response.ok) throw Error('Employee plugin authorization request failed');
+  const result = directory.parse(await response.json());
+  signal.throwIfAborted();
+  if (result.instanceId !== scope.employeeInstanceId) return null;
+  return (
+    result.modules.find(({ release }) => release.moduleId === moduleId) ?? null
+  );
+}

@@ -22,6 +22,9 @@ const container = document.getElementById('app');
 const scope = globalThis as typeof globalThis & {
   __DSH_TRANSPORT__?: ReturnType<typeof nativeProfileDocument>['transport'];
   __ALLRICE_D_ENTRY_LIFETIME__?: AbortSignal;
+  __ALLRICE_EMPLOYEE_PLUGIN_SELECTION__?: ReturnType<
+    typeof nativeProfileDocument
+  >['resolveEmployeePluginSelection'];
   __ALLRICE_EMPLOYEE_DOCUMENT__?: {
     scopeId: string;
     signal: AbortSignal;
@@ -70,6 +73,11 @@ function boot(
         delete scope.__DSH_TRANSPORT__;
       if (scope.__ALLRICE_D_ENTRY_LIFETIME__ === profile?.signal)
         delete scope.__ALLRICE_D_ENTRY_LIFETIME__;
+      if (
+        scope.__ALLRICE_EMPLOYEE_PLUGIN_SELECTION__ ===
+        profile?.resolveEmployeePluginSelection
+      )
+        delete scope.__ALLRICE_EMPLOYEE_PLUGIN_SELECTION__;
       documentOwner.finish(state);
     };
     void joined.then(
@@ -104,6 +112,8 @@ function boot(
     profile = document;
     scope.__DSH_TRANSPORT__ = document.transport;
     scope.__ALLRICE_D_ENTRY_LIFETIME__ = document.signal;
+    scope.__ALLRICE_EMPLOYEE_PLUGIN_SELECTION__ =
+      document.resolveEmployeePluginSelection;
     entry = startEmployeeWebEntry(container, {
       async applyRequiredInjections(signal) {
         const injections = await document.bootstrap(signal);

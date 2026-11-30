@@ -108,6 +108,8 @@ ${js}
     exports.bindEmployeeSidebar = sidebar.bindEmployeeSidebar;
     exports.bindEmployeeSettings = settings.bindEmployeeSettings;
     exports.bindEmployeePanels = panels.bindEmployeePanels;
+    exports.bindEmployeePluginCarrier = product.bindEmployeePluginCarrier;
+    exports.EmployeePluginUnavailableError = product.EmployeePluginUnavailableError;
     exports.bindEmployeePanelsData = panels.bindEmployeePanelsData;
     exports.bindEmployeePanelsHttp = panels.bindEmployeePanelsHttp;
     exports.createEmployeePanelsHttpResolver = panels.createEmployeePanelsHttpResolver;

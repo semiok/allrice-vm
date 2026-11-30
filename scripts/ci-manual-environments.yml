@@ -86,6 +86,7 @@ files:
     - scripts/acceptance/public-greenfield/greenfield.browser.test.mjs
     - packages/dsh-web-composition/tests/installed-profile.browser.test.ts
     - packages/dsh-web-composition/tests/embed-layout.browser.test.ts
+    - packages/dsh-web-composition/tests/employee-plugin-carrier.browser.test.ts
     - packages/dsh-web-composition/tests/employee-sidebar.browser.test.ts
     - packages/dsh-web-composition/tests/settings-integration.browser.test.ts
     - packages/dsh-web-composition/tests/r3-panels-preintegration.browser.test.ts

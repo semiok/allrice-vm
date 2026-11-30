@@ -62,12 +62,20 @@ import {
 } from './employee-panels';
 import { bindEmployeeSettings } from './employee-settings-port';
 import { bindEmployeeAutomations } from './employee-automations';
+import {
+  bindEmployeePluginCarrier,
+  type EmployeePluginCarrierOwner,
+} from './employee-plugin-carrier';
+import { readEmployeePluginGrant } from './employee-plugin-carrier-http';
 
 import {
   rememberNativeTitle,
   retainNativeTitle,
   type PendingNativeTitle,
 } from './employee-directory-title';
+
+export { bindEmployeePluginCarrier };
+export { EmployeePluginUnavailableError } from './employee-plugin-carrier-authority';
 
 function position<T>() {
   let snapshot: T | null = null;
@@ -88,8 +96,10 @@ function position<T>() {
 export function installEmployeeProductOwner(ctx: Context) {
   const scope = globalThis as typeof globalThis & {
     __ALLRICE_D_ENTRY_LIFETIME__?: AbortSignal;
+    __ALLRICE_EMPLOYEE_PLUGIN_SELECTION__?: EmployeePluginCarrierOwner['resolveScope'];
   };
   const signal = scope.__ALLRICE_D_ENTRY_LIFETIME__;
+  const resolvePluginSelection = scope.__ALLRICE_EMPLOYEE_PLUGIN_SELECTION__;
   if (!signal) return false;
   const data = document.getElementById('app')?.dataset;
   if (!data || signal.aborted) return true;
@@ -126,14 +136,15 @@ export function installEmployeeProductOwner(ctx: Context) {
   const sidebar = position<EmployeeSidebarSnapshot>();
   const pendingNativeTitles = new Map<string, PendingNativeTitle>();
   const panels = position<EmployeePanelsSnapshot>();
-  const panelSelection = (nativeId: string) => {
-    if (signal.aborted || switchingScope || nativeId !== activeNativeSession)
-      return null;
+  const registeredSelection = (nativeId: string) => {
+    if (signal.aborted || switchingScope) return null;
     const root = registered.get(nativeId);
     return root?.scopeId === resourceScopeId && root.threadId === activeThreadId
       ? { selection: { ...selection, threadId: root.threadId }, viewerId }
       : null;
   };
+  const panelSelection = (nativeId: string) =>
+    nativeId === activeNativeSession ? registeredSelection(nativeId) : null;
   if (data.loginSessionId)
     bindEmployeeSettings(ctx, {
       signal,
@@ -421,6 +432,20 @@ export function installEmployeeProductOwner(ctx: Context) {
       update();
       return unsubscribe;
     }, 'AllRice selected native conversation');
+    if (resolvePluginSelection)
+      bindEmployeePluginCarrier(native, {
+        signal: signal!,
+        resolveScope(nativeId) {
+          const current = registeredSelection(nativeId);
+          const confirmed = resolvePluginSelection(nativeId);
+          return current &&
+            confirmed?.scope.threadId === current.selection.threadId
+            ? confirmed
+            : null;
+        },
+        readGrant: readEmployeePluginGrant,
+        subscribe: panels.subscribe,
+      });
   });
 
   const clear = () => {
