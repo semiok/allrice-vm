@@ -2,11 +2,12 @@ import { Buffer } from 'node:buffer';
 import { renameSync, write } from 'node:fs';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { Agent, request } from 'node:http';
+import { createRequire } from 'node:module';
 import { isIP } from 'node:net';
 import { dirname } from 'node:path';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { ReadableStream } from 'node:stream/web';
-import { URL } from 'node:url';
+import { pathToFileURL, URL } from 'node:url';
 import { isDeepStrictEqual, TextEncoder } from 'node:util';
 import {
   createNativeRunTerminalAttestations,
@@ -14,7 +15,10 @@ import {
 } from './allrice-native-run-journal.mjs';
 
 import { observeNativeDeliveries } from './allrice-native-delivery-capture.mjs';
-import { readNativeScheduleSnapshot } from './allrice-native-schedule-snapshot.mjs';
+import {
+  readNativeScheduleSnapshot,
+  projectNativeScheduleSnapshot,
+} from './allrice-native-schedule-snapshot.mjs';
 
 export const name = 'allrice-native-web-owner';
 export const inject = [
@@ -2013,6 +2017,29 @@ export function applyNativeWebOwner(
             },
             { global: true },
           );
+          let readingSchedules = Promise.resolve();
+          async function readStoredScheduleCatalog(employeeId, active) {
+            const read = readingSchedules.then(async () => {
+              active.throwIfAborted();
+              if (!current())
+                throw Error('NATIVE_SCHEDULE_SNAPSHOT_UNAVAILABLE');
+              const require = createRequire(modelAdapter.cliPath);
+              const { scheduleDomain } = await import(
+                pathToFileURL(require.resolve('@deepseek-ai/dsh-schedule')).href
+              );
+              const snapshot = await readNativeScheduleSnapshot(
+                workdir,
+                employeeId,
+                active,
+              );
+              return projectNativeScheduleSnapshot(snapshot, scheduleDomain);
+            });
+            readingSchedules = read.then(
+              () => undefined,
+              () => undefined,
+            );
+            return read;
+          }
           scope.connection.fetch.register({
             // Native exact Fetch routes are delivered only to the authenticated
             // owner Peer. This path is consumed by the managed Host transport.
@@ -2046,15 +2073,14 @@ export function applyNativeWebOwner(
                   request.signal,
                   signal,
                 ]);
-                const snapshot = await readNativeScheduleSnapshot(
-                  workdir,
+                const catalog = await readStoredScheduleCatalog(
                   value.employeeId,
                   active,
                 );
                 active.throwIfAborted();
                 if (!current())
                   return new globalThis.Response(null, { status: 404 });
-                return globalThis.Response.json(snapshot, {
+                return globalThis.Response.json(catalog, {
                   headers: { 'cache-control': 'no-store' },
                 });
               }

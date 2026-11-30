@@ -1,4 +1,3 @@
-import { projectNativeScheduleSnapshot } from '../d-entry/schedule-snapshot.js';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
@@ -1491,11 +1490,13 @@ export async function openNativeWebOwner(input: {
             active,
             false,
             undefined,
-            16 * 1024 * 1024,
+            nativePageRpcByteLimit,
           );
           if (!wire) throw new PersonVmError('RUNTIME_NOT_READY');
           try {
-            return projectNativeScheduleSnapshot(JSON.parse(wire));
+            return SCHEDULE_REMOTE.methods['schedule/catalog'].result
+              .create()
+              .parse(JSON.parse(wire));
           } catch (cause) {
             throw new PersonVmError('PROVIDER_FAILED', { cause });
           }

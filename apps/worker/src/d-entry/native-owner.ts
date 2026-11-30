@@ -21,7 +21,7 @@ import { DataAccessError, getDEntryNativeRootPin } from '@allrice/database';
 import { nativeSessionRoot } from '@allrice/d-entry-principal/policy';
 import type { NativeScheduleAction } from './schedules.js';
 import type { ConnectionRpcResult } from '@deepseek-ai/dsh-client-connection';
-import type { projectNativeScheduleSnapshot } from './schedule-snapshot.js';
+import type { ScheduleCatalogEntry } from '@deepseek-ai/dsh-schedule';
 
 const endpointSchema = z
   .object({
@@ -75,7 +75,7 @@ export type ResolvedDEntryNativeOwner = Readonly<{
   readScheduleSnapshot?(
     employeeId: string,
     signal: AbortSignal,
-  ): Promise<ReturnType<typeof projectNativeScheduleSnapshot>>;
+  ): Promise<ScheduleCatalogEntry[]>;
   runSchedule?(
     endpoint: NativeScheduleAction,
     args: Record<string, unknown>,
