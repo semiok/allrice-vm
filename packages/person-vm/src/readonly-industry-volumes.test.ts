@@ -616,7 +616,9 @@ async function checkFailedStartupCleanup(
   };
   h.disk.inspectMount = async (...args) => {
     const view = await inspectMount(...args);
-    return view.state === 'attached' ? { ...view, mount: home } : view;
+    return view.state === 'attached'
+      ? { ...view, mount: home, image: { device: '1', inode: '2' } }
+      : view;
   };
   let name: string | undefined;
   let state = 'Absent';

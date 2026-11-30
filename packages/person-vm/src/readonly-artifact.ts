@@ -1164,7 +1164,7 @@ export function assertReadonlyGuestMounts(
     invalid();
   const visible = new Map<string, string>();
   for (const line of visibleMounts.split('\n').filter(Boolean)) {
-    const match = /^(\d+) (\/[^\s]+)$/.exec(line);
+    const match = /^(\d+) (\/[^\s]*)$/.exec(line);
     if (!match || visible.has(match[2]!)) invalid();
     visible.set(match[2]!, match[1]!);
   }
