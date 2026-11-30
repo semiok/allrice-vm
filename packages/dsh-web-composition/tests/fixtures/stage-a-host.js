@@ -173,6 +173,22 @@ async function exercise(ctx, adapter, signal) {
     await child.dispose();
   }
 
+  if (ctx.agents.get(child.childId))
+    throw Error('Continuation fixture still has a live child Agent');
+  const continuationId = await ctx.subagents.queuePrompt(
+    parent,
+    child.childId,
+    [{ type: 'text', text: 'Stage A child continuation' }],
+    { kind: 'user' },
+    signal,
+  );
+  const continued = await until(
+    () => ctx.sessionController.inspect(child.childId, signal),
+    ({ events }) =>
+      events.filter((event) => event.type === 'turn/end').length >= 2,
+    signal,
+  );
+
   const coldId = 'session-' + randomUUID();
   const owned = await ctx.agents.create({
     sessionId: coldId,
@@ -249,6 +265,14 @@ async function exercise(ctx, adapter, signal) {
       id: child.childId,
       parent: childInspection.meta.parentSession,
       preset: childInspection.meta.agentPreset,
+      continuation: {
+        firstId: child.messageId,
+        nextId: continuationId,
+        preset: continued.meta.agentPreset,
+        inJournal: continued.events.some((event) =>
+          JSON.stringify(event.data).includes(continuationId),
+        ),
+      },
     },
     initial: {
       cursor: initial.cursor,

@@ -154,6 +154,7 @@ export function createDEntryEmployeeSessionGate(
       binding: DEntryEmployeeSessionBinding,
       snapshot: DEntryEmployeePresetSnapshot,
       signal: AbortSignal,
+      assertCurrent: () => Promise<void>,
     ) {
       if (
         binding.preset.agentPreset !== snapshot.agentPreset ||
@@ -168,6 +169,8 @@ export function createDEntryEmployeeSessionGate(
       const observed = await inspect(binding, signal);
       if (presetMatches(binding, observed)) return;
       if (observed.started || observed.subagent) return deny();
+      await assertCurrent();
+      signal.throwIfAborted();
       await native.selectBlankPreset(
         binding.nativeSessionId,
         snapshot.agentPreset,

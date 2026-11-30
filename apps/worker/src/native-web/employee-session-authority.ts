@@ -1,6 +1,8 @@
 import {
   dEntryEmployeeAgentPresetId,
   type DEntryEmployeePresetRevision,
+  type DEntryEmployeePresetSnapshot,
+  type DEntryEmployeeSessionBinding,
   type DEntryEmployeeSessionTarget,
   type DEntryIdentity,
   type RequestContext,
@@ -68,6 +70,25 @@ export function createEmployeeSessionAuthority(
     );
   }
 
+  function prepare(
+    context: RequestContext,
+    host: PersonVmBinding,
+    target: DEntryEmployeeSessionTarget,
+    binding: DEntryEmployeeSessionBinding,
+    preset: DEntryEmployeePresetSnapshot,
+    signal: AbortSignal,
+  ) {
+    return gate.beforeDispatch(binding, preset, signal, () =>
+      withDEntryEmployeeSessionAuthority(
+        context,
+        host,
+        target,
+        signal,
+        async () => {},
+      ),
+    );
+  }
+
   return {
     async open(
       context: RequestContext,
@@ -120,7 +141,7 @@ export function createEmployeeSessionAuthority(
 
       if (plan.kind === 'existing') {
         const { binding, preset } = plan.existing;
-        await gate.beforeDispatch(binding, preset, signal);
+        await prepare(context, host, target, binding, preset, signal);
         return withDEntryEmployeeSessionAuthority(
           context,
           host,
@@ -217,7 +238,7 @@ export function createEmployeeSessionAuthority(
         nativeSessionId,
         signal,
       );
-      await gate.beforeDispatch(binding, preset, signal);
+      await prepare(context, host, target, binding, preset, signal);
       return withDEntryEmployeeSessionAuthority(
         context,
         host,

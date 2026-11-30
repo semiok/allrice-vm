@@ -30,6 +30,12 @@ const receipt = z.object({
     id: z.string().min(1),
     parent: z.string(),
     preset: z.string(),
+    continuation: z.object({
+      firstId: z.string().min(1),
+      nextId: z.string().min(1),
+      preset: z.literal('a0-employee-v1'),
+      inJournal: z.literal(true),
+    }),
   }),
   initial: cut,
   committed: z.array(z.number().int()).min(2),
@@ -56,7 +62,7 @@ const receipt = z.object({
   }),
   calls: z
     .array(z.object({ system: z.string(), tools: z.array(z.string()) }))
-    .min(3),
+    .min(4),
 });
 
 function verifyNativeContract(input: unknown) {
@@ -75,6 +81,9 @@ function verifyNativeContract(input: unknown) {
     preset: 'a0-employee-v1',
   });
   expect(observed.child.id).not.toBe(root);
+  expect(observed.child.continuation.nextId).not.toBe(
+    observed.child.continuation.firstId,
+  );
   expect(observed.initial.preset).toBe('a0-employee-v1');
   expect(observed.resumed).toEqual({
     cursor: observed.committed.at(-1),
@@ -227,9 +236,7 @@ suite('MET-299 Stage A public native upgrade contract', () => {
             .click();
           await transcript.waitFor({ state: 'visible' });
           expect(await nativeSidebar.getAttribute('aria-current')).toBeNull();
-          expect(carriers.filter((path) => path === '/api/remote.mux')).toEqual(
-            ['/api/remote.mux'],
-          );
+          expect(carriers).toEqual(['/api/remote.mux']);
           expect(page.frames()).toHaveLength(1);
         } finally {
           await browser.close();
@@ -240,6 +247,16 @@ suite('MET-299 Stage A public native upgrade contract', () => {
             resumed: { ...passed.resumed, cursor: passed.resumed.cursor + 1 },
           },
           { ...passed, child: { ...passed.child, preset: 'standard' } },
+          {
+            ...passed,
+            child: {
+              ...passed.child,
+              continuation: {
+                ...passed.child.continuation,
+                nextId: passed.child.continuation.firstId,
+              },
+            },
+          },
           { ...passed, schedule: { ...passed.schedule, inJournal: false } },
           { ...passed, terminal: { ...passed.terminal, remaining: 1 } },
         ])
