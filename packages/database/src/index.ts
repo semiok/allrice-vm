@@ -17,6 +17,7 @@ export * from './d-entry-release-policy.ts';
 export * from './d-entry-admission.ts';
 export * from './d-entry-native-root.ts';
 export * from './d-entry-employee-session.ts';
+export * from './d-entry-task-queue.ts';
 export * from './d-entry-business-authority.ts';
 export { lockNativeMemoryCodexDispatch } from './employee-memory-runtime.ts';
 export {

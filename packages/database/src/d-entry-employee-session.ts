@@ -76,6 +76,14 @@ export async function readDEntryEmployeeSessionOrigin(
 
 /** Run only a bounded Host admission or native inbox ACK in this callback.
  * The existing account/employee/lease writer fences are held until it joins. */
+// Keep the existing public authorization denial while allowing a trusted
+// scheduler to distinguish a temporary VM fence from missing user authority.
+export class DEntryEmployeeVmUnavailableError extends DataAccessError {
+  constructor() {
+    super('authorization_denied');
+  }
+}
+
 export async function withDEntryEmployeeSessionAuthority<T>(
   context: RequestContext,
   host: PersonVmBinding,
@@ -137,7 +145,8 @@ export async function withDEntryEmployeeSessionAuthority<T>(
         and employee_instance_id=${target.employeeInstanceId}
         and archived_at is null and visibility='private' and execution_generation='4.0'
       for share`;
-    if (!vm || !thread) return deny();
+    if (!thread) return deny();
+    if (!vm) throw new DEntryEmployeeVmUnavailableError();
     active.throwIfAborted();
     return { value: await operation(tx, current, active) };
   });
