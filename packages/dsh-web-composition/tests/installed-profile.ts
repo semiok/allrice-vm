@@ -30,12 +30,15 @@ const run = promisify(execFile);
 const require = createRequire(import.meta.url);
 const packageRoot = fileURLToPath(new URL('../', import.meta.url));
 const repoRoot = resolve(packageRoot, '../..');
+const layoutPackage = '@deepseek-ai/dsh-client-ui-layout';
+const layoutVersion = '0.2.1-rc.2';
 
 /** Reuse the installed repository graph without reading a user's pnpm config. */
 export async function prepareInstalledProfileLock(
   profile: string,
   tarball: string,
   repositoryRoot = repoRoot,
+  stockLayout = false,
 ) {
   type Snapshot = {
     dependencies?: Record<string, string>;
@@ -119,6 +122,24 @@ export async function prepareInstalledProfileLock(
   };
   for (const [name, version] of Object.entries(dependencies))
     include(name, version);
+  const importer = { [product.name]: { specifier, version: specifier } };
+  if (stockLayout) {
+    const id = layoutPackage + '@' + layoutVersion;
+    const [patched] = Object.keys(lock.snapshots).filter((key) =>
+      key.startsWith(id + '(patch_hash='),
+    );
+    const name = patched?.replace(/\(patch_hash=[^)]+\)/, '') ?? id;
+    if (patched) lock.snapshots[name] = lock.snapshots[patched]!;
+    const nativeSnapshot = Object.keys(lock.snapshots).filter(
+      (key) =>
+        key === id ||
+        (key.startsWith(id + '(') && !key.includes('patch_hash=')),
+    );
+    expect(nativeSnapshot).toHaveLength(1);
+    const version = nativeSnapshot[0]!.slice(layoutPackage.length + 1);
+    include(layoutPackage, version);
+    importer[layoutPackage] = { specifier: layoutVersion, version };
+  }
   await writeFile(
     join(profile, 'pnpm-lock.yaml'),
     stringify({
@@ -126,7 +147,7 @@ export async function prepareInstalledProfileLock(
       settings: lock.settings,
       importers: {
         '.': {
-          dependencies: { [product.name]: { specifier, version: specifier } },
+          dependencies: importer,
         },
       },
       packages,
@@ -215,6 +236,7 @@ export async function startInstalledProfile(
   options: {
     fixtureGlobals?: Record<string, unknown>;
     referenceOnly?: boolean;
+    stockLayout?: boolean;
     expectedDshVersion?: string;
     hostFixture?: Readonly<{ source: URL; patch: object[] }>;
   } = {},
@@ -276,8 +298,15 @@ export async function startInstalledProfile(
     );
     const tarball = join(root, 'allrice-dsh-web-composition-0.1.0.tgz');
     manifest.dependencies['@allrice/dsh-web-composition'] = `file:${tarball}`;
+    if (options.stockLayout)
+      manifest.dependencies[layoutPackage] = layoutVersion;
     await writeFile(join(profile, 'package.json'), JSON.stringify(manifest));
-    const store = await prepareInstalledProfileLock(profile, tarball);
+    const store = await prepareInstalledProfileLock(
+      profile,
+      tarball,
+      repoRoot,
+      options.stockLayout,
+    );
     await pnpm(
       [
         'install',
@@ -289,6 +318,14 @@ export async function startInstalledProfile(
       ],
       profile,
     );
+    if (options.stockLayout) {
+      const layout = await readFile(
+        join(profile, 'node_modules', layoutPackage, 'lib/client.js'),
+      );
+      expect(createHash('sha256').update(layout).digest('hex')).toBe(
+        '686fb83c91c8ff8d03c365bb666ef34dacc3dd110eb768deacbc7998b885c8c1',
+      );
+    }
     const installed = join(
       profile,
       'node_modules/@allrice/dsh-web-composition',
@@ -376,6 +413,13 @@ export async function startInstalledProfile(
         { id: 'session-title-llm', disabled: true },
         { id: 'agent-instructions', disabled: true },
         ...composition.patch,
+        ...(options.stockLayout
+          ? [
+              { id: 'ui-layout', disabled: true },
+              { id: 'allrice-controlled-ui-layout', disabled: true },
+              { insert: [{ id: 'a6-stock-ui-layout', name: layoutPackage }] },
+            ]
+          : []),
         ...(options.hostFixture?.patch ?? []),
       ]),
     );

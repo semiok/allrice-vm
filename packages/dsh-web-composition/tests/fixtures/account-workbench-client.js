@@ -1,4 +1,4 @@
-/* global window, document, performance, AbortController, Error */
+/* global window, performance */
 window.__ModuleLoader__.load({
   id: '@allrice/composition-test-fixture',
   factory: (require) => ({

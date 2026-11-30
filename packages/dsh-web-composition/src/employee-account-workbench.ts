@@ -1,3 +1,5 @@
+import { createElement } from 'react';
+import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client';
 import type { Context } from '@deepseek-ai/cordis';
 import type {} from '@deepseek-ai/dsh-client-ui-workspace/client';
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar-right/client';
@@ -38,10 +40,18 @@ export interface EmployeeAccountSelection {
 export interface EmployeeAccountQueuePort {
   subscribe(root: AccountWorkbenchRoot, listener: () => void): () => void;
   getSnapshot(root: AccountWorkbenchRoot): Readonly<{
-    state: 'queued' | 'cancelling';
-    canCancel: boolean;
+    tasks: readonly {
+      id: string;
+      source: 'prompt' | 'schedule';
+      state: 'queued' | 'uncertain';
+    }[];
+    cancelling: string | null;
   }> | null;
-  cancel(root: AccountWorkbenchRoot, signal: AbortSignal): Promise<void>;
+  cancel(
+    root: AccountWorkbenchRoot,
+    taskId: string,
+    signal: AbortSignal,
+  ): Promise<{ outcome: 'cancelled' | 'already_started' }>;
 }
 
 export interface EmployeeAccountWorkbenchPort {
@@ -68,12 +78,25 @@ export interface EmployeeAccountWorkbenchPort {
   readonly queue?: EmployeeAccountQueuePort;
 }
 
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    allriceEmployeeAccountSelection: EmployeeAccountSelection;
+  }
+}
+
 export function bindEmployeeAccountWorkbench(
   ctx: Context,
   port: EmployeeAccountWorkbenchPort,
 ) {
   return ctx.plugin({
-    inject: ['sessions', 'workspaces', 'uiWorkspace', 'sidebarRight', 'layout'],
+    inject: [
+      'sessions',
+      'workspaces',
+      'uiWorkspace',
+      'sidebarRight',
+      'layout',
+      'slots',
+    ],
     apply(native: Context) {
       const lifetime = new AbortController();
       const active = AbortSignal.any([lifetime.signal, port.signal]);
@@ -183,6 +206,21 @@ export function bindEmployeeAccountWorkbench(
         }
       }
 
+      const unavailable = 'allrice-account-thread-unavailable' as MainPanelId;
+      native.slots.inject('main', () =>
+        native.slots.register({ name: 'main', key: unavailable }, () =>
+          createElement('p', { role: 'status' }, '当前会话不可用。'),
+        ),
+      );
+      function withdrawCurrent() {
+        clearSelected?.();
+        selected = null;
+        publish();
+        if (active.aborted) return;
+        native.layout.beginNavigation();
+        native.layout.selectPanel(unavailable);
+      }
+
       function commit(root: AccountWorkbenchRoot) {
         const { nativeSessionId, nativeWorkspaceId } = root.target;
         const id = native.sessions.list
@@ -215,8 +253,7 @@ export function bindEmployeeAccountWorkbench(
         ]);
         const cleared = () => {
           if (selected?.root !== root || selected.signal !== signal) return;
-          selected = null;
-          publish();
+          withdrawCurrent();
         };
         signal.addEventListener('abort', cleared, { once: true });
         clearSelected = () => {
@@ -230,12 +267,20 @@ export function bindEmployeeAccountWorkbench(
         return true;
       }
 
-      function select(selection: DEntrySelectionInput, create: boolean) {
+      function select(
+        selection: DEntrySelectionInput,
+        create: boolean,
+        initial = false,
+      ) {
         if (active.aborted) return;
         request?.abort();
         const current = new AbortController();
         request = current;
-        const signal = AbortSignal.any([active, current.signal]);
+        const signal = AbortSignal.any([
+          active,
+          current.signal,
+          ...(initial ? [] : [native.layout.beginNavigation()]),
+        ]);
         error = undefined;
         const failed = () => {
           if (signal.aborted) return;
@@ -303,11 +348,8 @@ export function bindEmployeeAccountWorkbench(
       }
 
       const offDirectory = port.subscribeDirectory(() => {
-        if (selected && !activeRoot()) {
-          clearSelected?.();
-          selected = null;
-        }
-        publish();
+        if (selected && !activeRoot()) withdrawCurrent();
+        else publish();
       });
       const offMounted = nativeSelection.subscribe(notify);
       bindEmployeeSidebar(native, {
@@ -327,14 +369,15 @@ export function bindEmployeeAccountWorkbench(
         readGrant: readEmployeePluginGrant,
       });
       bindEmployeeBrandMedia(native);
-      port.bindWorkspaceContributions?.(native, {
-        getSnapshot: getSelected,
-        subscribe,
-      });
+      const selection = { getSnapshot: getSelected, subscribe };
+      native.provide('allriceEmployeeAccountSelection', selection);
+      port.bindWorkspaceContributions?.(native, selection);
       publish();
       // The first catalog may already be loaded. Keep it ahead of the native
       // fallback navigation once the A1 guarded Session becomes visible.
-      queueMicrotask(() => select(port.initial, false));
+      queueMicrotask(() => {
+        if (!request) select(port.initial, false, true);
+      });
       const clear = () => {
         offDirectory();
         offMounted();

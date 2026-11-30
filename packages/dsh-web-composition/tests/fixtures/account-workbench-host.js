@@ -1,10 +1,11 @@
 import { access, mkdir, rename, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
+import { argv } from 'node:process';
 import { setTimeout } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-const require = createRequire(process.argv[1]);
+const require = createRequire(argv[1]);
 const { LlmAdapter, isAgentLoopRequest } = await import(
   pathToFileURL(require.resolve('@deepseek-ai/dsh-llm')).href
 );
@@ -76,10 +77,21 @@ export function apply(ctx) {
           agentPreset: 'standard',
         });
         employeeBySession.set(receipt.sessionId, employee);
+        const reference = await ctx.sessionController.create({
+          workspaceId: workspace.id,
+          agentPreset: 'standard',
+        });
+        const referenceTitle = 'A6 reference ' + employee.toUpperCase();
+        await ctx.sessionController.rename({
+          sessionId: reference.sessionId,
+          title: referenceTitle,
+        });
         roots.push({
           employee,
           nativeWorkspaceId: workspace.id,
           nativeSessionId: receipt.sessionId,
+          referenceNativeSessionId: reference.sessionId,
+          referenceTitle,
         });
       }
       await publish('account-workbench.json', { roots });

@@ -5,6 +5,9 @@ import { installAccountWorkbenchDraftStorage } from './employee-draft-storage';
 import { startEmployeeWebEntry } from './employee-web-entry';
 
 interface AccountDocumentTransport {
+  /** Already-account-admitted carrier. The Host fences creation and preset
+   * mutation through A1 before bootstrap, including rc.2 default restoration.
+   * Neither browser catalog filtering nor a navigation abort admits traffic. */
   readonly transport: ReturnType<typeof nativeProfileDocument>['transport'];
   bootstrap(
     signal: AbortSignal,

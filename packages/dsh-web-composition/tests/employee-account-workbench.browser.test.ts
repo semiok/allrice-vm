@@ -1,15 +1,24 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
+import { fileURLToPath } from 'node:url';
+import { build } from 'esbuild';
 import { chromium, type Page } from 'playwright-core';
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
+import { employeeWebKernelOptions } from '../build-web-entry.mjs';
+import type { startEmployeeAccountWebEntry } from '../src/employee-account-entry';
 import type { EmployeeAccountWorkbenchPort } from '../src/employee-account-workbench';
 import { startInstalledProfile } from './installed-profile';
 
 declare global {
   interface Window {
     __a6Sockets: WebSocket[];
+    __a6Admission: EmployeeAccountWorkbenchPort;
+    __a6Revoke(): void;
+    __a6RevokeEmployee(employee: 'a' | 'b'): void;
+    __a6Runtime: ReturnType<typeof startEmployeeAccountWebEntry>;
+    __a6Applied: boolean;
     __a6PeakSockets: number;
     __a6Observed?: {
       selections: { threadId: string; at: number }[];
@@ -28,6 +37,8 @@ const receipt = z.object({
         employee: z.enum(['a', 'b']),
         nativeWorkspaceId: z.string().min(1),
         nativeSessionId: z.string().min(1),
+        referenceNativeSessionId: z.string().min(1),
+        referenceTitle: z.string().min(1),
       }),
     )
     .length(2),
@@ -56,14 +67,13 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
         new URL('./fixtures/account-workbench-client.js', import.meta.url),
         {
           expectedDshVersion: '0.2.1-rc.2',
+          stockLayout: true,
           hostFixture: {
             source: new URL(
               './fixtures/account-workbench-host.js',
               import.meta.url,
             ),
             patch: [
-              { id: 'ui-layout', disabled: false },
-              { id: 'allrice-controlled-ui-layout', disabled: true },
               {
                 id: 'agent-default-model',
                 config: {
@@ -111,6 +121,13 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
           page.on('pageerror', (error) =>
             errors.push(error.stack ?? error.message),
           );
+          const rejectedAssets: string[] = [];
+          page.on('response', (response) => {
+            if (response.status() >= 400)
+              rejectedAssets.push(
+                new URL(response.url()).pathname + ' ' + response.status(),
+              );
+          });
           const docRequests: string[] = [];
           const sockets: string[] = [];
           page.on('websocket', (socket) =>
@@ -146,6 +163,29 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
             const vm = '33333333-3333-4333-8333-333333333333';
             const workspaceId = '44444444-4444-4444-8444-444444444444';
             const controller = new AbortController();
+            const authority = {
+              a: new AbortController(),
+              b: new AbortController(),
+            };
+            window.__a6RevokeEmployee = (employee) =>
+              authority[employee].abort();
+            const serial = roots.flatMap((root) => [
+              {
+                employee: root.employee,
+                threadId: 'thread-' + root.employee,
+                title:
+                  root.employee === 'a' ? '新品产品方案' : '渠道调研与数据分析',
+                nativeSessionId: root.nativeSessionId,
+                nativeWorkspaceId: root.nativeWorkspaceId,
+              },
+              {
+                employee: root.employee,
+                threadId: 'reference-' + root.employee,
+                title: root.referenceTitle,
+                nativeSessionId: root.referenceNativeSessionId,
+                nativeWorkspaceId: root.nativeWorkspaceId,
+              },
+            ]);
             const directory = {
               workspace: {
                 organizationId: org,
@@ -166,35 +206,45 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
                     },
                   },
                 })),
-                sessions: roots.map(({ employee }) => ({
-                  id: 'thread-' + employee,
-                  title:
-                    employee === 'a' ? '新品产品方案' : '渠道调研与数据分析',
+                sessions: serial.map(({ employee, threadId, title }) => ({
+                  id: threadId,
+                  title,
                   ownerId: person,
                   employeeAssignmentId: employee,
                   employeeVersionId: 'version-' + employee,
                   visibility: 'private' as const,
                   archivedAt: null,
-                  updatedAt: '2026-11-30T10:00:00Z',
+                  updatedAt: threadId.startsWith('thread-')
+                    ? '2026-11-30T10:00:00Z'
+                    : '2026-11-29T10:00:00Z',
                 })),
                 employeeProfiles: [],
                 sessionModels: [],
                 canAdminister: false,
               },
-              roots: roots.map(({ employee, ...target }) => ({
-                target: {
-                  ...target,
-                  organizationId: org,
-                  personId: person,
-                  workspaceId,
-                  vmId: vm,
-                  employeeInstanceId: employee,
-                  threadId: 'thread-' + employee,
-                },
-                signal: controller.signal,
-              })),
+              roots: serial.map(
+                ({
+                  employee,
+                  nativeSessionId,
+                  nativeWorkspaceId,
+                  threadId,
+                }) => ({
+                  target: {
+                    nativeSessionId,
+                    nativeWorkspaceId,
+                    threadId,
+                    organizationId: org,
+                    personId: person,
+                    workspaceId,
+                    vmId: vm,
+                    employeeInstanceId: employee,
+                  },
+                  signal: authority[employee].signal,
+                }),
+              ),
             };
-            window.__ALLRICE_ACCOUNT_WORKBENCH__ = {
+            window.__a6Revoke = () => controller.abort();
+            window.__a6Admission = {
               principal: { organizationId: org, personId: person, vmId: vm },
               signal: controller.signal,
               initial: {
@@ -212,7 +262,25 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
               },
             } satisfies EmployeeAccountWorkbenchPort;
           }, native);
+          await routeManagedAccountEntry(page, host.origin);
           await page.goto(host.origin);
+          await page
+            .waitForFunction(() => !!window.__a6Runtime)
+            .catch(async (cause: unknown) => {
+              const scripts = await page.evaluate(() =>
+                [...document.querySelectorAll('script[src]')].map((node) =>
+                  node.getAttribute('src'),
+                ),
+              );
+              throw Error(JSON.stringify({ errors, rejectedAssets, scripts }), {
+                cause,
+              });
+            });
+          const started = await page.evaluate(
+            async () => (await window.__a6Runtime.started).state,
+          );
+          expect(started).toBe('ready');
+          expect(await page.evaluate(() => window.__a6Applied)).toBe(true);
           await page.waitForFunction(() => !!window.__a6Observed);
           const a = native.roots.find(({ employee }) => employee === 'a')!;
           const b = native.roots.find(({ employee }) => employee === 'b')!;
@@ -256,7 +324,21 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
                 .getPropertyValue('--dsw-specific-bubble')
                 .trim(),
             );
-          await editor(a.nativeSessionId).waitFor();
+          await editor(a.nativeSessionId)
+            .waitFor()
+            .catch(async (cause: unknown) => {
+              const state = await page.evaluate(() =>
+                window.__a6Observed?.inspect(),
+              );
+              throw Error(
+                JSON.stringify({
+                  state,
+                  errors,
+                  ui: await page.locator('body').ariaSnapshot(),
+                }),
+                { cause },
+              );
+            });
           const firstBubble = await bubble(a.nativeSessionId);
           await button('b').click();
           await editor(b.nativeSessionId).waitFor();
@@ -278,9 +360,36 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
           await button('b').click();
           await send(b.nativeSessionId, '发送给员工 B');
           await expect.poll(modelRequests).toEqual(['a', 'b']);
-          await editor(b.nativeSessionId).fill('员工 B 的独立草稿');
+          const draftWithReference = async (
+            root: (typeof native.roots)[number],
+            text: string,
+          ) => {
+            const input = editor(root.nativeSessionId);
+            await input.fill(text);
+            await input.press('End');
+            await page.keyboard.insertText(' @A6');
+            await page
+              .getByRole('option', { name: root.referenceTitle })
+              .click()
+              .catch(async (cause: unknown) => {
+                throw Error(
+                  JSON.stringify({
+                    errors,
+                    rejectedAssets,
+                    ui: await page.locator('body').ariaSnapshot(),
+                  }),
+                  { cause },
+                );
+              });
+            const chips = input.locator('[contenteditable="false"]');
+            expect(await chips.count()).toBeGreaterThan(0);
+            expect(await chips.first().innerText()).toContain(
+              root.referenceTitle,
+            );
+          };
+          await draftWithReference(b, '员工 B 的独立草稿');
           await button('a').click();
-          await editor(a.nativeSessionId).fill('员工 A 的独立草稿');
+          await draftWithReference(a, '员工 A 的独立草稿');
 
           const switches: { selected: number; usable: number }[] = [];
           for (let index = 0; index < 20; index++) {
@@ -314,6 +423,12 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
             expect(await editor(next.nativeSessionId).innerText()).toContain(
               next.employee === 'a' ? '员工 A 的独立草稿' : '员工 B 的独立草稿',
             );
+            expect(
+              await editor(next.nativeSessionId)
+                .locator('[contenteditable="false"]')
+                .first()
+                .innerText(),
+            ).toContain(next.referenceTitle);
           }
 
           await page.evaluate(() => window.__a6Observed!.openMain());
@@ -321,6 +436,12 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
           expect(await editor(a.nativeSessionId).innerText()).toContain(
             '员工 A 的独立草稿',
           );
+          expect(
+            await editor(a.nativeSessionId)
+              .locator('[contenteditable="false"]')
+              .first()
+              .innerText(),
+          ).toContain(a.referenceTitle);
           await writeFile(join(fixture, 'release-b'), '');
           await writeFile(join(fixture, 'release-a'), '');
           await visibleText(page, 'A6-a-start A6-a-complete');
@@ -429,6 +550,28 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
             reconnectSockets: sockets.length,
             samples: switches,
           };
+          await page.evaluate(() => window.__a6RevokeEmployee('a'));
+          await page
+            .getByRole('status')
+            .filter({ hasText: '当前会话不可用。' })
+            .waitFor();
+          await editor(a.nativeSessionId).waitFor({ state: 'hidden' });
+          expect(await page.locator('iframe').count()).toBe(0);
+          const closed = await page.evaluate(async () => {
+            window.__a6Revoke();
+            return (await window.__a6Runtime.close()).state;
+          });
+          expect(closed).toBe('closed');
+          expect(
+            await page.evaluate(() =>
+              window.__a6Sockets.every(
+                (socket) => socket.readyState === WebSocket.CLOSED,
+              ),
+            ),
+          ).toBe(true);
+          expect(
+            await page.evaluate(() => window.__ALLRICE_ACCOUNT_WORKBENCH__),
+          ).toBeUndefined();
           expect(errors).toEqual([]);
           await writeFile(
             join(artifacts, 'metrics.json'),
@@ -452,4 +595,80 @@ function visibleText(page: Page, text: string) {
     .filter({ visible: true })
     .first()
     .waitFor();
+}
+
+async function routeManagedAccountEntry(page: Page, origin: string) {
+  const kernel = await build({
+    ...employeeWebKernelOptions,
+    absWorkingDir: fileURLToPath(new URL('..', import.meta.url)),
+    entryPoints: ['src/employee-account-entry.ts'],
+    outdir: 'managed-fixture-entry',
+    format: 'esm',
+    write: false,
+  });
+  const files = new Map(
+    kernel.outputFiles.map((file) => [basename(file.path), file.contents]),
+  );
+  const directory = '/a6-managed-test/';
+  await page.route(origin + directory + '*', (route) => {
+    const name = basename(new URL(route.request().url()).pathname);
+    const body = files.get(name);
+    if (!body) return route.abort();
+    return route.fulfill({
+      contentType: name.endsWith('.js')
+        ? 'text/javascript'
+        : name.endsWith('.css')
+          ? 'text/css'
+          : 'application/octet-stream',
+      body: Buffer.from(body),
+    });
+  });
+  // Keep the real Host's authenticated HTML, injections, module table,
+  // stylesheet and assets. Substitute only its JavaScript entrypoint so the
+  // browser exercises this checkout's packaged account AppWebEntry producer.
+  await page.route(
+    (url) =>
+      url.origin === origin && /^\/assets\/index-[^/]+\.js$/.test(url.pathname),
+    (route) =>
+      route.fulfill({
+        contentType: 'text/javascript',
+        body: `
+      import { startEmployeeAccountWebEntry } from '${directory}employee-account-entry.js';
+      // Standalone DSH HTML has loaded its boot table. Its original AppFrame
+      // entrypoint is fully replaced by this test; hand over the startup latch.
+      await window.__DSH_BOOT_READY__?.promise;
+      delete window.__DSH_BOOT_READY__;
+      const style = document.createElement('link');
+      style.rel = 'stylesheet';
+      style.href = '${directory}employee-account-entry.css';
+      document.head.append(style);
+      const transport = {
+        fetch: (input, init) => fetch(new URL(input, document.baseURI), init),
+        createWebSocket: (url) => new WebSocket(url),
+        loadBundle: (input) => new Promise((resolve, reject) => {
+          const script = document.createElement('script');
+          script.src = new URL(input, document.baseURI).href;
+          script.onload = () => { script.remove(); resolve(); };
+          script.onerror = () => { script.remove(); reject(Error('Native bundle failed')); };
+          document.head.append(script);
+        }),
+      };
+      window.__a6Runtime = startEmployeeAccountWebEntry(
+        document.getElementById('root'),
+        window.__a6Admission,
+        {
+          transport,
+          bootstrap: async (signal) => {
+            signal.throwIfAborted();
+            return [{ kind: 'global', name: '__a6Applied', value: true }];
+          },
+          cancel: () => window.__a6Sockets.forEach((socket) => socket.close()),
+          close: () => Promise.all(window.__a6Sockets.map((socket) =>
+            socket.readyState === WebSocket.CLOSED ? undefined : new Promise((resolve) => socket.addEventListener('close', resolve, { once: true }))
+          )),
+        },
+      );
+    `,
+      }),
+  );
 }
