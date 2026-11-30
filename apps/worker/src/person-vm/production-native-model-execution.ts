@@ -54,6 +54,7 @@ import {
 import type {
   NativeModelAttemptKind,
   NativeScheduledMessage,
+  openNativeWebOwner,
 } from '../native-web/owner.js';
 import type { AssignedNativeWebCatalog } from '../native-web/composition.js';
 import {
@@ -184,6 +185,7 @@ async function persistExecution(
     prompts: readonly NativePromptOccurrence[];
     moduleConfigRevisionRef?: string;
     recoveredOriginalRequestId?: string;
+    accountDelegated?: true;
   },
   signal: AbortSignal,
   business?: NativeModelBusinessAdmission,
@@ -241,6 +243,7 @@ async function persistExecution(
     turn: native.attemptTurn ?? null,
     contributingRequestIds,
     ...(business?.recovering && { recoveredAccount: true }),
+    ...(provenance.accountDelegated && { accountDelegated: true }),
     ...(native.scheduledMessageIds && {
       scheduledMessageIds: native.scheduledMessageIds,
     }),
@@ -469,6 +472,22 @@ const rejectScheduleEgress = (error: unknown): never => {
   throw error;
 };
 
+export type AccountChildWitness = Readonly<{
+  scope: PromptOwner;
+  execution: ModelCallBinding['execution'];
+  parentRunId: string;
+  inheritedRequestIds: readonly string[];
+  /** Read the exact attempt using the authenticated native child and parent
+   * evidence. This port is owned by the account Host, not the request body. */
+  readAttempt(
+    owner: Awaited<ReturnType<typeof openNativeWebOwner>>,
+    kind: NativeModelAttemptKind,
+    signal: AbortSignal,
+  ): ReturnType<
+    Awaited<ReturnType<typeof openNativeWebOwner>>['readNativeAttemptFor']
+  >;
+}>;
+
 export type NativeModelAccountAttribution = Readonly<{
   interactiveRoot: typeof getDEntryNativeRootPin;
   scheduledRoot: typeof getDEntryScheduledRootPin;
@@ -487,9 +506,15 @@ export type NativeModelAccountAttribution = Readonly<{
     scope: PromptOwner;
     execution: ModelCallBinding['execution'];
   } | null>;
+  child(input: {
+    host: PersonVmBinding;
+    nativeSessionId: string;
+    signal: AbortSignal;
+  }): Promise<AccountChildWitness | null>;
   bind(
     proposed: ModelCallBinding,
     signal: AbortSignal,
+    child?: Pick<AccountChildWitness, 'parentRunId' | 'inheritedRequestIds'>,
   ): Promise<NativeModelBusinessAdmission>;
 }>;
 
@@ -580,6 +605,7 @@ export function createProductionNativeModelExecution(
           delivery?: AbortSignal;
           persisted?: boolean;
           business?: NativeModelBusinessAdmission;
+          accountChild?: AccountChildWitness;
           memoryEvidence?: EvidenceReceipt;
           confirmedMemoryDocument?: string;
           memoryAuthor?: PromptOwner;
@@ -1686,6 +1712,7 @@ export function createProductionNativeModelExecution(
         sessionId: string,
         kind: NativeModelAttemptKind,
         signal: AbortSignal,
+        child?: AccountChildWitness,
       ) {
         if (sessionId !== scope.sessionId) return reject();
         const { binding, identity } = scope;
@@ -1706,6 +1733,7 @@ export function createProductionNativeModelExecution(
           );
           if (
             selected.owner !== profile.owner ||
+            selected.owner.modelAdapterId !== scope.adapterId ||
             selected.bindingRef !== profile.bindingRef ||
             !sameVmBinding(selected.receipt.binding, binding) ||
             selected.endpoint.workspaceId !== identity.workspaceId ||
@@ -1724,14 +1752,23 @@ export function createProductionNativeModelExecution(
               mode: 'unknown',
             }
           : { kind: 'session', sessionId: SessionId(sessionId) };
-        const attempt = await profile.owner.readNativeAttemptFor(
-          scope.context,
-          nativeAddress,
-          active,
-          kind,
-          verify,
-        );
-        if (!attempt || attempt.rootSessionId !== scope.root) return reject();
+        await verify(active);
+        const attempt = child
+          ? await child.readAttempt(profile.owner, kind, active)
+          : await profile.owner.readNativeAttemptFor(
+              scope.context,
+              nativeAddress,
+              active,
+              kind,
+              verify,
+            );
+        if (
+          !attempt ||
+          attempt.kind !== kind ||
+          attempt.rootSessionId !== scope.root ||
+          (child && (!attempt.delegated || attempt.scheduled))
+        )
+          return reject();
         await verify(active);
         return {
           resource: {
@@ -1746,19 +1783,37 @@ export function createProductionNativeModelExecution(
         };
       }
 
-      async function resolveAccountRecovery(
+      async function resolveAccountContinuation(
         wanted: Awaited<ReturnType<typeof readSelection>>,
         binding: PersonVmBinding,
         kind: NativeModelAttemptKind,
         active: AbortSignal,
       ) {
-        const recovery = await account?.recover({
+        const selector = {
           host: binding,
           nativeSessionId: wanted.sessionId,
           signal: active,
-        });
-        if (!recovery) return null;
-        const { scope, execution } = recovery;
+        };
+        const recovery = await account?.recover(selector);
+        const accountChild =
+          !recovery && kind !== 'session-title'
+            ? await account?.child(selector)
+            : undefined;
+        const continuation = recovery ?? accountChild;
+        if (!continuation) return null;
+        const { scope, execution } = continuation;
+        if (
+          accountChild &&
+          (!scope.parentSessionId ||
+            scope.parentSessionId === scope.sessionId ||
+            scope.scheduled ||
+            accountChild.parentRunId === execution.runId ||
+            accountChild.inheritedRequestIds.length > 64 ||
+            new Set(accountChild.inheritedRequestIds).size !==
+              accountChild.inheritedRequestIds.length ||
+            !accountChild.inheritedRequestIds.includes(scope.requestId))
+        )
+          return reject();
         if (
           !sameVmBinding(scope.binding, binding) ||
           scope.sessionId !== wanted.sessionId ||
@@ -1779,6 +1834,7 @@ export function createProductionNativeModelExecution(
               wanted.sessionId,
               kind,
               active,
+              accountChild ?? undefined,
             );
         if (
           resource.rootNativeSessionId !== scope.root ||
@@ -1825,7 +1881,8 @@ export function createProductionNativeModelExecution(
         if (!sameModelRoute(wanted, route)) return reject();
         return {
           scope,
-          fromCheckpoint: true as const,
+          fromCheckpoint: recovery ? (true as const) : undefined,
+          accountChild: accountChild ?? undefined,
           call: {
             ...route,
             context: {
@@ -1941,7 +1998,7 @@ export function createProductionNativeModelExecution(
                 active,
               )
             : await (
-                owned.business?.recovering
+                owned.business?.recovering || owned.accountChild
                   ? readAccountRecoveryAttempt
                   : resolveSession
               )(
@@ -1949,6 +2006,7 @@ export function createProductionNativeModelExecution(
                 call.native.sessionId,
                 call.native.attemptKind ?? 'assistant',
                 active,
+                owned.accountChild,
               );
           if (
             attempt.kind !== call.native.attemptKind ||
@@ -2232,6 +2290,7 @@ export function createProductionNativeModelExecution(
                   inheritedPromptIndexes: readonly number[];
                   recoveredOriginalRequestId?: string;
                   fromCheckpoint?: true;
+                  accountChild?: AccountChildWitness;
                 }
               | undefined;
             const checked = new Set<string>();
@@ -2475,8 +2534,12 @@ export function createProductionNativeModelExecution(
             }
             if (!matched && account)
               matched =
-                (await resolveAccountRecovery(wanted, binding, kind, active)) ??
-                undefined;
+                (await resolveAccountContinuation(
+                  wanted,
+                  binding,
+                  kind,
+                  active,
+                )) ?? undefined;
             if (!matched && kind !== 'session-title')
               matched = await resolveScheduledCall(
                 wanted,
@@ -2498,8 +2561,25 @@ export function createProductionNativeModelExecution(
               delegated,
               inheritedPromptIndexes,
               recoveredOriginalRequestId,
+              accountChild,
             } = matched;
-            const attributed = await account?.bind(proposedCall, active);
+            const attributed = await account?.bind(
+              proposedCall,
+              active,
+              accountChild && {
+                parentRunId: accountChild.parentRunId,
+                inheritedRequestIds: accountChild.inheritedRequestIds,
+              },
+            );
+            if (
+              accountChild &&
+              (!attributed ||
+                attributed.recovering ||
+                attributed.childParentRunId !== accountChild.parentRunId ||
+                JSON.stringify(attributed.call) !==
+                  JSON.stringify(proposedCall))
+            )
+              return reject();
             if (matched.fromCheckpoint && !attributed?.recovering)
               return reject();
             const call = attributed?.call ?? proposedCall;
@@ -2513,9 +2593,10 @@ export function createProductionNativeModelExecution(
               route,
               deadline,
             ]);
-            const readAuthority = matched.fromCheckpoint
-              ? attributed?.assertCurrent
-              : scope.scheduled?.readPin;
+            const readAuthority =
+              matched.fromCheckpoint || accountChild
+                ? attributed?.assertCurrent
+                : scope.scheduled?.readPin;
             const releaseModelRead = readAuthority
               ? host.current.registerModelRead(
                   call.context,
@@ -2535,6 +2616,7 @@ export function createProductionNativeModelExecution(
               redeemed: false,
               route,
               business: attributed,
+              accountChild,
               delegated,
               prompts,
               scheduled,
@@ -2571,9 +2653,12 @@ export function createProductionNativeModelExecution(
                         );
                         if (entry.business)
                           entry.business.assertInherited(
-                            prompts
-                              .filter((_member, index) => inherited.has(index))
-                              .map(({ requestId }) => requestId),
+                            accountChild?.inheritedRequestIds ??
+                              prompts
+                                .filter((_member, index) =>
+                                  inherited.has(index),
+                                )
+                                .map(({ requestId }) => requestId),
                           );
                         else
                           await assertDelegatedOrigins(
@@ -2591,7 +2676,11 @@ export function createProductionNativeModelExecution(
                             ? scope.scheduled.messages.map(
                                 ({ messageId }) => messageId,
                               )
-                            : prompts.map((member) => member.requestId).sort(),
+                            : accountChild
+                              ? [...accountChild.inheritedRequestIds].sort()
+                              : prompts
+                                  .map((member) => member.requestId)
+                                  .sort(),
                           direct.map((member) => member.requestId).sort(),
                           delegated,
                           {
@@ -2604,6 +2693,7 @@ export function createProductionNativeModelExecution(
                               ? memory?.moduleConfigRevisionRef
                               : undefined,
                             recoveredOriginalRequestId,
+                            ...(accountChild && { accountDelegated: true }),
                           },
                           admitted,
                           entry.business,

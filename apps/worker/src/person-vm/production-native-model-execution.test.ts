@@ -459,163 +459,200 @@ async function setup(
   };
 }
 
-it('resolves a durable account checkpoint without an in-memory prompt or a refreshed login', async () => {
-  const revoke = new AbortController();
-  const context = login();
-  const root = issue.root.nativeSessionId;
-  const execution = { runId: randomUUID(), executionId: randomUUID() };
-  const readExecution = vi
-    .fn()
-    .mockResolvedValueOnce([{ id: execution.runId }])
-    .mockResolvedValueOnce([])
-    .mockResolvedValueOnce([{ id: execution.executionId }])
-    .mockResolvedValueOnce([]);
-  const tx = Object.assign(readExecution, {
-    json: (value: unknown) => value,
-    savepoint: (work: (tx: BusinessTransaction) => Promise<unknown>) =>
-      work(readExecution as unknown as BusinessTransaction),
-  }) as unknown as BusinessTransaction;
-  const assertCurrent = vi.fn(async () => {});
-  const assertClaimed = vi.fn(async () => {});
-  const interactiveRoot = vi.fn(async () => {
-    throw Error('legacy login path');
-  });
-  const account: NativeModelAccountAttribution = {
-    interactiveRoot,
-    scheduledRoot: async () => null,
-    scheduledEmployee: async () => null,
-    async recover() {
-      return {
-        execution,
-        scope: {
-          context,
-          identity,
-          binding,
-          revoked: revoke.signal,
-          runId: execution.runId,
-          requestId: 'adopted-request',
-          scopeId: issue.scopeId,
-          adapterId: 'a'.repeat(64),
-          root,
-          sessionId: root,
-          authorityKey: 'persisted-checkpoint',
-          assertCurrent,
-          assertClaimed,
-          assertObserved: assertCurrent,
-          assertObservedNow: () => revoke.signal.throwIfAborted(),
-        },
-      };
-    },
-    async bind(call) {
-      return {
-        call,
-        recovering: true,
-        root: {
-          vmId: binding.vmId,
-          rootNativeSessionId: root,
-          rootOriginDigest: 'account-origin',
-        },
-        assertCurrent,
-        assertInherited: vi.fn(),
-        persist: (signal, work) => work(tx, signal),
-        withDispatch: vi.fn(),
-        withReferences: vi.fn(),
-        withConfirmedMemory: vi.fn(),
-      };
-    },
-  };
-  const f = await setup(undefined, false, false, account);
-  const recipient = 'r'.repeat(43);
-  const accepted = {
-    sessionId: root,
-    scopeId: issue.scopeId,
-    requestId: 'adopted-request',
-    messageId: 'adopted-message',
-    turn: 1,
-  };
-  f.readNativeAttemptFor.mockImplementation(
-    async (_context, _address, active, _kind, verify) => {
-      await verify(active);
-      return {
-        kind: 'assistant',
-        id: 'resumed-native-attempt',
-        turn: 1,
-        sourceTurn: 1,
-        cursor: 4,
-        recipient,
-        rootSessionId: root,
-        delegated: false,
-        prompts: [accepted],
-        inheritedPromptIndexes: [],
-      };
-    },
-  );
-  const body = Buffer.from(
-    JSON.stringify({ ...f.selection, sessionId: root, recipient }),
-  );
-  const request = Object.assign(Readable.from([body]), {
-    headers: {
-      'content-type': 'application/json',
-      'content-length': String(body.length),
-    },
-  });
-  try {
-    mocks.contentPrincipal.mockResolvedValue(null);
-    await expect(
-      f.current.authority.authorize(context, 'read', revoke.signal),
-    ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
-    const selected = await f.resolveReference!(
-      request as unknown as IncomingMessage,
+it.each(['resume', 'resumed child', 'scheduled child'] as const)(
+  'admits %s from the account Host without an in-memory prompt or a refreshed login',
+  async (source) => {
+    const child = source !== 'resume';
+    const revoke = new AbortController();
+    const context = login();
+    const root = issue.root.nativeSessionId;
+    const sessionId = child ? randomUUID() : root;
+    const parentRunId = randomUUID();
+    const execution = { runId: randomUUID(), executionId: randomUUID() };
+    const readExecution = vi
+      .fn()
+      .mockResolvedValueOnce(child ? [] : [{ id: execution.runId }])
+      .mockResolvedValueOnce(child ? [{ id: execution.runId }] : [])
+      .mockResolvedValueOnce([{ id: execution.executionId }])
+      .mockResolvedValueOnce([]);
+    const tx = Object.assign(readExecution, {
+      json: (value: unknown) => value,
+      savepoint: (work: (tx: BusinessTransaction) => Promise<unknown>) =>
+        work(readExecution as unknown as BusinessTransaction),
+    }) as unknown as BusinessTransaction;
+    const assertCurrent = vi.fn(async () => {});
+    const assertClaimed = vi.fn(async () => {});
+    const interactiveRoot = vi.fn(async () => {
+      throw Error('legacy login path');
+    });
+    const scope = {
+      context,
+      identity,
       binding,
-      revoke.signal,
-    );
-    const call = f.bindReference.mock.lastCall?.[0];
-    expect(selected?.context.sessionId).toBe(context.sessionId);
-    expect(selected?.context.requestId).not.toBe(context.requestId);
-    expect(call.execution).toEqual(execution);
-    mocks.run.mockResolvedValue({
-      state: 'running',
-      prompt: {
-        threadId: call.allriceThreadRef,
-        vmId: call.vm.vmId,
+      revoked: revoke.signal,
+      runId: execution.runId,
+      requestId: 'adopted-request',
+      scopeId: issue.scopeId,
+      adapterId: 'a'.repeat(64),
+      root,
+      sessionId,
+      ...(child && { parentSessionId: root }),
+      authorityKey: 'persisted-checkpoint',
+      assertCurrent,
+      assertClaimed,
+      assertObserved: assertCurrent,
+      assertObservedNow: () => revoke.signal.throwIfAborted(),
+    };
+    const readChildAttempt = vi.fn();
+    const inherited = vi.fn();
+    const account: NativeModelAccountAttribution = {
+      interactiveRoot,
+      scheduledRoot: async () => null,
+      scheduledEmployee: async () => null,
+      async recover() {
+        return child ? null : { execution, scope };
       },
-      attempt: {
-        sessionId: call.native.sessionId,
-        attemptId: call.native.attemptId,
-        vmInstanceId: call.vm.instanceId,
-        leaseEpoch: call.vm.leaseEpoch,
-        nativeInstanceId: call.native.instanceId,
-        profile: call.native.profile,
+      async child() {
+        return child
+          ? {
+              scope,
+              execution,
+              parentRunId,
+              inheritedRequestIds: [scope.requestId],
+              readAttempt: readChildAttempt,
+            }
+          : null;
+      },
+      async bind(call, _signal, witness) {
+        if (child)
+          expect(witness).toEqual({
+            parentRunId,
+            inheritedRequestIds: [scope.requestId],
+          });
+        return {
+          call,
+          recovering: !child,
+          ...(child && { childParentRunId: parentRunId }),
+          root: {
+            vmId: binding.vmId,
+            rootNativeSessionId: root,
+            rootOriginDigest: 'account-origin',
+          },
+          assertCurrent,
+          assertInherited: inherited,
+          persist: (signal, work) => work(tx, signal),
+          withDispatch: vi.fn(),
+          withReferences: vi.fn(),
+          withConfirmedMemory: vi.fn(),
+        };
+      },
+    };
+    const f = await setup(undefined, false, false, account);
+    const recipient = 'r'.repeat(43);
+    const accepted = {
+      sessionId: root,
+      scopeId: issue.scopeId,
+      requestId: 'adopted-request',
+      messageId: 'adopted-message',
+      turn: 1,
+    };
+    const attempt = {
+      kind: 'assistant',
+      id: child ? 'first-child-model' : 'resumed-attempt',
+      turn: 1,
+      sourceTurn: 1,
+      cursor: 4,
+      recipient,
+      rootSessionId: root,
+      delegated: child,
+      prompts: source === 'scheduled child' ? [] : [accepted],
+      inheritedPromptIndexes: source === 'resumed child' ? [0] : [],
+    };
+    f.readNativeAttemptFor.mockImplementation(
+      async (_context, _address, active, _kind, verify) => {
+        await verify(active);
+        return attempt;
+      },
+    );
+    readChildAttempt.mockImplementation(async (owner, kind, active) => {
+      expect(owner).toBe(f.profile.owner);
+      expect(kind).toBe('assistant');
+      active.throwIfAborted();
+      return attempt;
+    });
+    const body = Buffer.from(
+      JSON.stringify({ ...f.selection, sessionId, recipient }),
+    );
+    const request = Object.assign(Readable.from([body]), {
+      headers: {
+        'content-type': 'application/json',
+        'content-length': String(body.length),
       },
     });
-    const response = { writeHead: vi.fn(), end: vi.fn() };
-    await selected!.dispatch(
-      response as unknown as ServerResponse,
-      revoke.signal,
-    );
-    expect(response.end).toHaveBeenCalledWith(
-      JSON.stringify({ reference: 'recovered-reference' }),
-    );
-    expect(f.reserveNativeModelCall).toHaveBeenCalledWith(call);
-    await expect(
-      f.current.authority.authorize(call.context, 'start', revoke.signal),
-    ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
-    const denied = new Error('account recovered authority revoked');
-    assertCurrent.mockRejectedValueOnce(denied);
-    await expect(
-      f.current.authority.authorize(call.context, 'read', revoke.signal),
-    ).rejects.toBe(denied);
-    expect(assertClaimed).toHaveBeenCalledWith(
-      expect.any(AbortSignal),
-      accepted,
-    );
-    expect(interactiveRoot).not.toHaveBeenCalled();
-    expect(mocks.pin).not.toHaveBeenCalled();
-  } finally {
-    revoke.abort();
-    await f.close();
-  }
-});
+    try {
+      mocks.contentPrincipal.mockResolvedValue(null);
+      await expect(
+        f.current.authority.authorize(context, 'read', revoke.signal),
+      ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+      const selected = await f.resolveReference!(
+        request as unknown as IncomingMessage,
+        binding,
+        revoke.signal,
+      );
+      const call = f.bindReference.mock.lastCall?.[0];
+      expect(selected?.context.sessionId).toBe(context.sessionId);
+      expect(selected?.context.requestId).not.toBe(context.requestId);
+      expect(call.execution).toEqual(execution);
+      mocks.run.mockResolvedValue({
+        state: 'running',
+        prompt: {
+          threadId: call.allriceThreadRef,
+          vmId: call.vm.vmId,
+          loginSessionId: context.sessionId,
+          employeeRelease: call.employeeRelease,
+        },
+        attempt: {
+          sessionId: call.native.sessionId,
+          attemptId: call.native.attemptId,
+          vmInstanceId: call.vm.instanceId,
+          leaseEpoch: call.vm.leaseEpoch,
+          nativeInstanceId: call.native.instanceId,
+          profile: call.native.profile,
+        },
+      });
+      const response = { writeHead: vi.fn(), end: vi.fn() };
+      await selected!.dispatch(
+        response as unknown as ServerResponse,
+        revoke.signal,
+      );
+      expect(response.end).toHaveBeenCalledWith(
+        JSON.stringify({ reference: 'recovered-reference' }),
+      );
+      expect(f.reserveNativeModelCall).toHaveBeenCalledWith(call);
+      await expect(
+        f.current.authority.authorize(call.context, 'start', revoke.signal),
+      ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+      const denied = new Error('account recovered authority revoked');
+      assertCurrent.mockRejectedValueOnce(denied);
+      await expect(
+        f.current.authority.authorize(call.context, 'read', revoke.signal),
+      ).rejects.toBe(denied);
+      if (source === 'scheduled child')
+        expect(assertClaimed).not.toHaveBeenCalled();
+      else
+        expect(assertClaimed).toHaveBeenCalledWith(
+          expect.any(AbortSignal),
+          accepted,
+        );
+      if (child) expect(inherited).toHaveBeenCalledWith([scope.requestId]);
+      expect(interactiveRoot).not.toHaveBeenCalled();
+      expect(mocks.pin).not.toHaveBeenCalled();
+    } finally {
+      revoke.abort();
+      await f.close();
+    }
+  },
+);
 
 it('in a new Host, selects the persisted B only after a newly adopted steer proves the same native turn', async () => {
   const publication = { root: vi.fn(), call: vi.fn() };

@@ -243,8 +243,8 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
         ${summary + '\nprivate detail'},${summary},'private detail','user','durable','user_confirmed')`;
       return id;
     }
-    async function child() {
-      const parent = a.address.nativeSessionId;
+    async function child(member = a) {
+      const parent = member.address.nativeSessionId;
       const id = randomUUID();
       sessions.set(id, {
         ...sessions.get(parent)!,
@@ -252,7 +252,14 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
         parentNativeSessionId: parent,
         subagent: true,
       });
-      return authority.inherit(context!, host, a.target, parent, id, signal);
+      return authority.inherit(
+        context!,
+        host,
+        member.target,
+        parent,
+        id,
+        signal,
+      );
     }
     return {
       db,
@@ -585,6 +592,30 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
         signal,
       );
 
+      const scheduledChild = await f.child(f.b);
+      const inheritedSchedule = f.request(scheduledChild, {
+        kind: 'child',
+        parentSessionId: f.b.address.nativeSessionId,
+        parentRunId: scheduleCall.execution.runId,
+        inheritedRequestIds: ['adopted-message'],
+      });
+      const childOfSchedule = f.call(f.b, scheduledChild);
+      const childAdmission = await f.business.bindModel(
+        inheritedSchedule,
+        childOfSchedule,
+        signal,
+      );
+      expect(childAdmission.childParentRunId).toBe(
+        scheduleCall.execution.runId,
+      );
+      expect(() =>
+        childAdmission.assertInherited(['adopted-message']),
+      ).not.toThrow();
+      expect(() => childAdmission.assertInherited(['wrong-message'])).toThrow();
+      await expect(f.issue(inheritedSchedule, childOfSchedule)).resolves.toBe(
+        childOfSchedule.execution.runId,
+      );
+      const continuationChild = await f.child();
       const next = { ...f.host, instanceId: randomUUID(), leaseEpoch: 2 };
       await f.db`update person_virtual_machines set instance_id=${next.instanceId},lease_epoch=2 where vm_id=${next.vmId}`;
       await expect(
@@ -645,6 +676,20 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
           signal,
         ),
       );
+      const inheritedRecovery = f.request(
+        continuationChild,
+        {
+          kind: 'child',
+          parentSessionId: f.a.address.nativeSessionId,
+          parentRunId: callA.execution.runId,
+          inheritedRequestIds: [inherited],
+        },
+        next,
+      );
+      const childOfRecovery = f.call(f.a, continuationChild, next);
+      await expect(
+        f.issue(inheritedRecovery, childOfRecovery, resumed),
+      ).resolves.toBe(childOfRecovery.execution.runId);
       await expect(recovered.assertCurrent(signal)).resolves.toBeUndefined();
       await expect(
         resumed.assertModelCall(

@@ -41,6 +41,7 @@ export type BusinessTransaction = Parameters<
 export type NativeModelBusinessAdmission = Readonly<{
   call: ModelCallBinding;
   recovering: boolean;
+  childParentRunId?: string;
   assertInherited(requestIds: readonly string[]): void;
   root: {
     vmId: string;
@@ -373,6 +374,10 @@ export function createProductionDEntryBusiness(input: {
         call,
         root,
         recovering,
+        childParentRunId:
+          request.source.kind === 'child'
+            ? request.source.parentRunId
+            : undefined,
         assertInherited(requestIds) {
           if (
             request.source.kind === 'child' &&

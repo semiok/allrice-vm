@@ -71,6 +71,7 @@ const attempt = z
       .optional(),
     directRequestIds: z.array(z.string().min(1)).optional(),
     recoveredAccount: z.literal(true).optional(),
+    accountDelegated: z.literal(true).optional(),
   })
   .strict();
 
@@ -752,12 +753,15 @@ export async function assertDEntryNativeDeliveryRun(
 
   signal.throwIfAborted();
   const system =
-    prompt.source === 'dsh-native-schedule' || attempt.recoveredAccount;
+    prompt.source === 'dsh-native-schedule' ||
+    attempt.recoveredAccount ||
+    attempt.accountDelegated;
   const authorized = system
     ? candidate.accountAttributed &&
       !!(
         await tx`select 1 from allrice_d_entry_business_run_origins b
       where b.run_id=${runId}
+        and (${!attempt.accountDelegated} or b.origin#>>'{source,kind}'='child')
         and (${prompt.source !== 'dsh-native-schedule'} or (
           b.origin#>>'{source,kind}'='schedule'
           and b.origin#>>'{source,messageId}'=${prompt.nativeRequestId}
