@@ -90,16 +90,15 @@ type TerminalReservation = {
 const terminalKey = ({ agentId, id }: TerminalRef) =>
   JSON.stringify([agentId, id]);
 const eventRoles = pageEventRoles(API_REMOTE_FORWARDED_EVENTS);
+const principalProfile = z.strictObject({
+  workspaceId: UuidSchema,
+  employeeInstanceId: UuidSchema,
+  employeeRevision: z.number().int().positive(),
+  employeeVersionId: UuidSchema,
+});
 const configSchema = z
   .object({
-    profile: z
-      .object({
-        workspaceId: UuidSchema,
-        employeeInstanceId: UuidSchema,
-        employeeRevision: z.number().int().positive(),
-        employeeVersionId: UuidSchema,
-      })
-      .strict(),
+    profile: z.union([principalProfile, z.array(principalProfile).min(1)]),
     binding: z
       .object({
         organizationId: UuidSchema,
@@ -1005,9 +1004,16 @@ class PrincipalService extends TypertRemoteService {
       (issue.access !== 'page' && !issue.identity.threadId) ||
       issue.identity.organizationId !== binding.organizationId ||
       issue.identity.personId !== binding.personId ||
-      Object.keys(profile).some(
-        (key) => Reflect.get(issue.identity, key) !== Reflect.get(profile, key),
-      ) ||
+      !(Array.isArray(profile)
+        ? profile.some(
+            (entry) =>
+              issue.identity.workspaceId === entry.workspaceId &&
+              issue.identity.employeeInstanceId === entry.employeeInstanceId,
+          )
+        : Object.keys(profile).every(
+            (key) =>
+              Reflect.get(issue.identity, key) === Reflect.get(profile, key),
+          )) ||
       this.scopes.has(issue.scopeId)
     )
       throw Error('PRINCIPAL_ISSUE_INVALID');

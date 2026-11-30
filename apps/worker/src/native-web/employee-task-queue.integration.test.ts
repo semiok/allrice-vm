@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
 import {
   authenticateSession,
@@ -21,10 +21,19 @@ import {
   type DEntryTaskExecutionTransition,
 } from '@allrice/database';
 import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
+import { MessageId } from '@deepseek-ai/dsh-llm/brand';
+import {
+  createEveryScheduleRecord,
+  renderRecurringReminderBatchFraming,
+  ScheduleId,
+  type ScheduleCatalogEntry,
+} from '@deepseek-ai/dsh-schedule';
+import { SessionId, SessionSeq } from '@deepseek-ai/dsh-session';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as database from '../../../../packages/database/src/core/client.ts';
 import { createRunAuthorityFixture } from '../../../../packages/database/src/run-authority.fixture.ts';
 import { createRuntimeFixtureDatabase } from '../../../../packages/database/src/runtime.fixture.ts';
+import { createProductionAccountModel } from '../person-vm/production-account-model.js';
 import { createAccountTaskRuntime } from './account-task-runtime.js';
 import { createEmployeeSessionAuthority } from './employee-session-authority.js';
 import {
@@ -1460,4 +1469,277 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       await runtime.close();
     }
   }, 30_000);
+  async function openModelGate() {
+    const gate = createDEntryCutoverGateStore(isolated.db);
+    if (!(await gate.read()).gate) {
+      const plan = {
+        cutoverId: randomUUID(),
+        generation: '41',
+        fence: randomUUID(),
+        plan: 'a'.repeat(64),
+      };
+      await gate.freeze(plan);
+      const receipt = 'b'.repeat(64);
+      await gate.openOnce(plan, receipt, async () => receipt);
+    }
+  }
+
+  it('requires exact A3/A4 native acceptance and applies A5 to the production account model', async () => {
+    const f = await setup();
+    await openModelGate();
+    const queue = createDEntryTaskQueue(isolated.db, f.hostStore);
+    const login = f.context;
+    const task = await queue.enqueuePrompt(
+      login,
+      f.a,
+      { requestId: 'model-source', input: {} },
+      signal,
+    );
+    const held = await queue.reserve(f.initial);
+    if (!held) throw Error('Missing fixture reservation');
+    const armed = await queue.arm(f.initial, held, 'dispatch');
+    if (!armed?.attempt) throw Error('Missing fixture attempt');
+    const accepted = acceptance(armed);
+    await queue.accepted(f.initial, armed, accepted);
+
+    const guest = {
+      modelAdapterId: 'd'.repeat(64),
+      nativeInstanceId: randomUUID(),
+      revoked: signal,
+      readNativeAttemptFor: vi.fn(async () => ({
+        kind: 'assistant' as const,
+        id: randomUUID(),
+        turn: 1,
+        cursor: SessionSeq(accepted.cursor),
+        sourceTurn: 1,
+        rootSessionId: f.a.nativeSessionId,
+        delegated: false,
+        inheritedPromptIndexes: [],
+        observation: null,
+        recipient: 'e'.repeat(43),
+        prompts: [
+          {
+            sessionId: f.a.nativeSessionId,
+            messageId: accepted.messageId,
+            requestId: task.id,
+            scopeId: randomUUID(),
+            turn: 1,
+          },
+        ],
+        promptIds: ['model-source'],
+        scheduled: undefined,
+      })),
+      readScheduleCatalog: vi.fn(async () => []),
+      readScheduleDelivery: vi.fn(async () => undefined),
+      readManagedModelImageFor: vi.fn(async () => {
+        throw Error('No image in the fixture');
+      }),
+    };
+    const authorize = createProductionAccountModel({
+      runJournalOwners: () => [],
+      currentModel: async () => ({
+        key: f.initial,
+        guest,
+        sessions: f.sessionNative,
+        readAcceptedMessage: async () => null,
+      }),
+    });
+    const selector = {
+      sessionId: f.a.nativeSessionId,
+      adapterId: guest.modelAdapterId,
+      recipient: 'e'.repeat(43),
+    };
+    await expect(
+      authorize(f.initial, selector, 'assistant', signal),
+    ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+    const native = await guest.readNativeAttemptFor();
+    guest.readNativeAttemptFor.mockResolvedValue({
+      ...native,
+      prompts: [{ ...native.prompts[0]!, requestId: 'model-source' }],
+    });
+    await expect(
+      authorize(
+        f.initial,
+        { ...selector, recipient: 'f'.repeat(43) },
+        'assistant',
+        signal,
+      ),
+    ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+    const admitted = await authorize(f.initial, selector, 'assistant', signal);
+    expect(admitted.execution.runId).toBe(task.id);
+    expect(admitted.context.sessionId).toBe(login.sessionId);
+    const binding = await admitted.bind(
+      {
+        context: admitted.context,
+        vm: f.initial,
+        execution: admitted.execution,
+        employeeInstanceId: f.a.employeeInstanceId,
+        employeeRelease: admitted.identity.employeeVersionId,
+        allriceThreadRef: f.a.threadId,
+        native: {
+          instanceId: guest.nativeInstanceId,
+          profile: guest.modelAdapterId,
+          sessionId: f.a.nativeSessionId,
+          rootSessionId: f.a.nativeSessionId,
+          parentSessionId: null,
+          callId: randomUUID(),
+        },
+        executionGeneration: '4.0',
+        gatewayRelease: 'fixture',
+        provider: 'deepseek',
+        model: 'fixture',
+      },
+      signal,
+    );
+    await binding.assertCanIssue(signal);
+    await revokeSession(f.login.token);
+    await expect(binding.assertCanIssue(signal)).rejects.toMatchObject({
+      code: 'authorization_denied',
+    });
+  });
+
+  it('accounts for a native schedule at model ingress without enqueueing a second delivery', async () => {
+    const f = await setup();
+    await openModelGate();
+    const queue = createDEntryTaskQueue(isolated.db, f.hostStore);
+    await queue.configureAccount(f.initial.personId, 1);
+    const verify = vi.fn(async () => {});
+    const at = '2026-11-30T17:45:00.000Z';
+    const messageId = MessageId(randomUUID());
+    const occurrence = {
+      ...createEveryScheduleRecord(
+        ScheduleId(randomUUID()),
+        'Reminder',
+        60,
+        Date.parse(at),
+        'Scheduled fixture',
+      ),
+      sessionId: SessionId(f.a.nativeSessionId),
+      status: 'active',
+      lastDelivery: { messageId, scheduledAt: at, deliveredAt: at },
+    } satisfies ScheduleCatalogEntry;
+    const proof = {
+      receiptId: createHash('sha256')
+        .update(
+          renderRecurringReminderBatchFraming([
+            { record: occurrence, occurrenceAt: at },
+          ]),
+        )
+        .digest('hex'),
+      messageId,
+      cursor: 23,
+    };
+    const guest = {
+      modelAdapterId: 'd'.repeat(64),
+      nativeInstanceId: randomUUID(),
+      revoked: signal,
+      readNativeAttemptFor: vi.fn(async () => ({
+        kind: 'assistant' as const,
+        id: randomUUID(),
+        turn: 1,
+        cursor: SessionSeq(24),
+        sourceTurn: 1,
+        rootSessionId: f.a.nativeSessionId,
+        delegated: false,
+        inheritedPromptIndexes: [],
+        observation: null,
+        recipient: 'e'.repeat(43),
+        prompts: [],
+        promptIds: [],
+        scheduled: [
+          { messageId, scheduleIds: [occurrence.id], digest: proof.receiptId },
+        ],
+      })),
+      readScheduleCatalog: vi.fn(async (): Promise<ScheduleCatalogEntry[]> => [
+        occurrence,
+      ]),
+      readScheduleDelivery: vi.fn(async () => undefined),
+      readManagedModelImageFor: vi.fn(async () => {
+        throw Error('No image in the fixture');
+      }),
+    };
+    const readAcceptedMessage = vi
+      .fn(async (): Promise<typeof proof | null> => proof)
+      .mockResolvedValueOnce(null);
+    const authorize = createProductionAccountModel({
+      runJournalOwners: () => [],
+      currentModel: async () => ({
+        key: f.initial,
+        guest,
+        sessions: f.sessionNative,
+        readAcceptedMessage,
+      }),
+    });
+    const issue = () =>
+      authorize(
+        f.initial,
+        {
+          sessionId: f.a.nativeSessionId,
+          adapterId: guest.modelAdapterId,
+          recipient: 'e'.repeat(43),
+        },
+        'assistant',
+        signal,
+      );
+    await expect(issue()).rejects.toMatchObject({
+      code: 'AUTHORIZATION_DENIED',
+    });
+    expect(await queue.reserve(f.initial)).toBeNull();
+    const admitted = await issue();
+    expect(admitted.scheduledOnly).toBe(true);
+    expect((await issue()).execution.runId).toBe(admitted.execution.runId);
+    const task = await queue.readModelAdmission(
+      f.initial,
+      f.a,
+      'schedule',
+      proof.messageId,
+      24,
+    );
+    expect(task).toMatchObject({
+      id: admitted.execution.runId,
+      source: 'schedule',
+      state: 'running',
+      loginSessionId: null,
+      attempt: { messageId: proof.messageId, cursor: 23 },
+    });
+    await expect(
+      queue.readModelAdmission(f.initial, f.a, 'schedule', proof.messageId, 22),
+    ).resolves.toBeNull();
+    await expect(
+      queue.readModelAdmission(f.initial, f.b, 'schedule', proof.messageId, 24),
+    ).resolves.toBeNull();
+    guest.readScheduleCatalog.mockResolvedValue([
+      { ...occurrence, status: 'inactive' },
+    ]);
+    await expect(issue()).rejects.toMatchObject({
+      code: 'AUTHORIZATION_DENIED',
+    });
+    await expect(
+      queue.adoptDeliveredSchedule(
+        f.initial,
+        f.b,
+        { ...proof, messageId: randomUUID() },
+        verify,
+        signal,
+      ),
+    ).rejects.toMatchObject({ code: 'authorization_denied' });
+    expect(await queue.reserve(f.initial)).toBeNull();
+    const terminalId = randomUUID();
+    f.observe.mockResolvedValueOnce({
+      kind: 'succeeded',
+      ...witness(task!),
+      receiptId: terminalId,
+      acceptance: proof,
+    });
+    await f.worker().observeRunning(signal);
+    await expect(
+      queue.readModelAdmission(f.initial, f.a, 'schedule', proof.messageId, 24),
+    ).resolves.toBeNull();
+    expect(await f.state(task!.id)).toBe('succeeded');
+    expect(await queue.readHostActivity(f.initial)).toEqual({
+      queued: 0,
+      active: 0,
+      uncertain: 0,
+    });
+  });
 });

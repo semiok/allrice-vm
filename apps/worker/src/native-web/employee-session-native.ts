@@ -5,7 +5,7 @@ import type { PresetDefinition } from '@deepseek-ai/dsh-agent-preset-registry';
 import type { SessionId } from '@deepseek-ai/dsh-session/types';
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace';
 import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
-import { employeePresetDefinition } from './employee-instructions.js';
+import { employeePresetDefinition } from './employee-preset.js';
 
 /** Account Host only. Bind the real rc.2 services from the same Cordis scope
  * that will dispatch. The account launcher owns this adapter's lifetime. */

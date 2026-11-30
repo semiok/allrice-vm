@@ -86,8 +86,10 @@ export function createAccountTaskRuntime(input: {
           if (
             !(await dispatcher.recoverOne(lifetime)) &&
             !(await dispatcher.dispatchOne(lifetime))
-          )
+          ) {
+            await dispatcher.observeRunning(lifetime);
             await delay(200, undefined, { signal: lifetime, ref: false });
+          }
         } catch (error) {
           // The dispatcher has joined and settled this known denial.
           if (!(

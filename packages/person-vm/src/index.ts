@@ -88,6 +88,7 @@ export {
   checkedPersonVmLaunchProfile,
   INDUSTRY_VM_MEMORY_MIB,
   ACCOUNT_WORK_DISK_NAME,
+  createReadonlyVolumeResolver,
   issuePersonVmWorkDisk,
   type PersonVmLaunchProfile,
   type PersonVmWorkDiskReceipt,
@@ -121,3 +122,8 @@ export {
   type LinuxEmployeeRequest,
   type LinuxEmployeeViewFile,
 } from './linux-employee-isolation.ts';
+
+export {
+  createAccountWorkDiskProvisioner,
+  type AccountWorkDiskTemplate,
+} from './account-work-disk.ts';

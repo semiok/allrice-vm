@@ -1,9 +1,6 @@
 import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
 import type { SessionId } from '@deepseek-ai/dsh-session/types';
-import {
-  createLinuxAccountGuest,
-  linuxAccountEmployeeLayout,
-} from '@allrice/person-vm/linux-account-guest';
+import type * as LinuxAccount from '@allrice/person-vm/linux-account-guest';
 import type { Context } from '@deepseek-ai/cordis';
 import type { PresetDefinition } from '@deepseek-ai/dsh-agent-preset-registry';
 import type { WorkspaceController } from '@deepseek-ai/dsh-api-workspace-controller';
@@ -58,7 +55,8 @@ export function accountGuestHistory(ctx: Context) {
  * The private authority supplies committed A1 facts, never UI workspace IDs. */
 export async function createStageAAccountGuest(
   ctx: Context,
-  input: Parameters<typeof createLinuxAccountGuest>[0] & {
+  input: Parameters<typeof LinuxAccount.createLinuxAccountGuest>[0] & {
+    linux: typeof LinuxAccount;
     plugins: PresetDefinition['plugins'];
     /** Roster selected by the Host and provisioned on the same physical boot. */
     employees: readonly string[];
@@ -69,6 +67,7 @@ export async function createStageAAccountGuest(
     ): Promise<DEntryEmployeeSessionBinding>;
   },
 ) {
+  const { createLinuxAccountGuest, linuxAccountEmployeeLayout } = input.linux;
   const closing = new AbortController();
   const lifetime = AbortSignal.any([input.lifetime, closing.signal]);
   const sessions = createNativeEmployeeSessionPort(ctx, input.plugins);

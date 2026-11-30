@@ -615,7 +615,10 @@ export async function withDEntryScheduleRetirement<T>(
   address: DEntryEmployeeSessionAddress,
   host: PersonVmBinding | DEntryAccountHostKey,
   signal: AbortSignal,
-  retire: (signal: AbortSignal) => Promise<T>,
+  retire: (
+    signal: AbortSignal,
+    beforeDelete: () => Promise<void>,
+  ) => Promise<T>,
   sql = getDatabase(),
 ): Promise<{ kind: 'retired'; value: T } | { kind: 'current' | 'unknown' }> {
   if (
@@ -722,7 +725,11 @@ export async function withDEntryScheduleRetirement<T>(
         return { kind: 'current' } as const;
     }
     active.throwIfAborted();
-    const result = await retire(active);
+    const result = await retire(active, async () => {
+      active.throwIfAborted();
+      await tx`select 1`;
+      active.throwIfAborted();
+    });
     active.throwIfAborted();
     return { kind: 'retired', value: result } as const;
   }

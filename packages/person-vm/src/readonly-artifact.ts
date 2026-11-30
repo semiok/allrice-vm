@@ -71,12 +71,20 @@ export type PersonVmWorkDiskReceipt = Readonly<{
 export type PersonVmWorkDiskOwner = Readonly<{
   disk: Pick<PersonVmDiskPort, 'inspect'> &
     Required<Pick<PersonVmDiskPort, 'inspectMount'>>;
+  provisionFresh?(
+    binding: PersonVmBinding,
+    mount: string,
+    signal: AbortSignal,
+  ): Promise<void>;
   /** Verify the current account/instance/lease. Keep the attached disk and its
    * reserved image path stable until the operation has joined. */
   withCurrent<T>(
     binding: PersonVmBinding,
     signal: AbortSignal,
-    operation: () => Promise<T>,
+    operation: (
+      active: AbortSignal,
+      assertCurrent: () => Promise<void>,
+    ) => Promise<T>,
   ): Promise<T>;
 }>;
 type SealedLaunch = Readonly<
@@ -433,8 +441,9 @@ export async function issuePersonVmWorkDisk(
   signal: AbortSignal,
 ): Promise<PersonVmWorkDiskReceipt> {
   const scope = Object.freeze({ ...binding });
-  return owner.withCurrent(scope, signal, async () => {
-    const disk = await workDiskIdentity(owner, scope, mount, signal);
+  return owner.withCurrent(scope, signal, async (active, assertCurrent) => {
+    const disk = await workDiskIdentity(owner, scope, mount, active);
+    await assertCurrent();
     const receipt = Object.freeze({ binding: scope, disk });
     issuedWorkDisks.set(receipt, { owner, mount });
     return receipt;
@@ -465,18 +474,19 @@ export function withVerifiedPersonVmWorkDisk<T>(
   mount: string,
   disk: WorkDiskIdentity,
   signal: AbortSignal,
-  operation: () => Promise<T>,
+  operation: (active: AbortSignal) => Promise<T>,
 ) {
-  return owner.withCurrent(binding, signal, async () => {
+  return owner.withCurrent(binding, signal, async (active, assertCurrent) => {
     if (
       !isDeepStrictEqual(
-        await workDiskIdentity(owner, binding, mount, signal),
+        await workDiskIdentity(owner, binding, mount, active),
         disk,
       )
     )
       invalid();
-    signal.throwIfAborted();
-    return operation();
+    await assertCurrent();
+    active.throwIfAborted();
+    return operation(active);
   });
 }
 export function checkedReadonlyDshDirectory(

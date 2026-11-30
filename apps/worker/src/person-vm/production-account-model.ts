@@ -1,0 +1,426 @@
+import { randomUUID, timingSafeEqual } from 'node:crypto';
+import { setTimeout as wait } from 'node:timers/promises';
+import {
+  sameDEntryAccountHost,
+  sameDEntryAccountVm,
+  type DEntryAccountHostKey,
+  type RequestContext,
+} from '@allrice/contracts';
+import {
+  assertDEntryAccountHostWriter,
+  createApplicationBuiltinModuleAuthority,
+  createDEntryAccountHostStore,
+  createDEntryTaskQueue,
+  getDatabase,
+  getEmployeeInstance,
+  readDEntryEmployeeSessionOrigin,
+  readDEntryEmployeeSessionRoot,
+  withDEntryBusinessAuthority,
+  type DEntryBusinessRequest,
+} from '@allrice/database';
+import {
+  createDEntryEmployeeSessionGate,
+  type DEntryEmployeeSessionNativePort,
+} from '@allrice/d-entry-principal/policy';
+import type { ManagedHostService } from '@allrice/egress-gateway';
+import {
+  ModelGatewayError,
+  type ModelCallBinding,
+} from '@allrice/model-gateway';
+import type { PersonVmBinding } from '@allrice/person-vm';
+import type { SessionAddress } from '@deepseek-ai/dsh-api-session-controller/types';
+import { SessionId } from '@deepseek-ai/dsh-session';
+import type {
+  NativeModelAttemptKind,
+  NativeWebOwner,
+} from '../native-web/owner.js';
+import {
+  createProductionDEntryBusiness,
+  type BusinessTransaction,
+} from './production-dentry-business.js';
+import {
+  assertOwnerSchedule,
+  scheduledRunId,
+} from './production-scheduled-model.js';
+import type { NativeRunJournalOwners } from './production-native-run-reconciliation.js';
+
+export type AccountNativeModelGuest = Pick<
+  NativeWebOwner,
+  | 'nativeInstanceId'
+  | 'modelAdapterId'
+  | 'readNativeAttemptFor'
+  | 'readScheduleCatalog'
+  | 'readScheduleDelivery'
+  | 'readManagedModelImageFor'
+> & {
+  readonly revoked: AbortSignal;
+};
+
+export type ProductionAccountModelOwner = NativeRunJournalOwners & {
+  /** Authenticate the exact current native Job of the A3 generation. No value
+   * here can be derived from the public browser or model request body. */
+  currentModel(
+    binding: PersonVmBinding,
+    signal: AbortSignal,
+  ): Promise<{
+    key: DEntryAccountHostKey;
+    guest: AccountNativeModelGuest;
+    sessions: DEntryEmployeeSessionNativePort;
+    readAcceptedMessage(
+      nativeSessionId: string,
+      messageId: string,
+      signal: AbortSignal,
+    ): Promise<{ messageId: string; cursor: number } | null>;
+  }>;
+};
+
+type ResolveManagedService = NonNullable<ManagedHostService['resolve']>;
+export type ProductionAccountControlService = Omit<
+  ManagedHostService,
+  'id' | 'resolve' | 'handle'
+> & {
+  readonly id: 'account-control';
+  resolve(...args: Parameters<ResolveManagedService>): Promise<
+    Awaited<ReturnType<ResolveManagedService>> & {
+      assertCurrent(signal: AbortSignal): Promise<void>;
+    }
+  >;
+};
+
+function denied(): never {
+  throw new ModelGatewayError('AUTHORIZATION_DENIED');
+}
+
+const modules = createApplicationBuiltinModuleAuthority('worker');
+
+/** Model ingress uses native attempt/recipient proof and the account's A1/A3/A4
+ * evidence before passing the same immutable source to A5 and the gateway. */
+export function createProductionAccountModel(
+  owner: ProductionAccountModelOwner,
+) {
+  const store = createDEntryAccountHostStore(undefined, undefined, {
+    requireCutover: true,
+  });
+  const queue = createDEntryTaskQueue(undefined, store, {
+    requireCutover: true,
+  });
+
+  return async function authorize(
+    binding: PersonVmBinding,
+    wanted: { sessionId: string; adapterId: string; recipient: string },
+    kind: NativeModelAttemptKind,
+    caller: AbortSignal,
+  ) {
+    const { key, guest, sessions, readAcceptedMessage } =
+      await owner.currentModel(binding, caller);
+    if (
+      !sameDEntryAccountVm(key, binding) ||
+      guest.modelAdapterId !== wanted.adapterId
+    )
+      return denied();
+    const active = AbortSignal.any([caller, guest.revoked]);
+    active.throwIfAborted();
+    const a1 = await readDEntryEmployeeSessionOrigin({
+      organizationId: key.organizationId,
+      personId: key.personId,
+      vmId: key.vmId,
+      nativeSessionId: wanted.sessionId,
+    });
+    if (!a1) return denied();
+    const session = a1.binding;
+    const parent = session.parentNativeSessionId;
+    const root = parent
+      ? await getDatabase().begin((tx) =>
+          readDEntryEmployeeSessionRoot(tx, session),
+        )
+      : a1;
+    if (!root || (parent && kind === 'session-title')) return denied();
+    const address: SessionAddress = parent
+      ? {
+          kind: 'subagent',
+          parentSessionId: SessionId(parent),
+          childSessionId: SessionId(session.nativeSessionId),
+          mode: 'unknown',
+        }
+      : { kind: 'session', sessionId: SessionId(session.nativeSessionId) };
+    const requestId = randomUUID();
+    // Service-only lookup correlation, not a login. Only a genuine A4 human
+    // admission can supply a login session, and A5 rechecks it.
+    const selector: RequestContext = {
+      requestId,
+      sessionId: requestId,
+      actor: { type: 'user', id: session.personId },
+      organizationId: session.organizationId,
+      workspaceId: session.workspaceId,
+      memberships: [],
+      authenticatedAt: new Date().toISOString(),
+    };
+
+    async function assertHostCurrent(
+      signal: AbortSignal,
+      tx?: BusinessTransaction,
+    ) {
+      guest.revoked.throwIfAborted();
+      const now = await owner.currentModel(binding, signal);
+      if (!sameDEntryAccountHost(now.key, key) || now.guest !== guest)
+        return denied();
+      if (tx) await assertDEntryAccountHostWriter(tx, key, true);
+      signal.throwIfAborted();
+    }
+
+    function readAttempt(context: RequestContext, signal: AbortSignal) {
+      return guest.readNativeAttemptFor(
+        context,
+        address,
+        signal,
+        kind,
+        assertHostCurrent,
+      );
+    }
+    const attempt = await readAttempt(selector, active);
+    if (
+      !attempt ||
+      attempt.kind !== kind ||
+      attempt.rootSessionId !== root.binding.nativeSessionId ||
+      attempt.sourceTurn === null ||
+      attempt.delegated !== Boolean(parent) ||
+      !attempt.recipient ||
+      Buffer.byteLength(attempt.recipient) !==
+        Buffer.byteLength(wanted.recipient) ||
+      !timingSafeEqual(
+        Buffer.from(attempt.recipient),
+        Buffer.from(wanted.recipient),
+      )
+    )
+      return denied();
+
+    const messages = attempt.scheduled;
+    // A root holds only one A4 slot. Admit only the exact A4-backed human
+    // message or one native scheduled occurrence, never an unrelated turn.
+    if (
+      (messages && (parent || kind === 'session-title')) ||
+      attempt.prompts.length > 1 ||
+      (!messages && attempt.prompts.length !== 1) ||
+      (parent
+        ? attempt.inheritedPromptIndexes[0] !== 0
+        : attempt.inheritedPromptIndexes.length !== 0)
+    )
+      return denied();
+    const prompted = attempt.prompts[0];
+    const scheduled = messages?.[0];
+    const messageId = prompted?.messageId ?? scheduled?.messageId;
+    if (
+      !messageId ||
+      (prompted &&
+        (prompted.sessionId !== root.binding.nativeSessionId ||
+          prompted.parentSessionId !== undefined))
+    )
+      return denied();
+    const scheduledOnly = !prompted && scheduled;
+    const sourceKind = scheduledOnly ? 'schedule' : 'prompt';
+    let source: DEntryBusinessRequest['source'] | undefined = scheduledOnly
+      ? {
+          kind: 'schedule',
+          scheduleId: scheduledOnly.scheduleIds[0]!,
+          messageId,
+        }
+      : undefined;
+    const readAdmission = (tx?: BusinessTransaction) =>
+      queue.readModelAdmission(
+        key,
+        root.binding,
+        sourceKind,
+        messageId,
+        attempt.cursor,
+        tx,
+      );
+
+    if (messages) {
+      await createDEntryEmployeeSessionGate(sessions).assertPreset(
+        session,
+        active,
+      );
+      await assertOwnerSchedule(
+        guest,
+        assertHostCurrent,
+        session.nativeSessionId,
+        messages,
+        active,
+        true,
+      );
+    }
+    if (scheduledOnly && source) {
+      const acceptance = await readAcceptedMessage(
+        session.nativeSessionId,
+        messageId,
+        active,
+      );
+      if (
+        !acceptance ||
+        acceptance.messageId !== messageId ||
+        acceptance.cursor > attempt.cursor
+      )
+        return denied();
+      await queue.adoptDeliveredSchedule(
+        key,
+        session,
+        {
+          receiptId: scheduledOnly.digest,
+          messageId: acceptance.messageId,
+          cursor: acceptance.cursor,
+        },
+        (tx) =>
+          withDEntryBusinessAuthority(
+            { address: session, host: binding, source: source! },
+            active,
+            async (_scope, _tx, signal) => signal.throwIfAborted(),
+            (use) => use(tx),
+          ),
+        active,
+      );
+    }
+    // The native turn can reach Llm before the A4 dispatch callback persists
+    // its genuine acceptance. Wait only for that original receipt.
+    const receiving = AbortSignal.any([active, AbortSignal.timeout(5_000)]);
+    let task = await readAdmission();
+    while (!task && !scheduledOnly) {
+      await wait(30, undefined, { signal: receiving, ref: false });
+      await assertHostCurrent(receiving);
+      task = await readAdmission();
+    }
+    if (
+      !task ||
+      (prompted &&
+        (task.requestId !== prompted.requestId || !task.loginSessionId))
+    )
+      return denied();
+
+    const context = task.loginSessionId
+      ? { ...selector, sessionId: task.loginSessionId }
+      : selector;
+    source ??= { kind: 'human', context };
+    let runId = task.id;
+    if (parent && prompted) {
+      // The authenticated child carries the exact inherited native input.
+      // Only a persisted A5 parent Run that used that source may authorize it.
+      const parents = await getDatabase()<
+        { run_id: string }[]
+      >`select distinct e.run_id
+        from allrice_run_events e join allrice_d_entry_business_run_origins origin on origin.run_id=e.run_id
+        where e.organization_id=${key.organizationId} and e.workspace_id=${session.workspaceId}
+          and e.event_type='step.started' and e.payload->>'sessionId'=${parent}
+          and e.payload->>'kind'='assistant' and e.payload->>'vmInstanceId'=${key.instanceId}
+          and e.payload->>'nativeInstanceId'=${guest.nativeInstanceId}
+          and e.payload->>'leaseEpoch'=${String(key.leaseEpoch)}
+          and e.payload->'contributingRequestIds' ? ${prompted.requestId}
+          and origin.origin->'employee'->'session'->>'threadId'=${session.threadId}
+          and origin.origin->'employee'->'session'->>'personId'=${key.personId} limit 2`;
+      if (parents.length !== 1) return denied();
+      source = {
+        kind: 'child',
+        parentSessionId: parent,
+        parentRunId: parents[0]!.run_id,
+        inheritedRequestIds: [prompted.requestId],
+      };
+      runId = scheduledRunId([
+        task.id,
+        session.nativeSessionId,
+        attempt.sourceTurn,
+      ]);
+    } else if (task.attempt?.operation === 'resume') {
+      const [previous] =
+        await getDatabase()`select run_id from allrice_d_entry_business_run_origins where run_id=${task.id}`;
+      if (previous) source = { kind: 'resume', runId: task.id };
+    }
+    const request = { address: session, host: binding, source };
+    const employee = await getEmployeeInstance(
+      {
+        actor: selector.actor,
+        organizationId: selector.organizationId,
+        workspaceId: selector.workspaceId,
+        ...(source.kind === 'human' && { sessionId: context.sessionId }),
+      },
+      session.employeeInstanceId,
+    );
+    const identity = {
+      organizationId: session.organizationId,
+      workspaceId: session.workspaceId,
+      personId: session.personId,
+      employeeInstanceId: session.employeeInstanceId,
+      employeeVersionId: employee.source.employeeVersionId,
+      employeeRevision: employee.revision,
+      threadId: session.threadId,
+    };
+    const exactTaskId = task.id;
+    const assertAdmission = async (
+      signal: AbortSignal,
+      tx?: BusinessTransaction,
+    ) => {
+      await assertHostCurrent(signal, tx);
+      const current = await readAdmission(tx);
+      if (current?.id !== exactTaskId || current.claimId !== task.claimId)
+        return denied();
+      signal.throwIfAborted();
+    };
+    const business = createProductionDEntryBusiness({
+      host: binding,
+      lifetime: guest.revoked,
+      session: sessions,
+      assertHostCurrent: assertAdmission,
+      withHostWriter: (write) => store.withWriter(key, ({ tx }) => write(tx)),
+      proof: {
+        async assertSource(actual, selected, signal) {
+          if (
+            actual !== request.source ||
+            selected.nativeSessionId !== session.nativeSessionId
+          )
+            return denied();
+          await assertAdmission(signal);
+          if (messages)
+            await assertOwnerSchedule(
+              guest,
+              assertHostCurrent,
+              session.nativeSessionId,
+              messages,
+              signal,
+            );
+        },
+        async assertBuiltinModule(module, _scope, _tx, signal) {
+          await modules.require(
+            {
+              moduleId: module === 'memory' ? 'employee-memory' : module,
+              context,
+              identity,
+            },
+            signal,
+          );
+        },
+        async assertScheduleAdmission() {
+          return denied();
+        },
+      },
+    });
+    active.throwIfAborted();
+    return {
+      identity,
+      context,
+      session,
+      rootNativeSessionId: root.binding.nativeSessionId,
+      requestId: prompted?.requestId ?? scheduled!.messageId,
+      guest,
+      attempt,
+      messages,
+      scheduledOnly: Boolean(scheduledOnly),
+      address,
+      assertHostCurrent,
+      assertAdmission,
+      readAttempt,
+      execution: {
+        runId,
+        executionId: scheduledRunId([runId, kind, attempt.id]),
+      },
+      bind: (call: ModelCallBinding, signal: AbortSignal) =>
+        business.bindModel(request, call, signal),
+    };
+  };
+}

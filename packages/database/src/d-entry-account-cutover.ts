@@ -1,8 +1,11 @@
 import type { Sql, TransactionSql } from 'postgres';
 import { z } from 'zod';
-import { UuidSchema } from '@allrice/contracts';
+import { UuidSchema, type DEntryAccountVm } from '@allrice/contracts';
 import { getDatabase } from './core/client.ts';
-import { withDedicatedCallerTransaction } from './business-runtime/caller-transaction.ts';
+import {
+  joinCallerSave,
+  withDedicatedCallerTransaction,
+} from './business-runtime/caller-transaction.ts';
 import { DataAccessError } from './data.ts';
 
 const key = 'd_entry_account_cutover';
@@ -90,6 +93,64 @@ export function runDEntryCutoverWrite<T>(
     },
     signal,
   );
+}
+
+/** Preserve custody of the exact attached account disk while its verified
+ * block device is prepared or passed to the native provider. */
+export function withDEntryAccountWorkDisk<T>(
+  db: Sql,
+  binding: DEntryAccountVm,
+  provision: boolean,
+  signal: AbortSignal,
+  operation: (
+    active: AbortSignal,
+    assertCurrent: () => Promise<void>,
+  ) => Promise<T>,
+) {
+  const transactionEnded = new AbortController();
+  const active = AbortSignal.any([signal, transactionEnded.signal]);
+  let joined: Promise<T> | undefined;
+  async function withLocks(tx: TransactionSql) {
+    active.throwIfAborted();
+    await tx`set local lock_timeout='500ms'`;
+    await tx`set local statement_timeout='1500ms'`;
+    await assertDEntryCutoverAdmission(tx, 'account');
+    if (provision) {
+      const [lock] = await tx<{ locked: boolean }[]>`
+        select pg_try_advisory_xact_lock(hashtextextended(
+          ${'d-entry-account-work-disk:' + binding.vmId},0)) as locked`;
+      if (!lock?.locked) return deny();
+    }
+    const [row] = await tx`select vm_id from person_virtual_machines
+      where person_id=${binding.personId}
+        and organization_id=${binding.organizationId} and vm_id=${binding.vmId}
+        and instance_id=${binding.instanceId} and lease_epoch=${binding.leaseEpoch}
+        and disk_retained and ((lease_owner is not null and
+          lease_expires_at>clock_timestamp() and phase in ('starting','running','stopped','cold','failed'))
+          or (phase='running' and lease_owner is null and native_created))
+        and (${!provision} or (
+          phase='starting' and lease_owner is not null and not native_created))
+      for share`;
+    if (!row) return deny();
+    async function assertCurrent() {
+      active.throwIfAborted();
+      await tx`select 1`;
+      active.throwIfAborted();
+    }
+    await assertCurrent();
+    const result = await operation(active, assertCurrent);
+    await assertCurrent();
+    return result;
+  }
+  active.throwIfAborted();
+  const transaction = db
+    .begin(async (tx) => ({ value: await (joined = withLocks(tx)) }))
+    .then(({ value }) => value)
+    .catch((error: unknown) => {
+      transactionEnded.abort(error);
+      throw error;
+    });
+  return joinCallerSave(transaction, () => joined);
 }
 
 /** Private release-control port used by the A8 cutover coordinator. It has

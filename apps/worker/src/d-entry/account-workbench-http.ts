@@ -419,11 +419,17 @@ export function createDEntryAccountWorkbenchHandlers(
         // Complete the admitted response before writing bytes. Neither a
         // redirect nor upstream auth material crosses the browser boundary.
         if (reply.status >= 300 && reply.status < 400) throw unavailable();
+        const contentType = reply.headers.get('content-type') ?? '';
+        if (
+          contentType !== 'application/json' &&
+          !contentType.startsWith('multipart/form-data; boundary=')
+        )
+          throw unavailable();
         const bytes = Buffer.from(await reply.arrayBuffer());
         await current(active);
         response
           .writeHead(reply.status, {
-            'content-type': 'application/json',
+            'content-type': contentType,
             'cache-control': 'private, no-store',
           })
           .end(bytes);

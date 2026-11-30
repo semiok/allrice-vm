@@ -279,7 +279,7 @@ export class PersonVmService
       ) => void;
       /** A retained epoch may acquire a mount without owning its native job. */
       observeOwnedMount?: (binding: PersonVmBinding) => void;
-      observeOwnedStop?: (binding: PersonVmBinding) => void;
+      observeOwnedStop?: (binding: PersonVmBinding) => void | Promise<void>;
       ownsEgressReceipt?: (receipt: PersonVmEgressReceipt) => boolean;
       /** Prove that no previous host can still accept traffic on this epoch.
        * The proof is held through the joined native stop and durable write. */
@@ -2566,7 +2566,7 @@ export class PersonVmService
       const binding = bindingOf(row);
       this.admissionHost?.forgetStoppedEntryRecovery(binding);
       if (!idle && !completion?.nativeAlreadyJoined)
-        this.options.observeOwnedStop?.(binding);
+        await this.options.observeOwnedStop?.(binding);
     }
     return stopped;
   }
@@ -3148,7 +3148,7 @@ export class PersonVmService
             }
           : undefined,
       );
-      if (state === 'running') this.options.observeOwnedStop?.(binding);
+      if (state === 'running') await this.options.observeOwnedStop?.(binding);
       return stopped;
     };
     if (previousWorker) {
@@ -3242,7 +3242,7 @@ export class PersonVmService
           return stop(fenced);
         }),
     });
-    this.options.observeOwnedStop?.(binding);
+    await this.options.observeOwnedStop?.(binding);
     return stopped;
   }
   private previousGatewayReceipt(row: VmRecord, binding: PersonVmBinding) {
@@ -3314,7 +3314,7 @@ export class PersonVmService
       );
       if (released) {
         this.admissionHost?.forgetStoppedEntryRecovery(binding);
-        this.options.observeOwnedStop?.(binding);
+        await this.options.observeOwnedStop?.(binding);
         return;
       }
     }
@@ -4030,7 +4030,7 @@ export class PersonVmService
       (persisted.phase === 'stopped' || persisted.phase === 'cold') &&
       !persisted.egressReceipt
     ) {
-      this.options.observeOwnedStop?.(binding);
+      await this.options.observeOwnedStop?.(binding);
       return true;
     }
     const options = { now: this.now, ttlMs: this.options.leaseTtlMs, signal };
@@ -4057,14 +4057,14 @@ export class PersonVmService
           signal,
         )
       ) {
-        this.options.observeOwnedStop?.(binding);
+        await this.options.observeOwnedStop?.(binding);
         return true;
       }
     }
     const completed = persisted.leaseOwner
       ? await store.recover(binding.personId, options, recover)
       : await store.withLease(binding.personId, options, recover);
-    if (completed) this.options.observeOwnedStop?.(binding);
+    if (completed) await this.options.observeOwnedStop?.(binding);
     return completed;
   }
 
@@ -4153,7 +4153,7 @@ export class PersonVmService
         );
       },
     );
-    if (idleStopped) this.options.observeOwnedStop?.(idleStopped);
+    if (idleStopped) await this.options.observeOwnedStop?.(idleStopped);
     return recovered;
   }
   async acquireHold(

@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   DEntryAccountWorkbenchRootSchema,
   sameDEntryAccountHost,
@@ -23,6 +24,7 @@ import {
   type PersonVmEditorSelection,
   type PersonVmGuestCommand,
   type PersonVmLaunchProfile,
+  type PersonVmManagedJob,
   type PersonVmRuntimePort,
   type PersonVmStartingScope,
   type PersonVmStore,
@@ -39,9 +41,19 @@ import {
 import { createEmployeeSessionAuthority } from './employee-session-authority.js';
 import type { accountGuestHistory } from './account-guest-runtime.js';
 
-type GuestControl = Readonly<{
+export type StageAAccountGuestControl = Readonly<{
   host: DEntryAccountHostKey;
   jobId: string;
+  revoked?: AbortSignal;
+  scheduleRetirement?: Readonly<{
+    active(
+      signal: AbortSignal,
+    ): Promise<readonly Readonly<{ id: string; sessionId: string }>[]>;
+    delete(
+      address: Readonly<{ id: string; sessionId: string }>,
+      signal: AbortSignal,
+    ): Promise<void>;
+  }>;
   sessions: DEntryEmployeeSessionNativePort;
   history?: ReturnType<typeof accountGuestHistory>;
   employeeWorkspace(
@@ -72,12 +84,27 @@ export interface StageAAccountControlPort {
   command(
     host: DEntryAccountHostKey,
     signal: AbortSignal,
+    guest?: Readonly<{
+      scope: PersonVmStartingScope;
+      attachedMount: string;
+      seal: Awaited<ReturnType<Native['attestAccountGuest']>>;
+    }>,
   ): Promise<PersonVmGuestCommand>;
+  adopt?(
+    host: DEntryAccountHostKey,
+    job: PersonVmManagedJob,
+    signal: AbortSignal,
+  ): void;
   get(
     host: DEntryAccountHostKey,
     jobId: string,
     signal: AbortSignal,
-  ): Promise<GuestControl | null>;
+  ): Promise<StageAAccountGuestControl | null>;
+  retireAfterJobJoin?(
+    host: DEntryAccountHostKey,
+    jobId: string,
+    signal: AbortSignal,
+  ): Promise<void>;
   retireAfterPhysicalStop(
     binding: PersonVmBinding,
     signal: AbortSignal,
@@ -99,7 +126,13 @@ export function createStageAAccountRuntime(input: {
   control: StageAAccountControlPort;
   lifetime: AbortSignal;
   accountStore?: ReturnType<typeof createDEntryAccountHostStore>;
+  requireCutover?: boolean;
   onSupervisorError?: (error: unknown) => void;
+  /** Runs once the exact Guest is authenticated and its A3 writer is published. */
+  onReady?(
+    control: StageAAccountGuestControl,
+    signal: AbortSignal,
+  ): Promise<void>;
   /** Final A8 supplies the exact cutover/stop custody receipt. */
   observeIdleStop?: (
     record: Parameters<DEntryAccountHostProcessPort['observe']>[0],
@@ -116,7 +149,7 @@ export function createStageAAccountRuntime(input: {
   recover?: DEntryAccountHostProcessPort['recover'];
   withIdleFence?: DEntryAccountHostProcessPort['withIdleFence'];
 }) {
-  const requireCutover = !input.accountStore;
+  const requireCutover = input.requireCutover ?? !input.accountStore;
   const store =
     input.accountStore ??
     createDEntryAccountHostStore(undefined, undefined, { requireCutover });
@@ -204,7 +237,11 @@ export function createStageAAccountRuntime(input: {
           stage: 'host-start',
         });
         const plan = await input.memoryGuestPlan(host, signal);
-        const command = await input.control.command(host, signal);
+        const command = await input.control.command(host, signal, {
+          scope: { ...scope, assertCurrent: checkLaunch },
+          attachedMount: mount,
+          seal,
+        });
         if (
           command.executable !== 'node' ||
           command.args[0] !==
@@ -241,6 +278,7 @@ export function createStageAAccountRuntime(input: {
       );
       if (!sameDEntryAccountVm(host, job.binding) || job.jobId !== acknowledged)
         return unavailable();
+      input.control.adopt?.(host, job, signal);
       return (await exactControl(host, job.jobId, signal))
         ? { kind: 'ready', host, jobId: job.jobId }
         : { kind: 'waiting' };
@@ -249,8 +287,10 @@ export function createStageAAccountRuntime(input: {
     async observe(record, signal) {
       const { key, jobId } = record;
       const stopped = await input.readPhysicalStop?.(key, signal);
-      if (stopped && sameDEntryAccountHost(stopped.host, key))
+      if (stopped && sameDEntryAccountHost(stopped.host, key)) {
+        await input.control.retireAfterPhysicalStop(key, signal);
         return { kind: 'stopped', proof: stopped };
+      }
       if (!jobId) return { kind: 'waiting' };
       if (record.phase === 'stopping')
         return (
@@ -263,11 +303,13 @@ export function createStageAAccountRuntime(input: {
         jobId,
         mount,
       );
-      if (result.joined)
+      if (result.joined) {
+        await input.control.retireAfterJobJoin?.(key, jobId, signal);
         return {
           kind: 'stopped',
           proof: { kind: 'job-joined', host: key, jobId, receiptId: jobId },
         };
+      }
       if (result.job.state !== 'running') return { kind: 'waiting' };
       return (await exactControl(key, jobId, signal))
         ? { kind: 'ready', host: key, jobId }
@@ -282,6 +324,13 @@ export function createStageAAccountRuntime(input: {
     store,
     process,
     lifetime,
+    ...(input.onReady && {
+      async onReady(host, jobId, signal) {
+        const port = await exactControl(host, jobId, signal);
+        if (!port) return unavailable();
+        await input.onReady!(port, signal);
+      },
+    }),
   });
 
   const watches = new Map<string, Promise<void>>();
@@ -379,12 +428,23 @@ export function createStageAAccountRuntime(input: {
     async afterAccountPhysicalStart(binding, check, signal) {
       await check(signal);
       lifetime.throwIfAborted();
-      const operation = supervisor.acquire(binding, signal);
+      const active = AbortSignal.any([
+        signal,
+        lifetime,
+        AbortSignal.timeout(60_000),
+      ]);
+      const operation = (async () => {
+        for (;;) {
+          const result = await supervisor.acquire(binding, active);
+          active.throwIfAborted();
+          if (result.kind === 'ready') return;
+          if (result.kind !== 'waiting') return unavailable();
+          await delay(200, undefined, { signal: active, ref: false });
+        }
+      })();
       starting.add(operation);
       try {
-        const result = await operation;
-        signal.throwIfAborted();
-        if (result.kind !== 'ready') return unavailable();
+        await operation;
       } finally {
         starting.delete(operation);
         // A disconnected first page must not detach the account supervisor

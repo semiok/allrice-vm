@@ -51,13 +51,14 @@ export function createDEntryBusinessScheduleRetirement(input: {
           },
           host,
           signal,
-          async (active) => {
+          async (active, beforeDelete) => {
             const live = exact(await native.active(active)).filter(
               (task) => task.sessionId === nativeSessionId,
             );
             let failure: unknown;
             for (const task of live) {
               await assertHostCurrent(active);
+              await beforeDelete();
               try {
                 await native.delete(task, active);
               } catch (error) {
@@ -286,10 +287,8 @@ export function createAccountScheduleRetirementOwner(input: {
     },
     async close() {
       closing.abort();
-      const results = await Promise.allSettled([
-        ...[...owners.values()].map(retire),
-        ...drains,
-      ]);
+      for (const entry of [...owners.values()]) retire(entry);
+      const results = await Promise.allSettled(drains);
       const errors = results.flatMap((r) =>
         r.status === 'rejected' ? [r.reason] : [],
       );

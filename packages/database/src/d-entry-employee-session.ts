@@ -17,6 +17,7 @@ import { DataAccessError } from './data.ts';
 import { readContentPrincipal } from './content-maintenance.ts';
 import { readPersonVmWakeRoster } from './capabilities/person-vm-scheduled-wake.ts';
 import { getEmployeeInstance } from './employees/employee-instances.ts';
+import { joinCallerSave } from './business-runtime/caller-transaction.ts';
 
 function deny(): never {
   throw new DataAccessError('authorization_denied');
@@ -110,8 +111,14 @@ export async function withDEntryEmployeeSessionAuthority<T>(
     return deny();
 
   signal.throwIfAborted();
-  const result = await sql.begin(async (tx) => {
-    const active = AbortSignal.any([signal, AbortSignal.timeout(3_000)]);
+  const connectionEnded = new AbortController();
+  const active = AbortSignal.any([
+    signal,
+    connectionEnded.signal,
+    AbortSignal.timeout(3_000),
+  ]);
+  async function admit(tx: TransactionSql) {
+    active.throwIfAborted();
     await tx`set local lock_timeout = '500ms'`;
     await tx`set local statement_timeout = '1500ms'`;
     const scope = { ...context, workspaceId: target.workspaceId };
@@ -148,9 +155,17 @@ export async function withDEntryEmployeeSessionAuthority<T>(
     if (!thread) return deny();
     if (!vm) throw new DEntryEmployeeVmUnavailableError();
     active.throwIfAborted();
-    return { value: await operation(tx, current, active) };
-  });
-  return result.value;
+    return operation(tx, current, active);
+  }
+  let joined: Promise<T> | undefined;
+  const result = sql
+    .begin(async (tx) => ({ value: await (joined = admit(tx)) }))
+    .then(({ value }) => value)
+    .catch((error: unknown) => {
+      connectionEnded.abort(error);
+      throw error;
+    });
+  return joinCallerSave(result, () => joined);
 }
 
 /** A page retry learns the committed root from the business thread. */

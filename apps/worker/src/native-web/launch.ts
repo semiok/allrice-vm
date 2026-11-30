@@ -3,10 +3,13 @@ import type { ModelRouteKey, ScopedModelRule } from '@allrice/model-gateway';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
+import { composeEntries } from '@deepseek-ai/dsh-app-boot';
 import type { LlmResolvedModelInfo } from '@deepseek-ai/dsh-llm';
 import {
   DEntrySelectionInputSchema,
+  type DEntryEmployeePresetSnapshot,
   type DEntryIdentity,
+  type DEntryAccountHostKey,
 } from '@allrice/contracts';
 import { readDEntryPrincipalHostArtifact } from '../d-entry/principal-artifact.js';
 import type { readReleasedGuestProfile } from '../d-entry/released-profile.js';
@@ -25,6 +28,7 @@ import {
 import type { createPersonVmDshCommandMemoryPatch } from '@allrice/vm-memory/guest-plan';
 import {
   nativeEmployeeSkillPatches,
+  nativeWebBundlePatches,
   nativeSearchToolPatches,
 } from './search-tools.js';
 import { nativeEmployeePersonaPatches } from './employee-instructions.js';
@@ -44,14 +48,23 @@ export type NativeWebConfiguration = Readonly<{
   terminalEnabled?: boolean;
   employeeInstructions?: string;
   nativeMemoryEnabled?: boolean;
-  principalProfile: Pick<
-    DEntryIdentity,
-    | 'workspaceId'
-    | 'employeeInstanceId'
-    | 'employeeRevision'
-    | 'employeeVersionId'
-  >;
+  principalProfile: NativePrincipalProfile;
+  account?: Readonly<{
+    host: DEntryAccountHostKey;
+    profiles: readonly NativePrincipalProfile[];
+    presets: readonly DEntryEmployeePresetSnapshot[];
+    seal: { runtimeDigest: string; bwrapSha256: string };
+    secret: string;
+  }>;
 }>;
+
+type NativePrincipalProfile = Pick<
+  DEntryIdentity,
+  | 'workspaceId'
+  | 'employeeInstanceId'
+  | 'employeeRevision'
+  | 'employeeVersionId'
+>;
 export type NativeWebLaunch = Readonly<{
   binding: PersonVmBinding;
   auth: PersonVmNativeWebAuthRequest;
@@ -266,6 +279,35 @@ export async function prepareNativeWebLaunch(
       },
     },
   ];
+  let accountEntry;
+  if (config.account) {
+    if (!modelAdapter) throw new PersonVmError('PROVIDER_FAILED');
+    const standard = composeEntries([
+      ...nativeWebBundlePatches(),
+      modelPatches,
+      skillPatches,
+      permissionPatches,
+    ]).find(
+      ({ id, name }) =>
+        id === 'preset-standard' && name === '@deepseek-ai/dsh-agent-preset',
+    );
+    if (!standard?.config?.plugins) throw new PersonVmError('PROVIDER_FAILED');
+    const { host, profiles, presets, seal, secret } = config.account;
+    accountEntry = {
+      id: 'allrice-account-guest-control',
+      name: 'file:///run/allrice-stage-a/account-guest-control.js',
+      config: {
+        host,
+        seal,
+        secret,
+        employees: profiles.map(({ employeeInstanceId }) => employeeInstanceId),
+        presets,
+        plugins: standard.config.plugins,
+        reverseOrigin: modelAdapter.origin,
+        egressCapability: modelAdapter.capability,
+      },
+    };
+  }
   return Object.freeze({
     binding: Object.freeze({ ...binding }),
     auth,
@@ -306,7 +348,13 @@ import { pathToFileURL } from 'node:url';
 import { registerManagedGatewayAdapter } from './model-gateway/dsh-provider.js';
 import { selectScopedModel } from './model-gateway/scoped-routes.js';
 import { apply as applyManagedSearch, observeManagedSearchCalls } from './allrice-managed-web-search.mjs';
-export { inject, name } from './owner.mjs';
+${
+  config.account
+    ? `import { inject as nativeInject, name } from './owner.mjs';
+export { name };
+export const inject = [...nativeInject, 'allriceAccountGuestReady'];`
+    : `export { inject, name } from './owner.mjs';`
+}
 export function apply(ctx, config) {
   return applyNativeWebOwner(ctx, config, registerManagedGatewayAdapter, {
     async applyManagedSearch(scope, settings) {
@@ -355,7 +403,7 @@ export function apply(ctx, config) {
                 id: 'allrice-current-principal',
                 name: `file://${principalPlugin}`,
                 config: {
-                  profile: config.principalProfile,
+                  profile: config.account?.profiles ?? config.principalProfile,
                   binding,
                   moduleBase: config.cliPath,
                 },
@@ -386,6 +434,7 @@ export function apply(ctx, config) {
                     : {}),
                 },
               },
+              ...(accountEntry ? [accountEntry] : []),
             ],
           },
           ...(config.terminalEnabled === false
@@ -393,6 +442,22 @@ export function apply(ctx, config) {
                 { id: 'terminal-controller', disabled: true },
                 { id: 'ui-sidebar-terminal', disabled: true },
               ]
+            : []),
+          ...(config.account
+            ? [
+                'terminal-controller',
+                'ui-sidebar-terminal',
+                'workspace-files',
+                'workspace-changes',
+                'ui-sidebar-files',
+                'ui-sidebar-documentpreview',
+                'file-reference-local',
+                'file-upload',
+                'ui-attachment',
+                'office-to-pdf',
+                'mcp-resources',
+                'ui-settings-shell',
+              ].map((id) => ({ id, disabled: true }))
             : []),
           ...(commandMemory ?? []),
           ...modelPatches,

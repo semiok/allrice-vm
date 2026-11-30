@@ -20,12 +20,29 @@ export async function readStageAAccountGuestFiles(): Promise<
     'linux-employee-layout.js',
     'linux-employee-seccomp.js',
   ];
+  const workerModules = [
+    'account-employee-tool-guard.js',
+    'account-guest-control.js',
+    'account-guest-runtime.js',
+    'employee-session-native.js',
+    'employee-preset.js',
+  ];
   return [
     {
       path: stageAArtifactRoot + '/package.json',
       contents: '{"type":"module"}',
       mode: 0o600,
     },
+    ...(await Promise.all(
+      workerModules.map(async (name) => ({
+        path: stageAArtifactRoot + '/' + name,
+        contents: await readFile(
+          new URL('../../dist/native-web/' + name, import.meta.url),
+          'utf8',
+        ),
+        mode: 0o600,
+      })),
+    )),
     ...(await Promise.all(
       modules.map(async (name) => ({
         path: stageAArtifactRoot + '/' + name,

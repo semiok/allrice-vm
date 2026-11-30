@@ -2,7 +2,9 @@ import { randomUUID } from 'node:crypto';
 import {
   sameDEntryAccountHost,
   type DEntryAccountBootstrap,
+  type DEntryAccountWorkbenchRoot,
   type DEntryAccountHostKey,
+  type DEntryIdentity,
   type DEntrySelectionInput,
   type RequestContext,
 } from '@allrice/contracts';
@@ -13,6 +15,7 @@ import {
   openDEntryAccountThread,
   readDEntryAccountDirectory,
   requireDEntryNativeIdentity,
+  subscribeDEntryEmployeeArchive,
   writeDEntryAccountSessionMetadata,
 } from '@allrice/database';
 import type { createStageAAccountPersonVm } from '../native-web/account-runtime.js';
@@ -31,6 +34,7 @@ type NativeCarrier = Pick<DEntryAccountDocument, 'bundle' | 'mux' | 'rpc'> &
     profile: DEntryAccountBootstrap['profile'];
     revoked: AbortSignal;
     assertCurrent(context: RequestContext, signal: AbortSignal): Promise<void>;
+    setSelection?(selection: DEntryAccountWorkbenchRoot): void;
     task: Pick<ReturnType<typeof createAccountTaskRuntime>, 'prompt'>;
     close(): Promise<void>;
   }>;
@@ -43,6 +47,7 @@ export type OpenAccountNativeCarrier = (input: {
   context: RequestContext;
   workspaceId: string;
   signal: AbortSignal;
+  initial: DEntryAccountWorkbenchRoot;
 }) => Promise<NativeCarrier>;
 
 export function routeDEntryAccountWorkbenchRpc(
@@ -64,6 +69,11 @@ const reconnectGraceMs = 60_000;
 export function createStageAAccountWorkbenchOwner(input: {
   runtime: ReturnType<typeof createStageAAccountPersonVm>;
   openCarrier: OpenAccountNativeCarrier;
+  startVm?: (
+    context: RequestContext,
+    identity: DEntryIdentity,
+    signal: AbortSignal,
+  ) => Promise<unknown>;
   lifetime: AbortSignal;
 }) {
   const closing = new AbortController();
@@ -85,10 +95,18 @@ export function createStageAAccountWorkbenchOwner(input: {
       const identity = await requireDEntryNativeIdentity(context, initial);
       // No employee-selected DSH launch. The existing VM authority starts
       // physical compute and the A3 runtime establishes one account job.
-      await runtime.service.start(context, caller);
+      if (input.startVm) await input.startVm(context, identity, caller);
+      else await runtime.service.start(context, caller);
       const binding = await runtime.service.resolve(context, caller);
       const control = await runtime.runningControl(binding, caller);
+      const root = await runtime.openWorkbenchRoot(
+        context,
+        binding,
+        identity,
+        caller,
+      );
       const carrier = await input.openCarrier({
+        initial: root,
         host: control.host,
         jobId: control.jobId,
         context,
@@ -207,7 +225,6 @@ export function createStageAAccountWorkbenchOwner(input: {
         )
           throw denied();
         await assertCurrent(context, caller);
-        await runtime.openWorkbenchRoot(context, binding, identity, caller);
         const snapshot = await directory(context, caller);
         const document: DEntryAccountDocument = {
           scope,
@@ -229,7 +246,12 @@ export function createStageAAccountWorkbenchOwner(input: {
               signal,
             );
             const identity = await requireDEntryNativeIdentity(next, chosen);
-            await runtime.openWorkbenchRoot(next, binding, identity, signal);
+            const root = await runtime.openWorkbenchRoot(
+              next,
+              binding,
+              identity,
+              signal,
+            );
             await assertCurrent(next, signal);
             // Read by the newly authorized selection. Avoid returning a root
             // for a later, concurrent change of focus.
@@ -242,6 +264,7 @@ export function createStageAAccountWorkbenchOwner(input: {
             await assertCurrent(next, signal);
             if (order !== selectionOrder) throw denied();
             activeSelection = chosen;
+            carrier.setSelection?.(root);
             return {
               threadId: chosen.threadId,
               directory: { revision: ++revision, ...snapshot },
@@ -335,7 +358,26 @@ export function createStageAAccountWorkbenchOwner(input: {
           },
           rpc: routeDEntryAccountWorkbenchRpc(carrier),
           bundle: (request, active) => carrier.bundle(request, active),
-          mux: (request) => carrier.mux(request),
+          async mux(request) {
+            const unsubscribe = await subscribeDEntryEmployeeArchive(
+              identity,
+              async () => {},
+              request.signal,
+              async () => {
+                const current = await request.current(request.signal);
+                await request.publish(await directory(current, request.signal));
+              },
+            );
+            try {
+              // A change between the upgrade snapshot and LISTEN is covered
+              // by the first read after the subscription is live.
+              const current = await request.current(request.signal);
+              await request.publish(await directory(current, request.signal));
+              await carrier.mux(request);
+            } finally {
+              await unsubscribe();
+            }
+          },
         };
         caller.throwIfAborted();
         revoked.throwIfAborted();

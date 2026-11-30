@@ -173,6 +173,11 @@ export function createAccountHostSupervisor(input: {
   process: DEntryAccountHostProcessPort;
   /** Worker lifecycle, independent of page requests. */
   lifetime: AbortSignal;
+  onReady?(
+    host: DEntryAccountHostKey,
+    jobId: string,
+    signal: AbortSignal,
+  ): Promise<void>;
 }) {
   const { store, process: port, lifetime } = input;
 
@@ -191,6 +196,7 @@ export function createAccountHostSupervisor(input: {
     }
     signal.throwIfAborted();
     await store.publishReady(key);
+    await input.onReady?.(key, live.jobId, signal);
     return { kind: 'ready', host: key } as const;
   }
 

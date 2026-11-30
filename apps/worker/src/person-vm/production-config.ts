@@ -123,6 +123,32 @@ const configuration = z
               basename(directory) === manifestSha256,
           )
           .optional(),
+        accountLaunch: z
+          .strictObject({
+            artifactRoot: absolute,
+            probeSha256: bareHash,
+            workTemplate: z.strictObject({
+              path: absolute,
+              sha256: bareHash,
+            }),
+            imageProof: z
+              .strictObject({
+                manifestJson: z
+                  .string()
+                  .min(1)
+                  .max(2 * 1024 ** 2),
+                configJson: z
+                  .string()
+                  .min(1)
+                  .max(2 * 1024 ** 2),
+              })
+              .optional(),
+          })
+          .refine(
+            ({ artifactRoot, workTemplate }) =>
+              workTemplate.path === join(artifactRoot, 'empty-work.ext4'),
+          )
+          .optional(),
         rootDiskGiB: positive,
         socketRoot: absolute,
         jobCleanupTimeoutMs: positive,
@@ -269,6 +295,9 @@ const configuration = z
       value.disk.root,
       value.disk.keyRoot,
       value.native.socketRoot,
+      ...(value.native.accountLaunch
+        ? [value.native.accountLaunch.artifactRoot]
+        : []),
       ...(value.native.publicImageCache
         ? [value.native.publicImageCache.directory]
         : []),

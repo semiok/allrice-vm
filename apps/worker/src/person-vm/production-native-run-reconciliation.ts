@@ -14,17 +14,31 @@ import {
   listDEntryNativeRunCandidates,
   publishDEntryNativeRunTerminal,
 } from '@allrice/database';
-import { PersonVmError } from '@allrice/person-vm';
-import type { createAssignedNativeWebStartup } from '../native-web/composition.js';
+import { PersonVmError, type PersonVmBinding } from '@allrice/person-vm';
 import type { NativeWebOwner } from '../native-web/owner.js';
 import { dEntryNativeRunJournalSelection } from './retained-native-run-reader.js';
 
-type NativeOwners = Pick<
-  ReturnType<typeof createAssignedNativeWebStartup>,
-  'runJournalOwners'
+type JournalOwner = Pick<
+  NativeWebOwner,
+  | 'modelAdapterId'
+  | 'nativeInstanceId'
+  | 'readPersistedRunTerminalFor'
+  | 'exchangeNativeDeliveryFor'
 >;
+export type NativeRunJournalOwners = {
+  runJournalOwners(): readonly {
+    owner: JournalOwner;
+    receipt: { binding: PersonVmBinding };
+    endpoint: {
+      workspaceId: string;
+      employeeInstanceId: string;
+      employeeVersionId: string;
+    };
+    revoked: AbortSignal;
+  }[];
+};
 function ownerScope(
-  location: ReturnType<NativeOwners['runJournalOwners']>[number],
+  location: ReturnType<NativeRunJournalOwners['runJournalOwners']>[number],
 ) {
   const { binding } = location.receipt;
   return {
@@ -41,7 +55,7 @@ function ownerScope(
 
 const pendingDeliveries = z.array(DEntryNativeDeliveryClaimSchema).max(4);
 async function reconcileDeliveries(
-  owner: NativeWebOwner,
+  owner: JournalOwner,
   scope: DEntryNativeRunJournalOwner,
   storage: StoragePort,
   signal: AbortSignal,
@@ -129,7 +143,7 @@ async function reconcileDeliveries(
 /** Delivery traffic has its own short poll and one in-flight request per
  * owner. A slow terminal scan or a busy peer cannot hold another owner. */
 export async function reconcileNativeDeliveries(
-  startup: NativeOwners,
+  startup: NativeRunJournalOwners,
   storage: StoragePort,
   signal: AbortSignal,
 ) {
@@ -145,7 +159,7 @@ export async function reconcileNativeDeliveries(
     void closed.catch(() => {});
   };
   signal.addEventListener('abort', close, { once: true });
-  const active = new Map<NativeWebOwner, Map<string, Promise<void>>>();
+  const active = new Map<JournalOwner, Map<string, Promise<void>>>();
   let sweeping: Promise<void> | undefined;
   let nextSweep = 0;
   try {
@@ -195,11 +209,11 @@ export async function reconcileNativeDeliveries(
 /** Retry the durable ledger while the original native owner can attest the
  * terminal event from its process memory. */
 export async function reconcileNativeRunTerminals(
-  startup: NativeOwners,
+  startup: NativeRunJournalOwners,
   signal: AbortSignal,
 ) {
   const positions = new WeakMap<
-    NativeWebOwner,
+    JournalOwner,
     Map<string, Parameters<typeof listDEntryNativeRunCandidates>[1]>
   >();
   while (!signal.aborted) {

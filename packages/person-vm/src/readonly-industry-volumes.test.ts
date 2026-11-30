@@ -543,7 +543,7 @@ function diskOwner(
       active.throwIfAborted();
       if (!isDeepStrictEqual(claimed, binding))
         throw new PersonVmError('LEASE_LOST');
-      return operation();
+      return operation(active, async () => active.throwIfAborted());
     },
   };
 }
@@ -741,7 +741,9 @@ async function checkFailedStartupCleanup(
             expect(diskHeld).toBe(false);
             diskHeld = true;
             try {
-              return await operation();
+              return await operation(active, async () =>
+                active.throwIfAborted(),
+              );
             } finally {
               diskHeld = false;
             }

@@ -27,6 +27,8 @@ import { hostEnvironment, runCommand, type CommandRunner } from './process.ts';
 import {
   bootstrapMicrosandbox,
   microsandboxPreparedLauncher,
+  microsandboxWebProbes,
+  stageAccountWebFiles,
   readMicrosandboxJobExit,
   readMicrosandboxJobInspection,
   spawnMicrosandboxManagedProbe,
@@ -77,6 +79,7 @@ import {
   assertPreparedWebEndpoints,
   commitWebUpgrade,
   prepareWebEndpoints,
+  readPreparedWebEndpoints,
   readWebUpgrade,
   type PersonVmWebEndpointReceipt,
   type PersonVmWebRoster,
@@ -282,7 +285,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       image: string;
       /** Host-selected boot specification, scoped to this organization. */
       launch?: Readonly<{
-        organizationId: string;
+        organizationId?: string;
         profile: PersonVmLaunchProfile;
         artifactRoot: string;
         probeSha256: string;
@@ -581,7 +584,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     if (
       !paths ||
       !home ||
-      (this.options.launch &&
+      (this.options.launch?.organizationId !== undefined &&
         this.options.launch.organizationId !== binding.organizationId)
     )
       throw new PersonVmError('PROVIDER_FAILED');
@@ -706,26 +709,26 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
         binding,
         verified,
         signal,
-        async () => {
+        async (active) => {
           const targets = mounts.map((mount) => mount.guest);
           if (verified.launch?.workDisk) targets.push('/');
           let report = await this.readLiveMountReport(
             binding,
-            signal,
+            active,
             targets,
             account,
           );
           if (verified.launch?.workDisk && guestHasA2PrivateMount(report))
             report = await this.readLiveMountReport(
               binding,
-              signal,
+              active,
               [...targets, LINUX_EMPLOYEE_GUEST.private],
               account,
             );
           if (account?.requirePrivateMount && !guestHasA2PrivateMount(report))
             throw new PersonVmError('PROVIDER_FAILED');
           assertReadonlyGuestMounts(report, mounts);
-          const live = await this.inspectJson(binding, signal, account?.paths);
+          const live = await this.inspectJson(binding, active, account?.paths);
           assertReadonlyArtifactInspection(
             live,
             name,
@@ -747,11 +750,11 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     binding: PersonVmBinding,
     artifact: Awaited<ReturnType<MicrosandboxPersonVm['artifact']>>,
     signal: AbortSignal,
-    operation: () => Promise<T>,
+    operation: (active: AbortSignal) => Promise<T>,
     paths = this.homes.get(binding.vmId),
   ) {
     const owner = this.options.launch?.workDisk;
-    if (!owner) return operation();
+    if (!owner) return operation(signal);
     const disk = artifact?.launch?.workDisk;
     if (!disk || !paths) throw new PersonVmError('PROVIDER_FAILED');
     return withVerifiedPersonVmWorkDisk(
@@ -775,18 +778,20 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     const cleanupTimeoutMs = this.options.jobCleanupTimeoutMs ?? 10_000;
     // The caller holds the physical lease. Detached exec only connects to a
     // running sandbox, unlike the foreground CLI which can implicitly boot it.
-    const scope = account?.scope ?? {
-      binding,
-      signal,
-      assertCurrent: async () => {
-        signal.throwIfAborted();
-        if (
-          paths !== this.homes.get(binding.vmId) ||
-          name !== this.name(binding)
-        )
-          throw new PersonVmError('LEASE_LOST');
-      },
-    };
+    const scope = account
+      ? { ...account.scope, signal }
+      : {
+          binding,
+          signal,
+          assertCurrent: async () => {
+            signal.throwIfAborted();
+            if (
+              paths !== this.homes.get(binding.vmId) ||
+              name !== this.name(binding)
+            )
+              throw new PersonVmError('LEASE_LOST');
+          },
+        };
     const job = await spawnMicrosandboxManagedProbe(
       {
         scope,
@@ -1186,6 +1191,11 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     if (web) await assertPreparedWebEndpoints(paths.home, binding, web);
     if ((await this.status(binding, signal)) !== 'absent')
       throw new PersonVmError('PROVIDER_FAILED');
+    await this.options.launch?.workDisk?.provisionFresh?.(
+      binding,
+      dirname(paths.config),
+      signal,
+    );
     const artifact = await this.artifact(binding, signal, true);
     if (this.options.publicImageCache) {
       const hasSeed = await this.options.seededPublicCache?.(
@@ -1245,8 +1255,8 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       ...this.networkArguments(receipt, web),
     );
     // No native idle-timeout: detached DSH jobs may be active without touching it.
-    await this.withWorkDisk(binding, artifact, signal, () =>
-      this.command(binding, args, signal),
+    await this.withWorkDisk(binding, artifact, signal, (active) =>
+      this.command(binding, args, active),
     );
     await this.assertArtifact(binding, signal);
   }
@@ -1435,11 +1445,11 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
         !matchesNativeMemory(saved.config, this.memoryMiB)
       )
         throw new PersonVmError('PROVIDER_FAILED');
-      await this.withWorkDisk(binding, artifact, signal, () =>
+      await this.withWorkDisk(binding, artifact, signal, (active) =>
         this.dispatchStart(
           binding,
           ['start', this.name(binding)],
-          signal,
+          active,
           onDispatch,
         ),
       );
@@ -1517,8 +1527,8 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
         throw new PersonVmError('PROVIDER_FAILED');
     }
     await assertCapacity();
-    await this.withWorkDisk(binding, stopped.artifact, active, () =>
-      this.dispatchStart(binding, ['start', name], active, onDispatch),
+    await this.withWorkDisk(binding, stopped.artifact, active, (custody) =>
+      this.dispatchStart(binding, ['start', name], custody, onDispatch),
     );
     await assertCapacity();
     const { value: started } = await inspect(active, true);
@@ -1654,7 +1664,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       const active = capacity?.signal ?? signal;
       await capacity?.assertCurrent();
       active.throwIfAborted();
-      await this.withWorkDisk(binding, artifact, active, () =>
+      await this.withWorkDisk(binding, artifact, active, (custody) =>
         this.dispatchStart(
           binding,
           [
@@ -1671,7 +1681,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
             ...this.mountArguments(artifact, '--volume'),
             ...this.networkArguments(egress, web),
           ],
-          active,
+          custody,
           onDispatch,
         ),
       );
@@ -1870,6 +1880,42 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       runtimeDigest,
       bwrapSha256: artifact.sandboxSha256,
       cliSha256: artifact.cliSha256,
+    };
+  }
+
+  async openAccountWebGuest(
+    scope: PersonVmStartingScope,
+    attachedMount: string,
+  ) {
+    const paths = await this.accountPaths(scope, attachedMount);
+    const { binding, signal } = scope;
+    const receipt = await readPreparedWebEndpoints(paths.home, binding);
+    const name = this.name(binding, paths);
+    const options = {
+      scope,
+      name,
+      cleanupTimeoutMs: this.options.jobCleanupTimeoutMs ?? 10_000,
+      command: (args: string[], active: AbortSignal, nonzero?: boolean) =>
+        this.runWithPaths(paths, args, active, nonzero),
+    };
+    assertWebEndpointInspection(
+      JSON.parse(
+        await options.command(['inspect', name, '--format', 'json'], signal),
+      ),
+      name,
+      receipt,
+      true,
+    );
+    await scope.assertCurrent();
+    return {
+      receipt,
+      ...microsandboxWebProbes(options),
+      stage: (files: PersonVmMemoryGuestPlan['files']) =>
+        stageAccountWebFiles({
+          ...options,
+          files,
+          stagingRoot: paths.userHome,
+        }),
     };
   }
 

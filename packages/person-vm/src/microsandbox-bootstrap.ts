@@ -640,6 +640,25 @@ export async function bootstrapMicrosandbox(input: {
   }
   await removeStage();
   return Object.freeze({
+    ...microsandboxWebProbes(input),
+    launch: microsandboxPreparedLauncher({
+      ...input,
+      plan,
+      retained: employee ? 'hot-retained' : 'bootstrap-retained',
+    }),
+  });
+}
+
+/** Shared native proof operations. This can reopen a verified Account VM
+ * without restaging its physical bootstrap or launching a second Host. */
+export function microsandboxWebProbes(input: {
+  scope: PersonVmStartingScope;
+  name: string;
+  command: NativeCommand;
+  cleanupTimeoutMs: number;
+}) {
+  const { scope, name, command, cleanupTimeoutMs } = input;
+  return Object.freeze({
     readNativeWebGuestAddress: async (signal = scope.signal) => {
       const active = AbortSignal.any([scope.signal, signal]);
       const job = await spawnMicrosandboxManagedProbe(
@@ -647,7 +666,7 @@ export async function bootstrapMicrosandbox(input: {
           scope: { ...scope, signal: active },
           name,
           command,
-          cleanupTimeoutMs: input.cleanupTimeoutMs,
+          cleanupTimeoutMs: cleanupTimeoutMs,
         },
         {
           executable: '/usr/local/bin/node',
@@ -671,9 +690,7 @@ export async function bootstrapMicrosandbox(input: {
       } catch (cause) {
         if (!joined) {
           try {
-            await job.cancelAndWait(
-              AbortSignal.timeout(input.cleanupTimeoutMs),
-            );
+            await job.cancelAndWait(AbortSignal.timeout(cleanupTimeoutMs));
           } catch (cleanup) {
             throw new NativeWebGuestLaunchUnacknowledged(
               scope.binding,
@@ -731,12 +748,88 @@ export async function bootstrapMicrosandbox(input: {
       active.throwIfAborted();
       return parseNativeWebAuth(text, request);
     },
-    launch: microsandboxPreparedLauncher({
-      ...input,
-      plan,
-      retained: employee ? 'hot-retained' : 'bootstrap-retained',
-    }),
   });
+}
+
+/** Stage files under the protected account DSH root before managed exec.
+ * Production callers already hold A3 launch and the provider's actual mount. */
+export async function stageAccountWebFiles(input: {
+  scope: PersonVmStartingScope;
+  name: string;
+  command: NativeCommand;
+  cleanupTimeoutMs: number;
+  stagingRoot: string;
+  files: PersonVmMemoryGuestPlan['files'];
+}) {
+  const root = '/var/lib/allrice/host-private/dsh';
+  const files = structuredClone(input.files);
+  const parents = new Set<string>();
+  const seen = new Set<string>();
+  for (const file of files) {
+    guestPath(file.path);
+    if (
+      !file.path.startsWith(root + '/') ||
+      typeof file.contents !== 'string' ||
+      file.mode !== 0o600 ||
+      seen.has(file.path)
+    )
+      throw new PersonVmError('PROVIDER_FAILED');
+    parents.add(dirname(file.path));
+    seen.add(file.path);
+  }
+  const { scope, name, command, cleanupTimeoutMs } = input;
+  await scope.assertCurrent();
+  const job = await spawnMicrosandboxManagedProbe(input, {
+    executable: '/usr/local/bin/node',
+    args: [
+      '-e',
+      String.raw`
+const fs = require('node:fs');
+const dirs = JSON.parse(process.argv[1]);
+for (const dir of dirs) {
+  const parts = dir.split('/').slice(1);
+  let path = '';
+  for (const part of parts) {
+    path += '/' + part;
+    if (path.startsWith('/var/lib/allrice/host-private/')) {
+      try { fs.mkdirSync(path, { mode: 0o700 }); }
+      catch (error) { if (error.code !== 'EEXIST') throw error; }
+    }
+    const stat = fs.lstatSync(path);
+    if (!stat.isDirectory() || stat.uid !== 0 || fs.realpathSync(path) !== path ||
+        (stat.mode & 0o022) !== 0) throw Error('invalid-account-profile-path');
+  }
+}`,
+      JSON.stringify([...parents]),
+    ],
+  });
+  const exit = await job.wait(scope.signal).catch(async (cause: unknown) => {
+    await job
+      .cancelAndWait(AbortSignal.timeout(cleanupTimeoutMs))
+      .catch((cleanup: unknown) => {
+        throw new PersonVmError('CLEANUP_INCOMPLETE', {
+          cause: new AggregateError([cause, cleanup]),
+        });
+      });
+    throw cause;
+  });
+  if (exit.exitCode !== 0 || exit.timedOut)
+    throw new PersonVmError('PROVIDER_FAILED');
+  const stage = await mkdtemp(join(input.stagingRoot, 'account-web-'));
+  try {
+    for (const [index, file] of files.entries()) {
+      await scope.assertCurrent();
+      const local = join(stage, String(index));
+      await writeFile(local, file.contents, { mode: 0o600, flag: 'wx' });
+      await command(
+        ['cp', local, `${name}:${file.path}`, '--quiet'],
+        scope.signal,
+      );
+    }
+    await scope.assertCurrent();
+  } finally {
+    await rm(stage, { recursive: true, force: true });
+  }
 }
 
 /** Reopen only the command launcher. Account Host recovery must never

@@ -14,8 +14,11 @@ export type NativeProfileActivity = Readonly<{
 }>;
 
 type NativeActivityReads = {
-  holdsTerminal?(): boolean;
-  reconcileTerminals?(signal: AbortSignal): Promise<void>;
+  holdsTerminal?(sessions?: ReadonlySet<SessionId>): boolean;
+  reconcileTerminals?(
+    signal: AbortSignal,
+    sessions?: ReadonlySet<SessionId>,
+  ): Promise<void>;
   sessions(signal: AbortSignal): Promise<readonly SessionSummary[]>;
   jobs(id: SessionId | undefined, signal: AbortSignal): Promise<JobListFrame>;
   projections(
@@ -24,6 +27,38 @@ type NativeActivityReads = {
   ): Promise<SessionProjectionsValue>;
   goal(id: SessionId, signal: AbortSignal): Promise<GoalView | undefined>;
 };
+
+/** Missing or cyclic native ancestry leaves the scope unconfirmed. A fork
+ * with its own ordinary root is independent of its historical parent. */
+function nativeTaskSessions(
+  sessions: readonly SessionSummary[],
+  root: SessionId,
+) {
+  const children = new Map<SessionId, SessionSummary[]>();
+  const branches: { session: SessionSummary; root: SessionId }[] = [];
+  const ids = new Set<SessionId>();
+  for (const session of sessions) {
+    if (ids.has(session.sessionId)) return null;
+    ids.add(session.sessionId);
+    if (session.origin !== 'subagent') {
+      branches.push({ session, root: session.sessionId });
+      continue;
+    }
+    if (!session.parentSessionId) return null;
+    const siblings = children.get(session.parentSessionId) ?? [];
+    siblings.push(session);
+    children.set(session.parentSessionId, siblings);
+  }
+  if (!branches.some((branch) => branch.root === root)) return null;
+  for (const branch of branches) {
+    for (const child of children.get(branch.session.sessionId) ?? [])
+      branches.push({ session: child, root: branch.root });
+  }
+  if (branches.length !== sessions.length) return null;
+  return branches
+    .filter((branch) => branch.root === root)
+    .map(({ session }) => session);
+}
 
 function pendingWork(inbox: unknown): NativeWork | undefined {
   if (!inbox || typeof inbox !== 'object' || Array.isArray(inbox))
@@ -65,14 +100,21 @@ export function isNativeActivityProjection(key: string, value: unknown) {
 export async function readNativeProfileActivity(
   read: NativeActivityReads,
   signal: AbortSignal,
+  root?: SessionId,
 ): Promise<NativeProfileActivity> {
   signal.throwIfAborted();
-  if (read.holdsTerminal?.()) {
-    await read.reconcileTerminals?.(signal);
-    if (read.holdsTerminal())
+  const scoped = root
+    ? nativeTaskSessions(await read.sessions(signal), root)
+    : undefined;
+  if (scoped === null) return { work: new Set(), complete: false };
+  const terminalScope =
+    scoped && new Set(scoped.map(({ sessionId }) => sessionId));
+  if (read.holdsTerminal?.(terminalScope)) {
+    await read.reconcileTerminals?.(signal, terminalScope);
+    if (read.holdsTerminal(terminalScope))
       return { work: new Set(['job']), complete: false };
   }
-  const sessions = await read.sessions(signal);
+  const sessions = scoped ?? (await read.sessions(signal));
   signal.throwIfAborted();
   const work = new Set<NativeWork>();
   for (const session of sessions) {
@@ -129,8 +171,10 @@ export async function readNativeProfileActivity(
   if (complete) {
     // A Session can attach, disappear or start while the per-session queries
     // run. Bound the observation to unchanged public roster facts.
-    const current = await read.sessions(signal);
+    const roster = await read.sessions(signal);
+    const current = root ? nativeTaskSessions(roster, root) : roster;
     signal.throwIfAborted();
+    if (!current) return { work, complete: false };
     const previous = new Map(
       sessions.map((session) => [session.sessionId, session]),
     );
@@ -148,6 +192,6 @@ export async function readNativeProfileActivity(
     }
     complete = complete && previous.size === 0 && work.size === 0;
   }
-  if (read.holdsTerminal?.()) work.add('job');
+  if (read.holdsTerminal?.(terminalScope)) work.add('job');
   return { work, complete: complete && work.size === 0 };
 }
