@@ -27,9 +27,11 @@ concurrency:
 jobs:
   tenant-workbench-browser:
     runs-on: ubuntu-latest
-    # Browser, tenant and organization suites run sequentially and can exceed
-    # 20 minutes on standard runners. Keep the individual test deadlines below.
-    timeout-minutes: 120
+    # At the 120-minute cap, run 46372151406 / job 141691240524 was cancelled
+    # during finalization after all 61 steps finished, and run 46373846225 /
+    # job 141696826430 was cancelled during PostgreSQL integration step 26.
+    # Keep the individual test deadlines below.
+    timeout-minutes: 180
     services:
       postgres:
         image: pgvector/pgvector:pg17
