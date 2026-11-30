@@ -155,7 +155,14 @@ async function canReclaimIdleDispatch(
       and request_id=${stopId} order by id`;
   // These are the complete no-dispatch prefixes of PersonVmService.commitStop.
   // The inner denied record is only written before the native stop was approved.
-  const sequence = entries
+  // A staged wake remains inert until this same stop is physically joined.
+  // The existing scheduler can write this prefix once, even for an empty plan.
+  const first = entries[0];
+  const stopEntries =
+    first?.action === 'scheduled-wake.prepare' && first.result === 'succeeded'
+      ? entries.slice(1)
+      : entries;
+  const sequence = stopEntries
     .map(({ action, result }) => action + '/' + result)
     .join(',');
   return [

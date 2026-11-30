@@ -656,9 +656,13 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
     expect(port.launch).toHaveBeenCalledTimes(2);
   }, 20_000);
 
-  it.each([false, true])(
-    'reclaims an orphaned idle freeze after lock join with a canonical denied audit: %s',
-    async (denied) => {
+  it.each([
+    { staged: false, denied: false },
+    { staged: true, denied: false },
+    { staged: true, denied: true },
+  ])(
+    'reclaims an orphaned idle freeze after lock join (wake prepared: $staged, denied: $denied)',
+    async ({ staged, denied }) => {
       const baseline = Date.parse('2026-12-01T00:00:00Z');
       let now = baseline;
       const store = createDEntryAccountHostStore(
@@ -697,6 +701,10 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
         // The authorization marker can precede the canonical physical audit.
         // Simulate losing the Worker in that gap.
         await store.markIdleStopDispatch(current.host, stopId!, freezeOwner);
+        if (staged)
+          await physical`insert into person_vm_audit
+          (vm_id,person_id,organization_id,request_id,action,result,lease_epoch)
+          values (${vm.vmId},${vm.personId},${vm.organizationId},${stopId},'scheduled-wake.prepare','succeeded',${vm.leaseEpoch})`;
         if (denied) {
           for (const [action, result] of [
             ['stop', 'started'],
