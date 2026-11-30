@@ -53,6 +53,7 @@ export type NativeModelBusinessAdmission = Readonly<{
     signal: AbortSignal,
     write: (tx: BusinessTransaction, signal: AbortSignal) => Promise<T>,
   ): Promise<T>;
+  assertCanIssue(signal: AbortSignal): Promise<void>;
   assertCurrent(signal: AbortSignal): Promise<void>;
   withDispatch<T>(
     signal: AbortSignal,
@@ -390,6 +391,10 @@ export function createProductionDEntryBusiness(input: {
         },
         persist: (active, write) =>
           withModelIssue(request, call, active, write),
+        assertCanIssue: (active) =>
+          withCurrent(request, active, async (scope) => {
+            assertModelScope(request, scope, call);
+          }),
         assertCurrent: (active) => assertModelCall(request, call, active),
         withDispatch: (active, run, transaction) =>
           withModelDispatch(

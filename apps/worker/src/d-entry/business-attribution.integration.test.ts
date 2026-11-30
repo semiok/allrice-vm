@@ -612,9 +612,16 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
         childAdmission.assertInherited(['adopted-message']),
       ).not.toThrow();
       expect(() => childAdmission.assertInherited(['wrong-message'])).toThrow();
+      await expect(
+        childAdmission.assertCanIssue(signal),
+      ).resolves.toBeUndefined();
+      await expect(childAdmission.assertCurrent(signal)).rejects.toThrow();
       await expect(f.issue(inheritedSchedule, childOfSchedule)).resolves.toBe(
         childOfSchedule.execution.runId,
       );
+      await expect(
+        childAdmission.assertCurrent(signal),
+      ).resolves.toBeUndefined();
       const continuationChild = await f.child();
       const next = { ...f.host, instanceId: randomUUID(), leaseEpoch: 2 };
       await f.db`update person_virtual_machines set instance_id=${next.instanceId},lease_epoch=2 where vm_id=${next.vmId}`;

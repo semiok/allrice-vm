@@ -481,6 +481,14 @@ it.each(['resume', 'resumed child', 'scheduled child'] as const)(
         work(readExecution as unknown as BusinessTransaction),
     }) as unknown as BusinessTransaction;
     const assertCurrent = vi.fn(async () => {});
+    let persisted = !child;
+    const assertCanIssue = vi.fn(async () => {
+      if (persisted) throw Error('late pre-issue check');
+    });
+    const assertIssued = vi.fn(async () => {
+      if (!persisted) throw Error('child Run has not been written');
+      await assertCurrent();
+    });
     const assertClaimed = vi.fn(async () => {});
     const interactiveRoot = vi.fn(async () => {
       throw Error('legacy login path');
@@ -538,9 +546,14 @@ it.each(['resume', 'resumed child', 'scheduled child'] as const)(
             rootNativeSessionId: root,
             rootOriginDigest: 'account-origin',
           },
-          assertCurrent,
+          assertCanIssue,
+          assertCurrent: assertIssued,
           assertInherited: inherited,
-          persist: (signal, work) => work(tx, signal),
+          async persist(signal, work) {
+            const result = await work(tx, signal);
+            persisted = true;
+            return result;
+          },
           withDispatch: vi.fn(),
           withReferences: vi.fn(),
           withConfirmedMemory: vi.fn(),
@@ -629,6 +642,10 @@ it.each(['resume', 'resumed child', 'scheduled child'] as const)(
         JSON.stringify({ reference: 'recovered-reference' }),
       );
       expect(f.reserveNativeModelCall).toHaveBeenCalledWith(call);
+      expect(assertCanIssue).toHaveBeenCalledTimes(child ? 1 : 0);
+      await expect(
+        f.current.authority.authorize(call.context, 'read', revoke.signal),
+      ).resolves.toMatchObject({ personId: binding.personId });
       await expect(
         f.current.authority.authorize(call.context, 'start', revoke.signal),
       ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });

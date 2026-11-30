@@ -2594,9 +2594,14 @@ export function createProductionNativeModelExecution(
               deadline,
             ]);
             const readAuthority =
-              matched.fromCheckpoint || accountChild
-                ? attributed?.assertCurrent
-                : scope.scheduled?.readPin;
+              accountChild && attributed
+                ? (current: AbortSignal) =>
+                    entry.persisted
+                      ? attributed.assertCurrent(current)
+                      : attributed.assertCanIssue(current)
+                : matched.fromCheckpoint
+                  ? attributed?.assertCurrent
+                  : scope.scheduled?.readPin;
             const releaseModelRead = readAuthority
               ? host.current.registerModelRead(
                   call.context,
