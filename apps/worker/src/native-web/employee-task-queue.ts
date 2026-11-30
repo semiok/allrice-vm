@@ -9,6 +9,7 @@ import {
   type DEntryTaskCheckpoint,
   type DEntryTaskClaim,
   type DEntryTaskHost,
+  type DEntryTaskNativeAcceptance,
   type DEntryTaskQueue,
 } from '@allrice/database';
 import {
@@ -25,7 +26,7 @@ type Witness = Readonly<{
 }>;
 export type DEntryTaskInboxReceipt = Witness &
   (
-    | Readonly<{ kind: 'accepted' }>
+    | (Readonly<{ kind: 'accepted' }> & DEntryTaskNativeAcceptance)
     | Readonly<{ kind: 'not-accepted'; retryable: boolean }>
   );
 export type DEntryTaskTerminalReceipt = Witness &
@@ -246,7 +247,7 @@ export function createEmployeeTaskDispatcher(input: {
       assertWitness(armed, receipt);
       switch (receipt.kind) {
         case 'accepted':
-          await queue.accepted(host, armed, receipt.receiptId);
+          await queue.accepted(host, armed, receipt);
           break;
         case 'not-accepted':
           await disposeRejection(armed, receipt);
@@ -290,7 +291,7 @@ export function createEmployeeTaskDispatcher(input: {
           else await disposeRejection(task, observed);
           break;
         case 'accepted':
-          await queue.accepted(host, task, observed.receiptId);
+          await queue.accepted(host, task, observed);
           break;
         case 'checkpoint':
           if (

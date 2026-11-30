@@ -34,6 +34,8 @@ create table allrice_d_entry_task_queue (
   native_generation uuid,
   checkpoint jsonb check (checkpoint is null or jsonb_typeof(checkpoint) = 'object'),
   native_receipt_id text check (length(native_receipt_id) between 1 and 256),
+  native_message_id text check (length(native_message_id) between 1 and 256),
+  native_cursor bigint check (native_cursor >= 0),
   enqueued_at timestamptz not null default clock_timestamp(),
   updated_at timestamptz not null default clock_timestamp(),
   unique (person_id, organization_id, source, request_id),
@@ -52,7 +54,8 @@ create table allrice_d_entry_task_queue (
   check (native_epoch > 0),
   check (native_receipt_id is null or native_attempt_id is not null),
   check (state not in ('dispatching','running','recovering','uncertain') or native_attempt_id is not null),
-  check (state <> 'running' or native_receipt_id is not null),
+  check ((native_message_id is null) = (native_cursor is null)),
+  check (state <> 'running' or (native_receipt_id is not null and native_message_id is not null)),
   check (state not in ('queued','reserved','cancelled') or native_attempt_id is null)
 );
 

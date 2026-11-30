@@ -11,6 +11,7 @@ import {
   revokeSession,
   type DEntryTaskClaim,
   type DEntryTaskHostAuthority,
+  type DEntryTaskExecutionTransition,
 } from '@allrice/database';
 import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -35,6 +36,15 @@ function witness(task: DEntryTaskClaim) {
   };
 }
 
+function acceptance(task: DEntryTaskClaim) {
+  return {
+    ...witness(task),
+    kind: 'accepted' as const,
+    messageId: randomUUID(),
+    cursor: 7,
+  };
+}
+
 suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
   let isolated: Awaited<ReturnType<typeof createRuntimeFixtureDatabase>>;
   const selections: { organizationId: string; personId: string }[] = [];
@@ -44,6 +54,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     isolated = await createRuntimeFixtureDatabase({ ownSchemaOnly: true });
     vi.spyOn(database, 'getDatabase').mockReturnValue(isolated.db);
     await isolated.db`create table a4_test_hosts(person_id uuid primary key, generation uuid not null)`;
+    await isolated.db`create table a4_test_execution_journal (
+      execution_id uuid not null, generation uuid not null, evidence jsonb not null
+    )`;
   }, 120_000);
 
   afterAll(async () => {
@@ -161,6 +174,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     const a = await employeeA();
     const b = await employeeB();
     await db`insert into a4_test_hosts values (${host.personId},${host.generation})`;
+    const journal =
+      vi.fn<(transition: DEntryTaskExecutionTransition) => void>();
     const fence: DEntryTaskHostAuthority = {
       async withWriter(key, operation) {
         const { value } = await db.begin(async (tx) => {
@@ -172,23 +187,31 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           const [logical] = await tx`select generation from a4_test_hosts
             where person_id=${key.personId} and generation=${key.generation} for update`;
           if (!physical || !logical) throw Error('D_ENTRY_ACCOUNT_HOST_FENCE');
-          return { value: await operation({ tx, touch() {} }) };
+
+          const value = await operation({
+            tx,
+            touch() {},
+            async advance(transition) {
+              await tx`insert into a4_test_execution_journal values (
+                ${transition.executionId},${key.generation},${tx.json(transition)})`;
+              journal(transition);
+            },
+          });
+          return { value };
         });
         return value;
       },
     };
     const queue = createDEntryTaskQueue(db, fence);
-    const send = vi.fn<DEntryTaskNativeInbox['send']>(async (task) => ({
-      ...witness(task),
-      kind: 'accepted',
-    }));
+    const send = vi.fn<DEntryTaskNativeInbox['send']>(async (task) =>
+      acceptance(task),
+    );
     const observe = vi.fn<DEntryTaskNativeInbox['observe']>(async () => ({
       kind: 'unknown',
     }));
-    const resume = vi.fn<DEntryTaskNativeInbox['resume']>(async (task) => ({
-      ...witness(task),
-      kind: 'accepted',
-    }));
+    const resume = vi.fn<DEntryTaskNativeInbox['resume']>(async (task) =>
+      acceptance(task),
+    );
     const scheduled = new Map<string, string>();
     const worker = (lease = host) =>
       createEmployeeTaskDispatcher({
@@ -255,6 +278,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     return {
       queue,
       fence,
+      journal,
       context,
       initial,
       login,
@@ -500,6 +524,37 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     expect(f.send).toHaveBeenCalledTimes(1);
   }, 30_000);
 
+  it('commits the dispatch marker and execution fence together before original intake', async () => {
+    const f = await setup();
+    const queued = await f.prompt(f.a);
+    const worker = f.worker();
+    f.journal.mockImplementationOnce(() => {
+      throw Error('fixture_execution_fence');
+    });
+    await expect(worker.dispatchOne(signal)).rejects.toThrow(
+      'fixture_execution_fence',
+    );
+    expect(await f.state(queued.id)).toBe('reserved');
+    expect(f.send).not.toHaveBeenCalled();
+    const journal =
+      () => isolated.db`select evidence from a4_test_execution_journal
+      where execution_id=${queued.id} order by evidence->>'state'`;
+    expect(await journal()).toEqual([]);
+    expect(await worker.dispatchOne(signal)).toBe(true);
+    expect(await journal()).toEqual([
+      { evidence: expect.objectContaining({ state: 'dispatching' }) },
+      {
+        evidence: expect.objectContaining({
+          state: 'running',
+          attempt: expect.objectContaining({
+            cursor: 7,
+            messageId: expect.any(String),
+          }),
+        }),
+      },
+    ]);
+  }, 30_000);
+
   it('recovers a joined lost ACK in the same generation and settles a late matching native terminal', async () => {
     const f = await setup();
     await f.queue.configureAccount(f.initial.personId, 1);
@@ -595,7 +650,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     f.send.mockImplementationOnce(async (task) => {
       enter(task);
       await hold;
-      return { ...witness(task), kind: 'accepted' };
+      return acceptance(task);
     });
     const worker = f.worker();
     const dispatch = worker.dispatchOne(signal);

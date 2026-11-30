@@ -45,6 +45,8 @@ type Row = {
   native_generation: string | null;
   checkpoint: DEntryTaskCheckpoint | null;
   native_receipt_id: string | null;
+  native_message_id: string | null;
+  native_cursor: string | null;
   enqueued_at: Date;
 };
 
@@ -65,6 +67,8 @@ export type DEntryQueuedNativeAttempt = Readonly<{
   leaseEpoch: number;
   generation: string;
   receiptId: string | null;
+  messageId: string | null;
+  cursor: number | null;
 }>;
 export type DEntryTaskCheckpoint = Readonly<{
   checkpointId: string;
@@ -73,14 +77,35 @@ export type DEntryTaskCheckpoint = Readonly<{
 }>;
 export type DEntryTaskHost = PersonVmBinding & Readonly<{ generation: string }>;
 
-/** Structural contract with A3, which lands separately. The transaction must
- * hold both the VM lease and exact live Host generation through the commit. */
+export type DEntryTaskExecutionTransition = Readonly<{
+  executionId: string;
+  nativeSessionId: string;
+  previousGeneration: string;
+  state: DEntryTaskQueueState;
+  attempt: DEntryQueuedNativeAttempt | null;
+  checkpoint: DEntryTaskCheckpoint | null;
+}>;
+
+/** This adapter uses A3's exact writer. advance records the execution fence
+ * in that same transaction using only evidence already held by the caller. */
+export interface DEntryTaskHostWriter {
+  tx: TransactionSql;
+  touch(): void;
+  advance(transition: DEntryTaskExecutionTransition): Promise<void>;
+}
+
 export interface DEntryTaskHostAuthority {
   withWriter<T>(
     host: DEntryTaskHost,
-    operation: (writer: { tx: TransactionSql; touch(): void }) => Promise<T>,
+    operation: (writer: DEntryTaskHostWriter) => Promise<T>,
   ): Promise<T>;
 }
+
+export type DEntryTaskNativeAcceptance = Readonly<{
+  receiptId: string;
+  messageId: string;
+  cursor: number;
+}>;
 
 export type DEntryTaskClaim = Ticket &
   DEntryEmployeeSessionAddress &
@@ -93,12 +118,42 @@ export type DEntryTaskClaim = Ticket &
     loginSessionId: string | null;
     input: DEntryTaskEnqueue['input'];
     state: Active;
+    generation: string;
     attempt: DEntryQueuedNativeAttempt | null;
     checkpoint: DEntryTaskCheckpoint | null;
   }>;
 
 function deny(): never {
   throw new DataAccessError('authorization_denied');
+}
+
+function nativeAttempt(row: Row): DEntryQueuedNativeAttempt | null {
+  if (!row.native_attempt_id) return null;
+  return {
+    attemptId: row.native_attempt_id,
+    operation: row.native_operation!,
+    instanceId: row.native_instance_id!,
+    leaseEpoch: Number(row.native_epoch),
+    generation: row.native_generation!,
+    receiptId: row.native_receipt_id,
+    messageId: row.native_message_id,
+    cursor: row.native_cursor === null ? null : Number(row.native_cursor),
+  };
+}
+
+function advance(
+  writer: DEntryTaskHostWriter,
+  previousGeneration: string,
+  row: Row,
+) {
+  return writer.advance({
+    executionId: row.id,
+    nativeSessionId: row.native_session_id,
+    previousGeneration,
+    state: row.state,
+    attempt: nativeAttempt(row),
+    checkpoint: row.checkpoint,
+  });
 }
 
 function claim(row: Row): DEntryTaskClaim {
@@ -119,16 +174,8 @@ function claim(row: Row): DEntryTaskClaim {
     input: row.input,
     state: row.state as Active,
     claimId: row.claim_id,
-    attempt: row.native_attempt_id
-      ? {
-          attemptId: row.native_attempt_id,
-          operation: row.native_operation!,
-          instanceId: row.native_instance_id!,
-          leaseEpoch: Number(row.native_epoch),
-          generation: row.native_generation!,
-          receiptId: row.native_receipt_id,
-        }
-      : null,
+    generation: row.claim_generation!,
+    attempt: nativeAttempt(row),
     checkpoint: row.checkpoint,
   };
 }
@@ -193,14 +240,14 @@ export function createDEntryTaskQueue(
 
   async function hostTransaction<T>(
     host: DEntryTaskHost,
-    fn: (tx: TransactionSql, limit: number) => Promise<T>,
+    fn: (writer: DEntryTaskHostWriter, limit: number) => Promise<T>,
   ) {
     if (!authority) throw Error('D_ENTRY_TASK_HOST_FENCE_REQUIRED');
     try {
       return await authority.withWriter(host, async (writer) => {
         const limit = await lockQuota(writer.tx, host.personId);
         if (limit === null) return null;
-        const result = await fn(writer.tx, limit);
+        const result = await fn(writer, limit);
         if (result) writer.touch();
         return result;
       });
@@ -292,12 +339,14 @@ export function createDEntryTaskQueue(
       resetAttempt?: true;
       receiptId?: string;
       checkpoint?: DEntryTaskCheckpoint;
+      acceptance?: DEntryTaskNativeAcceptance;
       clearCheckpoint?: true;
       matchAttemptOnly?: true;
       postpone?: true;
     } = {},
   ) {
-    return hostTransaction(host, async (tx) => {
+    return hostTransaction(host, async (writer) => {
+      const { tx } = writer;
       const release = !active.some((state) => state === to);
       const [row] = await tx<Row[]>`
         update allrice_d_entry_task_queue set
@@ -305,12 +354,17 @@ export function createDEntryTaskQueue(
             options.arm
               ? tx`native_attempt_id=claim_id,native_instance_id=claim_instance_id,
                 native_epoch=claim_epoch,native_generation=claim_generation,
-                native_operation=${options.arm},native_receipt_id=null,`
+                native_operation=${options.arm},native_receipt_id=null,native_message_id=null,native_cursor=null,`
               : options.resetAttempt
-                ? tx`native_attempt_id=null,native_instance_id=null,native_epoch=null,native_generation=null,native_operation=null,native_receipt_id=null,`
+                ? tx`native_attempt_id=null,native_instance_id=null,native_epoch=null,native_generation=null,native_operation=null,native_receipt_id=null,native_message_id=null,native_cursor=null,`
                 : options.receiptId !== undefined
                   ? tx`native_receipt_id=${options.receiptId},`
                   : tx``
+          }
+          ${
+            options.acceptance
+              ? tx`native_message_id=${options.acceptance.messageId},native_cursor=${options.acceptance.cursor},`
+              : tx``
           }
           ${release ? tx`claim_id=null,claim_instance_id=null,claim_epoch=null,claim_generation=null,` : tx``}
           ${
@@ -328,6 +382,7 @@ export function createDEntryTaskQueue(
           ${options.matchAttemptOnly ? tx`` : tx`and claim_id=${ticket.claimId}`}
           and native_attempt_id is not distinct from ${ticket.attempt?.attemptId ?? null}::uuid
         returning *`;
+      if (row) await advance(writer, ticket.generation, row);
       return row ?? null;
     });
   }
@@ -421,7 +476,7 @@ export function createDEntryTaskQueue(
     },
 
     reserve(host: DEntryTaskHost) {
-      return hostTransaction(host, async (tx, limit) => {
+      return hostTransaction(host, async ({ tx }, limit) => {
         const [count] = await tx<
           { used: number }[]
         >`select count(*)::integer as used
@@ -474,13 +529,21 @@ export function createDEntryTaskQueue(
     async accepted(
       host: DEntryTaskHost,
       ticket: DEntryTaskClaim,
-      receiptId: string,
+      acceptance: DEntryTaskNativeAcceptance,
     ) {
-      if (!receiptId || receiptId.length > 256)
+      if (
+        !acceptance.receiptId ||
+        acceptance.receiptId.length > 256 ||
+        !acceptance.messageId ||
+        acceptance.messageId.length > 256 ||
+        !Number.isSafeInteger(acceptance.cursor) ||
+        acceptance.cursor < 0
+      )
         throw Error('D_ENTRY_TASK_INVALID_RECEIPT');
       return Boolean(
         await change(host, ticket, ['dispatching', 'recovering'], 'running', {
-          receiptId,
+          acceptance,
+          receiptId: acceptance.receiptId,
           clearCheckpoint: true,
         }),
       );
@@ -535,7 +598,8 @@ export function createDEntryTaskQueue(
     /** A3 has fenced the predecessor before publishing this Host generation.
      * Pure reservations have never entered the inbox. */
     recoverNext(host: DEntryTaskHost) {
-      return hostTransaction(host, async (tx) => {
+      return hostTransaction(host, async (writer) => {
+        const { tx } = writer;
         const [row] = await tx<Row[]>`select * from allrice_d_entry_task_queue
           where person_id=${host.personId} and organization_id=${host.organizationId}
             and vm_id=${host.vmId} and state in ${tx(active)} and claim_generation<>${host.generation}
@@ -550,6 +614,7 @@ export function createDEntryTaskQueue(
           set state='recovering', claim_id=${randomUUID()}, claim_instance_id=${host.instanceId},
             claim_epoch=${host.leaseEpoch}, claim_generation=${host.generation}, updated_at=clock_timestamp() where id=${row.id} returning *`;
         if (!adopted) throw Error('D_ENTRY_TASK_QUEUE_LOST_RECOVERY');
+        await advance(writer, row.claim_generation!, adopted);
         return { kind: 'reconcile', task: claim(adopted) } as const;
       });
     },
@@ -574,7 +639,7 @@ export function createDEntryTaskQueue(
       joined?: DEntryTaskClaim,
     ) {
       const taskId = UuidSchema.parse(id);
-      return hostTransaction(host, async (tx) => {
+      return hostTransaction(host, async ({ tx }) => {
         const [row] = await tx<Row[]>`update allrice_d_entry_task_queue
           set state='recovering', claim_id=${randomUUID()}, updated_at=clock_timestamp()
           where id=${taskId} and person_id=${host.personId} and organization_id=${host.organizationId}
