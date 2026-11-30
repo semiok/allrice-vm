@@ -393,7 +393,7 @@ export function createDEntryScheduleReader(
       // gets a definitive retryable reply; unknown cleanup or writes do not.
       if (unavailable(error))
         throw new RemoteError(
-          'gateway/unavailable',
+          'schedule/unavailable',
           'ENTRY_ACTION_UNAVAILABLE',
           {},
         );

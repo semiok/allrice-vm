@@ -61,6 +61,10 @@ it('reads only the expected committed schedule domain and projects its native re
         tables: { tasks: { wrongKey: snapshot.tables.tasks.water } },
       }),
     ).toThrow('NATIVE_SCHEDULE_SNAPSHOT_UNAVAILABLE');
+    await writeFile(where, 'null');
+    await expect(
+      readNativeScheduleSnapshot(root, employee, signal),
+    ).rejects.toThrow('NATIVE_SCHEDULE_SNAPSHOT_UNAVAILABLE');
   } finally {
     await rm(root, { force: true, recursive: true });
   }

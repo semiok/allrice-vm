@@ -224,7 +224,12 @@ export async function prepareNativeWebLaunch(
     'utf8',
   );
   const scheduleSnapshotSource = await readFile(
-    new URL('../../dsh/allrice-native-schedule-snapshot.mjs', import.meta.url),
+    new URL(
+      modelAdapter
+        ? '../../dist/allrice-native-schedule-snapshot.mjs'
+        : '../../dsh/allrice-native-schedule-snapshot.mjs',
+      import.meta.url,
+    ),
     'utf8',
   );
   const modelOwner = `${directory}/owner-with-model.mjs`;

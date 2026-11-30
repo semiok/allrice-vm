@@ -55,7 +55,6 @@ export function registerScheduleManager() {
 }
 
 export function scheduleManagerSignal(): AbortSignal | undefined {
-  if (document.documentElement.inert) return;
   return (Reflect.get(document, managerKey) as AbortController | undefined)
     ?.signal;
 }

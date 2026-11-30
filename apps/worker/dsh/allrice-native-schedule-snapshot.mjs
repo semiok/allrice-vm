@@ -80,7 +80,9 @@ export async function readNativeScheduleSnapshot(root, employeeId, signal) {
     if (!unchanged(before, await file.stat({ bigint: true })))
       throw Error('NATIVE_SCHEDULE_SNAPSHOT_UNAVAILABLE');
     signal.throwIfAborted();
-    return JSON.parse(data.toString('utf8'));
+    const snapshot = JSON.parse(data.toString('utf8'));
+    if (snapshot === null) throw Error('NATIVE_SCHEDULE_SNAPSHOT_UNAVAILABLE');
+    return snapshot;
   } finally {
     await file.close();
   }

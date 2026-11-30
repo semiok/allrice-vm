@@ -275,6 +275,7 @@ it('reads a cold target without occupying a slot, retries, and hot-starts only o
     );
   f.prepareOwner.mockRejectedValueOnce(new PersonVmError('RUNTIME_NOT_READY'));
   await expect(remove()).rejects.toMatchObject({
+    code: 'schedule/unavailable',
     message: 'ENTRY_ACTION_UNAVAILABLE',
   });
   expect(f.runTarget).not.toHaveBeenCalled();

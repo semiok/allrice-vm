@@ -31,7 +31,7 @@
   gap: var(--dsw-radius-sm);
 }
 
-.warningTag {
+.notice .warningTag {
   min-width: 0;
   white-space: normal;
 }
