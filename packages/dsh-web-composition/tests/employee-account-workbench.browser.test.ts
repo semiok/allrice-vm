@@ -38,6 +38,7 @@ import {
   createDEntryAccountWorkbenchHandlers,
   type DEntryAccountDocument,
 } from '../../../apps/worker/src/d-entry/account-workbench-http';
+import { routeDEntryAccountWorkbenchRpc } from '../../../apps/worker/src/d-entry/account-workbench-owner';
 import { createAccountTaskRuntime } from '../../../apps/worker/src/native-web/account-task-runtime';
 import { employeeWebKernelOptions } from '../build-web-entry.mjs';
 import type { startEmployeeAccountWebEntry } from '../src/employee-account-entry';
@@ -1163,23 +1164,24 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               if (!target) throw Error('Missing fixture session');
               return { threadId: target.threadId, directory };
             },
-            async rpc(login, { endpoint, envelope }, signal) {
-              if (endpoint === 'session/prompt')
-                return runtime.prompt(login, envelope, signal);
-              const result = await page.request.post(
-                host.origin + '/api/' + endpoint,
-                {
-                  data: envelope,
-                  headers: {
-                    'content-type': 'application/json',
-                    origin: host.origin,
+            rpc: routeDEntryAccountWorkbenchRpc({
+              task: runtime,
+              async rpc(_login, { endpoint, envelope }) {
+                const result = await page.request.post(
+                  host.origin + '/api/' + endpoint,
+                  {
+                    data: envelope,
+                    headers: {
+                      'content-type': 'application/json',
+                      origin: host.origin,
+                    },
                   },
-                },
-              );
-              return new Response(new Uint8Array(await result.body()), {
-                status: result.status(),
-              });
-            },
+                );
+                return new Response(new Uint8Array(await result.body()), {
+                  status: result.status(),
+                });
+              },
+            }),
             async bundle({ reference }) {
               const result = await page.request.get(
                 host.origin + '/' + reference,

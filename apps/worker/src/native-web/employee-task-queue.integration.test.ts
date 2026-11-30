@@ -35,6 +35,13 @@ import {
 const suite =
   process.env.ALLRICE_RUN_DB_INTEGRATION === '1' ? describe : describe.skip;
 const signal = new AbortController().signal;
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
 type TransactionSql = Parameters<
   Parameters<DEntryTaskHostAuthority['withEvidenceWriter']>[1]
 >[0];
@@ -1158,8 +1165,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         f.initial,
       ),
     ).rejects.toMatchObject({ code: 'authorization_denied' });
-    const entered = Promise.withResolvers<void>();
-    const complete = Promise.withResolvers<void>();
+    const entered = deferred();
+    const complete = deferred();
     const rename = vi.fn(async () => {
       entered.resolve();
       await complete.promise;
@@ -1188,8 +1195,34 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       binding.nativeSessionId,
       signal,
     );
-    const nativeDispatched = Promise.withResolvers<void>();
-    const allowNativeReturn = Promise.withResolvers<void>();
+    const sessionLocked = deferred();
+    const releaseSessionLock = deferred();
+    const lockedSession = isolated.db.begin(async (tx) => {
+      await tx`select id from allrice_chat_sessions where id=${first.threadId} for no key update`;
+      sessionLocked.resolve();
+      await releaseSessionLock.promise;
+    });
+    try {
+      await Promise.race([sessionLocked.promise, lockedSession]);
+      const unexpectedWrite = vi.fn(async () => ({ title: 'Blocked' }));
+      await expect(
+        writeDEntryAccountSessionMetadata(
+          f.context,
+          first,
+          f.initial,
+          { title: 'Blocked' },
+          signal,
+          unexpectedWrite,
+        ),
+      ).rejects.toMatchObject({ code: '55P03' });
+      expect(unexpectedWrite).not.toHaveBeenCalled();
+    } finally {
+      releaseSessionLock.resolve();
+      await lockedSession;
+    }
+
+    const nativeDispatched = deferred();
+    const allowNativeReturn = deferred();
     let finished = false;
     const loseProjection = writeDEntryAccountSessionMetadata(
       f.context,

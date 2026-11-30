@@ -45,6 +45,17 @@ export type OpenAccountNativeCarrier = (input: {
   signal: AbortSignal;
 }) => Promise<NativeCarrier>;
 
+export function routeDEntryAccountWorkbenchRpc(
+  carrier: Pick<NativeCarrier, 'rpc'> & {
+    task: Pick<NativeCarrier['task'], 'prompt'>;
+  },
+): DEntryAccountDocument['rpc'] {
+  return (context, request, signal) =>
+    request.endpoint === 'session/prompt'
+      ? carrier.task.prompt(context, request.envelope, signal)
+      : carrier.rpc(context, request, signal);
+}
+
 const denied = () => new DataAccessError('authorization_denied');
 const reconnectGraceMs = 60_000;
 
@@ -272,12 +283,16 @@ export function createStageAAccountWorkbenchOwner(input: {
                   signal,
                   async (id, active) => {
                     if ('title' in change) {
+                      const existing = await history.readTitle(id, active);
+                      if (existing === change.title) return { title: existing };
                       await history.rename(id, change.title, active);
                       const title = await history.readTitle(id, active);
                       if (title === undefined)
                         throw new DEntryNativeUnavailable();
                       return { title };
                     }
+                    const archived = await history.readArchived(id, active);
+                    if (archived === change.archived) return { archived };
                     try {
                       await history.archive(
                         id,
@@ -317,11 +332,7 @@ export function createStageAAccountWorkbenchOwner(input: {
             void operation.then(joined, joined);
             return operation;
           },
-          rpc(next, request, active) {
-            if (request.endpoint === 'session/prompt')
-              return carrier.task.prompt(next, request.envelope, active);
-            return carrier.rpc(next, request, active);
-          },
+          rpc: routeDEntryAccountWorkbenchRpc(carrier),
           bundle: (request, active) => carrier.bundle(request, active),
           mux: (request) => carrier.mux(request),
         };
