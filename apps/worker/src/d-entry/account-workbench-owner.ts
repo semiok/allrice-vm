@@ -97,6 +97,7 @@ export function createStageAAccountWorkbenchOwner(input: {
         workspaceId: identity.workspaceId,
       };
       let pendingClose: Promise<void> | undefined;
+      let pendingRetirement: Promise<void> | undefined;
       let detachTimer: ReturnType<typeof setTimeout> | undefined;
       let retiring = false;
       const writes = new Set<Promise<unknown>>();
@@ -123,22 +124,36 @@ export function createStageAAccountWorkbenchOwner(input: {
       };
       revoked.addEventListener('abort', revoke, { once: true });
 
+      function retire() {
+        if (pendingRetirement) return pendingRetirement;
+        retiring = true;
+        clearTimeout(detachTimer);
+        detachTimer = undefined;
+        documents.delete(accountId);
+        pendingRetirement = Promise.allSettled([...writes]).then(async () => {
+          documentStop.abort();
+          await dispose();
+        });
+        return pendingRetirement;
+      }
+
       function setConnected(connected: boolean) {
         clearTimeout(detachTimer);
         detachTimer = undefined;
         // Keep the same authorized document during an ordinary native reconnect.
         // A failed bootstrap or a permanently disconnected tab cannot pin it.
-        if (!connected && !revoked.aborted)
-          detachTimer = setTimeout(
-            () => documentStop.abort(),
-            reconnectGraceMs,
-          ).unref();
+        if (!connected && !revoked.aborted && !retiring)
+          detachTimer = setTimeout(() => {
+            // dispose tracks a failed close for the owner shutdown.
+            void retire().catch(() => {});
+          }, reconnectGraceMs).unref();
       }
 
       async function assertCurrent(next: RequestContext, signal: AbortSignal) {
         const active = AbortSignal.any([signal, revoked]);
         active.throwIfAborted();
         if (
+          retiring ||
           next.actor.type !== 'user' ||
           next.actor.id !== identity.personId ||
           next.sessionId !== context.sessionId ||
@@ -190,13 +205,7 @@ export function createStageAAccountWorkbenchOwner(input: {
           vmId: binding.vmId,
           revoked,
           setConnected,
-          async retire() {
-            retiring = true;
-            documents.delete(accountId);
-            await Promise.allSettled([...writes]);
-            documentStop.abort();
-            await dispose();
-          },
+          retire,
           assertCurrent,
           directory,
           async select(next, { selection, operationId }, signal) {

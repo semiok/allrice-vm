@@ -402,54 +402,62 @@ export async function writeDEntryAccountSessionMetadata(
     employeeInstanceId: selection.employeeInstanceId,
   });
   const scope = { ...context, workspaceId: identity.workspaceId };
-  return getDatabase().begin(async (tx) => {
-    signal.throwIfAborted();
-    await assertDEntryAccountHostWriter(tx, host, true);
-    const employee = await getEmployeeInstance(
-      scope,
-      selection.employeeInstanceId,
-      tx,
-    );
-    const locked = await resolveEmployeeSessionInstance(
-      scope,
-      employee.assignmentId,
-      employee.id,
-      tx,
-    );
-    if (
-      locked.revision !== identity.employeeRevision ||
-      locked.source.employeeVersionId !== identity.employeeVersionId
-    )
-      return deny();
-    const policy = await readDEntryReleasePolicy(tx, true);
-    if (selectDEntryGeneration(policy, identity) !== '4.0') return deny();
-    const [session] = await tx<{ archived_at: Date | null }[]>`
+  // Own and join the Guest call even if the SQL connection closes before it
+  // returns. A lost commit or projection must fail this request without replay.
+  return withDedicatedCallerTransaction(
+    getDatabase(),
+    async (tx) => {
+      signal.throwIfAborted();
+      await tx`set local lock_timeout = '500ms'`;
+      await tx`set local statement_timeout = '1500ms'`;
+      await assertDEntryAccountHostWriter(tx, host, true);
+      const employee = await getEmployeeInstance(
+        scope,
+        selection.employeeInstanceId,
+        tx,
+      );
+      const locked = await resolveEmployeeSessionInstance(
+        scope,
+        employee.assignmentId,
+        employee.id,
+        tx,
+      );
+      if (
+        locked.revision !== identity.employeeRevision ||
+        locked.source.employeeVersionId !== identity.employeeVersionId
+      )
+        return deny();
+      const policy = await readDEntryReleasePolicy(tx, true);
+      if (selectDEntryGeneration(policy, identity) !== '4.0') return deny();
+      const [session] = await tx<{ archived_at: Date | null }[]>`
       select archived_at from allrice_chat_sessions
       where id=${selection.threadId} and organization_id=${identity.organizationId}
         and workspace_id=${identity.workspaceId} and owner_id=${identity.personId}
         and employee_instance_id=${identity.employeeInstanceId} and execution_generation='4.0' and visibility='private'
       for no key update`;
-    if (!session || ('title' in change && session.archived_at !== null))
-      return deny();
-    const root = await readAccountSessionChangePin(
-      tx,
-      { ...identity, threadId: selection.threadId },
-      host,
-    );
-    signal.throwIfAborted();
-    const result = await invoke(root.rootNativeSessionId, signal);
-    signal.throwIfAborted();
-    if ('activity' in result) return result;
-    const update =
-      'title' in change && 'title' in result
-        ? tx`title=${ChatSessionSchema.shape.title.parse(result.title)}`
-        : 'archived' in change && 'archived' in result
-          ? tx`archived_at=case when ${result.archived} then coalesce(archived_at, clock_timestamp()) else null end,
+      if (!session || ('title' in change && session.archived_at !== null))
+        return deny();
+      const root = await readAccountSessionChangePin(
+        tx,
+        { ...identity, threadId: selection.threadId },
+        host,
+      );
+      signal.throwIfAborted();
+      const result = await invoke(root.rootNativeSessionId, signal);
+      signal.throwIfAborted();
+      if ('activity' in result) return result;
+      const update =
+        'title' in change && 'title' in result
+          ? tx`title=${ChatSessionSchema.shape.title.parse(result.title)}`
+          : 'archived' in change && 'archived' in result
+            ? tx`archived_at=case when ${result.archived} then coalesce(archived_at, clock_timestamp()) else null end,
              pinned_at=case when ${result.archived} then null else pinned_at end`
-          : deny();
-    await tx`update allrice_chat_sessions set ${update} where id=${selection.threadId}`;
-    return null;
-  });
+            : deny();
+      await tx`update allrice_chat_sessions set ${update} where id=${selection.threadId}`;
+      return null;
+    },
+    signal,
+  );
 }
 
 async function lockRunningVm(

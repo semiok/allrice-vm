@@ -1188,6 +1188,49 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       binding.nativeSessionId,
       signal,
     );
+    const nativeDispatched = Promise.withResolvers<void>();
+    const allowNativeReturn = Promise.withResolvers<void>();
+    let finished = false;
+    const loseProjection = writeDEntryAccountSessionMetadata(
+      f.context,
+      first,
+      f.initial,
+      { title: 'Unconfirmed projection' },
+      signal,
+      async () => {
+        nativeDispatched.resolve();
+        await allowNativeReturn.promise;
+        return { title: 'Unconfirmed projection' };
+      },
+    ).then(
+      () => {
+        finished = true;
+        throw Error('Expected interrupted history projection');
+      },
+      (error: unknown) => {
+        finished = true;
+        return error;
+      },
+    );
+    try {
+      await Promise.race([nativeDispatched.promise, loseProjection]);
+      const holders = await isolated.db<{ pid: number }[]>`
+        select pid from pg_locks where
+          locktype='relation' and relation='allrice_d_entry_account_hosts'::regclass
+          and mode='RowShareLock' and granted and pid<>pg_backend_pid()`;
+      expect(holders).toHaveLength(1);
+      expect(
+        await isolated.db`select pg_terminate_backend(${holders[0]!.pid}, 1000) as terminated`,
+      ).toEqual([{ terminated: true }]);
+      expect(finished).toBe(false);
+    } finally {
+      allowNativeReturn.resolve();
+      expect(await loseProjection).toBeInstanceOf(Error);
+    }
+    expect(
+      await isolated.db`select title from allrice_chat_sessions where id=${first.threadId}`,
+    ).toEqual([{ title: 'Renamed in native' }]);
+
     await writeDEntryAccountSessionMetadata(
       f.context,
       first,
