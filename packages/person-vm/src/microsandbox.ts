@@ -1817,18 +1817,12 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     profile: PersonVmLaunchProfile,
     attachedMount?: string,
   ) {
-    const configured =
-      this.launch ??
-      checkedPersonVmLaunchProfile({
-        imageRef: this.options.image,
-        imageDigest: this.options.image.split('@')[1]!,
-        platform: 'linux/arm64',
-        memoryMiB: this.memoryMiB,
-        readOnlyVolumes: [],
-      });
+    const configured = this.launch;
     if (
+      !configured ||
+      !this.options.launch?.workDisk ||
       JSON.stringify(checkedPersonVmLaunchProfile(profile)) !==
-      JSON.stringify(configured)
+        JSON.stringify(configured)
     )
       throw new PersonVmError('PROVIDER_FAILED');
     await scope.assertCurrent();
@@ -1846,6 +1840,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       !guestRoot?.startsWith('/opt/allrice/dsh/') ||
       !runtimeDigest ||
       !/^[a-f0-9]{64}$/.test(runtimeDigest) ||
+      !artifact?.launch?.workDisk ||
       !artifact?.sandboxSha256
     )
       throw new PersonVmError('PROVIDER_FAILED');

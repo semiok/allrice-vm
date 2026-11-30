@@ -643,6 +643,41 @@ it.each([
   checkFailedStartupCleanup,
 );
 
+it('requires the sealed writable work disk before attesting an account Guest', async () => {
+  const f = await library();
+  const binding = accountVm();
+  const socket = await mkdtemp('/tmp/v');
+  dirs.push(socket);
+  const native = new MicrosandboxPersonVm({
+    binary: '/fixture/msb',
+    libkrunfw: '/fixture/libkrunfw',
+    agentd: '/fixture/agentd',
+    image: profile.imageRef,
+    memoryMiB: profile.memoryMiB,
+    socketRoot: socket,
+    rootDiskGiB: 8,
+    launch: {
+      artifactRoot: f.dir,
+      probeSha256: f.probeSha256,
+      organizationId: binding.organizationId,
+      profile: f.selected,
+      imageProof: { manifestJson, configJson },
+    },
+  });
+  await expect(
+    native.attestAccountGuest(
+      {
+        binding,
+        signal,
+        async assertCurrent() {
+          throw Error('account attestation must stop before querying the VM');
+        },
+      },
+      f.selected,
+    ),
+  ).rejects.toMatchObject(failure);
+});
+
 async function checkFailedStartupCleanup(
   scenario: 'legacy' | 'with work disk' | 'work disk replaced during pull',
 ) {
