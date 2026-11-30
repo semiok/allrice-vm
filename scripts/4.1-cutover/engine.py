@@ -311,6 +311,7 @@ def _resume(plan, store, control, journal, approval, inject, clock):
             activation = digest(receipts["verify"])
             terminal = opened(plan, receipts["freeze"]["fence"], activation)
             if equal(observed, terminal):
+                store.verify_opened_generation(plan, marker(), receipts["initialize"]["root"])
                 if step == "activate":
                     journal.advance(terminal)
                 return {"status": "complete", "receipt": terminal}
@@ -409,5 +410,6 @@ def _resume(plan, store, control, journal, approval, inject, clock):
             inject("after-open")
             if not equal(control.read(), terminal):
                 raise Blocked("new admission commit is not confirmed")
+            store.verify_opened_generation(plan, marker(), receipts["initialize"]["root"])
             result = terminal
         journal.advance(result)

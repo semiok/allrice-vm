@@ -490,3 +490,11 @@ class LocalStorage:
             ):
                 raise Blocked("new generation contains unexpected storage")
             return actual
+
+    def verify_opened_generation(self, plan, marker, prepared_root):
+        with directory(plan.new_name, self.fds["generations"]) as root:
+            actual = identity(os.fstat(root))
+            if not equal(actual, prepared_root) or not equal(
+                read_json(root, "generation.json"), {**marker, "root": actual},
+            ):
+                raise Blocked("opened generation root disagrees with the preparation receipt")

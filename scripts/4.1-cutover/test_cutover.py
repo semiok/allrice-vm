@@ -497,6 +497,19 @@ class Cutover(unittest.TestCase):
             f.run()
         self.assertEqual(f.read(JOURNAL)["next"], "activate")
 
+    def test_committed_activation_requires_the_prepared_generation_inode(self):
+        f = self.fixture("archive")
+        token = self.approve(f)
+        f.crash("after-open", token)
+        generation = f.root / f.plan.new_path
+        original = generation.with_name("original-generation")
+        generation.rename(original)
+        generation.mkdir(mode=0o700)
+        (generation / "generation.json").write_bytes((original / "generation.json").read_bytes())
+        with self.assertRaisesRegex(Blocked, "opened generation root disagrees"):
+            f.run()
+        self.assertEqual(f.read(JOURNAL)["next"], "activate")
+
     def test_fence_drift_at_resume_is_refused_without_retiring_legacy(self):
         f = self.fixture()
         token = self.approve(f)
