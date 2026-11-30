@@ -3,6 +3,7 @@ import {
   lstat,
   mkdtemp,
   open,
+  readFile,
   readdir,
   realpath,
   rename,
@@ -351,6 +352,16 @@ const issuedWorkDisks = new WeakMap<
   Readonly<{ owner: PersonVmWorkDiskOwner; mount: string }>
 >();
 
+async function assertSameLinuxMount(directory: number, file: number) {
+  const ids = await Promise.all(
+    [directory, file].map(async (fd) => {
+      const info = await readFile(`/proc/self/fdinfo/${fd}`, 'utf8');
+      return /^mnt_id:\s*([1-9]\d*)$/m.exec(info)?.[1];
+    }),
+  );
+  if (!ids[0] || ids[0] !== ids[1]) invalid();
+}
+
 async function workDiskIdentity(
   owner: PersonVmWorkDiskOwner,
   binding: PersonVmBinding,
@@ -372,35 +383,44 @@ async function workDiskIdentity(
     (await realpath(hostPath)) !== hostPath
   )
     invalid();
-  const handle = await open(
-    hostPath,
-    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+  const directory = await open(
+    mount,
+    constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
   );
   try {
-    const opened = await handle.stat({ bigint: true });
-    const named = await lstat(hostPath, { bigint: true });
-    const directory = await lstat(mount, { bigint: true });
-    owned(opened);
-    if (
-      !directory.isDirectory() ||
-      opened.dev !== directory.dev ||
-      !opened.isFile() ||
-      opened.nlink !== 1n ||
-      mode(opened) !== 0o600 ||
-      named.dev !== opened.dev ||
-      named.ino !== opened.ino ||
-      named.nlink !== 1n
-    )
-      invalid();
-    signal.throwIfAborted();
-    return Object.freeze({
+    const file = await open(
       hostPath,
-      device: String(opened.dev),
-      inode: String(opened.ino),
-      accountImage: Object.freeze({ device, inode }),
-    });
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
+    try {
+      const opened = await file.stat({ bigint: true });
+      const named = await lstat(hostPath, { bigint: true });
+      const volume = await directory.stat({ bigint: true });
+      owned(opened);
+      if (
+        opened.dev !== volume.dev ||
+        !opened.isFile() ||
+        opened.nlink !== 1n ||
+        mode(opened) !== 0o600 ||
+        named.dev !== opened.dev ||
+        named.ino !== opened.ino ||
+        named.nlink !== 1n
+      )
+        invalid();
+      if (process.platform === 'linux')
+        await assertSameLinuxMount(directory.fd, file.fd);
+      signal.throwIfAborted();
+      return Object.freeze({
+        hostPath,
+        device: String(opened.dev),
+        inode: String(opened.ino),
+        accountImage: Object.freeze({ device, inode }),
+      });
+    } finally {
+      await file.close();
+    }
   } finally {
-    await handle.close();
+    await directory.close();
   }
 }
 
@@ -882,6 +902,19 @@ export async function readonlyArtifactReference(
   if (c ? !digest(descriptorSha256) : !launch || descriptorSha256 !== undefined)
     invalid();
   const path = join(home, READONLY_ARTIFACT_REFERENCE);
+  // The mounted filesystem's device number can change across detach/attach.
+  // Keep it in live custody checks, and persist the stable backing identities.
+  const work = launch?.workDisk;
+  const savedLaunch = work
+    ? {
+        ...launch,
+        workDisk: {
+          hostPath: work.hostPath,
+          inode: work.inode,
+          accountImage: work.accountImage,
+        },
+      }
+    : launch;
   function reference(runtimeDisk?: ReadonlyDshRuntimeDisk) {
     return {
       version: launch ? 3 : 2,
@@ -889,7 +922,9 @@ export async function readonlyArtifactReference(
       personId: binding.personId,
       ...c,
       ...(c ? { descriptorSha256 } : {}),
-      ...(launch ? { organizationId: binding.organizationId, launch } : {}),
+      ...(savedLaunch
+        ? { organizationId: binding.organizationId, launch: savedLaunch }
+        : {}),
       ...(controls ? { commandMemorySha256: controls.sha256 } : {}),
       ...(runtimeDisk
         ? {

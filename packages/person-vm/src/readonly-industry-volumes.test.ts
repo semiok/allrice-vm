@@ -586,6 +586,54 @@ it('requires an issued receipt for the current account/instance/lease and the or
   await expect(resolve()).rejects.toMatchObject(failure);
 });
 
+it('keeps the retained mount seal valid when the same attached filesystem is renumbered', async () => {
+  const f = await library();
+  const binding = accountVm();
+  await writeFile(join(f.dir, ACCOUNT_WORK_DISK_NAME), 'account backing', {
+    mode: 0o600,
+  });
+  const receipt = await issuePersonVmWorkDisk(
+    diskOwner(binding, f.dir),
+    binding,
+    f.dir,
+    signal,
+  );
+  const launch = await f.resolve(f.selected, signal, { binding, receipt });
+  const workDisk = launch.workDisk!;
+  const reference = (create: boolean, selected: typeof launch) =>
+    readonlyArtifactReference(
+      f.dir,
+      binding,
+      undefined,
+      create,
+      signal,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      selected,
+    );
+  await reference(true, launch);
+  await expect(
+    reference(false, {
+      ...launch,
+      workDisk: { ...workDisk, device: '999999' },
+    }),
+  ).resolves.toBeUndefined();
+  await expect(
+    reference(false, { ...launch, workDisk: { ...workDisk, inode: '999999' } }),
+  ).rejects.toMatchObject(failure);
+  await expect(
+    reference(false, {
+      ...launch,
+      workDisk: {
+        ...workDisk,
+        accountImage: { ...workDisk.accountImage, inode: '999999' },
+      },
+    }),
+  ).rejects.toMatchObject(failure);
+});
+
 it.each([
   'legacy',
   'with work disk',
