@@ -207,7 +207,7 @@ export function createEmployeeTaskDispatcher(input: {
       // A rejected resume does not disprove the original attempt's effects.
       await queue.uncertain(host, armed);
     } else {
-      await queue.unsent(host, armed, false);
+      await queue.terminal(host, armed, 'failed', receipt.receiptId);
     }
   }
 

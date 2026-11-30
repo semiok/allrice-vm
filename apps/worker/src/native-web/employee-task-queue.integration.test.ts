@@ -252,6 +252,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
   it('shares N across employees and schedules, admits the oldest eligible task and serializes a Session', async () => {
     const f = await setup();
     expect((await f.queue.read(f.context)).activeLimit).toBe(4);
+    expect(await f.queue.readHostActivity(f.initial)).toEqual({
+      queued: 0,
+      active: 0,
+      uncertain: 0,
+    });
     await f.queue.configureAccount(f.initial.personId, 2);
     const a1 = await f.prompt(f.a);
     const a2 = await f.prompt(f.a);

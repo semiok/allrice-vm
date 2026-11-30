@@ -112,12 +112,9 @@ function claim(row: Row): DEntryTaskClaim {
 }
 
 async function lockQuota(tx: TransactionSql, personId: string) {
-  await tx`insert into allrice_d_entry_task_quotas(person_id)
-    values (${personId}) on conflict (person_id) do nothing`;
   const [row] = await tx<{ active_limit: number }[]>`select active_limit
     from allrice_d_entry_task_quotas where person_id=${personId} for update`;
-  if (!row) return deny();
-  return row.active_limit;
+  return row?.active_limit ?? null;
 }
 
 async function currentHost(tx: TransactionSql, host: PersonVmBinding) {
@@ -171,7 +168,11 @@ export function createDEntryTaskQueue(db = getDatabase()) {
   ) {
     return transaction(async (tx) => {
       if (!(await currentHost(tx, host))) return null;
-      return fn(tx, await lockQuota(tx, host.personId));
+      // Every persisted task already has a quota row. Do not create one while
+      // holding the VM lock: inserting it can acquire a user FK lock in the
+      // opposite order to identity/VM lifecycle writers.
+      const limit = await lockQuota(tx, host.personId);
+      return limit === null ? null : fn(tx, limit);
     });
   }
 
@@ -196,7 +197,17 @@ export function createDEntryTaskQueue(db = getDatabase()) {
         return deny();
       const binding = origin.binding;
       const login = await authorize(tx, binding, input.requestId);
-      await lockQuota(tx, binding.personId);
+      const [available] = await tx`select s.id from allrice_chat_sessions s
+        join allrice_employee_instances e on e.id=s.employee_instance_id
+        where s.id=${binding.threadId} and s.organization_id=${binding.organizationId}
+          and s.workspace_id=${binding.workspaceId} and s.owner_id=${binding.personId}
+          and s.employee_instance_id=${binding.employeeInstanceId} and s.archived_at is null
+          and s.visibility='private' and s.execution_generation='4.0' and e.archived_at is null
+        for share of s,e`;
+      if (!available) return deny();
+      await tx`insert into allrice_d_entry_task_quotas(person_id)
+        values (${binding.personId}) on conflict (person_id) do nothing`;
+      if ((await lockQuota(tx, binding.personId)) === null) return deny();
       signal.throwIfAborted();
       const [inserted] = await tx<
         { id: string; state: DEntryTaskQueueState }[]
@@ -301,11 +312,6 @@ export function createDEntryTaskQueue(db = getDatabase()) {
             binding.employeeInstanceId,
             tx,
           );
-          const [available] = await tx`select s.id from allrice_chat_sessions s
-          join allrice_employee_instances e on e.id=s.employee_instance_id
-          where s.id=${binding.threadId} and s.archived_at is null and e.archived_at is null
-          for share of s,e`;
-          if (!available) return deny();
           return context.sessionId;
         },
         signal,
@@ -458,7 +464,8 @@ export function createDEntryTaskQueue(db = getDatabase()) {
     /** A3 samples under its Host lifecycle fence. Unknown active work must
      * keep the VM live; null means the caller no longer owns this lease. */
     readHostActivity(host: PersonVmBinding) {
-      return hostTransaction(host, async (tx) => {
+      return transaction(async (tx) => {
+        if (!(await currentHost(tx, host))) return null;
         const [row] = await tx<
           { queued: number; active: number; uncertain: number }[]
         >`
@@ -521,7 +528,8 @@ export function createDEntryTaskQueue(db = getDatabase()) {
       return transaction(async (tx) => {
         if (!(await readContentPrincipal(context, tx, true))?.writable)
           return deny();
-        await lockQuota(tx, context.actor.id);
+        if ((await lockQuota(tx, context.actor.id)) === null)
+          throw new DataAccessError('not_found');
         const [row] = await tx<{ state: DEntryTaskQueueState }[]>`select state
           from allrice_d_entry_task_queue q where q.id=${taskId} and ${visible(tx, context)}`;
         if (!row) throw new DataAccessError('not_found');

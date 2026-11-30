@@ -61,8 +61,8 @@ export function useNativeTaskQueue(
       : empty;
 
   useEffect(() => {
-    const requestHeaders = headers;
-    if (!requestHeaders) return;
+    if (!headers) return;
+    const requestHeaders: HeadersInit = headers;
     const controller = new AbortController();
     const { signal } = controller;
     let timer: ReturnType<typeof setTimeout> | undefined;
