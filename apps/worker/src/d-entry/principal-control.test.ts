@@ -110,6 +110,18 @@ it(
       );
       expect(f.control.holdsTerminal()).toBe(false);
 
+      invoke.mockRejectedValueOnce(
+        new RemoteError('remote-access/denied', 'Terminal is disabled', {
+          action: 'terminal/create',
+          reason: 'method-unavailable',
+        }),
+      );
+      await expect(create('disabled-terminal')).rejects.toHaveProperty(
+        'code',
+        'remote-access/denied',
+      );
+      expect(f.control.holdsTerminal()).toBe(false);
+
       await create('same-key');
       invoke.mockImplementationOnce(async () => {
         reentering.resolve();

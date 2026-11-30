@@ -727,7 +727,10 @@ export function createDEntryPrincipalControl(
                     const code = String(result.error?.code);
                     if (
                       code === 'terminal/limit-reached' ||
-                      code === 'gateway/arguments-invalid'
+                      code === 'gateway/arguments-invalid' ||
+                      (result.error?.code === 'remote-access/denied' &&
+                        result.error.details?.action === 'terminal/create' &&
+                        result.error.details?.reason === 'method-unavailable')
                     )
                       terminalSettlement = 'unallocated';
                     // These rc.2 prompt-specific failures precede inbox
