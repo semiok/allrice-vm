@@ -13,17 +13,10 @@ export interface EmployeePluginGrant {
   readonly revision: number;
 }
 
-export interface EmployeePluginAccess {
-  /** Current projection of the authenticated module binding for this owner. */
-  getGrant(scope: EmployeePluginScope): EmployeePluginGrant | null;
-  /** Notify on revoke or replacement of the projected grant. */
-  subscribe(listener: () => void): () => void;
-  /** Recheck the exact grant through an authenticated server boundary. */
-  revalidate(
-    scope: EmployeePluginScope,
-    grant: EmployeePluginGrant,
-    signal: AbortSignal,
-  ): Promise<boolean>;
+export interface EmployeePluginSelection {
+  readonly scope: EmployeePluginScope;
+  /** Current server-issued resource scope. Aborts at the start of a handoff. */
+  readonly signal: AbortSignal;
 }
 
 export interface EmployeePluginWriteTarget {

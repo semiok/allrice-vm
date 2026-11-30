@@ -6,8 +6,9 @@ import {
   EmployeePluginUnavailableError,
   sameEmployeePluginGrant,
   sameEmployeePluginScope,
-  type EmployeePluginAccess,
+  type EmployeePluginGrant,
   type EmployeePluginScope,
+  type EmployeePluginSelection,
   type EmployeePluginWriteTarget,
 } from './employee-plugin-carrier-authority';
 import {
@@ -18,14 +19,20 @@ import {
 export interface EmployeePluginCarrierOwner {
   readonly signal: AbortSignal;
   /** Resolve only an application-registered native address in the owner scope. */
-  resolveScope(id: PluginNativeSessionId): EmployeePluginScope | null;
+  resolveScope(id: PluginNativeSessionId): EmployeePluginSelection | null;
+  readGrant(
+    scope: EmployeePluginScope,
+    moduleId: string,
+    signal: AbortSignal,
+  ): Promise<EmployeePluginGrant | null>;
   subscribe(listener: () => void): () => void;
 }
 
 export interface EmployeePluginPanel {
   readonly signal: AbortSignal;
   returnToChat(): void;
-  /** The endpoint must also check the supplied grant in its write transaction. */
+  /** The endpoint must check the supplied grant in its write transaction.
+   * Surface an explicit access denial as EmployeePluginUnavailableError. */
   write<T>(
     submit: (target: EmployeePluginWriteTarget) => Promise<T>,
   ): Promise<T>;
@@ -33,13 +40,14 @@ export interface EmployeePluginPanel {
 
 export interface EmployeePluginRegistration {
   readonly moduleId: string;
-  readonly access: EmployeePluginAccess;
   readonly Panel: ComponentType<EmployeePluginPanel>;
+  /** An observed revocation can only invalidate a lease. Grants come from the owner. */
+  subscribeRevoked(listener: () => void): () => void;
 }
 
 export interface EmployeePluginCarrier {
   register(registration: EmployeePluginRegistration): () => void;
-  open(moduleId: string): Promise<void>;
+  open(moduleId: string, restoreFocus?: () => void): Promise<void>;
 }
 
 declare module '@deepseek-ai/cordis' {
@@ -70,6 +78,7 @@ export function bindEmployeePluginCarrier(
       };
       type Active = Use & {
         readonly key: MainPanelId;
+        readonly grant: EmployeePluginGrant;
         readonly panel: EmployeePluginPanel;
       };
       let pending: Use | undefined;
@@ -116,7 +125,7 @@ export function bindEmployeePluginCarrier(
       native.provide('allriceEmployeePluginCarrier', {
         register(registration) {
           ownerSignal.throwIfAborted();
-          const { moduleId, access, Panel } = registration;
+          const { moduleId, Panel } = registration;
           if (registrations.has(moduleId))
             throw new Error(`Duplicate employee plugin: ${moduleId}`);
           const key = keyFor(moduleId);
@@ -146,7 +155,10 @@ export function bindEmployeePluginCarrier(
             }),
           );
           registrations.set(moduleId, registration);
-          const offAccess = access.subscribe(checkOwner);
+          const offAccess = registration.subscribeRevoked(() => {
+            if (pending?.registration === registration) pending.abort.abort();
+            if (active?.registration === registration) exit(active, true);
+          });
           const dispose = () => {
             if (registrations.get(moduleId) !== registration) return;
             registrations.delete(moduleId);
@@ -159,35 +171,35 @@ export function bindEmployeePluginCarrier(
           if (ownerSignal.aborted) dispose();
           return dispose;
         },
-        async open(moduleId) {
+        async open(moduleId, restoreFocus) {
           const registration = registrations.get(moduleId);
-          const scopeSnapshot = getScope();
-          const grantSnapshot =
-            registration &&
-            scopeSnapshot &&
-            registration.access.getGrant(scopeSnapshot);
+          const selection = getScope();
           if (
             ownerSignal.aborted ||
             !registration ||
-            !scopeSnapshot ||
-            !grantSnapshot ||
-            grantSnapshot.release.moduleId !== moduleId
+            !selection ||
+            selection.signal.aborted
           )
             throw new EmployeePluginUnavailableError();
 
-          const scope = Object.freeze({ ...scopeSnapshot });
-          const grant = Object.freeze({
-            revision: grantSnapshot.revision,
-            release: Object.freeze({ ...grantSnapshot.release }),
-          });
+          const scope = Object.freeze({ ...selection.scope });
           pending?.abort.abort();
           const abort = new AbortController();
-          const signal = AbortSignal.any([ownerSignal, abort.signal]);
-          const current = () =>
-            !signal.aborted &&
-            registrations.get(moduleId) === registration &&
-            sameEmployeePluginScope(scope, getScope()) &&
-            sameEmployeePluginGrant(grant, registration.access.getGrant(scope));
+          const signal = AbortSignal.any([
+            ownerSignal,
+            selection.signal,
+            abort.signal,
+          ]);
+          signal.addEventListener('abort', checkOwner, { once: true });
+          const current = () => {
+            if (signal.aborted || registrations.get(moduleId) !== registration)
+              return false;
+            const next = getScope();
+            return (
+              next?.signal === selection.signal &&
+              sameEmployeePluginScope(scope, next.scope)
+            );
+          };
           const attempt = { registration, abort, current };
           pending = attempt;
           try {
@@ -195,39 +207,65 @@ export function bindEmployeePluginCarrier(
               signal,
               native.layout.beginNavigation(),
             ]);
-            if (
-              !(await registration.access.revalidate(
-                scope,
-                grant,
-                openSignal,
-              )) ||
-              !current() ||
-              openSignal.aborted
-            )
+            const grantSnapshot = await owner.readGrant(
+              scope,
+              moduleId,
+              openSignal,
+            );
+            if (!current() || openSignal.aborted)
               throw new EmployeePluginUnavailableError();
-            if (active?.registration === registration && active.current())
-              return;
+            if (!grantSnapshot || grantSnapshot.release.moduleId !== moduleId) {
+              if (active?.registration === registration) exit(active, true);
+              throw new EmployeePluginUnavailableError();
+            }
+            const grant = Object.freeze({
+              revision: grantSnapshot.revision,
+              release: Object.freeze({ ...grantSnapshot.release }),
+            });
+            if (active?.registration === registration && active.current()) {
+              if (sameEmployeePluginGrant(active.grant, grant)) return;
+              exit(active, true);
+              throw new EmployeePluginUnavailableError();
+            }
             const use: Active = {
               ...attempt,
               key: keyFor(moduleId),
+              grant,
               panel: {
                 signal,
-                returnToChat: () => exit(use, true),
+                returnToChat() {
+                  if (active !== use) return;
+                  exit(use, true);
+                  restoreFocus?.();
+                },
                 async write(submit) {
                   if (active !== use || !current())
                     throw new EmployeePluginUnavailableError();
-                  const allowed = await registration.access.revalidate(
-                    scope,
-                    grant,
-                    signal,
-                  );
-                  if (!allowed || active !== use || !current()) {
-                    exit(use, true);
-                    throw new EmployeePluginUnavailableError();
+                  try {
+                    const fresh = await owner.readGrant(
+                      scope,
+                      moduleId,
+                      signal,
+                    );
+                    if (
+                      !sameEmployeePluginGrant(grant, fresh) ||
+                      active !== use ||
+                      !current()
+                    )
+                      throw new EmployeePluginUnavailableError();
+                    const result = await submit({ scope, grant, signal });
+                    if (active !== use || !current())
+                      throw new EmployeePluginUnavailableError();
+                    return result;
+                  } catch (error) {
+                    if (
+                      !current() ||
+                      (error instanceof Error &&
+                        error.name === 'EmployeePluginUnavailableError')
+                    )
+                      exit(use, true);
+                    throw error;
                   }
-                  const result = await submit({ scope, grant, signal });
-                  signal.throwIfAborted();
-                  return result;
                 },
               },
             };
@@ -241,6 +279,7 @@ export function bindEmployeePluginCarrier(
             }
           } finally {
             if (pending === attempt) pending = undefined;
+            if (active?.abort !== abort) abort.abort();
           }
         },
       });

@@ -12,6 +12,8 @@ import type {
   EmployeePluginScope,
 } from '../src/employee-plugin-carrier-authority';
 import type { PluginNativeSessionId } from '../src/employee-plugin-carrier-selection';
+import { EmployeePluginUnavailableError } from '../src/employee-plugin-carrier-authority';
+import { readEmployeePluginGrant } from '../src/employee-plugin-carrier-http';
 
 type RenderPanel = () => ReactElement<{
   children: ReactElement<EmployeePluginPanel>;
@@ -62,6 +64,7 @@ function fixture() {
   const mounted = observable<PluginNativeSessionId | undefined>(session);
   const retainedBy = observable({ retainedBy: { mainView: 1 } });
   const lifetime = new AbortController();
+  const resource = new AbortController();
   const panelInfo = observable({ activePanelId: null as MainPanelId | null });
   const slots = new Map<MainPanelId, RenderPanel>();
   let navigation = new AbortController();
@@ -99,20 +102,22 @@ function fixture() {
     plugin: ({ apply }: { apply(ctx: Context): void }) =>
       apply(native as unknown as Context),
   } as unknown as Context;
+  const authorize = vi.fn(async () => access.getSnapshot());
   bindEmployeePluginCarrier(ctx, {
     signal: lifetime.signal,
-    resolveScope: (id) => (id === session ? owner.getSnapshot() : null),
+    resolveScope(id) {
+      const current = owner.getSnapshot();
+      return id === session && current
+        ? { scope: current, signal: resource.signal }
+        : null;
+    },
+    readGrant: authorize,
     subscribe: owner.subscribe,
   });
-  const authorize = vi.fn(async () => true);
   const unregister = carrier.register({
     moduleId,
     Panel: () => null,
-    access: {
-      getGrant: access.getSnapshot,
-      subscribe: access.subscribe,
-      revalidate: authorize,
-    },
+    subscribeRevoked: access.subscribe,
   });
   const current = () => panelInfo.getSnapshot().activePanelId;
   const panel = () => slots.get(current()!)!()!.props.children.props;
@@ -121,6 +126,7 @@ function fixture() {
     owner,
     scope,
     lifetime,
+    resource,
     access,
     grant,
     authorize,
@@ -160,11 +166,11 @@ it.each([
 
 it('refuses a delayed open after the original grant is replaced', async () => {
   const f = fixture();
-  const checked = Promise.withResolvers<boolean>();
+  const checked = Promise.withResolvers<EmployeePluginGrant>();
   f.authorize.mockReturnValueOnce(checked.promise);
   const opening = f.carrier.open(f.moduleId);
   f.access.set({ ...f.grant, revision: f.grant.revision + 1 });
-  checked.resolve(true);
+  checked.resolve(f.grant);
   await expect(opening).rejects.toThrow('unavailable');
   expect(f.current()).toBeNull();
 });
@@ -174,15 +180,59 @@ it('refuses an in-flight write before dispatch when its module is revoked', asyn
   await f.carrier.open(f.moduleId);
   const panel = f.panel();
   const submit = vi.fn(async () => 'committed');
-  const checked = Promise.withResolvers<boolean>();
+  const checked = Promise.withResolvers<EmployeePluginGrant>();
   f.authorize.mockReturnValueOnce(checked.promise);
   const writing = panel.write(submit);
   f.access.set(null);
   expect(f.current()).toBeNull();
-  checked.resolve(true);
+  checked.resolve(f.grant);
   await expect(writing).rejects.toThrow('unavailable');
   expect(submit).not.toHaveBeenCalled();
   await expect(f.carrier.open(f.moduleId)).rejects.toThrow('unavailable');
+});
+
+it('cancels a dispatched write before the next native thread is visible', async () => {
+  const f = fixture();
+  await f.carrier.open(f.moduleId);
+  const panel = f.panel();
+  const started = Promise.withResolvers<void>();
+  const submitted = Promise.withResolvers<string>();
+  const writing = panel.write(() => {
+    started.resolve();
+    return submitted.promise;
+  });
+  await started.promise;
+  f.resource.abort();
+  expect(f.current()).toBeNull();
+  expect(panel.signal.aborted).toBe(true);
+  submitted.resolve('late receipt');
+  await expect(writing).rejects.toThrow('unavailable');
+  await expect(f.carrier.open(f.moduleId)).rejects.toThrow('unavailable');
+});
+
+it('exits on an authoritative open denial or write denial before receiving any notification', async () => {
+  const f = fixture();
+  await f.carrier.open(f.moduleId);
+  const original = f.panel();
+  f.authorize.mockResolvedValueOnce(null);
+  await expect(f.carrier.open(f.moduleId)).rejects.toThrow('unavailable');
+  expect(original.signal.aborted).toBe(true);
+  expect(f.current()).toBeNull();
+  await f.carrier.open(f.moduleId);
+  const panel = f.panel();
+  await expect(
+    panel.write(async () => {
+      throw new Error('temporary failure');
+    }),
+  ).rejects.toThrow('temporary failure');
+  expect(panel.signal.aborted).toBe(false);
+  await expect(
+    panel.write(async () => {
+      throw new EmployeePluginUnavailableError();
+    }),
+  ).rejects.toThrow('unavailable');
+  expect(f.current()).toBeNull();
+  expect(panel.signal.aborted).toBe(true);
 });
 
 it('uses a retained native selection while the chat is unmounted and exits on its release', async () => {
@@ -207,4 +257,40 @@ it('ignores an unauthorized layout selection and leaves an unrelated panel open 
   f.unregister();
   f.lifetime.abort();
   expect(f.current()).toBe(unrelated);
+});
+
+it('reads the exact grant from the authenticated directory using the business thread address', async () => {
+  const { grant, moduleId, scope } = fixture();
+  const signal = new AbortController().signal;
+  const read = vi
+    .fn()
+    .mockResolvedValueOnce(
+      Response.json({ instanceId: scope.employeeInstanceId, modules: [grant] }),
+    )
+    .mockResolvedValueOnce(new Response(null, { status: 403 }))
+    .mockResolvedValueOnce(new Response(null, { status: 503 }));
+  vi.stubGlobal('fetch', read);
+  try {
+    await expect(
+      readEmployeePluginGrant(scope, moduleId, signal),
+    ).resolves.toEqual(grant);
+    expect(read).toHaveBeenNthCalledWith(
+      1,
+      '/api/v1/d-entry/panels/instance-a/modules?workspaceId=work-a&threadId=thread-a',
+      {
+        cache: 'no-store',
+        credentials: 'same-origin',
+        headers: { 'x-allrice-expected-viewer-id': scope.personId },
+        signal,
+      },
+    );
+    await expect(
+      readEmployeePluginGrant(scope, moduleId, signal),
+    ).resolves.toBeNull();
+    await expect(
+      readEmployeePluginGrant(scope, moduleId, signal),
+    ).rejects.toThrow('authorization request failed');
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });

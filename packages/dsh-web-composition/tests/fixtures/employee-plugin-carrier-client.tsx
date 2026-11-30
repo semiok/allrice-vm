@@ -67,6 +67,7 @@ export function createCarrierProbe(require: (name: string) => unknown) {
       );
 
       const lifetime = new AbortController();
+      const resource = new AbortController();
       const accessListeners = new Set<() => void>();
       const grant: EmployeePluginGrant = {
         release: {
@@ -93,7 +94,19 @@ export function createCarrierProbe(require: (name: string) => unknown) {
       };
       product.bindEmployeePluginCarrier(ctx, {
         signal: lifetime.signal,
-        resolveScope: scope,
+        resolveScope(id) {
+          const current = scope(id);
+          return current ? { scope: current, signal: resource.signal } : null;
+        },
+        async readGrant(target, id, signal) {
+          signal.throwIfAborted();
+          const current = selected && scope(selected);
+          return enabled &&
+            id === moduleId &&
+            JSON.stringify(current) === JSON.stringify(target)
+            ? grant
+            : null;
+        },
         subscribe: () => () => {},
       });
       const write = (panel: EmployeePluginPanel) =>
@@ -139,24 +152,34 @@ export function createCarrierProbe(require: (name: string) => unknown) {
           const stop = carrier.register({
             moduleId,
             Panel,
-            access: {
-              getGrant: () => (enabled ? grant : null),
-              subscribe(listener) {
-                accessListeners.add(listener);
-                return () => accessListeners.delete(listener);
-              },
-              async revalidate(target, lease, signal) {
-                signal.throwIfAborted();
-                const current = selected && scope(selected);
-                return (
-                  enabled &&
-                  !lifetime.signal.aborted &&
-                  JSON.stringify(current) === JSON.stringify(target) &&
-                  lease.revision === grant.revision
-                );
-              },
+            subscribeRevoked(listener) {
+              accessListeners.add(listener);
+              return () => accessListeners.delete(listener);
             },
           });
+          const removeLaunch = ctx.slots.inject('shell.overlay', () =>
+            ctx.slots.register(
+              { name: 'shell.overlay', id: 'plugin-carrier-launcher' },
+              () => (
+                <div
+                  style={{
+                    position: 'fixed',
+                    insetBlockStart: 24,
+                    insetInlineEnd: 24,
+                  }}
+                >
+                  <Button
+                    onClick={(event) => {
+                      const launcher = event.currentTarget;
+                      void carrier.open(moduleId, () => launcher.focus());
+                    }}
+                  >
+                    打开插件
+                  </Button>
+                </div>
+              ),
+            ),
+          );
           const probe = {
             selectThread(id: SessionId) {
               selected = id;
@@ -164,7 +187,7 @@ export function createCarrierProbe(require: (name: string) => unknown) {
             },
             open: () => carrier.open(moduleId),
             revoke(kind: 'scope' | 'module') {
-              if (kind === 'scope') lifetime.abort();
+              if (kind === 'scope') resource.abort();
               else {
                 enabled = false;
                 for (const notify of [...accessListeners]) notify();
@@ -201,6 +224,7 @@ export function createCarrierProbe(require: (name: string) => unknown) {
           };
           window.__carrierProbe = probe;
           return () => {
+            removeLaunch();
             stop();
             lifetime.abort();
             delete window.__carrierProbe;

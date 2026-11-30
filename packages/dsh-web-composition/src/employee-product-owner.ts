@@ -62,7 +62,11 @@ import {
 } from './employee-panels';
 import { bindEmployeeSettings } from './employee-settings-port';
 import { bindEmployeeAutomations } from './employee-automations';
-import { bindEmployeePluginCarrier } from './employee-plugin-carrier';
+import {
+  bindEmployeePluginCarrier,
+  type EmployeePluginCarrierOwner,
+} from './employee-plugin-carrier';
+import { readEmployeePluginGrant } from './employee-plugin-carrier-http';
 
 import {
   rememberNativeTitle,
@@ -71,6 +75,7 @@ import {
 } from './employee-directory-title';
 
 export { bindEmployeePluginCarrier };
+export { EmployeePluginUnavailableError } from './employee-plugin-carrier-authority';
 
 function position<T>() {
   let snapshot: T | null = null;
@@ -91,8 +96,10 @@ function position<T>() {
 export function installEmployeeProductOwner(ctx: Context) {
   const scope = globalThis as typeof globalThis & {
     __ALLRICE_D_ENTRY_LIFETIME__?: AbortSignal;
+    __ALLRICE_EMPLOYEE_PLUGIN_SELECTION__?: EmployeePluginCarrierOwner['resolveScope'];
   };
   const signal = scope.__ALLRICE_D_ENTRY_LIFETIME__;
+  const resolvePluginSelection = scope.__ALLRICE_EMPLOYEE_PLUGIN_SELECTION__;
   if (!signal) return false;
   const data = document.getElementById('app')?.dataset;
   if (!data || signal.aborted) return true;
@@ -425,23 +432,20 @@ export function installEmployeeProductOwner(ctx: Context) {
       update();
       return unsubscribe;
     }, 'AllRice selected native conversation');
-    bindEmployeePluginCarrier(native, {
-      signal: signal!,
-      resolveScope(nativeId) {
-        const current = registeredSelection(nativeId);
-        const threadId = current && current.selection.threadId;
-        return threadId
-          ? {
-              organizationId,
-              personId: viewerId,
-              workspaceId: selection.workspaceId,
-              employeeInstanceId: selection.employeeInstanceId,
-              threadId,
-            }
-          : null;
-      },
-      subscribe: panels.subscribe,
-    });
+    if (resolvePluginSelection)
+      bindEmployeePluginCarrier(native, {
+        signal: signal!,
+        resolveScope(nativeId) {
+          const current = registeredSelection(nativeId);
+          const confirmed = resolvePluginSelection(nativeId);
+          return current &&
+            confirmed?.scope.threadId === current.selection.threadId
+            ? confirmed
+            : null;
+        },
+        readGrant: readEmployeePluginGrant,
+        subscribe: panels.subscribe,
+      });
   });
 
   const clear = () => {

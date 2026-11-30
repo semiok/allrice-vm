@@ -257,9 +257,8 @@ export function nativeProfileDocument(
   onThreadRegistered?: (receipt: PageNativeThreadRegistration) => void,
   onSkillsRefreshed?: () => void,
 ) {
-  const { scopeId, selection, organizationId } = readEmployeeDocument(
-    container.dataset,
-  );
+  const { scopeId, selection, organizationId, viewerId, nativeSessionId } =
+    readEmployeeDocument(container.dataset);
   const bindingRef = container.dataset.bindingRef!;
   const graphRev = container.dataset.graphRev!;
   const releasedBundle = releasedBundleResolver(container.dataset);
@@ -269,6 +268,9 @@ export function nativeProfileDocument(
     selection,
     lifetime: new AbortController(),
   };
+  let pluginThreads = new Map<string, string>();
+  if (nativeSessionId && selection.threadId)
+    pluginThreads.set(nativeSessionId, selection.threadId);
   const writes = installPageWriteFence(
     container,
     (resourceScopeId) =>
@@ -367,9 +369,10 @@ export function nativeProfileDocument(
       switching.requestId === data.requestId
     )
       switching = undefined;
-    if (data.type === pageThreadScope) applyThreadScope(data.issued);
+    if (data.type === pageThreadScope)
+      applyThreadScope(data.issued, event.isTrusted);
   };
-  function applyThreadScope(issued: unknown) {
+  function applyThreadScope(issued: unknown, confirmedSource = true) {
     if (
       !onThreadScope ||
       lifetime.signal.aborted ||
@@ -392,6 +395,9 @@ export function nativeProfileDocument(
       selection: { ...selection, threadId: next.threadId },
       lifetime: new AbortController(),
     };
+    pluginThreads = new Map(
+      confirmedSource ? [[next.nativeSessionId, next.threadId]] : [],
+    );
     try {
       onThreadScope(next);
       // Native consumers may reopen synchronously after reading EOF.
@@ -421,6 +427,27 @@ export function nativeProfileDocument(
   }
   return {
     signal: lifetime.signal,
+    resolveEmployeePluginSelection(id: string) {
+      if (
+        !published ||
+        lifetime.signal.aborted ||
+        authority.lifetime.signal.aborted ||
+        switching
+      )
+        return null;
+      const threadId = pluginThreads.get(id);
+      if (!threadId) return null;
+      return {
+        scope: {
+          organizationId,
+          personId: viewerId,
+          workspaceId: selection.workspaceId,
+          employeeInstanceId: selection.employeeInstanceId,
+          threadId,
+        },
+        signal: authority.lifetime.signal,
+      };
+    },
     close: stop,
     cancel,
     async bootstrap(signal: AbortSignal) {
@@ -576,7 +603,22 @@ export function nativeProfileDocument(
                     scopeId,
                     current.scopeId,
                     request.rpcId,
-                    onThreadRegistered,
+                    (receipt) => {
+                      const thread = receipt.thread;
+                      if (
+                        current === authority &&
+                        thread.organizationId === organizationId &&
+                        thread.ownerId === viewerId &&
+                        thread.workspaceId === selection.workspaceId &&
+                        (thread.employeeInstanceId ??
+                          thread.employeeAssignmentId) ===
+                          selection.employeeInstanceId &&
+                        thread.visibility === 'private' &&
+                        thread.archivedAt === null
+                      )
+                        pluginThreads.set(receipt.nativeSessionId, thread.id);
+                      onThreadRegistered?.(receipt);
+                    },
                   );
                 return new Response(bytes, {
                   status: reply.status,

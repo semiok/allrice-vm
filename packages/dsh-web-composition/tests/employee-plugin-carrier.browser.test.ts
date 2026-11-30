@@ -112,12 +112,19 @@ return module.exports.createCarrierProbe(require);
     });
     const page = await context.newPage();
     page.setDefaultTimeout(8_000);
-    const sent: string[] = [];
-    page.on('websocket', (socket) =>
-      socket.on('framesent', ({ payload }) => {
-        if (typeof payload === 'string') sent.push(payload);
-      }),
-    );
+    const prompts: string[] = [];
+    const muxes: string[] = [];
+    page.on('request', (request) => {
+      if (
+        request.method() === 'POST' &&
+        new URL(request.url()).pathname.endsWith('/api/session/prompt')
+      )
+        prompts.push(request.postData() ?? '');
+    });
+    page.on('websocket', (socket) => {
+      if (new URL(socket.url()).pathname.endsWith('/api/remote.mux'))
+        muxes.push(socket.url());
+    });
     await page.goto(host.authUrl);
     const proceed = page.getByRole('button', { name: /^(Continue|继续)$/ });
     await proceed.waitFor({ timeout: 5_000 }).catch(() => {});
@@ -187,7 +194,8 @@ return module.exports.createCarrierProbe(require);
       panel,
       openPanel,
       inspect,
-      sent,
+      prompts,
+      muxes,
     };
   }
 
@@ -202,7 +210,8 @@ return module.exports.createCarrierProbe(require);
       panel,
       openPanel,
       inspect,
-      sent,
+      prompts,
+      muxes,
     } = await openWorkbench();
     try {
       const before = await inspect();
@@ -216,6 +225,8 @@ return module.exports.createCarrierProbe(require);
       const documentCreated = await frame.evaluate(
         () => performance.timeOrigin,
       );
+      const muxCount = muxes.length;
+      expect(muxCount).toBeGreaterThan(0);
       await editor.fill('请核对保留草稿');
       await editor.press('End');
       await page.keyboard.insertText(' @carrier');
@@ -257,6 +268,9 @@ return module.exports.createCarrierProbe(require);
             returnedSemanticDraft,
             sameFrame: page.frames().includes(frame),
             sameFrameDocument,
+            muxCountBefore: muxCount,
+            muxCountAfter: muxes.length,
+            promptCount: prompts.length,
           },
           null,
           2,
@@ -267,11 +281,10 @@ return module.exports.createCarrierProbe(require);
       expect([...after.ids].sort()).toEqual([...before.ids].sort());
       expect(page.frames().includes(frame)).toBe(true);
       expect(sameFrameDocument).toBe(true);
+      expect(muxes).toHaveLength(muxCount);
       expect(await editor.innerHTML()).toBe(draft);
       expect(returnedSemanticDraft).toEqual(semanticDraft);
-      expect(
-        sent.filter((payload) => payload.includes('请核对保留草稿')),
-      ).toEqual([]);
+      expect(prompts).toEqual([]);
     } catch (error) {
       await page.screenshot({ path: join(artifacts, 'draft-failure.png') });
       await writeFile(
@@ -418,10 +431,16 @@ return module.exports.createCarrierProbe(require);
   ] as const)(
     'shows the long title and supports Tab, reverse Tab and Escape at %ipx %s',
     async (width, theme) => {
-      const { context, page, frame, panel, editor, openPanel } =
+      const { context, page, frame, panel, editor, workbench } =
         await openWorkbench(width, theme);
       try {
-        await openPanel();
+        const launcher = workbench.getByRole('button', {
+          name: '打开插件',
+          exact: true,
+        });
+        await launcher.focus();
+        await page.keyboard.press('Enter');
+        await panel.waitFor();
         const back = panel.getByRole('button', {
           name: '返回聊天',
           exact: true,
@@ -457,6 +476,7 @@ return module.exports.createCarrierProbe(require);
         await page.keyboard.press('Escape');
         await panel.waitFor({ state: 'detached' });
         await editor.waitFor();
+        await expect.poll(() => launcher.evaluate(focused)).toBe(true);
       } finally {
         await context.close();
       }
