@@ -2,10 +2,20 @@
 window.__ModuleLoader__.load({
   id: '@allrice/composition-test-fixture',
   factory: (require) => ({
-    inject: ['slots', 'layout'],
+    inject: ['slots', 'layout', 'uiWorkspace'],
     apply(ctx) {
       const React = require('react');
       const key = 'stage-a-contract';
+      ctx.effect(() => {
+        const fixture = {
+          openSession: (sessionId) => ctx.uiWorkspace.openSession(sessionId),
+        };
+        window.__allriceStageAContract = fixture;
+        return () => {
+          if (window.__allriceStageAContract === fixture)
+            delete window.__allriceStageAContract;
+        };
+      });
       ctx.slots.inject('sidebar.panellist', () =>
         ctx.slots.register(
           {

@@ -6,6 +6,12 @@ import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { startInstalledProfile } from './installed-profile';
 
+declare global {
+  interface Window {
+    __allriceStageAContract?: { openSession(sessionId: string): void };
+  }
+}
+
 const nativeSession = z.object({
   sessionId: z.string().min(1),
   agentPreset: z.string(),
@@ -185,6 +191,14 @@ suite('MET-299 Stage A public native upgrade contract', () => {
             carriers.push(new URL(socket.url()).pathname),
           );
           await page.goto(host.origin);
+          await page.waitForFunction(() => !!window.__allriceStageAContract);
+          await page.evaluate(
+            (sessionId) =>
+              window.__allriceStageAContract!.openSession(sessionId),
+            passed.original.sessionId,
+          );
+          const editor = page.locator('[contenteditable=true]').first();
+          await editor.waitFor({ state: 'visible' });
           const nativeSidebar = page.getByRole('button', {
             name: 'Stage A contract panel',
           });
@@ -202,9 +216,8 @@ suite('MET-299 Stage A public native upgrade contract', () => {
           await page
             .getByRole('button', { name: 'Stage A return to conversation' })
             .click();
-          await expect
-            .poll(() => page.locator('[contenteditable=true]').count())
-            .toBeGreaterThan(0);
+          await editor.waitFor({ state: 'visible' });
+          expect(await nativeSidebar.getAttribute('aria-current')).toBeNull();
           expect(carriers.filter((path) => path === '/api/remote.mux')).toEqual(
             ['/api/remote.mux'],
           );
