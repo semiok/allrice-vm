@@ -1,0 +1,14 @@
+body[data-allrice-account-rechecking]
+  > :not([data-allrice-account-reconnect-status]) {
+  display: none !important;
+}
+
+[data-allrice-account-reconnect-status] {
+  display: grid;
+  place-items: center;
+  position: fixed;
+  inset: 0;
+  margin: 0;
+  color: var(--dsw-alias-label-primary);
+  background: var(--dsw-alias-bg-base);
+}

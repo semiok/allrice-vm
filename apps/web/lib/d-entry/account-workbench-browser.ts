@@ -27,6 +27,7 @@ import {
   publishScheduleDirectory,
   scheduleManagerSignal,
 } from './schedule-directory';
+import './account-workbench-status.css';
 
 const controls = '/api/v1/d-entry/account/';
 type ReleasedAssets = {
@@ -95,14 +96,15 @@ export function createAccountWorkbenchBrowser(
     const check = new AbortController();
     reconnectCheck = check;
     if (!restoreVisibility) {
-      const root = document.documentElement;
-      const { inert } = root;
-      const visibility = root.style.visibility;
-      root.inert = true;
-      root.style.visibility = 'hidden';
+      const status = document.createElement('p');
+      status.setAttribute('data-allrice-account-reconnect-status', '');
+      status.setAttribute('role', 'status');
+      status.textContent = '正在重新连接';
+      document.body.setAttribute('data-allrice-account-rechecking', '');
+      document.body.append(status);
       restoreVisibility = () => {
-        root.inert = inert;
-        root.style.visibility = visibility;
+        status.remove();
+        document.body.removeAttribute('data-allrice-account-rechecking');
         restoreVisibility = undefined;
       };
     }
@@ -225,18 +227,24 @@ export function createAccountWorkbenchBrowser(
       if (revision === scheduleRead) publishScheduleDirectory(null);
       return response;
     }
-    const result = await response.json();
-    active.throwIfAborted();
-    const { scheduleDirectory, ...native } = result;
-    if (revision === scheduleRead)
-      publishScheduleDirectory(
-        native.type === 'server-response' &&
-          native.rpcId === message.rpcId &&
-          native.result?.ok === true
-          ? scheduleDirectory
-          : null,
-      );
-    return Response.json(native, { status: response.status });
+    try {
+      const result = await response.json();
+      active.throwIfAborted();
+      const { scheduleDirectory, ...native } = result;
+      if (revision === scheduleRead)
+        publishScheduleDirectory(
+          native.type === 'server-response' &&
+            native.rpcId === message.rpcId &&
+            native.result?.ok === true
+            ? scheduleDirectory
+            : null,
+        );
+      return Response.json(native, { status: response.status });
+    } catch (error) {
+      if (!active.aborted && revision === scheduleRead)
+        publishScheduleDirectory(null);
+      throw error;
+    }
   }
 
   const profileTransport: AccountDocumentTransport = {

@@ -84,7 +84,10 @@ export function EntryStatus({
     status === 'cancelled' ||
     status === 'restart-confirmation' ||
     failedOpening;
-  const canReturn = status === 'failed' || status === 'selection-unavailable';
+  const canReturn =
+    status === 'failed' ||
+    status === 'selection-unavailable' ||
+    status === 'denied';
   const attention =
     failedOpening ||
     [

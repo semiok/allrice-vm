@@ -1029,6 +1029,12 @@ suite('A8 managed account transport with genuine rc.2', () => {
         await editor(roots[0]!).waitFor();
         await page.evaluate(() => history.forward());
         await editor(roots[1]!).waitFor();
+        await writeFile(join(host.root, 'fixture-plugin', 'release-b'), '');
+        await editor(roots[1]!).fill('请整理这周的数据。');
+        await page
+          .getByRole('button', { name: '发送消息', exact: true })
+          .click();
+        await page.getByText(/A6-b-complete/).waitFor();
         expect(sockets).toEqual(['/api/v1/d-entry/account-mux']);
         expect(await page.locator('iframe').count()).toBe(0);
         for (const name of ['企业资料', '交付成果', '记忆', '能力']) {
