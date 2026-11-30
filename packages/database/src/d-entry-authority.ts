@@ -11,13 +11,14 @@ import {
 } from '@allrice/contracts';
 import { getDatabase, registerDatabaseCloseHook } from './core/client.ts';
 import { DataAccessError } from './data.ts';
+import { dEntryAuthorityChannel } from './d-entry-authority-channel.ts';
 import {
   requireDEntryNativeIdentity,
   resolveDEntryIdentity,
 } from './d-entry.ts';
 import { getSessionExecutionGeneration } from './workspace/service.ts';
 
-export const dEntryAuthorityChannel = 'allrice_d_entry_authority';
+export { dEntryAuthorityChannel } from './d-entry-authority-channel.ts';
 const personVmAdmissionChannel = 'allrice_person_vm_admission';
 const ticketFenceChannel = 'allrice_d_entry_ticket_fence';
 const changeSchema = z.object({
@@ -248,7 +249,8 @@ export async function subscribeDEntrySkillChanges(
           return;
         if (change.personId && change.personId !== identity.personId) return;
         if (
-          change.table === 'allrice_employee_instances' &&
+          (change.table === 'allrice_employee_instances' ||
+            change.table === 'allrice_employee_content_sets') &&
           change.id !== identity.employeeInstanceId
         )
           return;

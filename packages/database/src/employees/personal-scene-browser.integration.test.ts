@@ -11,6 +11,7 @@ import {
 } from 'vitest';
 import {
   ApiErrorSchema,
+  EmployeeContentManifestSchema,
   PersonalScenePreviewResponseSchema,
   PersonalSceneConfirmResponseSchema,
   PersonalSceneRemoveResponseSchema,
@@ -292,6 +293,275 @@ suite('browser exact Workflow source confirmation', () => {
     return PersonalSceneConfirmResponseSchema.parse(await response.json())
       .receipt;
   }
+  it('installs a Workflow in a 4.0 thread, binds the native Skill, and revokes it on pause or loss of current authority', async () => {
+    const s = await setup();
+    if (!('assignmentId' in s.instance))
+      throw Error('expected personal employee instance');
+    const owner = s.owner.context;
+    const instanceId = s.instance.id;
+    const workspaceId = s.owner.workspaceId;
+    const threadId = randomUUID();
+    const policy = {
+      revision: randomUUID(),
+      defaultGeneration: '3.x',
+      selections: [
+        { organizationId: owner.organizationId, personId: owner.actor.id },
+      ],
+    };
+    const { readDEntryWorkflowSkills } =
+      await import('./d-entry-workflow-skills.ts');
+    const routeSource =
+      '../../../../apps/web/lib/d-entry/employee-capability-workflows.ts';
+    const {
+      readEmployeePanelWorkflows,
+      previewEmployeePanelWorkflow,
+      confirmEmployeePanelWorkflow,
+      setEmployeePanelWorkflowActivation,
+    } = await import(routeSource);
+    const rollout = (value: typeof policy) => f.db`
+      insert into allrice_settings(scope_type,key,value)
+      values('system','d_entry_rollout_policy',${f.db.json(value)})
+      on conflict(scope_type,scope_id,key) do update set value=excluded.value`;
+    await rollout(policy);
+    await f.db`insert into allrice_chat_sessions(
+      id,organization_id,workspace_id,owner_id,title,employee_assignment_id,
+      employee_instance_id,employee_version_id,execution_generation)
+      values(${threadId},${owner.organizationId},${workspaceId},${owner.actor.id},
+      'Workflow',${s.instance.assignmentId},${instanceId},
+      ${s.instance.source.employeeVersionId},'4.0')`;
+    const request = (method: string, body?: BodyInit, thread = threadId) =>
+      new Request(
+        `${origin}/capabilities/workflows?workspaceId=${workspaceId}&threadId=${thread}`,
+        {
+          method,
+          headers: {
+            origin,
+            'x-allrice-expected-viewer-id': owner.actor.id,
+            ...(typeof body === 'string' && {
+              'content-type': 'application/json',
+            }),
+          },
+          body,
+        },
+      );
+    const params = {
+      params: Promise.resolve({ panelEmployeeInstanceId: instanceId }),
+    };
+    browser.context = owner;
+    const before = await counts();
+    const input = async (files: ReturnType<typeof contentFiles>) => {
+      const form = new FormData();
+      form.set(
+        'input',
+        JSON.stringify({ workspaceId, target: { operation: 'install' } }),
+      );
+      form.set(
+        'file',
+        new Blob([Buffer.from(await createFileArchive(files))]),
+        'review.zip',
+      );
+      return form;
+    };
+    const resources = await previewEmployeePanelWorkflow(
+      request('POST', await input(contentFiles())),
+      params,
+    );
+    expect(resources.status).toBe(422);
+    expect(await counts()).toEqual(before);
+    const preview = await previewEmployeePanelWorkflow(
+      request(
+        'POST',
+        await input([
+          {
+            path: 'SKILL.md',
+            bytes: Buffer.from(
+              raw().replace(
+                'Read assets/result.txt for v1.',
+                'Summarize the week.',
+              ),
+            ),
+          },
+        ]),
+      ),
+      params,
+    );
+    expect(preview.status, await preview.clone().text()).toBe(200);
+    const { previewId, digest, expiresAt } =
+      PersonalScenePreviewResponseSchema.parse(await preview.json());
+    const confirmation = {
+      workspaceId,
+      requestId: randomUUID(),
+      previewId,
+      digest,
+    };
+    const confirm = await confirmEmployeePanelWorkflow(
+      request('POST', JSON.stringify(confirmation)),
+      params,
+    );
+    expect(confirm.status, await confirm.clone().text()).toBe(200);
+    const { receipt } = PersonalSceneConfirmResponseSchema.parse(
+      await confirm.json(),
+    );
+    const stateAfterConfirm = await counts();
+    const clock = vi
+      .spyOn(Date, 'now')
+      .mockReturnValue(Date.parse(expiresAt) + 1);
+    try {
+      const replay = await confirmEmployeePanelWorkflow(
+        request('POST', JSON.stringify(confirmation)),
+        params,
+      );
+      expect(replay.status, await replay.clone().text()).toBe(200);
+      expect(
+        PersonalSceneConfirmResponseSchema.parse(await replay.json()).receipt,
+      ).toEqual(receipt);
+      const stale = await confirmEmployeePanelWorkflow(
+        request(
+          'POST',
+          JSON.stringify({
+            ...confirmation,
+            requestId: randomUUID(),
+          }),
+        ),
+        params,
+      );
+      expect(stale.status).toBe(422);
+      expect(stale.headers.get(skillSourceErrorHeader)).toBe('preview_expired');
+      expect(await counts()).toEqual(stateAfterConfirm);
+    } finally {
+      clock.mockRestore();
+    }
+    const native = () =>
+      readDEntryWorkflowSkills(owner, instanceId, new AbortController().signal);
+    const originalNative = await native();
+    expect(originalNative).toMatchObject([
+      { name: 'weekly-review', whenToUse: 'A weekly review' },
+    ]);
+    const directory = await readEmployeePanelWorkflows(request('GET'), params);
+    expect(directory.status).toBe(200);
+    expect(directory.headers.get('cache-control')).toBe('private, no-store');
+    expect((await directory.json()).catalog.skills[0]).toMatchObject({
+      sceneId: receipt.sceneId,
+    });
+    expect(
+      (
+        await readEmployeePanelWorkflows(
+          request('GET', undefined, randomUUID()),
+          params,
+        )
+      ).status,
+    ).not.toBe(200);
+    const target = {
+      params: Promise.resolve({
+        panelEmployeeInstanceId: instanceId,
+        sceneId: receipt.sceneId,
+      }),
+    };
+    const pin = parsePersonalSceneContentRef(receipt.contentRef);
+    const [active] =
+      await f.db`select manifest from allrice_employee_content_revisions where id=${pin.revisionId}`;
+    const manifest = EmployeeContentManifestSchema.parse(active?.manifest);
+    const draftOnly = {
+      id: randomUUID(),
+      name: 'Unpublished draft only',
+      appliesWhen: 'Still editing',
+      references: [],
+    };
+    const draft = await mutateEmployeeContent(owner, {
+      setId: pin.setId,
+      target: { kind: 'instance', instanceId },
+      ownership: {
+        scope: 'personal',
+        organizationId: owner.organizationId,
+        ownerId: owner.actor.id,
+      },
+      workspaceId,
+      requestId: randomUUID(),
+      expectedRevision: receipt.revision,
+      operation: 'save_draft',
+      changeSummary: 'Keep draft during Workflow activation',
+      manifest: { ...manifest, scenes: [...manifest.scenes, draftOnly] },
+      textEdits: [],
+    });
+    const candidate = async () => {
+      const [row] =
+        await f.db`select r.manifest from allrice_employee_content_sets s
+        join allrice_employee_content_revisions r on r.id=s.candidate_revision_id
+        where s.id=${pin.setId}`;
+      return EmployeeContentManifestSchema.parse(row?.manifest);
+    };
+    const disable = {
+      workspaceId,
+      requestId: randomUUID(),
+      enabled: false,
+      expectedRevision: draft.revision,
+      expectedContentRef: receipt.contentRef,
+    };
+    const pause = () =>
+      setEmployeePanelWorkflowActivation(
+        request('PATCH', JSON.stringify(disable)),
+        target,
+      );
+    const first = await pause();
+    expect(first.status, await first.clone().text()).toBe(200);
+    expect((await candidate()).scenes).toEqual([
+      { ...manifest.scenes[0], nativeDisabled: true },
+      draftOnly,
+    ]);
+    expect(await native()).toEqual([]);
+    const paused = await getPersonalSceneSkill(
+      owner,
+      instanceId,
+      receipt.sceneId,
+    );
+    expect(paused).toMatchObject({
+      nativeDisabled: true,
+      bundleChecksum: receipt.bundleChecksum,
+    });
+    const replay = await pause();
+    expect(replay.status).toBe(200);
+    const pausedReceipt = await first.json();
+    expect(await replay.json()).toEqual(pausedReceipt);
+    const enable = () =>
+      setEmployeePanelWorkflowActivation(
+        request(
+          'PATCH',
+          JSON.stringify({
+            ...disable,
+            requestId: randomUUID(),
+            enabled: true,
+            expectedRevision: pausedReceipt.revision,
+            expectedContentRef: paused.contentRef,
+          }),
+        ),
+        target,
+      );
+    await rollout({ ...policy, revision: randomUUID(), selections: [] });
+    expect((await enable()).status).toBe(403);
+    expect(
+      (await getPersonalSceneSkill(owner, instanceId, receipt.sceneId))
+        .nativeDisabled,
+    ).toBe(true);
+    await rollout({ ...policy, revision: randomUUID() });
+    const resume = await enable();
+    expect(resume.status, await resume.clone().text()).toBe(200);
+    expect((await candidate()).scenes).toEqual([...manifest.scenes, draftOnly]);
+    const currentNative = await native();
+    expect(currentNative).toMatchObject([
+      { name: 'weekly-review', content: originalNative[0]!.content },
+    ]);
+    expect(currentNative[0]!.revision).not.toBe(originalNative[0]!.revision);
+    await f.db`update allrice_chat_sessions set archived_at=clock_timestamp() where id=${threadId}`;
+    expect(
+      (await readEmployeePanelWorkflows(request('GET'), params)).status,
+    ).toBe(403);
+    expect((await pause()).status).toBe(403);
+    browser.context = s.peer.context;
+    expect(
+      (await readEmployeePanelWorkflows(request('GET'), params)).status,
+    ).not.toBe(200);
+  });
+
   it.each(['rice', 'custom'] as const)(
     'scene removal: %s revokes all package versions, preserves other scenes and exact audit, and never revives on replay',
     async (kind) => {

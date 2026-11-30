@@ -74,6 +74,7 @@ const sceneFields = {
   id: UuidSchema,
   name: z.string().trim().min(1).max(100),
   appliesWhen: z.string().trim().min(1).max(1000),
+  nativeDisabled: z.literal(true).optional(),
 };
 const conflictSchema = z
   .object({

@@ -24,3 +24,15 @@ export type WorkflowSkillFrontmatter = z.infer<
 >;
 
 export const workflowSkillInvalidMessage = '该技能不符合 workflow 规范。';
+
+/** Bounded author metadata for the current principal Skill catalog. */
+export const nativeWorkflowMetadataLimitBytes = 4096;
+export function isNativeWorkflowMetadataSupported(
+  frontmatter: WorkflowSkillFrontmatter,
+) {
+  const { name, description, whenToUse } = frontmatter;
+  return (
+    new TextEncoder().encode(JSON.stringify({ name, description, whenToUse }))
+      .length <= nativeWorkflowMetadataLimitBytes
+  );
+}

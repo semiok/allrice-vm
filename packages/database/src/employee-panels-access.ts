@@ -14,6 +14,7 @@ import {
 import { readDEntryReleasePolicy } from './d-entry-release-policy.ts';
 import {
   authorizeSessionHistoryOwner,
+  authorizeSessionOwner,
   getSessionExecutionGeneration,
 } from './workspace/service.ts';
 
@@ -24,6 +25,7 @@ export async function requireEmployeePanelsAccess(
   contextInput: RequestContext,
   input: unknown,
   transaction?: TransactionSql | Sql,
+  options?: { activeThread: true },
 ) {
   const context = RequestContextSchema.parse(contextInput);
   const selection = DEntrySelectionInputSchema.parse(input);
@@ -57,10 +59,15 @@ export async function requireEmployeePanelsAccess(
         where id=${selection.threadId} and organization_id=${context.organizationId}
           and workspace_id=${selection.workspaceId} and owner_id=${context.actor.id}
           and coalesce(employee_instance_id,employee_assignment_id)=${employee.id}
-          and execution_generation='4.0' for share`;
+          and execution_generation='4.0'
+          ${options?.activeThread ? transaction`and archived_at is null` : transaction``}
+          for share`;
       if (!thread) throw new DataAccessError('authorization_denied');
     } else {
-      const thread = await authorizeSessionHistoryOwner(
+      const readThread = options?.activeThread
+        ? authorizeSessionOwner
+        : authorizeSessionHistoryOwner;
+      const thread = await readThread(
         context,
         selection.workspaceId,
         selection.threadId,

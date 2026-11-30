@@ -5,6 +5,7 @@ import {
   UuidSchema,
   type RequestContext,
 } from '@allrice/contracts';
+import { notifyDEntryWorkflowChange } from './personal-scene-change.ts';
 import { getDatabase } from '../core/client.ts';
 import { withDedicatedCallerTransaction } from '../business-runtime/caller-transaction.ts';
 import { DataAccessError } from '../data.ts';
@@ -178,6 +179,7 @@ export async function removePersonalSceneSkill(
         }),
       },
     );
+    await notifyDEntryWorkflowChange(tx, context, instanceId);
     return PersonalSceneRemoveReceiptSchema.parse({
       operation: 'remove',
       scope: 'scene_all_history',

@@ -17,6 +17,7 @@ type CapabilitiesBodyProps = {
   layer?: ReactNode;
   showSkills: boolean;
   children: ReactNode;
+  workflow?: ReactNode;
 };
 
 /** The native Dock owns navigation/focus. Both placements use the same Skill
@@ -47,6 +48,7 @@ function EmployeeCapabilitiesBody({
   layer,
   showSkills,
   children,
+  workflow,
 }: CapabilitiesBodyProps) {
   const read = useRef(onRead);
   const content = useRef<HTMLDivElement>(null);
@@ -94,7 +96,7 @@ function EmployeeCapabilitiesBody({
         </div>
         <div>
           <h2>{employeeName} · 能力</h2>
-          <p>插件、工作场景和技能</p>
+          <p>{workflow ? '工作场景和技能' : '插件、工作场景和技能'}</p>
         </div>
       </header>
       <div
@@ -109,7 +111,10 @@ function EmployeeCapabilitiesBody({
         {layer || skillLayer ? (
           <div className={css.layer}>{layer ?? skillLayer?.content}</div>
         ) : (
-          <div className={css.body}>{children}</div>
+          <div className={css.body}>
+            {workflow}
+            {children}
+          </div>
         )}
       </div>
     </section>

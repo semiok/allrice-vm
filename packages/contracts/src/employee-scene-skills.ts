@@ -54,6 +54,7 @@ export const EmployeeSceneSkillSummarySchema = z
       })
       .strict(),
     bundleVersion: z.string(),
+    authorVersion: z.string().optional(),
     bundleChecksum: ChecksumSchema,
     contentChecksum: ChecksumSchema,
     resources: z.array(EmployeeSceneSkillResourceDescriptorSchema),
@@ -70,6 +71,8 @@ export const EmployeeSceneSkillCatalogSchema = z
 export const EmployeePublishedSceneSkillSchema =
   EmployeeSceneSkillSummarySchema.extend({
     content: z.string(),
+    stepsMarkdown: z.string().optional(),
+    deliverablesMarkdown: z.string().optional(),
     skillPackage: EmployeeSceneSkillPayloadSchema,
   });
 export type EmployeePublishedSceneSkill = z.infer<
@@ -88,6 +91,7 @@ export const PersonalSceneSkillSummarySchema = z
     name: z.string(),
     description: z.string(),
     nativeName: z.string(),
+    nativeDisabled: z.literal(true).optional(),
     version: z.string().optional(),
     contentRef: PersonalSceneContentRefSchema.optional(),
     revision: z.number().int().positive().optional(),

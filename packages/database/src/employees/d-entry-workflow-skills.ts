@@ -1,0 +1,62 @@
+import {
+  isNativeWorkflowMetadataSupported,
+  type PersonalSceneSkill,
+  type RequestContext,
+} from '@allrice/contracts';
+import { runtimePolicyDigest } from '../runtime-policy-digest.ts';
+import { EmployeeContentError } from './employee-content-model.ts';
+import { getEmployeeInstance } from './employee-instances.ts';
+import { canUsePersonalEmployeeScenes } from './employee-instance-policy.ts';
+import { listCurrentPersonalSceneDefinitions } from './personal-scene-skills.ts';
+
+export function dEntryWorkflowSkill(scene: PersonalSceneSkill) {
+  const { frontmatter } = scene;
+  if (
+    !frontmatter ||
+    !isNativeWorkflowMetadataSupported(frontmatter) ||
+    scene.resources.length ||
+    scene.nativeDisabled ||
+    scene.sources.length !== 1 ||
+    scene.sources[0]?.reference.sourceKind !== 'procedure'
+  )
+    return;
+  return {
+    name: frontmatter.name,
+    description: frontmatter.description,
+    whenToUse: frontmatter.whenToUse,
+    ...frontmatter.invocation,
+    revision: runtimePolicyDigest({
+      pin: scene.contentRef,
+      bundleChecksum: scene.bundleChecksum,
+      frontmatter,
+    }),
+    content: scene.content,
+  };
+}
+
+export async function readDEntryWorkflowSkills(
+  context: RequestContext,
+  instanceId: string,
+  signal: AbortSignal,
+  name?: string,
+) {
+  signal.throwIfAborted();
+  const instance = await getEmployeeInstance(context, instanceId);
+  if (!(await canUsePersonalEmployeeScenes(instance))) return [];
+  try {
+    const candidates = await listCurrentPersonalSceneDefinitions(
+      context,
+      instanceId,
+    );
+    signal.throwIfAborted();
+    return candidates.flatMap((scene) => {
+      const entry = dEntryWorkflowSkill(scene);
+      return entry && (!name || name === entry.name) ? [entry] : [];
+    });
+  } catch (error) {
+    // Contain failures in the optional Workflow namespace after the principal
+    // authority check. Ordinary skills keep their independent authority.
+    if (error instanceof EmployeeContentError) return [];
+    throw error;
+  }
+}

@@ -13,6 +13,8 @@ import {
   PersonalScenePreviewResponseSchema,
   PersonalSceneConfirmRequestSchema,
   PersonalSceneConfirmResponseSchema,
+  PersonalSceneActivationRequestSchema,
+  PersonalSceneActivationReceiptSchema,
   PersonalSceneRemoveRequestSchema,
   PersonalSceneRemoveResponseSchema,
   SkillSourceErrorReasonSchema,
@@ -27,6 +29,7 @@ import {
   type PersonalScenePreviewResponse,
   type PersonalSceneConfirmRequest,
   type PersonalSceneConfirmReceipt,
+  type PersonalSceneActivationRequest,
   type PersonalSceneRemoveRequest,
   type PersonalSceneRemoveReceipt,
   type SkillSourceErrorReason,
@@ -48,6 +51,9 @@ type Scope = {
   viewerId?: string | null;
   instanceId?: string;
   headers: Record<string, string>;
+  nativeThreadId?: string;
+  signal?: AbortSignal;
+  ownerSignal?: AbortSignal;
 };
 type ReadView = {
   key: string;
@@ -85,6 +91,43 @@ type UnresolvedWrite =
       input: PersonalSceneRemoveRequest;
       sceneId: PersonalSceneSkill['sceneId'];
     };
+
+type Activation = {
+  key: string;
+  sceneId: string;
+  request: PersonalSceneActivationRequest;
+};
+const workflowWrites = new WeakMap<
+  AbortSignal,
+  {
+    pending: Map<string, Mutation>;
+    unresolved: Map<string, UnresolvedWrite>;
+    activation: Map<string, Activation>;
+  }
+>();
+
+function writesFor(owner: AbortSignal) {
+  const existing = workflowWrites.get(owner);
+  if (existing) return existing;
+  const writes = {
+    pending: new Map<string, Mutation>(),
+    unresolved: new Map<string, UnresolvedWrite>(),
+    activation: new Map<string, Activation>(),
+  };
+  if (!owner.aborted) {
+    workflowWrites.set(owner, writes);
+    owner.addEventListener(
+      'abort',
+      () => {
+        writes.pending.clear();
+        writes.unresolved.clear();
+        writes.activation.clear();
+      },
+      { once: true },
+    );
+  }
+  return writes;
+}
 
 function unresolvedIdentity(operation: Mutation): UnresolvedWrite {
   return operation.kind === 'confirm'
@@ -152,6 +195,8 @@ export function sceneSourceError(cause: unknown, sourceKind: 'github' | 'zip') {
         : '没找到 SKILL.md。请确认它在根目录。';
     if (cause.reason === 'source_unavailable')
       return '读不到这个仓库。目前只支持公开仓库，请检查链接。';
+    if (cause.reason === 'workflow_resources_unsupported')
+      return cause.displayMessage ?? '此工作场景超出了 4.0 的导入范围。';
     if (cause.reason === 'workflow_invalid')
       return '该技能不符合 workflow 规范。';
     if (
@@ -187,6 +232,7 @@ export function useEmployeeSceneCatalog(input: Scope) {
     input.workspaceId,
     input.viewerId,
     input.instanceId,
+    input.nativeThreadId,
   ]);
   const lifetime = useRef({ key, generation: 0 });
   if (lifetime.current.key !== key)
@@ -208,21 +254,32 @@ export function useEmployeeSceneCatalog(input: Scope) {
   const detailRead = useRef<AbortController | null>(null);
   const sourceRead = useRef<AbortController | null>(null);
   const write = useRef<AbortController | null>(null);
-  const pending = useRef(new Map<string, Mutation>());
-  const unresolved = useRef(new Map<string, UnresolvedWrite>());
+  const legacyPending = useRef(new Map<string, Mutation>());
+  const legacyUnresolved = useRef(new Map<string, UnresolvedWrite>());
+  const nativeWrites = input.ownerSignal
+    ? writesFor(input.ownerSignal)
+    : undefined;
+  const pending = nativeWrites?.pending ?? legacyPending.current;
+  const unresolved = nativeWrites?.unresolved ?? legacyUnresolved.current;
+  const activation = nativeWrites?.activation;
+  const pendingActivation = activation?.get(key);
   const ownerScope = `${input.scopeId}/${input.workspaceId}/${input.viewerId}`;
   const lastOwner = useRef(ownerScope);
   if (lastOwner.current !== ownerScope) {
     lastOwner.current = ownerScope;
-    for (const [previousKey, operation] of pending.current)
+    for (const [previousKey, operation] of legacyPending.current)
       if (operation.busy || operation.uncertain)
-        unresolved.current.set(previousKey, unresolvedIdentity(operation));
-    pending.current.clear();
+        legacyUnresolved.current.set(
+          previousKey,
+          unresolvedIdentity(operation),
+        );
+    legacyPending.current.clear();
     // Memory-only technical identities survive a return to this exact scope.
     // Private previews never do. A whole-page reload has no persistence promise.
   }
   const current = () =>
     mounted.current &&
+    !input.signal?.aborted &&
     lifetime.current.key === key &&
     lifetime.current.generation === generation;
   const available = Boolean(
@@ -231,19 +288,30 @@ export function useEmployeeSceneCatalog(input: Scope) {
     input.viewerId &&
     input.instanceId,
   );
-  const base = `/api/v1/employee-instances/${encodeURIComponent(input.instanceId ?? '')}`;
-  const query = `workspaceId=${encodeURIComponent(input.workspaceId ?? '')}`;
+  const instancePath = encodeURIComponent(input.instanceId ?? '');
+  const base = `/api/v1/employee-instances/${instancePath}`;
+  const workflows = input.nativeThreadId
+    ? `/api/v1/d-entry/panels/${instancePath}/capabilities/workflows`
+    : `${base}/scene-skills`;
+  const params = () =>
+    new URLSearchParams({
+      workspaceId: input.workspaceId ?? '',
+      ...(input.nativeThreadId && { threadId: input.nativeThreadId }),
+    });
+  const query = params().toString();
+  const scopedUrl = (suffix = '', queryParams = params()) =>
+    `${workflows}${suffix}?${queryParams}`;
   const visible: ReadView = view.key === key ? view : { key, loading: false };
   const detail: typeof selection =
     selection.key === key ? selection : { key, loading: false };
-  const mutation = pending.current.get(key);
+  const mutation = pending.get(key);
   const canMaintain =
     visible.catalog?.personal === true &&
     visible.profile?.canMaintainPersonal === true &&
     visible.instance?.archivedAt === null;
 
   function store(next: Mutation) {
-    pending.current.set(key, next);
+    pending.set(key, next);
     if (current()) changed((value) => value + 1);
   }
   useEffect(() => {
@@ -260,9 +328,9 @@ export function useEmployeeSceneCatalog(input: Scope) {
       detailRead.current?.abort();
       sourceRead.current?.abort();
       write.current?.abort();
-      const unfinished = pending.current.get(key);
-      if (unfinished?.busy)
-        pending.current.set(key, {
+      const unfinished = pending.get(key);
+      if (!input.ownerSignal?.aborted && unfinished?.busy)
+        pending.set(key, {
           ...unfinished,
           busy: false,
           uncertain: true,
@@ -272,7 +340,7 @@ export function useEmployeeSceneCatalog(input: Scope) {
       sourceRead.current = null;
       write.current = null;
     };
-  }, [key]);
+  }, [key, pending, input.ownerSignal]);
 
   function revoked(cause: unknown) {
     if (
@@ -285,10 +353,10 @@ export function useEmployeeSceneCatalog(input: Scope) {
       sourceRead.current?.abort();
       setSelection({ key, loading: false });
       setView({ key, loading: false, error: cause.message });
-      const operation = pending.current.get(key);
+      const operation = pending.get(key);
       if (operation?.uncertain)
-        unresolved.current.set(key, unresolvedIdentity(operation));
-      pending.current.delete(key);
+        unresolved.set(key, unresolvedIdentity(operation));
+      pending.delete(key);
       changed((value) => value + 1);
       return true;
     }
@@ -319,32 +387,43 @@ export function useEmployeeSceneCatalog(input: Scope) {
       const read = async (url: string) => {
         try {
           return await sceneJson(url, input.headers, {
-            signal: controller.signal,
+            signal: input.signal
+              ? AbortSignal.any([controller.signal, input.signal])
+              : controller.signal,
           });
         } catch (cause) {
           if (current() && !controller.signal.aborted) revoked(cause);
           throw cause;
         }
       };
-      const [detailsRead, instanceRead, catalogRead] = await Promise.allSettled(
-        [
-          read(`${base}/content?${query}`),
-          read(`${base}?${query}`),
-          read(`${base}/scene-skills?${query}`),
-        ],
-      );
+      const asRecord = (value: unknown) =>
+        value && typeof value === 'object'
+          ? (value as Record<string, unknown>)
+          : {};
+      let rawDetails: unknown;
+      let rawInstance: unknown;
+      let catalogRead: PromiseSettledResult<unknown>;
+      if (input.nativeThreadId) {
+        const result = asRecord(await read(scopedUrl()));
+        rawDetails = result.details;
+        rawInstance = result.instance;
+        catalogRead = { status: 'fulfilled', value: result.catalog };
+      } else {
+        const [detailsRead, instanceRead, legacyCatalogRead] =
+          await Promise.allSettled([
+            read(`${base}/content?${query}`),
+            read(`${base}?${query}`),
+            read(scopedUrl()),
+          ]);
+        if (detailsRead.status === 'rejected') throw detailsRead.reason;
+        if (instanceRead.status === 'rejected') throw instanceRead.reason;
+        rawDetails = detailsRead.value;
+        rawInstance = asRecord(instanceRead.value).instance;
+        catalogRead = legacyCatalogRead;
+      }
       if (!current() || controller.signal.aborted) return;
-      if (detailsRead.status === 'rejected') throw detailsRead.reason;
-      if (instanceRead.status === 'rejected') throw instanceRead.reason;
-      const details = EmployeeDetailsSchema.parse(detailsRead.value);
-      const rawInstance = instanceRead.value;
-      const instance = EmployeeInstanceSchema.parse(
-        rawInstance &&
-          typeof rawInstance === 'object' &&
-          'instance' in rawInstance
-          ? rawInstance.instance
-          : undefined,
-      );
+      const details = EmployeeDetailsSchema.parse(rawDetails);
+      const instance = EmployeeInstanceSchema.parse(rawInstance);
       validateInstance(instance);
       if (
         details.profile.instanceId !== instance.id ||
@@ -374,7 +453,11 @@ export function useEmployeeSceneCatalog(input: Scope) {
           };
       if (catalog.value.instanceId !== instance.id)
         throw Error('target_changed');
-      if (current() && !controller.signal.aborted)
+      if (current() && !controller.signal.aborted) {
+        // Authorization loss redacts the original preview. A deliberate,
+        // verified directory refresh allows a new action using today's CAS.
+        // It does not report a result for the old request or replay it.
+        if (input.nativeThreadId && fresh) unresolved.delete(key);
         setView({
           key,
           loading: false,
@@ -383,6 +466,7 @@ export function useEmployeeSceneCatalog(input: Scope) {
           profile: details.profile,
           catalog,
         });
+      }
     } catch (cause) {
       if (current() && !controller.signal.aborted && !revoked(cause))
         setView((previous) => ({
@@ -400,18 +484,16 @@ export function useEmployeeSceneCatalog(input: Scope) {
     setSelection({ key, loading: true });
     try {
       const personal = 'sceneId' in entry;
-      const params = new URLSearchParams({ workspaceId: input.workspaceId! });
-      if (personal) params.set('sceneId', entry.sceneId);
+      const detailParams = params();
+      if (personal) detailParams.set('sceneId', entry.sceneId);
       else
         for (const [name, value] of Object.entries(entry.pin))
-          params.set(name, value);
-      const raw = await sceneJson(
-        `${base}/scene-skills?${params}`,
-        input.headers,
-        {
-          signal: controller.signal,
-        },
-      );
+          detailParams.set(name, value);
+      const raw = await sceneJson(scopedUrl('', detailParams), input.headers, {
+        signal: input.signal
+          ? AbortSignal.any([controller.signal, input.signal])
+          : controller.signal,
+      });
       const value: SceneSelection = personal
         ? { personal: true, value: PersonalSceneSkillSchema.parse(raw) }
         : {
@@ -444,6 +526,32 @@ export function useEmployeeSceneCatalog(input: Scope) {
         });
     }
   }
+  async function requireCurrentSelection(scene: SceneSelection) {
+    if (!current()) throw Error('当前会话已切换，请重新打开工作场景。');
+    const query = params();
+    if (scene.personal) query.set('sceneId', scene.value.sceneId);
+    else
+      for (const [name, value] of Object.entries(scene.value.pin))
+        query.set(name, value);
+    try {
+      const raw = await sceneJson(scopedUrl('', query), input.headers, {
+        signal: input.signal,
+      });
+      const exact = scene.personal
+        ? PersonalSceneSkillSchema.parse(raw)
+        : EmployeePublishedSceneSkillSchema.parse(raw);
+      if (
+        !current() ||
+        exact.bundleChecksum !== scene.value.bundleChecksum ||
+        JSON.stringify(exact) !== JSON.stringify(scene.value)
+      )
+        throw Error('工作场景版本或状态已变化，请重新打开。');
+    } catch (error) {
+      if (current() && revoked(error))
+        throw Error('当前会话已无权使用这个工作场景。');
+      throw error;
+    }
+  }
   function clearSelection() {
     detailRead.current?.abort();
     setSelection({ key, loading: false });
@@ -462,7 +570,8 @@ export function useEmployeeSceneCatalog(input: Scope) {
       !current() ||
       mutation?.busy ||
       mutation?.uncertain ||
-      unresolved.current.has(key)
+      activation?.has(key) ||
+      unresolved.has(key)
     )
       return;
     cancelPreview();
@@ -490,11 +599,13 @@ export function useEmployeeSceneCatalog(input: Scope) {
     }
     try {
       const result = PersonalScenePreviewResponseSchema.parse(
-        await sceneJson(`${base}/scene-skills/preview`, input.headers, {
+        await sceneJson(scopedUrl('/preview'), input.headers, {
           method: 'POST',
           headers,
           body,
-          signal: controller.signal,
+          signal: input.signal
+            ? AbortSignal.any([controller.signal, input.signal])
+            : controller.signal,
         }),
       );
       if (
@@ -526,10 +637,11 @@ export function useEmployeeSceneCatalog(input: Scope) {
       !canMaintain ||
       !current() ||
       write.current ||
-      unresolved.current.has(key)
+      activation?.has(key) ||
+      unresolved.has(key)
     )
       return;
-    const previous = pending.current.get(key);
+    const previous = pending.get(key);
     if (
       previous?.uncertain &&
       (previous.kind !== 'confirm' ||
@@ -558,7 +670,10 @@ export function useEmployeeSceneCatalog(input: Scope) {
       uncertain: previous?.uncertain,
     };
     store(operation);
-    if (Date.parse(preview.expiresAt) <= Date.now()) {
+    if (
+      Date.parse(preview.expiresAt) <= Date.now() &&
+      (!input.nativeThreadId || !previous?.uncertain)
+    ) {
       store({
         ...operation,
         busy: false,
@@ -579,11 +694,13 @@ export function useEmployeeSceneCatalog(input: Scope) {
     write.current = controller;
     try {
       const { receipt } = PersonalSceneConfirmResponseSchema.parse(
-        await sceneJson(`${base}/scene-skills/confirm`, input.headers, {
+        await sceneJson(scopedUrl('/confirm'), input.headers, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify(request),
-          signal: controller.signal,
+          signal: input.signal
+            ? AbortSignal.any([controller.signal, input.signal])
+            : controller.signal,
         }),
       );
       if (
@@ -604,6 +721,19 @@ export function useEmployeeSceneCatalog(input: Scope) {
       if (current() && !controller.signal.aborted) {
         const known =
           cause instanceof SceneSourceHttpError && cause.status < 500;
+        if (
+          input.nativeThreadId &&
+          cause instanceof SceneSourceHttpError &&
+          cause.reason === 'preview_expired'
+        ) {
+          store({
+            ...operation,
+            busy: false,
+            uncertain: false,
+            error: sceneSourceError(cause, preview.source.kind),
+          });
+          return;
+        }
         if (!revoked(cause)) {
           store({
             ...operation,
@@ -627,11 +757,12 @@ export function useEmployeeSceneCatalog(input: Scope) {
       !canMaintain ||
       !current() ||
       write.current ||
-      unresolved.current.has(key) ||
+      activation?.has(key) ||
+      unresolved.has(key) ||
       !visible.catalog?.personal
     )
       return;
-    const previous = pending.current.get(key);
+    const previous = pending.get(key);
     if (
       previous?.uncertain &&
       (previous.kind !== 'remove' ||
@@ -662,13 +793,15 @@ export function useEmployeeSceneCatalog(input: Scope) {
     try {
       const { receipt } = PersonalSceneRemoveResponseSchema.parse(
         await sceneJson(
-          `${base}/scene-skills/${encodeURIComponent(scene.sceneId)}`,
+          scopedUrl(`/${encodeURIComponent(scene.sceneId)}`),
           input.headers,
           {
             method: 'DELETE',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify(request),
-            signal: controller.signal,
+            signal: input.signal
+              ? AbortSignal.any([controller.signal, input.signal])
+              : controller.signal,
           },
         ),
       );
@@ -703,9 +836,93 @@ export function useEmployeeSceneCatalog(input: Scope) {
       if (write.current === controller) write.current = null;
     }
   }
+  async function setEnabled(scene: PersonalSceneSkill, enabled: boolean) {
+    if (
+      !input.nativeThreadId ||
+      !activation ||
+      !canMaintain ||
+      !current() ||
+      write.current ||
+      visible.catalog?.personal !== true ||
+      unresolved.has(key) ||
+      mutation?.uncertain
+    )
+      throw Error('工作场景状态已变化，请重新读取。');
+    const previous = activation.get(key);
+    if (
+      previous?.key === key &&
+      (previous.sceneId !== scene.sceneId ||
+        previous.request.enabled !== enabled)
+    )
+      throw Error('请先核对上一次停用或启用的结果。');
+    const request =
+      previous?.key === key
+        ? previous.request
+        : PersonalSceneActivationRequestSchema.parse({
+            workspaceId: input.workspaceId,
+            requestId: crypto.randomUUID(),
+            expectedRevision: visible.catalog.value.revision,
+            expectedContentRef: scene.contentRef,
+            enabled,
+          });
+    activation.set(key, { key, sceneId: scene.sceneId, request });
+    changed((value) => value + 1);
+    const controller = new AbortController();
+    write.current = controller;
+    try {
+      const receipt = PersonalSceneActivationReceiptSchema.parse(
+        await sceneJson(
+          scopedUrl(`/${encodeURIComponent(scene.sceneId)}`),
+          input.headers,
+          {
+            method: 'PATCH',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(request),
+            signal: input.signal
+              ? AbortSignal.any([controller.signal, input.signal])
+              : controller.signal,
+          },
+        ),
+      );
+      if (
+        receipt.requestId !== request.requestId ||
+        receipt.sceneId !== scene.sceneId ||
+        receipt.instanceId !== input.instanceId ||
+        receipt.enabled !== enabled ||
+        receipt.revision <= request.expectedRevision
+      )
+        throw Error('回执暂无法确认，请重试同一次操作。');
+      activation.delete(key);
+      if (current() && !controller.signal.aborted) {
+        clearSelection();
+        await load(true);
+        return true;
+      }
+    } catch (error) {
+      if (current() && !controller.signal.aborted) revoked(error);
+      // An explicit rejection before commit is settled. Reuse the same key
+      // if transport or response decoding cannot establish the outcome.
+      if (
+        error instanceof SceneSourceHttpError &&
+        error.status >= 400 &&
+        error.status < 500 &&
+        ![401, 403, 404].includes(error.status)
+      )
+        activation.delete(key);
+      throw error;
+    } finally {
+      if (write.current === controller) write.current = null;
+      if (current()) changed((value) => value + 1);
+    }
+    return false;
+  }
   async function currentInstance() {
     try {
-      const raw = await sceneJson(`${base}?${query}`, input.headers);
+      const raw = await sceneJson(
+        input.nativeThreadId ? scopedUrl() : `${base}?${query}`,
+        input.headers,
+        { signal: input.signal },
+      );
       const instance = EmployeeInstanceSchema.parse(
         raw && typeof raw === 'object' && 'instance' in raw
           ? raw.instance
@@ -740,10 +957,20 @@ export function useEmployeeSceneCatalog(input: Scope) {
     loading: visible.loading,
     error: visible.error,
     accessUnavailable: Boolean(visible.error && !visible.profile),
+    needsAuthorityRead: Boolean(input.nativeThreadId && unresolved.has(key)),
     detail,
     canMaintain,
     mutation,
-    uncertain: mutation?.uncertain === true || unresolved.current.has(key),
+    uncertain:
+      mutation?.uncertain === true ||
+      unresolved.has(key) ||
+      pendingActivation !== undefined,
+    pendingActivation: pendingActivation
+      ? {
+          sceneId: pendingActivation.sceneId,
+          enabled: pendingActivation.request.enabled,
+        }
+      : undefined,
     busy: mutation?.busy === true,
     load,
     ensureLoaded,
@@ -755,6 +982,8 @@ export function useEmployeeSceneCatalog(input: Scope) {
     confirm,
     remove,
     currentInstance,
+    setEnabled: input.nativeThreadId ? setEnabled : undefined,
+    requireCurrentSelection,
   };
 }
 export type EmployeeSceneCatalogController = ReturnType<

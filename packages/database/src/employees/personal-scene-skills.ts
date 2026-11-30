@@ -19,6 +19,7 @@ import {
   type WorkflowSkillFrontmatter,
   type PersonalSceneSkill,
 } from '@allrice/contracts';
+import { notifyDEntryWorkflowChange } from './personal-scene-change.ts';
 import { getDatabase } from '../core/client.ts';
 import { withDedicatedCallerTransaction } from '../business-runtime/caller-transaction.ts';
 import { DataAccessError } from '../data.ts';
@@ -197,6 +198,7 @@ function summary(scene: Scene, frontmatter?: WorkflowSkillFrontmatter) {
     name: scene.name,
     description: scene.appliesWhen,
     nativeName: frontmatter?.name ?? `allrice-scene-${scene.id}`,
+    ...(scene.nativeDisabled && { nativeDisabled: true as const }),
     ...(frontmatter
       ? {
           version: frontmatter.metadata.version,
@@ -290,6 +292,7 @@ export async function listPersonalSceneSkillsInTransaction(
         name: skill.name,
         description: skill.description,
         nativeName: skill.nativeName,
+        ...(skill.nativeDisabled && { nativeDisabled: true as const }),
         ...(skill.version ? { version: skill.version } : {}),
         contentRef: skill.contentRef,
         revision: skill.revision,
@@ -346,6 +349,20 @@ async function currentPersonalPackages(
       })),
     );
   return packages;
+}
+
+/** Current packages after the personal layer and all original reference
+ * checks. Use one snapshot so discovery does not rescan the layer per Skill. */
+export async function listCurrentPersonalSceneDefinitions(
+  context: Context,
+  instanceId: string,
+  db = getDatabase(),
+) {
+  return db.begin('isolation level repeatable read read only', async (tx) => {
+    const view = await readPersonalEmployeeSceneLayer(context, instanceId, tx);
+    const packages = await currentPersonalPackages(context, view, tx, false);
+    return packages.map(({ skill }) => skill);
+  });
 }
 
 export async function listPersonalSceneSkills(
@@ -408,10 +425,19 @@ export async function savePersonalSceneSkill(
   instanceId: string,
   raw: unknown,
   db = getDatabase(),
+  requireCurrent?: (context: RequestContext, tx: ContentSql) => Promise<void>,
+  workflowPreviewExpiresAt?: number,
 ) {
   const input = SavePersonalSceneSkillSchema.parse(raw);
   return withDedicatedCallerTransaction(db, (tx) =>
-    savePersonalSceneSkillInTransaction(contextInput, instanceId, input, tx),
+    savePersonalSceneSkillInTransaction(
+      contextInput,
+      instanceId,
+      input,
+      tx,
+      requireCurrent,
+      workflowPreviewExpiresAt,
+    ),
   );
 }
 
@@ -423,6 +449,8 @@ export async function savePersonalSceneSkillInTransaction(
   instanceId: string,
   raw: unknown,
   tx: ContentSql,
+  requireCurrent?: (context: RequestContext, tx: ContentSql) => Promise<void>,
+  workflowPreviewExpiresAt?: number,
 ) {
   const input = SavePersonalSceneSkillSchema.or(
     RestorePersonalSceneFileSchema,
@@ -458,6 +486,7 @@ export async function savePersonalSceneSkillInTransaction(
       save!.references,
     );
   const authorize = async () => {
+    await requireCurrent?.(context, tx);
     const instance = await getEmployeeInstance(context, instanceId, tx);
     if (!(await canUsePersonalEmployeeScenes(instance, tx)))
       throw new DataAccessError('not_found');
@@ -503,6 +532,7 @@ export async function savePersonalSceneSkillInTransaction(
     tx,
     {
       authorize,
+      workflowPreviewExpiresAt,
       publishOnSave: true,
       inputDigest: runtimePolicyDigest({ instanceId, input }),
       buildInput: async (row) => {
@@ -579,21 +609,29 @@ export async function savePersonalSceneSkillInTransaction(
             (item) => item.id === sceneId,
           );
           if (!restoredScene) throw new DataAccessError('not_found');
+          const { nativeDisabled: historicalDisabled, ...definition } =
+            restoredScene;
+          const disabled = scene ? scene.nativeDisabled : historicalDisabled;
+          const restored = {
+            ...definition,
+            ...(disabled && { nativeDisabled: true as const }),
+          };
           return {
             ...mutation,
             manifest: {
               ...previous,
               scenes: scene
                 ? previous.scenes.map((item) =>
-                    item.id === sceneId ? restoredScene : item,
+                    item.id === sceneId ? restored : item,
                   )
-                : [...previous.scenes, restoredScene],
+                : [...previous.scenes, restored],
             },
             textEdits: [],
           };
         }
         const next = {
           ...save!.scene,
+          ...(scene?.nativeDisabled && { nativeDisabled: true as const }),
           references: [
             ...save!.references,
             { sourceKind: 'draft_text' as const, contentId },
@@ -667,6 +705,7 @@ export async function savePersonalSceneSkillInTransaction(
       },
     },
   );
+  await notifyDEntryWorkflowChange(tx, context, instanceId);
   const contentRef = personalSceneContentRef({
     setId: receipt.setId,
     revisionId: receipt.active!.id,

@@ -600,6 +600,25 @@ export async function mutateEmployeeContent(
   );
 }
 
+type WorkflowActivation = { sceneId: string; enabled: boolean };
+
+function applyWorkflowActivation(
+  manifest: EmployeeContentManifest,
+  toggle: WorkflowActivation,
+): EmployeeContentManifest {
+  return {
+    ...manifest,
+    scenes: manifest.scenes.map((scene) => {
+      if (scene.id !== toggle.sceneId) return scene;
+      const definition = { ...scene };
+      delete definition.nativeDisabled;
+      return toggle.enabled
+        ? definition
+        : { ...definition, nativeDisabled: true };
+    }),
+  };
+}
+
 /** Internal composition point for controlled chat edits. Stable original input
  * is checked before merging a partial edit against the latest candidate. */
 export async function mutateEmployeeContentInTransaction(
@@ -611,6 +630,8 @@ export async function mutateEmployeeContentInTransaction(
     publishOnSave?: boolean;
     signal?: AbortSignal;
     inputDigest?: string;
+    workflowActivation?: WorkflowActivation;
+    workflowPreviewExpiresAt?: number;
     authorize?: () => Promise<void>;
     buildInput?: (
       row: ContentSetRow | undefined,
@@ -691,6 +712,11 @@ export async function mutateEmployeeContentInTransaction(
         throw new EmployeeContentError('request_conflict');
       return EmployeeContentReceiptSchema.parse(previous.response);
     }
+    if (
+      options.workflowPreviewExpiresAt !== undefined &&
+      options.workflowPreviewExpiresAt <= Date.now()
+    )
+      throw new EmployeeContentError('workflow_preview_expired');
     if ((row?.revision ?? 0) !== input.expectedRevision)
       throw new EmployeeContentError('version_conflict');
     if (options.buildInput)
@@ -698,7 +724,21 @@ export async function mutateEmployeeContentInTransaction(
         await options.buildInput(row),
       );
     let active = await readRevision(tx, row?.active_revision_id ?? null);
-    if (input.operation === 'save_draft')
+    const toggle = options.workflowActivation;
+    if (toggle) {
+      if (
+        input.operation !== 'save_draft' ||
+        input.ownership.scope !== 'personal' ||
+        !options.publishOnSave ||
+        !options.validateCandidate ||
+        !active ||
+        input.textEdits.length
+      )
+        throw new EmployeeContentError('validation_failed');
+      const expected = applyWorkflowActivation(active.manifest, toggle);
+      if (runtimePolicyDigest(expected) !== runtimePolicyDigest(input.manifest))
+        throw new EmployeeContentError('validation_failed');
+    } else if (input.operation === 'save_draft')
       await assertEmployeeContentRetirement(
         context.organizationId,
         active?.manifest ?? emptyManifest,
@@ -720,7 +760,7 @@ export async function mutateEmployeeContentInTransaction(
       if (!inserted) throw new EmployeeContentError('version_conflict');
       row = inserted;
     }
-    const next = row.revision + 1;
+    let next = row.revision + 1;
     let candidate: ContentRevisionRow,
       validation: EmployeeContentValidation | null = null;
     const validateNames = async (manifest: EmployeeContentManifest) => {
@@ -763,13 +803,14 @@ export async function mutateEmployeeContentInTransaction(
           tx,
         );
       }
-      await validateNames(manifest);
+      if (!toggle) await validateNames(manifest);
       const id = randomUUID(),
         digest = runtimePolicyDigest(manifest);
       // Unpublished edits continue the restored candidate's lineage. Otherwise a
       // no-op save could erase the fresh-test requirement before activation.
-      const restoredFrom =
-        input.operation === 'restore_draft'
+      const restoredFrom = toggle
+        ? (active?.restored_from_revision_id ?? null)
+        : input.operation === 'restore_draft'
           ? input.sourceRevisionId
           : row.candidate_revision_id !== row.active_revision_id
             ? ((await readRevision(tx, row.candidate_revision_id))
@@ -840,6 +881,25 @@ export async function mutateEmployeeContentInTransaction(
           tx,
         );
         active = candidate;
+        if (toggle && row.candidate_revision_id !== row.active_revision_id) {
+          const draft = await readRevision(tx, row.candidate_revision_id);
+          if (!draft) throw new EmployeeContentError('source_changed');
+          const manifest = applyWorkflowActivation(draft.manifest, toggle);
+          const digest = runtimePolicyDigest(manifest);
+          if (digest === draft.digest) candidate = draft;
+          else {
+            // Preserve all authored draft fields and carry only the activation
+            // bit forward, so releasing that draft cannot undo the explicit toggle.
+            const [updated] = await tx<ContentRevisionRow[]>`
+              insert into allrice_employee_content_revisions
+              (id,set_id,number,manifest,digest,change_summary,created_by,restored_from_revision_id)
+              values(${randomUUID()},${row.id},${++next},${tx.json(manifest)},
+                     ${digest},${input.changeSummary},${context.actor.id},${draft.restored_from_revision_id})
+              returning *`;
+            candidate = updated!;
+          }
+          validation = null;
+        }
       }
     } else {
       const saved = await readRevision(tx, row.candidate_revision_id);

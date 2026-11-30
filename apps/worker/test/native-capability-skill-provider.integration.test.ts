@@ -12,6 +12,7 @@ import {
   requireDEntryNativeIdentity,
   closeDEntryAuthorityFeeds,
   runtimePolicyDigest,
+  setPersonalSceneActivation,
 } from '@allrice/database';
 import { createFileArchive } from '@allrice/file-archives';
 import { Context } from '@deepseek-ai/cordis';
@@ -411,6 +412,56 @@ suite(
       { timeout: 120_000, tags: ['manual:NATIVE_SKILL_POSTGRES'] },
       async () => {
         const { context, identity, installed } = await prepareProduction();
+        const workflowName = 'native-cli-weekly-review';
+        const sceneSource = '../../web/lib/skills/personal-scene-confirm.ts';
+        const { previewPersonalSceneSource, confirmPersonalSceneSource } =
+          await import(sceneSource);
+        const archive = await createFileArchive([
+          {
+            path: 'SKILL.md',
+            bytes: Buffer.from(
+              [
+                '---',
+                `name: ${workflowName}`,
+                'description: Prepare a weekly review.',
+                'whenToUse: The user requests a weekly review.',
+                'metadata: { displayName: Weekly review, version: v1 }',
+                '---',
+                '## 工作步骤',
+                'Summarize the week.',
+                '## 交付内容',
+                'A weekly report.',
+                '## 执行细节',
+                'Use the information in the current conversation.',
+              ].join('\n'),
+            ),
+          },
+        ]);
+        const scene = await previewPersonalSceneSource(
+          context,
+          identity.employeeInstanceId,
+          {
+            workspaceId: identity.workspaceId,
+            target: { operation: 'install' },
+            source: { kind: 'zip', fileName: 'weekly.zip' },
+          },
+          archive,
+          undefined,
+          true,
+        );
+        const { receipt: imported } = await confirmPersonalSceneSource(
+          context,
+          identity.employeeInstanceId,
+          {
+            workspaceId: identity.workspaceId,
+            requestId: randomUUID(),
+            previewId: scene.previewId,
+            digest: scene.digest,
+          },
+          undefined,
+          undefined,
+          true,
+        );
         const roots: string[] = [],
           close: (() => Promise<void>)[] = [];
         vi.stubEnv('DATABASE_URL', process.env.ALLRICE_TEST_DATABASE_URL);
@@ -445,7 +496,10 @@ suite(
           const visible = installed.definition;
           expect(await list()).toMatchObject({
             value: {
-              skills: [expect.objectContaining({ name: visible.name })],
+              skills: expect.arrayContaining([
+                expect.objectContaining({ name: visible.name }),
+                expect.objectContaining({ name: workflowName }),
+              ]),
             },
           });
           const changes = new EventEmitter();
@@ -453,6 +507,35 @@ suite(
             changes.emit('changed'),
           );
           close.push(async () => off?.());
+          const workflowChange = once(changes, 'changed', { signal });
+          await setPersonalSceneActivation(
+            context,
+            identity.employeeInstanceId,
+            imported.sceneId,
+            {
+              workspaceId: identity.workspaceId,
+              requestId: randomUUID(),
+              enabled: false,
+              expectedRevision: imported.revision,
+              expectedContentRef: imported.contentRef,
+            },
+            async (candidate, tx) => {
+              await requireEmployeePanelsAccess(
+                candidate,
+                {
+                  workspaceId: identity.workspaceId,
+                  employeeInstanceId: identity.employeeInstanceId,
+                },
+                tx,
+              );
+            },
+          );
+          await workflowChange;
+          expect(await list()).toMatchObject({
+            value: {
+              skills: [expect.objectContaining({ name: visible.name })],
+            },
+          });
           const changed = once(changes, 'changed', { signal });
           await f.db`update allrice_personal_skill_bindings set enabled=false,epoch=epoch+1
             where installation_id=${installed.installationId}`;

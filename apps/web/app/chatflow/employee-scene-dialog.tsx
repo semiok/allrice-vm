@@ -4,16 +4,19 @@ import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import {
   Button,
   IconCloseOutlineRegular,
+  IconChevronRightOutlineRegular,
   Input,
   Modal,
   SegmentedControl,
 } from '@deepseek-ai/dsh-client-ui-primitives';
-import type {
-  PersonalScenePreviewResponse,
-  PersonalSceneSkill,
+import {
+  isNativeWorkflowMetadataSupported,
+  type PersonalScenePreviewResponse,
+  type PersonalSceneSkill,
 } from '@allrice/contracts';
 import { AssistantMarkdown } from './assistant-markdown';
 import {
+  SceneSourceHttpError,
   sceneSourceError,
   sceneSourceLabel,
   type SceneCatalogEntry,
@@ -143,10 +146,12 @@ function SceneDetails({
   selected,
   employeeName,
   onDeliveries,
+  nativeUsageNotice,
 }: {
   selected: SceneSelection;
   employeeName: string;
   onDeliveries: () => void;
+  nativeUsageNotice?: string;
 }) {
   const frontmatter = selected.personal
     ? selected.value.frontmatter
@@ -178,7 +183,9 @@ function SceneDetails({
       </section>
       <section className={css.section}>
         <h3>怎么用</h3>
-        {nativeName ? (
+        {nativeUsageNotice ? (
+          <p>{nativeUsageNotice}</p>
+        ) : nativeName ? (
           <p>
             点“开始工作”，或者在对话里直接说需求，{employeeName}
             会自己判断要不要用它。想指定用它，输入 <code>/{nativeName}</code>。
@@ -189,7 +196,7 @@ function SceneDetails({
       </section>
       <section className={css.section}>
         <h3>工作步骤</h3>
-        {selected.personal && selected.value.stepsMarkdown ? (
+        {selected.value.stepsMarkdown ? (
           <div className={css.markdown}>
             <AssistantMarkdown
               text={selected.value.stepsMarkdown}
@@ -203,7 +210,7 @@ function SceneDetails({
       <section className={`${css.section} ${css.delivery}`}>
         <div>
           <h3>交付内容</h3>
-          {selected.personal && selected.value.deliverablesMarkdown ? (
+          {selected.value.deliverablesMarkdown ? (
             <div className={css.markdown}>
               <AssistantMarkdown
                 text={selected.value.deliverablesMarkdown}
@@ -228,6 +235,33 @@ function SceneDetails({
   );
 }
 
+function WorkflowRow({
+  name,
+  description,
+  version,
+  disabled,
+  onOpen,
+}: React.ComponentProps<typeof EmployeeCapabilityRow>) {
+  return (
+    <Button
+      type="button"
+      variant="ghost"
+      className={css.workflowRow}
+      aria-label={name}
+      aria-description={description}
+      onClick={onOpen}
+      disabled={disabled}
+    >
+      <span className={css.workflowRowTitle}>
+        <strong>{name}</strong>
+        <span>{description}</span>
+      </span>
+      <span className={css.workflowVersion}>{version}</span>
+      <IconChevronRightOutlineRegular size={16} aria-hidden="true" />
+    </Button>
+  );
+}
+
 /** The top entry and employee details consume the same authorized catalog. */
 export function EmployeeSceneList(props: {
   controller: EmployeeSceneCatalogController;
@@ -239,6 +273,7 @@ export function EmployeeSceneList(props: {
   const { controller: catalog } = props;
   const heading = useId();
   const writable = catalog.canMaintain && !catalog.loading && !catalog.error;
+  const Row = catalog.setEnabled ? WorkflowRow : EmployeeCapabilityRow;
   const create = (
     <EmployeeCapabilityAddButton
       disabled={catalog.busy || catalog.uncertain}
@@ -274,7 +309,11 @@ export function EmployeeSceneList(props: {
             {catalog.error}
           </p>
           <div className={css.requestActions}>
-            <Button variant="primary" onClick={() => void catalog.load()}>
+            <Button
+              variant="primary"
+              aria-label={catalog.setEnabled ? '重试读取工作场景' : undefined}
+              onClick={() => void catalog.load(true)}
+            >
               重试
             </Button>
           </div>
@@ -284,13 +323,21 @@ export function EmployeeSceneList(props: {
           {catalog.catalog.value.skills.map((item) => {
             const personal = 'sceneId' in item;
             return (
-              <EmployeeCapabilityRow
+              <Row
                 key={personal ? item.sceneId : JSON.stringify(item.pin)}
                 name={personal ? item.name : item.scene.name}
                 description={
                   personal ? item.description : item.scene.appliesWhen
                 }
-                version={personal ? version(item.version) : '未提供'}
+                version={
+                  personal
+                    ? catalog.setEnabled && item.nativeDisabled
+                      ? '已停用'
+                      : version(item.version)
+                    : catalog.setEnabled
+                      ? version(item.authorVersion)
+                      : '未提供'
+                }
                 disabled={catalog.busy}
                 onOpen={() => props.onChoose(item)}
               />
@@ -372,6 +419,7 @@ export function EmployeeSceneDialog(props: {
         : undefined,
   );
   const [starting, setStarting] = useState(false);
+  const [changingActivation, setChangingActivation] = useState(false);
   const [mounted, setMounted] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
   const sourceTabs = useId();
@@ -382,7 +430,7 @@ export function EmployeeSceneDialog(props: {
   const currentCatalog = useRef(catalog);
   currentCatalog.current = catalog;
   const selected = catalog.detail.value;
-  const busy = catalog.busy || starting;
+  const busy = catalog.busy || starting || changingActivation;
   const employeeName = catalog.profile?.name ?? props.employeeName;
   const personal = selected?.personal ? selected.value : undefined;
   const selectedName = selected
@@ -410,6 +458,29 @@ export function EmployeeSceneDialog(props: {
       : selected.value.skillPackage.frontmatter?.invocation.userInvocable
     : false;
   const writable = catalog.canMaintain && !catalog.loading && !catalog.error;
+  const nativeUsageNotice =
+    catalog.setEnabled && selected
+      ? !selected.personal
+        ? '团队发布的工作场景可查看。暂未接入 4.0 对话执行。'
+        : selected.value.nativeDisabled
+          ? '工作场景已停用。启用后才能在 4.0 对话中使用。'
+          : selected.value.resources.length ||
+              selected.value.sources.some(
+                ({ reference }) => reference.sourceKind !== 'procedure',
+              )
+            ? '此工作场景含附加资源，暂不能在 4.0 对话中使用。'
+            : !selected.value.frontmatter ||
+                !isNativeWorkflowMetadataSupported(selected.value.frontmatter)
+              ? '此工作场景的原生 Skill 定义缺失或超出 4.0 的导入范围。'
+              : userInvocable === false
+                ? '此工作场景不支持手动启动。'
+                : undefined
+      : undefined;
+  const supportsStart = !nativeUsageNotice;
+  const activationToConfirm =
+    personal && catalog.pendingActivation?.sceneId === personal.sceneId
+      ? catalog.pendingActivation
+      : undefined;
   const page =
     catalog.accessUnavailable || (catalog.loading && !catalog.profile)
       ? 'list'
@@ -505,7 +576,10 @@ export function EmployeeSceneDialog(props: {
           ? {
               operation: 'update',
               sceneId: sourceTarget.sceneId,
-              expectedRevision: sourceTarget.revision,
+              expectedRevision:
+                catalog.setEnabled && catalog.catalog?.personal
+                  ? catalog.catalog.value.revision
+                  : sourceTarget.revision,
               expectedContentRef: sourceTarget.contentRef,
             }
           : { operation: 'install' },
@@ -562,7 +636,13 @@ export function EmployeeSceneDialog(props: {
     }
   }
   async function start() {
-    if (!selected || !selectedNativeName || userInvocable === false || busy)
+    if (
+      !selected ||
+      !selectedNativeName ||
+      userInvocable === false ||
+      busy ||
+      !supportsStart
+    )
       return;
     setStarting(true);
     setError('');
@@ -574,6 +654,31 @@ export function EmployeeSceneDialog(props: {
       );
     } finally {
       setStarting(false);
+    }
+  }
+  async function changeActivation() {
+    if (!personal || !catalog.setEnabled || busy) return;
+    setChangingActivation(true);
+    setError('');
+    try {
+      if (
+        await catalog.setEnabled(
+          personal,
+          activationToConfirm?.enabled ?? Boolean(personal.nativeDisabled),
+        )
+      ) {
+        if (returnToList) returnToList();
+        else setPage('list');
+      }
+    } catch (cause) {
+      if (open.current)
+        setError(
+          cause instanceof SceneSourceHttpError
+            ? (cause.displayMessage ?? '工作场景状态已变化，请重试。')
+            : '暂未确认工作场景的状态，请重试同一次操作。',
+        );
+    } finally {
+      setChangingActivation(false);
     }
   }
   function finish() {
@@ -647,13 +752,34 @@ export function EmployeeSceneDialog(props: {
             updateDisabled={catalog.uncertain}
             startDisabled={!!catalog.error}
             starting={starting}
+            action={
+              writable &&
+              personal &&
+              catalog.setEnabled && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={busy || (catalog.uncertain && !activationToConfirm)}
+                  onClick={() => void changeActivation()}
+                >
+                  {activationToConfirm
+                    ? '核对上次操作'
+                    : personal.nativeDisabled
+                      ? '启用'
+                      : '停用'}
+                </Button>
+              )
+            }
             onUpdate={
               selected && writable && personal
                 ? () => source(personal)
                 : undefined
             }
             onStart={
-              selected && selectedNativeName && userInvocable !== false
+              supportsStart &&
+              selected &&
+              selectedNativeName &&
+              userInvocable !== false
                 ? () => void start()
                 : undefined
             }
@@ -730,8 +856,9 @@ export function EmployeeSceneDialog(props: {
                       selected={selected}
                       employeeName={employeeName}
                       onDeliveries={props.onDeliveries}
+                      nativeUsageNotice={nativeUsageNotice}
                     />
-                    {writable && personal && (
+                    {writable && personal && !catalog.setEnabled && (
                       <EmployeeCapabilityDanger
                         disabled={busy || catalog.uncertain}
                         onRemove={() => setRemoving(personal)}
@@ -838,8 +965,9 @@ export function EmployeeSceneDialog(props: {
               <section className={css.limits}>
                 <h3>文件要求</h3>
                 <p>
-                  正文不超过 256 KB；资源最多 32 个，每个不超过 128
-                  KB，合计不超过 512 KB。压缩包不超过 8 MB。
+                  {catalog.setEnabled
+                    ? '只支持 SKILL.md，正文不超过 256 KB。名称、描述和适用条件合计不超过 4 KB。'
+                    : '正文不超过 256 KB；资源最多 32 个，每个不超过 128 KB，合计不超过 512 KB。压缩包不超过 8 MB。'}
                 </p>
               </section>
             </>
