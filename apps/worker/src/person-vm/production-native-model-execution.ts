@@ -106,7 +106,7 @@ type NativeModelSelection = Readonly<{
   }>;
 }>;
 
-type PromptOwner = NativeModelSelection &
+export type PromptOwner = NativeModelSelection &
   Readonly<{
     runId: string;
     requestId: string;
@@ -258,6 +258,14 @@ async function persistExecution(
       and (${business?.recovering === true} or execution_spec=${tx.json(runSource)})
       and (${!business?.recovering && !provenance.recoveredOriginalRequestId} or state='running') for update`;
     if (!run) return reject();
+    if (business?.recovering) {
+      const [seen] = await tx`select id from allrice_run_events
+        where run_id=${execution.runId} and event_type='step.started' and id<>${execution.executionId}
+          and payload->>'sessionId'=${native.sessionId}
+          and payload->>'attemptId'=${native.attemptId ?? ''}
+          and payload->>'kind'=${native.attemptKind ?? ''} limit 1`;
+      if (seen) return reject();
+    }
     const [event] =
       await tx`select id from allrice_run_events where id=${execution.executionId}
       and run_id=${execution.runId} and event_type='step.started' and payload=${tx.json(invocation)}`;
@@ -462,6 +470,16 @@ const rejectScheduleEgress = (error: unknown): never => {
 export type NativeModelAccountAttribution = Readonly<{
   interactiveRoot: typeof getDEntryNativeRootPin;
   scheduledRoot: typeof getDEntryScheduledRootPin;
+  /** A3's accepted checkpoint and A4's durable occurrence. Missing or
+   * uncertain effects produce no claim and are never replayed here. */
+  recover(input: {
+    host: PersonVmBinding;
+    nativeSessionId: string;
+    signal: AbortSignal;
+  }): Promise<{
+    scope: PromptOwner;
+    execution: ModelCallBinding['execution'];
+  } | null>;
   bind(
     proposed: ModelCallBinding,
     signal: AbortSignal,
@@ -553,6 +571,7 @@ export function createProductionNativeModelExecution(
           persisted?: boolean;
           business?: NativeModelBusinessAdmission;
           memoryEvidence?: EvidenceReceipt;
+          confirmedMemoryDocument?: string;
           memoryAuthor?: PromptOwner;
           delegated: boolean;
           prompts: readonly NativePromptOccurrence[];
@@ -1645,6 +1664,111 @@ export function createProductionNativeModelExecution(
         };
       }
 
+      async function resolveAccountRecovery(
+        wanted: Awaited<ReturnType<typeof readSelection>>,
+        binding: PersonVmBinding,
+        kind: NativeModelAttemptKind,
+        active: AbortSignal,
+      ) {
+        const recovery = await account?.recover({
+          host: binding,
+          nativeSessionId: wanted.sessionId,
+          signal: active,
+        });
+        if (!recovery) return null;
+        const { scope, execution } = recovery;
+        if (
+          !sameVmBinding(scope.binding, binding) ||
+          scope.sessionId !== wanted.sessionId ||
+          scope.adapterId !== wanted.adapterId ||
+          execution.runId !== scope.runId
+        )
+          return reject();
+        const { resource, profile, attempt } = scope.scheduled
+          ? await readScheduledAttempt(
+              scope.context,
+              scope.scheduled,
+              wanted.sessionId,
+              kind,
+              active,
+            )
+          : await resolveSession(scope, wanted.sessionId, kind, active);
+        if (
+          resource.rootNativeSessionId !== scope.root ||
+          attempt.rootSessionId !== scope.root ||
+          attempt.sourceTurn === null ||
+          !attempt.recipient ||
+          !timingSafeEqual(
+            Buffer.from(attempt.recipient),
+            Buffer.from(wanted.recipient),
+          )
+        )
+          return reject();
+        if (!resource.threadId) return reject();
+        await scope.assertCurrent(active);
+        for (const prompt of attempt.prompts)
+          await scope.assertClaimed(active, prompt);
+        if (attempt.scheduled)
+          await assertOwnerSchedule(
+            profile.owner,
+            scope.assertCurrent,
+            wanted.sessionId,
+            attempt.scheduled,
+            active,
+          );
+        const native = {
+          instanceId: profile.owner.nativeInstanceId,
+          profile: wanted.adapterId,
+          sessionId: wanted.sessionId,
+          rootSessionId: resource.rootNativeSessionId,
+          parentSessionId: resource.parentNativeSessionId,
+          callId: randomUUID(),
+          attemptKind: attempt.kind,
+          attemptId: attempt.id,
+          attemptTurn: attempt.turn,
+          attemptCursor: attempt.cursor,
+          ...(attempt.scheduled && {
+            scheduledMessageIds: attempt.scheduled.map(
+              ({ messageId }) => messageId,
+            ),
+            ...(scope.scheduled && { scheduledOnly: true as const }),
+          }),
+        };
+        const route = input.scoped?.select(binding, native) ?? input.route;
+        if (!sameModelRoute(wanted, route)) return reject();
+        return {
+          scope,
+          fromCheckpoint: true as const,
+          call: {
+            ...route,
+            context: structuredClone(scope.context),
+            vm: binding,
+            execution,
+            employeeInstanceId: scope.identity.employeeInstanceId,
+            employeeRelease: scope.identity.employeeVersionId,
+            allriceThreadRef: resource.threadId,
+            native,
+            executionGeneration: '4.0',
+            gatewayRelease: host.providers.applicationBuild.manifestDigest,
+          } satisfies ModelCallBinding,
+          owner: profile.owner,
+          address:
+            'nativeAddress' in resource
+              ? resource.nativeAddress
+              : {
+                  kind: 'session' as const,
+                  sessionId: SessionId(wanted.sessionId),
+                },
+          sourceTurn: attempt.sourceTurn,
+          observation: attempt.observation ?? null,
+          coalesced: [],
+          delegated: attempt.delegated,
+          prompts: attempt.prompts,
+          scheduled: attempt.scheduled,
+          inheritedPromptIndexes: attempt.inheritedPromptIndexes,
+        };
+      }
+
       async function assertDelegatedOrigins(
         scope: PromptOwner,
         contributing: readonly PromptOwner[],
@@ -1803,6 +1927,26 @@ export function createProductionNativeModelExecution(
             )
               return reject();
           };
+          const verifyAndDispatch = async (current: AbortSignal) => {
+            await assertOwnerSchedule(
+              profile.owner,
+              verify,
+              call.native.sessionId,
+              owned.scheduled!,
+              current,
+            );
+            await verify(current);
+            await dispatch(current);
+          };
+          if (owned.business) {
+            if (transaction && !('savepoint' in transaction)) return reject();
+            await owned.business.withDispatch(
+              locked,
+              (_tx, current) => verifyAndDispatch(current),
+              transaction as BusinessTransaction | undefined,
+            );
+            return;
+          }
           await withDEntryScheduledRootAuthority(
             call.vm,
             profile.endpoint,
@@ -1816,15 +1960,7 @@ export function createProductionNativeModelExecution(
                     owned.scope.scheduled.rootOriginDigest)
               )
                 return reject();
-              await assertOwnerSchedule(
-                profile.owner,
-                verify,
-                call.native.sessionId,
-                owned.scheduled!,
-                current,
-              );
-              await verify(current);
-              await dispatch(current);
+              await verifyAndDispatch(current);
             },
             {
               transaction,
@@ -2001,6 +2137,7 @@ export function createProductionNativeModelExecution(
                   scheduled?: readonly NativeScheduledMessage[];
                   inheritedPromptIndexes: readonly number[];
                   recoveredOriginalRequestId?: string;
+                  fromCheckpoint?: true;
                 }
               | undefined;
             const checked = new Set<string>();
@@ -2242,6 +2379,10 @@ export function createProductionNativeModelExecution(
               };
               break;
             }
+            if (!matched && account)
+              matched =
+                (await resolveAccountRecovery(wanted, binding, kind, active)) ??
+                undefined;
             if (!matched && kind !== 'session-title')
               matched = await resolveScheduledCall(
                 wanted,
@@ -2265,6 +2406,8 @@ export function createProductionNativeModelExecution(
               recoveredOriginalRequestId,
             } = matched;
             const attributed = await account?.bind(proposedCall, active);
+            if (matched.fromCheckpoint && !attributed?.recovering)
+              return reject();
             const call = attributed?.call ?? proposedCall;
             const route = await assertCallRoute(call, active);
             const callId = call.native.callId;
@@ -2329,7 +2472,13 @@ export function createProductionNativeModelExecution(
                           (_, index) =>
                             !inherited.has(index + firstObservedIndex),
                         );
-                        if (!entry.business)
+                        if (entry.business)
+                          entry.business.assertInherited(
+                            prompts
+                              .filter((_member, index) => inherited.has(index))
+                              .map(({ requestId }) => requestId),
+                          );
+                        else
                           await assertDelegatedOrigins(
                             scope,
                             coalesced.filter((_, index) =>
@@ -2393,7 +2542,7 @@ export function createProductionNativeModelExecution(
                         if (kind === 'assistant')
                           for (const member of direct)
                             sourceExecutions.set(member, call.execution);
-                        if (!delegated && !scope.scheduled)
+                        if (!delegated && !scope.scheduled && coalesced.length)
                           trackTurn(
                             scope,
                             profileOwner,
@@ -2457,6 +2606,31 @@ export function createProductionNativeModelExecution(
         },
       ) {
         const entry = calls.get(call.native.callId);
+        if (memory && entry?.business && !entry.memoryEvidence) {
+          if (!entry.delivery) return reject();
+          const active = AbortSignal.any([signal, entry.delivery, entry.route]);
+          if (dispatch) {
+            await entry.business.withConfirmedMemory(
+              active,
+              async (document, tx) => {
+                if (document !== entry.confirmedMemoryDocument) return reject();
+                await dispatch.start(
+                  document,
+                  tx as unknown as ReturnType<typeof getDatabase>,
+                );
+              },
+            );
+            return;
+          }
+          if (phase !== 'seal') return reject();
+          return entry.business.withConfirmedMemory(
+            active,
+            async (document) => {
+              entry.confirmedMemoryDocument = document;
+              return document || undefined;
+            },
+          );
+        }
         if (!memory || !entry?.memoryEvidence || !entry.memoryAuthor) {
           if (dispatch) return reject();
           return undefined;
@@ -2608,6 +2782,7 @@ export function createProductionNativeModelExecution(
             messages,
             new Set(entry.prompts.map(({ messageId }) => messageId)),
             active,
+            entry.business,
           );
         },
         async withMemoryIndex(call, signal, authority, start) {

@@ -1,5 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
+import {
+  makeObjectKey,
+  type DEntryEmployeeSessionBinding,
+} from '@allrice/contracts';
 import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
 import type { ModelCallBinding } from '@allrice/model-gateway';
 import {
@@ -9,6 +12,8 @@ import {
   createSession,
   dEntryReleasePolicyKey,
   publishReference,
+  listDEntryNativeRunCandidates,
+  publishDEntryNativeRunTerminal,
   type DEntryBusinessRequest,
   type DEntryBusinessSource,
 } from '@allrice/database';
@@ -150,7 +155,7 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
         lifetime: signal,
         async assertHostCurrent() {},
         proof: {
-          async assertFileModule() {},
+          async assertBuiltinModule() {},
           async assertScheduleAdmission(occurrenceId, session) {
             if (
               occurrenceId !== 'pending-task-B' ||
@@ -309,11 +314,55 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
           signal,
         ),
       ).rejects.toThrow();
+      const inherited = randomUUID();
+      await f.db`update allrice_runs set execution_spec=execution_spec || ${f.db.json(
+        {
+          source: 'dsh-native-prompt',
+          personId: f.host.personId,
+          employeeRelease: callA.employeeRelease,
+          loginSessionId: callA.context.sessionId,
+          adapterId: callA.native.profile,
+          nativeRequestId: inherited,
+        },
+      )} where id=${callA.execution.runId}`;
+      await f.db`insert into allrice_run_events
+        (id,organization_id,workspace_id,run_id,sequence,event_type,payload)
+        values(${callA.execution.executionId},${f.host.organizationId},${f.a.address.workspaceId},
+          ${callA.execution.runId},0,'step.started',${f.db.json({
+            source: 'dsh-native-attempt',
+            sessionId: f.a.address.nativeSessionId,
+            parentSessionId: null,
+            profile: callA.native.profile,
+            nativeInstanceId: callA.native.instanceId,
+            vmInstanceId: f.host.instanceId,
+            leaseEpoch: f.host.leaseEpoch,
+            attemptId: 'accepted-A',
+            kind: 'assistant',
+            cursor: 1,
+            turn: 1,
+            contributingRequestIds: [inherited],
+          })})`;
+      const journalOwner = {
+        organizationId: f.host.organizationId,
+        workspaceId: f.a.address.workspaceId,
+        personId: f.host.personId,
+        vmId: f.host.vmId,
+        vmInstanceId: f.host.instanceId,
+        leaseEpoch: f.host.leaseEpoch,
+        employeeInstanceId: f.a.employee.id,
+        employeeRelease: callA.employeeRelease,
+      };
+      const journal = await listDEntryNativeRunCandidates(journalOwner);
+      const run = journal.candidates.find(
+        ({ runId }) => runId === callA.execution.runId,
+      );
+      expect(run?.executionId).toBe(callA.execution.executionId);
       const child = await f.child();
       const childReq = f.request(child, {
         kind: 'child',
         parentSessionId: f.a.address.nativeSessionId,
         parentRunId: callA.execution.runId,
+        inheritedRequestIds: [inherited],
       });
       const childCall = f.call(f.a, child);
       await expect(f.issue(childReq, childCall)).resolves.toBe(
@@ -328,6 +377,7 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
             kind: 'child',
             parentSessionId: f.a.address.nativeSessionId,
             parentRunId: callB.execution.runId,
+            inheritedRequestIds: [inherited],
           }),
           f.call(f.a, child),
         ),
@@ -398,6 +448,9 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
         f.call(f.a, f.a.address, next),
         signal,
       );
+      await expect(
+        recovered.withConfirmedMemory(signal, async (index) => index),
+      ).resolves.toContain('employee A only');
       expect(recovered.call.execution.runId).toBe(callA.execution.runId);
       expect(recovered.root.rootNativeSessionId).toBe(
         f.a.address.nativeSessionId,
@@ -417,6 +470,34 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
           signal,
         ),
       ).rejects.toThrow();
+      const charge = randomUUID();
+      const intent = randomUUID();
+      await f.db`insert into allrice_model_gateway_calls(id,native_key,person_id,organization_id,binding,request_digest)
+        values (${charge},${randomUUID()},${f.host.personId},${f.host.organizationId},${f.db.json(callA)},'original')`;
+      await f.db`insert into allrice_model_gateway_attempts(id,call_id,person_id,owner_id,kind,protocol)
+        values (${intent},${charge},${f.host.personId},'old-account-host','model','opaque')`;
+      await expect(recovered.assertCurrent(signal)).rejects.toThrow();
+      expect(run).toBeDefined();
+      await expect(
+        publishDEntryNativeRunTerminal(
+          run!,
+          {
+            sessionId: f.a.address.nativeSessionId,
+            turn: 1,
+            sequence: 2,
+            reason: 'completed',
+            occurredAt: new Date().toISOString(),
+          },
+          signal,
+          {
+            owner: {
+              ...journalOwner,
+              vmInstanceId: next.instanceId,
+              leaseEpoch: next.leaseEpoch,
+            },
+          },
+        ),
+      ).resolves.toBe(true);
       const rows = await f.db<
         { count: string }[]
       >`select count(*) from allrice_d_entry_business_run_origins
@@ -492,10 +573,18 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
       const source = randomUUID();
       const revision = randomUUID();
       const checksum = 'sha256:' + 'b'.repeat(64);
+      const key = (objectId: string, category: 'artifacts' | 'uploads') =>
+        makeObjectKey({
+          organizationId,
+          workspaceId,
+          ownerId: personId,
+          objectId,
+          category,
+        });
       await db`insert into allrice_storage_objects
       (id,organization_id,workspace_id,owner_id,object_key,category,media_type,size_bytes,checksum,state,immutable)
-      values (${object},${organizationId},${workspaceId},${personId},${object},'artifacts','text/plain',1,${checksum},'ready',true),
-        (${referenceObject},${organizationId},${workspaceId},${personId},${referenceObject},'uploads','text/plain',1,${checksum},'ready',true)`;
+      values (${object},${organizationId},${workspaceId},${personId},${key(object, 'artifacts')},'artifacts','text/plain',1,${checksum},'ready',true),
+        (${referenceObject},${organizationId},${workspaceId},${personId},${key(referenceObject, 'uploads')},'uploads','text/plain',1,${checksum},'ready',true)`;
       await db`insert into allrice_deliverable_versions
       (id,organization_id,workspace_id,owner_id,object_id,series_id,version,session_id,file_name,format)
       values (${delivery},${organizationId},${workspaceId},${personId},${object},${randomUUID()},1,${threadId},'a.txt','text')`;

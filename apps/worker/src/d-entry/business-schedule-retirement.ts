@@ -61,44 +61,55 @@ export function createDEntryBusinessScheduleRetirement(input: {
     const snapshot = exact(await native.active(signal));
     const sessionIds = new Set(snapshot.map(({ sessionId }) => sessionId));
     const results = [];
+    const failures: unknown[] = [];
     for (const nativeSessionId of sessionIds) {
       signal.throwIfAborted();
       await assertHostCurrent(signal);
-      const result = await withDEntryScheduleRetirement(
-        {
-          organizationId: host.organizationId,
-          personId: host.personId,
-          vmId: host.vmId,
-          nativeSessionId,
-        },
-        host,
-        signal,
-        async (active) => {
-          const live = exact(await native.active(active)).filter(
-            (task) => task.sessionId === nativeSessionId,
-          );
-          let failure: unknown;
-          for (const task of live) {
-            await assertHostCurrent(active);
-            try {
-              await native.delete(task, active);
-            } catch (error) {
-              failure = error;
+      try {
+        const result = await withDEntryScheduleRetirement(
+          {
+            organizationId: host.organizationId,
+            personId: host.personId,
+            vmId: host.vmId,
+            nativeSessionId,
+          },
+          host,
+          signal,
+          async (active) => {
+            const live = exact(await native.active(active)).filter(
+              (task) => task.sessionId === nativeSessionId,
+            );
+            let failure: unknown;
+            for (const task of live) {
+              await assertHostCurrent(active);
+              try {
+                await native.delete(task, active);
+              } catch (error) {
+                failure = error;
+              }
             }
-          }
-          await assertHostCurrent(active);
-          if (
-            exact(await native.active(active)).some(
-              (entry) => entry.sessionId === nativeSessionId,
+            await assertHostCurrent(active);
+            if (
+              exact(await native.active(active)).some(
+                (entry) => entry.sessionId === nativeSessionId,
+              )
             )
-          )
-            throw failure ?? Error('D_ENTRY_SCHEDULE_RETIREMENT_UNCONFIRMED');
-          active.throwIfAborted();
-          return live.length;
-        },
-      );
-      results.push({ nativeSessionId, ...result });
+              throw failure ?? Error('D_ENTRY_SCHEDULE_RETIREMENT_UNCONFIRMED');
+            active.throwIfAborted();
+            return live.length;
+          },
+        );
+        results.push({ nativeSessionId, ...result });
+      } catch (error) {
+        signal.throwIfAborted();
+        failures.push(error);
+      }
     }
+    if (failures.length)
+      throw new AggregateError(
+        failures,
+        'D_ENTRY_SCHEDULE_RETIREMENT_UNCONFIRMED',
+      );
     return results;
   };
 }
@@ -123,6 +134,7 @@ export async function installDEntryBusinessScheduleRetirement(input: {
     ),
     assertHostCurrent: input.assertHostCurrent,
   });
+  let retry: NodeJS.Timeout | undefined;
   let dirty = false;
   let running: Promise<void> | undefined;
   function refresh() {
@@ -144,8 +156,15 @@ export async function installDEntryBusinessScheduleRetirement(input: {
     try {
       await refresh();
     } catch (error) {
-      if (!signal.aborted) input.reportFailure(error);
-      throw error;
+      if (signal.aborted) return;
+      input.reportFailure(error);
+      if (retry === undefined) {
+        retry = setTimeout(() => {
+          retry = undefined;
+          void notify();
+        }, 2000);
+        retry.unref();
+      }
     }
   }
   const unsubscribe = await subscribeDEntryEmployeeArchive(
@@ -159,14 +178,10 @@ export async function installDEntryBusinessScheduleRetirement(input: {
   );
   async function close() {
     stopped.abort();
+    clearTimeout(retry);
     await unsubscribe();
     await running?.catch(() => undefined);
   }
-  try {
-    await refresh();
-    return close;
-  } catch (error) {
-    await close();
-    throw error;
-  }
+  await notify();
+  return close;
 }

@@ -349,16 +349,57 @@ function currentJournalScope(
     and t.workspace_id=${owner.workspaceId} and t.execution_generation='4.0'
     and t.archived_at is null
     and coalesce(t.employee_instance_id,t.employee_assignment_id)=${owner.employeeInstanceId}
-    and t.d_entry_native_root is not null
-    and t.d_entry_native_root#>>'{host,binding,vmId}'=${owner.vmId}
-    and t.d_entry_native_root#>>'{host,binding,organizationId}'=${owner.organizationId}
-    and t.d_entry_native_root#>>'{host,binding,personId}'=${owner.personId}
-    and t.d_entry_native_root#>>'{identity,organizationId}'=${owner.organizationId}
-    and t.d_entry_native_root#>>'{identity,workspaceId}'=${owner.workspaceId}
-    and t.d_entry_native_root#>>'{identity,personId}'=${owner.personId}
-    and t.d_entry_native_root#>>'{identity,employeeInstanceId}'=${owner.employeeInstanceId}
-    and t.d_entry_native_root#>>'{identity,threadId}'=t.id::text
   `;
+}
+
+function journalRootScope(
+  sql: JournalSql,
+  owner: DEntryNativeRunJournalOwner,
+  candidate?: DEntryNativeRunCandidate,
+) {
+  const runId = candidate ? sql`${candidate.runId}::uuid` : sql`r.id`;
+  const root = candidate
+    ? sql`${candidate.prompt.rootSessionId}`
+    : sql`r.execution_spec->>'rootSessionId'`;
+  const fork = candidate
+    ? sql`${candidate.prompt.forkedFromNativeSessionId ?? null}::text`
+    : sql`r.execution_spec->>'forkedFromNativeSessionId'`;
+  const nativeSession = candidate
+    ? sql`${candidate.attempt.sessionId}`
+    : sql`e.payload->>'sessionId'`;
+  const parentSession = candidate
+    ? sql`${candidate.attempt.parentSessionId}::text`
+    : sql`e.payload->>'parentSessionId'`;
+  return sql`(
+    (
+      t.d_entry_native_root->>'nativeSessionId'=(${root})
+      and (t.d_entry_native_root->>'forkedFromNativeSessionId') is not distinct from (${fork})
+      and t.d_entry_native_root#>>'{host,binding,vmId}'=${owner.vmId}
+      and t.d_entry_native_root#>>'{host,binding,organizationId}'=${owner.organizationId}
+      and t.d_entry_native_root#>>'{host,binding,personId}'=${owner.personId}
+      and t.d_entry_native_root#>>'{identity,organizationId}'=${owner.organizationId}
+      and t.d_entry_native_root#>>'{identity,workspaceId}'=${owner.workspaceId}
+      and t.d_entry_native_root#>>'{identity,personId}'=${owner.personId}
+      and t.d_entry_native_root#>>'{identity,employeeInstanceId}'=${owner.employeeInstanceId}
+      and t.d_entry_native_root#>>'{identity,threadId}'=t.id::text
+    ) or (
+      (${fork}) is null and exists (
+        select 1 from allrice_d_entry_business_run_origins b
+        join allrice_d_entry_employee_sessions a on a.vm_id=v.vm_id
+          and a.native_session_id=b.origin#>>'{employee,session,nativeSessionId}'
+        join allrice_d_entry_employee_sessions root on root.vm_id=a.vm_id
+          and root.thread_id=a.thread_id and root.parent_native_session_id is null
+        where b.run_id=(${runId}) and a.thread_id=t.id
+          and a.organization_id=${owner.organizationId} and a.workspace_id=${owner.workspaceId}
+          and a.person_id=${owner.personId} and a.employee_instance_id=${owner.employeeInstanceId}
+          and b.origin#>>'{employee,subject,employeeInstanceId}'=a.employee_instance_id::text
+          and b.origin#>>'{employee,rootNativeSessionId}'=root.native_session_id
+          and root.native_session_id=(${root})
+          and a.native_session_id=(${nativeSession})
+          and a.parent_native_session_id is not distinct from (${parentSession})
+      )
+    )
+  )`;
 }
 
 // The fixed on-disk employee namespace must still match a current assignment.
@@ -486,8 +527,8 @@ export async function listDEntryNativeRunCandidates(
     join allrice_chat_sessions t on t.organization_id=r.organization_id
       and t.workspace_id=r.workspace_id and t.owner_id=r.owner_id
       and t.id::text=r.execution_spec->>'threadId'
-      and t.d_entry_native_root->>'nativeSessionId'=r.execution_spec->>'rootSessionId'
     where ${currentJournalScope(sql, owner)}
+      and ${journalRootScope(sql, owner)}
       and r.organization_id=${owner.organizationId}
       and r.workspace_id=${owner.workspaceId} and r.owner_id=${owner.personId}
       and r.state='running' and r.visibility='private'
@@ -596,8 +637,7 @@ async function checkCurrentRunJournal(
     join allrice_chat_sessions t on t.id=${prompt.threadId}
       and t.organization_id=v.organization_id and t.owner_id=v.person_id
     where ${currentJournalScope(sql, owner, leaseOwner)}
-      and t.d_entry_native_root->>'nativeSessionId'=${prompt.rootSessionId}
-      and (t.d_entry_native_root->>'forkedFromNativeSessionId') is not distinct from ${prompt.forkedFromNativeSessionId ?? null}::text
+      and ${journalRootScope(sql, owner, candidate)}
       ${lock ? sql`for share of v,t` : sql``}
   `;
   signal.throwIfAborted();

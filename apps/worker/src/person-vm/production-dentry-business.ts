@@ -1,9 +1,14 @@
-import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
+import {
+  renderMemoryIndexV2,
+  type DEntryEmployeeSessionBinding,
+} from '@allrice/contracts';
 import {
   assertDEntryBusinessRunOrigin,
+  dEntryBusinessRootDigest,
   readDEntryBusinessDelivery,
+  readDEntryBusinessFileMention,
+  lockNativeMemoryCodexDispatch,
   readDEntryBusinessMemory,
   readDEntryBusinessReference,
   readDEntryEmployeeSessionOrigin,
@@ -12,6 +17,8 @@ import {
   type DEntryBusinessAccessRequest,
   type DEntryBusinessRequest,
   type DEntryBusinessScope,
+  type DEntryBusinessReference,
+  type EmployeeFileMentionTarget,
   type DEntryBusinessSource,
   type DEntryBusinessTransaction,
 } from '@allrice/database';
@@ -19,7 +26,10 @@ import {
   createDEntryEmployeeSessionGate,
   type DEntryEmployeeSessionNativePort,
 } from '@allrice/d-entry-principal/policy';
-import type { ModelCallBinding } from '@allrice/model-gateway';
+import type {
+  ModelCallBinding,
+  ModelDispatchAuthority,
+} from '@allrice/model-gateway';
 import type { PersonVmBinding } from '@allrice/person-vm';
 import { sameVmBinding } from '@allrice/person-vm';
 
@@ -30,6 +40,7 @@ export type BusinessTransaction = Parameters<
 export type NativeModelBusinessAdmission = Readonly<{
   call: ModelCallBinding;
   recovering: boolean;
+  assertInherited(requestIds: readonly string[]): void;
   root: {
     vmId: string;
     rootNativeSessionId: string;
@@ -41,6 +52,27 @@ export type NativeModelBusinessAdmission = Readonly<{
     write: (tx: BusinessTransaction, signal: AbortSignal) => Promise<T>,
   ): Promise<T>;
   assertCurrent(signal: AbortSignal): Promise<void>;
+  withDispatch<T>(
+    signal: AbortSignal,
+    run: (tx: BusinessTransaction, signal: AbortSignal) => Promise<T>,
+    transaction?: BusinessTransaction,
+  ): Promise<T>;
+  withReferences<T>(
+    targets: readonly EmployeeFileMentionTarget[],
+    signal: AbortSignal,
+    use: (
+      files: readonly (DEntryBusinessReference | null)[],
+      tx: BusinessTransaction,
+    ) => Promise<T>,
+    dispatch?: {
+      transaction?: BusinessTransaction;
+      codex?: ModelDispatchAuthority['codex'];
+    },
+  ): Promise<T>;
+  withConfirmedMemory<T>(
+    signal: AbortSignal,
+    use: (index: string, tx: BusinessTransaction) => Promise<T>,
+  ): Promise<T>;
 }>;
 
 function deny(): never {
@@ -57,14 +89,14 @@ export type AccountBusinessProof = Readonly<{
     session: DEntryEmployeeSessionBinding,
     signal: AbortSignal,
   ): Promise<void>;
-  /** The native occurrence is eligible to enter the durable inbox. The
-   * adopted message and its persistent receipt are checked later at execution. */
-  assertFileModule(
-    module: 'enterprise-materials' | 'deliverables',
+  assertBuiltinModule(
+    module: 'enterprise-materials' | 'deliverables' | 'memory',
     scope: DEntryBusinessScope,
     tx: BusinessTransaction,
     signal: AbortSignal,
   ): Promise<void>;
+  /** The native occurrence is eligible to enter the durable inbox. The
+   * adopted message and its persistent receipt are checked later at execution. */
   assertScheduleAdmission(
     occurrenceId: string,
     session: DEntryEmployeeSessionBinding,
@@ -189,20 +221,40 @@ export function createProductionDEntryBusiness(input: {
     );
   }
 
+  function withModelDispatch<T>(
+    request: DEntryBusinessRequest,
+    call: ModelCallBinding,
+    signal: AbortSignal,
+    run: (
+      scope: DEntryBusinessScope,
+      tx: BusinessTransaction,
+      signal: AbortSignal,
+    ) => Promise<T>,
+    transaction?: BusinessTransaction,
+  ) {
+    return withCurrent(
+      request,
+      signal,
+      async (scope, tx, active) => {
+        assertModelScope(request, scope, call);
+        await assertDEntryBusinessRunOrigin(
+          tx,
+          scope,
+          call.execution.runId,
+          request.source,
+        );
+        return run(scope, tx, active);
+      },
+      transaction ? (use) => use(transaction) : undefined,
+    );
+  }
+
   function assertModelCall(
     request: DEntryBusinessRequest,
     call: ModelCallBinding,
     signal: AbortSignal,
   ) {
-    return withCurrent(request, signal, async (scope, tx) => {
-      assertModelScope(request, scope, call);
-      await assertDEntryBusinessRunOrigin(
-        tx,
-        scope,
-        call.execution.runId,
-        request.source,
-      );
-    });
+    return withModelDispatch(request, call, signal, async () => {});
   }
 
   function scheduled<T>(
@@ -284,20 +336,86 @@ export function createProductionDEntryBusiness(input: {
         return {
           vmId: host.vmId,
           rootNativeSessionId,
-          rootOriginDigest:
-            'sha256:' +
-            createHash('sha256')
-              .update(JSON.stringify(root.binding))
-              .digest('hex'),
+          rootOriginDigest: dEntryBusinessRootDigest(root.binding),
         };
       });
       return {
         call,
         root,
         recovering,
+        assertInherited(requestIds) {
+          if (
+            request.source.kind === 'child' &&
+            !isDeepStrictEqual(
+              [...request.source.inheritedRequestIds].sort(),
+              [...requestIds].sort(),
+            )
+          )
+            return deny();
+        },
         persist: (active, write) =>
           withModelIssue(request, call, active, write),
         assertCurrent: (active) => assertModelCall(request, call, active),
+        withDispatch: (active, run, transaction) =>
+          withModelDispatch(
+            request,
+            call,
+            active,
+            (_scope, tx, signal) => run(tx, signal),
+            transaction,
+          ),
+        withReferences: (targets, active, use, dispatch) =>
+          withModelDispatch(
+            request,
+            call,
+            active,
+            async (scope, tx, signal) => {
+              const modules = new Set(
+                targets.map(({ kind }) =>
+                  kind === 'deliverable'
+                    ? 'deliverables'
+                    : 'enterprise-materials',
+                ),
+              );
+              for (const module of modules)
+                await input.proof.assertBuiltinModule(
+                  module,
+                  scope,
+                  tx,
+                  signal,
+                );
+              const files = [];
+              for (const target of targets) {
+                signal.throwIfAborted();
+                files.push(
+                  await readDEntryBusinessFileMention(tx, scope, target),
+                );
+              }
+              if (dispatch?.codex && !dispatch.transaction)
+                await lockNativeMemoryCodexDispatch(tx, dispatch.codex);
+              return use(files, tx);
+            },
+            dispatch?.transaction,
+          ),
+        withConfirmedMemory: (active, use) =>
+          withModelDispatch(
+            request,
+            call,
+            active,
+            async (scope, tx, signal) => {
+              await input.proof.assertBuiltinModule(
+                'memory',
+                scope,
+                tx,
+                signal,
+              );
+              const rows = await readDEntryBusinessMemory(tx, scope);
+              const index = renderMemoryIndexV2(
+                rows.map(({ summary }) => ({ summary, hasDetails: false })),
+              );
+              return use(index, tx);
+            },
+          ),
       };
     },
     /** Gate the native inbox ACK or a Session-bound schedule mutation. The
@@ -332,7 +450,7 @@ export function createProductionDEntryBusiness(input: {
       signal: AbortSignal,
     ) {
       return withCurrent(request, signal, async (scope, tx, active) => {
-        await input.proof.assertFileModule(
+        await input.proof.assertBuiltinModule(
           'enterprise-materials',
           scope,
           tx,
@@ -347,7 +465,12 @@ export function createProductionDEntryBusiness(input: {
       signal: AbortSignal,
     ) {
       return withCurrent(request, signal, async (scope, tx, active) => {
-        await input.proof.assertFileModule('deliverables', scope, tx, active);
+        await input.proof.assertBuiltinModule(
+          'deliverables',
+          scope,
+          tx,
+          active,
+        );
         return readDEntryBusinessDelivery(tx, scope, versionId);
       });
     },

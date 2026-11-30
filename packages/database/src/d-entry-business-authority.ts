@@ -1,9 +1,13 @@
+import { createHash } from 'node:crypto';
 import type { TransactionSql } from 'postgres';
 import {
   UuidSchema,
   supportsEmployeeFileMentionText,
   type DEntryEmployeeSessionAddress,
   type DEntryEmployeeSessionBinding,
+  type DEntryIdentity,
+  type EmployeeFileMentionPin,
+  type StorageObject,
   type RequestContext,
 } from '@allrice/contracts';
 import type { PersonVmBinding } from '@allrice/person-vm';
@@ -19,9 +23,14 @@ import {
   readDEntryEmployeeSessionRoot,
 } from './d-entry-employee-session.ts';
 import { DataAccessError } from './data.ts';
+import type { DEntryHistoryRootPin } from './d-entry-native-root.ts';
 import { readDEntryReleasePolicy } from './d-entry-release-policy.ts';
 import { getEmployeeInstance } from './employees/employee-instances.ts';
-import { readReferenceSelection } from './reference-runtime.ts';
+import {
+  readReferenceSelection,
+  ReferenceRuntimeError,
+} from './reference-runtime.ts';
+import type { EmployeeFileMentionTarget } from './employee-file-mention.ts';
 import { businessDeliverablePredicate } from './workbench-file-personal.ts';
 import { personalMemoryIndexReadPredicate } from './workspace/employee-memory-read.ts';
 
@@ -37,7 +46,12 @@ export type DEntryExecutionSubject =
 export type DEntryBusinessSource =
   | Readonly<{ kind: 'human'; context: RequestContext }>
   | Readonly<{ kind: 'resume'; runId: string }>
-  | Readonly<{ kind: 'child'; parentSessionId: string; parentRunId: string }>
+  | Readonly<{
+      kind: 'child';
+      parentSessionId: string;
+      parentRunId: string;
+      inheritedRequestIds: readonly string[];
+    }>
   | Readonly<{ kind: 'schedule'; scheduleId: string; messageId: string }>;
 
 export type DEntryBusinessRequest = Readonly<{
@@ -103,7 +117,12 @@ type RunOrigin = {
   employee: DEntryEmployeeBusinessOrigin;
   source:
     | { kind: 'human'; loginSessionId: string }
-    | { kind: 'child'; parentRunId: string; parentSessionId: string }
+    | {
+        kind: 'child';
+        parentRunId: string;
+        parentSessionId: string;
+        inheritedRequestIds: readonly string[];
+      }
     | { kind: 'schedule'; scheduleId: string; messageId: string };
 };
 
@@ -126,6 +145,52 @@ async function readRunOrigin(
 export type DEntryBusinessTransaction = <T>(
   use: (tx: TransactionSql) => Promise<T>,
 ) => Promise<T>;
+
+export function dEntryBusinessRootDigest(root: DEntryEmployeeSessionBinding) {
+  return (
+    'sha256:' + createHash('sha256').update(JSON.stringify(root)).digest('hex')
+  );
+}
+
+export async function readDEntryBusinessMemoryRoot(
+  tx: ReturnType<typeof getDatabase> | TransactionSql,
+  identity: DEntryIdentity,
+  runId: string,
+): Promise<DEntryHistoryRootPin | null> {
+  const [row] = await tx<{ origin: RunOrigin }[]>`
+    select b.origin from allrice_d_entry_business_run_origins b
+    join allrice_runs r on r.id=b.run_id
+    where r.id=${UuidSchema.parse(runId)} and r.organization_id=${identity.organizationId}
+      and r.workspace_id=${identity.workspaceId} and r.owner_id=${identity.personId}`;
+  if (!row) return null;
+  const { session, rootNativeSessionId } = row.origin.employee;
+  if (
+    row.origin.source.kind !== 'human' ||
+    session.nativeSessionId !== rootNativeSessionId ||
+    session.employeeInstanceId !== identity.employeeInstanceId ||
+    session.threadId !== identity.threadId
+  )
+    return deny();
+  const current = await readDEntryEmployeeSessionOrigin(
+    { ...session, nativeSessionId: rootNativeSessionId },
+    tx,
+  );
+  if (
+    !current ||
+    !sameOrigin(
+      { ...row.origin.employee, session: current.binding },
+      row.origin.employee,
+    )
+  )
+    return deny();
+  return {
+    identity,
+    vmId: current.binding.vmId,
+    rootNativeSessionId,
+    rootOriginDigest: dEntryBusinessRootDigest(current.binding),
+    rootBindingRef: current.binding.preset.agentPreset,
+  };
+}
 
 /** Caller is the authenticated account Host. The bounded SQL callback must
  * use this transaction for its PG reads/writes. Native observation happens
@@ -254,6 +319,14 @@ export async function withDEntryBusinessAuthority<T>(
     if (source.kind === 'resume') {
       const old = await readRunOrigin(tx, source.runId, session, true);
       if (!sameOrigin(origin, old.employee)) return deny();
+      const [unsettled] = await tx`
+        select a.id from allrice_model_gateway_attempts a
+        join allrice_model_gateway_calls c on c.id=a.call_id
+        where c.organization_id=${session.organizationId} and c.person_id=${session.personId}
+          and c.binding->'execution'->>'runId'=${source.runId}
+          and (a.closed_at is null or coalesce(a.receipt->>'outcome','unknown')='unknown')
+        limit 1`;
+      if (unsettled) return deny();
     } else if (source.kind === 'child') {
       if (session.parentNativeSessionId !== source.parentSessionId)
         return deny();
@@ -265,6 +338,16 @@ export async function withDEntryBusinessAuthority<T>(
       const old = await readRunOrigin(tx, source.parentRunId, session, false);
       if (!sameOrigin({ ...origin, session: parent.binding }, old.employee))
         return deny();
+      if (!source.inheritedRequestIds.length) return deny();
+      const [accepted] = await tx`
+        select id from allrice_run_events
+        where run_id=${source.parentRunId} and event_type='step.started'
+          and organization_id=${session.organizationId} and workspace_id=${session.workspaceId}
+          and payload->>'source'='dsh-native-attempt' and payload->>'sessionId'=${source.parentSessionId}
+          and payload->>'kind'='assistant'
+          and payload->'contributingRequestIds' ?& ${[...source.inheritedRequestIds]}::text[]
+        limit 1`;
+      if (!accepted) return deny();
     }
     active.throwIfAborted();
     const value = await use(
@@ -385,6 +468,90 @@ export async function readDEntryBusinessDelivery(
       and ${businessDeliverablePredicate(tx)} for share of dv,o`;
   if (!eligible) return deny();
   return readArtifact(tx, principal, session.threadId, versionId, true);
+}
+
+export type DEntryBusinessReference = {
+  pin: EmployeeFileMentionPin;
+  object: StorageObject;
+  fileName: string;
+  archive: boolean;
+};
+
+export async function readDEntryBusinessFileMention(
+  tx: TransactionSql,
+  scope: DEntryBusinessScope,
+  target: EmployeeFileMentionTarget,
+): Promise<DEntryBusinessReference | null> {
+  if (target.kind === 'deliverable') {
+    const { session } = scope.origin;
+    const [version] = await tx<{ id: string }[]>`
+      select id from allrice_deliverable_versions
+      where object_id=${target.objectId} and organization_id=${session.organizationId}
+        and workspace_id=${session.workspaceId} and owner_id=${session.personId}
+        and session_id=${session.threadId} for share`;
+    if (!version) return deny();
+    const {
+      object,
+      version: { fileName },
+    } = await readDEntryBusinessDelivery(tx, scope, version.id);
+    if (object.checksum !== target.checksum) return deny();
+    return {
+      pin: target,
+      object,
+      fileName,
+      archive: object.mediaType === 'application/zip',
+    };
+  }
+
+  const location = target.kind === 'material-link' ? target.location : target;
+  if (
+    'organizationId' in location &&
+    location.organizationId &&
+    location.organizationId !== scope.origin.session.organizationId
+  )
+    return null;
+  try {
+    const file = await readDEntryBusinessReference(
+      tx,
+      scope,
+      location.revisionId,
+    );
+    const exact = file.selection;
+    if (
+      (location.sourceId && location.sourceId !== exact.sourceId) ||
+      (target.kind === 'material' &&
+        (target.revision !== exact.revision ||
+          target.checksum !== exact.checksum ||
+          (target.digest && target.digest !== exact.digest)))
+    )
+      return deny();
+    const pin: EmployeeFileMentionPin =
+      target.kind === 'material'
+        ? target
+        : {
+            kind: 'material',
+            sourceId: exact.sourceId,
+            revisionId: exact.revisionId,
+            revision: exact.revision,
+            checksum: exact.checksum,
+            digest: exact.digest,
+          };
+    return {
+      pin,
+      object: file.object,
+      fileName: exact.fileName,
+      archive: file.readCapabilities.archive,
+    };
+  } catch (error) {
+    if (
+      target.kind === 'material-link' &&
+      (error instanceof ReferenceRuntimeError ||
+        (error instanceof DataAccessError &&
+          error.code === 'authorization_denied'))
+    )
+      return null;
+    throw error;
+  }
 }
 
 /** A missing address is not a retirement grant. Tombstones only come from a
@@ -517,7 +684,9 @@ export async function assertDEntryBusinessRunOrigin(
     (source.kind === 'child' &&
       (stored.source.kind !== 'child' ||
         source.parentRunId !== stored.source.parentRunId ||
-        source.parentSessionId !== stored.source.parentSessionId)) ||
+        source.parentSessionId !== stored.source.parentSessionId ||
+        JSON.stringify(source.inheritedRequestIds) !==
+          JSON.stringify(stored.source.inheritedRequestIds))) ||
     (source.kind === 'schedule' &&
       (stored.source.kind !== 'schedule' ||
         source.scheduleId !== stored.source.scheduleId ||

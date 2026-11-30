@@ -1,3 +1,7 @@
+import type {
+  BusinessTransaction,
+  NativeModelBusinessAdmission,
+} from './production-dentry-business.js';
 import {
   decodeEmployeeFileMention,
   encodeEmployeeFileMention,
@@ -135,6 +139,7 @@ export function createProductionFileMentionContext(
     messages: Messages,
     adopted: ReadonlySet<string>,
     signal: AbortSignal,
+    business?: NativeModelBusinessAdmission,
   ): Promise<PreparedModelReferences | undefined> => {
     const mentions = collectMentions(messages, adopted, trustedOrigins);
     if (!mentions.length) return;
@@ -172,14 +177,16 @@ export function createProductionFileMentionContext(
       for (const moduleId of modules)
         await builtin.require({ moduleId, context, identity }, active);
     }
-    const files = await withEmployeeFileMentions(
-      context,
-      owner,
-      targets,
-      signal,
-      (identity) => requireModules(identity, signal),
-      async (current) => current,
-    );
+    const files = business
+      ? await business.withReferences(targets, signal, async (files) => files)
+      : await withEmployeeFileMentions(
+          context,
+          owner,
+          targets,
+          signal,
+          (identity) => requireModules(identity, signal),
+          async (current) => current,
+        );
     const readable: NonNullable<(typeof files)[number]>[] = [];
     const unavailable =
       'AllRice 当前无法读取这条企业资料分享链接。请说明未读取，无需访问登录页面。';
@@ -317,30 +324,49 @@ export function createProductionFileMentionContext(
         if ((call.provider === 'openai-codex') !== !!codex) throw deny();
         active.throwIfAborted();
         if (!readable.length) return dispatch(transaction);
-        await withEmployeeFileMentions(
-          context,
-          owner,
-          readable.map(({ pin }) => pin),
-          active,
-          (identity) => requireModules(identity, active),
-          async (current, tx) => {
-            for (const [i, file] of current.entries()) {
-              const earlier = readable[i]!;
-              if (
-                !file ||
-                file.object.id !== earlier.object.id ||
-                file.object.checksum !== earlier.object.checksum ||
-                file.object.mediaType !== earlier.object.mediaType ||
-                file.object.sizeBytes !== earlier.object.sizeBytes ||
-                file.fileName !== earlier.fileName ||
-                file.archive !== earlier.archive
-              )
-                throw deny();
-            }
-            await dispatch(tx);
-          },
-          { transaction, codex },
-        );
+        const pins = readable.map(({ pin }) => pin);
+        async function consume(
+          current: typeof files,
+          tx: NonNullable<typeof transaction>,
+        ) {
+          for (const [i, file] of current.entries()) {
+            const earlier = readable[i]!;
+            if (
+              !file ||
+              file.object.id !== earlier.object.id ||
+              file.object.checksum !== earlier.object.checksum ||
+              file.object.mediaType !== earlier.object.mediaType ||
+              file.object.sizeBytes !== earlier.object.sizeBytes ||
+              file.fileName !== earlier.fileName ||
+              file.archive !== earlier.archive
+            )
+              throw deny();
+          }
+          await dispatch(tx);
+        }
+        if (business) {
+          if (transaction && !('savepoint' in transaction)) throw deny();
+          await business.withReferences(
+            pins,
+            active,
+            (files, tx) =>
+              consume(files, tx as unknown as NonNullable<typeof transaction>),
+            {
+              transaction: transaction as BusinessTransaction | undefined,
+              codex,
+            },
+          );
+        } else {
+          await withEmployeeFileMentions(
+            context,
+            owner,
+            pins,
+            active,
+            (identity) => requireModules(identity, active),
+            consume,
+            { transaction, codex },
+          );
+        }
       },
     };
   };
