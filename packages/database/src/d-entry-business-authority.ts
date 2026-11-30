@@ -199,6 +199,31 @@ export type DEntryLiveModelAttempt = Readonly<{
   nativeInstanceId: string;
 }>;
 
+/** A ledger row without a definite receipt keeps the original execution
+ * pending. The active wire call can exclude only its own open intent. */
+export function unsettledDEntryModelAttempts(
+  tx: TransactionSql,
+  identity: { organizationId: string; personId: string; runId: string },
+  live?: DEntryLiveModelAttempt &
+    Pick<PersonVmBinding, 'instanceId' | 'leaseEpoch'>,
+) {
+  return tx`exists (
+    select 1 from allrice_model_gateway_attempts a
+    join allrice_model_gateway_calls c on c.id=a.call_id
+    where c.organization_id=${identity.organizationId} and c.person_id=${identity.personId}
+      and c.binding->'execution'->>'runId'=${identity.runId}
+      and (a.closed_at is null or coalesce(a.receipt->>'outcome','unknown')='unknown')
+      and not coalesce((
+        a.closed_at is null
+        and c.binding->'execution'->>'executionId'=${live?.executionId ?? null}
+        and c.binding->'native'->>'callId'=${live?.callId ?? null}
+        and c.binding->'native'->>'instanceId'=${live?.nativeInstanceId ?? null}
+        and c.binding->'vm'->>'instanceId'=${live?.instanceId ?? null}
+        and c.binding->'vm'->>'leaseEpoch'=${live ? String(live.leaseEpoch) : null}
+      ), false)
+  )`;
+}
+
 /** Caller is the authenticated account Host. The bounded SQL callback must
  * use this transaction for its PG reads/writes. Native observation happens
  * before the lock, then the caller's live Host/lifetime fences dispatch. */
@@ -327,22 +352,17 @@ export async function withDEntryBusinessAuthority<T>(
     if (source.kind === 'resume') {
       const old = await readRunOrigin(tx, source.runId, session, true);
       if (!sameOrigin(origin, old.employee)) return deny();
-      const [unsettled] = await tx`
-        select a.id from allrice_model_gateway_attempts a
-        join allrice_model_gateway_calls c on c.id=a.call_id
-        where c.organization_id=${session.organizationId} and c.person_id=${session.personId}
-          and c.binding->'execution'->>'runId'=${source.runId}
-          and (a.closed_at is null or coalesce(a.receipt->>'outcome','unknown')='unknown')
-          and not coalesce((
-            a.closed_at is null
-            and c.binding->'execution'->>'executionId'=${liveAttempt?.executionId ?? null}
-            and c.binding->'native'->>'callId'=${liveAttempt?.callId ?? null}
-            and c.binding->'native'->>'instanceId'=${liveAttempt?.nativeInstanceId ?? null}
-            and c.binding->'vm'->>'instanceId'=${host.instanceId}
-            and c.binding->'vm'->>'leaseEpoch'=${String(host.leaseEpoch)}
-          ), false)
-        limit 1`;
-      if (unsettled) return deny();
+      const [ledger] = await tx<{ unsettled: boolean }[]>`
+        select ${unsettledDEntryModelAttempts(
+          tx,
+          { ...host, runId: source.runId },
+          liveAttempt && {
+            ...liveAttempt,
+            instanceId: host.instanceId,
+            leaseEpoch: host.leaseEpoch,
+          },
+        )} as unsettled`;
+      if (ledger?.unsettled !== false) return deny();
     } else if (source.kind === 'child') {
       if (session.parentNativeSessionId !== source.parentSessionId)
         return deny();

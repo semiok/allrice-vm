@@ -488,7 +488,7 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
         values (${intent},${charge},${f.host.personId},'old-account-host','model','opaque')`;
       await expect(recovered.assertCurrent(signal)).rejects.toThrow();
       expect(run).toBeDefined();
-      await expect(
+      const closeOriginal = () =>
         publishDEntryNativeRunTerminal(
           run!,
           {
@@ -506,8 +506,11 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
               leaseEpoch: next.leaseEpoch,
             },
           },
-        ),
-      ).resolves.toBe(true);
+        );
+      await expect(closeOriginal()).resolves.toBe(false);
+      await f.db`update allrice_model_gateway_attempts set closed_at=now(),receipt='{"outcome":"closed"}'
+        where id in (${intent},${liveIntent})`;
+      await expect(closeOriginal()).resolves.toBe(true);
       const rows = await f.db<
         { count: string }[]
       >`select count(*) from allrice_d_entry_business_run_origins
