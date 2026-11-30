@@ -17,32 +17,46 @@ export function createNativeEmployeeSessionPort(
     string,
     { instructions: string; registration: Promise<() => Promise<void>> }
   >();
+  let closing = false;
   ctx.effect(() => async () => {
-    await Promise.all(
+    closing = true;
+    const results = await Promise.allSettled(
       [...installed.values()].map(async ({ registration }) => {
-        const dispose = await registration;
-        await dispose();
+        const dispose = await registration.catch(() => undefined);
+        await dispose?.();
       }),
     );
+    const failed = results.find((result) => result.status === 'rejected');
+    if (failed) throw failed.reason;
   });
 
   return {
     async ensurePreset(snapshot) {
-      const existing = installed.get(snapshot.agentPreset);
-      if (existing) {
-        if (existing.instructions !== snapshot.instructions)
-          throw Error('PRINCIPAL_EMPLOYEE_SESSION_DENIED');
-        await existing.registration;
-        return;
+      if (closing) throw Error('PRINCIPAL_EMPLOYEE_SESSION_DENIED');
+      const { agentPreset, instructions } = snapshot;
+      let entry = installed.get(agentPreset);
+      if (!entry) {
+        const registration = ctx.agentPresets.register(
+          employeePresetDefinition(snapshot, plugins),
+        );
+        entry = { instructions, registration };
+        installed.set(agentPreset, entry);
       }
-      const registration = ctx.agentPresets.register(
-        employeePresetDefinition(snapshot, plugins),
-      );
-      installed.set(snapshot.agentPreset, {
-        instructions: snapshot.instructions,
-        registration,
-      });
-      await registration;
+      if (entry.instructions !== instructions)
+        throw Error('PRINCIPAL_EMPLOYEE_SESSION_DENIED');
+      try {
+        await entry.registration;
+      } catch (cause) {
+        if (installed.get(agentPreset) === entry) installed.delete(agentPreset);
+        throw cause;
+      }
+      const resolved = await ctx.agentPresets.resolve(agentPreset);
+      if (
+        closing ||
+        resolved.id !== agentPreset ||
+        resolved.broken !== undefined
+      )
+        throw Error('PRINCIPAL_EMPLOYEE_SESSION_DENIED');
     },
 
     create({ workspaceId, agentPreset }) {
