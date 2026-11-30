@@ -4,11 +4,16 @@ import {
   MacosPersonVmDiskPool,
   MicrosandboxPersonVm,
   PersonVmError,
+  checkedPersonVmLaunchProfile,
   type PersonVmDiskPoolOptions,
 } from '@allrice/person-vm';
 import { readVerifiedProductionPersonVmInputs } from './production-artifacts.js';
 import { createProductionEgressInstallation } from './production-egress.js';
 import { ProductionHostConfigurationUnavailable } from './production-config.js';
+import {
+  createLaunchProfileResolver,
+  selectLaunchImageCache,
+} from './production-launch-profile.js';
 
 /** Real inert provider construction only, not an installed Host or runtime.
  * Nothing boots or allocates a disk here. The final single-service composition
@@ -29,6 +34,25 @@ export async function createProductionPersonVmProviders(
     native: nativeConfiguration,
     lifecycle,
   } = loaded.configuration;
+  const platformLaunch = checkedPersonVmLaunchProfile({
+    imageRef: nativeConfiguration.image,
+    imageDigest: nativeConfiguration.image.slice(
+      nativeConfiguration.image.lastIndexOf('@') + 1,
+    ),
+    platform: 'linux/arm64',
+    memoryMiB: loaded.platform.memoryMiB,
+    readOnlyVolumes: [],
+  });
+  const resolveLaunchProfile = createLaunchProfileResolver({
+    platform: platformLaunch,
+  });
+  const imageCache = selectLaunchImageCache(
+    platformLaunch,
+    nativeConfiguration.publicImageCache && {
+      ...platformLaunch,
+      cache: nativeConfiguration.publicImageCache,
+    },
+  );
   const { root, keyRoot, capacityGiB, preprovision } = configuration;
   const keys = new FilePersonVmKeyStore(keyRoot);
   const disk = new ApfsPersonVmDisk({ root, keys, capacityGiB });
@@ -36,15 +60,15 @@ export async function createProductionPersonVmProviders(
   // The ordinary production disk provider already selects APFS. Bound cache
   // proof stays available on that platform even after disabling refill/claim.
   const poolPlatform =
-    process.platform === 'darwin' && nativeConfiguration.publicImageCache
+    process.platform === 'darwin' && imageCache
       ? new MacosPersonVmDiskPool({
           root,
           keyRoot,
           capacityGiB,
           disk,
           keys,
-          image: nativeConfiguration.image,
-          imageCache: nativeConfiguration.publicImageCache,
+          image: platformLaunch.imageRef,
+          imageCache,
         })
       : undefined;
   if (preprovision?.enabled) {
@@ -60,9 +84,11 @@ export async function createProductionPersonVmProviders(
   }
   const native = new MicrosandboxPersonVm({
     ...nativeConfiguration,
-    memoryMiB: loaded.platform.memoryMiB,
+    image: platformLaunch.imageRef,
+    publicImageCache: imageCache,
+    memoryMiB: platformLaunch.memoryMiB,
     ...(capacityEnabled && {
-      restartMemory: { memoryMiB: loaded.platform.memoryMiB, reserve },
+      restartMemory: { memoryMiB: platformLaunch.memoryMiB, reserve },
     }),
     employeePortSlots: loaded.platform.employeePortSlots,
     seededPublicCache: poolPlatform?.hasSeededPublicCache.bind(poolPlatform),
@@ -73,6 +99,7 @@ export async function createProductionPersonVmProviders(
   const egressInstallation = createProductionEgressInstallation(loaded, signal);
   return Object.freeze({
     ...loaded,
+    resolveLaunchProfile,
     native,
     disk,
     diskPool,
