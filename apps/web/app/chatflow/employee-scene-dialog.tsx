@@ -145,10 +145,12 @@ function SceneDetails({
   selected,
   employeeName,
   onDeliveries,
+  nativeUsageNotice,
 }: {
   selected: SceneSelection;
   employeeName: string;
   onDeliveries: () => void;
+  nativeUsageNotice?: string;
 }) {
   const frontmatter = selected.personal
     ? selected.value.frontmatter
@@ -180,7 +182,9 @@ function SceneDetails({
       </section>
       <section className={css.section}>
         <h3>怎么用</h3>
-        {nativeName ? (
+        {nativeUsageNotice ? (
+          <p>{nativeUsageNotice}</p>
+        ) : nativeName ? (
           <p>
             点“开始工作”，或者在对话里直接说需求，{employeeName}
             会自己判断要不要用它。想指定用它，输入 <code>/{nativeName}</code>。
@@ -304,7 +308,11 @@ export function EmployeeSceneList(props: {
             {catalog.error}
           </p>
           <div className={css.requestActions}>
-            <Button variant="primary" onClick={() => void catalog.load()}>
+            <Button
+              variant="primary"
+              aria-label={catalog.setEnabled ? '重试读取工作场景' : undefined}
+              onClick={() => void catalog.load()}
+            >
               重试
             </Button>
           </div>
@@ -322,10 +330,12 @@ export function EmployeeSceneList(props: {
                 }
                 version={
                   personal
-                    ? item.nativeDisabled
+                    ? catalog.setEnabled && item.nativeDisabled
                       ? '已停用'
                       : version(item.version)
-                    : version(item.bundleVersion)
+                    : catalog.setEnabled
+                      ? version(item.bundleVersion)
+                      : '未提供'
                 }
                 disabled={catalog.busy}
                 onOpen={() => props.onChoose(item)}
@@ -447,15 +457,22 @@ export function EmployeeSceneDialog(props: {
       : selected.value.skillPackage.frontmatter?.invocation.userInvocable
     : false;
   const writable = catalog.canMaintain && !catalog.loading && !catalog.error;
-  const supportsStart =
-    !catalog.setEnabled ||
-    Boolean(
-      selected &&
-      !selected.value.resources.length &&
-      (selected.personal
-        ? selected.value.frontmatter && !selected.value.nativeDisabled
-        : selected.value.skillPackage.frontmatter),
-    );
+  const nativeUsageNotice =
+    catalog.setEnabled && selected
+      ? selected.personal && selected.value.nativeDisabled
+        ? '工作场景已停用。启用后才能在 4.0 对话中使用。'
+        : selected.value.resources.length
+          ? '此工作场景含附加文件，暂不能在 4.0 对话中使用。'
+          : !selectedNativeName ||
+              !(selected.personal
+                ? selected.value.frontmatter
+                : selected.value.skillPackage.frontmatter)
+            ? '此工作场景缺少原生 Skill 定义，暂不能在 4.0 对话中使用。'
+            : userInvocable === false
+              ? '此工作场景不支持手动启动。'
+              : undefined
+      : undefined;
+  const supportsStart = !nativeUsageNotice;
   const page =
     catalog.accessUnavailable || (catalog.loading && !catalog.profile)
       ? 'list'
@@ -821,6 +838,7 @@ export function EmployeeSceneDialog(props: {
                       selected={selected}
                       employeeName={employeeName}
                       onDeliveries={props.onDeliveries}
+                      nativeUsageNotice={nativeUsageNotice}
                     />
                     {writable && personal && (
                       <EmployeeCapabilityDanger

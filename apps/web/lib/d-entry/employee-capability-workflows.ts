@@ -7,6 +7,7 @@ import {
   PersonalSceneRemoveRequestSchema,
   UuidSchema,
   sameDEntryIdentity,
+  skillSourceErrorHeader,
 } from '@allrice/contracts';
 import {
   DataAccessError,
@@ -50,6 +51,10 @@ function workflowError(error: unknown, operation: 'preview' | 'confirm') {
   });
   for (const [name, value] of Object.entries(sceneSourceHeaders))
     response.headers.set(name, value);
+  response.headers.set(
+    skillSourceErrorHeader,
+    'workflow_resources_unsupported',
+  );
   return response;
 }
 

@@ -157,6 +157,8 @@ export function sceneSourceError(cause: unknown, sourceKind: 'github' | 'zip') {
         : '没找到 SKILL.md。请确认它在根目录。';
     if (cause.reason === 'source_unavailable')
       return '读不到这个仓库。目前只支持公开仓库，请检查链接。';
+    if (cause.reason === 'workflow_resources_unsupported')
+      return '此工作场景包含附加文件。4.0 目前只支持仅含 SKILL.md 的工作场景。';
     if (cause.reason === 'workflow_invalid')
       return '该技能不符合 workflow 规范。';
     if (

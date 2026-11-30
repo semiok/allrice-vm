@@ -76,6 +76,19 @@ export async function setPersonalSceneActivation(
           input,
         }),
         publishOnSave: true,
+        // Withdrawing admission never republishes or widens access to bytes.
+        // Reuse the monotonic validation path used by removal.
+        ...(!input.enabled && {
+          validateCandidate: async ({ revision }) => ({
+            resolved: [],
+            validation: {
+              valid: true,
+              issues: [],
+              dependencyDigest: runtimePolicyDigest(revision.manifest),
+              semanticConsistency: 'not_proven' as const,
+            },
+          }),
+        }),
         buildInput: async (row) => {
           if (!row || row.active_revision_id !== pin.revisionId)
             throw new EmployeeContentError('version_conflict');

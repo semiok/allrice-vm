@@ -29,6 +29,7 @@ export const SkillSourceErrorReasonSchema = z.enum([
   'skill_missing',
   'package_invalid',
   'workflow_invalid',
+  'workflow_resources_unsupported',
   'source_unavailable',
   'name_mismatch',
   'name_conflict',
