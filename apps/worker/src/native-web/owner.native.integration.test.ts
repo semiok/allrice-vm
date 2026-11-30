@@ -273,6 +273,7 @@ it.skipIf(!cli).each(['terminal close', 'login withdrawal'] as const)(
     }
     const readActivity = () =>
       f.owner.readNativeActivity(async () => {}, signal);
+    let otherLogin: ReturnType<typeof f.owner.acquirePrincipal> | undefined;
     try {
       expect((await list()).value).toMatchObject([{ id, state: 'running' }]);
       // Listing joins its page scope. The login-owned shell survived it.
@@ -291,6 +292,24 @@ it.skipIf(!cli).each(['terminal close', 'login withdrawal'] as const)(
           signal,
         );
       else {
+        const otherScopeId = randomUUID();
+        otherLogin = f.owner.acquirePrincipal(
+          { ...issue, scopeId: otherScopeId, terminalOwner: true },
+          signal,
+          f.context,
+        );
+        const other = await otherLogin.run(signal);
+        await expect(
+          other.invokePage(
+            {
+              kind: 'page',
+              scopeId: otherScopeId,
+              endpoint: 'terminal/create',
+              args: { agentId, request: { id, cols: 80, rows: 24 } },
+            },
+            signal,
+          ),
+        ).rejects.toHaveProperty('code', 'gateway/arguments-invalid');
         login.abort();
         await keeper.close();
       }
@@ -299,7 +318,7 @@ it.skipIf(!cli).each(['terminal close', 'login withdrawal'] as const)(
       expect(f.owner.controlReady()).toBe(true);
     } finally {
       login.abort();
-      await keeper.close();
+      await Promise.all([keeper.close(), otherLogin?.close()]);
     }
   },
 );

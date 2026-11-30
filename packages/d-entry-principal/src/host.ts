@@ -1400,7 +1400,11 @@ class PrincipalService extends TypertRemoteService {
           const key = terminalKey(ref);
           const existing = this.terminalOwners.get(key);
           if (existing && existing !== scope)
-            throw Error('PRINCIPAL_RESOURCE_DENIED');
+            throw new RemoteError(
+              'gateway/arguments-invalid',
+              'Terminal identity is unavailable for this scope',
+              { endpoint, field: 'request.id' },
+            );
           // Reserve before native dispatch, even if its reply is later lost.
           terminal = scope.terminals.get(key) ?? {
             ref,

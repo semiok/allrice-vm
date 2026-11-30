@@ -56,6 +56,7 @@ type TerminalHold = {
   possiblyAllocated: boolean;
   revision: number;
 };
+type TerminalCreateSettlement = 'allocated' | 'unallocated' | 'unconfirmed';
 
 function nativeTerminalKey(call: DEntryPageNativeCall) {
   const { agentId, request } = call.args;
@@ -409,9 +410,9 @@ export function createDEntryPrincipalControl(
           (!existing && terminalHolds.size >= maxTrackedTerminalHolds)
         ) {
           untrackedPending++;
-          return (unallocated: boolean) => {
+          return (settlement: TerminalCreateSettlement) => {
             untrackedPending--;
-            if (!unallocated) unknownTerminal = true;
+            if (settlement !== 'unallocated') unknownTerminal = true;
           };
         }
         const hold = existing ?? {
@@ -421,9 +422,15 @@ export function createDEntryPrincipalControl(
         };
         hold.pending++;
         terminalHolds.set(key, hold);
-        return (unallocated: boolean) => {
+        return (settlement: TerminalCreateSettlement) => {
           hold.pending--;
-          if (!unallocated) {
+          if (settlement === 'unconfirmed') {
+            // A cancelled HTTP reply cannot prove the Guest finished the
+            // create. A per-key close may have raced it. Keep the login scope
+            // protected until the Guest acknowledges joining all its work.
+            unknownTerminal = true;
+          }
+          if (settlement === 'allocated') {
             hold.possiblyAllocated = true;
             hold.revision++;
           }
@@ -706,7 +713,8 @@ export function createDEntryPrincipalControl(
                     )
                   : [];
                 let known = false;
-                let terminalUnallocated = false;
+                let terminalSettlement: TerminalCreateSettlement =
+                  'unconfirmed';
                 try {
                   const result = await TYPERT_REMOTE.methods[
                     'allricePrincipal/invokeScoped'
@@ -717,9 +725,11 @@ export function createDEntryPrincipalControl(
                   );
                   if (!result.ok) {
                     const code = String(result.error?.code);
-                    terminalUnallocated =
+                    if (
                       code === 'terminal/limit-reached' ||
-                      code === 'gateway/arguments-invalid';
+                      code === 'gateway/arguments-invalid'
+                    )
+                      terminalSettlement = 'unallocated';
                     // These rc.2 prompt-specific failures precede inbox
                     // admission. Generic gateway failures prove no outcome.
                     if (
@@ -738,6 +748,7 @@ export function createDEntryPrincipalControl(
                     .parse(result.value);
                   if (value.endpoint !== call.endpoint)
                     throw Error('PRINCIPAL_REMOTE_RESULT_INVALID');
+                  terminalSettlement = 'allocated';
                   for (const confirm of terminalClosures) confirm?.();
                   if (protectedCall?.endpoint === 'subagents/prompt') {
                     if (!('kind' in value) || !observation?.assertInserted)
@@ -756,7 +767,7 @@ export function createDEntryPrincipalControl(
                   active.throwIfAborted();
                   return value;
                 } finally {
-                  terminalCreate?.(terminalUnallocated);
+                  terminalCreate?.(terminalSettlement);
                   if (!known) observation?.unknown();
                 }
               });

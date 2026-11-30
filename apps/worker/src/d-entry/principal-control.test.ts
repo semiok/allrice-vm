@@ -137,6 +137,14 @@ it(
       );
       await Promise.all(keys.map(close));
       expect(f.control.holdsTerminal()).toBe(false);
+
+      await create('reply-lost');
+      invoke.mockRejectedValueOnce(new Error('Terminal create reply lost'));
+      await expect(create('reply-lost')).rejects.toBeDefined();
+      await close('reply-lost');
+      expect(f.control.holdsTerminal()).toBe(true);
+      await creator.scope.close();
+      expect(f.control.holdsTerminal()).toBe(false);
     } finally {
       publish.resolve();
       refuse.resolve();
