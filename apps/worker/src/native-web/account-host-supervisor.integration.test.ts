@@ -656,71 +656,91 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
     expect(port.launch).toHaveBeenCalledTimes(2);
   }, 20_000);
 
-  it('reclaims an orphaned pre-dispatch idle freeze only after the physical lock joins', async () => {
-    const baseline = Date.parse('2026-12-01T00:00:00Z');
-    let now = baseline;
-    const store = createDEntryAccountHostStore(fixture.db, () => new Date(now));
-    const { port, jobs } = stubProcess();
-    const vm = await makeVm();
-    const prior = createAccountHostSupervisor({
-      store,
-      process: port,
-      lifetime: signal(),
-    });
-    const current = await prior.acquire(vm, signal());
-    if (current.kind !== 'ready') throw Error('missing Host');
-    const freezeOwner = randomUUID();
-    const physical = await fixture.db.reserve();
-    let stopId: string | null = null;
-    now += PERSON_VM_IDLE_MS;
-    const replacement = createAccountHostSupervisor({
-      store,
-      process: port,
-      lifetime: signal(),
-    });
-    try {
-      await physical`select pg_advisory_lock(hashtextextended(${'person-vm:' + vm.personId},0))`;
-      await physical`update person_virtual_machines set lease_owner=${freezeOwner},
-        lease_expires_at=clock_timestamp()+interval '1 minute' where person_id=${vm.personId}`;
-      stopId = await store.beginIdleStop(current.host, {
-        freezeOwner,
-        continuousSince: new Date(baseline),
-        nextWakeAt: null,
-        continuousMs: PERSON_VM_IDLE_MS,
-      });
-      expect(stopId).toEqual(expect.any(String));
-      // The authorization marker can precede the canonical physical audit.
-      // Simulate losing the Worker in that gap.
-      await store.markIdleStopDispatch(current.host, stopId!, freezeOwner);
-      jobs.set(current.host.generation, {
-        kind: 'idle-undispatched',
-        host: current.host,
-        stopId: stopId!,
-        jobId: 'job-' + current.host.generation,
-        freezeOwner,
-        orphanedFreeze: true,
-      });
-      await expect(replacement.reconcile(vm, signal())).rejects.toThrow(
-        'D_ENTRY_ACCOUNT_HOST_FENCE',
+  it.each([false, true])(
+    'reclaims an orphaned idle freeze after lock join with a canonical denied audit: %s',
+    async (denied) => {
+      const baseline = Date.parse('2026-12-01T00:00:00Z');
+      let now = baseline;
+      const store = createDEntryAccountHostStore(
+        fixture.db,
+        () => new Date(now),
       );
-      await expect(
-        store.withWriter(current.host, async () => true),
-      ).rejects.toThrow('D_ENTRY_ACCOUNT_HOST_FENCE');
-      // The connection joins without its Worker publishing the physical owner release.
-    } finally {
-      await physical`select pg_advisory_unlock(hashtextextended(${'person-vm:' + vm.personId},0))`;
-      physical.release();
-    }
-    await expect(replacement.reconcile(vm, signal())).resolves.toEqual(current);
-    expect(
-      await fixture.db`select lease_owner from person_virtual_machines
+      const { port, jobs } = stubProcess();
+      const vm = await makeVm();
+      const prior = createAccountHostSupervisor({
+        store,
+        process: port,
+        lifetime: signal(),
+      });
+      const current = await prior.acquire(vm, signal());
+      if (current.kind !== 'ready') throw Error('missing Host');
+      const freezeOwner = randomUUID();
+      const physical = await fixture.db.reserve();
+      let stopId: string | null = null;
+      now += PERSON_VM_IDLE_MS;
+      const replacement = createAccountHostSupervisor({
+        store,
+        process: port,
+        lifetime: signal(),
+      });
+      try {
+        await physical`select pg_advisory_lock(hashtextextended(${'person-vm:' + vm.personId},0))`;
+        await physical`update person_virtual_machines set lease_owner=${freezeOwner},
+        lease_expires_at=clock_timestamp()+interval '1 minute' where person_id=${vm.personId}`;
+        stopId = await store.beginIdleStop(current.host, {
+          freezeOwner,
+          continuousSince: new Date(baseline),
+          nextWakeAt: null,
+          continuousMs: PERSON_VM_IDLE_MS,
+        });
+        expect(stopId).toEqual(expect.any(String));
+        // The authorization marker can precede the canonical physical audit.
+        // Simulate losing the Worker in that gap.
+        await store.markIdleStopDispatch(current.host, stopId!, freezeOwner);
+        if (denied) {
+          for (const [action, result] of [
+            ['stop', 'started'],
+            ['stop.idle-dispatch', 'started'],
+            ['stop.idle-dispatch', 'denied'],
+            ['stop', 'failed'],
+          ])
+            await physical`insert into person_vm_audit
+          (vm_id,person_id,organization_id,request_id,action,result,lease_epoch)
+          values (${vm.vmId},${vm.personId},${vm.organizationId},${stopId},${action},${result},${vm.leaseEpoch})`;
+        }
+        jobs.set(current.host.generation, {
+          kind: 'idle-undispatched',
+          host: current.host,
+          stopId: stopId!,
+          jobId: 'job-' + current.host.generation,
+          freezeOwner,
+          orphanedFreeze: true,
+        });
+        await expect(replacement.reconcile(vm, signal())).rejects.toThrow(
+          'D_ENTRY_ACCOUNT_HOST_FENCE',
+        );
+        await expect(
+          store.withWriter(current.host, async () => true),
+        ).rejects.toThrow('D_ENTRY_ACCOUNT_HOST_FENCE');
+        // The connection joins without its Worker publishing the physical owner release.
+      } finally {
+        await physical`select pg_advisory_unlock(hashtextextended(${'person-vm:' + vm.personId},0))`;
+        physical.release();
+      }
+      await expect(replacement.reconcile(vm, signal())).resolves.toEqual(
+        current,
+      );
+      expect(
+        await fixture.db`select lease_owner from person_virtual_machines
       where person_id=${vm.personId}`,
-    ).toEqual([{ lease_owner: null }]);
-    await expect(
-      store.markIdleStopDispatch(current.host, stopId!, freezeOwner),
-    ).rejects.toThrow('D_ENTRY_ACCOUNT_HOST_FENCE');
-    expect(port.launch).toHaveBeenCalledTimes(1);
-  }, 20_000);
+      ).toEqual([{ lease_owner: null }]);
+      await expect(
+        store.markIdleStopDispatch(current.host, stopId!, freezeOwner),
+      ).rejects.toThrow('D_ENTRY_ACCOUNT_HOST_FENCE');
+      expect(port.launch).toHaveBeenCalledTimes(1);
+    },
+    20_000,
+  );
 
   it('supervises a real rc.2 DSH process through SIGKILL and starts only one replacement', async () => {
     const cli = createRequire(import.meta.url).resolve(

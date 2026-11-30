@@ -143,6 +143,30 @@ async function exact(
   return row;
 }
 
+async function canReclaimIdleDispatch(
+  tx: TransactionSql,
+  key: DEntryAccountHostKey,
+  stopId: string,
+) {
+  const entries = await tx<{ action: string; result: string }[]>`
+    select action, result from person_vm_audit
+    where person_id=${key.personId} and organization_id=${key.organizationId}
+      and vm_id=${key.vmId} and lease_epoch=${key.leaseEpoch}
+      and request_id=${stopId} order by id`;
+  // These are the complete no-dispatch prefixes of PersonVmService.commitStop.
+  // The inner denied record is only written before the native stop was approved.
+  const sequence = entries
+    .map(({ action, result }) => action + '/' + result)
+    .join(',');
+  return [
+    '',
+    'stop/started',
+    'stop/started,stop/failed',
+    'stop/started,stop.idle-dispatch/started,stop.idle-dispatch/denied',
+    'stop/started,stop.idle-dispatch/started,stop.idle-dispatch/denied,stop/failed',
+  ].includes(sequence);
+}
+
 function executionWriter(
   tx: TransactionSql,
   key: DEntryAccountHostKey,
@@ -413,7 +437,7 @@ export function createDEntryAccountHostStore(
               and vm_id=${key.vmId} and instance_id=${key.instanceId}
               and lease_epoch=${key.leaseEpoch} and phase='running' and disk_retained
               and lease_owner=${freezeOwner} returning vm_id`;
-          if (!vm) denied();
+          if (!vm || !(await canReclaimIdleDispatch(tx, key, stopId))) denied();
         } else await lockCurrentVm(tx, key, freezeOwner);
         const existing = await exact(tx, key, ['stopping']);
         if (
@@ -428,14 +452,7 @@ export function createDEntryAccountHostStore(
             stop_dispatched=false,last_activity_at=${await now(tx)}
           where person_id=${key.personId} and generation=${key.generation}
             and stop_id=${stopId} and stop_reason='idle'
-            and (not ${orphaned} or (
-              stop_freeze_owner=${freezeOwner} and not exists (
-                select 1 from person_vm_audit a
-                where a.person_id=${key.personId} and a.organization_id=${key.organizationId}
-                  and a.vm_id=${key.vmId} and a.lease_epoch=${key.leaseEpoch}
-                  and a.request_id=${stopId}
-              )
-            ))
+            and (not ${orphaned} or stop_freeze_owner=${freezeOwner})
           returning person_id`;
         if (!row) denied();
       });

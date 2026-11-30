@@ -84,7 +84,7 @@ export interface DEntryAccountHostProcessPort {
   /** Return idle-undispatched only with an exact live or joined Host and
    * released native/scheduler freeze. For a retained physical owner, also
    * supply orphanedFreeze and the original freeze token. SQL requires the
-   * physical advisory lock to have joined and no canonical stop dispatch audit. */
+   * physical advisory lock to have joined and a canonical audit history that proves no dispatch. */
   observe(
     record: DEntryAccountHostRecord,
     signal: AbortSignal,
