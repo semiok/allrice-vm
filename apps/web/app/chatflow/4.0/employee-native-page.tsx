@@ -2398,17 +2398,6 @@ function EmployeeNativePane({
           return postWorkbenchCommand(command);
         }
         if (
-          command.action === 'conversation' &&
-          owner.interactive() &&
-          selectedEmployee?.threadId &&
-          readCreationSelection(frame.current?.contentDocument)
-        ) {
-          return (
-            postWorkbenchCommand(command) &&
-            selectNativeThread(selectedEmployee, false)
-          );
-        }
-        if (
           command.action === 'new-session' &&
           command.requestId &&
           switching &&

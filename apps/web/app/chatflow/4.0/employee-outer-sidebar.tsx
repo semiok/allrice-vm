@@ -378,7 +378,7 @@ export function EmployeeOuterSidebar({
                   const session = workspace.sessions.find(
                     ({ id }) => id === threadId,
                   );
-                  if (session && threadId !== selection.threadId)
+                  if (session)
                     navigate(
                       {
                         workspaceId: workspace.workspaceId,
@@ -388,7 +388,6 @@ export function EmployeeOuterSidebar({
                       false,
                       false,
                     );
-                  else if (session) workbenchAction('conversation');
                 }}
                 onNewSession={(employeeInstanceId) => {
                   if (!employeeChoice(workspace, employeeInstanceId)) return;
