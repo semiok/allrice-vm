@@ -100,7 +100,9 @@ export function bindEmployeeAccountWorkbench(
       const listeners = new Set<() => void>();
       let sidebarSnapshot: EmployeeSidebarSnapshot | null = null;
       let selected: EmployeeAccountActiveRoot | null = null;
-      let request: AbortController | undefined;
+      let request:
+        | { controller: AbortController; creating?: DEntrySelectionInput }
+        | undefined;
       let error: string | undefined;
       let withdrawn = false;
       let clearSelected: (() => void) | undefined;
@@ -294,9 +296,22 @@ export function bindEmployeeAccountWorkbench(
       ) {
         if (active.aborted) return;
         const initial = source === 'initial';
-        request?.abort();
+        // Repeating the same explicit New before native selection commits
+        // must not send a second account create with a different operation ID.
+        if (
+          create &&
+          request?.creating?.workspaceId === selection.workspaceId &&
+          request.creating.employeeInstanceId ===
+            selection.employeeInstanceId &&
+          !request.controller.signal.aborted
+        )
+          return;
+        request?.controller.abort();
         const current = new AbortController();
-        request = current;
+        request = {
+          controller: current,
+          ...(create && { creating: selection }),
+        };
         const signal = AbortSignal.any([
           active,
           current.signal,

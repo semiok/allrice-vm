@@ -56,6 +56,7 @@ declare global {
     __a6Applied: boolean;
     __a6DelayClose?: Promise<void>;
     __a6PeakSockets: number;
+    __a6Creation?: { count: number; receipt: PromiseWithResolvers<string> };
     __a6Observed?: {
       selections: { threadId: string; at: number }[];
       setTheme(mode: 'light' | 'dark'): void;
@@ -299,7 +300,11 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
               sidebar: { createEmployee() {}, openEmployeeSettings() {} },
               getDirectory: () => directory,
               subscribeDirectory: () => () => {},
-              async openThread() {
+              async openThread(_selection, { create }) {
+                if (create && window.__a6Creation) {
+                  window.__a6Creation.count++;
+                  return window.__a6Creation.receipt.promise;
+                }
                 throw Error(
                   'The fixture only admits its two initialized A1 roots',
                 );
@@ -384,6 +389,28 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
               );
             });
           const firstBubble = await bubble(a.nativeSessionId);
+          const newConversation = page.getByRole('button', {
+            name: '和 产品策划 开新会话',
+          });
+          await page.evaluate(() => {
+            window.__a6Creation = {
+              count: 0,
+              receipt: Promise.withResolvers<string>(),
+            };
+          });
+          await newConversation.click();
+          await newConversation.click();
+          expect(await page.evaluate(() => window.__a6Creation!.count)).toBe(1);
+          await page.evaluate(async () => {
+            const creation = window.__a6Creation!;
+            creation.receipt.resolve('thread-a');
+            await creation.receipt.promise;
+          });
+          await newConversation.click();
+          expect(await page.evaluate(() => window.__a6Creation!.count)).toBe(2);
+          await page.evaluate(() => {
+            delete window.__a6Creation;
+          });
           await button('b').click();
           await editor(b.nativeSessionId).waitFor();
           expect(await bubble(b.nativeSessionId)).not.toBe(firstBubble);

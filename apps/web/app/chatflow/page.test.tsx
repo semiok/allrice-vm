@@ -4,6 +4,7 @@ import type * as Database from '@allrice/database';
 import ChatFlowPage from './page';
 import EmployeeNativeEntryPage from './4.0/page';
 import { EmployeeFirstStart } from './4.0/employee-first-start';
+import { EmployeeAccountOpening } from './4.0/employee-entry-transition';
 
 const entry = vi.hoisted(() => ({
   host: 'localhost',
@@ -140,17 +141,17 @@ describe('ChatFlow server local command capability', () => {
     });
     const denied = await EmployeeNativeEntryPage(input);
     expect(denied.type).not.toBe(EmployeeFirstStart);
-    expect(denied.props).toMatchObject({ query: '', prepare: true });
+    expect(denied.props).toEqual({ status: 'selection-unavailable' });
   });
   it('opens an existing assignment materialized during the zero employee check', async () => {
     const selected = {
-      workspaceId: 'writable',
-      employeeInstanceId: 'assigned',
+      workspaceId: '11111111-1111-4111-8111-111111111111',
+      employeeInstanceId: '22222222-2222-4222-8222-222222222222',
     };
     const owner = {
       actor: { type: 'user', id: 'owner' },
       organizationId: 'organization',
-      workspaceId: 'writable',
+      workspaceId: selected.workspaceId,
     };
     entry.context.mockResolvedValue(owner);
     entry.find.mockResolvedValueOnce(null).mockResolvedValueOnce(selected);
@@ -160,9 +161,9 @@ describe('ChatFlow server local command capability', () => {
       searchParams: Promise.resolve({}),
     });
     expect(entry.prepareRoster).toHaveBeenCalledWith(owner);
-    expect(page.props).toMatchObject({
-      query: 'workspaceId=writable&employeeInstanceId=assigned',
-      prepare: true,
+    expect(page.type).toBe(EmployeeAccountOpening);
+    expect(page.props).toEqual({
+      href: '/chatflow/4.0/account?' + new URLSearchParams(selected),
     });
   });
   it('renders the denied trial entry when the original login has lost its tenant', async () => {
@@ -173,11 +174,7 @@ describe('ChatFlow server local command capability', () => {
     const input = { searchParams: Promise.resolve({}) };
     await expect(ChatFlowPage(input)).rejects.toThrow('/chatflow/4.0');
     const denied = await EmployeeNativeEntryPage(input);
-    expect(denied.props).toMatchObject({
-      query: '',
-      prepare: true,
-      initialUnavailable: false,
-    });
+    expect(denied.props).toEqual({ status: 'denied' });
     expect(entry.find).not.toHaveBeenCalled();
   });
 });

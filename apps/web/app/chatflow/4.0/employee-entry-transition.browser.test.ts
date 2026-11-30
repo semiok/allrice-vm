@@ -20,13 +20,11 @@ suite('4.1 single-document workbench entry', () => {
         contents: `
           import { useState } from 'react';
           import { createRoot } from 'react-dom/client';
-          import { EmployeeEntryTransition } from './employee-entry-transition';
-          import { EntryStatus } from './employee-entry-status';
+          import { EmployeeAccountOpening } from './employee-entry-transition';
           function Fixture() {
             const [waiting, setWaiting] = useState(false);
             return waiting
-              ? <EmployeeEntryTransition><EntryStatus status="starting"
-                  settled={false} retry={() => {}} /></EmployeeEntryTransition>
+              ? <EmployeeAccountOpening href="/chatflow/4.0/account?employeeInstanceId=fixture" />
               : <button onClick={() => setWaiting(true)}>打开工作台</button>;
           }
           createRoot(document.getElementById('root')).render(<Fixture />);
@@ -57,9 +55,21 @@ suite('4.1 single-document workbench entry', () => {
         const page = await browser.newPage({
           viewport: { width, height: 800 },
         });
+        let requests = 0;
+        const arrived = Promise.withResolvers<void>();
+        const accountReady = Promise.withResolvers<void>();
         try {
-          await page.route('http://entry.test/**', (route) => {
+          await page.route('http://entry.test/**', async (route) => {
             const path = new URL(route.request().url()).pathname;
+            if (path === '/chatflow/4.0/account') {
+              requests++;
+              arrived.resolve();
+              await accountReady.promise;
+              return route.fulfill({
+                contentType: 'text/html',
+                body: '<!doctype html><h1>员工工作台</h1>',
+              });
+            }
             if (path === '/entry.js')
               return route.fulfill({
                 contentType: 'text/javascript',
@@ -84,9 +94,12 @@ suite('4.1 single-document workbench entry', () => {
               .locator('html')
               .evaluate((root) => getComputedStyle(root).scrollbarGutter),
           ).toBe('stable');
-          await page.getByRole('button', { name: '打开工作台' }).click();
+          await page
+            .getByRole('button', { name: '打开工作台' })
+            .evaluate((button) => (button as HTMLButtonElement).click());
+          await arrived.promise;
           const dialog = page.getByRole('dialog');
-          await dialog.getByText('正在启动工作台', { exact: true }).waitFor();
+          await dialog.getByText('正在打开对话', { exact: true }).waitFor();
           const viewport = await dialog.evaluate((element) => {
             const box = element.getBoundingClientRect();
             return {
@@ -98,7 +111,11 @@ suite('4.1 single-document workbench entry', () => {
           });
           expect(viewport).toEqual({ gutter: 'auto', left: 0, width });
           expect(page.frames()).toHaveLength(1);
+          accountReady.resolve();
+          await page.getByRole('heading', { name: '员工工作台' }).waitFor();
+          expect(requests).toBe(1);
         } finally {
+          accountReady.resolve();
           await page.close();
         }
       }

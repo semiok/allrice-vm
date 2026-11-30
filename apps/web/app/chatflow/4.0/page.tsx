@@ -9,6 +9,7 @@ import {
 import { getRequestContext } from '../../../lib/identity/session';
 import { EmployeeFirstStart } from './employee-first-start';
 import { EmployeeAccountUnavailable } from './employee-entry-status';
+import { EmployeeAccountOpening } from './employee-entry-transition';
 
 export const dynamic = 'force-dynamic';
 
@@ -33,7 +34,7 @@ export default async function EmployeeNativeEntryPage({
     const retryTo =
       query.size === [...new Set(query.keys())].length &&
       DEntrySelectionInputSchema.safeParse(Object.fromEntries(query)).success
-        ? '/chatflow/4.0/account?' + query.toString()
+        ? '/chatflow/4.0?' + query.toString()
         : '/chatflow/4.0';
     return <EmployeeAccountUnavailable status={openError} retryTo={retryTo} />;
   }
@@ -112,5 +113,5 @@ export default async function EmployeeNativeEntryPage({
     !DEntrySelectionInputSchema.safeParse(Object.fromEntries(query)).success
   )
     return <EmployeeAccountUnavailable status="selection-unavailable" />;
-  redirect('/chatflow/4.0/account?' + query.toString());
+  return <EmployeeAccountOpening href={'/chatflow/4.0/account?' + query} />;
 }
