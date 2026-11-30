@@ -167,6 +167,7 @@ export async function setupNativeWebFixture(
     identity?: Omit<DEntryIdentity, 'threadId'>;
     loginSessionId?: string;
     employeeInstructions?: string;
+    terminalIdleTimeoutMs?: number;
   },
   managedModel?: NativeWebModelAdapter,
   beforePrompt?: Parameters<typeof openNativeWebOwner>[0]['beforePrompt'],
@@ -271,6 +272,19 @@ export async function setupNativeWebFixture(
         file.path === join(dshHome, 'native-web/owner.patch.json')
       ) {
         const patch = JSON.parse(contents);
+        if (isolated.terminalIdleTimeoutMs !== undefined) {
+          // The native activity hook supports zsh and Bash 4.4+, not
+          // arbitrary login shells or macOS's bundled Bash.
+          const name = process.platform === 'darwin' ? 'zsh' : 'bash';
+          patch.push({
+            id: 'terminal-controller',
+            config: {
+              shell: { name, path: `/bin/${name}`, args: ['-i'] },
+              unattendedTimeoutMs: isolated.terminalIdleTimeoutMs,
+              activityPollIntervalMs: 250,
+            },
+          });
+        }
         patch.push({
           insert: [
             {

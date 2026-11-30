@@ -1,6 +1,7 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { isIPv4 } from 'node:net';
 import { dirname, isAbsolute, join, posix } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { PersonVmError } from './contract.ts';
 import { NativeWebGuestLaunchUnacknowledged } from './admission-boundary.ts';
 import {
@@ -114,6 +115,30 @@ type NativeCommand = (
   signal: AbortSignal,
   readNonzeroExit?: boolean,
 ) => Promise<string>;
+
+/** The pinned CLI's versioned metadata for an acknowledged native job. */
+export function readMicrosandboxJobInspection(text: string, jobId: string) {
+  const info = JSON.parse(text);
+  if (
+    info?.version !== 1 ||
+    info?.id !== jobId ||
+    typeof info?.runtime_boot_id !== 'string' ||
+    !info.runtime_boot_id.trim() ||
+    !Number.isSafeInteger(info?.pid) ||
+    info.pid <= 0 ||
+    typeof info?.timed_out !== 'boolean' ||
+    (info.state !== 'running' && info.state !== 'exited')
+  )
+    throw new Error('native-job-identity-unavailable');
+  return Object.freeze({
+    pid: info.pid as number,
+    runtimeBootId: info.runtime_boot_id as string,
+    state: info.state as 'running' | 'exited',
+    exitCode: info.exit_code as unknown,
+    timedOut: info.timed_out as boolean,
+  });
+}
+
 function guestPath(path: string) {
   if (
     !isAbsolute(path) ||
@@ -263,6 +288,54 @@ async function spawnMicrosandboxJob(
       timedOut: result.timed_out,
     });
   }
+  async function observeExit(
+    jobId: string,
+    signal: AbortSignal,
+    connectionLost: AbortSignal,
+  ) {
+    const watch = AbortSignal.any([signal, connectionLost]);
+    let retry = false;
+    while (!watch.aborted) {
+      const probe = AbortSignal.any([
+        watch,
+        AbortSignal.timeout(input.cleanupTimeoutMs),
+      ]);
+      const output = await command(
+        ['inspect', name, '--job', jobId, '--format', 'json'],
+        probe,
+      ).catch(() => undefined);
+      if (watch.aborted) break;
+      if (output === undefined || probe.aborted) {
+        // Permit one transient CLI failure. If the retry also fails, let
+        // the owner fence access and restore exact waiting for this job.
+        if (retry) throw new PersonVmError('PROVIDER_FAILED');
+        retry = true;
+      } else {
+        retry = false;
+        try {
+          const status = readMicrosandboxJobInspection(output, jobId);
+          if (status.state === 'exited') {
+            if (!Number.isInteger(status.exitCode))
+              throw new Error('native-job-exit-unavailable');
+            break;
+          }
+        } catch (cause) {
+          throw new PersonVmError('PROVIDER_FAILED', { cause });
+        }
+      }
+      try {
+        await sleep(retry ? 1_000 : 60_000, undefined, {
+          signal: watch,
+          ref: false,
+        });
+      } catch (error) {
+        if (!watch.aborted) throw error;
+      }
+    }
+    // Once the carrier is lost, keep the exact wait until exit or Host
+    // cleanup. The job may still be running when the connection closes.
+    return nativeWait(jobId, signal);
+  }
   async function cancelAndWait(jobId: string, signal: AbortSignal) {
     signal.throwIfAborted();
     try {
@@ -306,6 +379,10 @@ async function spawnMicrosandboxJob(
     binding: scope.binding,
     jobId,
     wait: (signal: AbortSignal) => nativeWait(jobId, signal),
+    ...(lifetime !== 'probe-operation' && {
+      observeExit: (signal: AbortSignal, connectionLost: AbortSignal) =>
+        observeExit(jobId, signal, connectionLost),
+    }),
     stdout: async (signal: AbortSignal) => {
       signal.throwIfAborted();
       const records = await command(
@@ -464,6 +541,7 @@ export async function bootstrapMicrosandbox(input: {
       binding: job.binding,
       jobId: job.jobId,
       wait: job.wait,
+      observeExit: job.observeExit,
       cancelAndWait: job.cancelAndWait,
     });
   }

@@ -14,6 +14,8 @@ export type NativeProfileActivity = Readonly<{
 }>;
 
 type NativeActivityReads = {
+  holdsTerminal?(): boolean;
+  reconcileTerminals?(signal: AbortSignal): Promise<void>;
   sessions(signal: AbortSignal): Promise<readonly SessionSummary[]>;
   jobs(id: SessionId | undefined, signal: AbortSignal): Promise<JobListFrame>;
   projections(
@@ -65,6 +67,11 @@ export async function readNativeProfileActivity(
   signal: AbortSignal,
 ): Promise<NativeProfileActivity> {
   signal.throwIfAborted();
+  if (read.holdsTerminal?.()) {
+    await read.reconcileTerminals?.(signal);
+    if (read.holdsTerminal())
+      return { work: new Set(['job']), complete: false };
+  }
   const sessions = await read.sessions(signal);
   signal.throwIfAborted();
   const work = new Set<NativeWork>();
@@ -141,5 +148,6 @@ export async function readNativeProfileActivity(
     }
     complete = complete && previous.size === 0 && work.size === 0;
   }
-  return { work, complete };
+  if (read.holdsTerminal?.()) work.add('job');
+  return { work, complete: complete && work.size === 0 };
 }

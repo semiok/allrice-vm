@@ -30,6 +30,201 @@ async function setup(timeout = 1000) {
   return { ...fixture, carrier, control };
 }
 
+it(
+  'protects pending terminal work and releases confirmed closes and preallocation rejections',
+  { timeout: 15_000 },
+  async () => {
+    const f = await setup();
+    const signal = AbortSignal.timeout(15_000);
+    const open = async () => {
+      const scopeId = randomUUID();
+      const owner = f.control.acquire(
+        {
+          access: 'page',
+          scopeId,
+          terminalOwner: true,
+          identity: { ...f.selected.identity, threadId: null },
+        },
+        signal,
+      );
+      return { scopeId, scope: await owner.run(signal) };
+    };
+    const [creator, closer] = await Promise.all([open(), open()]);
+    const pending = deferred<void>();
+    const publish = deferred<void>();
+    const reentering = deferred<void>();
+    const refuse = deferred<void>();
+    const nativeReply = <Endpoint extends string>(call: {
+      endpoint: Endpoint;
+    }) => ({
+      kind: 'page' as const,
+      endpoint: call.endpoint,
+      attachments: [],
+    });
+    const invoke = vi.spyOn(f.host.allricePrincipal, 'invokeScoped');
+    invoke.mockImplementation(async (call) => nativeReply(call));
+    invoke.mockImplementationOnce(async (call) => {
+      pending.resolve();
+      await publish.promise;
+      return nativeReply(call);
+    });
+    const create = (id: string) =>
+      creator.scope.invokePage(
+        {
+          kind: 'page',
+          scopeId: creator.scopeId,
+          endpoint: 'terminal/create',
+          args: { agentId: 'root', request: { id, cols: 80, rows: 24 } },
+        },
+        signal,
+      );
+    const close = (id: string, active = signal) =>
+      closer.scope.invokePage(
+        {
+          kind: 'page',
+          scopeId: closer.scopeId,
+          endpoint: 'terminal/close',
+          args: { agentId: 'root', id },
+        },
+        active,
+      );
+    const creating = create('matching-key');
+    try {
+      await pending.promise;
+      const cancelled = new AbortController();
+      const cancelledClose = close('matching-key', cancelled.signal);
+      const closing = close('matching-key');
+      void cancelledClose.catch(() => {});
+      void closing.catch(() => {});
+      await create('other-key');
+      cancelled.abort();
+      await expect(cancelledClose).rejects.toHaveProperty('name', 'AbortError');
+      expect(invoke.mock.calls.map(([call]) => call.endpoint)).toEqual([
+        'terminal/create',
+        'terminal/create',
+      ]);
+      expect(f.control.holdsTerminal()).toBe(true);
+      publish.resolve();
+      await creating;
+      await closing;
+      expect(f.control.holdsTerminal()).toBe(true);
+      await close('other-key');
+      expect(f.control.holdsTerminal()).toBe(false);
+      const rejected = new RemoteError(
+        'gateway/arguments-invalid',
+        'Invalid fixture input',
+        {
+          endpoint: 'terminal/create',
+        },
+      );
+      invoke.mockRejectedValueOnce(rejected);
+      await expect(create('rejected-key')).rejects.toHaveProperty(
+        'code',
+        'gateway/arguments-invalid',
+      );
+      expect(f.control.holdsTerminal()).toBe(false);
+
+      invoke.mockRejectedValueOnce(
+        new RemoteError('remote-access/denied', 'Terminal is disabled', {
+          action: 'terminal/create',
+          reason: 'method-unavailable',
+        }),
+      );
+      await expect(create('disabled-terminal')).rejects.toHaveProperty(
+        'code',
+        'remote-access/denied',
+      );
+      expect(f.control.holdsTerminal()).toBe(false);
+
+      invoke.mockRejectedValueOnce(
+        new RemoteError('gateway/lookup-not-found', 'Agent not loaded', {
+          endpoint: 'terminal/create',
+          field: 'agentId',
+        }),
+      );
+      await expect(create('cold-session')).rejects.toHaveProperty(
+        'code',
+        'gateway/lookup-not-found',
+      );
+      expect(f.control.holdsTerminal()).toBe(false);
+
+      await create('same-key');
+      invoke.mockImplementationOnce(async () => {
+        reentering.resolve();
+        await refuse.promise;
+        throw rejected;
+      });
+      const reattempt = create('same-key');
+      void reattempt.catch(() => {});
+      await reentering.promise;
+      const closingAfterRefusal = close('same-key');
+      void closingAfterRefusal.catch(() => {});
+      expect(f.control.holdsTerminal()).toBe(true);
+      refuse.resolve();
+      await expect(reattempt).rejects.toHaveProperty(
+        'code',
+        'gateway/arguments-invalid',
+      );
+      await closingAfterRefusal;
+      expect(f.control.holdsTerminal()).toBe(false);
+
+      const keys = Array.from({ length: 129 }, (_, index) => `held-${index}`);
+      await Promise.all(keys.map(create));
+      invoke.mockRejectedValueOnce(rejected);
+      await expect(create('over-limit')).rejects.toHaveProperty(
+        'code',
+        'gateway/arguments-invalid',
+      );
+      await Promise.all(keys.map((id) => close(id)));
+      expect(f.control.holdsTerminal()).toBe(false);
+
+      await create('reaped');
+      await create('running');
+      await f.control.reconcileTerminals(
+        async () => new Set(['running']),
+        signal,
+      );
+      await close('running');
+      expect(f.control.holdsTerminal()).toBe(false);
+
+      const reading = deferred<void>();
+      const finishRead = deferred<void>();
+      await create('changed-during-read');
+      const reconciliation = f.control.reconcileTerminals(async () => {
+        reading.resolve();
+        await finishRead.promise;
+        return new Set<string>();
+      }, signal);
+      void reconciliation.catch(() => {});
+      try {
+        await reading.promise;
+        await create('changed-during-read');
+      } finally {
+        finishRead.resolve();
+        await reconciliation;
+      }
+      expect(f.control.holdsTerminal()).toBe(true);
+      await close('changed-during-read');
+      expect(f.control.holdsTerminal()).toBe(false);
+
+      await create('reply-lost');
+      invoke.mockRejectedValueOnce(new Error('Terminal create reply lost'));
+      await expect(create('reply-lost')).rejects.toBeDefined();
+      await f.control.reconcileTerminals(async () => new Set(), signal);
+      expect(f.control.holdsTerminal()).toBe(true);
+      await close('reply-lost');
+      expect(f.control.holdsTerminal()).toBe(true);
+      await creator.scope.close();
+      expect(f.control.holdsTerminal()).toBe(false);
+    } finally {
+      publish.resolve();
+      refuse.resolve();
+      await creating.catch(() => {});
+      await f.control.close();
+    }
+  },
+);
+
 it('releases a certain rc.2 blank prompt rejection without using a generic gateway code as proof', () => {
   const call = (text: string) => ({
     endpoint: 'session/prompt' as const,

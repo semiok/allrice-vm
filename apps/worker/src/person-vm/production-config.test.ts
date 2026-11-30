@@ -114,6 +114,7 @@ function value() {
       leaseTtlMs: 30000,
       activityMaxAgeMs: 10000,
       cleanupTimeoutMs: 10000,
+      idleStopEnabled: true,
     },
   };
 }
@@ -685,6 +686,22 @@ describe('private production Host configuration', () => {
     );
     expect(warn).not.toHaveBeenCalled();
   });
+
+  it.each([undefined, true, false])(
+    'defaults person VM idle stop on and honors the sealed setting %s',
+    async (idleStopEnabled) => {
+      const input = value();
+      await seal({
+        ...input,
+        lifecycle: { ...input.lifecycle, idleStopEnabled },
+      });
+      const result = await readProductionHostConfiguration(signal());
+      expect(result.configuration.lifecycle.idleStopEnabled).toBe(
+        idleStopEnabled ?? true,
+      );
+      expect(result.platform.idleMs).toBe(20 * 60_000);
+    },
+  );
 
   it('reads both overrides from a sealed host configuration', async () => {
     const input = value();

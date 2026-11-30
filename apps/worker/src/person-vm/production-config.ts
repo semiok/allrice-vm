@@ -222,7 +222,7 @@ const configuration = z
         leaseTtlMs: positive,
         activityMaxAgeMs: positive,
         cleanupTimeoutMs: positive,
-        idleStopEnabled: z.boolean().optional(),
+        idleStopEnabled: z.boolean().default(true),
         idleMs: z
           .unknown()
           .transform((value) => platformSetting('idleMs', value))

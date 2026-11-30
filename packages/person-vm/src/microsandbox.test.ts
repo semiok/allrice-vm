@@ -20,6 +20,7 @@ import { mkdir } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { createConnection, createServer } from 'node:net';
 import { once } from 'node:events';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   DSH_SANDBOX_ROOT,
@@ -127,7 +128,11 @@ else if(a[0]==='create'||a[0]==='restore'){
 else if(a[0]==='inspect'){
  if(a.includes('--job')){
   const id=a[a.indexOf('--job')+1],job=v.jobs[id];
-  console.log(JSON.stringify({version:1,id,pid:4242,runtime_boot_id:'fixture-native-boot',state:job.state??'running',exit_code:job.code,timed_out:false}));return;
+  if(job.inspectFails)process.exit(45);
+  if(job.inspectIncomplete){console.log(JSON.stringify({id,state:'running'}));return;}
+  if(job.inspectHangs){fs.writeFileSync(p.join(home,'inspecting'),String(process.pid));setInterval(()=>{},1000);}
+  else console.log(JSON.stringify({version:1,id:job.inspectId??id,pid:4242,runtime_boot_id:'fixture-native-boot',state:job.state??'running',exit_code:job.code,timed_out:false}));
+  return;
  }
  const ports=v.ports??[],active=(mode.startsWith('web-inspect')||(v.retained&&mode==='retained-web-drift'))?[]:ports;
  const mounts=v.mounts??[],activeMounts=(mode==='artifact-inspect-drift'||(v.retained&&mode==='retained-mount-drift'))?mounts.map(m=>({...m,options:{...m.options,readonly:false}})):mounts;
@@ -176,7 +181,16 @@ else if(a[0]==='logs'){
  console.log(JSON.stringify({id,s:'stdout',e:null,d:JSON.stringify(output)}));
 }
 else if(a[0]==='wait'){
- const job=v.jobs[a[a.indexOf('--job')+1]];
+ const id=a[a.indexOf('--job')+1],job=v.jobs[id];
+ if(job.liveWait&&job.state!=='exited'){
+  fs.writeFileSync(p.join(home,'waiting'),String(process.pid));
+  setInterval(()=>{
+   const current=JSON.parse(fs.readFileSync(f,'utf8')).jobs[id];
+   if(current.state!=='exited')return;
+   console.log(JSON.stringify({code:current.code,success:current.code===0,timed_out:false}));process.exit(current.code);
+  },25);
+  return;
+ }
  const workdir=job.cmd.join(' ')==='/bin/mkdir -p -- /work';
  if((mode==='unknown-wait'&&job.cmd[0]==='/bin/mkdir'&&!workdir)||(mode==='workdir-unknown-wait'&&workdir)){
   console.log('{}');save();process.exit(0);
@@ -563,6 +577,168 @@ describe('Microsandbox public CLI protocol through real child processes (no actu
     procRoot: '/proc',
     receiptDirectory: '/work/memory/receipts',
   };
+  it.each([
+    'exited status',
+    'exited on loss',
+    'late exit after loss',
+    'hanging inspection',
+    'inspection times out',
+    'inspection remains unavailable',
+    'incomplete matching inspection',
+    'still running',
+    'lost',
+    'mismatch',
+  ] as const)(
+    'observes the exact retained job without a steady-state wait: %s',
+    { timeout: 15_000 },
+    async (result) => {
+      const f = await bootstrapFixture(
+        'cancel-retained-command',
+        undefined,
+        result === 'inspection times out' ? 2_000 : undefined,
+      );
+      let launch!: Awaited<ReturnType<PersonVmBootstrapScope['launch']>>;
+      f.h.runtime.start = async (_binding, _signal, scope) => {
+        launch = await scope.launch({
+          executable: 'node',
+          args: ['native-dsh'],
+        });
+      };
+      await f.service.prewarm(f.rc, { trigger: 'page' }, signal());
+      const inspect = [
+        'inspect',
+        'allrice-' + launch.binding.vmId,
+        '--job',
+        launch.jobId,
+        '--format',
+        'json',
+      ];
+      const wait = ['wait', ...inspect.slice(1)];
+      const carrier = new AbortController(),
+        owner = new AbortController();
+      const before = (await f.calls()).length;
+      const home = join(f.mount, 'host-home');
+      const stateFile = join(home, 'state.json');
+      async function setJob(props: {
+        state?: string;
+        code?: number;
+        inspectId?: string;
+        inspectHangs?: boolean;
+        inspectFails?: boolean;
+        inspectIncomplete?: boolean;
+        liveWait?: boolean;
+      }) {
+        const snapshot = JSON.parse(await readFile(stateFile, 'utf8'));
+        Object.assign(snapshot.jobs[launch.jobId], props);
+        await writeFile(stateFile + '.next', JSON.stringify(snapshot));
+        await rename(stateFile + '.next', stateFile);
+      }
+      async function childPid(file: string) {
+        return vi.waitFor(async () => {
+          const pid = Number(await readFile(join(home, file), 'utf8'));
+          expect(pid).toBeGreaterThan(0);
+          return pid;
+        });
+      }
+      const hangs =
+        result === 'hanging inspection' || result === 'inspection times out';
+      if (result === 'lost') await setJob({ state: 'lost' });
+      if (result === 'mismatch')
+        await setJob({ state: 'exited', code: 7, inspectId: 'different-job' });
+      if (result === 'exited status')
+        await setJob({ state: 'exited', code: 7 });
+      if (hangs) await setJob({ inspectHangs: true });
+      if (result === 'inspection remains unavailable')
+        await setJob({ inspectFails: true });
+      if (result === 'incomplete matching inspection')
+        await setJob({ inspectIncomplete: true });
+      if (result === 'late exit after loss') await setJob({ liveWait: true });
+      const observed = launch.observeExit!(owner.signal, carrier.signal);
+      void observed.catch(() => {});
+      try {
+        if (
+          result === 'lost' ||
+          result === 'mismatch' ||
+          result === 'incomplete matching inspection' ||
+          result === 'inspection remains unavailable'
+        ) {
+          await expect(observed).rejects.toMatchObject({
+            code: 'PROVIDER_FAILED',
+          });
+          expect((await f.calls()).slice(before)).toEqual(
+            result === 'inspection remains unavailable'
+              ? [inspect, inspect]
+              : [inspect],
+          );
+          expect(carrier.signal.aborted).toBe(false);
+          return;
+        }
+        const probe = hangs ? await childPid('inspecting') : undefined;
+        if (result === 'inspection times out') {
+          await vi.waitFor(
+            () => expect(() => process.kill(probe!, 0)).toThrow(),
+            { timeout: 4500 },
+          );
+          // The carrier remains open across the transient failure. The
+          // second exact probe can still prove the original job has exited.
+          await setJob({ state: 'exited', code: 7, inspectHangs: false });
+        }
+        if (result !== 'exited status' && result !== 'inspection times out') {
+          await vi.waitFor(async () => {
+            expect((await f.calls()).slice(before)).toEqual([inspect]);
+          });
+          if (result !== 'still running' && result !== 'late exit after loss')
+            await setJob({ state: 'exited', code: 7 });
+          carrier.abort();
+        }
+        if (result === 'late exit after loss') {
+          await childPid('waiting');
+          await sleep(1_200);
+          await setJob({ state: 'exited', code: 7 });
+        }
+        if (result !== 'still running') {
+          await expect(
+            Promise.race([
+              observed,
+              sleep(3_000, undefined, { ref: false }).then(() => {
+                throw new Error(
+                  'Exact wait did not observe the confirmed exit',
+                );
+              }),
+            ]),
+          ).resolves.toEqual({
+            exitCode: 7,
+            timedOut: false,
+          });
+          expect((await f.calls()).slice(before)).toEqual(
+            result === 'inspection times out'
+              ? [inspect, inspect, wait]
+              : [inspect, wait],
+          );
+          if (probe) expect(() => process.kill(probe, 0)).toThrow();
+          return;
+        }
+        const waiter = await childPid('waiting');
+        owner.abort();
+        await expect(observed).rejects.toBeDefined();
+        expect(() => process.kill(waiter, 0)).toThrow();
+        await expect(launch.cancelAndWait(signal())).resolves.toEqual({
+          exitCode: 137,
+          timedOut: false,
+        });
+        expect((await f.calls()).slice(before)).toEqual([
+          inspect,
+          wait,
+          ['kill', ...inspect.slice(1, 4)],
+          wait,
+        ]);
+      } finally {
+        owner.abort();
+        await observed.catch(() => {});
+      }
+    },
+  );
+
   it('provider memory ports必须显式清理预算，缺失时不派发CLI', async () => {
     const f = await bootstrapFixture();
     f.h.runtime.start = async (_binding, _signal, scope) => {

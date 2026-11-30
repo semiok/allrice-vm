@@ -84,6 +84,8 @@ type TerminalReservation = {
   ref: TerminalRef;
   pending: number;
   possiblyAllocated: boolean;
+  revision: number;
+  retiring: boolean;
 };
 const terminalKey = ({ agentId, id }: TerminalRef) =>
   JSON.stringify([agentId, id]);
@@ -816,11 +818,21 @@ class PrincipalService extends TypertRemoteService {
     try {
       const results = await Promise.allSettled(
         [...scope.terminals.values()].map(async (reservation) => {
+          const key = terminalKey(reservation.ref);
+          reservation.retiring = true;
           let backoff = 100;
           // Preserve the same cleanup and downlink across provider failures.
           // Only an exact confirmation completes the remote scope's close.
           while (!active.aborted) {
-            if (await this.confirmTerminalClosed(reservation.ref, peer)) {
+            if (
+              this.terminalOwners.get(key) !== scope ||
+              scope.terminals.get(key) !== reservation
+            )
+              return;
+            if (
+              (!reservation.pending && !reservation.possiblyAllocated) ||
+              (await this.confirmTerminalClosed(reservation.ref, peer))
+            ) {
               this.forgetTerminal(reservation);
               return;
             }
@@ -1386,9 +1398,10 @@ class PrincipalService extends TypertRemoteService {
           endpoint === 'terminal/close'
             ? terminalKey(terminalRef.parse(args))
             : undefined;
-        const closingTerminal =
-          closingKey &&
-          this.terminalOwners.get(closingKey)?.terminals.get(closingKey);
+        const closingTerminal = closingKey
+          ? this.terminalOwners.get(closingKey)?.terminals.get(closingKey)
+          : undefined;
+        const closingRevision = closingTerminal?.revision;
         let terminal: TerminalReservation | undefined;
         if (endpoint === 'terminal/create') {
           if (scope.issue.access !== 'page' || !scope.issue.terminalOwner)
@@ -1397,13 +1410,22 @@ class PrincipalService extends TypertRemoteService {
           const ref = { agentId, id: request.id };
           const key = terminalKey(ref);
           const existing = this.terminalOwners.get(key);
-          if (existing && existing !== scope)
-            throw Error('PRINCIPAL_RESOURCE_DENIED');
+          if (
+            existing &&
+            (existing !== scope || existing.terminals.get(key)?.retiring)
+          )
+            throw new RemoteError(
+              'gateway/arguments-invalid',
+              'Terminal identity is unavailable for this scope',
+              { endpoint, field: 'request.id' },
+            );
           // Reserve before native dispatch, even if its reply is later lost.
           terminal = scope.terminals.get(key) ?? {
             ref,
             pending: 0,
             possiblyAllocated: false,
+            revision: 0,
+            retiring: false,
           };
           terminal.pending++;
           scope.terminals.set(key, terminal);
@@ -1425,26 +1447,47 @@ class PrincipalService extends TypertRemoteService {
             : nativeArgs === args
               ? dispatch()
               : scope.current(dispatch, active));
-          if (terminal) terminal.possiblyAllocated = true;
+          if (terminal) {
+            terminal.possiblyAllocated = true;
+            terminal.revision++;
+          }
         } catch (error) {
           // These rc.2 failures occur before any allocation. A success or
           // ambiguous failure from a concurrent create still keeps ownership.
-          const code = String(remoteErrorOf(error)?.code);
+          const failure = remoteErrorOf(error);
+          const code = String(failure?.code);
+          const missingAgent =
+            failure?.code === 'gateway/lookup-not-found' &&
+            failure.details?.endpoint === 'terminal/create' &&
+            failure.details?.field === 'agentId';
           if (
             terminal &&
             code !== 'terminal/limit-reached' &&
-            code !== 'gateway/arguments-invalid'
-          )
+            code !== 'gateway/arguments-invalid' &&
+            !missingAgent
+          ) {
             terminal.possiblyAllocated = true;
+            terminal.revision++;
+          }
           throw error;
         } finally {
           if (terminal) {
             terminal.pending--;
-            if (!terminal.pending && !terminal.possiblyAllocated)
+            if (
+              !terminal.pending &&
+              !terminal.possiblyAllocated &&
+              !terminal.retiring
+            )
               this.forgetTerminal(terminal);
           }
         }
-        if (closingTerminal) this.forgetTerminal(closingTerminal);
+        if (closingTerminal && closingTerminal.revision === closingRevision) {
+          // Confirm the previous allocation, but retain any unresolved
+          // create until it settles or the owning scope joins it.
+          closingTerminal.possiblyAllocated = false;
+          if (!closingTerminal.pending && !closingTerminal.retiring)
+            this.forgetTerminal(closingTerminal);
+        }
         active.throwIfAborted();
         const visible =
           endpoint === 'settings/describe'

@@ -36,6 +36,12 @@ export interface PersonVmManagedJob {
   readonly jobId: string;
   /** A successful native wait proves completion, including a nonzero guest exit. */
   wait(signal: AbortSignal): Promise<PersonVmJobExit>;
+  /** Observe a ready service without holding a native wait process. A lost
+   * application connection requests a prompt recheck, never proves exit. */
+  observeExit?(
+    signal: AbortSignal,
+    connectionLost: AbortSignal,
+  ): Promise<PersonVmJobExit>;
   /** Exact guest process-group kill followed by wait, never just CLI termination. */
   cancelAndWait(signal: AbortSignal): Promise<PersonVmJobExit>;
 }

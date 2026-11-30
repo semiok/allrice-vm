@@ -7,8 +7,9 @@ import {
   deferred,
   listen,
 } from '../../../../packages/model-gateway/src/gateway.fixture.js';
-import { rm } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { afterEach, expect, it, vi, type MockInstance } from 'vitest';
 import { serverResponseSchema } from '@deepseek-ai/dsh-client-connection';
 import * as Database from '@allrice/database';
@@ -23,6 +24,8 @@ import { ReasoningEffortId } from '@deepseek-ai/dsh-llm';
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment';
 import type WebSocket from 'ws';
 import { hostFixture } from '../../../../packages/d-entry-principal/test/host-fixture.js';
+import { bootstrapMicrosandbox } from '../../../../packages/person-vm/src/microsandbox-bootstrap.ts';
+import { runCommand } from '../../../../packages/person-vm/src/process.ts';
 import * as PrincipalControl from '../d-entry/principal-control.js';
 import { holdReleasedProfile } from '../d-entry/released-profile.js';
 import {
@@ -71,6 +74,93 @@ function setup(
   ) => void,
 ) {
   return setupNativeWebFixture(cli, roots, cleanup, prepareScope);
+}
+
+async function attachCliWaitRecovery(
+  scope: PersonVmBootstrapScope,
+  job: PersonVmManagedJob,
+  afterCarrierLoss: () => void,
+) {
+  const stagingRoot = await mkdtemp(join(tmpdir(), 'native-wait-recovery-'));
+  roots.push(stagingRoot);
+  const launcher = '/work/fixture/launch.sh';
+  const initializer = '/work/fixture/init.cjs';
+  const fixtureJob = 'fixture-bootstrap-step';
+  let waitCount = 0;
+  const sandbox = await bootstrapMicrosandbox({
+    scope,
+    name: 'fixture-sandbox',
+    stagingRoot,
+    cleanupTimeoutMs: 5000,
+    plan: {
+      files: [
+        { path: launcher, contents: '#!/bin/sh\nexec "$@"\n', mode: 0o700 },
+        { path: initializer, contents: 'process.exit(0);\n', mode: 0o700 },
+      ],
+      initialize: { executable: 'node', args: [initializer] },
+      launcher,
+      env: {},
+    },
+    async command(args, signal, readNonzeroExit) {
+      if (args[0] === 'cp') return '';
+      if (args[0] === 'exec')
+        return args.at(-1) === 'fixture-retained' ? job.jobId : fixtureJob;
+      if (args[0] === 'wait' && args[3] === fixtureJob)
+        return JSON.stringify({ code: 0, success: true, timed_out: false });
+      expect(args.slice(1)).toEqual([
+        'fixture-sandbox',
+        '--job',
+        job.jobId,
+        '--format',
+        'json',
+      ]);
+      if (args[0] === 'inspect')
+        return JSON.stringify({
+          version: 1,
+          id: job.jobId,
+          pid: 1,
+          runtime_boot_id: 'fixture-boot',
+          state: 'running',
+          timed_out: false,
+        });
+      expect(args[0]).toBe('wait');
+      const attempt = waitCount++;
+      if (attempt === 0)
+        return runCommand({
+          executable: process.execPath,
+          args: ['-e', 'setInterval(() => {}, 1000)'],
+          env: {},
+          signal,
+        });
+      if (attempt <= 2) {
+        if (attempt === 1) afterCarrierLoss();
+        return runCommand({
+          executable: join(stagingRoot, 'unavailable-msb'),
+          args,
+          env: {},
+          signal,
+          readNonzeroExit,
+        });
+      }
+      const { exitCode, timedOut } = await job.wait(signal);
+      return runCommand({
+        executable: process.execPath,
+        args: [
+          '-e',
+          'const value = JSON.parse(process.argv[1]); process.stdout.write(JSON.stringify(value)); process.exitCode = Number(!value.success);',
+          JSON.stringify({
+            code: exitCode,
+            success: exitCode === 0,
+            timed_out: timedOut,
+          }),
+        ],
+        env: {},
+        signal,
+        readNonzeroExit,
+      });
+    },
+  });
+  return sandbox.launch({ executable: 'fixture-retained', args: [] });
 }
 
 async function openPromptScope(
@@ -212,11 +302,22 @@ it.skipIf(!cli)(
   },
 );
 
-it.skipIf(!cli)(
-  'kills the real rc.2 PTY on login-owner withdrawal and keeps the DSH Host available',
+it
+  .skipIf(!cli)
+  .each([
+    'terminal close',
+    'login withdrawal',
+    'native unattended cleanup',
+  ] as const)(
+  'counts a real rc.2 PTY after its page closes until the native join: %s',
   { tags: [tag], timeout: 30000 },
-  async () => {
-    const f = await setup();
+  async (termination) => {
+    const f =
+      termination === 'native unattended cleanup'
+        ? await setupNativeWebFixture(cli, roots, cleanup, undefined, {
+            terminalIdleTimeoutMs: 4_000,
+          })
+        : await setup();
     const signal = AbortSignal.timeout(15000);
     const create = await f.owner.createRootFor(f.context, {}, signal);
     const agentId = create.value.sessionId;
@@ -238,7 +339,7 @@ it.skipIf(!cli)(
     );
     const held = await keeper.run(login.signal);
     const id = randomUUID();
-    await expect(
+    const createTerminal = () =>
       held.invokePage(
         {
           kind: 'page',
@@ -247,34 +348,90 @@ it.skipIf(!cli)(
           args: { agentId, request: { id, cols: 80, rows: 24 } },
         },
         signal,
-      ),
-    ).resolves.toMatchObject({ value: { id, state: 'running' } });
-    const readerId = randomUUID();
-    const reader = f.owner.acquirePrincipal(
-      { ...issue, scopeId: readerId },
-      signal,
-      f.context,
-    );
-    const page = await reader.run(signal);
-    const list = () =>
-      page.invokePage(
-        {
-          kind: 'page',
-          scopeId: readerId,
-          endpoint: 'terminal/list',
-          args: { sessionId: agentId },
-        },
-        signal,
       );
+    await expect(createTerminal()).resolves.toMatchObject({
+      value: { id, state: 'running' },
+    });
+    async function list() {
+      const readerId = randomUUID();
+      const reader = f.owner.acquirePrincipal(
+        { ...issue, scopeId: readerId },
+        signal,
+        f.context,
+      );
+      try {
+        const page = await reader.run(signal);
+        return await page.invokePage(
+          {
+            kind: 'page',
+            scopeId: readerId,
+            endpoint: 'terminal/list',
+            args: { sessionId: agentId },
+          },
+          signal,
+        );
+      } finally {
+        await reader.close();
+      }
+    }
+    const readActivity = () =>
+      f.owner.readNativeActivity(async () => {}, signal);
+    let otherLogin: ReturnType<typeof f.owner.acquirePrincipal> | undefined;
     try {
       expect((await list()).value).toMatchObject([{ id, state: 'running' }]);
-      login.abort();
-      await keeper.close();
+      // Listing joins its page scope. The login-owned shell survived it.
+      await expect(readActivity()).resolves.toEqual({
+        work: new Set(['job']),
+        complete: false,
+      });
+      if (termination === 'terminal close') {
+        await held.invokePage(
+          {
+            kind: 'page',
+            scopeId: issue.scopeId,
+            endpoint: 'terminal/close',
+            args: { agentId, id },
+          },
+          signal,
+        );
+        await expect(createTerminal()).rejects.toHaveProperty(
+          'code',
+          'terminal/unavailable',
+        );
+      } else if (termination === 'login withdrawal') {
+        const otherScopeId = randomUUID();
+        otherLogin = f.owner.acquirePrincipal(
+          { ...issue, scopeId: otherScopeId, terminalOwner: true },
+          signal,
+          f.context,
+        );
+        const other = await otherLogin.run(signal);
+        await expect(
+          other.invokePage(
+            {
+              kind: 'page',
+              scopeId: otherScopeId,
+              endpoint: 'terminal/create',
+              args: { agentId, request: { id, cols: 80, rows: 24 } },
+            },
+            signal,
+          ),
+        ).rejects.toHaveProperty('code', 'gateway/arguments-invalid');
+        login.abort();
+        await keeper.close();
+      } else {
+        // There is no explicit close RPC and the login remains open. The
+        // native controller must join and remove the actual PTY itself.
+        await expect
+          .poll(async () => (await list()).value, { timeout: 10_000 })
+          .toEqual([]);
+      }
       expect((await list()).value).toEqual([]);
+      expect((await readActivity()).work.has('job')).toBe(false);
       expect(f.owner.controlReady()).toBe(true);
     } finally {
       login.abort();
-      await Promise.all([keeper.close(), reader.close()]);
+      await Promise.all([keeper.close(), otherLogin?.close()]);
     }
   },
 );
@@ -2020,6 +2177,128 @@ it.skipIf(!cli)(
     expect(f.kills()).toBe(0);
   },
 );
+it
+  .skipIf(!cli)
+  .each([
+    'crash',
+    'close',
+    'invalid observation',
+    'carrier loss',
+    'retry recovered wait',
+  ] as const)(
+  'joins the startup waiter before switching a ready real native owner to observation: %s',
+  { tags: [tag], timeout: 30000 },
+  async (reason) => {
+    const watching = deferred<AbortSignal>();
+    const resumeExactWait = deferred<AbortSignal>();
+    const waitingAfterLoss = deferred<void>();
+    const invalidObservation = deferred<void>();
+    const waitSignals: AbortSignal[] = [];
+    const disconnect: (() => void)[] = [];
+    const dropCarrier =
+      reason === 'carrier loss' || reason === 'retry recovered wait';
+    if (dropCarrier) {
+      const create = NativeTransport.nativeWebTransport;
+      vi.spyOn(NativeTransport, 'nativeWebTransport').mockImplementation(
+        (...args) => {
+          const transport = create(...args);
+          return {
+            ...transport,
+            createWebSocket(input) {
+              const socket = transport.createWebSocket(input);
+              disconnect.push(() => socket.close());
+              return socket;
+            },
+          };
+        },
+      );
+    }
+    const f = await setup((scope) => {
+      const launch = scope.launch.bind(scope);
+      scope.launch = async (...args) => {
+        const job = await launch(...args);
+        const cliRecovery =
+          reason === 'retry recovered wait'
+            ? await attachCliWaitRecovery(scope, job, waitingAfterLoss.resolve)
+            : undefined;
+        return {
+          ...job,
+          async wait(active) {
+            const starting = waitSignals.length === 0;
+            waitSignals.push(active);
+            if (!starting && (!cliRecovery || waitSignals.length > 2))
+              resumeExactWait.resolve(active);
+            try {
+              return await (cliRecovery ?? job).wait(active);
+            } finally {
+              if (starting) expect(active.aborted).toBe(true);
+            }
+          },
+          async observeExit(active, connectionLost) {
+            expect(waitSignals).toHaveLength(1);
+            expect(waitSignals[0]?.aborted).toBe(true);
+            watching.resolve(active);
+            if (reason === 'invalid observation') {
+              await invalidObservation.promise;
+              throw new Error('invalid job state from the observer');
+            }
+            if (cliRecovery)
+              return cliRecovery.observeExit!(active, connectionLost);
+            if (!connectionLost.aborted)
+              await once(connectionLost, 'abort', { signal: active });
+            waitingAfterLoss.resolve();
+            return job.wait(active);
+          },
+        };
+      };
+    });
+    const observing = await watching.promise;
+    expect(f.owner.controlReady()).toBe(true);
+    expect(observing.aborted).toBe(false);
+    expect(f.owner.jobExited.aborted).toBe(false);
+    if (reason !== 'close') {
+      const delivered = once(f.owner.jobExited, 'abort');
+      if (dropCarrier) {
+        expect(disconnect.length).toBeGreaterThan(0);
+        disconnect.forEach((close) => close());
+        await waitingAfterLoss.promise;
+        expect(f.owner.revoked.aborted).toBe(true);
+        expect(f.owner.controlReady()).toBe(false);
+        expect(f.owner.jobExited.aborted).toBe(false);
+        expect(f.owner.retireAfterJobExit(f.owner.binding)).toBeUndefined();
+        expect(f.child.exitCode).toBeNull();
+        expect(f.kills()).toBe(0);
+        await expect(
+          f.owner.readSessionsFor(f.context, new AbortController().signal),
+        ).rejects.toBeDefined();
+      }
+      if (reason === 'retry recovered wait') {
+        expect(await resumeExactWait.promise).toBe(observing);
+        expect(waitSignals).toHaveLength(3);
+        expect(f.owner.jobExited.aborted).toBe(false);
+      }
+      if (reason === 'invalid observation') {
+        invalidObservation.resolve();
+        expect(await resumeExactWait.promise).toBe(observing);
+        expect(f.owner.revoked.aborted).toBe(true);
+        expect(f.owner.controlReady()).toBe(false);
+        expect(f.owner.jobExited.aborted).toBe(false);
+      }
+      f.child.kill('SIGKILL');
+      await delivered;
+      const retired = f.owner.retireAfterJobExit(f.owner.binding);
+      expect(retired).toBeDefined();
+      await retired;
+      expect(f.kills()).toBe(0);
+    } else {
+      await f.owner.close();
+      expect(observing.aborted).toBe(true);
+      expect(f.child.signalCode).toBe('SIGKILL');
+      expect(f.kills()).toBe(1);
+    }
+  },
+);
+
 it.skipIf(!cli)(
   '真实transport失联仍撤共享owner但不冒guest终止；新请求拒绝，显式close才join原job',
   { tags: [tag], timeout: 30000 },

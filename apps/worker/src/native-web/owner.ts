@@ -113,6 +113,10 @@ type EditorEvidence<T> = (
 export type NativeModelAttemptKind =
   'assistant' | 'compaction' | 'session-title';
 
+const nativeTerminalInventory = z.array(
+  z.object({ id: z.string().min(1).max(128) }),
+);
+
 const scheduledMessages = z
   .array(
     z
@@ -337,6 +341,7 @@ export async function openNativeWebOwner(input: {
   const stale = new AbortController(),
     carrier = new AbortController(),
     waitAbort = new AbortController(),
+    serviceReady = new AbortController(),
     jobExited = new AbortController();
   // Business cancellation fences calls; the separate carrier survives to carry
   // typed close/closed/end until normal cleanup, actual loss or exact stop.
@@ -359,6 +364,7 @@ export async function openNativeWebOwner(input: {
   const principals = createDEntryPrincipalControl(root, {
     carrier: carrier.signal,
     cleanupTimeoutMs: input.cleanupTimeoutMs,
+    terminalDispatched: () => activityRevision++,
   });
   const operations = new Set<Promise<unknown>>();
   function own<T>(operation: Promise<T>): Promise<T> {
@@ -919,7 +925,43 @@ export async function openNativeWebOwner(input: {
     if (!sameVmBinding(started.binding, binding))
       throw new PersonVmError('LEASE_LOST');
     signal.throwIfAborted();
-    nativeWait = Promise.resolve().then(() => started.wait(waitAbort.signal));
+    const observeExit = started.observeExit?.bind(started);
+    const startingWait = observeExit
+      ? AbortSignal.any([waitAbort.signal, serviceReady.signal])
+      : waitAbort.signal;
+    nativeWait = Promise.resolve()
+      .then(() => started.wait(startingWait))
+      .catch(async (error: unknown) => {
+        if (
+          !observeExit ||
+          !serviceReady.signal.aborted ||
+          waitAbort.signal.aborted
+        )
+          throw error;
+        // The CLI runner has joined the cancelled startup waiter. The ready
+        // service now needs only sparse checks and a check on carrier loss.
+        try {
+          return await observeExit(waitAbort.signal, carrier.signal);
+        } catch (observationError) {
+          if (waitAbort.signal.aborted) throw observationError;
+          // An invalid observation revokes access, but the exact original job
+          // can still exit later and release the employee slot.
+          lost(observationError);
+          // A short-lived provider failure must not give up ownership of the
+          // exit proof. Keep retrying only this job until Host cleanup joins.
+          for (let backoff = 1_000; ; backoff = Math.min(backoff * 2, 60_000)) {
+            waitAbort.signal.throwIfAborted();
+            try {
+              return await started.wait(waitAbort.signal);
+            } catch {
+              await delay(backoff, undefined, {
+                signal: waitAbort.signal,
+                ref: false,
+              });
+            }
+          }
+        }
+      });
     void nativeWait.then(
       () => {
         if (waitAbort.signal.aborted) return;
@@ -983,6 +1025,7 @@ export async function openNativeWebOwner(input: {
     stage('awaiting-group-ready');
     startupComplete = true;
     ready = true;
+    serviceReady.abort();
     own(
       (async () => {
         try {
@@ -1344,6 +1387,24 @@ export async function openNativeWebOwner(input: {
         return readCurrent(current, assertCurrent, (active) =>
           readNativeProfileActivity(
             {
+              holdsTerminal: principals.holdsTerminal,
+              reconcileTerminals: (signal) =>
+                principals.reconcileTerminals(async (sessionId, active) => {
+                  const result = await readUnaryReply(
+                    'terminal/list',
+                    { sessionId },
+                    active,
+                  );
+                  // rc.2 lists committed terminals and any failed allocation
+                  // whose process cleanup remains unconfirmed.
+                  const terminals = nativeTerminalInventory.parse(
+                    replyValue(result),
+                  );
+                  const ids = new Set(terminals.map(({ id }) => id));
+                  if (ids.size !== terminals.length)
+                    throw new PersonVmError('PROVIDER_FAILED');
+                  return ids;
+                }, signal),
               sessions: async (signal) => {
                 const method = TYPERT_REMOTE.methods['session/list'];
                 const args = method
@@ -2043,7 +2104,7 @@ export async function openNativeWebOwner(input: {
       retireAfterJobExit(current: PersonVmBinding) {
         if (!sameVmBinding(binding, current))
           throw new PersonVmError('LEASE_LOST');
-        if (nativeJobExited && !principals.hasUnconfirmedTerminalExit())
+        if (nativeJobExited && !principals.holdsTerminal())
           return retireExitedOwner();
       },
       /** Only the trusted runtime's confirmed-native-stop hook may use this. */

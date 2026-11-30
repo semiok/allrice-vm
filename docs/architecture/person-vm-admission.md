@@ -50,7 +50,7 @@ idle候选在同一PG快照采集双端accepted修订，以来源/idleSince、ac
 
 admission事务使用NEW exclusive max1连接上的guarded BEGIN/各SQL步骤/COMMIT/ROLLBACK；锁定postgres3.4.9原生允许max1显式事务（connection.js:605–606）。不使用其失联后自动rollback的隐藏begin scope。连接失联后不再排新SQL/rollback；关闭先join实际已发query及callback的settlement，再end连接。COMMIT丢ACK仍保留unknown、未交付handle的既有恢复边界。LISTEN先join真实unlisten再end，关闭失败保留首因；不能用end返回或销毁连接冒充未完成操作已join。
 
-MET-289 自动停机采用宿主采样，独立于下文的双端冻结流程，默认关闭。空闲候选要求同代次的完整周期样本、双端准入无活动、无 hold，并由监测到的忙碌、漏采、读失败或 Worker 重启重置。临近触发时停机准备被阻止。同一物理租约内准备唤醒，在派发边界验活动游标，按本次请求 ID 记录原生停机回执。`stopFrozen` 继续只允许经原生确认 stopped 或 absent 的幂等清理。
+MET-289 自动停机采用宿主采样，独立于下文的双端冻结流程。生产 Worker 默认启用，运维可在封存的宿主配置中设置 `lifecycle.idleStopEnabled: false`。空闲候选要求同代次的完整周期样本、双端准入无活动、无 hold，并由监测到的忙碌、漏采、读失败或 Worker 重启重置。临近触发时停机准备被阻止。同一物理租约内准备唤醒，在派发边界验活动游标，按本次请求 ID 记录原生停机回执。`stopFrozen` 继续只允许经原生确认 stopped 或 absent 的幂等清理。
 
 下文冻结流程依据用户 2026-11-21 的决定，按冻结边界合同 v1.0 §9 的门卫/租约实现；持续 20min 同时无原生活动、gateway 本人 inflight/queued、入口本人 active connection/typing/prewarm 后，先冻结双端，再重核，最后安全停机。20min 使用现有 `PERSON_VM_IDLE_MS`。本次经写前核对增加0250共享准入字段/permit表；不增加业务阈值、TTL、私有原生接口或事件总线。
 

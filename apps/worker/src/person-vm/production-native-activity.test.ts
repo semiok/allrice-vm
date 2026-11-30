@@ -145,6 +145,26 @@ it('gives the real admission candidate a complete 20-minute window, after the la
   expect((await h.sample(20.02, 'stop-guard')).eligible).toBe(true);
 });
 
+it('does not qualify a VM whose login-owned terminal remains active after the page closes', async () => {
+  const h = harness();
+  h.second.owner.readNativeActivity.mockResolvedValue({
+    work: new Set(['job']),
+    complete: false,
+  });
+  for (let slot = 0; slot <= 21; slot++)
+    expect(await h.sample(slot)).toMatchObject({
+      eligible: false,
+      snapshot: { status: 'busy', activity: { activeJobs: 1 } },
+    });
+  h.second.owner.readNativeActivity.mockResolvedValue({
+    work: new Set(),
+    complete: true,
+  });
+  for (let slot = 22; slot < 42; slot++)
+    expect((await h.sample(slot)).eligible).toBe(false);
+  expect((await h.sample(42)).eligible).toBe(true);
+});
+
 it.each(['sample', 'control event'] as const)(
   'restarts the clock when busy evidence comes from a %s',
   async (kind) => {
