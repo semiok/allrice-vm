@@ -518,6 +518,53 @@ try {
     execFileSync('/usr/bin/umount', [aliasDir]);
   }
 
+  const deep = Array(65).fill('nest').join('/');
+  assert.equal(
+    (
+      await run(left, 'prepare-deep-audit-tree', {
+        entry: 'shell',
+        command: 'mkdir -p ' + deep,
+      })
+    ).code,
+    0,
+  );
+  const audited = owner(a, revokeA, 'AUTHORIZED-B');
+  try {
+    await expectDenied(
+      'audit-directory-budget',
+      () =>
+        audited.start(
+          {
+            entry: 'shell',
+            command: 'true',
+          },
+          signal(),
+        ),
+      /workspace audit directory budget exhausted/,
+    );
+    assert.equal(
+      (
+        await run(left, 'clear-synthetic-deep-tree', {
+          entry: 'shell',
+          command: 'rm -r -- nest',
+        })
+      ).code,
+      0,
+    );
+    assert.equal(
+      (
+        await run(audited, 'audit-retry-after-repair', {
+          entry: 'native-file',
+          view: 'shared',
+          path: 'sibling.txt',
+        })
+      ).stdout,
+      'AUTHORIZED-B',
+    );
+  } finally {
+    await audited.close();
+  }
+
   const original = '/work/test-a-original';
   renameSync(home(a), original);
   execFileSync('/usr/bin/install', [
