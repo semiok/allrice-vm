@@ -264,6 +264,30 @@ it('restores focus only after returning to the same authorized conversation', as
   expect(restoreFocus).toHaveBeenCalledTimes(1);
 });
 
+it('restores focus while a cancelled authorization request is still settling', async () => {
+  const f = fixture();
+  const restoreFocus = vi.fn();
+  await f.carrier.open(f.moduleId, restoreFocus);
+  const checked = Promise.withResolvers<EmployeePluginGrant>();
+  f.authorize.mockReturnValueOnce(checked.promise);
+  const opening = f.carrier.open(f.moduleId);
+  f.panel().returnToChat();
+  await Promise.resolve();
+  expect(restoreFocus).toHaveBeenCalledTimes(1);
+  checked.resolve(f.grant);
+  await expect(opening).rejects.toThrow('unavailable');
+});
+
+it('does not restore focus after the returning plugin is unregistered', async () => {
+  const f = fixture();
+  const restoreFocus = vi.fn();
+  await f.carrier.open(f.moduleId, restoreFocus);
+  f.panel().returnToChat();
+  f.unregister();
+  await Promise.resolve();
+  expect(restoreFocus).not.toHaveBeenCalled();
+});
+
 it('ignores an unauthorized layout selection and leaves an unrelated panel open on disposal', async () => {
   const f = fixture();
   f.selectPanel('allrice.employee-plugin.plugin-a' as MainPanelId);

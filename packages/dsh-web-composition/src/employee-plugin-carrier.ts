@@ -82,7 +82,7 @@ export function bindEmployeePluginCarrier(
         readonly grant: EmployeePluginGrant;
         readonly panel: EmployeePluginPanel;
       };
-      let pending: Use | undefined;
+      let pending: (Use & { readonly openSignal: AbortSignal }) | undefined;
       let active: Active | undefined;
 
       const keyFor = (moduleId: string) =>
@@ -201,13 +201,13 @@ export function bindEmployeePluginCarrier(
               sameEmployeePluginScope(scope, next.scope)
             );
           };
-          const attempt = { registration, abort, current };
+          const openSignal = AbortSignal.any([
+            signal,
+            native.layout.beginNavigation(),
+          ]);
+          const attempt = { registration, abort, current, openSignal };
           pending = attempt;
           try {
-            const openSignal = AbortSignal.any([
-              signal,
-              native.layout.beginNavigation(),
-            ]);
             const grantSnapshot = await owner.readGrant(
               scope,
               moduleId,
@@ -244,12 +244,16 @@ export function bindEmployeePluginCarrier(
                   // Restore the launcher's focus after that effect has run.
                   flushSync(() => exit(use, true));
                   queueMicrotask(() => {
+                    if (
+                      ownerSignal.aborted ||
+                      selection.signal.aborted ||
+                      registrations.get(moduleId) !== registration ||
+                      (pending && !pending.openSignal.aborted) ||
+                      selected() !== null
+                    )
+                      return;
                     const next = getScope();
                     if (
-                      !ownerSignal.aborted &&
-                      !selection.signal.aborted &&
-                      !pending &&
-                      selected() === null &&
                       next?.signal === selection.signal &&
                       sameEmployeePluginScope(scope, next.scope)
                     )
