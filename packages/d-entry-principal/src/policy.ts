@@ -257,3 +257,9 @@ export function projectSessions(
   }
   return bindings;
 }
+
+export {
+  createDEntryEmployeeSessionGate,
+  requireDEntryEmployeeSessionTarget,
+  type DEntryEmployeeSessionNativePort,
+} from './employee-session-authority.js';

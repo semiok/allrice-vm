@@ -215,6 +215,7 @@ export async function startInstalledProfile(
   options: {
     fixtureGlobals?: Record<string, unknown>;
     referenceOnly?: boolean;
+    expectedDshVersion?: string;
     hostFixture?: Readonly<{ source: URL; patch: object[] }>;
   } = {},
 ) {
@@ -304,8 +305,9 @@ export async function startInstalledProfile(
         ? resolve(process.env.ALLRICE_DSH_WEB_HOST_ANCHOR)
         : require.resolve('@deepseek-ai/dsh/package.json'),
     );
+    const expectedDshVersion = options.expectedDshVersion ?? '0.2.1-rc.2';
     expect(hostRequire('@deepseek-ai/dsh/package.json').version).toBe(
-      '0.2.1-rc.2',
+      expectedDshVersion,
     );
     const history = await prepareNativeHistory(hostRequire, root);
     const fixture = join(root, 'fixture-plugin');
@@ -321,7 +323,7 @@ export async function startInstalledProfile(
           './client': './client.js',
           './package.json': './package.json',
         },
-        engines: { dsh: '0.2.1-rc.2' },
+        engines: { dsh: expectedDshVersion },
         dsh: {
           manifestVersion: 1,
           client: {
