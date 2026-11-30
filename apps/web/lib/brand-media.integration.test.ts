@@ -2297,6 +2297,39 @@ suite(
         }
       },
     );
+    it('cannot fail a reply admitted by another valid login when the original login is revoked', async () => {
+      const a = await generationActor();
+      const another = await createSession(a.context.actor.id);
+      const authorized = (await authenticateSession(another.token, {
+        organizationId: a.context.organizationId,
+        workspaceId: a.scope.workspaceId,
+      }))!;
+      const enqueue = runtimeQueue.enqueueRun;
+      let admittedRunId: string | undefined;
+      const race = vi
+        .spyOn(runtimeQueue, 'enqueueRun')
+        .mockImplementationOnce(async (context, input, options) => {
+          const admitted = await enqueue(authorized, input, options);
+          expect(admitted.created).toBe(true);
+          admittedRunId = admitted.run.id;
+          await f.db`update allrice_sessions set revoked_at=clock_timestamp() where id=${context.sessionId}`;
+          return enqueue(context, input, options);
+        });
+      try {
+        expect((await generate(a, candidateIntent(a), 403)).error?.code).toBe(
+          'AUTHORIZATION_DENIED',
+        );
+        expect(race).toHaveBeenCalledOnce();
+        expect(admittedRunId).toBeDefined();
+        expect(
+          await f.db`select m.status,m.error_code from allrice_employee_runs e
+          join allrice_messages m on m.id=e.assistant_message_id
+          where e.run_id=${admittedRunId!} and m.owner_id=${a.context.actor.id}`,
+        ).toEqual([{ status: 'pending', error_code: null }]);
+      } finally {
+        race.mockRestore();
+      }
+    });
     it('does not return a replayed legacy receipt after the account becomes a platform administrator', async () => {
       const a = await generationActor();
       const intent = candidateIntent(a);

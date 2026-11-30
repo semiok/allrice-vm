@@ -2394,15 +2394,27 @@ export async function sendChatMessage(
       created: queued.created,
     };
   } catch (error) {
-    await sql`
+    const failUnqueuedReply = (
+      db: ReturnType<typeof getDatabase> | TransactionSql,
+    ) => db`
       update allrice_messages
-      set content = ${sql.json({
+      set content = ${db.json({
         text: 'Rice 暂时无法开始这次执行，请稍后重试。',
         citations: [],
       })}, status = 'failed', error_code = 'EMPLOYEE_ENQUEUE_FAILED',
         completed_at = now()
       where id = ${result.assistantMessage.id} and status = 'pending'
+        and not exists (select 1 from allrice_employee_runs e
+          where e.assistant_message_id=allrice_messages.id)
     `;
+    if (options.requireLegacyBrowserWriter) {
+      await sql.begin(async (tx) => {
+        // A parallel authorized retry can admit this reply even when this
+        // attempt is denied. Match the queue's lock before settling it.
+        await tx`select id from allrice_users where id=${context.actor.id} for no key update`;
+        await failUnqueuedReply(tx);
+      });
+    } else await failUnqueuedReply(sql);
     throw error;
   }
 }
