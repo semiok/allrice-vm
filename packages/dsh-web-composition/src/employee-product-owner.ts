@@ -17,6 +17,7 @@ import { unreadKeys } from '../../../apps/web/app/chatflow/workbench-modules';
 import { createEmployeePanelsHttpClient } from '../../../apps/web/lib/chatflow/employee-panel-data-http';
 import {
   beginEmployeePageWrite,
+  bindPageSessionIdle,
   queuePageNavigation,
   recordEmployeePageWrite,
 } from '../../../apps/web/lib/d-entry/page-write-safety';
@@ -460,6 +461,15 @@ export function installEmployeeProductOwner(ctx: Context) {
   ctx.inject(['uiWorkspace', 'sessions', 'workspaces', 'layout'], (native) => {
     native.effect(() => {
       const list = native.sessions.list;
+      const unbindIdle = bindPageSessionIdle(document, () => {
+        if (signal.aborted || switchingScope || !activeNativeSession)
+          return false;
+        const catalog = list.getSnapshot();
+        return (
+          catalog.ids.includes(activeNativeSession) &&
+          catalog.ids.every((id) => catalog.byId[id]?.running === false)
+        );
+      });
       const seenTitles = new Map<string, string>();
       const observe = trackEmployeeMemoryTurn(() => void memory?.refresh());
       function observeTurn() {
@@ -661,6 +671,7 @@ export function installEmployeeProductOwner(ctx: Context) {
       open();
       return () => {
         disposed = true;
+        unbindIdle();
         if (cancelCreationSelection === cancelCreation) {
           cancelCreation();
           cancelCreationSelection = undefined;

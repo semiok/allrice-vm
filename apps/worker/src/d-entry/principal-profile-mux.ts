@@ -25,6 +25,7 @@ import {
   DEntryPageSwitchSchema,
   DEntryPageSkillRefreshSchema,
   sameDEntryIdentity,
+  UuidSchema,
   type DEntrySelectionInput,
   type DEntryPageReconnect,
 } from '@allrice/contracts';
@@ -56,6 +57,7 @@ const pageOpenPayload = z.strictObject({
   args: z.strictObject({
     reuseEmployee: z.literal(true).optional(),
     reconnect: DEntryPageReconnectSchema.optional(),
+    backgroundSource: UuidSchema.optional(),
   }),
 });
 const denied = () => new DataAccessError('authorization_denied');
@@ -186,6 +188,7 @@ async function runOwner(
   let publishedScopeId: string | undefined;
   let firstScopeId: string | undefined;
   let reconnect: DEntryPageReconnect | undefined;
+  let backgroundSource: string | undefined;
   let reconnectKey: string | undefined;
   let current: OwnedPage | undefined;
   let staged: OwnedPage | undefined;
@@ -196,6 +199,7 @@ async function runOwner(
   let followHandoff:
     { previousScopeId: string; targetRoot: string } | undefined;
   let terminal: Promise<void> | undefined;
+  let backgroundFailure: Promise<void> | undefined;
   let requestedClose = false;
   const withdrawal = new AbortController();
   let revokedScopeId: string | undefined;
@@ -226,6 +230,27 @@ async function runOwner(
   };
   const fail = (error: unknown) => {
     if (revokedScopeId) return;
+    const id = streamId;
+    if (backgroundSource && !publishedScopeId && !requestedClose && id) {
+      requestedClose = true;
+      stopPages(error);
+      backgroundFailure = joinPages(true)
+        .then(() =>
+          send({
+            type: 'error',
+            streamId: id,
+            error: {
+              code: 'gateway/cancelled',
+              message: 'Background page not opened',
+              details: {},
+            },
+          }),
+        )
+        .catch(notify)
+        .finally(() => peer.close())
+        .catch(() => peer.terminate());
+      return;
+    }
     void notify(error)
       ?.finally(() => peer.close())
       .catch(() => peer.terminate());
@@ -322,6 +347,7 @@ async function runOwner(
         () => {
           generation.retired = true;
         },
+        previous ? undefined : backgroundSource,
       ),
     };
     return generation;
@@ -564,6 +590,11 @@ async function runOwner(
         const { args } = pageOpenPayload.parse(frame.payload);
         const id = (streamId = frame.streamId);
         reconnect = args.reconnect;
+        if (args.backgroundSource) {
+          if (!input.selection.threadId || reconnect || !args.reuseEmployee)
+            throw denied();
+          backgroundSource = args.backgroundSource;
+        }
         if (reconnect) {
           if (
             !input.selection.threadId ||
@@ -571,28 +602,33 @@ async function runOwner(
           )
             throw denied();
         }
-        const sharedPage = args.reuseEmployee
-          ? new Promise<DEntryPageHandle>((resolve, reject) => {
-              transport = begin(
-                {
-                  workspaceId: input.selection.workspaceId,
-                  employeeInstanceId: input.selection.employeeInstanceId,
-                },
-                async (_generation, page) => {
-                  resolve(page);
-                },
-                undefined,
-                false,
-              );
-              void transport.operation.then(() => reject(denied()), reject);
-            })
-          : undefined;
+        const openSharedPage = () =>
+          new Promise<DEntryPageHandle>((resolve, reject) => {
+            transport = begin(
+              {
+                workspaceId: input.selection.workspaceId,
+                employeeInstanceId: input.selection.employeeInstanceId,
+              },
+              async (_generation, page) => {
+                resolve(page);
+              },
+              undefined,
+              false,
+            );
+            void transport.operation.then(() => reject(denied()), reject);
+          });
+        const sharedPage =
+          args.reuseEmployee && !backgroundSource
+            ? openSharedPage()
+            : undefined;
         void sharedPage?.catch((error: unknown) => {
           if (!requestedClose) fail(error);
         });
         current = begin(input.selection, async (generation, page) => {
-          if (sharedPage) {
-            const employee = await sharedPage;
+          const employeePage =
+            sharedPage ?? (backgroundSource && openSharedPage());
+          if (employeePage) {
+            const employee = await employeePage;
             if (
               !sameDEntryIdentity(employee.identity, {
                 ...page.identity,
@@ -670,14 +706,12 @@ async function runOwner(
               details: {},
             },
           });
-      } else if (
-        frame.type === 'item' &&
-        frame.value === 'close' &&
-        !requestedClose
-      ) {
-        requestedClose = true;
-        const reason = new DOMException('Page closed', 'AbortError');
-        stopPages(reason);
+      } else if (frame.type === 'item' && frame.value === 'close') {
+        if (!requestedClose) {
+          requestedClose = true;
+          const reason = new DOMException('Page closed', 'AbortError');
+          stopPages(reason);
+        }
       } else if (frame.type === 'item' && !requestedClose) {
         if (frame.value === 'ping') {
           if (!current?.page) throw denied();
@@ -725,8 +759,12 @@ async function runOwner(
         );
       } else if (frame.type === 'end') {
         if (!requestedClose) break;
+        if (backgroundFailure) {
+          await backgroundFailure;
+          break;
+        }
         try {
-          await joinPages();
+          await joinPages(!!backgroundSource);
           connected.throwIfAborted();
           const scopeId = publishedScopeId;
           if (!scopeId) {

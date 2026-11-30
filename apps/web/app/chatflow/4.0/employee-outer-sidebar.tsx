@@ -8,6 +8,7 @@ import {
   useState,
   useSyncExternalStore,
   type ReactNode,
+  type ComponentProps,
 } from 'react';
 import {
   Button,
@@ -20,7 +21,7 @@ import { ChatSidebarFrame } from '../chat-sidebar-frame';
 import { EmployeeCreateDialog } from '../employee-create-dialog';
 import { employeeChoice, sessionEmployeeKey } from '../employee-instances';
 import { EmployeeSidebarView } from '../employee-sidebar-view';
-import type { Workspace } from '../chatflow-types';
+import type { Session, Workspace } from '../chatflow-types';
 import {
   useEmployeeSidebarManagement,
   type EmployeeSidebarManagement,
@@ -40,6 +41,8 @@ export type DirectoryPrincipal = {
   viewerId: string;
   loginSessionId: string;
 };
+
+export type EmployeePrewarmTarget = DEntrySelectionInput & { threadId: string };
 
 const mobileQuery = '(max-width: 760px)';
 function subscribeCompact(update: () => void) {
@@ -67,6 +70,8 @@ export function EmployeeOuterSidebar({
   refresh,
   onLoginChanged,
   onEmployeeArchived,
+  onPrewarmTargets,
+  onEmployeeInterest,
   archiveActiveSession,
   children,
 }: {
@@ -90,6 +95,13 @@ export function EmployeeOuterSidebar({
   refresh(): void;
   onLoginChanged(): void;
   onEmployeeArchived(employeeId: string): void;
+  onPrewarmTargets(value: {
+    targets: readonly EmployeePrewarmTarget[];
+    employeeCount: number;
+  }): void;
+  onEmployeeInterest: NonNullable<
+    ComponentProps<typeof EmployeeSidebarView>['onEmployeeInterest']
+  >;
   archiveActiveSession: EmployeeSidebarManagement['archiveActiveSession'];
   children: ReactNode;
 }) {
@@ -210,6 +222,32 @@ export function EmployeeOuterSidebar({
         : null,
     [principal, catalog],
   );
+  useEffect(() => {
+    const newest = new Map<string, Session>();
+    for (const session of workspace?.sessions ?? []) {
+      const employee = sessionEmployeeKey(session);
+      const previous = newest.get(employee);
+      if (
+        !previous ||
+        Date.parse(previous.updatedAt) < Date.parse(session.updatedAt)
+      )
+        newest.set(employee, session);
+    }
+    const targets = workspace
+      ? Array.from(newest.values())
+          .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
+          .map((session) => ({
+            workspaceId: workspace.workspaceId,
+            employeeInstanceId: sessionEmployeeKey(session),
+            threadId: session.id,
+          }))
+      : [];
+    onPrewarmTargets({
+      targets,
+      employeeCount: workspace?.employees.length ?? 0,
+    });
+  }, [onPrewarmTargets, workspace]);
+
   const management = useEmployeeSidebarManagement(
     workspace,
     principal && headers
@@ -374,6 +412,7 @@ export function EmployeeOuterSidebar({
                 archive={management.archive}
                 collapsed={railCollapsed}
                 onDetails={management.openDetails}
+                onEmployeeInterest={onEmployeeInterest}
                 onSelectSession={(threadId) => {
                   const session = workspace.sessions.find(
                     ({ id }) => id === threadId,

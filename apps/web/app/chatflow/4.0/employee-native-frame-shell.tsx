@@ -41,6 +41,7 @@ import {
 import {
   EmployeeOuterSidebar,
   type DirectoryPrincipal,
+  type EmployeePrewarmTarget,
 } from './employee-outer-sidebar';
 import styles from './employee-native-page.module.css';
 
@@ -48,6 +49,8 @@ type Controller = {
   retire(): Promise<boolean>;
   refreshDirectory(): void;
   element(): HTMLIFrameElement | null;
+  prewarmSource(): string | undefined;
+  sealParkedIfIdle(): boolean;
   command(command: WorkbenchCommand): boolean;
   archive(id: string, stop: boolean): Promise<Response>;
   archiveEmployee(): void;
@@ -113,6 +116,17 @@ type RetainedSelection = {
 };
 
 const entryPath = '/chatflow/4.0';
+const prewarmIdleDelay = 800;
+const prewarmSpacing = 400;
+const prewarmDwell = 275;
+const prewarmTimeout = 25_000;
+
+function subscribeVisibility(update: () => void) {
+  document.addEventListener('visibilitychange', update);
+  return () => document.removeEventListener('visibilitychange', update);
+}
+const documentVisible = () => document.visibilityState === 'visible';
+const serverVisible = () => false;
 
 export function readFrameIntent(query: string): Intent | undefined {
   try {
@@ -181,6 +195,20 @@ export function EmployeeNativeFrameShell({
   const directoryAnchor = useRef(initial.selection.employeeInstanceId);
   const [outerRevision, setOuterRevision] = useState(0);
   const [principal, setPrincipal] = useState<DirectoryPrincipal>();
+  const [prewarmCatalog, setPrewarmTargets] = useState<{
+    targets: readonly EmployeePrewarmTarget[];
+    employeeCount: number;
+  }>();
+  const pageVisible = useSyncExternalStore(
+    subscribeVisibility,
+    documentVisible,
+    serverVisible,
+  );
+  const [hoveredEmployee, setHoveredEmployee] = useState<string>();
+  const [focusedEmployee, setFocusedEmployee] = useState<string>();
+  const prewarmed = useRef(new Set<string>());
+  const lastForegroundAction = useRef(0);
+  const pageLeaving = useRef(false);
   const principalRef = useRef<DirectoryPrincipal | undefined>(undefined);
   const [displayed, setDisplayed] = useState(initial.selection);
   const [drawer, setDrawer] = useState(false);
@@ -213,6 +241,22 @@ export function EmployeeNativeFrameShell({
       return next;
     },
     [],
+  );
+
+  const pausePrewarm = useCallback(
+    (selection?: DEntrySelectionInput) => {
+      lastForegroundAction.current = performance.now();
+      const slot = current.current.frames.find(
+        (frame) => frame.backgroundSource && frame.phase === 'opening',
+      );
+      if (
+        slot &&
+        (slot.selection.workspaceId !== selection?.workspaceId ||
+          slot.selection.employeeInstanceId !== selection?.employeeInstanceId)
+      )
+        update({ type: 'invalidate', id: slot.id });
+    },
+    [update],
   );
 
   function reportURL(query: string, push: boolean) {
@@ -399,6 +443,41 @@ export function EmployeeNativeFrameShell({
     [cancelRetainedSelection, confirmLogin, failRetainedSelection, update],
   );
 
+  const beginRetainedSelection = useCallback(
+    (attempt: RetainedSelection) => {
+      const record = directory.current.get(attempt.id);
+      if (!record) return failRetainedSelection(attempt);
+      void confirmLogin()
+        .then((confirmed) => {
+          if (retainedSelection.current !== attempt) return;
+          if (
+            !confirmed ||
+            directory.current.get(attempt.id) !== record ||
+            !current.current.frames.some(
+              ({ id, phase }) => id === attempt.id && phase === 'ready',
+            )
+          )
+            return failRetainedSelection(attempt);
+          attempt.started = true;
+          const started = attempt.creationRequestId
+            ? record.controller.command({
+                action: 'new-session',
+                requestId: attempt.creationRequestId,
+              })
+            : record.controller.selectRetained(attempt.intent.selection);
+          if (!started) return failRetainedSelection(attempt);
+          attempt.timer = window.setTimeout(() => {
+            if (retainedSelection.current !== attempt || attempt.confirmedQuery)
+              return;
+            if (attempt.creationRequestId) setSelectionFailure('open');
+            else failRetainedSelection(attempt);
+          }, 15_000);
+        })
+        .catch(() => failRetainedSelection(attempt));
+    },
+    [confirmLogin, failRetainedSelection],
+  );
+
   useEffect(() => {
     const attempt = retainedSelection.current;
     if (!drawer && !blockedByDialog && attempt?.confirmedQuery)
@@ -427,6 +506,7 @@ export function EmployeeNativeFrameShell({
         return;
       cancelRetainedSelection();
       setSelectionFailure(undefined);
+      pausePrewarm(intent.selection);
       const revision = ++selectionRevision.current;
       const active = current.current.visible;
       if (outerSidebar && active !== undefined)
@@ -444,13 +524,13 @@ export function EmployeeNativeFrameShell({
           pool.frames.find(
             (frame) =>
               frame.id !== pool.visible &&
-              frame.phase === 'ready' &&
+              (frame.phase === 'ready' ||
+                (frame.phase === 'opening' && frame.backgroundSource)) &&
               frame.selection.workspaceId === selection.workspaceId &&
               frame.selection.employeeInstanceId ===
                 selection.employeeInstanceId,
           );
-        const record = retained && directory.current.get(retained.id);
-        if (retained && record) {
+        if (retained) {
           // Keep the current conversation on screen until the retained pane
           // confirms its target thread or its correlated native creation.
           const attempt: RetainedSelection = {
@@ -471,37 +551,7 @@ export function EmployeeNativeFrameShell({
               update({ type: 'select', request: visible });
             }
           }
-          void confirmLogin()
-            .then((confirmed) => {
-              if (retainedSelection.current !== attempt) return;
-              if (!confirmed) return failRetainedSelection(attempt);
-              if (
-                !current.current.frames.some(
-                  ({ id, phase }) => id === retained.id && phase === 'ready',
-                ) ||
-                directory.current.get(retained.id) !== record
-              )
-                return failRetainedSelection(attempt);
-              attempt.started = true;
-              const started = attempt.creationRequestId
-                ? record.controller.command({
-                    action: 'new-session',
-                    requestId: attempt.creationRequestId,
-                  })
-                : record.controller.selectRetained(selection);
-              if (!started) failRetainedSelection(attempt);
-              else
-                attempt.timer = window.setTimeout(() => {
-                  if (
-                    retainedSelection.current !== attempt ||
-                    attempt.confirmedQuery
-                  )
-                    return;
-                  if (attempt.creationRequestId) setSelectionFailure('open');
-                  else failRetainedSelection(attempt);
-                }, 15_000);
-            })
-            .catch(() => failRetainedSelection(attempt));
+          if (retained.phase === 'ready') beginRetainedSelection(attempt);
           return;
         }
         lastIntent.current = intent;
@@ -565,10 +615,10 @@ export function EmployeeNativeFrameShell({
       );
     },
     [
+      beginRetainedSelection,
       cancelRetainedSelection,
-      confirmLogin,
-      failRetainedSelection,
       outerSidebar,
+      pausePrewarm,
       publish,
       refreshDirectory,
       resetLogin,
@@ -700,8 +750,14 @@ export function EmployeeNativeFrameShell({
         loginSessionId.current ??= sessionId;
         record.sessionId = sessionId;
         record.query = query;
-        const previous = current.current.visible;
+        const before = current.current;
+        const previous = before.visible;
         const next = update({ type: 'ready', id });
+        const attempt = retainedSelection.current;
+        if (next !== before && attempt?.id === id && !attempt.started)
+          beginRetainedSelection(attempt);
+        if (next.visible === id)
+          lastForegroundAction.current = performance.now();
         if (record.directoryRevision !== directoryRevision.current)
           refreshDirectory(id);
         if (next.visible === id && !next.wanted) {
@@ -879,6 +935,7 @@ export function EmployeeNativeFrameShell({
       },
       expectedLogin: () => loginSessionId.current,
       foregroundSelectionChanged() {
+        pausePrewarm();
         cancelRetainedSelection(true);
         ++selectionRevision.current;
       },
@@ -900,6 +957,10 @@ export function EmployeeNativeFrameShell({
         )
           return;
         if (currentFrame.phase === 'opening') {
+          if (currentFrame.backgroundSource) {
+            update({ type: 'invalidate', id });
+            return;
+          }
           // The leaf owns its failed-open status and close proof. Keep the
           // requested target mounted so its original retry can finish safely.
           void confirmLogin().catch(() => {});
@@ -961,6 +1022,7 @@ export function EmployeeNativeFrameShell({
       bindMemoryWrites,
     }),
     [
+      beginRetainedSelection,
       bindMemoryWrites,
       cancelRetainedSelection,
       confirmLogin,
@@ -968,6 +1030,7 @@ export function EmployeeNativeFrameShell({
       invalidateDirectories,
       leaveWorkspace,
       outerSidebar,
+      pausePrewarm,
       promoteRetainedSelection,
       refreshDirectory,
       request,
@@ -977,7 +1040,142 @@ export function EmployeeNativeFrameShell({
     ],
   );
 
-  const opening = pool.frames.find((frame) => frame.phase === 'opening');
+  useEffect(() => {
+    const leaving = () => {
+      pageLeaving.current = true;
+    };
+    window.addEventListener('pagehide', leaving);
+    return () => window.removeEventListener('pagehide', leaving);
+  }, []);
+
+  const backgroundOpening = pool.frames.find(
+    (frame) => frame.backgroundSource && frame.phase === 'opening',
+  )?.id;
+  useEffect(() => {
+    if (backgroundOpening === undefined) return;
+    const timeout = window.setTimeout(
+      () => update({ type: 'invalidate', id: backgroundOpening }),
+      prewarmTimeout,
+    );
+    return () => window.clearTimeout(timeout);
+  }, [backgroundOpening, update]);
+
+  useEffect(() => {
+    if (
+      !outerSidebar ||
+      !pageVisible ||
+      !principal ||
+      !prewarmCatalog ||
+      drawer ||
+      blockedByDialog ||
+      pool.visible === undefined ||
+      pool.wanted ||
+      pool.frames.some(({ phase }) => phase !== 'ready')
+    )
+      return;
+    const occupied = new Set(
+      pool.frames.map(({ selection }) => selection.employeeInstanceId),
+    );
+    const catalog = prewarmCatalog.targets.filter(
+      ({ workspaceId, employeeInstanceId }) =>
+        workspaceId === principal.workspaceId &&
+        !occupied.has(employeeInstanceId),
+    );
+    const interest = hoveredEmployee ?? focusedEmployee;
+    const hovered =
+      prewarmCatalog.employeeCount > employeeFrameLimit && interest
+        ? catalog.find(
+            ({ employeeInstanceId }) => employeeInstanceId === interest,
+          )
+        : undefined;
+    const target =
+      hovered ||
+      (pool.frames.length < employeeFrameLimit
+        ? catalog.find(
+            ({ employeeInstanceId }) =>
+              !prewarmed.current.has(employeeInstanceId),
+          )
+        : undefined);
+    if (!target) return;
+    let timer: number;
+    const start = () => {
+      const active = current.current;
+      if (
+        active !== pool ||
+        pageLeaving.current ||
+        !documentVisible() ||
+        principalRef.current !== principal ||
+        replacingLogin.current ||
+        leavingWorkspace.current ||
+        interactionBlocked.current ||
+        retainedSelection.current ||
+        pendingSelectionProof.current !== undefined
+      )
+        return;
+      const quietFor = performance.now() - lastForegroundAction.current;
+      const quietDelay = hovered ? prewarmDwell : prewarmIdleDelay;
+      if (quietFor < quietDelay) {
+        timer = window.setTimeout(start, quietDelay - quietFor);
+        return;
+      }
+      const source =
+        active.visible === undefined
+          ? undefined
+          : directory.current.get(active.visible)?.controller.prewarmSource();
+      if (!source) {
+        timer = window.setTimeout(start, prewarmSpacing);
+        return;
+      }
+      if (active.frames.length === employeeFrameLimit) {
+        // Close the exact idle page and wait for its confirmed join before
+        // spending the slot. A missing native activity proof is busy.
+        const victim = [...active.frames]
+          .sort((a, b) => a.lastUsed - b.lastUsed)
+          .find(
+            ({ id }) =>
+              id !== active.visible &&
+              directory.current.get(id)?.controller.sealParkedIfIdle(),
+          );
+        if (victim) {
+          prewarmed.current.add(victim.selection.employeeInstanceId);
+          update({ type: 'invalidate', id: victim.id });
+        }
+        return;
+      }
+      const selection: EmployeePrewarmTarget = target;
+      const query = new URLSearchParams({
+        workspaceId: selection.workspaceId,
+        employeeInstanceId: selection.employeeInstanceId,
+        threadId: selection.threadId,
+      }).toString();
+      prewarmed.current.add(selection.employeeInstanceId);
+      update({ type: 'prewarm', request: { selection, query }, source });
+    };
+    timer = window.setTimeout(
+      start,
+      hovered
+        ? prewarmDwell
+        : prewarmed.current.size
+          ? prewarmSpacing
+          : prewarmIdleDelay,
+    );
+    return () => window.clearTimeout(timer);
+  }, [
+    blockedByDialog,
+    drawer,
+    focusedEmployee,
+    hoveredEmployee,
+    outerSidebar,
+    pageVisible,
+    pool,
+    prewarmCatalog,
+    principal,
+    update,
+  ]);
+
+  const opening = pool.frames.find(
+    (frame) => frame.phase === 'opening' && !frame.backgroundSource,
+  );
   const foreground = pool.visible ?? opening?.id;
   const wanted = pool.wanted;
   // Keep the same wait surface if the old employee closes during startup.
@@ -1149,6 +1347,7 @@ export function EmployeeNativeFrameShell({
     const visible = current.current.visible;
     if (current.current.wanted || visible === undefined) return false;
     cancelRetainedSelection(true);
+    if (action === 'new-session') pausePrewarm();
     if (action === 'new-session') ++selectionRevision.current;
     const sent =
       directory.current.get(visible)?.controller.command({ action }) === true;
@@ -1178,6 +1377,11 @@ export function EmployeeNativeFrameShell({
       settingsOpen={settingsOpen}
       automationsOpen={automationsOpen}
       command={command}
+      onPrewarmTargets={setPrewarmTargets}
+      onEmployeeInterest={(employeeId, kind) => {
+        if (kind === 'pointer') setHoveredEmployee(employeeId);
+        else setFocusedEmployee(employeeId);
+      }}
       navigate={driver.navigate}
       refresh={invalidateDirectories}
       onLoginChanged={onLoginChanged}

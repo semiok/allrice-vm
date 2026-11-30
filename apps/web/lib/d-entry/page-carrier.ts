@@ -69,6 +69,7 @@ export function openNativePageCarrier(
   options: {
     warm?: boolean;
     reconnect?: DEntryPageReconnect;
+    backgroundSource?: string;
     onDisconnected?: () => boolean;
     onSkillsRefreshed?: (scopeId: string, muxGeneration: number) => void;
     onDirectoryChanged?: (scopeId: string) => void;
@@ -219,6 +220,9 @@ export function openNativePageCarrier(
             args: {
               reuseEmployee: true,
               ...(options.reconnect && { reconnect: options.reconnect }),
+              ...(options.backgroundSource && {
+                backgroundSource: options.backgroundSource,
+              }),
             },
           },
         });
@@ -245,6 +249,17 @@ export function openNativePageCarrier(
         return;
       }
       if (setupCancelled) throw Error('Unexpected native page terminal');
+      if (
+        frame.type === 'error' &&
+        options.backgroundSource &&
+        !scopeId &&
+        frame.error.code === 'gateway/cancelled' &&
+        frame.error.message === 'Background page not opened'
+      ) {
+        requested = setupCancelled = true;
+        ready.reject(new EmployeeEntryError(503));
+        return;
+      }
       if (
         frame.type === 'error' &&
         requested &&
