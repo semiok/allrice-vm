@@ -2,6 +2,7 @@ import { Buffer } from 'node:buffer';
 import { constants } from 'node:fs';
 import { lstat, open, readlink, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
+import process from 'node:process';
 
 const maximumBytes = 16 * 1024 * 1024;
 const employeeIdPattern = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/u;
