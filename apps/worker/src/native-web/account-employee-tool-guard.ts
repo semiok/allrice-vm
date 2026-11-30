@@ -115,7 +115,7 @@ const maximumForegroundMs = 60_000;
 
 /** Live rc.2 ShellExecutor. Every spec is minted for one native ToolRuntime
  * dispatch. Only the A2 broker can start a command. */
-function accountShell(
+export function createAccountShellExecutor(
   ShellExecutorBase: ShellExecutorClass,
   current: AsyncLocalStorage<ShellAuthority>,
   linux: Pick<AccountGuest, 'run'>,
@@ -448,7 +448,9 @@ export async function installAccountEmployeeTools(
     current,
     lifetime: input.lifetime,
   });
-  await ctx.plugin(accountShell(input.modules.shell, current, input.linux));
+  await ctx.plugin(
+    createAccountShellExecutor(input.modules.shell, current, input.linux),
+  );
   async function mount(
     scope: Context,
     pkg: NativeToolPackage,

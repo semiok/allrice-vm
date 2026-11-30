@@ -263,6 +263,7 @@ export async function setupNativeWebFixture(
     ),
   );
   const bootGate = join(root, 'native-startup-gate.mjs');
+  const managedShell = join(root, 'native-account-shell.mjs');
   const eventPrefix = join(root, 'native-startup');
   const readerTrace = join(root, 'trace-native-reader.mjs');
   async function stage(ownerLaunch: NativeWebLaunch) {
@@ -274,8 +275,16 @@ export async function setupNativeWebFixture(
         file.path === join(dshHome, 'native-web/owner.patch.json')
       ) {
         const patch = JSON.parse(contents);
-        if (isolated.accountRestrictions)
-          patch.push(...accountNativeProfileRestrictions);
+        if (isolated.accountRestrictions) {
+          patch.push(...accountNativeProfileRestrictions, {
+            insert: [
+              {
+                id: 'fixture-a2-shell',
+                name: pathToFileURL(managedShell).href,
+              },
+            ],
+          });
+        }
         if (isolated.terminalIdleTimeoutMs !== undefined) {
           // The native activity hook supports zsh and Bash 4.4+, not
           // arbitrary login shells or macOS's bundled Bash.
@@ -312,6 +321,19 @@ export async function setupNativeWebFixture(
     }
   }
   await stage(launch);
+  if (isolated?.accountRestrictions)
+    await writeFile(
+      managedShell,
+      `import { AsyncLocalStorage } from 'node:async_hooks';
+       import {createAccountShellExecutor,loadAccountEmployeeToolModules} from ${JSON.stringify(new URL('../../dist/native-web/account-employee-tool-guard.js', import.meta.url).href)};
+       export async function apply(ctx) {
+         const { shell } = await loadAccountEmployeeToolModules(${JSON.stringify(cliPath)});
+         await ctx.plugin(createAccountShellExecutor(shell, new AsyncLocalStorage(), {
+           async run() { throw Error('No Linux execution in the account startup fixture'); },
+         }));
+       }`,
+      { mode: 0o600 },
+    );
   if (isolated?.nativeToolEvidenceProbe)
     await writeFile(toolEvidenceProbe, isolated.nativeToolEvidenceProbe, {
       mode: 0o600,
