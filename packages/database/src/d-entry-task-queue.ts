@@ -37,11 +37,13 @@ type Row = {
   input: DEntryTaskEnqueue['input'];
   state: DEntryTaskQueueState;
   claim_id: string | null;
-  claim_epoch: string | null;
+  claim_generation: string | null;
   native_attempt_id: string | null;
   native_operation: 'dispatch' | 'resume' | null;
   native_instance_id: string | null;
   native_epoch: string | null;
+  native_generation: string | null;
+  checkpoint: DEntryTaskCheckpoint | null;
   native_receipt_id: string | null;
   enqueued_at: Date;
 };
@@ -61,8 +63,25 @@ export type DEntryQueuedNativeAttempt = Readonly<{
   operation: 'dispatch' | 'resume';
   instanceId: string;
   leaseEpoch: number;
+  generation: string;
   receiptId: string | null;
 }>;
+export type DEntryTaskCheckpoint = Readonly<{
+  checkpointId: string;
+  source: DEntryQueuedNativeAttempt;
+  evidenceId: string;
+}>;
+export type DEntryTaskHost = PersonVmBinding & Readonly<{ generation: string }>;
+
+/** Structural contract with A3, which lands separately. The transaction must
+ * hold both the VM lease and exact live Host generation through the commit. */
+export interface DEntryTaskHostAuthority {
+  withWriter<T>(
+    host: DEntryTaskHost,
+    operation: (writer: { tx: TransactionSql; touch(): void }) => Promise<T>,
+  ): Promise<T>;
+}
+
 export type DEntryTaskClaim = Ticket &
   DEntryEmployeeSessionAddress &
   Readonly<{
@@ -75,6 +94,7 @@ export type DEntryTaskClaim = Ticket &
     input: DEntryTaskEnqueue['input'];
     state: Active;
     attempt: DEntryQueuedNativeAttempt | null;
+    checkpoint: DEntryTaskCheckpoint | null;
   }>;
 
 function deny(): never {
@@ -105,9 +125,11 @@ function claim(row: Row): DEntryTaskClaim {
           operation: row.native_operation!,
           instanceId: row.native_instance_id!,
           leaseEpoch: Number(row.native_epoch),
+          generation: row.native_generation!,
           receiptId: row.native_receipt_id,
         }
       : null,
+    checkpoint: row.checkpoint,
   };
 }
 
@@ -117,12 +139,16 @@ async function lockQuota(tx: TransactionSql, personId: string) {
   return row?.active_limit ?? null;
 }
 
-async function currentHost(tx: TransactionSql, host: PersonVmBinding) {
+async function currentStopLease(
+  tx: TransactionSql,
+  host: DEntryTaskHost,
+  ownerToken: string,
+) {
   const [row] = await tx`select vm_id from person_virtual_machines
     where person_id=${host.personId} and organization_id=${host.organizationId}
       and vm_id=${host.vmId} and instance_id=${host.instanceId}
       and lease_epoch=${host.leaseEpoch} and phase='running'
-      and disk_retained and lease_owner is null for share`;
+      and disk_retained and lease_owner=${ownerToken} and lease_expires_at>clock_timestamp() for share`;
   return Boolean(row);
 }
 
@@ -154,7 +180,10 @@ export type AuthorizeQueuedSchedule = (
   requestId: string,
 ) => Promise<void>;
 
-export function createDEntryTaskQueue(db = getDatabase()) {
+export function createDEntryTaskQueue(
+  db = getDatabase(),
+  authority?: DEntryTaskHostAuthority,
+) {
   async function transaction<T>(fn: (tx: TransactionSql) => Promise<T>) {
     const { value } = await db.begin(async (tx) => ({
       value: await fn(tx),
@@ -163,17 +192,26 @@ export function createDEntryTaskQueue(db = getDatabase()) {
   }
 
   async function hostTransaction<T>(
-    host: PersonVmBinding,
+    host: DEntryTaskHost,
     fn: (tx: TransactionSql, limit: number) => Promise<T>,
   ) {
-    return transaction(async (tx) => {
-      if (!(await currentHost(tx, host))) return null;
-      // Every persisted task already has a quota row. Do not create one while
-      // holding the VM lock: inserting it can acquire a user FK lock in the
-      // opposite order to identity/VM lifecycle writers.
-      const limit = await lockQuota(tx, host.personId);
-      return limit === null ? null : fn(tx, limit);
-    });
+    if (!authority) throw Error('D_ENTRY_TASK_HOST_FENCE_REQUIRED');
+    try {
+      return await authority.withWriter(host, async (writer) => {
+        const limit = await lockQuota(writer.tx, host.personId);
+        if (limit === null) return null;
+        const result = await fn(writer.tx, limit);
+        if (result) writer.touch();
+        return result;
+      });
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        error.message === 'D_ENTRY_ACCOUNT_HOST_FENCE'
+      )
+        return null;
+      throw error;
+    }
   }
 
   async function enqueue(
@@ -189,14 +227,21 @@ export function createDEntryTaskQueue(db = getDatabase()) {
   ) {
     signal.throwIfAborted();
     const input = DEntryTaskEnqueueSchema.parse(submitted);
-    if (Buffer.byteLength(JSON.stringify(input.input)) > 1024 * 1024)
-      throw Error('D_ENTRY_TASK_INPUT_TOO_LARGE');
     return transaction(async (tx) => {
       const origin = await readDEntryEmployeeSessionOrigin(address, tx);
       if (!origin || origin.binding.parentNativeSessionId !== null)
         return deny();
       const binding = origin.binding;
       const login = await authorize(tx, binding, input.requestId);
+      // Ordered against publication of the physical idle-stop owner. A task
+      // that commits first is seen by the stop guard. A later submit retries
+      // the same request after the lifecycle owner leaves.
+      const [vm] = await tx<{ lease_owner: string | null }[]>`select lease_owner
+        from person_virtual_machines where person_id=${binding.personId}
+          and organization_id=${binding.organizationId} and vm_id=${binding.vmId}
+          and disk_retained and phase<>'deleted' for share`;
+      if (!vm) return deny();
+      if (vm.lease_owner !== null) throw Error('D_ENTRY_TASK_VM_TRANSITION');
       const [available] = await tx`select s.id from allrice_chat_sessions s
         join allrice_employee_instances e on e.id=s.employee_instance_id
         where s.id=${binding.threadId} and s.organization_id=${binding.organizationId}
@@ -231,14 +276,14 @@ export function createDEntryTaskQueue(db = getDatabase()) {
         select id,state from allrice_d_entry_task_queue where person_id=${binding.personId}
           and organization_id=${binding.organizationId} and source=${source} and request_id=${input.requestId}
           and vm_id=${binding.vmId} and native_session_id=${binding.nativeSessionId}
-          and login_session_id is not distinct from ${login}::uuid and input=${tx.json(input.input)}`;
+          and input=${tx.json(input.input)}`;
       if (!prior) throw Error('D_ENTRY_TASK_REQUEST_CONFLICT');
       return prior;
     });
   }
 
   function change(
-    host: PersonVmBinding,
+    host: DEntryTaskHost,
     ticket: DEntryTaskClaim,
     from: readonly Active[],
     to: DEntryTaskQueueState,
@@ -246,6 +291,10 @@ export function createDEntryTaskQueue(db = getDatabase()) {
       arm?: DEntryQueuedNativeAttempt['operation'];
       resetAttempt?: true;
       receiptId?: string;
+      checkpoint?: DEntryTaskCheckpoint;
+      clearCheckpoint?: true;
+      matchAttemptOnly?: true;
+      postpone?: true;
     } = {},
   ) {
     return hostTransaction(host, async (tx) => {
@@ -255,18 +304,28 @@ export function createDEntryTaskQueue(db = getDatabase()) {
           ${
             options.arm
               ? tx`native_attempt_id=claim_id,native_instance_id=claim_instance_id,
-                native_epoch=claim_epoch,native_operation=${options.arm},native_receipt_id=null,`
+                native_epoch=claim_epoch,native_generation=claim_generation,
+                native_operation=${options.arm},native_receipt_id=null,`
               : options.resetAttempt
-                ? tx`native_attempt_id=null,native_instance_id=null,native_epoch=null,native_operation=null,native_receipt_id=null,`
+                ? tx`native_attempt_id=null,native_instance_id=null,native_epoch=null,native_generation=null,native_operation=null,native_receipt_id=null,`
                 : options.receiptId !== undefined
                   ? tx`native_receipt_id=${options.receiptId},`
                   : tx``
           }
-          ${release ? tx`claim_id=null,claim_instance_id=null,claim_epoch=null,` : tx``}
+          ${release ? tx`claim_id=null,claim_instance_id=null,claim_epoch=null,claim_generation=null,` : tx``}
+          ${
+            options.checkpoint
+              ? tx`checkpoint=${tx.json(options.checkpoint)},`
+              : options.clearCheckpoint || options.resetAttempt
+                ? tx`checkpoint=null,`
+                : tx``
+          }
+          ${options.postpone ? tx`eligible_at=clock_timestamp()+interval '1 second',` : tx``}
           state=${to}, updated_at=clock_timestamp()
         where id=${ticket.id} and person_id=${host.personId} and organization_id=${host.organizationId}
-          and vm_id=${host.vmId} and claim_id=${ticket.claimId} and claim_instance_id=${host.instanceId}
-          and claim_epoch=${host.leaseEpoch} and state in ${tx(from)}
+          and vm_id=${host.vmId} and claim_instance_id=${host.instanceId} and claim_epoch=${host.leaseEpoch}
+          and claim_generation=${host.generation} and state in ${tx(from)}
+          ${options.matchAttemptOnly ? tx`` : tx`and claim_id=${ticket.claimId}`}
           and native_attempt_id is not distinct from ${ticket.attempt?.attemptId ?? null}::uuid
         returning *`;
       return row ?? null;
@@ -342,43 +401,59 @@ export function createDEntryTaskQueue(db = getDatabase()) {
       );
     },
 
-    reserve(host: PersonVmBinding) {
+    reserve(host: DEntryTaskHost) {
       return hostTransaction(host, async (tx, limit) => {
         const [count] = await tx<
           { used: number }[]
         >`select count(*)::integer as used
           from allrice_d_entry_task_queue where person_id=${host.personId} and state in ${tx(active)}`;
-        if (!count || count.used >= limit) return null;
-        const [next] = await tx<Row[]>`update allrice_d_entry_task_queue set
-          state='reserved', claim_id=${randomUUID()}, claim_instance_id=${host.instanceId},
-          claim_epoch=${host.leaseEpoch}, updated_at=clock_timestamp()
-          where id=(
-            select q.id from allrice_d_entry_task_queue q
-            where q.person_id=${host.personId} and q.organization_id=${host.organizationId}
-              and q.vm_id=${host.vmId} and q.state='queued'
-              and not exists (select 1 from allrice_d_entry_task_queue incoming
-                where incoming.vm_id=q.vm_id and incoming.native_session_id=q.native_session_id
-                  and incoming.state in ${tx(active)})
-            order by q.position limit 1
-          ) returning *`;
-        return next ? claim(next) : null;
+        const newClaim = randomUUID();
+        if (count && count.used < limit) {
+          const [next] = await tx<Row[]>`update allrice_d_entry_task_queue set
+            state='reserved', claim_id=${newClaim}, claim_instance_id=${host.instanceId},
+            claim_epoch=${host.leaseEpoch}, claim_generation=${host.generation},
+            updated_at=clock_timestamp()
+            where id=(
+              select q.id from allrice_d_entry_task_queue q
+              where q.person_id=${host.personId} and q.organization_id=${host.organizationId}
+                and q.vm_id=${host.vmId} and q.state='queued' and q.eligible_at<=clock_timestamp()
+                and not exists (select 1 from allrice_d_entry_task_queue incoming
+                  where incoming.vm_id=q.vm_id and incoming.native_session_id=q.native_session_id
+                    and incoming.state in ${tx(active)})
+              order by q.position limit 1
+            ) returning *`;
+          if (next) return claim(next);
+        }
+        // The old ticket can no longer arm after this CAS. No native call can
+        // have started while the exclusive row is still reserved.
+        const [reserved] = await tx<Row[]>`update allrice_d_entry_task_queue
+          set claim_id=${newClaim},updated_at=clock_timestamp()
+          where id=(select id from allrice_d_entry_task_queue
+            where person_id=${host.personId} and organization_id=${host.organizationId}
+              and vm_id=${host.vmId} and claim_generation=${host.generation} and state='reserved'
+            order by position limit 1) returning *`;
+        return reserved ? claim(reserved) : null;
       });
     },
 
     async arm(
-      host: PersonVmBinding,
+      host: DEntryTaskHost,
       ticket: DEntryTaskClaim,
       operation: DEntryQueuedNativeAttempt['operation'],
+      checkpoint?: DEntryTaskCheckpoint,
     ) {
+      if ((operation === 'resume') !== Boolean(checkpoint))
+        throw Error('D_ENTRY_TASK_INVALID_CHECKPOINT');
       const from = operation === 'dispatch' ? 'reserved' : 'recovering';
       const row = await change(host, ticket, [from], 'dispatching', {
         arm: operation,
+        checkpoint,
       });
       return row ? claim(row) : null;
     },
 
     async accepted(
-      host: PersonVmBinding,
+      host: DEntryTaskHost,
       ticket: DEntryTaskClaim,
       receiptId: string,
     ) {
@@ -387,11 +462,12 @@ export function createDEntryTaskQueue(db = getDatabase()) {
       return Boolean(
         await change(host, ticket, ['dispatching', 'recovering'], 'running', {
           receiptId,
+          clearCheckpoint: true,
         }),
       );
     },
 
-    async uncertain(host: PersonVmBinding, ticket: DEntryTaskClaim) {
+    async uncertain(host: DEntryTaskHost, ticket: DEntryTaskClaim) {
       return Boolean(
         await change(host, ticket, ['dispatching', 'recovering'], 'uncertain'),
       );
@@ -399,9 +475,10 @@ export function createDEntryTaskQueue(db = getDatabase()) {
 
     /** Only the owner with positive proof of no native acceptance calls this. */
     async unsent(
-      host: PersonVmBinding,
+      host: DEntryTaskHost,
       ticket: DEntryTaskClaim,
       retry: boolean,
+      postpone = true,
     ) {
       return Boolean(
         await change(
@@ -409,18 +486,21 @@ export function createDEntryTaskQueue(db = getDatabase()) {
           ticket,
           ['reserved', 'dispatching', 'recovering'],
           retry ? 'queued' : 'failed',
-          { resetAttempt: retry ? true : undefined },
+          {
+            resetAttempt: retry ? true : undefined,
+            postpone: retry && postpone ? true : undefined,
+          },
         ),
       );
     },
 
     async terminal(
-      host: PersonVmBinding,
+      host: DEntryTaskHost,
       ticket: DEntryTaskClaim,
       outcome: 'succeeded' | 'failed',
       receiptId: string,
     ) {
-      if (!receiptId || receiptId.length > 256)
+      if (!ticket.attempt || !receiptId || receiptId.length > 256)
         throw Error('D_ENTRY_TASK_INVALID_RECEIPT');
       return Boolean(
         await change(
@@ -428,50 +508,60 @@ export function createDEntryTaskQueue(db = getDatabase()) {
           ticket,
           ['dispatching', 'running', 'recovering', 'uncertain'],
           outcome,
-          { receiptId },
+          { receiptId, matchAttemptOnly: true, clearCheckpoint: true },
         ),
       );
     },
 
-    /** Only a strictly newer VM lease reclaims an old claim. Pure reservations
-     * cannot enter the inbox and are restored without asking the native Host. */
-    recoverNext(host: PersonVmBinding) {
+    /** A3 has fenced the predecessor before publishing this Host generation.
+     * Pure reservations have never entered the inbox. */
+    recoverNext(host: DEntryTaskHost) {
       return hostTransaction(host, async (tx) => {
         const [row] = await tx<Row[]>`select * from allrice_d_entry_task_queue
           where person_id=${host.personId} and organization_id=${host.organizationId}
-            and vm_id=${host.vmId} and state in ${tx(active)} and claim_epoch<${host.leaseEpoch}
+            and vm_id=${host.vmId} and state in ${tx(active)} and claim_generation<>${host.generation}
           order by position limit 1`;
         if (!row) return null;
         if (row.state === 'reserved') {
           await tx`update allrice_d_entry_task_queue set state='queued', claim_id=null,
-            claim_instance_id=null, claim_epoch=null, updated_at=clock_timestamp() where id=${row.id}`;
+            claim_instance_id=null, claim_epoch=null, claim_generation=null, updated_at=clock_timestamp() where id=${row.id}`;
           return { kind: 'requeued', id: row.id } as const;
         }
         const [adopted] = await tx<Row[]>`update allrice_d_entry_task_queue
           set state='recovering', claim_id=${randomUUID()}, claim_instance_id=${host.instanceId},
-            claim_epoch=${host.leaseEpoch}, updated_at=clock_timestamp() where id=${row.id} returning *`;
+            claim_epoch=${host.leaseEpoch}, claim_generation=${host.generation}, updated_at=clock_timestamp() where id=${row.id} returning *`;
         if (!adopted) throw Error('D_ENTRY_TASK_QUEUE_LOST_RECOVERY');
         return { kind: 'reconcile', task: claim(adopted) } as const;
       });
     },
 
-    reconcileUncertain(host: PersonVmBinding, id: string) {
+    reconcileUncertain(
+      host: DEntryTaskHost,
+      id: string,
+      joined?: DEntryTaskClaim,
+    ) {
       const taskId = UuidSchema.parse(id);
       return hostTransaction(host, async (tx) => {
         const [row] = await tx<Row[]>`update allrice_d_entry_task_queue
           set state='recovering', claim_id=${randomUUID()}, updated_at=clock_timestamp()
           where id=${taskId} and person_id=${host.personId} and organization_id=${host.organizationId}
             and vm_id=${host.vmId} and claim_instance_id=${host.instanceId} and claim_epoch=${host.leaseEpoch}
-            and state='uncertain' returning *`;
+            and claim_generation=${host.generation}
+            and (state='uncertain' ${
+              joined
+                ? tx`or (state in ('dispatching','recovering') and claim_id=${joined.claimId}
+                and native_attempt_id=${joined.attempt?.attemptId ?? null})`
+                : tx``
+            })
+          returning *`;
         return row ? claim(row) : null;
       });
     },
 
-    /** A3 samples under its Host lifecycle fence. Unknown active work must
-     * keep the VM live; null means the caller no longer owns this lease. */
-    readHostActivity(host: PersonVmBinding) {
-      return transaction(async (tx) => {
-        if (!(await currentHost(tx, host))) return null;
+    /** Idle inspection normally uses the live A3 writer fence. During the
+     * physical idle-stop callback, pass its exact private freeze owner token. */
+    readHostActivity(host: DEntryTaskHost, freezeOwner?: string) {
+      async function counts(tx: TransactionSql) {
         const [row] = await tx<
           { queued: number; active: number; uncertain: number }[]
         >`
@@ -481,7 +571,14 @@ export function createDEntryTaskQueue(db = getDatabase()) {
           from allrice_d_entry_task_queue where person_id=${host.personId}
             and organization_id=${host.organizationId} and vm_id=${host.vmId}`;
         return row!;
-      });
+      }
+      if (!freezeOwner) {
+        if (!authority) throw Error('D_ENTRY_TASK_HOST_FENCE_REQUIRED');
+        return authority.withWriter(host, ({ tx }) => counts(tx));
+      }
+      return transaction(async (tx) =>
+        (await currentStopLease(tx, host, freezeOwner)) ? counts(tx) : null,
+      );
     },
 
     read(context: RequestContext, cursor?: string, threadId?: string) {
@@ -490,7 +587,29 @@ export function createDEntryTaskQueue(db = getDatabase()) {
         cursor === undefined ? '0' : DEntryTaskQueueCursorSchema.parse(cursor);
       const thread = threadId === undefined ? null : UuidSchema.parse(threadId);
       return transaction(async (tx) => {
-        if (!(await readContentPrincipal(context, tx, true))) return deny();
+        if (context.workspaceId) {
+          if (!(await readContentPrincipal(context, tx, true))) return deny();
+        } else {
+          // Account reads may span workspace-only memberships. Lock the
+          // active login using one valid scope; each projected task still
+          // requires its own live workspace membership.
+          const [scope] = await tx<{ workspace_id: string | null }[]>`
+            select m.workspace_id from allrice_memberships m
+            where m.user_id=${context.actor.id} and m.organization_id=${context.organizationId}
+              and m.active and (m.workspace_id is null or exists (
+                select 1 from allrice_workspaces w where w.id=m.workspace_id
+                  and w.organization_id=m.organization_id and w.archived_at is null))
+            order by m.workspace_id nulls first limit 1`;
+          if (
+            !scope ||
+            !(await readContentPrincipal(
+              { ...context, workspaceId: scope.workspace_id },
+              tx,
+              true,
+            ))
+          )
+            return deny();
+        }
         const [quota] = await tx<{ active_limit: number }[]>`select active_limit
           from allrice_d_entry_task_quotas where person_id=${context.actor.id}`;
         const tasks = await tx<
@@ -532,7 +651,20 @@ export function createDEntryTaskQueue(db = getDatabase()) {
       if (!context.sessionId || context.actor.type !== 'user') return deny();
       const taskId = UuidSchema.parse(id);
       return transaction(async (tx) => {
-        if (!(await readContentPrincipal(context, tx, true))?.writable)
+        const [target] = await tx<
+          { workspace_id: string }[]
+        >`select workspace_id
+          from allrice_d_entry_task_queue q where q.id=${taskId} and ${visible(tx, context)}`;
+        if (!target) throw new DataAccessError('not_found');
+        if (
+          !(
+            await readContentPrincipal(
+              { ...context, workspaceId: target.workspace_id },
+              tx,
+              true,
+            )
+          )?.writable
+        )
           return deny();
         if ((await lockQuota(tx, context.actor.id)) === null)
           throw new DataAccessError('not_found');

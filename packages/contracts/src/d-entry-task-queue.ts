@@ -1,7 +1,11 @@
 import { z } from 'zod';
 import { TimestampSchema, UuidSchema } from './common.ts';
 
-export const DEntryTaskActiveLimitSchema = z.number().int().min(1).max(32);
+export const DEntryTaskActiveLimitSchema = z
+  .number()
+  .int()
+  .min(1)
+  .max(2_147_483_647);
 export const D_ENTRY_DEFAULT_ACTIVE_TASK_LIMIT = 4;
 
 export const DEntryTaskQueueCursorSchema = z

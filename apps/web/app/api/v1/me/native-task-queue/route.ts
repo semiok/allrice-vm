@@ -24,7 +24,12 @@ async function handle(request: Request, cancel: boolean) {
     if (
       request.headers.get('x-allrice-expected-viewer-id') !==
         context.actor.id ||
-      request.headers.get('x-allrice-expected-session-id') !== context.sessionId
+      request.headers.get('x-allrice-expected-session-id') !==
+        context.sessionId ||
+      request.headers.get('x-allrice-expected-organization-id') !==
+        context.organizationId ||
+      request.headers.get('x-allrice-expected-workspace-id') !==
+        (context.workspaceId ?? '')
     )
       return errorResponse(409, 'identity_changed');
 

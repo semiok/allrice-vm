@@ -10,6 +10,7 @@ import {
   dEntryReleasePolicyKey,
   revokeSession,
   type DEntryTaskClaim,
+  type DEntryTaskHostAuthority,
 } from '@allrice/database';
 import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -42,6 +43,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     vi.stubEnv('ALLRICE_DSH_NATIVE_ARTIFACT_ID', 'sha256:' + 'a'.repeat(64));
     isolated = await createRuntimeFixtureDatabase({ ownSchemaOnly: true });
     vi.spyOn(database, 'getDatabase').mockReturnValue(isolated.db);
+    await isolated.db`create table a4_test_hosts(person_id uuid primary key, generation uuid not null)`;
   }, 120_000);
 
   afterAll(async () => {
@@ -75,6 +77,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       vmId: randomUUID(),
       instanceId: randomUUID(),
       leaseEpoch: 1,
+      generation: randomUUID(),
     };
     let host = initial;
     const paths = new Map<string, string>();
@@ -157,7 +160,24 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       values (${host.personId},${host.vmId},${host.organizationId},'running','warm',true,${host.instanceId},1,'{}')`;
     const a = await employeeA();
     const b = await employeeB();
-    const queue = createDEntryTaskQueue(db);
+    await db`insert into a4_test_hosts values (${host.personId},${host.generation})`;
+    const fence: DEntryTaskHostAuthority = {
+      async withWriter(key, operation) {
+        const { value } = await db.begin(async (tx) => {
+          const [physical] = await tx`select vm_id from person_virtual_machines
+            where person_id=${key.personId} and organization_id=${key.organizationId}
+              and vm_id=${key.vmId} and instance_id=${key.instanceId}
+              and lease_epoch=${key.leaseEpoch} and lease_owner is null and phase='running'
+            for share`;
+          const [logical] = await tx`select generation from a4_test_hosts
+            where person_id=${key.personId} and generation=${key.generation} for update`;
+          if (!physical || !logical) throw Error('D_ENTRY_ACCOUNT_HOST_FENCE');
+          return { value: await operation({ tx, touch() {} }) };
+        });
+        return value;
+      },
+    };
+    const queue = createDEntryTaskQueue(db, fence);
     const send = vi.fn<DEntryTaskNativeInbox['send']>(async (task) => ({
       ...witness(task),
       kind: 'accepted',
@@ -174,10 +194,27 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       createEmployeeTaskDispatcher({
         host: lease,
         lifetime: signal,
-        queue: createDEntryTaskQueue(db),
+        queue: createDEntryTaskQueue(db, fence),
         sessionNative,
         sessionAuthority,
         nativeInbox: { send, observe, resume },
+        recoveryAuthority: {
+          async withCurrent(
+            _host,
+            binding,
+            task,
+            checkpoint,
+            active,
+            operation,
+          ) {
+            if (
+              binding.nativeSessionId !== task.nativeSessionId ||
+              checkpoint.source.receiptId === null
+            )
+              throw new DataAccessError('authorization_denied');
+            return operation(active);
+          },
+        },
         scheduleAuthority: {
           async withCurrent(_host, binding, occurrence, active, operation) {
             if (scheduled.get(occurrence) !== binding.nativeSessionId)
@@ -217,6 +254,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     };
     return {
       queue,
+      fence,
       context,
       initial,
       login,
@@ -236,14 +274,20 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           await db`select state from allrice_d_entry_task_queue where id=${id}`;
         return row?.state;
       },
-      async takeover() {
+      async takeover(logicalOnly = false) {
         host = {
           ...host,
-          instanceId: randomUUID(),
-          leaseEpoch: host.leaseEpoch + 1,
+          ...(logicalOnly
+            ? {}
+            : { instanceId: randomUUID(), leaseEpoch: host.leaseEpoch + 1 }),
+          generation: randomUUID(),
         };
-        await db`update person_virtual_machines set instance_id=${host.instanceId},lease_epoch=${host.leaseEpoch}
-          where person_id=${host.personId}`;
+        await db.begin(async (tx) => {
+          if (!logicalOnly)
+            await tx`update person_virtual_machines set instance_id=${host.instanceId},lease_epoch=${host.leaseEpoch}
+              where person_id=${host.personId}`;
+          await tx`update a4_test_hosts set generation=${host.generation} where person_id=${host.personId}`;
+        });
         return host;
       },
     };
@@ -330,7 +374,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     await expect(f.queue.cancel(f.context, second.id)).resolves.toBe(
       'cancelled',
     );
-    const reloaded = createDEntryTaskQueue(isolated.db);
+    const reloaded = createDEntryTaskQueue(isolated.db, f.fence);
     expect((await reloaded.reserve(f.initial))?.id).not.toBe(second.id);
   }, 30_000);
 
@@ -387,7 +431,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     await f.prompt(f.b);
     await expect(current.dispatchOne(signal)).resolves.toBe(false);
 
-    const nextHost = await f.takeover();
+    const nextHost = await f.takeover(true);
+    expect(nextHost.leaseEpoch).toBe(newHost.leaseEpoch);
     const next = f.worker(nextHost);
     await expect(next.recoverOne(signal)).resolves.toBe(true);
     await expect(next.dispatchOne(signal)).resolves.toBe(false);
@@ -397,6 +442,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     f.observe.mockImplementationOnce(async (task) => ({
       ...witness(task),
       kind: 'not-accepted',
+      retryable: true,
     }));
     await expect(next.recheckUncertain(job.id, signal)).resolves.toBe(true);
     expect(await f.state(job.id)).toBe('queued');
@@ -405,6 +451,53 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     expect(f.send.mock.lastCall![0].attempt?.attemptId).not.toBe(
       dispatched.attempt?.attemptId,
     );
+  }, 30_000);
+
+  it('fences submissions during physical idle-stop and reclaims an unarmed ticket in the same Host', async () => {
+    const f = await setup();
+    await f.queue.configureAccount(f.initial.personId, 1);
+    const job = await f.prompt(f.a);
+    const abandoned = await f.queue.reserve(f.initial);
+    expect(abandoned?.id).toBe(job.id);
+    const freezeOwner = randomUUID();
+    await isolated.db`update person_virtual_machines set lease_owner=${freezeOwner},
+      lease_expires_at=clock_timestamp()+interval '30 seconds' where person_id=${f.initial.personId}`;
+    expect(await f.queue.readHostActivity(f.initial, randomUUID())).toBeNull();
+    expect(await f.queue.readHostActivity(f.initial, freezeOwner)).toEqual({
+      queued: 0,
+      active: 1,
+      uncertain: 0,
+    });
+    await expect(f.prompt(f.b)).rejects.toThrow('D_ENTRY_TASK_VM_TRANSITION');
+    await isolated.db`update person_virtual_machines set lease_owner=null,lease_expires_at=null
+      where person_id=${f.initial.personId}`;
+    const reloaded = createDEntryTaskQueue(isolated.db, f.fence);
+    const reclaimed = await reloaded.reserve(f.initial);
+    expect(reclaimed?.id).toBe(job.id);
+    expect(reclaimed?.claimId).not.toBe(abandoned?.claimId);
+    expect(await f.queue.arm(f.initial, abandoned!, 'dispatch')).toBeNull();
+    await expect(f.worker().dispatchOne(signal)).resolves.toBe(true);
+    expect(f.send).toHaveBeenCalledTimes(1);
+  }, 30_000);
+
+  it('recovers a joined lost ACK in the same generation and settles a late matching native terminal', async () => {
+    const f = await setup();
+    await f.queue.configureAccount(f.initial.personId, 1);
+    const job = await f.prompt(f.a);
+    const ticket = await f.queue.reserve(f.initial);
+    const armed = await f.queue.arm(f.initial, ticket!, 'dispatch');
+    if (!armed) throw Error('fixture_arm');
+    const worker = f.worker();
+    expect(await worker.recheckUncertain(job.id, signal)).toBe(false);
+    const accepted = await f.send(armed, signal);
+    f.observe.mockResolvedValueOnce(accepted);
+    expect(await worker.recheckJoinedAttempt(armed, signal)).toBe(true);
+    expect(await f.state(job.id)).toBe('running');
+    expect(
+      await worker.finish(armed, { ...witness(armed), kind: 'succeeded' }),
+    ).toBe(true);
+    expect(await f.state(job.id)).toBe('succeeded');
+    expect(f.send).toHaveBeenCalledTimes(1);
   }, 30_000);
 
   it('uses the durable checkpoint and keeps the slot if a resume was not accepted', async () => {
@@ -421,8 +514,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     f.resume.mockImplementationOnce(async (task) => ({
       ...witness(task),
       kind: 'not-accepted',
+      retryable: false,
     }));
-    const host = await f.takeover();
+    await revokeSession(f.login.token);
+    const host = await f.takeover(true);
     const worker = f.worker(host);
     await expect(worker.recoverOne(signal)).resolves.toBe(true);
     expect(f.send).toHaveBeenCalledTimes(1);
@@ -433,10 +528,19 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     f.observe.mockImplementationOnce(async (task) => ({
       ...witness(task),
       kind: 'not-accepted',
+      retryable: true,
     }));
-    await expect(worker.recheckUncertain(job.id, signal)).resolves.toBe(true);
+    f.resume.mockImplementationOnce(async (task) => {
+      expect(task.checkpoint?.source.attemptId).toBe(
+        original.attempt?.attemptId,
+      );
+      throw Error('lost resume reply');
+    });
+    await expect(worker.recheckUncertain(job.id, signal)).rejects.toThrow(
+      'lost resume reply',
+    );
     expect(await f.state(job.id)).toBe('uncertain');
-    await f.prompt(f.b);
+    await f.submitScheduled(f.b);
     expect(await worker.dispatchOne(signal)).toBe(false);
 
     f.observe.mockImplementationOnce(async (task) => ({

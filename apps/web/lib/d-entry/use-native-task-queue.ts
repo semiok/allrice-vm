@@ -18,9 +18,15 @@ type Result = {
   view: DEntryTaskQueueView | null;
   error: string | null;
   cancelling: string | null;
+  loadingMore: boolean;
 };
 
-const empty: Result = { view: null, error: null, cancelling: null };
+const empty: Result = {
+  view: null,
+  error: null,
+  cancelling: null,
+  loadingMore: false,
+};
 const endpoint = '/api/v1/me/native-task-queue';
 const unavailable = '暂时无法读取任务队列。';
 const changed = '登录或权限已变化，请刷新工作台。';
@@ -33,81 +39,123 @@ export function useNativeTaskQueue(
   const workspace = scope?.workspaceId;
   const viewer = scope?.viewerId;
   const session = scope?.loginSessionId;
-  const resource = threadId
-    ? endpoint + '?' + new URLSearchParams({ threadId })
-    : endpoint;
-  const headers = useMemo(() => {
+  const selection = useMemo(() => {
     if (!organization || !viewer || !session) return null;
     return {
-      'x-allrice-organization-id': organization,
-      ...(workspace ? { 'x-allrice-workspace-id': workspace } : {}),
-      'x-allrice-expected-viewer-id': viewer,
-      'x-allrice-expected-session-id': session,
+      threadId,
+      headers: {
+        'x-allrice-organization-id': organization,
+        ...(workspace ? { 'x-allrice-workspace-id': workspace } : {}),
+        'x-allrice-expected-viewer-id': viewer,
+        'x-allrice-expected-session-id': session,
+        'x-allrice-expected-organization-id': organization,
+        'x-allrice-expected-workspace-id': workspace ?? '',
+      },
     };
-  }, [organization, workspace, viewer, session]);
+  }, [organization, workspace, viewer, session, threadId]);
   const owner = useRef<{
-    headers: typeof headers;
-    resource: string;
+    selection: typeof selection;
     cancel(id: string): Promise<void>;
+    loadMore(): Promise<void>;
   } | null>(null);
   const [snapshot, setSnapshot] = useState<{
-    headers: typeof headers;
-    resource: string;
+    selection: typeof selection;
     result: Result;
   }>();
-  const result =
-    snapshot?.headers === headers && snapshot.resource === resource
-      ? (snapshot?.result ?? empty)
-      : empty;
+  const result = snapshot?.selection === selection ? snapshot.result : empty;
 
   useEffect(() => {
-    if (!headers) return;
-    const requestHeaders: HeadersInit = headers;
+    if (!selection) return;
+    const { headers: requestHeaders, threadId } = selection;
     const controller = new AbortController();
     const { signal } = controller;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let pending: Promise<void> | undefined;
     let cancellation: string | null = null;
     let version = 0;
+    let pageCount = 1;
     let current = empty;
     let permitted = true;
 
     function show(next: Partial<Result>) {
       if (signal.aborted) return;
       current = { ...current, ...next };
-      setSnapshot({ headers, resource, result: current });
+      setSnapshot({ selection, result: current });
     }
     function withdrawn(response: Response) {
       if (![401, 403, 409].includes(response.status)) return false;
       permitted = false;
+      version++;
       show({ view: null, error: changed });
       return true;
     }
+    async function readPage(after: string | null = null) {
+      const query = new URLSearchParams();
+      if (threadId) query.set('threadId', threadId);
+      if (after) query.set('after', after);
+      const response = await fetch(endpoint + '?' + query, {
+        headers: requestHeaders,
+        signal,
+        cache: 'no-store',
+      });
+      if (withdrawn(response)) return null;
+      if (!response.ok) throw Error(unavailable);
+      return DEntryTaskQueueViewSchema.parse(await response.json());
+    }
     function refresh() {
-      if (!permitted || pending || signal.aborted) return pending;
+      if (!permitted || pending || cancellation || signal.aborted)
+        return pending;
       const requestVersion = version;
       pending = (async () => {
         try {
-          const response = await fetch(resource, {
-            headers: requestHeaders,
-            signal,
-            cache: 'no-store',
-          });
-          if (withdrawn(response)) return;
-          if (!response.ok) throw Error(unavailable);
-          const view = DEntryTaskQueueViewSchema.parse(await response.json());
-          if (requestVersion === version)
+          const first = await readPage();
+          if (!first) return;
+          const tasks = [...first.tasks];
+          let nextCursor = first.nextCursor;
+          for (let i = 1; i < pageCount && nextCursor; i++) {
+            if (!permitted || requestVersion !== version) return;
+            const next = await readPage(nextCursor);
+            if (!next) return;
+            tasks.push(...next.tasks);
+            nextCursor = next.nextCursor;
+          }
+          if (permitted && requestVersion === version)
             show({
-              view,
+              view: { ...first, tasks, nextCursor },
               error: current.error === unavailable ? null : current.error,
             });
         } catch {
-          if (requestVersion === version) show({ error: unavailable });
+          if (permitted && requestVersion === version)
+            show({ error: unavailable });
         } finally {
           pending = undefined;
         }
       })();
       return pending;
+    }
+    async function loadMore() {
+      if (
+        !permitted ||
+        cancellation ||
+        current.loadingMore ||
+        !current.view?.nextCursor
+      )
+        return;
+      show({ loadingMore: true });
+      try {
+        await pending;
+        if (
+          !permitted ||
+          cancellation ||
+          signal.aborted ||
+          !current.view?.nextCursor
+        )
+          return;
+        pageCount++;
+        await refresh();
+      } finally {
+        show({ loadingMore: false });
+      }
     }
     async function cancel(id: string) {
       if (!permitted || signal.aborted || cancellation) return;
@@ -129,6 +177,7 @@ export function useNativeTaskQueue(
         const { outcome } = DEntryTaskCancellationSchema.parse(
           await response.json(),
         );
+        if (!permitted || signal.aborted) return;
         if (outcome === 'already_started')
           show({ error: '任务已开始，无法从队列取消。' });
         if (outcome === 'cancelled' && current.view)
@@ -138,13 +187,14 @@ export function useNativeTaskQueue(
               tasks: current.view.tasks.filter((task) => task.id !== id),
             },
           });
-        await pending;
-        await refresh();
       } catch {
-        show({ error: '暂时无法确认取消结果，请重试。' });
+        if (permitted) show({ error: '暂时无法确认取消结果，请重试。' });
       } finally {
+        version++;
         cancellation = null;
         show({ cancelling: null });
+        await pending;
+        await refresh();
       }
     }
     async function poll() {
@@ -162,7 +212,7 @@ export function useNativeTaskQueue(
     const visible = () => {
       if (document.visibilityState === 'visible') void poll();
     };
-    owner.current = { headers, resource, cancel };
+    owner.current = { selection, cancel, loadMore };
     document.addEventListener('visibilitychange', visible);
     void poll();
     return () => {
@@ -171,16 +221,20 @@ export function useNativeTaskQueue(
       document.removeEventListener('visibilitychange', visible);
       owner.current = null;
     };
-  }, [headers, resource]);
+  }, [selection]);
 
   const cancel = useCallback(
     async (id: string) => {
       const active = owner.current;
-      if (active && active.headers === headers && active.resource === resource)
-        await active.cancel(id);
+      if (active && active.selection === selection) await active.cancel(id);
     },
-    [headers, resource],
+    [selection],
   );
 
-  return { ...result, cancel };
+  const loadMore = useCallback(async () => {
+    const active = owner.current;
+    if (active && active.selection === selection) await active.loadMore();
+  }, [selection]);
+
+  return { ...result, cancel, loadMore };
 }

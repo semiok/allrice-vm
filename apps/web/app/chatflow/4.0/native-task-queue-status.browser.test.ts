@@ -175,4 +175,95 @@ suite('A4 queue display with the real hook and native button', () => {
         }
       });
     }
+  it('paginates the account queue and discards an older GET after DELETE discovers revocation', async () => {
+    const page = await browser.newPage();
+    const ids = {
+      thread: randomUUID(),
+      login: randomUUID(),
+      viewer: randomUUID(),
+      other: randomUUID(),
+      organization: randomUUID(),
+    };
+    const task = {
+      id: randomUUID(),
+      workspaceId: randomUUID(),
+      employeeInstanceId: randomUUID(),
+      threadId: ids.thread,
+      source: 'prompt',
+      state: 'queued',
+      enqueuedAt: '2026-11-30T00:00:00.000Z',
+    };
+    const second = { ...task, id: randomUUID(), source: 'schedule' };
+    let hold = false;
+    let release!: () => void;
+    let seen!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const received = new Promise<void>((resolve) => {
+      seen = resolve;
+    });
+    try {
+      await page.route('**/api/v1/me/native-task-queue*', async (route) => {
+        const request = route.request();
+        const after = new URL(request.url()).searchParams.get('after');
+        expect(request.headers()['x-allrice-expected-organization-id']).toBe(
+          ids.organization,
+        );
+        expect(request.headers()['x-allrice-expected-workspace-id']).toBe('');
+        if (request.method() === 'DELETE') {
+          expect(new URL(request.url()).searchParams.get('id')).toBe(second.id);
+          await route.fulfill({
+            status: 403,
+            json: { error: { code: 'forbidden' } },
+          });
+          return;
+        }
+        if (hold) {
+          seen();
+          await held;
+        }
+        await route.fulfill({
+          json: {
+            activeLimit: 4,
+            tasks: after ? [second] : [task],
+            nextCursor: after ? null : '100',
+          },
+        });
+      });
+      await page.goto(origin + '/?' + new URLSearchParams(ids));
+      const queue = page.locator('[aria-label="任务队列"]');
+      await queue.getByRole('button', { name: '加载更多任务' }).click();
+      await queue.getByText('自动化任务排队中', { exact: true }).waitFor();
+      hold = true;
+      await page.evaluate(() =>
+        document.dispatchEvent(new Event('visibilitychange')),
+      );
+      await received;
+      await queue
+        .getByRole('listitem')
+        .filter({ hasText: '自动化任务排队中' })
+        .getByRole('button', { name: '取消', exact: true })
+        .click();
+      await queue
+        .getByRole('alert')
+        .getByText('登录或权限已变化，请刷新工作台。')
+        .waitFor();
+      const stale = page.waitForResponse(
+        (response) =>
+          response.request().method() === 'GET' &&
+          response.url().includes('/native-task-queue'),
+      );
+      release();
+      await (await stale).finished();
+      await queue
+        .getByRole('button', { name: '取消', exact: true })
+        .first()
+        .waitFor({ state: 'detached' });
+      expect(await queue.getByRole('listitem').count()).toBe(0);
+    } finally {
+      release();
+      await page.close();
+    }
+  }, 30_000);
 });

@@ -6,14 +6,16 @@ import {
   DataAccessError,
   EmployeeInstanceError,
   readDEntryEmployeeSessionOrigin,
+  type DEntryTaskCheckpoint,
   type DEntryTaskClaim,
+  type DEntryTaskHost,
   type DEntryTaskQueue,
 } from '@allrice/database';
 import {
   createDEntryEmployeeSessionGate,
   type DEntryEmployeeSessionNativePort,
 } from '@allrice/d-entry-principal/policy';
-import type { PersonVmBinding } from '@allrice/person-vm';
+import { ApiSessionNotFound } from '@deepseek-ai/dsh-api-session-controller';
 import type { createEmployeeSessionAuthority } from './employee-session-authority.js';
 
 type Witness = Readonly<{
@@ -22,7 +24,10 @@ type Witness = Readonly<{
   receiptId: string;
 }>;
 export type DEntryTaskInboxReceipt = Witness &
-  Readonly<{ kind: 'accepted' | 'not-accepted' }>;
+  (
+    | Readonly<{ kind: 'accepted' }>
+    | Readonly<{ kind: 'not-accepted'; retryable: boolean }>
+  );
 export type DEntryTaskTerminalReceipt = Witness &
   Readonly<{ kind: 'succeeded' | 'failed' }>;
 export type DEntryTaskRecoveryObservation =
@@ -59,9 +64,22 @@ export interface DEntryTaskNativeInbox {
  * the joined inbox call. Never synthesize a login session for a schedule. */
 export interface DEntryTaskScheduleAuthority {
   withCurrent<T>(
-    host: PersonVmBinding,
+    host: DEntryTaskHost,
     binding: DEntryEmployeeSessionBinding,
     occurrenceId: string,
+    signal: AbortSignal,
+    operation: (active: AbortSignal) => Promise<T>,
+  ): Promise<T>;
+}
+
+/** A5 revalidates an already accepted execution and its checkpoint against
+ * current business authority. Recovery does not borrow a browser login. */
+export interface DEntryTaskRecoveryAuthority {
+  withCurrent<T>(
+    host: DEntryTaskHost,
+    binding: DEntryEmployeeSessionBinding,
+    task: DEntryTaskClaim,
+    checkpoint: DEntryTaskCheckpoint,
     signal: AbortSignal,
     operation: (active: AbortSignal) => Promise<T>,
   ): Promise<T>;
@@ -79,6 +97,7 @@ function assertWitness(task: DEntryTaskClaim, witness: Witness) {
 
 function isDenied(error: unknown) {
   return (
+    error instanceof ApiSessionNotFound ||
     (error instanceof DataAccessError &&
       (error.code === 'authorization_denied' || error.code === 'not_found')) ||
     (error instanceof EmployeeInstanceError &&
@@ -91,7 +110,7 @@ function isDenied(error: unknown) {
 /** A per-account Host seam. A8 routes every new root input here, uses the same
  * original execution ID for resume and connects terminal and idle observers. */
 export function createEmployeeTaskDispatcher(input: {
-  host: PersonVmBinding;
+  host: DEntryTaskHost;
   lifetime: AbortSignal;
   queue: DEntryTaskQueue;
   sessionAuthority: Pick<
@@ -100,6 +119,7 @@ export function createEmployeeTaskDispatcher(input: {
   >;
   sessionNative: DEntryEmployeeSessionNativePort;
   scheduleAuthority: DEntryTaskScheduleAuthority;
+  recoveryAuthority: DEntryTaskRecoveryAuthority;
   nativeInbox: DEntryTaskNativeInbox;
   readOrigin?: typeof readDEntryEmployeeSessionOrigin;
 }) {
@@ -109,6 +129,7 @@ export function createEmployeeTaskDispatcher(input: {
     queue,
     sessionAuthority,
     scheduleAuthority,
+    recoveryAuthority,
     nativeInbox,
   } = input;
   const readOrigin = input.readOrigin ?? readDEntryEmployeeSessionOrigin;
@@ -118,6 +139,7 @@ export function createEmployeeTaskDispatcher(input: {
     task: DEntryTaskClaim,
     signal: AbortSignal,
     send: (active: AbortSignal) => Promise<DEntryTaskInboxReceipt>,
+    checkpoint?: DEntryTaskCheckpoint,
   ) {
     const origin = await readOrigin(task);
     if (
@@ -129,7 +151,7 @@ export function createEmployeeTaskDispatcher(input: {
     )
       throw new DataAccessError('authorization_denied');
     const { binding, preset } = origin;
-    if (task.source === 'prompt') {
+    if (!checkpoint && task.source === 'prompt') {
       if (!task.loginSessionId)
         throw new DataAccessError('authorization_denied');
       // All authority comes from the original live login row and A1's current
@@ -153,13 +175,22 @@ export function createEmployeeTaskDispatcher(input: {
       );
     }
     const withCurrent = <T>(operation: (active: AbortSignal) => Promise<T>) =>
-      scheduleAuthority.withCurrent(
-        host,
-        binding,
-        task.requestId,
-        signal,
-        operation,
-      );
+      checkpoint
+        ? recoveryAuthority.withCurrent(
+            host,
+            binding,
+            task,
+            checkpoint,
+            signal,
+            operation,
+          )
+        : scheduleAuthority.withCurrent(
+            host,
+            binding,
+            task.requestId,
+            signal,
+            operation,
+          );
     await withCurrent(async (active) => active.throwIfAborted());
     await gate.beforeDispatch(binding, preset, signal, () =>
       withCurrent(async (active) => active.throwIfAborted()),
@@ -171,43 +202,72 @@ export function createEmployeeTaskDispatcher(input: {
     });
   }
 
+  async function disposeRejection(
+    task: DEntryTaskClaim,
+    receipt: Extract<DEntryTaskInboxReceipt, { kind: 'not-accepted' }>,
+  ) {
+    if (typeof receipt.retryable !== 'boolean')
+      throw Error('D_ENTRY_TASK_RECEIPT_MISMATCH');
+    if (task.attempt?.operation === 'resume') {
+      await queue.uncertain(host, task);
+    } else if (receipt.retryable) {
+      await queue.unsent(host, task, true, false);
+    } else {
+      await queue.terminal(host, task, 'failed', receipt.receiptId);
+    }
+  }
+
   async function dispatch(
     task: DEntryTaskClaim,
     signal: AbortSignal,
-    checkpoint?: string,
-  ) {
+    checkpoint?: DEntryTaskCheckpoint,
+  ): Promise<boolean> {
     const armed = await queue.arm(
       host,
       task,
-      checkpoint === undefined ? 'dispatch' : 'resume',
+      checkpoint ? 'resume' : 'dispatch',
+      checkpoint,
     );
-    if (!armed) return;
+    if (!armed) return false;
     let invoked = false;
-    let receipt: DEntryTaskInboxReceipt;
     try {
-      receipt = await guardedSend(armed, signal, (active) => {
-        active.throwIfAborted();
-        invoked = true;
-        return checkpoint === undefined
-          ? nativeInbox.send(armed, active)
-          : nativeInbox.resume(armed, checkpoint, active);
-      });
+      const receipt = await guardedSend(
+        armed,
+        signal,
+        (active) => {
+          active.throwIfAborted();
+          invoked = true;
+          return checkpoint
+            ? nativeInbox.resume(armed, checkpoint.checkpointId, active)
+            : nativeInbox.send(armed, active);
+        },
+        checkpoint,
+      );
       assertWitness(armed, receipt);
-      if (receipt.kind !== 'accepted' && receipt.kind !== 'not-accepted')
-        throw Error('D_ENTRY_TASK_RECEIPT_MISMATCH');
+      switch (receipt.kind) {
+        case 'accepted':
+          await queue.accepted(host, armed, receipt.receiptId);
+          break;
+        case 'not-accepted':
+          await disposeRejection(armed, receipt);
+          break;
+        default:
+          throw Error('D_ENTRY_TASK_RECEIPT_MISMATCH');
+      }
+      return true;
     } catch (error) {
-      if (invoked || checkpoint !== undefined)
-        await queue.uncertain(host, armed);
-      else await queue.unsent(host, armed, !isDenied(error));
+      // Keep a durable dispatching marker if the database is unreachable.
+      // Preserve the original error even if recording uncertainty also fails.
+      try {
+        if (invoked || checkpoint) await queue.uncertain(host, armed);
+        else await queue.unsent(host, armed, !isDenied(error));
+      } catch (settlementError) {
+        throw new AggregateError(
+          [error, settlementError],
+          'D_ENTRY_TASK_SETTLEMENT_FAILED',
+        );
+      }
       throw error;
-    }
-    if (receipt.kind === 'accepted') {
-      await queue.accepted(host, armed, receipt.receiptId);
-    } else if (checkpoint !== undefined) {
-      // A rejected resume does not disprove the original attempt's effects.
-      await queue.uncertain(host, armed);
-    } else {
-      await queue.terminal(host, armed, 'failed', receipt.receiptId);
     }
   }
 
@@ -221,25 +281,46 @@ export function createEmployeeTaskDispatcher(input: {
       assertWitness(task, observed);
       switch (observed.kind) {
         case 'not-accepted':
-          if (task.attempt?.operation === 'dispatch')
-            await queue.unsent(host, task, true);
-          else await queue.uncertain(host, task);
+          if (
+            observed.retryable === true &&
+            task.attempt?.operation === 'resume' &&
+            task.checkpoint
+          )
+            await dispatch(task, signal, task.checkpoint);
+          else await disposeRejection(task, observed);
           break;
         case 'accepted':
           await queue.accepted(host, task, observed.receiptId);
           break;
         case 'checkpoint':
-          if (!observed.checkpointId)
+          if (
+            !task.attempt ||
+            !observed.checkpointId ||
+            observed.checkpointId.length > 256
+          )
             throw Error('D_ENTRY_TASK_INVALID_CHECKPOINT');
-          await dispatch(task, signal, observed.checkpointId);
+          await dispatch(task, signal, {
+            checkpointId: observed.checkpointId,
+            source: task.attempt,
+            evidenceId: observed.receiptId,
+          });
           break;
         case 'succeeded':
         case 'failed':
           await queue.terminal(host, task, observed.kind, observed.receiptId);
           break;
+        default:
+          throw Error('D_ENTRY_TASK_RECEIPT_MISMATCH');
       }
     } catch (error) {
-      await queue.uncertain(host, task);
+      try {
+        await queue.uncertain(host, task);
+      } catch (settlementError) {
+        throw new AggregateError(
+          [error, settlementError],
+          'D_ENTRY_TASK_SETTLEMENT_FAILED',
+        );
+      }
       throw error;
     }
   }
@@ -250,8 +331,7 @@ export function createEmployeeTaskDispatcher(input: {
       active.throwIfAborted();
       const next = await queue.reserve(host);
       if (!next) return false;
-      await dispatch(next, active);
-      return true;
+      return dispatch(next, active);
     },
     async recoverOne(signal: AbortSignal) {
       const active = AbortSignal.any([lifetime, signal]);
@@ -266,6 +346,17 @@ export function createEmployeeTaskDispatcher(input: {
       const active = AbortSignal.any([lifetime, signal]);
       active.throwIfAborted();
       const task = await queue.reconcileUncertain(host, executionId);
+      if (!task) return false;
+      await reconcile(task, active);
+      return true;
+    },
+    /** Only the supervisor that has joined the previous sender/observer can
+     * call this. A caller timeout or transport closure is not a join. */
+    async recheckJoinedAttempt(joined: DEntryTaskClaim, signal: AbortSignal) {
+      const active = AbortSignal.any([lifetime, signal]);
+      active.throwIfAborted();
+      if (!joined.attempt) return false;
+      const task = await queue.reconcileUncertain(host, joined.id, joined);
       if (!task) return false;
       await reconcile(task, active);
       return true;

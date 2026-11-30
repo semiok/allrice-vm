@@ -15,7 +15,7 @@ export function NativeTaskQueueStatus({
       task.threadId === threadId &&
       (task.state === 'queued' || task.state === 'uncertain'),
   );
-  if (!tasks?.length && !queue.error) return null;
+  if (!tasks?.length && !queue.error && !queue.view?.nextCursor) return null;
   return (
     <div aria-label="任务队列">
       {queue.error && <div role="alert">{queue.error}</div>}
@@ -45,6 +45,17 @@ export function NativeTaskQueueStatus({
           ))}
         </ul>
       ) : null}
+      {queue.view?.nextCursor && (
+        <Button
+          size="sm"
+          variant="outline"
+          type="button"
+          disabled={queue.loadingMore || queue.cancelling !== null}
+          onClick={() => void queue.loadMore()}
+        >
+          加载更多任务
+        </Button>
+      )}
     </div>
   );
 }

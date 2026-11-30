@@ -1,7 +1,7 @@
 -- MET-299 A4: the quota row serializes all root-task admissions for one person.
 create table allrice_d_entry_task_quotas (
   person_id uuid primary key references allrice_users(id) on delete cascade,
-  active_limit smallint not null default 4 check (active_limit between 1 and 32),
+  active_limit integer not null default 4 check (active_limit > 0),
   next_position bigint not null default 0 check (next_position >= 0)
 );
 
@@ -18,17 +18,21 @@ create table allrice_d_entry_task_queue (
   source text not null check (source in ('prompt','schedule')),
   request_id text not null check (length(request_id) between 1 and 256),
   login_session_id uuid,
-  input jsonb not null check (jsonb_typeof(input) = 'object' and octet_length(input::text) <= 1048576),
+  input jsonb not null check (jsonb_typeof(input) = 'object'),
+  eligible_at timestamptz not null default '-infinity',
   state text not null default 'queued' check (state in (
     'queued','reserved','dispatching','running','recovering','uncertain','succeeded','failed','cancelled'
   )),
   claim_id uuid,
   claim_instance_id uuid,
   claim_epoch bigint,
+  claim_generation uuid,
   native_attempt_id uuid,
   native_operation text check (native_operation in ('dispatch','resume')),
   native_instance_id uuid,
   native_epoch bigint,
+  native_generation uuid,
+  checkpoint jsonb check (checkpoint is null or jsonb_typeof(checkpoint) = 'object'),
   native_receipt_id text check (length(native_receipt_id) between 1 and 256),
   enqueued_at timestamptz not null default clock_timestamp(),
   updated_at timestamptz not null default clock_timestamp(),
@@ -37,11 +41,14 @@ create table allrice_d_entry_task_queue (
   check ((source = 'prompt') = (login_session_id is not null)),
   check ((claim_id is null) = (claim_instance_id is null)),
   check ((claim_id is null) = (claim_epoch is null)),
+  check ((claim_id is null) = (claim_generation is null)),
   check (claim_epoch > 0),
   check ((state in ('reserved','dispatching','running','recovering','uncertain')) = (claim_id is not null)),
   check ((native_attempt_id is null) = (native_instance_id is null)),
   check ((native_attempt_id is null) = (native_operation is null)),
   check ((native_attempt_id is null) = (native_epoch is null)),
+  check ((native_attempt_id is null) = (native_generation is null)),
+  check (checkpoint is null or native_operation = 'resume'),
   check (native_epoch > 0),
   check (native_receipt_id is null or native_attempt_id is not null),
   check (state not in ('dispatching','running','recovering','uncertain') or native_attempt_id is not null),

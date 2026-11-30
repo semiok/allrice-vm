@@ -40,6 +40,8 @@ function request(
         origin: 'https://staff.example',
         'x-allrice-expected-viewer-id': context.actor.id,
         'x-allrice-expected-session-id': context.sessionId,
+        'x-allrice-expected-organization-id': context.organizationId,
+        'x-allrice-expected-workspace-id': context.workspaceId ?? '',
         ...overrides,
       },
     },
