@@ -114,11 +114,13 @@ function fixture() {
     readGrant: authorize,
     subscribe: owner.subscribe,
   });
-  const unregister = carrier.register({
+  const register = () => carrier.register(definition);
+  const definition = {
     moduleId,
     Panel: () => null,
     subscribeRevoked: access.subscribe,
-  });
+  };
+  const unregister = register();
   const current = () => panelInfo.getSnapshot().activePanelId;
   const panel = () => slots.get(current()!)!()!.props.children.props;
   return {
@@ -130,12 +132,14 @@ function fixture() {
     access,
     grant,
     authorize,
+    register,
     unregister,
     retainedBy,
     current,
     panel,
     carrier,
     selectPanel,
+    beginNavigation: native.layout.beginNavigation,
   };
 }
 
@@ -169,6 +173,7 @@ it('refuses a delayed open after the original grant is replaced', async () => {
   const checked = Promise.withResolvers<EmployeePluginGrant>();
   f.authorize.mockReturnValueOnce(checked.promise);
   const opening = f.carrier.open(f.moduleId);
+  await Promise.resolve();
   f.access.set({ ...f.grant, revision: f.grant.revision + 1 });
   checked.resolve(f.grant);
   await expect(opening).rejects.toThrow('unavailable');
@@ -271,6 +276,7 @@ it('restores focus while a cancelled authorization request is still settling', a
   const checked = Promise.withResolvers<EmployeePluginGrant>();
   f.authorize.mockReturnValueOnce(checked.promise);
   const opening = f.carrier.open(f.moduleId);
+  await Promise.resolve();
   f.panel().returnToChat();
   await Promise.resolve();
   expect(restoreFocus).toHaveBeenCalledTimes(1);
@@ -278,14 +284,50 @@ it('restores focus while a cancelled authorization request is still settling', a
   await expect(opening).rejects.toThrow('unavailable');
 });
 
-it('does not restore focus after the returning plugin is unregistered', async () => {
+it('cancels a plugin open queued in the same turn as returning to chat', async () => {
+  const f = fixture();
+  const restoreFocus = vi.fn();
+  await f.carrier.open(f.moduleId, restoreFocus);
+  const opening = f.carrier.open(f.moduleId);
+  f.panel().returnToChat();
+  await expect(opening).rejects.toThrow('unavailable');
+  expect(f.current()).toBeNull();
+  expect(f.authorize).toHaveBeenCalledTimes(1);
+  expect(restoreFocus).toHaveBeenCalledTimes(1);
+});
+
+it('does not restore focus after the returning plugin is replaced by an identical registration', async () => {
   const f = fixture();
   const restoreFocus = vi.fn();
   await f.carrier.open(f.moduleId, restoreFocus);
   f.panel().returnToChat();
   f.unregister();
+  f.register();
   await Promise.resolve();
   expect(restoreFocus).not.toHaveBeenCalled();
+});
+
+it('retains native cancellation for an open triggered inside a navigation abort', async () => {
+  const f = fixture();
+  const earlierNavigation = f.beginNavigation();
+  const checked = Promise.withResolvers<EmployeePluginGrant>();
+  let reentered: Promise<void> | undefined;
+  earlierNavigation.addEventListener(
+    'abort',
+    () => {
+      reentered = f.carrier.open(f.moduleId);
+    },
+    { once: true },
+  );
+  f.authorize.mockReturnValueOnce(checked.promise);
+  await expect(f.carrier.open(f.moduleId)).rejects.toThrow('unavailable');
+  expect(reentered).toBeDefined();
+  expect(f.authorize).toHaveBeenCalledTimes(1);
+  const unrelated = 'schedules' as MainPanelId;
+  f.selectPanel(unrelated);
+  checked.resolve(f.grant);
+  await expect(reentered).rejects.toThrow('unavailable');
+  expect(f.current()).toBe(unrelated);
 });
 
 it('ignores an unauthorized layout selection and leaves an unrelated panel open on disposal', async () => {

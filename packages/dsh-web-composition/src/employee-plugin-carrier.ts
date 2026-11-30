@@ -64,7 +64,7 @@ export function bindEmployeePluginCarrier(
   return ctx.plugin({
     inject: ['layout', 'slots', 'sidebarRight', 'sessions'],
     apply(native: Context) {
-      const registrations = new Map<string, EmployeePluginRegistration>();
+      const registrations = new Map<string, { revision: number }>();
       const lifetime = new AbortController();
       const ownerSignal = AbortSignal.any([owner.signal, lifetime.signal]);
       const sessionSelection = trackEmployeePluginSelection(native);
@@ -73,7 +73,7 @@ export function bindEmployeePluginCarrier(
         return nativeId ? owner.resolveScope(nativeId) : null;
       };
       type Use = {
-        readonly registration: EmployeePluginRegistration;
+        readonly registration: { revision: number };
         readonly abort: AbortController;
         current(): boolean;
       };
@@ -82,7 +82,7 @@ export function bindEmployeePluginCarrier(
         readonly grant: EmployeePluginGrant;
         readonly panel: EmployeePluginPanel;
       };
-      let pending: (Use & { readonly openSignal: AbortSignal }) | undefined;
+      let pending: (Use & { openSignal: AbortSignal }) | undefined;
       let active: Active | undefined;
 
       const keyFor = (moduleId: string) =>
@@ -124,11 +124,12 @@ export function bindEmployeePluginCarrier(
       });
 
       native.provide('allriceEmployeePluginCarrier', {
-        register(registration) {
+        register(definition) {
           ownerSignal.throwIfAborted();
-          const { moduleId, Panel } = registration;
+          const { moduleId, Panel } = definition;
           if (registrations.has(moduleId))
             throw new Error(`Duplicate employee plugin: ${moduleId}`);
+          const registration = { revision: 0 };
           const key = keyFor(moduleId);
           const remove = native.slots.inject('main', () =>
             native.slots.register({ name: 'main', key }, () => {
@@ -156,7 +157,8 @@ export function bindEmployeePluginCarrier(
             }),
           );
           registrations.set(moduleId, registration);
-          const offAccess = registration.subscribeRevoked(() => {
+          const offAccess = definition.subscribeRevoked(() => {
+            registration.revision++;
             if (pending?.registration === registration) pending.abort.abort();
             if (active?.registration === registration) exit(active, true);
           });
@@ -184,7 +186,8 @@ export function bindEmployeePluginCarrier(
             throw new EmployeePluginUnavailableError();
 
           const scope = Object.freeze({ ...selection.scope });
-          pending?.abort.abort();
+          const revision = registration.revision;
+          const previous = pending;
           const abort = new AbortController();
           const signal = AbortSignal.any([
             ownerSignal,
@@ -201,19 +204,28 @@ export function bindEmployeePluginCarrier(
               sameEmployeePluginScope(scope, next.scope)
             );
           };
-          const openSignal = AbortSignal.any([
-            signal,
-            native.layout.beginNavigation(),
-          ]);
-          const attempt = { registration, abort, current, openSignal };
+          const attempt = { registration, abort, current, openSignal: signal };
           pending = attempt;
           try {
+            previous?.abort.abort();
+            // DSH aborts the previous navigation synchronously before creating
+            // its next signal. Start after any in-progress abort has unwound.
+            await Promise.resolve();
+            if (pending !== attempt || !current())
+              throw new EmployeePluginUnavailableError();
+            const openSignal = AbortSignal.any([
+              signal,
+              native.layout.beginNavigation(),
+            ]);
+            attempt.openSignal = openSignal;
+            if (pending !== attempt || openSignal.aborted)
+              throw new EmployeePluginUnavailableError();
             const grantSnapshot = await owner.readGrant(
               scope,
               moduleId,
               openSignal,
             );
-            if (!current() || openSignal.aborted)
+            if (pending !== attempt || !current() || openSignal.aborted)
               throw new EmployeePluginUnavailableError();
             if (!grantSnapshot || grantSnapshot.release.moduleId !== moduleId) {
               if (active?.registration === registration) exit(active, true);
@@ -236,6 +248,7 @@ export function bindEmployeePluginCarrier(
                 signal,
                 returnToChat() {
                   if (active !== use) return;
+                  pending?.abort.abort();
                   if (!restoreFocus) {
                     exit(use, true);
                     return;
@@ -248,6 +261,7 @@ export function bindEmployeePluginCarrier(
                       ownerSignal.aborted ||
                       selection.signal.aborted ||
                       registrations.get(moduleId) !== registration ||
+                      registration.revision !== revision ||
                       (pending && !pending.openSignal.aborted) ||
                       selected() !== null
                     )
@@ -292,6 +306,8 @@ export function bindEmployeePluginCarrier(
               },
             };
             if (active) exit(active, false);
+            if (pending !== attempt || !current() || openSignal.aborted)
+              throw new EmployeePluginUnavailableError();
             active = use;
             try {
               native.layout.selectPanel(use.key);
