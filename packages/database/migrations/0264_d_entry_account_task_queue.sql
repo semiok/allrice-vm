@@ -8,6 +8,7 @@ create table allrice_d_entry_task_quotas (
 create table allrice_d_entry_task_queue (
   id uuid primary key default gen_random_uuid(),
   position bigint not null check (position > 0),
+  dispatch_position bigint not null check (dispatch_position >= position),
   person_id uuid not null references allrice_d_entry_task_quotas(person_id) on delete cascade,
   organization_id uuid not null,
   workspace_id uuid not null,
@@ -36,6 +37,8 @@ create table allrice_d_entry_task_queue (
   native_receipt_id text check (length(native_receipt_id) between 1 and 256),
   native_message_id text check (length(native_message_id) between 1 and 256),
   native_cursor bigint check (native_cursor >= 0),
+  no_acceptance_retryable boolean,
+  no_acceptance_receipt text check (length(no_acceptance_receipt) between 1 and 256),
   enqueued_at timestamptz not null default clock_timestamp(),
   updated_at timestamptz not null default clock_timestamp(),
   unique (person_id, organization_id, source, request_id),
@@ -55,6 +58,9 @@ create table allrice_d_entry_task_queue (
   check (native_receipt_id is null or native_attempt_id is not null),
   check (state not in ('dispatching','running','recovering','uncertain') or native_attempt_id is not null),
   check ((native_message_id is null) = (native_cursor is null)),
+  check (no_acceptance_receipt is null or no_acceptance_retryable is not null),
+  check (no_acceptance_retryable is null or (native_attempt_id is not null and native_message_id is null
+    and state in ('dispatching','recovering','uncertain'))),
   check (state <> 'running' or (native_receipt_id is not null and native_message_id is not null)),
   check (state not in ('queued','reserved','cancelled') or native_attempt_id is null)
 );

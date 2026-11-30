@@ -12,6 +12,7 @@ import {
   type DEntryTaskClaim,
   type DEntryTaskHost,
   type DEntryTaskNativeAcceptance,
+  type DEntryTaskNoAcceptance,
   type DEntryTaskQueue,
 } from '@allrice/database';
 import {
@@ -215,19 +216,27 @@ export function createEmployeeTaskDispatcher(input: {
     });
   }
 
+  function settleUnacceptedDispatch(
+    task: DEntryTaskClaim,
+    proof: DEntryTaskNoAcceptance,
+  ) {
+    return proof.receiptId && !proof.retryable
+      ? queue.terminal(host, task, 'failed', proof.receiptId)
+      : queue.unsent(host, task, proof.retryable, proof.receiptId ?? undefined);
+  }
+
   async function disposeRejection(
     task: DEntryTaskClaim,
     receipt: Extract<DEntryTaskInboxReceipt, { kind: 'not-accepted' }>,
   ) {
-    if (typeof receipt.retryable !== 'boolean')
-      throw Error('D_ENTRY_TASK_RECEIPT_MISMATCH');
-    if (task.attempt?.operation === 'resume') {
-      await queue.uncertain(host, task);
-    } else if (receipt.retryable) {
-      await queue.unsent(host, task, true, receipt.receiptId);
-    } else {
-      await queue.terminal(host, task, 'failed', receipt.receiptId);
-    }
+    const proof = {
+      retryable: receipt.retryable,
+      receiptId: receipt.receiptId,
+    };
+    await queue.noteNoAcceptance(host, task, proof);
+    if (task.attempt?.operation === 'resume')
+      await queue.uncertain(host, task, receipt.receiptId);
+    else await settleUnacceptedDispatch(task, proof);
   }
 
   async function dispatch(
@@ -275,7 +284,13 @@ export function createEmployeeTaskDispatcher(input: {
       // Preserve the original error even if recording uncertainty also fails.
       try {
         if (invoked || checkpoint) await queue.uncertain(host, armed);
-        else await queue.unsent(host, armed, !isDenied(error));
+        else {
+          const proof = { retryable: !isDenied(error), receiptId: null };
+          // The frozen VM may reject the A3 writer until idle stop unwinds.
+          // Persist the local no-call proof first, without releasing quota.
+          await queue.noteNoAcceptance(host, armed, proof);
+          await settleUnacceptedDispatch(armed, proof);
+        }
       } catch (settlementError) {
         throw new AggregateError(
           [error, settlementError],
@@ -288,6 +303,15 @@ export function createEmployeeTaskDispatcher(input: {
 
   async function reconcile(task: DEntryTaskClaim, signal: AbortSignal) {
     try {
+      const proof = task.noAcceptance;
+      if (proof && task.attempt?.operation === 'dispatch') {
+        await settleUnacceptedDispatch(task, proof);
+        return;
+      }
+      if (proof?.retryable && proof.receiptId && task.checkpoint) {
+        await dispatch(task, signal, task.checkpoint, proof.receiptId);
+        return;
+      }
       const observed = await nativeInbox.observe(task, signal);
       if (observed.kind === 'unknown') {
         await queue.uncertain(host, task);
@@ -364,6 +388,9 @@ export function createEmployeeTaskDispatcher(input: {
     async dispatchOne(signal: AbortSignal) {
       const active = AbortSignal.any([lifetime, signal]);
       active.throwIfAborted();
+      const unaccepted = await queue.readUnacceptedDispatch(host);
+      if (unaccepted?.noAcceptance)
+        return settleUnacceptedDispatch(unaccepted, unaccepted.noAcceptance);
       const next = await queue.reserve(host);
       if (!next) return false;
       return dispatch(next, active);

@@ -504,8 +504,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     }));
     await expect(next.recheckUncertain(job.id, signal)).resolves.toBe(true);
     expect(await f.state(job.id)).toBe('queued');
-    // A transient rejection goes back with a short delay so unrelated work
-    // can make progress while this Session is retrying.
+    // Simulate a later scheduler tick when both Session heads are already eligible.
+    await isolated.db`update allrice_d_entry_task_queue set eligible_at=clock_timestamp()
+      where id=${job.id}`;
     const unrelated = await next.dispatchOne(signal);
     expect(unrelated).toBe(true);
     const sent = f.send.mock.lastCall![0];
@@ -613,21 +614,20 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     ) => {
       await isolated.db`update person_virtual_machines set lease_owner=${owner},
         lease_expires_at=clock_timestamp()+interval '30 seconds' where person_id=${f.initial.personId}`;
-      try {
-        return await f.sessionAuthority.dispatch(...args);
-      } finally {
-        await isolated.db`update person_virtual_machines set lease_owner=null,lease_expires_at=null
-          where person_id=${f.initial.personId}`;
-      }
+      return f.sessionAuthority.dispatch(...args);
     };
     await expect(
       f.worker(f.initial, withFrozenVm).dispatchOne(signal),
     ).rejects.toThrow('authorization_denied');
-    expect(await f.state(first.id)).toBe('queued');
+    expect(await f.state(first.id)).toBe('dispatching');
     expect(f.send).not.toHaveBeenCalled();
-    await isolated.db`update allrice_d_entry_task_queue set eligible_at=clock_timestamp()+interval '1 minute'
-      where id=${first.id} and eligible_at>enqueued_at`;
+    await isolated.db`update person_virtual_machines set lease_owner=null,lease_expires_at=null
+      where person_id=${f.initial.personId}`;
     const worker = f.worker();
+    expect(await worker.dispatchOne(signal)).toBe(true);
+    expect(await f.state(first.id)).toBe('queued');
+    expect(f.observe).not.toHaveBeenCalled();
+    expect(f.send).not.toHaveBeenCalled();
     expect(await worker.dispatchOne(signal)).toBe(true);
     expect(f.send.mock.lastCall?.[0].id).toBe(other.id);
     expect(await f.state(second.id)).toBe('queued');
@@ -731,6 +731,40 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     await expect(worker.recheckUncertain(job.id, signal)).resolves.toBe(true);
     expect(await f.state(job.id)).toBe('succeeded');
     expect(await worker.dispatchOne(signal)).toBe(true);
+  }, 30_000);
+
+  it('durably retains an immediate resume refusal and retries only its original checkpoint', async () => {
+    const f = await setup();
+    const job = await f.prompt(f.a);
+    await f.worker().dispatchOne(signal);
+    f.observe.mockImplementationOnce(async (task) => ({
+      ...witness(task),
+      kind: 'checkpoint',
+      checkpointId: 'immediate-refusal-checkpoint',
+      acceptance: acceptance(task),
+    }));
+    const refusal = randomUUID();
+    f.resume.mockImplementationOnce(async (task) => ({
+      ...witness(task),
+      kind: 'not-accepted',
+      retryable: true,
+      receiptId: refusal,
+    }));
+    const worker = f.worker(await f.takeover(true));
+    expect(await worker.recoverOne(signal)).toBe(true);
+    expect(await f.state(job.id)).toBe('uncertain');
+    expect(f.journal.mock.lastCall?.[0]).toMatchObject({
+      state: 'uncertain',
+      notAcceptedReceiptId: refusal,
+    });
+    expect(await worker.recheckUncertain(job.id, signal)).toBe(true);
+    expect(await f.state(job.id)).toBe('running');
+    expect(f.observe).toHaveBeenCalledTimes(1);
+    expect(f.send).toHaveBeenCalledTimes(1);
+    expect(f.resume.mock.calls.map(([, checkpoint]) => checkpoint)).toEqual([
+      'immediate-refusal-checkpoint',
+      'immediate-refusal-checkpoint',
+    ]);
   }, 30_000);
 
   it('joins native intake across a cancel race, repairs a blank preset, and rejects revoked authority', async () => {

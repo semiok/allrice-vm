@@ -47,6 +47,8 @@ type Row = {
   native_receipt_id: string | null;
   native_message_id: string | null;
   native_cursor: string | null;
+  no_acceptance_retryable: boolean | null;
+  no_acceptance_receipt: string | null;
   enqueued_at: Date;
 };
 
@@ -111,6 +113,11 @@ export type DEntryTaskNativeAcceptance = Readonly<{
   cursor: number;
 }>;
 
+export type DEntryTaskNoAcceptance = Readonly<{
+  retryable: boolean;
+  receiptId: string | null;
+}>;
+
 export type DEntryTaskClaim = Ticket &
   DEntryEmployeeSessionAddress &
   Readonly<{
@@ -124,6 +131,7 @@ export type DEntryTaskClaim = Ticket &
     state: Active;
     generation: string;
     attempt: DEntryQueuedNativeAttempt | null;
+    noAcceptance: DEntryTaskNoAcceptance | null;
     checkpoint: DEntryTaskCheckpoint | null;
   }>;
 
@@ -202,6 +210,13 @@ function claim(row: Row): DEntryTaskClaim {
     claimId: row.claim_id,
     generation: row.claim_generation!,
     attempt: nativeAttempt(row),
+    noAcceptance:
+      row.no_acceptance_retryable === null
+        ? null
+        : {
+            retryable: row.no_acceptance_retryable,
+            receiptId: row.no_acceptance_receipt,
+          },
     checkpoint: row.checkpoint,
   };
 }
@@ -337,9 +352,9 @@ export function createDEntryTaskQueue(
         { id: string; state: DEntryTaskQueueState }[]
       >`
         insert into allrice_d_entry_task_queue
-          (person_id,position,organization_id,workspace_id,employee_instance_id,thread_id,vm_id,native_session_id,
+          (person_id,position,dispatch_position,organization_id,workspace_id,employee_instance_id,thread_id,vm_id,native_session_id,
            source,request_id,login_session_id,input)
-        values (${binding.personId},${quota.next_position},${binding.organizationId},${binding.workspaceId},
+        values (${binding.personId},${quota.next_position},${quota.next_position},${binding.organizationId},${binding.workspaceId},
           ${binding.employeeInstanceId},${binding.threadId},${binding.vmId},${binding.nativeSessionId},
           ${source},${input.requestId},${login},${tx.json(input.input)})
         on conflict (person_id,organization_id,source,request_id) do nothing
@@ -392,6 +407,11 @@ export function createDEntryTaskQueue(
           Number(previous.native_cursor) > options.acceptance.cursor)
       )
         throw Error('D_ENTRY_TASK_RECEIPT_MISMATCH');
+      const [priority] = options.postpone
+        ? await tx<{ next_position: string }[]>`
+        update allrice_d_entry_task_quotas set next_position=next_position+1
+        where person_id=${host.personId} returning next_position`
+        : [];
       const [row] = await tx<Row[]>`
         update allrice_d_entry_task_queue set
           ${
@@ -410,6 +430,11 @@ export function createDEntryTaskQueue(
               ? tx`native_message_id=${options.acceptance.messageId},native_cursor=${options.acceptance.cursor},`
               : tx``
           }
+          ${
+            options.arm || options.acceptance || release
+              ? tx`no_acceptance_retryable=null,no_acceptance_receipt=null,`
+              : tx``
+          }
           ${release ? tx`claim_id=null,claim_instance_id=null,claim_epoch=null,claim_generation=null,` : tx``}
           ${
             options.checkpoint
@@ -418,7 +443,7 @@ export function createDEntryTaskQueue(
                 ? tx`checkpoint=null,`
                 : tx``
           }
-          ${options.postpone ? tx`eligible_at=clock_timestamp()+interval '1 second',` : tx``}
+          ${priority ? tx`dispatch_position=${priority.next_position},eligible_at=clock_timestamp()+interval '1 second',` : tx``}
           state=${to}, updated_at=clock_timestamp()
         where id=${previous.id}
         returning *`;
@@ -549,7 +574,7 @@ export function createDEntryTaskQueue(
                   where incoming.vm_id=q.vm_id and incoming.native_session_id=q.native_session_id
                     and (incoming.state in ${tx(active)}
                       or (incoming.state='queued' and incoming.position<q.position)))
-              order by q.position limit 1
+              order by q.dispatch_position limit 1
             ) returning *`;
           if (next) return claim(next);
         }
@@ -562,6 +587,50 @@ export function createDEntryTaskQueue(
               and vm_id=${host.vmId} and claim_generation=${host.generation} and state='reserved'
             order by position limit 1) returning *`;
         return reserved ? claim(reserved) : null;
+      });
+    },
+
+    /** Record positive no-intake evidence without changing any authority,
+     * queue state or quota. The task stays active until the A3 writer can
+     * settle it. This CAS can run while the physical VM lease is frozen. */
+    noteNoAcceptance(
+      host: DEntryTaskHost,
+      ticket: DEntryTaskClaim,
+      proof: DEntryTaskNoAcceptance,
+    ) {
+      if (
+        typeof proof.retryable !== 'boolean' ||
+        (proof.receiptId !== null &&
+          (typeof proof.receiptId !== 'string' ||
+            !proof.receiptId ||
+            proof.receiptId.length > 256))
+      )
+        throw Error('D_ENTRY_TASK_INVALID_RECEIPT');
+      if (!ticket.attempt) throw Error('D_ENTRY_TASK_INVALID_ATTEMPT');
+      const attempt = ticket.attempt.attemptId;
+      return transaction(async (tx) => {
+        if ((await lockQuota(tx, host.personId)) === null) return false;
+        const [result] = await tx`update allrice_d_entry_task_queue
+          set no_acceptance_retryable=${proof.retryable},no_acceptance_receipt=${proof.receiptId},
+            updated_at=clock_timestamp()
+          where id=${ticket.id} and person_id=${host.personId}
+            and organization_id=${host.organizationId} and vm_id=${host.vmId}
+            and claim_generation=${host.generation} and claim_id=${ticket.claimId}
+            and state in ('dispatching','recovering','uncertain') and native_attempt_id=${attempt}
+            and native_message_id is null and no_acceptance_retryable is null
+          returning id`;
+        return Boolean(result);
+      });
+    },
+
+    readUnacceptedDispatch(host: DEntryTaskHost) {
+      return hostTransaction(host, async ({ tx }) => {
+        const [row] = await tx<Row[]>`select * from allrice_d_entry_task_queue
+          where person_id=${host.personId} and organization_id=${host.organizationId}
+            and vm_id=${host.vmId} and claim_generation=${host.generation}
+            and state in ('dispatching','uncertain') and native_operation='dispatch'
+            and no_acceptance_retryable is not null order by dispatch_position limit 1`;
+        return row ? claim(row) : null;
       });
     },
 
@@ -598,9 +667,15 @@ export function createDEntryTaskQueue(
       );
     },
 
-    async uncertain(host: DEntryTaskHost, ticket: DEntryTaskClaim) {
+    async uncertain(
+      host: DEntryTaskHost,
+      ticket: DEntryTaskClaim,
+      notAcceptedReceiptId?: string,
+    ) {
       return Boolean(
-        await change(host, ticket, ['dispatching', 'recovering'], 'uncertain'),
+        await change(host, ticket, ['dispatching', 'recovering'], 'uncertain', {
+          notAcceptedReceiptId,
+        }),
       );
     },
 
@@ -620,7 +695,7 @@ export function createDEntryTaskQueue(
         await change(
           host,
           ticket,
-          ['reserved', 'dispatching', 'recovering'],
+          ['reserved', 'dispatching', 'recovering', 'uncertain'],
           retry ? 'queued' : 'failed',
           {
             resetAttempt: retry ? true : undefined,
