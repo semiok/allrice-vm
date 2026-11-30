@@ -1,7 +1,5 @@
 import type { RequestContext } from '@allrice/contracts';
 import { DataAccessError } from './data.ts';
-import { EmployeeInstanceError } from './employees/employee-instances.ts';
-import { IdentityError } from './identity.ts';
 import {
   EntryPermitReleasePending,
   NativeWebGuestLaunchUnacknowledged,
@@ -69,29 +67,9 @@ async function ownedOutcome<T>(
   try {
     await owner.assertCurrent(signal);
   } catch (error) {
-    const denied =
-      (error instanceof DataAccessError &&
-        [
-          'authentication_required',
-          'authorization_denied',
-          'not_found',
-        ].includes(error.code)) ||
-      (error instanceof IdentityError &&
-        (error.code === 'authorization_denied' ||
-          error.code === 'tenant_context_invalid')) ||
-      (error instanceof EmployeeInstanceError &&
-        error.code === 'instance_archived') ||
-      (error instanceof PersonVmError &&
-        (error.code === 'AUTHORIZATION_DENIED' || error.code === 'LEASE_LOST'));
-    const cancelled =
-      signal.aborted &&
-      error === signal.reason &&
-      !(error instanceof AggregateError) &&
-      !(error instanceof NativeWebGuestLaunchUnacknowledged) &&
-      !(error instanceof PersonVmError && error.code === 'CLEANUP_INCOMPLETE');
-    // A settled current-read denial or cancellation owns no activity to close.
-    if (denied || cancelled) return { ok: false, error };
-    throw error;
+    // This check is read-only and is awaited before any child is acquired.
+    // Its own rejection (including a SQL disconnect) leaves no native join.
+    return { ok: false, error };
   }
   if (signal.aborted) return { ok: false, error: signal.reason };
   const activity = acquire(signal); // Never classify a missing handle as joined.

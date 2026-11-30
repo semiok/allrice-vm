@@ -28,6 +28,7 @@ import {
   readCurrentPersonVmWakeRoster,
   requireCurrentPlatformAdmin,
   subscribeDEntryEmployeeArchive,
+  watchPersonVmEntryAdmission,
   withBoundedPersonVmWakeAuthorityRead,
   withOwnedPersonVmAuthorityTransaction,
 } from '@allrice/database';
@@ -1090,6 +1091,7 @@ export function createProductionPersonVmHost(input: {
       };
       const admission = vm.createAdmissionHost({
         openSql,
+        watchEntry: watchPersonVmEntryAdmission,
         idleMs: providers.platform.idleMs,
         ...(providers.configuration.lifecycle.idleStopEnabled === true && {
           scheduledIdleAuthority,

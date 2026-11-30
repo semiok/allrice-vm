@@ -227,7 +227,7 @@ describe('D entry consumer preparation: outcome only after actual owner close', 
     expect(acquire).not.toHaveBeenCalled();
     expect(owned.run).not.toHaveBeenCalled();
     expect(owned.close).not.toHaveBeenCalled();
-    expect(f.events).toContain('activate:rejected');
+    expect(f.events.slice(-2)).toEqual(['activate:fulfilled', 'finish']);
     expect(f.finish).toHaveBeenCalledTimes(1);
   });
 

@@ -312,6 +312,37 @@ it('requires the live physical proof even with the current employee already veri
   }
 });
 
+it('rebuilds a missing editor proof through the authenticated running owner', async () => {
+  const f = fixture();
+  const uninstall = installDEntryNativeOwnerPort({
+    resolve: async () => f.owner,
+  });
+  try {
+    f.beforeProof
+      .mockRejectedValueOnce(new PersonVmError('RUNTIME_NOT_READY'))
+      .mockImplementationOnce(async () => {
+        await f.prove();
+      });
+    await expect(
+      f.port.confirmVerifiedEditor!(f.context, f.identity, f.signal),
+    ).resolves.toBeUndefined();
+    expect(f.confirmPhysical).not.toHaveBeenCalled();
+    const ready = await f.port.confirmVerifiedEditor!(
+      f.context,
+      f.identity,
+      f.signal,
+    );
+    expect(ready?.binding).toEqual(f.binding);
+    expect(ready?.proof.aborted).toBe(false);
+    expect(f.beforeProof).toHaveBeenCalledTimes(2);
+    expect(f.confirmPhysical).toHaveBeenCalledOnce();
+    f.group.abort(new PersonVmError('LEASE_LOST'));
+    expect(ready?.proof.aborted).toBe(true);
+  } finally {
+    uninstall();
+  }
+});
+
 it('authorizes a retained route from the current database root for the exact VM and thread', async () => {
   const f = fixture();
   const identity = { ...f.identity, threadId: randomUUID() };

@@ -168,6 +168,38 @@ function defaultFeed() {
   }
   return currentFeed;
 }
+/** Admission owns its subscription, while the process owns the PG socket.
+ * A gap aborts every attached permit. A later request can use a fresh feed. */
+export async function watchPersonVmEntryAdmission(
+  personId: string,
+  changed: () => void,
+  signal: AbortSignal,
+  source = defaultFeed(),
+) {
+  const lost = new AbortController();
+  const detach = await source.subscribe(
+    {
+      changed(change) {
+        if (
+          change.table === 'person_virtual_machines' &&
+          change.personId === personId
+        )
+          changed();
+      },
+      lost(error) {
+        lost.abort(error);
+      },
+    },
+    signal,
+  );
+  return {
+    signal: lost.signal,
+    async close() {
+      detach();
+    },
+  };
+}
+
 /** Hint only. The production owner compares its own exact catalog before
  * resetting the retained browser connection. */
 export async function subscribeDEntrySkillChanges(

@@ -622,8 +622,17 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
                   result.status === 'rejected' ? [result.reason] : [],
                 );
               if (scheduleJoinFailure) failures.push(scheduleJoinFailure);
-              if (failures.length)
+              if (failures.length) {
+                console.warn('[d-entry.page-retirement]', {
+                  scopeId,
+                  operationId,
+                  stage: 'child_join_unknown',
+                  principal: results[0]?.status === 'rejected',
+                  catalog: results[1]?.status === 'rejected',
+                  schedule: Boolean(scheduleJoinFailure),
+                });
                 throw new AggregateError(failures, 'PRINCIPAL_JOIN_UNKNOWN');
+              }
             });
             fence();
             return closing;

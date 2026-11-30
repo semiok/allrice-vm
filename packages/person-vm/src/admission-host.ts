@@ -137,6 +137,7 @@ export class PersonVmAdmissionHost
   constructor(
     private readonly options: {
       shared: PostgresPersonVmAdmissionStore;
+      watchEntry?: PostgresPersonVmAdmissionStore['listen'];
       store: PersonVmStore;
       authority: PersonVmAuthority;
       leaseTtlMs: number;
@@ -947,11 +948,11 @@ export class PersonVmAdmissionHost
             owned.controller.abort(error);
           });
       };
-      const listener = await this.options.shared.listen(
-        permit.binding.personId,
-        verify,
-        current,
-      );
+      const personId = permit.binding.personId;
+      const listener =
+        permit.participant === 'entry' && this.options.watchEntry
+          ? await this.options.watchEntry(personId, verify, current)
+          : await this.options.shared.listen(personId, verify, current);
       const lost = () => owned.controller.abort(listener.signal.reason);
       listener.signal.addEventListener('abort', lost, { once: true });
       if (listener.signal.aborted) lost();

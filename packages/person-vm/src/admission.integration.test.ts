@@ -11,6 +11,10 @@ import {
   vi,
 } from 'vitest';
 import { createRuntimeFixtureDatabase } from '../../database/src/runtime.fixture.ts';
+import {
+  createDEntryAuthorityFeed,
+  watchPersonVmEntryAdmission,
+} from '../../database/src/d-entry-authority.ts';
 import { createPostgresPersonVmScheduledWakeStore } from '../../database/src/capabilities/person-vm-scheduled-wake.ts';
 import { PersonVmError, type PersonVmBinding } from './contract.ts';
 import { PersonVmService } from './person-vm.ts';
@@ -68,6 +72,7 @@ suite(
       afterCommit?: (name: string) => Promise<void>,
       afterClose?: (name: string) => void,
       unlistenFailure?: Error,
+      listenerEndFailure?: Error,
     ) {
       const names: string[] = [];
       const events: string[] = [];
@@ -89,9 +94,18 @@ suite(
           connection: { search_path: schema, application_name: name },
         });
         const end = sql.end.bind(sql);
-        sql.end = (options) => {
+        let endReported = false;
+        sql.end = async (options) => {
           events.push(name + ':end');
-          return end(options);
+          await end(options);
+          if (
+            listenerEndFailure &&
+            !endReported &&
+            events.includes(name + ':listen')
+          ) {
+            endReported = true;
+            throw listenerEndFailure;
+          }
         };
         if (afterCommit) {
           const unsafe = sql.unsafe.bind(sql);
@@ -162,7 +176,13 @@ suite(
         await admin?.end({ timeout: 2 });
       }
     });
-    async function setup(sharedFactory?: PersonVmSqlFactory, idleMs?: number) {
+    async function setup(
+      sharedFactory?: PersonVmSqlFactory,
+      idleMs?: number,
+      watchEntry?: Parameters<
+        PersonVmService['createAdmissionHost']
+      >[0]['watchEntry'],
+    ) {
       const physical = factory('physicalA'),
         remote = factory('physicalB');
       const open = sharedFactory ?? physical.open;
@@ -172,6 +192,7 @@ suite(
       let mono = 0;
       const host = h.service.createAdmissionHost({
         openSql: open,
+        watchEntry,
         idleMs,
         monotonic: () => mono,
       });
@@ -3786,6 +3807,111 @@ suite(
       expect(
         source.events.filter((event) => event === listenName + ':end'),
       ).toHaveLength(1);
+    });
+
+    it('retires six joined entries on an actual PG feed disconnect and reopens the same VM', async () => {
+      const notifyApplication = 'entry-retirement-' + randomUUID();
+      const url = new URL(process.env.ALLRICE_TEST_DATABASE_URL!);
+      url.searchParams.set('application_name', notifyApplication);
+      const feeds: ReturnType<typeof createDEntryAuthorityFeed>[] = [];
+      const openFeed = () => {
+        const feed = createDEntryAuthorityFeed(url.toString());
+        feeds.push(feed);
+        return feed;
+      };
+      let feed = openFeed();
+      const join = latch();
+      const sql = factory('entry-feed');
+      try {
+        const h = await setup(
+          sql.open,
+          undefined,
+          (personId, changed, active) => {
+            if (!feed.available) feed = openFeed();
+            return watchPersonVmEntryAdmission(personId, changed, active, feed);
+          },
+        );
+        const entries = [];
+        for (let index = 0; index < 6; index++)
+          entries.push(await permit(h, 'entry'));
+        const activities = entries.map((entry) => {
+          const entered = latch();
+          const cancelled = latch();
+          const active = own(
+            h.host.activate(
+              entry,
+              async (signal) => {
+                signal.addEventListener('abort', () => cancelled.resolve(), {
+                  once: true,
+                });
+                entered.resolve();
+                await join.promise;
+                return { cancelled: signal.aborted };
+              },
+              signal(),
+            ),
+          );
+          return { entered, cancelled, active };
+        });
+        await Promise.all(activities.map(({ entered }) => entered.promise));
+        expect(await counts(h.binding.personId)).toEqual([
+          { disposition: 'active', count: 6 },
+        ]);
+        const backends = await admin<
+          { pid: number }[]
+        >`select pid from pg_stat_activity where application_name=${notifyApplication}`;
+        expect(backends).toHaveLength(1);
+        await admin`select pg_terminate_backend(${backends[0]!.pid})`;
+        await Promise.all(activities.map(({ cancelled }) => cancelled.promise));
+        const finished = entries.map((entry) => own(h.host.finish(entry)));
+        expect(await counts(h.binding.personId)).toEqual([
+          { disposition: 'active', count: 6 },
+        ]);
+        join.resolve();
+        expect(
+          await Promise.all(activities.map(({ active }) => active)),
+        ).toEqual(entries.map(() => ({ cancelled: true })));
+        await Promise.all(finished);
+        expect(await counts(h.binding.personId)).toEqual([]);
+        expect(sql.events.filter((event) => event.endsWith(':listen'))).toEqual(
+          [],
+        );
+        const retry = await permit(h, 'entry');
+        await expect(
+          h.host.activate(retry, async () => h.binding, signal()),
+        ).resolves.toEqual(h.binding);
+        await h.host.finish(retry);
+        expect(feeds).toHaveLength(2);
+        expect(await counts(h.binding.personId)).toEqual([]);
+      } finally {
+        join.resolve();
+        await Promise.all(feeds.map((owner) => owner.close()));
+      }
+    });
+
+    it('retains the entry when its listener client does not confirm end', async () => {
+      const failure = Error('fixture client end acknowledgement lost');
+      const source = factory(
+        'entry-end',
+        undefined,
+        undefined,
+        undefined,
+        failure,
+      );
+      const h = await setup(source.open);
+      const entry = await permit(h, 'entry');
+      await expect(
+        h.host.activate(entry, async () => 'joined native work', signal()),
+      ).rejects.toBe(failure);
+      await expect(h.host.finish(entry)).rejects.toMatchObject({
+        code: 'CLEANUP_INCOMPLETE',
+      });
+      await expect(h.host.recoverPermit(entry, signal())).rejects.toMatchObject(
+        { code: 'CLEANUP_INCOMPLETE' },
+      );
+      expect(await counts(h.binding.personId)).toEqual([
+        { disposition: 'active', count: 1 },
+      ]);
     });
 
     it('epoch/revocation invalidation cancels a tracked transport but finish still joins it before releasing durable activity', async () => {

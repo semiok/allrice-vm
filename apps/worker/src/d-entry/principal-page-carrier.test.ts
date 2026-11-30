@@ -517,6 +517,60 @@ it('requires an exact current editor proof before accepting a warm socket', asyn
   expect(f.confirmVerifiedEditor).toHaveBeenCalledTimes(3);
 });
 
+it('settles a failed pre-acquire authority read and retries a warm page on the same VM', async () => {
+  const f = await fixture();
+  const reset = Object.assign(Error('fixture current authority SQL reset'), {
+    code: 'ECONNRESET',
+  });
+  const admittedOutcome = vi.fn();
+  vi.spyOn(f.data.admission.boundary, 'activate').mockImplementationOnce(
+    async (_permit, callback, signal) => {
+      vi.mocked(f.owner.assertCurrent).mockRejectedValueOnce(reset);
+      const outcome = await callback(signal);
+      admittedOutcome(outcome);
+      return outcome;
+    },
+  );
+  const first = f.connect(undefined, sessionToken, '&warm=1');
+  const firstMessage = messages(first);
+  await once(first, 'open');
+  send(first, {
+    type: 'open',
+    streamId: 'life',
+    endpoint: '$d-entry/page',
+    payload: { args: {} },
+  });
+  expect(await firstMessage()).toMatchObject({ type: 'error' });
+  expect(admittedOutcome).toHaveBeenCalledExactlyOnceWith({
+    ok: false,
+    error: reset,
+  });
+  expect(f.owner.acquirePrincipal).not.toHaveBeenCalled();
+  expect(f.data.admission.boundary.finish).toHaveBeenCalledOnce();
+
+  const retry = f.connect(undefined, sessionToken, '&warm=1');
+  const retryMessage = messages(retry);
+  await once(retry, 'open');
+  send(retry, {
+    type: 'open',
+    streamId: 'life',
+    endpoint: '$d-entry/page',
+    payload: { args: {} },
+  });
+  expect(await retryMessage()).toMatchObject({
+    type: 'item',
+    value: { type: 'opened' },
+  });
+  expect(f.owner.acquirePrincipal).toHaveBeenCalledOnce();
+  closePage(retry);
+  expect(await retryMessage()).toMatchObject({
+    type: 'item',
+    value: { type: 'closed' },
+  });
+  expect(await retryMessage()).toMatchObject({ type: 'end' });
+  expect(f.data.admission.boundary.finish).toHaveBeenCalledTimes(2);
+});
+
 it('replaces the borrowed root while keeping native employee events on the same channel', async () => {
   const f = await fixture();
   const previousRevocation = f.registerThread(f.selection.threadId);
