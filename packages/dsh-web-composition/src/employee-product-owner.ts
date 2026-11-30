@@ -42,6 +42,7 @@ import {
   readPageMessage,
   readWorkbenchAppearance,
   sendPageMessage,
+  setCreationSelection,
 } from '../../../apps/web/lib/d-entry/page-messages';
 import { readEmployeeDocument } from '../../../apps/web/lib/d-entry/profile-browser';
 import { readEmployeeMemoryPageWrites } from '../../../apps/web/lib/memory/employee-memory-page-writes';
@@ -129,6 +130,7 @@ export function installEmployeeProductOwner(ctx: Context) {
   let requestedCreation:
     | { requestId?: string; nativeId: string; selectionToken: string }
     | undefined;
+  let receivedCreationSelection: string | undefined;
   let reflectNativeTitle: (() => void) | undefined;
   let observeMemoryTurn: (() => void) | undefined;
   let beginNativeNavigation: (() => AbortSignal) | undefined;
@@ -713,6 +715,7 @@ export function installEmployeeProductOwner(ctx: Context) {
         };
         const onScope = (event: Event) => {
           if (signal.aborted) return;
+          setCreationSelection(document, undefined);
           cancelCreationSelection?.();
           const next = (event as CustomEvent<PageThreadScope>).detail;
           beginNativeNavigation?.();
@@ -874,7 +877,12 @@ export function installEmployeeProductOwner(ctx: Context) {
             if (typeof selectionToken !== 'string') return;
             const stillRequested = () =>
               readCreationSelection(document) === selectionToken;
-            if (!stillRequested()) return;
+            if (
+              !stillRequested() ||
+              receivedCreationSelection === selectionToken
+            )
+              return;
+            receivedCreationSelection = selectionToken;
             const failed = () => {
               if (!stillRequested()) return;
               if (requestedCreation?.selectionToken === selectionToken)
