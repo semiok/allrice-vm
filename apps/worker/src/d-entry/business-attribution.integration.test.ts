@@ -6,6 +6,7 @@ import {
 } from '@allrice/contracts';
 import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
 import type { ModelCallBinding } from '@allrice/model-gateway';
+import { MessageId } from '@deepseek-ai/dsh-llm';
 import {
   authenticateSession,
   createChatSession,
@@ -677,9 +678,9 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
           { schedule_id: 'native-schedule', reminder_prompt: mention },
         ]);
       const nativeMessage = {
-        id: 'scheduled-message',
+        id: MessageId('scheduled-message'),
         role: 'user' as const,
-        source: { kind: 'schedule' as const },
+        source: { kind: 'user' as const },
         content: [{ type: 'text' as const, text: frame }],
       };
       const receipt = [

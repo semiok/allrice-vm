@@ -72,10 +72,12 @@ function collectMentions(
   };
   try {
     for (const [index, message] of messages.entries()) {
-      if (message.role !== 'user' || !message.id) continue;
+      if (!message.id) continue;
       const texts: string[] = [];
       const scheduleDigest = scheduled.get(message.id);
-      if (message.source?.kind === 'schedule' && scheduleDigest !== undefined) {
+      if (scheduleDigest !== undefined) {
+        if (message.role !== 'user' && message.role !== 'developer')
+          throw deny();
         const body = message.content[0];
         if (
           message.content.length !== 1 ||
@@ -95,7 +97,11 @@ function collectMentions(
           )
           .parse(JSON.parse(encoded.slice(marker.length))))
           texts.push(reminder_prompt);
-      } else if (message.source?.kind === 'user' && adopted.has(message.id)) {
+      } else if (
+        message.role === 'user' &&
+        message.source?.kind === 'user' &&
+        adopted.has(message.id)
+      ) {
         for (const block of message.content)
           if (block?.type === 'text' && typeof block.text === 'string')
             texts.push(block.text);

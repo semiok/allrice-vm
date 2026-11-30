@@ -227,7 +227,7 @@ it('uses the exact live account proof without requiring an old employee profile 
   const f = fixture();
   const admitted = issued(f);
   f.hasAccountAttribution.mockImplementation((call) => call === admitted.call);
-  db.pin.mockRejectedValue(new DataAccessError('not_found'));
+  db.pin.mockRejectedValue(new Database.DataAccessError('not_found'));
   await expect(admitted.allow()).resolves.toBeUndefined();
   expect(f.assertCall).toHaveBeenCalledWith(
     admitted.call,
