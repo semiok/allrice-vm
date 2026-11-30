@@ -45,7 +45,9 @@ const ready = (
   host,
   jobId: 'job-' + host.generation,
 });
-const exited = (host: DEntryAccountHostKey): DEntryAccountHostStop => ({
+const exited = (
+  host: DEntryAccountHostKey,
+): DEntryAccountHostStop & { kind: 'job-joined' } => ({
   kind: 'job-joined',
   host,
   jobId: 'job-' + host.generation,
@@ -586,6 +588,36 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
       store.withWriter(current.host, async () => true),
     ).resolves.toBe(true);
     expect(port.launch).toHaveBeenCalledTimes(1);
+
+    now += PERSON_VM_IDLE_MS;
+    const interrupted = await withPhysicalFreeze(vm.personId, (freezeOwner) =>
+      store.beginIdleStop(current.host, {
+        freezeOwner,
+        continuousSince: new Date(time),
+        continuousMs: PERSON_VM_IDLE_MS,
+        nextWakeAt: null,
+      }),
+    );
+    expect(interrupted).toEqual(expect.any(String));
+    jobs.set(current.host.generation, {
+      ...observation,
+      stopId: interrupted!,
+      joined: exited(current.host),
+    });
+    port.launch.mockImplementationOnce(async (host) => {
+      // Automatic replacement must never reopen the dead writer.
+      expect(await store.read(vm.personId)).toMatchObject({
+        phase: 'starting',
+        key: host,
+      });
+      await expect(
+        store.withWriter(current.host, async () => true),
+      ).rejects.toThrow('D_ENTRY_ACCOUNT_HOST_FENCE');
+      return ready(host);
+    });
+    const afterDeath = await restartedWorker.reconcile(vm, signal());
+    expect(afterDeath.kind).toBe('ready');
+    expect(port.launch).toHaveBeenCalledTimes(2);
   }, 20_000);
 
   it('reclaims an orphaned pre-dispatch idle freeze only after the physical lock joins', async () => {

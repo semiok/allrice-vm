@@ -31,6 +31,7 @@ export type DEntryAccountProcessObservation =
       stopId: string;
       freezeOwner: string | null;
       orphanedFreeze?: true;
+      joined?: DEntryAccountHostStop & { kind: 'job-joined' };
     }>;
 
 export type DEntryAccountNativeRecoveryProof = Readonly<{
@@ -80,7 +81,7 @@ export interface DEntryAccountHostProcessPort {
     host: DEntryAccountHostKey,
     lifetime: AbortSignal,
   ): Promise<DEntryAccountProcessObservation>;
-  /** Return idle-undispatched only with a still-live exact Host and a
+  /** Return idle-undispatched only with an exact live or joined Host and
    * released native/scheduler freeze. For a retained physical owner, also
    * supply orphanedFreeze and the original freeze token. SQL requires the
    * physical advisory lock to have joined and no canonical stop dispatch audit. */
@@ -198,11 +199,14 @@ export function createAccountHostSupervisor(input: {
     vm: DEntryAccountVm,
     native: DEntryAccountProcessObservation,
     signal: AbortSignal,
-  ): Promise<Admission> {
+  ): Promise<Admission | null> {
     signal.throwIfAborted();
     if (native.kind === 'stopped') {
-      if (sameDEntryAccountHost(record.key, native.proof.host))
-        await store.confirmStopped(native.proof);
+      if (
+        sameDEntryAccountHost(record.key, native.proof.host) &&
+        (await store.confirmStopped(native.proof))
+      )
+        return null;
     } else if (
       native.kind === 'idle-undispatched' &&
       record.phase === 'stopping' &&
@@ -215,8 +219,9 @@ export function createAccountHostSupervisor(input: {
         native.stopId,
         native.freezeOwner,
         native.orphanedFreeze === true,
+        native.joined,
       );
-      return { kind: 'ready', host: record.key };
+      return native.joined ? null : { kind: 'ready', host: record.key };
     } else if (
       native.kind === 'ready' &&
       record.phase !== 'stopping' &&
@@ -247,21 +252,21 @@ export function createAccountHostSupervisor(input: {
         lifetime.throwIfAborted();
       }
       const native = await port.launch(record.key, lifetime);
-      return observe(record, vm, native, lifetime);
+      return (
+        (await observe(record, vm, native, lifetime)) ?? {
+          kind: 'waiting',
+          host: record.key,
+        }
+      );
     }
     const observed = await port.observe(record, checking);
-    checking.throwIfAborted();
-    if (
-      retryAfterStop &&
-      observed.kind === 'stopped' &&
-      sameDEntryAccountHost(record.key, observed.proof.host) &&
-      (await store.confirmStopped(observed.proof))
-    ) {
-      // This foreground/schedule demand is still outstanding. Consume the
-      // confirmed predecessor and retry once under the current physical VM.
-      return acquire(vm, checking, false);
-    }
-    return observe(record, vm, observed, checking);
+    const status = await observe(record, vm, observed, checking);
+    if (status) return status;
+    // This foreground/schedule demand is still outstanding. Consume the
+    // confirmed predecessor and retry once under the current physical VM.
+    return retryAfterStop
+      ? acquire(vm, checking, false)
+      : { kind: 'waiting', host: record.key };
   }
 
   async function stopIdle(
@@ -322,11 +327,12 @@ export function createAccountHostSupervisor(input: {
     }
     const native = await port.observe(row, checking);
     const status = await observe(row, vm, native, checking);
-    if (native.kind === 'stopped') {
+    if (!status) {
       const after = await store.read(vm.personId);
       // An idle Host stays asleep until explicit foreground/scheduler demand.
       if (after?.phase === 'stopped' && after.stopReason === 'crash')
         return acquire(vm, checking);
+      return { kind: 'wake-required' };
     }
     if (row.phase === 'running' && status.kind === 'ready')
       return stopIdle(row, checking);

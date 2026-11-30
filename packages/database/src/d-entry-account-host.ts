@@ -396,6 +396,7 @@ export function createDEntryAccountHostStore(
       stopId: string,
       freezeOwner: string | null,
       orphaned = false,
+      joined?: DEntryAccountHostStop & { kind: 'job-joined' },
     ) {
       return sql.begin(async (tx) => {
         if (orphaned) {
@@ -414,20 +415,25 @@ export function createDEntryAccountHostStore(
               and lease_owner=${freezeOwner} returning vm_id`;
           if (!vm) denied();
         } else await lockCurrentVm(tx, key, freezeOwner);
-        await exact(tx, key, ['stopping']);
+        const existing = await exact(tx, key, ['stopping']);
+        if (
+          joined &&
+          (!sameDEntryAccountHost(key, joined.host) ||
+            existing.jobId !== joined.jobId)
+        )
+          denied();
         const [row] = await tx`update allrice_d_entry_account_hosts
-          set phase='running',stop_reason=null,stop_id=null,stop_freeze_owner=null,stop_dispatched=false,
-            last_activity_at=${await now(tx)}
+          set phase=${joined ? 'stopped' : 'running'},stop_reason=${joined ? 'crash' : null},
+            stop_receipt=${joined?.receiptId ?? null},stop_id=null,stop_freeze_owner=null,
+            stop_dispatched=false,last_activity_at=${await now(tx)}
           where person_id=${key.personId} and generation=${key.generation}
             and stop_id=${stopId} and stop_reason='idle'
             and (not ${orphaned} or (
-              stop_freeze_owner=${freezeOwner} and (
-                not stop_dispatched or not exists (
-                  select 1 from person_vm_audit a
-                  where a.person_id=${key.personId} and a.organization_id=${key.organizationId}
-                    and a.vm_id=${key.vmId} and a.lease_epoch=${key.leaseEpoch}
-                    and a.request_id=${stopId}
-                )
+              stop_freeze_owner=${freezeOwner} and not exists (
+                select 1 from person_vm_audit a
+                where a.person_id=${key.personId} and a.organization_id=${key.organizationId}
+                  and a.vm_id=${key.vmId} and a.lease_epoch=${key.leaseEpoch}
+                  and a.request_id=${stopId}
               )
             ))
           returning person_id`;
