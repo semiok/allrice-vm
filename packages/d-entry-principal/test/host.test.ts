@@ -145,7 +145,10 @@ it('keeps the native terminal reservation while a create or login cleanup is sti
             endpoint,
             args:
               endpoint === 'terminal/create'
-                ? { agentId: 'root', request: { id: 'fixture-pty' } }
+                ? {
+                    agentId: 'root',
+                    request: { id: 'fixture-pty', cols: 80, rows: 24 },
+                  }
                 : { agentId: 'root', id: 'fixture-pty' },
           },
         },
