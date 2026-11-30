@@ -10,6 +10,9 @@ import {
 import { join } from 'node:path';
 import { realpath } from 'node:fs/promises';
 import { afterEach, expect, it } from 'vitest';
+import { MicrosandboxPersonVm } from './microsandbox.ts';
+import { PersonVmService } from './person-vm.ts';
+import { context, harness } from './test-support.ts';
 import {
   assertReadonlyArtifactInspection,
   assertReadonlyGuestMounts,
@@ -17,6 +20,7 @@ import {
   createReadonlyVolumeResolver,
   readonlyArtifactMounts,
   readonlyArtifactReference,
+  READONLY_GUEST_MOUNT_PROBE,
   type PersonVmLaunchProfile,
   type ReadOnlyVolume,
 } from './readonly-artifact.ts';
@@ -94,6 +98,7 @@ async function library() {
     selected,
     resolve,
     dynamic,
+    probeSha256: createHash('sha256').update(executable).digest('hex'),
   };
 }
 
@@ -174,16 +179,16 @@ it('pins both volumes by publisher ID, digest and physical path across native ge
   await expect(f.resolve(f.selected, signal)).rejects.toMatchObject(failure);
 });
 
-it('checks both saved and live native mounts as exact sets, with guest proof', async () => {
-  const f = await library();
-  const launch = await f.resolve(f.selected, signal);
+function sealedConfig(
+  launch: Awaited<ReturnType<ReturnType<typeof createReadonlyVolumeResolver>>>,
+) {
   const mounts = readonlyArtifactMounts(
     undefined,
     undefined,
     undefined,
     launch,
   );
-  const config = {
+  return {
     image: {
       Oci: {
         reference: imageDigest.replace(
@@ -214,6 +219,18 @@ it('checks both saved and live native mounts as exact sets, with guest proof', a
           }),
     })),
   };
+}
+
+it('checks both saved and live native mounts as exact sets, with guest proof', async () => {
+  const f = await library();
+  const launch = await f.resolve(f.selected, signal);
+  const mounts = readonlyArtifactMounts(
+    undefined,
+    undefined,
+    undefined,
+    launch,
+  );
+  const config = sealedConfig(launch);
   const snapshot = {
     name: 'allrice-test',
     status: 'Running',
@@ -297,4 +314,100 @@ it('checks both saved and live native mounts as exact sets, with guest proof', a
     expect(() => assertReadonlyGuestMounts(bad, mounts)).toThrow(
       expect.objectContaining(failure),
     );
+});
+
+it('rejects real startup orchestration before readiness and stops and detaches just the failed VM', async () => {
+  const f = await library();
+  const launch = await f.resolve(f.selected, signal);
+  const home = join(f.dir, 'owned-vm');
+  await mkdir(home);
+  const socket = await mkdtemp('/tmp/v');
+  dirs.push(socket);
+  const rc = context();
+  const h = harness();
+  const attach = h.disk.attach;
+  const inspectMount = h.disk.inspectMount!;
+  h.disk.attach = async (...args) => {
+    await attach(...args);
+    return home;
+  };
+  h.disk.inspectMount = async (...args) => {
+    const view = await inspectMount(...args);
+    return view.state === 'attached' ? { ...view, mount: home } : view;
+  };
+  let name: string | undefined;
+  let state = 'Absent';
+  const seen: string[] = [];
+  const config = sealedConfig(launch);
+  const native = new MicrosandboxPersonVm({
+    binary: '/fixture/msb',
+    libkrunfw: '/fixture/libkrunfw',
+    agentd: '/fixture/agentd',
+    image: profile.imageRef,
+    memoryMiB: 4096,
+    socketRoot: socket,
+    rootDiskGiB: 8,
+    launch: {
+      artifactRoot: f.dir,
+      probeSha256: f.probeSha256,
+      organizationId: rc.organizationId,
+      profile: f.selected,
+    },
+    runner: async ({ args }) => {
+      seen.push(args[0]!);
+      switch (args[0]) {
+        case '--version':
+          return 'msb 0.7.16';
+        case 'pull':
+          return '';
+        case 'list':
+          return JSON.stringify(name ? [{ name, status: state }] : []);
+        case 'create':
+          name = args[args.indexOf('--name') + 1];
+          state = 'Running';
+          return '';
+        case 'inspect':
+          return JSON.stringify({
+            name,
+            config,
+            active_config: config,
+            status: state,
+            pending_changes: [],
+          });
+        case 'exec':
+          expect(args).toContain('--detach');
+          expect(args[args.indexOf('--workdir') + 1]).toBe(
+            '/opt/allrice/readonly-volume-probe',
+          );
+          expect(args.at(-1)).toBe(READONLY_GUEST_MOUNT_PROBE);
+          return 'job-owned-vm';
+        case 'wait':
+          return JSON.stringify({ code: 0, timed_out: false, success: true });
+        case 'logs':
+          return JSON.stringify({
+            id: 'job-owned-vm',
+            s: 'stdout',
+            e: null,
+            d: 'missing Guest proof',
+          });
+        case 'stop':
+          expect(args[1]).toBe(name);
+          state = 'Stopped';
+          return '';
+        default:
+          throw Error('Unexpected fixture command ' + args[0]);
+      }
+    },
+  });
+  const service = new PersonVmService({ ...h.options, native });
+  await expect(
+    service.prewarm(rc, { trigger: 'page' }, signal),
+  ).rejects.toMatchObject(failure);
+  expect(seen).toEqual(
+    expect.arrayContaining(['create', 'exec', 'wait', 'logs', 'stop']),
+  );
+  expect(h.log).toContain('disk:detach');
+  expect(h.log).not.toContain('runtime:start');
+  expect(state).toBe('Stopped');
+  await expect(f.resolve(f.selected, signal)).resolves.toEqual(launch);
 });

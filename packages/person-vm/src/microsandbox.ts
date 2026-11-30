@@ -712,7 +712,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       {
         executable: READONLY_GUEST_MOUNT_PROBE,
         args: [],
-        workdir: '/',
+        workdir: dirname(READONLY_GUEST_MOUNT_PROBE),
       },
     );
     const exit = await job.wait(signal).catch(async (error) => {
