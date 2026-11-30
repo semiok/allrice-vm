@@ -284,12 +284,25 @@ async function spawnMicrosandboxJob(
           if (!deadline.aborted) throw error;
         }
       }
-      const result: unknown = JSON.parse(
-        await command(
+      const watch = recheck ? AbortSignal.any([signal, recheck]) : signal;
+      const probe = AbortSignal.any([
+        watch,
+        AbortSignal.timeout(input.cleanupTimeoutMs),
+      ]);
+      let result: unknown;
+      try {
+        const output = await command(
           ['inspect', name, '--job', jobId, '--format', 'json'],
-          signal,
-        ),
-      );
+          probe,
+        );
+        probe.throwIfAborted();
+        result = JSON.parse(output);
+      } catch (error) {
+        signal.throwIfAborted();
+        // The CLI runner joins the interrupted probe before the exact check.
+        if (recheck?.aborted) continue;
+        throw error;
+      }
       signal.throwIfAborted();
       if (
         !result ||
@@ -299,12 +312,18 @@ async function spawnMicrosandboxJob(
         !('state' in result)
       )
         throw new PersonVmError('PROVIDER_FAILED');
-      if (result.state === 'exited') return nativeWait(jobId, signal);
+      if (result.state === 'exited')
+        return nativeWait(
+          jobId,
+          AbortSignal.any([
+            signal,
+            AbortSignal.timeout(input.cleanupTimeoutMs),
+          ]),
+        );
       if (result.state !== 'running' && result.state !== 'starting')
         throw new PersonVmError('PROVIDER_FAILED');
-      const wake = recheck ? AbortSignal.any([signal, recheck]) : signal;
       try {
-        await sleep(60_000, undefined, { signal: wake, ref: false });
+        await sleep(60_000, undefined, { signal: watch, ref: false });
       } catch (error) {
         signal.throwIfAborted();
         if (!recheck?.aborted) throw error;

@@ -127,7 +127,9 @@ else if(a[0]==='create'||a[0]==='restore'){
 else if(a[0]==='inspect'){
  if(a.includes('--job')){
   const id=a[a.indexOf('--job')+1],job=v.jobs[id];
-  console.log(JSON.stringify({version:1,id:job.inspectId??id,pid:4242,runtime_boot_id:'fixture-native-boot',state:job.state??'running',exit_code:job.code,timed_out:false}));return;
+  if(job.inspectHangs) setInterval(()=>{},1000);
+  else console.log(JSON.stringify({version:1,id:job.inspectId??id,pid:4242,runtime_boot_id:'fixture-native-boot',state:job.state??'running',exit_code:job.code,timed_out:false}));
+  return;
  }
  const ports=v.ports??[],active=(mode.startsWith('web-inspect')||(v.retained&&mode==='retained-web-drift'))?[]:ports;
  const mounts=v.mounts??[],activeMounts=(mode==='artifact-inspect-drift'||(v.retained&&mode==='retained-mount-drift'))?mounts.map(m=>({...m,options:{...m.options,readonly:false}})):mounts;
@@ -563,7 +565,13 @@ describe('Microsandbox public CLI protocol through real child processes (no actu
     procRoot: '/proc',
     receiptDirectory: '/work/memory/receipts',
   };
-  it.each(['exited on loss', 'still running', 'lost', 'mismatch'] as const)(
+  it.each([
+    'exited on loss',
+    'hanging inspection',
+    'still running',
+    'lost',
+    'mismatch',
+  ] as const)(
     'observes the exact retained job without a steady-state wait: %s',
     async (result) => {
       const f = await bootstrapFixture('cancel-retained-command');
@@ -588,13 +596,20 @@ describe('Microsandbox public CLI protocol through real child processes (no actu
         owner = new AbortController();
       const before = (await f.calls()).length;
       const stateFile = join(f.mount, 'host-home/state.json');
-      async function setJob(state: string, code: number, inspectId?: string) {
+      async function setJob(props: {
+        state?: string;
+        code?: number;
+        inspectId?: string;
+        inspectHangs?: boolean;
+      }) {
         const snapshot = JSON.parse(await readFile(stateFile, 'utf8'));
-        Object.assign(snapshot.jobs[launch.jobId], { state, code, inspectId });
+        Object.assign(snapshot.jobs[launch.jobId], props);
         await writeFile(stateFile, JSON.stringify(snapshot));
       }
-      if (result === 'lost') await setJob('lost', 0);
-      if (result === 'mismatch') await setJob('exited', 7, 'different-job');
+      if (result === 'lost') await setJob({ state: 'lost' });
+      if (result === 'mismatch')
+        await setJob({ state: 'exited', code: 7, inspectId: 'different-job' });
+      if (result === 'hanging inspection') await setJob({ inspectHangs: true });
       const observed = launch.observeExit!(owner.signal, carrier.signal);
       void observed.catch(() => {});
       try {
@@ -608,9 +623,11 @@ describe('Microsandbox public CLI protocol through real child processes (no actu
         await vi.waitFor(async () => {
           expect((await f.calls()).slice(before)).toEqual([inspect]);
         });
-        if (result === 'exited on loss') await setJob('exited', 7);
+        const exits =
+          result === 'exited on loss' || result === 'hanging inspection';
+        if (exits) await setJob({ state: 'exited', code: 7 });
         carrier.abort();
-        if (result === 'exited on loss') {
+        if (exits) {
           await expect(observed).resolves.toEqual({
             exitCode: 7,
             timedOut: false,
