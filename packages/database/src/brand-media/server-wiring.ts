@@ -29,8 +29,10 @@ import {
   type RequestContext,
 } from '@allrice/contracts';
 import { getDatabase } from '../core/client.ts';
+import { assertLegacyBrowserWriter } from '../d-entry-release-policy.ts';
 import { readContentPrincipal } from '../content-maintenance.ts';
 import { DataAccessError } from '../data.ts';
+import { isPlatformAdmin } from '../platform-authority.ts';
 import {
   readLiveEmployeePanelIdentity,
   requireEmployeePanelsAccess,
@@ -85,7 +87,6 @@ import {
 } from '../skill-bundles.ts';
 import {
   createChatSession,
-  assertLegacyBrowserWriter,
   sendChatMessage,
   linkFileToSession,
 } from '../workspace/service.ts';
@@ -116,7 +117,7 @@ async function holdDEntryBrandMediaThread(
 ) {
   access.signal.throwIfAborted();
   const { threadId } = access.identity;
-  if (!threadId || !context.sessionId)
+  if (!threadId || !context.sessionId || (await isPlatformAdmin(context, tx)))
     throw new DataAccessError('authorization_denied');
   const current = await requireEmployeePanelsAccess(
     {
@@ -465,6 +466,7 @@ export async function commandBrandMediaUser(
   return transaction(db, async (tx) => {
     const scope = await requireBrandContentScope(tx, context, input, true);
     if (access) await holdDEntryBrandMediaThread(tx, context, scope, access);
+    else await assertLegacyBrowserWriter(context, tx);
     await requireEmployeeModuleBinding(
       tx,
       scope,
@@ -531,23 +533,16 @@ export async function readBrandMedia(
         'user',
         false,
       );
-      if (access) {
-        const { identity } = access;
-        const active = await readLiveEmployeePanelIdentity(tx, context, {
-          workspaceId: scope.workspaceId,
-          employeeInstanceId: scope.instanceId,
-          threadId: identity.threadId,
-        });
-        if (!sameDEntryIdentity(identity, active))
-          throw new DataAccessError('authorization_denied');
-      }
-      await requireEmployeeModuleBinding(
-        tx,
-        scope,
-        brandMediaRelease,
-        access?.bindingRevision,
-        false,
-      );
+      if (access)
+        await requireDEntryBrandMediaReadAccess(context, scope, access, tx);
+      else
+        await requireEmployeeModuleBinding(
+          tx,
+          scope,
+          brandMediaRelease,
+          undefined,
+          false,
+        );
       const result = BrandMediaReadResultSchema.parse(
         await readBrandMediaRecords(tx, scope, input),
       );
@@ -570,6 +565,39 @@ export async function readBrandMedia(
     },
     true,
   );
+}
+
+/** Call from a snapshot read that returns the protected business data. */
+export async function requireDEntryBrandMediaReadAccess(
+  context: BrandContentIdentity,
+  {
+    workspaceId,
+    instanceId,
+  }: Pick<BrandMediaScope, 'workspaceId' | 'instanceId'>,
+  { identity, bindingRevision, signal }: DEntryBrandMediaAccess,
+  tx: Tx,
+) {
+  signal.throwIfAborted();
+  const active = await readLiveEmployeePanelIdentity(tx, context, {
+    workspaceId,
+    employeeInstanceId: instanceId,
+    threadId: identity.threadId,
+  });
+  if (!sameDEntryIdentity(identity, active))
+    throw new DataAccessError('authorization_denied');
+  await requireEmployeeModuleBinding(
+    tx,
+    {
+      organizationId: identity.organizationId,
+      ownerId: identity.personId,
+      workspaceId,
+      instanceId,
+    },
+    brandMediaRelease,
+    bindingRevision,
+    false,
+  );
+  signal.throwIfAborted();
 }
 
 /** Existing grants are computed before calling this adapter. Module Skill

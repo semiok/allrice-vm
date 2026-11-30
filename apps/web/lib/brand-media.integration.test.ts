@@ -100,6 +100,7 @@ import {
   finishReferenceProcessing,
 } from '../../../packages/database/src/reference-processing.ts';
 import {
+  commandBrandMediaUser,
   readBrandMedia,
   readBrandMediaRuns,
   freezeBrandMediaModule,
@@ -114,11 +115,13 @@ import {
   completeJob,
   failJob,
 } from '../../../packages/database/src/execution/queue.ts';
+import * as runtimeQueue from '../../../packages/database/src/execution/queue.ts';
 import { readFrozenSkillResource } from '../../../packages/database/src/skill-bundles.ts';
 import * as runtimeStorage from './storage/runtime';
 import * as uploadHttp from '../app/api/v1/workbench/files/route';
 import * as imagePreviewHttp from '../app/api/v1/workbench/files/[id]/preview/route';
 import * as imageDownloadHttp from '../app/api/v1/workbench/files/[id]/download/route';
+import * as workbenchFileHttp from '../app/api/v1/workbench/files/[id]/route';
 import * as catalog from '../app/api/v1/employee-instances/[id]/modules/route';
 import * as business from '../app/api/v1/employee-instances/[id]/brand-media/route';
 import * as nativeBusiness from '../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/workspace/route';
@@ -601,6 +604,40 @@ suite(
         publicationPlatforms: ['wechat', 'xiaohongshu'],
         truncated: false,
       });
+      const platformEmail = `platform-${randomUUID()}@example.test`;
+      const platformSetting = process.env.ALLRICE_PLATFORM_ADMIN_EMAILS;
+      const [viewer] =
+        await f.db`select email from allrice_users where id=${a.context.actor.id}`;
+      process.env.ALLRICE_PLATFORM_ADMIN_EMAILS = platformEmail;
+      await f.db`update allrice_users set email=${platformEmail} where id=${a.context.actor.id}`;
+      const access = {
+        identity,
+        bindingRevision: binding.revision,
+        signal: new AbortController().signal,
+      };
+      try {
+        await expect(
+          readBrandMedia(
+            a.context,
+            { ...a.scope, view: 'topics' },
+            undefined,
+            access,
+          ),
+        ).rejects.toMatchObject({ code: 'authorization_denied' });
+        await expect(
+          commandBrandMediaUser(
+            a.context,
+            { ...a.scope, ...topicInput(a) },
+            undefined,
+            access,
+          ),
+        ).rejects.toMatchObject({ code: 'authorization_denied' });
+      } finally {
+        await f.db`update allrice_users set email=${viewer!.email} where id=${a.context.actor.id}`;
+        if (platformSetting === undefined)
+          delete process.env.ALLRICE_PLATFORM_ADMIN_EMAILS;
+        else process.env.ALLRICE_PLATFORM_ADMIN_EMAILS = platformSetting;
+      }
       const staleGeneration = await business.POST(
         request(a, 'brand-media', {
           ...a.scope,
@@ -617,10 +654,15 @@ suite(
         where owner_id=${a.context.actor.id} and title='品牌自媒体'`,
       ).toHaveLength(0);
       const withdrawn = await reference(a);
-      const savedTopic = await command(a, {
-        ...topicInput(a),
-        references: [withdrawn],
-      });
+      const createdTopic = await nativeBusiness.POST(
+        nativeRequest('', {
+          ...topicInput(a),
+          references: [withdrawn],
+        }),
+        route,
+      );
+      expect(createdTopic.status).toBe(200);
+      const savedTopic = await createdTopic.json();
       if (savedTopic.result.kind !== 'topic') throw Error('Expected a topic');
       const { topic } = savedTopic.result;
       const [policyRow] =
@@ -654,7 +696,7 @@ suite(
         route,
       );
       expect(blockedDraft.status).toBe(409);
-      await command(a, start, 409);
+      await command(a, start, 403);
       expect(
         await f.db`select id from allrice_brand_media_articles where topic_id=${topic.id}`,
       ).toHaveLength(0);
@@ -666,6 +708,31 @@ suite(
         contentBase64: bytes.toString('base64'),
       };
       const storage = runtimeFixtureStorage(f.db);
+      const historical = await createStorageMetadata(a.context, {
+        id: randomUUID(),
+        workspaceId: selection.workspaceId,
+        category: 'uploads',
+        mediaType: uploadInput.mediaType,
+        sizeBytes: bytes.length,
+        checksum: `sha256:${createHash('sha256').update(bytes).digest('hex')}`,
+        visibility: 'private',
+        retentionUntil: null,
+        immutable: true,
+      });
+      await storage.put(historical.object, new Blob([bytes]).stream());
+      await markStorageReady(a.context, historical.object.id);
+      const historicalUrl = new URL(nativeRequest().url);
+      historicalUrl.pathname = `/api/v1/workbench/files/${historical.object.id}`;
+      const historicalResponse = await workbenchFileHttp.GET(
+        new Request(historicalUrl, { headers: nativeRequest().headers }),
+        { params: Promise.resolve({ id: historical.object.id }) },
+      );
+      expect(historicalResponse.status).toBe(200);
+      expect(await historicalResponse.json()).toMatchObject({
+        viewerId: a.context.actor.id,
+        objectId: historical.object.id,
+        checksum: historical.object.checksum,
+      });
       const transient = vi
         .spyOn(storage, 'put')
         .mockRejectedValueOnce(new Error('Synthetic storage rejection'));
@@ -676,6 +743,24 @@ suite(
         ).toBe(500);
       } finally {
         transient.mockRestore();
+      }
+      const cancelled = new AbortController();
+      const uploadBytes = storage.put.bind(storage);
+      const disconnect = vi
+        .spyOn(storage, 'put')
+        .mockImplementationOnce(async (file, stream) => {
+          await uploadBytes(file, stream);
+          cancelled.abort();
+        });
+      try {
+        const cancelledResponse = await nativeUpload.POST(
+          nativeRequest('/files', uploadInput, cancelled.signal),
+          route,
+        );
+        expect(cancelledResponse.ok).toBe(false);
+        expect(disconnect).toHaveBeenCalledOnce();
+      } finally {
+        disconnect.mockRestore();
       }
       const upload = await nativeUpload.POST(
         nativeRequest('/files', uploadInput),
@@ -804,11 +889,10 @@ suite(
           await put(object, new Blob([bytes]).stream());
           expect(await storage.exists(object)).toBe(true);
           await f.db`update allrice_storage_objects set updated_at=clock_timestamp()-interval '6 minutes' where id=${object.id}`;
-          await sweepDEntryNativeDeliveryReservations(
-            storage,
-            stop.signal,
-            f.db,
-          );
+          await Promise.all([
+            sweepDEntryNativeDeliveryReservations(storage, stop.signal, f.db),
+            sweepDEntryNativeDeliveryReservations(storage, stop.signal, f.db),
+          ]);
           expect(await storage.exists(object)).toBe(false);
           expect(
             await f.db`select action from allrice_audit_events where resource_id=${object.id}
@@ -1598,7 +1682,8 @@ suite(
       );
       await command(a, { ...topicInput(a), references: [foreign] }, 409);
       const input = { ...topicInput(a), references: [selected] };
-      await command(a, input);
+      const saved = await command(a, input);
+      if (saved.result.kind !== 'topic') throw Error('Expected a topic');
       await command(a, input);
       const [policy] =
         await f.db`select revision from allrice_workbench_file_policies where reference_source_id=${selected.sourceId}`;
@@ -1610,6 +1695,17 @@ suite(
       });
       await read(a, { view: 'topics' }, 409);
       await command(a, input, 409);
+      await command(
+        a,
+        {
+          operation: 'article.start',
+          topicId: saved.result.topic.id,
+          expectedRevision: saved.result.topic.revision,
+          requirements: '核对已撤销的固定参考',
+          references: [],
+        },
+        409,
+      );
     });
 
     it('preserves deliverables when removing an image or deleting an article and rejects fabricated image generation receipts', async () => {
@@ -2086,6 +2182,41 @@ suite(
         error?: { code: string; message: string };
       };
     }
+    it('refuses the first legacy BrandMedia Run when the 4.0 release commits between message persistence and enqueue', async () => {
+      const a = await generationActor();
+      const intent = candidateIntent(a);
+      const before =
+        await f.db`select id from allrice_runs where owner_id=${a.context.actor.id} order by id`;
+      const enqueue = runtimeQueue.enqueueRun;
+      const lateRelease = vi
+        .spyOn(runtimeQueue, 'enqueueRun')
+        .mockImplementationOnce(async (context, input, options) => {
+          const policy = {
+            revision: randomUUID(),
+            defaultGeneration: '3.x',
+            selections: [
+              {
+                organizationId: a.context.organizationId,
+                personId: a.context.actor.id,
+              },
+            ],
+          };
+          await f.db`insert into allrice_settings(scope_type,key,value) values('system','d_entry_rollout_policy',${f.db.json(policy)})
+            on conflict(scope_type,scope_id,key) do update set value=excluded.value`;
+          return enqueue(context, input, options);
+        });
+      try {
+        expect((await generate(a, intent, 403)).error?.code).toBe(
+          'AUTHORIZATION_DENIED',
+        );
+        expect(lateRelease).toHaveBeenCalledOnce();
+        expect(
+          await f.db`select id from allrice_runs where owner_id=${a.context.actor.id} order by id`,
+        ).toEqual(before);
+      } finally {
+        lateRelease.mockRestore();
+      }
+    });
     async function execution(
       a: Actor,
       sent: Awaited<ReturnType<typeof generate>>,

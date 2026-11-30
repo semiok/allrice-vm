@@ -436,22 +436,29 @@ export async function sweepDEntryNativeDeliveryReservations(
         where id=${row.id} and state='deleted'`;
       continue;
     }
-    if (row.category === 'uploads') {
-      // A prior deletion cannot fence a late external put. Revisit these
-      // tombstones in bounded batches, oldest observation first.
-      await db`update allrice_storage_objects set updated_at=clock_timestamp()
-        where id=${row.id} and state='deleted'`;
-    }
     const action =
       row.category === 'uploads'
         ? 'workbench.file.upload.swept'
         : 'artifact.native_delivery.swept';
-    await db`insert into allrice_audit_events
+    await db.begin(async (tx) => {
+      // Keep the network deletion outside the transaction. Once it succeeds,
+      // workers serialize just the acknowledgement and its audit event.
+      const [tombstone] = await tx`select id from allrice_storage_objects
+        where id=${row.id} and state='deleted' for update`;
+      if (!tombstone) return;
+      if (row.category === 'uploads') {
+        // A prior deletion cannot fence a late external put. Revisit these
+        // tombstones in bounded batches, oldest observation first.
+        await tx`update allrice_storage_objects set updated_at=clock_timestamp()
+          where id=${row.id}`;
+      }
+      await tx`insert into allrice_audit_events
       (organization_id, workspace_id, actor_id, action, resource_type, resource_id, decision, reason)
       select ${row.organization_id}, ${row.workspace_id}, ${row.owner_id},
         ${action}, 'storage_object', ${row.id}, 'allowed', 'expired_reservation'
       where not exists (select 1 from allrice_audit_events
         where organization_id=${row.organization_id} and workspace_id=${row.workspace_id}
           and actor_id=${row.owner_id} and resource_id=${row.id} and action=${action})`;
+    });
   }
 }

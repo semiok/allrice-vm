@@ -10,6 +10,7 @@ import {
   BrandMediaError,
   DataAccessError,
   EmployeeModuleError,
+  IdentityError,
 } from '@allrice/database';
 import type * as Database from '@allrice/database';
 import {
@@ -30,6 +31,7 @@ const ports = vi.hoisted(() => ({
   command: vi.fn(),
   upload: vi.fn<typeof Database.uploadWorkbenchFile>(),
   qualify: vi.fn(),
+  qualifyRead: vi.fn<typeof Database.requireDEntryBrandMediaReadAccess>(),
   observe: vi.fn<typeof Database.watchDEntryNativeAuthority>(),
 }));
 vi.mock('@allrice/database', async (original) => ({
@@ -41,6 +43,7 @@ vi.mock('@allrice/database', async (original) => ({
   listBrandContentBrands: ports.listBrands,
   commandBrandMediaUser: ports.command,
   uploadWorkbenchFile: ports.upload,
+  requireDEntryBrandMediaReadAccess: ports.qualifyRead,
   requireDEntryBrandMediaWriteAccess: ports.qualify,
   watchDEntryNativeAuthority: ports.observe,
 }));
@@ -260,7 +263,13 @@ it('projects only scoped PG brand names and the supported publication platforms'
     ],
     truncated: false,
   };
-  ports.listBrands.mockResolvedValue(brandList);
+  const tx = {} as Parameters<
+    typeof Database.requireDEntryBrandMediaReadAccess
+  >[3];
+  ports.listBrands.mockImplementation(async (_ctx, _input, options) => {
+    await options!.requireSnapshotAccess!(tx);
+    return brandList;
+  });
   const selected = request('/context');
   const response = await workspaceContext(selected, route);
   expect(response.status).toBe(200);
@@ -269,13 +278,24 @@ it('projects only scoped PG brand names and the supported publication platforms'
     truncated: false,
     publicationPlatforms: ['wechat', 'xiaohongshu'],
   });
-  expect(ports.listBrands).toHaveBeenCalledWith(context, target);
+  expect(ports.listBrands).toHaveBeenCalledWith(context, target, {
+    requireSnapshotAccess: expect.any(Function),
+  });
+  expect(ports.qualifyRead).toHaveBeenCalledWith(
+    context,
+    target,
+    {
+      identity,
+      bindingRevision,
+      signal: selected.signal,
+    },
+    tx,
+  );
   expect(ports.qualify).not.toHaveBeenCalled();
 
-  ports.listBrands.mockImplementationOnce(async () => {
-    ports.list.mockResolvedValueOnce({ modules: [] });
-    return brandList;
-  });
+  ports.qualifyRead.mockRejectedValueOnce(
+    new EmployeeModuleError('module_unavailable'),
+  );
   const revoked = await workspaceContext(request('/context'), route);
   expect(revoked.status).toBe(403);
   expect(await revoked.json()).not.toHaveProperty('brands');
@@ -294,6 +314,14 @@ it('qualifies upload reservation and finalization and rejects a lost binding', a
         ...uploadBody,
         workspaceId: selection.workspaceId,
       });
+      expect(
+        await qualification?.discardInterrupted?.(
+          new IdentityError('authorization_denied'),
+        ),
+      ).toBe(true);
+      expect(
+        await qualification?.discardInterrupted?.(new Error('storage offline')),
+      ).toBe(false);
       const transaction = {} as Parameters<
         typeof Database.requireDEntryBrandMediaWriteAccess
       >[2];

@@ -6,7 +6,6 @@ import {
   BrandMediaWorkspaceContextSchema,
   DeliverableUploadResultProjectionSchema,
   UuidSchema,
-  WorkbenchDeliverablesCatalogSchema,
   WorkbenchFileUploadSchema,
   brandMediaRelease,
   type BrandMediaReadInput,
@@ -26,6 +25,14 @@ const receipt = z.object({
   replayed: z.boolean(),
 });
 const upload = WorkbenchFileUploadSchema.omit({ workspaceId: true });
+const fileMetadata = z
+  .object({
+    viewerId: UuidSchema,
+    objectId: UuidSchema,
+    checksum: z.string(),
+    fileName: z.string(),
+  })
+  .strict();
 type WithoutScope<T> = T extends { workspaceId: string; instanceId: string }
   ? Omit<T, 'workspaceId' | 'instanceId'>
   : never;
@@ -154,20 +161,18 @@ export function createEmployeeBrandMediaClient(
       const objectId = UuidSchema.parse(file.objectId);
       const query = new URLSearchParams({
         workspaceId: scope.workspaceId,
-        view: 'deliverables',
-        objectId,
       });
-      const catalog = WorkbenchDeliverablesCatalogSchema.parse(
-        await (await call(`/api/v1/workbench/files?${query}`, signal)).json(),
-      );
-      const result = catalog.files.find(
-        (item) =>
-          item.objectId === objectId &&
-          item.checksum === file.checksum &&
-          item.ownedByMe,
+      const result = fileMetadata.parse(
+        await (
+          await call(`/api/v1/workbench/files/${objectId}?${query}`, signal)
+        ).json(),
       );
       signal.throwIfAborted();
-      if (!result || catalog.viewerId !== scope.personId)
+      if (
+        result.viewerId !== scope.personId ||
+        result.objectId !== objectId ||
+        result.checksum !== file.checksum
+      )
         throw Error('当前版本的文件不可用。');
       return result;
     },

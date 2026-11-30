@@ -46,31 +46,44 @@ function mapBrand(row: BrandRow) {
 export async function listBrandContentBrands(
   context: RequestContext,
   raw: unknown,
-  options: BrandContentMutationOptions = {},
+  options: BrandContentMutationOptions & {
+    requireSnapshotAccess?: (
+      tx: Parameters<typeof requireBrandContentScope>[0],
+    ) => Promise<void>;
+  } = {},
 ) {
   const input = BrandContentScopeSchema.parse(raw),
     db = options.db ?? getDatabase();
-  return employeeAccessTransaction(db, async (tx) => {
-    const scope = await requireBrandContentScope(
-      tx,
-      context,
-      input,
-      false,
-      options.authority,
-      false,
-    );
-    const rows = await tx<BrandRow[]>`select * from allrice_brand_content_brands
+  return employeeAccessTransaction(
+    db,
+    async (tx) => {
+      const scope = await requireBrandContentScope(
+        tx,
+        context,
+        input,
+        false,
+        options.authority,
+        false,
+      );
+      const rows = await tx<
+        BrandRow[]
+      >`select * from allrice_brand_content_brands
       where organization_id=${scope.organizationId} and workspace_id=${scope.workspaceId}
         and owner_id=${scope.ownerId} and instance_id=${scope.instanceId}
       order by updated_at desc,id desc limit 101`;
-    if (options.authority === 'workflow' && !options.beforeCommit)
-      fail('authority_denied');
-    await options.beforeCommit?.(tx);
-    return {
-      brands: rows.slice(0, 100).map(mapBrand),
-      truncated: rows.length > 100,
-    };
-  });
+      if (options.authority === 'workflow' && !options.beforeCommit)
+        fail('authority_denied');
+      await options.beforeCommit?.(tx);
+      await options.requireSnapshotAccess?.(tx);
+      return {
+        brands: rows.slice(0, 100).map(mapBrand),
+        truncated: rows.length > 100,
+      };
+    },
+    options.requireSnapshotAccess
+      ? { mode: 'isolation level repeatable read' }
+      : {},
+  );
 }
 /** History is metadata over the same immutable native artifacts. Every read
  * rechecks the current principal and referenced files, not cached source text. */

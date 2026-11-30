@@ -1,6 +1,9 @@
 import { notifyNativeRosterInsert } from '../employees/native-roster-notification.ts';
 import { hasDEntryPersonRelease } from '@allrice/contracts';
-import { readDEntryReleasePolicy } from '../d-entry-release-policy.ts';
+import {
+  assertLegacyBrowserWriter,
+  readDEntryReleasePolicy,
+} from '../d-entry-release-policy.ts';
 import {
   BrandMediaInvocationSchema,
   type BrandMediaInvocation,
@@ -566,19 +569,6 @@ export async function createChatSession(
     options,
   );
 }
-export async function assertLegacyBrowserWriter(
-  context: ResourcePrincipal,
-  tx?: TransactionSql,
-) {
-  if (
-    hasDEntryPersonRelease(await readDEntryReleasePolicy(tx, !!tx), {
-      organizationId: context.organizationId,
-      personId: requireUser(context),
-    })
-  )
-    throw new DataAccessError('authorization_denied');
-}
-
 /** Explicit-assignment core for server-authorized platform work. Membership,
  * current published version and private owner checks remain mandatory. */
 export async function createAssignedChatSession(

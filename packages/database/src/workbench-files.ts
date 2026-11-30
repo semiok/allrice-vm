@@ -229,7 +229,7 @@ export async function uploadWorkbenchFile(
   qualification?: {
     signal: AbortSignal;
     current(transaction?: TransactionSql): Promise<void>;
-    discardInterrupted?(error: unknown): boolean;
+    discardInterrupted?(error: unknown): boolean | Promise<boolean>;
   },
 ) {
   const value = WorkbenchFileUploadSchema.parse(input),
@@ -394,7 +394,7 @@ export async function uploadWorkbenchFile(
   } catch (error) {
     if (
       qualification?.discardInterrupted &&
-      (qualification.discardInterrupted(error) ||
+      ((await qualification.discardInterrupted(error)) ||
         (error instanceof DataAccessError && error.code === 'not_found'))
     ) {
       try {

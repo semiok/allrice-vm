@@ -254,8 +254,11 @@ function BrandMediaFileRow({
       link.click();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (error) {
-      if (!signal.aborted)
+      if (!signal.aborted) {
+        setOpen(false);
+        setPreview(undefined);
         setError(error instanceof Error ? error.message : '无法读取这份文件。');
+      }
     } finally {
       if (!signal.aborted) setPending(false);
     }

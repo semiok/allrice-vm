@@ -13,6 +13,7 @@ import {
   resolveEmployeeSessionInstance,
 } from './employees/employee-instances.ts';
 import { readDEntryReleasePolicy } from './d-entry-release-policy.ts';
+import { isPlatformAdmin } from './platform-authority.ts';
 import {
   authorizeSessionHistoryOwner,
   getSessionExecutionGeneration,
@@ -31,7 +32,8 @@ export async function readLiveEmployeePanelIdentity(
     !context.sessionId ||
     context.workspaceId !== selection.workspaceId ||
     !selection.threadId ||
-    !(await readContentPrincipal(context, tx))?.writable
+    !(await readContentPrincipal(context, tx))?.writable ||
+    (await isPlatformAdmin(context, tx))
   )
     throw new DataAccessError('authorization_denied');
   const employee = await getEmployeeInstance(

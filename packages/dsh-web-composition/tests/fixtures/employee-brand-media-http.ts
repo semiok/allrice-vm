@@ -216,6 +216,13 @@ export async function startBrandMediaBrowserApi() {
         const [id, action] = url.pathname.slice(fileRoot.length + 1).split('/');
         const file = id && files.get(id);
         if (!file) return json({}, 404);
+        if (!action)
+          return json({
+            viewerId: scope.personId,
+            objectId: id,
+            checksum: checksum(file.bytes),
+            fileName: file.name,
+          });
         if (action === 'preview') {
           calls.previews++;
           if (file.type === 'application/pdf')

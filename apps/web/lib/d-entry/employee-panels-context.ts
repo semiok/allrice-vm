@@ -124,7 +124,7 @@ export async function requireEmployeePanelsContext(
     context,
     identity,
     selection,
-    current: () => current(context, request.signal),
+    current: (signal = request.signal) => current(context, signal),
     requireDeliverables: (signal: AbortSignal) =>
       currentModule('deliverables', context, signal),
     materials: createEnterpriseMaterialsPort({

@@ -13,11 +13,14 @@ import {
   BrandContentError,
   commandBrandMediaUser,
   DataAccessError,
+  EmployeeInstanceError,
   EmployeeModuleError,
+  IdentityError,
   listBrandContentBrands,
   listEmployeeInstanceModules,
   readBrandMedia,
   ReferenceLibraryError,
+  requireDEntryBrandMediaReadAccess,
   requireDEntryBrandMediaWriteAccess,
   requireDEntryNativeIdentity,
   uploadWorkbenchFile,
@@ -69,8 +72,8 @@ async function brandMediaRequest(
     workspaceId: scope.selection.workspaceId,
     instanceId: scope.selection.employeeInstanceId,
   };
-  async function current() {
-    const { context, identity } = await scope.current();
+  async function current(signal = request.signal) {
+    const { context, identity } = await scope.current(signal);
     const live = await requireDEntryNativeIdentity(context, scope.selection);
     if (
       !sameDEntryIdentity(identity, live) ||
@@ -78,10 +81,10 @@ async function brandMediaRequest(
       identity.employeeVersionId !== employeeVersionId
     )
       throw new DataAccessError('authorization_denied');
-    request.signal.throwIfAborted();
+    signal.throwIfAborted();
     return {
       context,
-      access: { identity, bindingRevision, signal: request.signal },
+      access: { identity, bindingRevision, signal },
     };
   }
   async function assertBinding(signal: AbortSignal) {
@@ -122,6 +125,19 @@ function withTarget(
   return { ...fields, ...target };
 }
 
+function hasLostUploadAuthority(error: unknown) {
+  return (
+    error instanceof EmployeeModuleError ||
+    (error instanceof IdentityError && error.code === 'authorization_denied') ||
+    (error instanceof EmployeeInstanceError &&
+      error.code === 'instance_archived') ||
+    (error instanceof BrandContentError && error.code === 'authority_denied') ||
+    (error instanceof DataAccessError &&
+      (error.code === 'authorization_denied' ||
+        error.code === 'authentication_required'))
+  );
+}
+
 export async function readEmployeeBrandMedia(
   request: Request,
   route: PanelRoute,
@@ -157,16 +173,17 @@ export async function readEmployeeBrandMediaContext(
   route: PanelRoute,
 ) {
   try {
-    const { target, current, assertBinding } = await brandMediaRequest(
-      request,
-      route,
-      false,
+    const { target, current } = await brandMediaRequest(request, route, false);
+    const { context, access } = await current();
+    const { brands, truncated } = await listBrandContentBrands(
+      context,
+      target,
+      {
+        requireSnapshotAccess: (tx) =>
+          requireDEntryBrandMediaReadAccess(context, target, access, tx),
+      },
     );
-    const { context } = await current();
-    await assertBinding(request.signal);
-    const { brands, truncated } = await listBrandContentBrands(context, target);
-    await assertBinding(request.signal);
-    await current();
+    request.signal.throwIfAborted();
     const data = BrandMediaWorkspaceContextSchema.parse({
       brands: brands.map(({ id, name }) => ({ id, name })),
       truncated,
@@ -225,14 +242,20 @@ export async function uploadEmployeeBrandMediaFile(
       getStorageAdapter(),
       {
         signal: request.signal,
-        discardInterrupted: (error) =>
-          request.signal.aborted ||
-          error instanceof EmployeeModuleError ||
-          (error instanceof BrandContentError &&
-            error.code === 'authority_denied') ||
-          (error instanceof DataAccessError &&
-            (error.code === 'authorization_denied' ||
-              error.code === 'authentication_required')),
+        async discardInterrupted(error) {
+          if (hasLostUploadAuthority(error)) return true;
+          if (!request.signal.aborted) return false;
+          // A disconnected caller can retry the same bytes while its grant is
+          // still current. Re-read authority independently of that connection.
+          const signal = new AbortController().signal;
+          try {
+            await current(signal);
+            await assertBinding(signal);
+            return false;
+          } catch (failure) {
+            return hasLostUploadAuthority(failure);
+          }
+        },
         async current(tx) {
           if (tx) {
             await requireDEntryBrandMediaWriteAccess(context, access, tx);
