@@ -1788,19 +1788,9 @@ export function createProductionNativeModelExecution(
         binding: PersonVmBinding,
         kind: NativeModelAttemptKind,
         active: AbortSignal,
+        continuation: Pick<AccountChildWitness, 'scope' | 'execution'>,
+        accountChild?: AccountChildWitness,
       ) {
-        const selector = {
-          host: binding,
-          nativeSessionId: wanted.sessionId,
-          signal: active,
-        };
-        const recovery = await account?.recover(selector);
-        const accountChild =
-          !recovery && kind !== 'session-title'
-            ? await account?.child(selector)
-            : undefined;
-        const continuation = recovery ?? accountChild;
-        if (!continuation) return null;
         const { scope, execution } = continuation;
         if (
           accountChild &&
@@ -1881,7 +1871,7 @@ export function createProductionNativeModelExecution(
         if (!sameModelRoute(wanted, route)) return reject();
         return {
           scope,
-          fromCheckpoint: recovery ? (true as const) : undefined,
+          fromCheckpoint: accountChild ? undefined : (true as const),
           accountChild: accountChild ?? undefined,
           call: {
             ...route,
@@ -2275,6 +2265,15 @@ export function createProductionNativeModelExecution(
               !sameModelRoute(wanted, input.route)
             )
               return reject();
+            const selector = {
+              host: binding,
+              nativeSessionId: wanted.sessionId,
+              signal: active,
+            };
+            // An authenticated new child has its own first execution. An
+            // unrelated retained human observer cannot decide its authority.
+            const childWitness =
+              kind === 'session-title' ? null : await account?.child(selector);
             let matched:
               | {
                   scope: PromptOwner;
@@ -2292,9 +2291,19 @@ export function createProductionNativeModelExecution(
                   fromCheckpoint?: true;
                   accountChild?: AccountChildWitness;
                 }
-              | undefined;
+              | undefined = childWitness
+              ? await resolveAccountContinuation(
+                  wanted,
+                  binding,
+                  kind,
+                  active,
+                  childWitness,
+                  childWitness,
+                )
+              : undefined;
             const checked = new Set<string>();
             for (const [key, { scope: probe }] of selected) {
+              if (matched) break;
               if (
                 probe.adapterId !== wanted.adapterId ||
                 !sameVmBinding(probe.binding, binding)
@@ -2532,14 +2541,17 @@ export function createProductionNativeModelExecution(
               };
               break;
             }
-            if (!matched && account)
-              matched =
-                (await resolveAccountContinuation(
+            if (!matched && account) {
+              const recovery = await account.recover(selector);
+              if (recovery)
+                matched = await resolveAccountContinuation(
                   wanted,
                   binding,
                   kind,
                   active,
-                )) ?? undefined;
+                  recovery,
+                );
+            }
             if (!matched && kind !== 'session-title')
               matched = await resolveScheduledCall(
                 wanted,

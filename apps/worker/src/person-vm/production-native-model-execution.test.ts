@@ -491,7 +491,13 @@ it.each(['resume', 'resumed child', 'scheduled child'] as const)(
     });
     const assertClaimed = vi.fn(async () => {});
     const interactiveRoot = vi.fn(async () => {
-      throw Error('legacy login path');
+      if (source !== 'scheduled child') throw Error('legacy login path');
+      return {
+        ...issue.root,
+        identity,
+        vmId: binding.vmId,
+        rootNativeSessionId: root,
+      };
     });
     const scope = {
       context,
@@ -603,6 +609,12 @@ it.each(['resume', 'resumed child', 'scheduled child'] as const)(
       },
     });
     try {
+      if (source === 'scheduled child') {
+        const oldPrompt = nativeFacts();
+        await f.admit(context, 'retained-same-root-prompt', oldPrompt);
+        oldPrompt.insert();
+        oldPrompt.settle('ended');
+      }
       mocks.contentPrincipal.mockResolvedValue(null);
       await expect(
         f.current.authority.authorize(context, 'read', revoke.signal),
@@ -662,7 +674,10 @@ it.each(['resume', 'resumed child', 'scheduled child'] as const)(
           accepted,
         );
       if (child) expect(inherited).toHaveBeenCalledWith([scope.requestId]);
-      expect(interactiveRoot).not.toHaveBeenCalled();
+      expect(interactiveRoot).toHaveBeenCalledTimes(
+        source === 'scheduled child' ? 1 : 0,
+      );
+      expect(f.readNativeAttemptFor).toHaveBeenCalledTimes(child ? 0 : 1);
       expect(mocks.pin).not.toHaveBeenCalled();
     } finally {
       revoke.abort();
