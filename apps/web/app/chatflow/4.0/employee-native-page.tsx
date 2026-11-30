@@ -2401,6 +2401,7 @@ function EmployeeNativePane({
       command(command) {
         if (command.action === 'cancel-creation-selection') {
           queuedCreation = undefined;
+          queuedRowSelection = undefined;
           return postWorkbenchCommand(command);
         }
         if (
