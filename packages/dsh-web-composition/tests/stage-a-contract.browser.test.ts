@@ -215,9 +215,10 @@ suite('MET-299 Stage A public native upgrade contract', () => {
               window.__allriceStageAContract!.openSession(sessionId),
             passed.original.sessionId,
           );
-          const transcript = page.getByText('Stage A foreground contract', {
-            exact: true,
-          });
+          const transcript = page
+            .getByText('stage-a-contract-reply', { exact: true })
+            .filter({ visible: true })
+            .first();
           await transcript.waitFor({ state: 'visible' });
           const nativeSidebar = page.getByRole('button', {
             name: 'Stage A contract panel',
@@ -233,6 +234,7 @@ suite('MET-299 Stage A public native upgrade contract', () => {
               { cause },
             );
           });
+          await transcript.waitFor({ state: 'hidden' });
           await page
             .getByRole('button', { name: 'Stage A return to conversation' })
             .click();
