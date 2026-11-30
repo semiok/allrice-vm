@@ -142,9 +142,10 @@ async function recoveryDecision(
     proof.cursor < prior.cursor
   )
     return { state: 'needs-reconciliation' };
-  return proof.disposition === 'finished'
-    ? { state: 'finished' }
-    : { state: 'resume-native', cursor: proof.cursor };
+  if (proof.disposition === 'finished') return { state: 'finished' };
+  if (proof.disposition === 'native-resumable')
+    return { state: 'resume-native', cursor: proof.cursor };
+  return { state: 'needs-reconciliation' };
 }
 
 /** Convert only an actual managed job join into a recoverable stop receipt.

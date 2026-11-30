@@ -103,11 +103,16 @@ function denied(): never {
   throw new DEntryAccountHostFenceError();
 }
 
-async function lockCurrentVm(tx: TransactionSql, vm: DEntryAccountVm) {
+async function lockCurrentVm(
+  tx: TransactionSql,
+  vm: DEntryAccountVm,
+  purpose: 'admission' | 'idle' = 'admission',
+) {
   const [row] = await tx`select person_id from person_virtual_machines
     where person_id=${vm.personId} and organization_id=${vm.organizationId}
       and vm_id=${vm.vmId} and instance_id=${vm.instanceId}
-      and lease_epoch=${vm.leaseEpoch} and phase='running'
+      and lease_epoch=${vm.leaseEpoch} and phase='running' and disk_retained
+      and (${purpose} = 'idle' or lease_owner is null)
     for share`;
   if (!row) denied();
 }
@@ -332,7 +337,7 @@ export function createDEntryAccountHostStore(
       },
     ) {
       return sql.begin(async (tx) => {
-        await lockCurrentVm(tx, key);
+        await lockCurrentVm(tx, key, 'idle');
         const row = await exact(tx, key, ['running']);
         const cut = (await now(tx)).getTime();
         const since = Math.max(
@@ -365,7 +370,7 @@ export function createDEntryAccountHostStore(
     /** The current provider fence proves this exact stop never dispatched. */
     async withdrawIdleStop(key: DEntryAccountHostKey, stopId: string) {
       return sql.begin(async (tx) => {
-        await lockCurrentVm(tx, key);
+        await lockCurrentVm(tx, key, 'idle');
         await exact(tx, key, ['stopping']);
         const [row] = await tx`update allrice_d_entry_account_hosts
           set phase='running',stop_reason=null,stop_id=null,last_activity_at=${await now(tx)}

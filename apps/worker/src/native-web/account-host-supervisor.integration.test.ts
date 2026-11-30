@@ -106,8 +106,8 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
   }
 
   async function makeVm(
-    organizationId = randomUUID(),
-    personId = randomUUID(),
+    organizationId: string = randomUUID(),
+    personId: string = randomUUID(),
   ) {
     const vm = {
       organizationId,
@@ -231,6 +231,18 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
     await expect(restarted.acquire(vm, signal())).resolves.toEqual(initial);
     expect(port.launch).toHaveBeenCalledTimes(1);
     const key = initial.host;
+    await fixture.db`update person_virtual_machines set lease_owner=${randomUUID()},
+      lease_expires_at=clock_timestamp()+interval '1 minute'
+      where person_id=${key.personId}`;
+    await expect(store.withWriter(key, async () => true)).rejects.toThrow(
+      'D_ENTRY_ACCOUNT_HOST_FENCE',
+    );
+    await expect(restarted.acquire(vm, signal())).rejects.toThrow(
+      'D_ENTRY_ACCOUNT_HOST_FENCE',
+    );
+    await fixture.db`update person_virtual_machines set lease_owner=null,lease_expires_at=null
+      where person_id=${key.personId}`;
+
     expect(
       await store.confirmStopped({
         ...exited(key),
