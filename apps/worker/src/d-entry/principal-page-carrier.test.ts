@@ -61,6 +61,7 @@ it.each([
   'unknown-source',
   'different-login',
   'readiness-rejected',
+  'readiness-join-unknown',
 ] as const)(
   'retires rejected speculative admission before closing (%s)',
   async (reason) => {
@@ -68,6 +69,8 @@ it.each([
     const source = await open(f, true);
     const employee = await f.registerOtherEmployee();
     const readiness = vi.fn(async () => {
+      if (reason === 'readiness-join-unknown')
+        throw new PersonVmError('CLEANUP_INCOMPLETE');
       throw Error('fixture readiness rejected');
     });
     f.setFixtureBackgroundReadiness(readiness);
@@ -108,7 +111,12 @@ it.each([
     });
     const failure = await receive();
     expect(failure.type).toBe('error');
-    if (reason !== 'rootless') {
+    if (reason === 'readiness-join-unknown') {
+      expect(failure.error).not.toMatchObject({
+        code: 'gateway/cancelled',
+        message: 'Background page not opened',
+      });
+    } else if (reason !== 'rootless') {
       expect(failure.error).toMatchObject({
         code: 'gateway/cancelled',
         message: 'Background page not opened',
@@ -116,7 +124,7 @@ it.each([
     }
     expect((await retired)[0]).toBe(1000);
     expect(readiness).toHaveBeenCalledTimes(
-      reason === 'readiness-rejected' ? 1 : 0,
+      reason.startsWith('readiness-') ? 1 : 0,
     );
     expect(f.pageSignals.size).toBe(2); // Original root and employee streams only.
     expect(source.revoked.aborted).toBe(false);

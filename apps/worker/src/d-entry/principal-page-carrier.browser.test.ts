@@ -622,14 +622,22 @@ it
             employees[0]!.identity.employeeInstanceId
           ) {
             firstPrewarm.resolve();
-            await Promise.race([
-              releasePrewarm.promise,
-              new Promise<never>((_, reject) => {
-                signal.addEventListener('abort', () => reject(signal.reason), {
-                  once: true,
-                });
-              }),
-            ]);
+            try {
+              await Promise.race([
+                releasePrewarm.promise,
+                new Promise<never>((_, reject) => {
+                  signal.addEventListener(
+                    'abort',
+                    () => reject(signal.reason),
+                    {
+                      once: true,
+                    },
+                  );
+                }),
+              ]);
+            } finally {
+              joinedPrewarm.resolve();
+            }
           }
           signal.throwIfAborted();
           return f.owner.revoked;
