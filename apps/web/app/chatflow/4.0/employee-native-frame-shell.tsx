@@ -176,6 +176,7 @@ export function EmployeeNativeFrameShell({
   const rememberedFocus = useRef(new Map<number, HTMLElement>());
   const archivedThreads = useRef(new Set<string>());
   const selectionRevision = useRef(0);
+  const pendingSelectionProof = useRef<number | undefined>(undefined);
   const directoryRevision = useRef(0);
   const directoryAnchor = useRef(initial.selection.employeeInstanceId);
   const [outerRevision, setOuterRevision] = useState(0);
@@ -344,23 +345,25 @@ export function EmployeeNativeFrameShell({
     [outerSidebar],
   );
 
+  const restoreVisibleRoute = useCallback(() => {
+    const { visible, wanted } = current.current;
+    if (visible === undefined || wanted) return;
+    const record = directory.current.get(visible);
+    const confirmed = record && readFrameIntent(record.query);
+    if (!confirmed) return;
+    lastIntent.current = confirmed;
+    setDisplayed(confirmed.selection);
+    reportURL(confirmed.query, false);
+  }, []);
+
   const failRetainedSelection = useCallback(
     (attempt: RetainedSelection) => {
       if (retainedSelection.current !== attempt) return;
-      cancelRetainedSelection(true);
-      const { visible, wanted } = current.current;
-      if (visible !== undefined && !wanted) {
-        const record = directory.current.get(visible);
-        const confirmed = record && readFrameIntent(record.query);
-        if (confirmed) {
-          lastIntent.current = confirmed;
-          setDisplayed(confirmed.selection);
-          reportURL(confirmed.query, false);
-        }
-      }
+      cancelRetainedSelection();
+      restoreVisibleRoute();
       setSelectionFailure(attempt.creationRequestId ? 'create' : 'open');
     },
-    [cancelRetainedSelection],
+    [cancelRetainedSelection, restoreVisibleRoute],
   );
 
   const promoteRetainedSelection = useCallback(
@@ -537,27 +540,27 @@ export function EmployeeNativeFrameShell({
         !leavingWorkspace.current;
       // History and retained sidebars can outlive a confirmed archive. An
       // explicit restore can make that same thread eligible again.
+      pendingSelectionProof.current = revision;
+      const finishProof = () => {
+        if (pendingSelectionProof.current === revision)
+          pendingSelectionProof.current = undefined;
+      };
       void readEmployeeEntryIdentity(intent.selection, signal, 'execute').then(
         () => {
+          finishProof();
           if (!stillCurrent()) return;
           archivedThreads.current.delete(threadId);
           select();
         },
         (error: unknown) => {
+          finishProof();
           if (!stillCurrent()) return;
           if (error instanceof EmployeeEntryError && error.status === 401) {
             resetLogin();
             return;
           }
-          const id = current.current.visible;
-          const visible =
-            id === undefined ? undefined : directory.current.get(id);
-          if (
-            visible &&
-            intent.fromHistory &&
-            location.search === '?' + intent.query
-          )
-            reportURL(visible.query, false);
+          restoreVisibleRoute();
+          setSelectionFailure('open');
         },
       );
     },
@@ -569,6 +572,7 @@ export function EmployeeNativeFrameShell({
       publish,
       refreshDirectory,
       resetLogin,
+      restoreVisibleRoute,
       update,
     ],
   );
@@ -783,7 +787,8 @@ export function EmployeeNativeFrameShell({
           push !== undefined &&
           current.current.visible === id &&
           !current.current.wanted &&
-          !retainedSelection.current
+          !retainedSelection.current &&
+          pendingSelectionProof.current !== selectionRevision.current
         ) {
           ++selectionRevision.current;
           if (outerSidebar) {
