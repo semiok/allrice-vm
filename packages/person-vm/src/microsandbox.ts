@@ -647,16 +647,18 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       );
     let snapshot = inspection.value;
     if (running && artifact.value?.launch) {
-      const report = await this.readLiveMountReport(binding, signal);
-      assertReadonlyGuestMounts(
-        report,
-        readonlyArtifactMounts(
-          c,
-          this.options.readonlyCommandMemoryDirectory,
-          artifact.value.disk,
-          artifact.value.launch,
-        ),
+      const mounts = readonlyArtifactMounts(
+        c,
+        this.options.readonlyCommandMemoryDirectory,
+        artifact.value.disk,
+        artifact.value.launch,
       );
+      const report = await this.readLiveMountReport(
+        binding,
+        signal,
+        mounts.map((mount) => mount.guest),
+      );
+      assertReadonlyGuestMounts(report, mounts);
       snapshot = JSON.parse(
         await this.command(
           binding,
@@ -681,6 +683,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
   private async readLiveMountReport(
     binding: PersonVmBinding,
     signal: AbortSignal,
+    targets: readonly string[],
   ) {
     const paths = this.homes.get(binding.vmId);
     if (!paths) throw new PersonVmError('PROVIDER_FAILED');
@@ -711,7 +714,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       },
       {
         executable: READONLY_GUEST_MOUNT_PROBE,
-        args: [],
+        args: targets,
         workdir: dirname(READONLY_GUEST_MOUNT_PROBE),
       },
     );

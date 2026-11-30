@@ -55,7 +55,7 @@ type ResolvedReadOnlyVolume = Readonly<ReadOnlyVolume & { hostPath: string }>;
 type SealedLaunch = Readonly<
   Omit<PersonVmLaunchProfile, 'readOnlyVolumes'> & {
     readOnlyVolumes: readonly ResolvedReadOnlyVolume[];
-    mountProbe: Readonly<{ hostDirectory: string; sha256: string }>;
+    mountProbe: Readonly<{ hostPath: string; sha256: string }>;
   }
 >;
 
@@ -153,48 +153,6 @@ const GUEST_MOUNT_PROBE_DIRECTORY = '/opt/allrice/readonly-volume-probe';
 export const READONLY_GUEST_MOUNT_PROBE =
   GUEST_MOUNT_PROBE_DIRECTORY + '/mount-proof';
 
-async function checkMountProbe(
-  root: string,
-  sha256: string,
-  signal: AbortSignal,
-) {
-  const control = join(root, '.mount-probe');
-  const hostDirectory = join(control, sha256);
-  await publishedDirectory(root);
-  await publishedDirectory(control);
-  await publishedDirectory(hostDirectory);
-  if (!isDeepStrictEqual(await readdir(hostDirectory), ['mount-proof']))
-    invalid();
-  const bytes = await metadataFile(
-    join(hostDirectory, 'mount-proof'),
-    2 * 1024 * 1024,
-    signal,
-    0o555,
-  );
-  // A dynamic interpreter can load an untrusted library from the retained root.
-  if (
-    hash(bytes) !== sha256 ||
-    bytes.length < 120 ||
-    bytes.readUInt32BE(0) !== 0x7f454c46 ||
-    bytes[4] !== 2 ||
-    bytes[5] !== 1 ||
-    bytes.readUInt16LE(18) !== 183 ||
-    bytes.readUInt16LE(54) !== 56
-  )
-    invalid();
-  const offset = Number(bytes.readBigUInt64LE(32));
-  const count = bytes.readUInt16LE(56);
-  if (offset < 64 || offset + count * 56 > bytes.length) invalid();
-  let load = false;
-  for (let i = 0; i < count; i++) {
-    const type = bytes.readUInt32LE(offset + i * 56);
-    if (type === 3) invalid(); // PT_INTERP
-    if (type === 1) load = true; // PT_LOAD
-  }
-  if (!load) invalid();
-  return Object.freeze({ hostDirectory, sha256 });
-}
-
 export function createReadonlyVolumeResolver(
   root: string,
   probeSha256: string,
@@ -208,57 +166,75 @@ export function createReadonlyVolumeResolver(
   )
     invalid();
   const verified = new Map<string, string>();
+  async function resolveDisk(
+    artifactId: string,
+    sha256: string,
+    signal: AbortSignal,
+  ) {
+    signal.throwIfAborted();
+    const artifact = join(root, artifactId);
+    const directory = join(artifact, sha256);
+    const hostPath = join(directory, 'volume.ext4');
+    await publishedDirectory(artifact);
+    await publishedDirectory(directory);
+    const fd = await open(
+      hostPath,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
+    try {
+      const identity = diskIdentity(await fd.stat({ bigint: true }));
+      if (verified.get(hostPath) !== identity) {
+        const checksum = createHash('sha256');
+        for await (const chunk of fd.createReadStream({
+          autoClose: false,
+          signal,
+        }))
+          checksum.update(chunk);
+        if (checksum.digest('hex') !== sha256) invalid();
+      }
+      if (
+        diskIdentity(await fd.stat({ bigint: true })) !== identity ||
+        diskIdentity(await lstat(hostPath, { bigint: true })) !== identity
+      )
+        invalid();
+      signal.throwIfAborted();
+      verified.set(hostPath, identity);
+      return hostPath;
+    } finally {
+      await fd.close();
+    }
+  }
+
   return async (
     profile: PersonVmLaunchProfile,
     signal: AbortSignal,
   ): Promise<SealedLaunch> => {
-    const mountProbe = await checkMountProbe(root, probeSha256, signal);
-    const readOnlyVolumes: ResolvedReadOnlyVolume[] = [];
-    for (const volume of profile.readOnlyVolumes) {
-      signal.throwIfAborted();
-      const artifact = join(root, volume.artifactId);
-      const directory = join(artifact, volume.digest);
-      const hostPath = join(directory, 'volume.ext4');
-      try {
-        await publishedDirectory(root);
-        await publishedDirectory(artifact);
-        await publishedDirectory(directory);
-        const fd = await open(
-          hostPath,
-          constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
-        );
-        try {
-          const identity = diskIdentity(await fd.stat({ bigint: true }));
-          if (verified.get(hostPath) !== identity) {
-            const checksum = createHash('sha256');
-            for await (const chunk of fd.createReadStream({
-              autoClose: false,
+    try {
+      await publishedDirectory(root);
+      // Only the Host release builder supplies this digest. The sealed raw
+      // control image contains the statically linked readonly-mount-probe.
+      const probe = await resolveDisk('.mount-probe', probeSha256, signal);
+      const readOnlyVolumes: ResolvedReadOnlyVolume[] = [];
+      for (const volume of profile.readOnlyVolumes)
+        readOnlyVolumes.push(
+          Object.freeze({
+            ...volume,
+            hostPath: await resolveDisk(
+              volume.artifactId,
+              volume.digest,
               signal,
-            }))
-              checksum.update(chunk);
-            if (checksum.digest('hex') !== volume.digest) invalid();
-          }
-          if (
-            diskIdentity(await fd.stat({ bigint: true })) !== identity ||
-            diskIdentity(await lstat(hostPath, { bigint: true })) !== identity
-          )
-            invalid();
-          signal.throwIfAborted();
-          verified.set(hostPath, identity);
-        } finally {
-          await fd.close();
-        }
-      } catch {
-        signal.throwIfAborted();
-        invalid();
-      }
-      readOnlyVolumes.push(Object.freeze({ ...volume, hostPath }));
+            ),
+          }),
+        );
+      return Object.freeze({
+        ...profile,
+        mountProbe: Object.freeze({ hostPath: probe, sha256: probeSha256 }),
+        readOnlyVolumes: Object.freeze(readOnlyVolumes),
+      });
+    } catch {
+      signal.throwIfAborted();
+      invalid();
     }
-    return Object.freeze({
-      ...profile,
-      mountProbe,
-      readOnlyVolumes: Object.freeze(readOnlyVolumes),
-    });
   };
 }
 
@@ -842,9 +818,9 @@ export function readonlyArtifactMounts(
     });
   if (launch)
     mounts.push({
-      host: launch.mountProbe.hostDirectory,
+      host: launch.mountProbe.hostPath,
       guest: GUEST_MOUNT_PROBE_DIRECTORY,
-      type: 'Bind',
+      type: 'DiskImage',
       dataOnly: false,
     });
   for (const volume of launch?.readOnlyVolumes ?? []) {
@@ -940,16 +916,32 @@ function guestMountTag(guest: string) {
 }
 
 const BLOCK_DEVICE_SECTION = '---allrice-block-devices---';
+const VISIBLE_MOUNT_SECTION = '---allrice-visible-mounts---';
 /** Read from the initial guest mount namespace before publishing readiness. */
 export function assertReadonlyGuestMounts(
   report: string,
   expected: readonly ExpectedMount[],
 ) {
-  const [mountinfo, blockDevices, extra] = report.split(
+  const [mountinfo, blockReport, extra] = report.split(
     BLOCK_DEVICE_SECTION + '\n',
   );
-  if (!mountinfo || blockDevices === undefined || extra !== undefined)
+  const [blockDevices, visibleMounts, extraMounts] =
+    blockReport?.split(VISIBLE_MOUNT_SECTION + '\n') ?? [];
+  if (
+    !mountinfo ||
+    blockDevices === undefined ||
+    visibleMounts === undefined ||
+    extra !== undefined ||
+    extraMounts !== undefined
+  )
     invalid();
+  const visible = new Map<string, string>();
+  for (const line of visibleMounts.split('\n').filter(Boolean)) {
+    const match = /^(\d+) (\/[^\s]+)$/.exec(line);
+    if (!match || visible.has(match[2]!)) invalid();
+    visible.set(match[2]!, match[1]!);
+  }
+  if (visible.size !== expected.length) invalid();
   const devices = new Map<
     string,
     { source: string; serial: string; readonly: boolean }
@@ -973,6 +965,7 @@ export function assertReadonlyGuestMounts(
       const remote = filesystem?.split(' ');
       if (!fields?.[4] || !remote?.[1]) invalid();
       return {
+        mountId: fields[0],
         guest: fields[4],
         device: fields[2] ?? '',
         root: fields[3],
@@ -1005,6 +998,7 @@ export function assertReadonlyGuestMounts(
       matching.length !== 1 ||
       !mount ||
       mount.guest !== guest ||
+      visible.get(guest) !== mount.mountId ||
       mount.root !== '/' ||
       mount.options.includes('rw') ||
       !required.every((option) => mount.options.includes(option))
@@ -1018,6 +1012,8 @@ export function assertReadonlyGuestMounts(
     const device = devices.get(mount.device);
     if (
       mount.fsType !== 'ext4' ||
+      (guest === GUEST_MOUNT_PROBE_DIRECTORY &&
+        mount.options.includes('noexec')) ||
       !mount.fsOptions.includes('ro') ||
       mount.fsOptions.includes('rw') ||
       !device?.readonly ||

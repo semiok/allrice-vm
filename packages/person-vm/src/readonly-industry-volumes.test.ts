@@ -3,6 +3,7 @@ import {
   chmod,
   mkdir,
   mkdtemp,
+  readFile,
   rm,
   symlink,
   writeFile,
@@ -67,26 +68,13 @@ async function library() {
   };
   const pathA = await put(a);
   const pathB = await put(b);
-  const executable = Buffer.alloc(120);
-  executable.writeUInt32BE(0x7f454c46);
-  executable[4] = 2;
-  executable[5] = 1;
-  executable.writeUInt16LE(183, 18);
-  executable.writeBigUInt64LE(64n, 32);
-  executable.writeUInt16LE(56, 54);
-  executable.writeUInt16LE(1, 56);
-  executable.writeUInt32LE(1, 64);
-  const probe = async (bytes: Buffer) => {
-    const sha256 = createHash('sha256').update(bytes).digest('hex');
-    const path = join(dir, '.mount-probe', sha256);
-    await mkdir(path, { recursive: true });
-    await writeFile(join(path, 'mount-proof'), bytes, { mode: 0o555 });
-    return createReadonlyVolumeResolver(dir, sha256);
-  };
-  const resolve = await probe(executable);
-  const interpreted = Buffer.from(executable);
-  interpreted.writeUInt32LE(3, 64);
-  const dynamic = await probe(interpreted);
+  const probe = Buffer.from('sealed static-probe disk fixture');
+  const probeSha256 = createHash('sha256').update(probe).digest('hex');
+  const probeDirectory = join(dir, '.mount-probe', probeSha256);
+  await mkdir(probeDirectory, { recursive: true });
+  const probePath = join(probeDirectory, 'volume.ext4');
+  await writeFile(probePath, probe, { mode: 0o444 });
+  const resolve = createReadonlyVolumeResolver(dir, probeSha256);
   const selected = checkedPersonVmLaunchProfile({
     ...profile,
     readOnlyVolumes: [b, a],
@@ -97,8 +85,8 @@ async function library() {
     pathB,
     selected,
     resolve,
-    dynamic,
-    probeSha256: createHash('sha256').update(executable).digest('hex'),
+    probePath,
+    probeSha256,
   };
 }
 
@@ -121,7 +109,6 @@ it.each([
 
 it('pins both volumes by publisher ID, digest and physical path across native generations', async () => {
   const f = await library();
-  await expect(f.dynamic(f.selected, signal)).rejects.toMatchObject(failure);
   const launch = await f.resolve(f.selected, signal);
   expect(launch.readOnlyVolumes.map((volume) => volume.hostPath)).toEqual([
     f.pathA,
@@ -170,6 +157,14 @@ it('pins both volumes by publisher ID, digest and physical path across native ge
   await expect(
     check(launch, { ...binding, organizationId: randomUUID() }),
   ).rejects.toMatchObject(failure);
+  const originalControl = await readFile(f.probePath);
+  await chmod(f.probePath, 0o644);
+  await writeFile(f.probePath, 'different probe disk bytes');
+  await chmod(f.probePath, 0o444);
+  await expect(f.resolve(f.selected, signal)).rejects.toMatchObject(failure);
+  await chmod(f.probePath, 0o644);
+  await writeFile(f.probePath, originalControl);
+  await chmod(f.probePath, 0o444);
   await chmod(f.pathA, 0o644);
   await writeFile(f.pathA, 'wrong');
   await chmod(f.pathA, 0o444);
@@ -261,9 +256,8 @@ it('checks both saved and live native mounts as exact sets, with guest proof', a
     const writable = arm();
     writable[key].mounts[0]!.options.readonly = false;
     const mode = arm();
-    mode[key].mounts.find(
-      (mount) => mount.type === 'DiskImage',
-    )!.options.noexec = false;
+    mode[key].mounts.find((mount) => mount.guest === '/mnt/a')!.options.noexec =
+      false;
     const image = arm();
     image[key].manifest_digest = 'sha256:' + 'b'.repeat(64);
     for (const bad of [missing, extra, source, writable, mode, image])
@@ -284,14 +278,30 @@ it('checks both saved and live native mounts as exact sets, with guest proof', a
   const probeTag =
     'opt_allrice_' +
     createHash('sha256').update(probeTarget).digest('hex').slice(0, 8);
-  const probe = `99 95 0:20 / ${probeTarget} ro - virtiofs ${probeTag} ro`;
-  const report = (lines: string[], records = devices) =>
-    [probe, ...lines, '---allrice-block-devices---', ...records, ''].join('\n');
+  const probe = `99 95 254:48 / ${probeTarget} ro - ext4 /dev/vdd ro`;
+  const report = (lines: string[], records = devices, visibleA = '100') =>
+    [
+      probe,
+      ...lines,
+      '---allrice-block-devices---',
+      'vdd 254:48 1 ' + probeTag,
+      ...records,
+      '---allrice-visible-mounts---',
+      '99 ' + probeTarget,
+      visibleA + ' /mnt/a',
+      '101 /mnt/b',
+      '',
+    ].join('\n');
   expect(() =>
     assertReadonlyGuestMounts(report([first, second]), mounts),
   ).not.toThrow();
   for (const bad of [
     report([first]),
+    report(
+      [first, second, '198 95 0:55 / /mnt rw - tmpfs tmpfs rw'],
+      devices,
+      '198',
+    ),
     report([first.replace('ro,nosuid', 'rw,nosuid'), second]),
     report([first.replace('nodev,', ''), second]),
     report([first, second.replace('/dev/vdc', '/dev/vdb')]),
@@ -306,9 +316,9 @@ it('checks both saved and live native mounts as exact sets, with guest proof', a
       [
         first,
         second,
-        '102 95 254:48 / /mnt/extra ro,nosuid,nodev,noexec - ext4 /dev/vdd ro',
+        '102 95 254:64 / /mnt/extra ro,nosuid,nodev,noexec - ext4 /dev/vde ro',
       ],
-      [...devices, device('vdd', 48, 'extra')],
+      [...devices, device('vde', 64, 'extra')],
     ),
   ])
     expect(() => assertReadonlyGuestMounts(bad, mounts)).toThrow(
@@ -379,7 +389,12 @@ it('rejects real startup orchestration before readiness and stops and detaches j
           expect(args[args.indexOf('--workdir') + 1]).toBe(
             '/opt/allrice/readonly-volume-probe',
           );
-          expect(args.at(-1)).toBe(READONLY_GUEST_MOUNT_PROBE);
+          expect(args.slice(args.indexOf('--') + 1)).toEqual([
+            READONLY_GUEST_MOUNT_PROBE,
+            '/opt/allrice/readonly-volume-probe',
+            '/mnt/a',
+            '/mnt/b',
+          ]);
           return 'job-owned-vm';
         case 'wait':
           return JSON.stringify({ code: 0, timed_out: false, success: true });

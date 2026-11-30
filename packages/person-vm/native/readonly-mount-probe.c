@@ -1,11 +1,12 @@
 /* Build in trusted Linux/arm64 with cc -O2 -static -Wall -Wextra -Werror.
- * The Host publishes only the sealed executable through a private ro bind. */
+ * Put only mount-proof in a read-only ext4 image before sealing the image. */
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <fcntl.h>
 #include <linux/magic.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/vfs.h>
 #include <unistd.h>
 
@@ -46,7 +47,18 @@ static int device_record(const char *name) {
   return printf("%s %s %s %s\n", name, number, mode, serial) < 0 ? -1 : 0;
 }
 
-int main(void) {
+static int visible_mount(const char *target) {
+  struct statx info;
+  if (statx(AT_FDCWD, target, AT_NO_AUTOMOUNT | AT_SYMLINK_NOFOLLOW,
+            STATX_TYPE | STATX_MNT_ID, &info) ||
+      (info.stx_mask & (STATX_TYPE | STATX_MNT_ID)) !=
+          (STATX_TYPE | STATX_MNT_ID) || !S_ISDIR(info.stx_mode))
+    return -1;
+  return printf("%llu %s\n", (unsigned long long)info.stx_mnt_id, target) < 0
+             ? -1 : 0;
+}
+
+int main(int argc, char **argv) {
   FILE *mounts = open_kernel_file("/proc/self/mountinfo", PROC_SUPER_MAGIC);
   if (!mounts) return 1;
   char chunk[4096];
@@ -63,5 +75,8 @@ int main(void) {
   struct dirent *entry;
   while ((entry = readdir(block)) != NULL)
     if (device_record(entry->d_name)) return 1;
-  return closedir(block) || fflush(stdout) || ferror(stdout);
+  if (closedir(block) || puts("---allrice-visible-mounts---") < 0) return 1;
+  for (int i = 1; i < argc; ++i)
+    if (visible_mount(argv[i])) return 1;
+  return fflush(stdout) || ferror(stdout);
 }
