@@ -113,6 +113,10 @@ type EditorEvidence<T> = (
 export type NativeModelAttemptKind =
   'assistant' | 'compaction' | 'session-title';
 
+const nativeTerminalInventory = z.array(
+  z.object({ id: z.string().min(1).max(128) }),
+);
+
 const scheduledMessages = z
   .array(
     z
@@ -1384,6 +1388,23 @@ export async function openNativeWebOwner(input: {
           readNativeProfileActivity(
             {
               holdsTerminal: principals.holdsTerminal,
+              reconcileTerminals: (signal) =>
+                principals.reconcileTerminals(async (sessionId, active) => {
+                  const result = await readUnaryReply(
+                    'terminal/list',
+                    { sessionId },
+                    active,
+                  );
+                  // rc.2 lists committed terminals and any failed allocation
+                  // whose process cleanup remains unconfirmed.
+                  const terminals = nativeTerminalInventory.parse(
+                    replyValue(result),
+                  );
+                  const ids = new Set(terminals.map(({ id }) => id));
+                  if (ids.size !== terminals.length)
+                    throw new PersonVmError('PROVIDER_FAILED');
+                  return ids;
+                }, signal),
               sessions: async (signal) => {
                 const method = TYPERT_REMOTE.methods['session/list'];
                 const args = method

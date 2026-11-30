@@ -35,6 +35,7 @@ export type NativeOwnedUnary =
   | 'session/projections'
   | 'workspace/create'
   | 'goals/get'
+  | 'terminal/list'
   | 'schedule/catalog'
   | 'schedule/history'
   | 'schedule/update'

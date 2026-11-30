@@ -302,11 +302,22 @@ it.skipIf(!cli)(
   },
 );
 
-it.skipIf(!cli).each(['terminal close', 'login withdrawal'] as const)(
+it
+  .skipIf(!cli)
+  .each([
+    'terminal close',
+    'login withdrawal',
+    'native unattended cleanup',
+  ] as const)(
   'counts a real rc.2 PTY after its page closes until the native join: %s',
   { tags: [tag], timeout: 30000 },
   async (termination) => {
-    const f = await setup();
+    const f =
+      termination === 'native unattended cleanup'
+        ? await setupNativeWebFixture(cli, roots, cleanup, undefined, {
+            terminalIdleTimeoutMs: 4_000,
+          })
+        : await setup();
     const signal = AbortSignal.timeout(15000);
     const create = await f.owner.createRootFor(f.context, {}, signal);
     const agentId = create.value.sessionId;
@@ -328,7 +339,7 @@ it.skipIf(!cli).each(['terminal close', 'login withdrawal'] as const)(
     );
     const held = await keeper.run(login.signal);
     const id = randomUUID();
-    await expect(
+    const createTerminal = () =>
       held.invokePage(
         {
           kind: 'page',
@@ -337,8 +348,10 @@ it.skipIf(!cli).each(['terminal close', 'login withdrawal'] as const)(
           args: { agentId, request: { id, cols: 80, rows: 24 } },
         },
         signal,
-      ),
-    ).resolves.toMatchObject({ value: { id, state: 'running' } });
+      );
+    await expect(createTerminal()).resolves.toMatchObject({
+      value: { id, state: 'running' },
+    });
     async function list() {
       const readerId = randomUUID();
       const reader = f.owner.acquirePrincipal(
@@ -371,7 +384,7 @@ it.skipIf(!cli).each(['terminal close', 'login withdrawal'] as const)(
         work: new Set(['job']),
         complete: false,
       });
-      if (termination === 'terminal close')
+      if (termination === 'terminal close') {
         await held.invokePage(
           {
             kind: 'page',
@@ -381,7 +394,11 @@ it.skipIf(!cli).each(['terminal close', 'login withdrawal'] as const)(
           },
           signal,
         );
-      else {
+        await expect(createTerminal()).rejects.toHaveProperty(
+          'code',
+          'terminal/unavailable',
+        );
+      } else if (termination === 'login withdrawal') {
         const otherScopeId = randomUUID();
         otherLogin = f.owner.acquirePrincipal(
           { ...issue, scopeId: otherScopeId, terminalOwner: true },
@@ -402,6 +419,12 @@ it.skipIf(!cli).each(['terminal close', 'login withdrawal'] as const)(
         ).rejects.toHaveProperty('code', 'gateway/arguments-invalid');
         login.abort();
         await keeper.close();
+      } else {
+        // There is no explicit close RPC and the login remains open. The
+        // native controller must join and remove the actual PTY itself.
+        await expect
+          .poll(async () => (await list()).value, { timeout: 10_000 })
+          .toEqual([]);
       }
       expect((await list()).value).toEqual([]);
       expect((await readActivity()).work.has('job')).toBe(false);

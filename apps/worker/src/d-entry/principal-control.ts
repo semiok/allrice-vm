@@ -51,14 +51,19 @@ type FollowDelivery = {
   check?: ReturnType<typeof deferred<void>>;
 };
 const unknown = (cause?: unknown) => Error('PRINCIPAL_JOIN_UNKNOWN', { cause });
-const maxTrackedTerminalHolds = 128;
+type TerminalIdentity = { key: string; agentId: string; id: string };
 type TerminalHold = {
+  identity: TerminalIdentity;
   pending: number;
   possiblyAllocated: boolean;
+  revision: number;
 };
-type TerminalCreateSettlement = 'allocated' | 'unallocated' | 'unconfirmed';
+type TerminalCreateSettlement =
+  'possibly-allocated' | 'unallocated' | 'unconfirmed';
 
-function nativeTerminalKey(call: DEntryPageNativeCall) {
+function nativeTerminalIdentity(
+  call: DEntryPageNativeCall,
+): TerminalIdentity | undefined {
   if (call.endpoint !== 'terminal/create' && call.endpoint !== 'terminal/close')
     return;
   const { agentId, request } = call.args;
@@ -74,7 +79,7 @@ function nativeTerminalKey(call: DEntryPageNativeCall) {
     typeof id === 'string' &&
     id.length <= 128
   )
-    return JSON.stringify([agentId, id]);
+    return { key: JSON.stringify([agentId, id]), agentId, id };
 }
 
 async function waitForTerminalOperation(
@@ -372,6 +377,10 @@ export function createDEntryPrincipalControl(
       local(): Promise<void>;
       fence(reason?: unknown): void;
       holdsTerminal(): boolean;
+      terminalChecks(): {
+        identity: TerminalIdentity;
+        confirmAbsent(): void;
+      }[];
       prepareTerminalClose(key: string): (() => void) | undefined;
     }
   >();
@@ -423,24 +432,24 @@ export function createDEntryPrincipalControl(
       let untrackedPending = 0;
       let unknownTerminal = false;
       const opened = deferred<Extract<ScopeFrame, { type: 'opened' }>>();
-      function reserveTerminal(key: string | undefined) {
+      function reserveTerminal(identity: TerminalIdentity | undefined) {
         input.terminalDispatched?.();
-        const existing = key ? terminalHolds.get(key) : undefined;
-        if (
-          !key ||
-          (!existing && terminalHolds.size >= maxTrackedTerminalHolds)
-        ) {
+        if (!identity) {
           untrackedPending++;
           return (settlement: TerminalCreateSettlement) => {
             untrackedPending--;
             if (settlement !== 'unallocated') unknownTerminal = true;
           };
         }
-        const hold = existing ?? {
+        const { key } = identity;
+        const hold = terminalHolds.get(key) ?? {
+          identity,
           pending: 0,
           possiblyAllocated: false,
+          revision: 0,
         };
         hold.pending++;
+        hold.revision++;
         terminalHolds.set(key, hold);
         return (settlement: TerminalCreateSettlement) => {
           hold.pending--;
@@ -450,7 +459,8 @@ export function createDEntryPrincipalControl(
             // protected until the Guest acknowledges joining all its work.
             unknownTerminal = true;
           }
-          if (settlement === 'allocated') hold.possiblyAllocated = true;
+          if (settlement === 'possibly-allocated')
+            hold.possiblyAllocated = true;
           if (!hold.pending && !hold.possiblyAllocated)
             terminalHolds.delete(key);
         };
@@ -463,6 +473,28 @@ export function createDEntryPrincipalControl(
               unknownTerminal) &&
             !relay?.acknowledgedClose
           );
+        },
+        terminalChecks() {
+          if (relay?.acknowledgedClose) return [];
+          return [...terminalHolds.values()]
+            .filter(
+              ({ identity, pending }) =>
+                !pending && !terminalOperations.has(identity.key),
+            )
+            .map((hold) => {
+              const { identity, revision } = hold;
+              return {
+                identity,
+                confirmAbsent() {
+                  if (
+                    terminalHolds.get(identity.key) === hold &&
+                    hold.revision === revision &&
+                    !terminalOperations.has(identity.key)
+                  )
+                    terminalHolds.delete(identity.key);
+                },
+              };
+            });
         },
         prepareTerminalClose(key: string) {
           const hold = terminalHolds.get(key);
@@ -689,8 +721,9 @@ export function createDEntryPrincipalControl(
               active.throwIfAborted();
               if (call.scopeId !== issue.scopeId)
                 throw Error('PRINCIPAL_SCOPE_MISMATCH');
-              const terminalKey =
-                'kind' in call ? nativeTerminalKey(call) : undefined;
+              const terminalIdentity =
+                'kind' in call ? nativeTerminalIdentity(call) : undefined;
+              const terminalKey = terminalIdentity?.key;
               const previous = terminalKey
                 ? terminalOperations.get(terminalKey)
                 : undefined;
@@ -716,7 +749,7 @@ export function createDEntryPrincipalControl(
                   issue.access === 'page' &&
                   issue.terminalOwner &&
                   call.endpoint === 'terminal/create'
-                    ? reserveTerminal(terminalKey)
+                    ? reserveTerminal(terminalIdentity)
                     : undefined;
                 const closeKey =
                   'kind' in call && call.endpoint === 'terminal/close'
@@ -744,6 +777,11 @@ export function createDEntryPrincipalControl(
                         result.error.details?.reason === 'method-unavailable')
                     )
                       terminalSettlement = 'unallocated';
+                    // rc.2 can reject a tombstoned identity after native
+                    // allocation. Its settled reply permits an inventory
+                    // check, while a lost reply still requires scope join.
+                    if (code === 'terminal/unavailable')
+                      terminalSettlement = 'possibly-allocated';
                     // These rc.2 prompt-specific failures precede inbox
                     // admission. Generic gateway failures prove no outcome.
                     if (
@@ -762,7 +800,7 @@ export function createDEntryPrincipalControl(
                     .parse(result.value);
                   if (value.endpoint !== call.endpoint)
                     throw Error('PRINCIPAL_REMOTE_RESULT_INVALID');
-                  terminalSettlement = 'allocated';
+                  terminalSettlement = 'possibly-allocated';
                   for (const confirm of terminalClosures) confirm?.();
                   if (protectedCall?.endpoint === 'subagents/prompt') {
                     if (!('kind' in value) || !observation?.assertInserted)
@@ -1075,6 +1113,31 @@ export function createDEntryPrincipalControl(
     },
     holdsTerminal() {
       return [...activities].some((activity) => activity.holdsTerminal());
+    },
+    async reconcileTerminals(
+      read: (
+        agentId: string,
+        signal: AbortSignal,
+      ) => Promise<ReadonlySet<string>>,
+      signal: AbortSignal,
+    ) {
+      const checks = [...activities].flatMap((activity) =>
+        activity.terminalChecks(),
+      );
+      const byAgent = new Map<string, typeof checks>();
+      for (const check of checks) {
+        const { agentId } = check.identity;
+        const entries = byAgent.get(agentId) ?? [];
+        entries.push(check);
+        byAgent.set(agentId, entries);
+      }
+      for (const [agentId, entries] of byAgent) {
+        const live = await read(agentId, signal);
+        signal.throwIfAborted();
+        for (const { identity, confirmAbsent } of entries) {
+          if (!live.has(identity.id)) confirmAbsent();
+        }
+      }
     },
     async retireAfterJobExit() {
       await control.drainLocal();

@@ -167,6 +167,7 @@ export async function setupNativeWebFixture(
     identity?: Omit<DEntryIdentity, 'threadId'>;
     loginSessionId?: string;
     employeeInstructions?: string;
+    terminalIdleTimeoutMs?: number;
   },
   managedModel?: NativeWebModelAdapter,
   beforePrompt?: Parameters<typeof openNativeWebOwner>[0]['beforePrompt'],
@@ -271,6 +272,14 @@ export async function setupNativeWebFixture(
         file.path === join(dshHome, 'native-web/owner.patch.json')
       ) {
         const patch = JSON.parse(contents);
+        if (isolated.terminalIdleTimeoutMs !== undefined)
+          patch.push({
+            id: 'terminal-controller',
+            config: {
+              unattendedTimeoutMs: isolated.terminalIdleTimeoutMs,
+              activityPollIntervalMs: 250,
+            },
+          });
         patch.push({
           insert: [
             {

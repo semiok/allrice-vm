@@ -156,7 +156,7 @@ it(
       await closingAfterRefusal;
       expect(f.control.holdsTerminal()).toBe(false);
 
-      const keys = Array.from({ length: 128 }, (_, index) => `held-${index}`);
+      const keys = Array.from({ length: 129 }, (_, index) => `held-${index}`);
       await Promise.all(keys.map(create));
       invoke.mockRejectedValueOnce(rejected);
       await expect(create('over-limit')).rejects.toHaveProperty(
@@ -166,9 +166,40 @@ it(
       await Promise.all(keys.map((id) => close(id)));
       expect(f.control.holdsTerminal()).toBe(false);
 
+      await create('reaped');
+      await create('running');
+      await f.control.reconcileTerminals(
+        async () => new Set(['running']),
+        signal,
+      );
+      await close('running');
+      expect(f.control.holdsTerminal()).toBe(false);
+
+      const reading = deferred<void>();
+      const finishRead = deferred<void>();
+      await create('changed-during-read');
+      const reconciliation = f.control.reconcileTerminals(async () => {
+        reading.resolve();
+        await finishRead.promise;
+        return new Set<string>();
+      }, signal);
+      void reconciliation.catch(() => {});
+      try {
+        await reading.promise;
+        await create('changed-during-read');
+      } finally {
+        finishRead.resolve();
+        await reconciliation;
+      }
+      expect(f.control.holdsTerminal()).toBe(true);
+      await close('changed-during-read');
+      expect(f.control.holdsTerminal()).toBe(false);
+
       await create('reply-lost');
       invoke.mockRejectedValueOnce(new Error('Terminal create reply lost'));
       await expect(create('reply-lost')).rejects.toBeDefined();
+      await f.control.reconcileTerminals(async () => new Set(), signal);
+      expect(f.control.holdsTerminal()).toBe(true);
       await close('reply-lost');
       expect(f.control.holdsTerminal()).toBe(true);
       await creator.scope.close();
