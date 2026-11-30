@@ -269,66 +269,42 @@ async function spawnMicrosandboxJob(
     signal: AbortSignal,
     connectionLost: AbortSignal,
   ) {
-    let recheck: AbortSignal | undefined = connectionLost;
-    for (;;) {
-      signal.throwIfAborted();
-      if (recheck?.aborted) {
-        recheck = undefined;
-        // The guest can close its socket just before recording the exit.
-        // Briefly use the exact waiter to preserve prompt crash detection.
-        const deadline = AbortSignal.timeout(1_000);
-        try {
-          return await nativeWait(jobId, AbortSignal.any([signal, deadline]));
-        } catch (error) {
-          signal.throwIfAborted();
-          if (!deadline.aborted) throw error;
-        }
-      }
-      const watch = recheck ? AbortSignal.any([signal, recheck]) : signal;
+    const watch = AbortSignal.any([signal, connectionLost]);
+    while (!watch.aborted) {
       const probe = AbortSignal.any([
         watch,
         AbortSignal.timeout(input.cleanupTimeoutMs),
       ]);
-      let result: unknown;
-      try {
-        const output = await command(
-          ['inspect', name, '--job', jobId, '--format', 'json'],
-          probe,
-        );
-        probe.throwIfAborted();
-        result = JSON.parse(output);
-      } catch (error) {
-        signal.throwIfAborted();
-        // The CLI runner joins the interrupted probe before the exact check.
-        if (recheck?.aborted) continue;
-        throw error;
+      const output = await command(
+        ['inspect', name, '--job', jobId, '--format', 'json'],
+        probe,
+      ).catch(() => undefined);
+      if (watch.aborted) break;
+      // A failed or slow probe is missing evidence. The healthy control
+      // channel still observes service loss, so leave the owner in place.
+      if (output !== undefined && !probe.aborted) {
+        const result: unknown = JSON.parse(output);
+        if (
+          !result ||
+          typeof result !== 'object' ||
+          !('id' in result) ||
+          result.id !== jobId ||
+          !('state' in result)
+        )
+          throw new PersonVmError('PROVIDER_FAILED');
+        if (result.state === 'exited') break;
+        if (result.state !== 'running' && result.state !== 'starting')
+          throw new PersonVmError('PROVIDER_FAILED');
       }
-      signal.throwIfAborted();
-      if (
-        !result ||
-        typeof result !== 'object' ||
-        !('id' in result) ||
-        result.id !== jobId ||
-        !('state' in result)
-      )
-        throw new PersonVmError('PROVIDER_FAILED');
-      if (result.state === 'exited')
-        return nativeWait(
-          jobId,
-          AbortSignal.any([
-            signal,
-            AbortSignal.timeout(input.cleanupTimeoutMs),
-          ]),
-        );
-      if (result.state !== 'running' && result.state !== 'starting')
-        throw new PersonVmError('PROVIDER_FAILED');
       try {
         await sleep(60_000, undefined, { signal: watch, ref: false });
       } catch (error) {
-        signal.throwIfAborted();
-        if (!recheck?.aborted) throw error;
+        if (!watch.aborted) throw error;
       }
     }
+    // Once the carrier is lost, keep the exact wait until exit or Host
+    // cleanup. The job may still be running when the connection closes.
+    return nativeWait(jobId, signal);
   }
   async function cancelAndWait(jobId: string, signal: AbortSignal) {
     signal.throwIfAborted();

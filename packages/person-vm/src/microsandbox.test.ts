@@ -20,6 +20,7 @@ import { mkdir } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { createConnection, createServer } from 'node:net';
 import { once } from 'node:events';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   DSH_SANDBOX_ROOT,
@@ -127,7 +128,7 @@ else if(a[0]==='create'||a[0]==='restore'){
 else if(a[0]==='inspect'){
  if(a.includes('--job')){
   const id=a[a.indexOf('--job')+1],job=v.jobs[id];
-  if(job.inspectHangs) setInterval(()=>{},1000);
+  if(job.inspectHangs){fs.writeFileSync(p.join(home,'inspecting'),String(process.pid));setInterval(()=>{},1000);}
   else console.log(JSON.stringify({version:1,id:job.inspectId??id,pid:4242,runtime_boot_id:'fixture-native-boot',state:job.state??'running',exit_code:job.code,timed_out:false}));
   return;
  }
@@ -178,7 +179,16 @@ else if(a[0]==='logs'){
  console.log(JSON.stringify({id,s:'stdout',e:null,d:JSON.stringify(output)}));
 }
 else if(a[0]==='wait'){
- const job=v.jobs[a[a.indexOf('--job')+1]];
+ const id=a[a.indexOf('--job')+1],job=v.jobs[id];
+ if(job.liveWait&&job.state!=='exited'){
+  fs.writeFileSync(p.join(home,'waiting'),String(process.pid));
+  setInterval(()=>{
+   const current=JSON.parse(fs.readFileSync(f,'utf8')).jobs[id];
+   if(current.state!=='exited')return;
+   console.log(JSON.stringify({code:current.code,success:current.code===0,timed_out:false}));process.exit(current.code);
+  },25);
+  return;
+ }
  const workdir=job.cmd.join(' ')==='/bin/mkdir -p -- /work';
  if((mode==='unknown-wait'&&job.cmd[0]==='/bin/mkdir'&&!workdir)||(mode==='workdir-unknown-wait'&&workdir)){
   console.log('{}');save();process.exit(0);
@@ -566,15 +576,23 @@ describe('Microsandbox public CLI protocol through real child processes (no actu
     receiptDirectory: '/work/memory/receipts',
   };
   it.each([
+    'exited status',
     'exited on loss',
+    'late exit after loss',
     'hanging inspection',
+    'inspection times out',
     'still running',
     'lost',
     'mismatch',
   ] as const)(
     'observes the exact retained job without a steady-state wait: %s',
+    { timeout: 15_000 },
     async (result) => {
-      const f = await bootstrapFixture('cancel-retained-command');
+      const f = await bootstrapFixture(
+        'cancel-retained-command',
+        undefined,
+        result === 'inspection times out' ? 2_000 : undefined,
+      );
       let launch!: Awaited<ReturnType<PersonVmBootstrapScope['launch']>>;
       f.h.runtime.start = async (_binding, _signal, scope) => {
         launch = await scope.launch({
@@ -595,21 +613,36 @@ describe('Microsandbox public CLI protocol through real child processes (no actu
       const carrier = new AbortController(),
         owner = new AbortController();
       const before = (await f.calls()).length;
-      const stateFile = join(f.mount, 'host-home/state.json');
+      const home = join(f.mount, 'host-home');
+      const stateFile = join(home, 'state.json');
       async function setJob(props: {
         state?: string;
         code?: number;
         inspectId?: string;
         inspectHangs?: boolean;
+        liveWait?: boolean;
       }) {
         const snapshot = JSON.parse(await readFile(stateFile, 'utf8'));
         Object.assign(snapshot.jobs[launch.jobId], props);
-        await writeFile(stateFile, JSON.stringify(snapshot));
+        await writeFile(stateFile + '.next', JSON.stringify(snapshot));
+        await rename(stateFile + '.next', stateFile);
       }
+      async function childPid(file: string) {
+        return vi.waitFor(async () => {
+          const pid = Number(await readFile(join(home, file), 'utf8'));
+          expect(pid).toBeGreaterThan(0);
+          return pid;
+        });
+      }
+      const hangs =
+        result === 'hanging inspection' || result === 'inspection times out';
       if (result === 'lost') await setJob({ state: 'lost' });
       if (result === 'mismatch')
         await setJob({ state: 'exited', code: 7, inspectId: 'different-job' });
-      if (result === 'hanging inspection') await setJob({ inspectHangs: true });
+      if (result === 'exited status')
+        await setJob({ state: 'exited', code: 7 });
+      if (hangs) await setJob({ inspectHangs: true });
+      if (result === 'late exit after loss') await setJob({ liveWait: true });
       const observed = launch.observeExit!(owner.signal, carrier.signal);
       void observed.catch(() => {});
       try {
@@ -620,33 +653,48 @@ describe('Microsandbox public CLI protocol through real child processes (no actu
           expect((await f.calls()).slice(before)).toEqual([inspect]);
           return;
         }
-        await vi.waitFor(async () => {
-          expect((await f.calls()).slice(before)).toEqual([inspect]);
-        });
-        const exits =
-          result === 'exited on loss' || result === 'hanging inspection';
-        if (exits) await setJob({ state: 'exited', code: 7 });
-        carrier.abort();
-        if (exits) {
-          await expect(observed).resolves.toEqual({
+        const probe = hangs ? await childPid('inspecting') : undefined;
+        if (result === 'inspection times out') {
+          await vi.waitFor(
+            () => expect(() => process.kill(probe!, 0)).toThrow(),
+            { timeout: 4500 },
+          );
+        }
+        if (result !== 'exited status') {
+          await vi.waitFor(async () => {
+            expect((await f.calls()).slice(before)).toEqual([inspect]);
+          });
+          if (result !== 'still running' && result !== 'late exit after loss')
+            await setJob({ state: 'exited', code: 7 });
+          carrier.abort();
+        }
+        if (result === 'late exit after loss') {
+          await childPid('waiting');
+          await sleep(1_200);
+          await setJob({ state: 'exited', code: 7 });
+        }
+        if (result !== 'still running') {
+          await expect(
+            Promise.race([
+              observed,
+              sleep(3_000, undefined, { ref: false }).then(() => {
+                throw new Error(
+                  'Exact wait did not observe the confirmed exit',
+                );
+              }),
+            ]),
+          ).resolves.toEqual({
             exitCode: 7,
             timedOut: false,
           });
           expect((await f.calls()).slice(before)).toEqual([inspect, wait]);
+          if (probe) expect(() => process.kill(probe, 0)).toThrow();
           return;
         }
-        await vi.waitFor(
-          async () => {
-            expect((await f.calls()).slice(before)).toEqual([
-              inspect,
-              wait,
-              inspect,
-            ]);
-          },
-          { timeout: 2500 },
-        );
+        const waiter = await childPid('waiting');
         owner.abort();
         await expect(observed).rejects.toBeDefined();
+        expect(() => process.kill(waiter, 0)).toThrow();
         await expect(launch.cancelAndWait(signal())).resolves.toEqual({
           exitCode: 137,
           timedOut: false,
@@ -654,7 +702,6 @@ describe('Microsandbox public CLI protocol through real child processes (no actu
         expect((await f.calls()).slice(before)).toEqual([
           inspect,
           wait,
-          inspect,
           ['kill', ...inspect.slice(1, 4)],
           wait,
         ]);
