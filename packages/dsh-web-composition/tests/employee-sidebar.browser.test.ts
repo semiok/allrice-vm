@@ -777,7 +777,7 @@ suite('real AllRice sidebar in installed native profiles', () => {
         .toBe(true);
       await page.keyboard.press('Escape');
       await dialog.waitFor({ state: 'detached' });
-      expect(await sidebar.getAttribute('aria-modal')).toBe('true');
+      await expect.poll(() => sidebar.getAttribute('aria-modal')).toBe('true');
     } finally {
       await page.setViewportSize({ width: 1440, height: 1000 });
       await page.evaluate(() =>
