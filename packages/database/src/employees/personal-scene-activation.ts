@@ -7,6 +7,7 @@ import {
 import { notifyDEntryWorkflowChange } from './personal-scene-change.ts';
 import { withDedicatedCallerTransaction } from '../business-runtime/caller-transaction.ts';
 import { getDatabase } from '../core/client.ts';
+import { dEntryWorkflowSkill } from './d-entry-workflow-skills.ts';
 import { DataAccessError } from '../data.ts';
 import { runtimePolicyDigest } from '../runtime-policy-digest.ts';
 import { mutateEmployeeContentInTransaction } from './employee-content.ts';
@@ -92,7 +93,9 @@ export async function setPersonalSceneActivation(
               tx,
               true,
             );
-            if (!skill.frontmatter || skill.resources.length)
+            const eligible = { ...skill };
+            delete eligible.nativeDisabled;
+            if (!dEntryWorkflowSkill(eligible))
               throw new EmployeeContentError('validation_failed');
             await assertPersonalSceneNamespace(
               tx,

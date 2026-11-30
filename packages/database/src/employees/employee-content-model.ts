@@ -44,6 +44,7 @@ export class EmployeeContentError extends Error {
       | 'source_changed'
       | 'validation_required'
       | 'workflow_invalid'
+      | 'workflow_preview_expired'
       | 'validation_failed'
       | 'legacy_method_retired',
   ) {

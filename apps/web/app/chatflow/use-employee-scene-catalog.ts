@@ -665,7 +665,10 @@ export function useEmployeeSceneCatalog(input: Scope) {
       uncertain: previous?.uncertain,
     };
     store(operation);
-    if (Date.parse(preview.expiresAt) <= Date.now()) {
+    if (
+      Date.parse(preview.expiresAt) <= Date.now() &&
+      (!input.nativeThreadId || !previous?.uncertain)
+    ) {
       store({
         ...operation,
         busy: false,
@@ -713,6 +716,19 @@ export function useEmployeeSceneCatalog(input: Scope) {
       if (current() && !controller.signal.aborted) {
         const known =
           cause instanceof SceneSourceHttpError && cause.status < 500;
+        if (
+          input.nativeThreadId &&
+          cause instanceof SceneSourceHttpError &&
+          cause.reason === 'preview_expired'
+        ) {
+          store({
+            ...operation,
+            busy: false,
+            uncertain: false,
+            error: sceneSourceError(cause, preview.source.kind),
+          });
+          return;
+        }
         if (!revoked(cause)) {
           store({
             ...operation,

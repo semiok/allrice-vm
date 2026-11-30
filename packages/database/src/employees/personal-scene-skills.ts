@@ -426,6 +426,7 @@ export async function savePersonalSceneSkill(
   raw: unknown,
   db = getDatabase(),
   requireCurrent?: (context: RequestContext, tx: ContentSql) => Promise<void>,
+  workflowPreviewExpiresAt?: number,
 ) {
   const input = SavePersonalSceneSkillSchema.parse(raw);
   return withDedicatedCallerTransaction(db, (tx) =>
@@ -435,6 +436,7 @@ export async function savePersonalSceneSkill(
       input,
       tx,
       requireCurrent,
+      workflowPreviewExpiresAt,
     ),
   );
 }
@@ -448,6 +450,7 @@ export async function savePersonalSceneSkillInTransaction(
   raw: unknown,
   tx: ContentSql,
   requireCurrent?: (context: RequestContext, tx: ContentSql) => Promise<void>,
+  workflowPreviewExpiresAt?: number,
 ) {
   const input = SavePersonalSceneSkillSchema.or(
     RestorePersonalSceneFileSchema,
@@ -529,6 +532,7 @@ export async function savePersonalSceneSkillInTransaction(
     tx,
     {
       authorize,
+      workflowPreviewExpiresAt,
       publishOnSave: true,
       inputDigest: runtimePolicyDigest({ instanceId, input }),
       buildInput: async (row) => {

@@ -631,6 +631,7 @@ export async function mutateEmployeeContentInTransaction(
     signal?: AbortSignal;
     inputDigest?: string;
     workflowActivation?: WorkflowActivation;
+    workflowPreviewExpiresAt?: number;
     authorize?: () => Promise<void>;
     buildInput?: (
       row: ContentSetRow | undefined,
@@ -711,6 +712,11 @@ export async function mutateEmployeeContentInTransaction(
         throw new EmployeeContentError('request_conflict');
       return EmployeeContentReceiptSchema.parse(previous.response);
     }
+    if (
+      options.workflowPreviewExpiresAt !== undefined &&
+      options.workflowPreviewExpiresAt <= Date.now()
+    )
+      throw new EmployeeContentError('workflow_preview_expired');
     if ((row?.revision ?? 0) !== input.expectedRevision)
       throw new EmployeeContentError('version_conflict');
     if (options.buildInput)

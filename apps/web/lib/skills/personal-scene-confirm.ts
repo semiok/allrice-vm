@@ -22,6 +22,7 @@ import { readFileArchive } from '@allrice/file-archives';
 import {
   inspectWorkflowSkillPackage,
   ScenePreviewTokens,
+  SkillPreviewError,
 } from '@allrice/skill-import';
 import {
   skillPreviewLifetimeSeconds,
@@ -171,15 +172,18 @@ export async function confirmPersonalSceneSource(
   const instanceId = UuidSchema.parse(instanceIdInput);
   const context = { ...contextInput, workspaceId: input.workspaceId };
   await authorize(context, instanceId);
-  const { preview, bytes } = new ScenePreviewTokens(
-    skillPreviewSigningSecret(),
-  ).verify(input.previewId, {
-    organizationId: context.organizationId,
-    workspaceId: input.workspaceId,
-    ownerId: context.actor.id,
-    instanceId,
-    digest: input.digest,
-  });
+  const tokens = new ScenePreviewTokens(skillPreviewSigningSecret());
+  const { preview, bytes } = tokens.verify(
+    input.previewId,
+    {
+      organizationId: context.organizationId,
+      workspaceId: input.workspaceId,
+      ownerId: context.actor.id,
+      instanceId,
+      digest: input.digest,
+    },
+    instructionOnly ? 0 : undefined,
+  );
   const timeout = AbortSignal.timeout(15_000);
   const files = await readFileArchive(bytes, {
     maximumFiles: personalSkillLimits.packageResources + 1,
@@ -219,7 +223,15 @@ export async function confirmPersonalSceneSource(
     },
     undefined,
     requireCurrent,
-  );
+    instructionOnly ? Date.parse(preview.expiresAt) : undefined,
+  ).catch((error: unknown) => {
+    if (
+      error instanceof EmployeeContentError &&
+      error.code === 'workflow_preview_expired'
+    )
+      throw new SkillPreviewError('preview_expired');
+    throw error;
+  });
   return PersonalSceneConfirmResponseSchema.parse({
     receipt: {
       ...result,
