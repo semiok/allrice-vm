@@ -39,6 +39,7 @@ import {
   assertNoUnsealedNativeMounts,
   assertReadonlyArtifactInspection,
   assertReadonlyGuestMounts,
+  assertWorkDiskIdentity,
   checkedPersonVmLaunchProfile,
   checkedReadonlyCommandMemoryDirectory,
   checkedReadonlyDshDirectory,
@@ -53,6 +54,7 @@ import {
   verifyReadonlyDshDirectory,
   type LaunchImageProof,
   type PersonVmLaunchProfile,
+  type PersonVmWorkDiskReceipt,
   type ReadonlyCommandMemoryDirectory,
   type ReadonlyDshDirectory,
   type ReadonlyDshRuntimeDisk,
@@ -273,6 +275,11 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
         probeSha256: string;
         /** Original digest-bound OCI bytes when no verified public cache is selected. */
         imageProof?: LaunchImageProof;
+        /** Only the attached account disk owner may resolve this lease receipt. */
+        resolveWorkDisk?(
+          binding: PersonVmBinding,
+          signal: AbortSignal,
+        ): Promise<PersonVmWorkDiskReceipt>;
       }>;
       readonlyDshDirectory?: ReadonlyDshDirectory;
       readonlyDshRuntimeDisk?: ReadonlyDshRuntimeDisk;
@@ -566,8 +573,14 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
         this.options.launch.organizationId !== binding.organizationId)
     )
       throw new PersonVmError('PROVIDER_FAILED');
+    const work = this.options.launch?.resolveWorkDisk;
     const launch =
-      this.launch && (await this.resolveVolumes!(this.launch, signal));
+      this.launch &&
+      (await this.resolveVolumes!(
+        this.launch,
+        signal,
+        work && { receipt: await work(binding, signal), binding },
+      ));
     const selectedDisk = await selectedReadonlyRuntimeDisk(
       home,
       this.options.readonlyDshRuntimeDisk,
@@ -661,6 +674,8 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
         artifact.value.disk,
         artifact.value.launch,
       );
+      if (artifact.value.launch.workDisk)
+        await assertWorkDiskIdentity(artifact.value.launch.workDisk, signal);
       const report = await this.readLiveMountReport(
         binding,
         signal,
@@ -1168,8 +1183,12 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       this.options.readonlyCommandMemoryDirectory,
       artifact?.disk,
       artifact?.launch,
-    ).flatMap(({ type, host, guest, dataOnly }) => {
-      const modes = dataOnly ? 'ro,nodev,nosuid,noexec' : 'ro';
+    ).flatMap(({ type, host, guest, dataOnly, writableWork }) => {
+      const modes = writableWork
+        ? 'rw,nodev,nosuid'
+        : dataOnly
+          ? 'ro,nodev,nosuid,noexec'
+          : 'ro';
       return type === 'DiskImage'
         ? ['--mount-disk', `${host}:${guest}:format=raw,fstype=ext4,${modes}`]
         : [directoryOption, `${host}:${guest}:${modes}`];

@@ -110,7 +110,7 @@ class FixtureControl:
         ):
             raise Blocked("exclusive cutover storage namespace is not proven")
         marker = {"plan": plan.key, "generation": plan.new_generation, "fence": fence}
-        layout = self.store.verify_new(plan, marker)
+        layout = self.store.verify_empty_generation(plan, marker)
         disposition = self.store.verify_disposition(plan, inventory)
 
         def observation(relative):
