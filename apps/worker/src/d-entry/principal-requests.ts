@@ -582,6 +582,7 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
               ...auth,
               binding: current.view.receipt.binding,
               assertCurrent,
+              prepareOwner: data.prepareScheduleOwner,
             },
             deps.scheduleDirectory,
             deps.findRoot,

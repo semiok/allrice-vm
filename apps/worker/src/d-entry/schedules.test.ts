@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { DataAccessError } from '@allrice/database';
+import { PersonVmError } from '@allrice/person-vm';
 import { expect, it, vi } from 'vitest';
 import { nativeEntryFixture } from './native-entry.fixture.js';
 import {
@@ -99,6 +100,11 @@ function setup() {
     },
     rootNativeSessionId: nativeSession,
   }));
+  const prepareOwner = vi.fn<
+    NonNullable<
+      Parameters<typeof createDEntryScheduleReader>[1]['prepareOwner']
+    >
+  >(async () => {});
   const invoke = createDEntryScheduleReader(
     deps,
     {
@@ -106,6 +112,7 @@ function setup() {
       identity: f.identity,
       binding: f.binding,
       assertCurrent,
+      prepareOwner,
     },
     read,
     findRoot,
@@ -125,6 +132,7 @@ function setup() {
     deps,
     read,
     findRoot,
+    prepareOwner,
     archive() {
       allowed = false;
     },
@@ -210,6 +218,7 @@ it('marks a missing owner explicitly and does not dispatch to a different user',
   expect(result.directory?.employees[1]).toMatchObject({ available: false });
   expect(result.directory?.tasks).toHaveLength(1);
   expect(f.runTarget).not.toHaveBeenCalled();
+  expect(f.prepareOwner).not.toHaveBeenCalled();
 
   const identity = f.deps.identity.getMockImplementation()!;
   f.deps.identity.mockImplementation(async (context, selection) => {
@@ -219,8 +228,98 @@ it('marks a missing owner explicitly and does not dispatch to a different user',
       : current;
   });
   f.deps.owners.resolve.mockClear();
-  await f.invoke('schedule/catalog', {}, f.signal);
+  await f.invoke('schedule/catalog', { prepareScheduleOwners: true }, f.signal);
   expect(f.deps.owners.resolve).toHaveBeenCalledOnce();
+  expect(f.prepareOwner).not.toHaveBeenCalled();
+});
+
+it('joins an authenticated cold target on manager refresh and preserves catalog retry', async () => {
+  const f = setup();
+  const resolve = f.deps.owners.resolve.getMockImplementation()!;
+  let running = false;
+  f.deps.owners.resolve.mockImplementation(async (context, identity) => {
+    if (identity.employeeInstanceId === f.target.employeeInstanceId && !running)
+      throw new PersonVmError('RUNTIME_NOT_READY');
+    return resolve(context, identity);
+  });
+  f.prepareOwner
+    .mockRejectedValueOnce(new PersonVmError('RUNTIME_NOT_READY'))
+    .mockImplementation(async (input, signal) => {
+      expect(input.context.workspaceId).toBe(f.target.workspaceId);
+      expect(input.identity).toEqual(f.target);
+      expect(input.binding).toEqual(f.f.binding);
+      await input.assertSource(signal);
+      running = true;
+    });
+  const load = () =>
+    f.invoke('schedule/catalog', { prepareScheduleOwners: true }, f.signal);
+  expect((await load()).directory?.employees[1]?.available).toBe(false);
+  const retry = await load();
+  await retry.authorize(f.signal);
+  expect(retry.directory?.employees.every(({ available }) => available)).toBe(
+    true,
+  );
+  expect(retry.directory?.tasks[1]?.threadId).toBe(f.targetThread);
+  expect(f.prepareOwner).toHaveBeenCalledTimes(2);
+
+  const foreign = retry.directory!.tasks[1]!;
+  running = false;
+  const removed = await f.invoke(
+    'schedule/delete',
+    {
+      request: { id: foreign.id, sessionId: foreign.sessionId },
+    },
+    f.signal,
+  );
+  expect(removed.result).toMatchObject({ ok: true, value: { deleted: true } });
+  expect(f.prepareOwner).toHaveBeenCalledTimes(3);
+  expect(f.runTarget).toHaveBeenLastCalledWith(
+    'schedule/delete',
+    { request: { id: f.record.id, sessionId: f.record.sessionId } },
+    expect.any(AbortSignal),
+  );
+});
+
+it('never starts a foreign VM generation or dispatches a malformed schedule write', async () => {
+  const f = setup();
+  const resolve = f.deps.owners.resolve.getMockImplementation()!;
+  f.deps.owners.resolve.mockImplementation(async (context, identity) => {
+    const owner = await resolve(context, identity);
+    if (identity.employeeInstanceId !== f.target.employeeInstanceId)
+      return owner;
+    return {
+      ...owner,
+      receipt: {
+        ...owner.receipt,
+        binding: { ...f.f.binding, leaseEpoch: f.f.binding.leaseEpoch + 1 },
+      },
+    };
+  });
+  const result = await f.invoke(
+    'schedule/catalog',
+    { prepareScheduleOwners: true },
+    f.signal,
+  );
+  expect(result.directory?.employees[1]?.available).toBe(false);
+  expect(f.prepareOwner).not.toHaveBeenCalled();
+  expect(f.runTarget).not.toHaveBeenCalled();
+
+  const prefix = 'allrice-schedule:' + f.target.employeeInstanceId + ':';
+  await expect(
+    f.invoke(
+      'schedule/update',
+      {
+        request: {
+          id: prefix + f.task.id,
+          sessionId: prefix + f.nativeSession,
+          expected: f.task,
+          title: '无效请求',
+        },
+      },
+      f.signal,
+    ),
+  ).rejects.toMatchObject({ code: 'authorization_denied' });
+  expect(f.prepareOwner).not.toHaveBeenCalled();
 });
 
 it('fans out only inside the exact physical lease and releases listeners', () => {

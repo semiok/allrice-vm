@@ -7,10 +7,32 @@
   min-height: 0;
 }
 
+/* Match the rc.2 manager's centered content measure and responsive insets. */
+.noticeColumn {
+  flex: none;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+  --dsh-scrollbar-width: 9px;
+}
+
 .notice {
+  box-sizing: border-box;
+  width: min(960px, calc(100% - 2 * clamp(24px, 4vw, 48px)));
+  margin: var(--dsw-radius-lg) auto 0;
   padding: var(--dsw-radius-sm) var(--dsw-radius-lg);
-  color: var(--dsw-alias-label-secondary);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-state-warn-tertiary);
+  color: var(--dsw-alias-label-primary);
   overflow-wrap: anywhere;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--dsw-radius-sm);
+}
+
+.notice > span {
+  min-width: 0;
 }
 
 .employeeLabel {

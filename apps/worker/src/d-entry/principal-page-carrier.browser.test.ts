@@ -1,3 +1,4 @@
+import { DEntryNativeUnavailable } from './native-owner.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter, on } from 'node:events';
 import { cp, mkdir, mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
@@ -298,9 +299,9 @@ it
     const bench = coldAssets && process.env.ALLRICE_RUN_ASSET_BENCH;
     const stall = scenario === 'stall';
     const outerSidebar = scenario.startsWith('outer-sidebar');
+    const unopenedAutomation = scenario === 'outer-sidebar-automations';
     const automation =
-      scenario.startsWith('native-automations') ||
-      scenario === 'outer-sidebar-automations';
+      scenario.startsWith('native-automations') || unopenedAutomation;
     const oneEmployee = scenario === 'native-automations-single';
     const wrappedSwitch = scenario === 'wallet-switch';
     const switching =
@@ -552,7 +553,7 @@ it
         ? await f.registerOtherEmployee()
         : undefined;
     const employees = cross ? [cross] : [];
-    if (crossRetain)
+    if (crossRetain || unopenedAutomation)
       employees.push(
         await f.registerOtherEmployee(),
         await f.registerOtherEmployee(),
@@ -561,7 +562,10 @@ it
       [
         f.selection.employeeInstanceId,
         ...employees.map(({ identity }) => identity.employeeInstanceId),
-      ].map((id, index) => [id, index === 0 ? '小夯哥' : '大航哥']),
+      ].map((id, index) => [
+        id,
+        ['小夯哥', '大航哥', '小力士', '很可以'][index]!,
+      ]),
     );
     let appearance = 'light';
     const appearanceWrites: string[] = [];
@@ -630,6 +634,26 @@ it
         })),
       };
     };
+    const scheduleStarts: string[] = [];
+    let failScheduleStart = false;
+    if (unopenedAutomation) {
+      for (const { identity } of employees)
+        f.coldScheduleOwners.add(identity.employeeInstanceId);
+      f.setFixtureSchedulePreparation(
+        async ({ context, identity, binding, assertSource }, signal) => {
+          expect(context.actor).toEqual(f.context.actor);
+          expect(binding).toEqual(f.binding);
+          expect(identity.threadId).toBeNull();
+          expect(f.coldScheduleOwners.has(identity.employeeInstanceId)).toBe(
+            true,
+          );
+          await assertSource(signal);
+          scheduleStarts.push(identity.employeeInstanceId);
+          if (failScheduleStart) throw new DEntryNativeUnavailable();
+          f.coldScheduleOwners.delete(identity.employeeInstanceId);
+        },
+      );
+    }
     const scheduleWrites: {
       employeeId: string;
       endpoint: string;
@@ -3759,8 +3783,70 @@ it
           .toBe(initialThread);
         expect(documentLoads).toBe(originalDocument);
       }
+      expect(scheduleStarts).toEqual([]);
       await openManager();
       await taskRow('小夯哥').waitFor();
+      if (unopenedAutomation) {
+        await taskRow('小力士').waitFor();
+        await taskRow('很可以').waitFor();
+        expect(scheduleStarts.toSorted()).toEqual(
+          employees.map(({ identity }) => identity.employeeInstanceId).sort(),
+        );
+        expect(
+          await currentWorkbench()
+            .getByText(/暂未取得任务清单/)
+            .count(),
+        ).toBe(0);
+        const recovered = employees.at(-1)!.identity.employeeInstanceId;
+        failScheduleStart = true;
+        f.coldScheduleOwners.add(recovered);
+        notifyScheduleChange(f.binding, recovered);
+        const notice = currentWorkbench()
+          .getByRole('status')
+          .filter({ hasText: '暂未取得任务清单：很可以' });
+        await notice.waitFor();
+        const output =
+          process.env.ALLRICE_RUN_AUTOMATION_SHOTS === '1'
+            ? await mkdtemp(join(tmpdir(), 'allrice-automation-notice-'))
+            : undefined;
+        if (output) console.log('AUTOMATION_NOTICE_SHOTS', output);
+        for (const width of [1440, 390]) {
+          await page.setViewportSize({ width, height: 900 });
+          for (const theme of ['light', 'dark'] as const) {
+            await page.emulateMedia({ colorScheme: theme });
+            const taskPage =
+              currentWorkbench().getByTestId('task-manager-page');
+            await expect
+              .poll(
+                async () =>
+                  (await currentWorkbench()
+                    .locator('body')
+                    .getAttribute('data-ds-dark-theme')) !== null,
+              )
+              .toBe(theme === 'dark');
+            const alert = (await notice.boundingBox())!;
+            const heading = (await taskPage
+              .getByRole('heading', { name: '自动化任务' })
+              .boundingBox())!;
+            expect(Math.abs(alert.x - heading.x)).toBeLessThanOrEqual(0.5);
+            expect(
+              await notice.getByRole('button', { name: '重试' }).isVisible(),
+            ).toBe(true);
+            if (output)
+              await page.screenshot({
+                path: join(output, `notice-${width}-${theme}.png`),
+                animations: 'disabled',
+              });
+          }
+        }
+        await page.emulateMedia({ colorScheme: 'light' });
+        await page.setViewportSize({ width: 1440, height: 1000 });
+        failScheduleStart = false;
+        await notice.getByRole('button', { name: '重试' }).click();
+        await taskRow('很可以').waitFor();
+        await notice.waitFor({ state: 'detached' });
+        expect(scheduleStarts.slice(3)).toEqual([recovered, recovered]);
+      }
       if (cross) {
         await taskRow('大航哥').waitFor();
         if (process.env.ALLRICE_RUN_AUTOMATION_SHOTS === '1') {
@@ -3816,6 +3902,8 @@ it
         });
         expect(await title.inputValue()).toBe('喝水提醒');
         await title.fill('饭后喝水提醒');
+        if (unopenedAutomation)
+          f.coldScheduleOwners.add(cross.identity.employeeInstanceId);
         await currentWorkbench()
           .getByRole('button', { name: '保存修改' })
           .click();

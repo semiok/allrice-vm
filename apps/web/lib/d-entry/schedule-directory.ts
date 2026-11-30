@@ -41,3 +41,18 @@ export function subscribeScheduleDirectory(notify: () => void) {
   document.addEventListener(changed, notify);
   return () => document.removeEventListener(changed, notify);
 }
+
+const managerKey = Symbol.for('allrice.d-entry.schedule-manager');
+
+export function registerScheduleManager() {
+  const manager = {};
+  Reflect.set(document, managerKey, manager);
+  return () => {
+    if (Reflect.get(document, managerKey) === manager)
+      Reflect.deleteProperty(document, managerKey);
+  };
+}
+
+export function scheduleManagerIsOpen() {
+  return Reflect.has(document, managerKey);
+}

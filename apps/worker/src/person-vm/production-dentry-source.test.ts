@@ -150,7 +150,12 @@ function fixture(holdAdmission = false) {
   const beforeProof = vi.fn<(active: AbortSignal) => Promise<void>>(
     async () => {},
   );
+  const needsEmployee = vi.fn<NonNullable<Input['startup']['needsEmployee']>>();
+  const synchronizeEmployee =
+    vi.fn<NonNullable<Input['startup']['synchronizeEmployee']>>();
   const startup = {
+    needsEmployee,
+    synchronizeEmployee,
     assertAuthenticatedGroup: vi.fn(() => group.signal),
     catalog: vi.fn(() => ({ ...roster, owner: host })),
     installStartingEditorProof(value: Proof) {
@@ -176,13 +181,15 @@ function fixture(holdAdmission = false) {
       return this.assertVerifiedEditor(next);
     },
   };
+  const assertCurrentBinding =
+    vi.fn<NonNullable<Input['vm']>['assertCurrentBinding']>();
   const source = installProductionDEntrySource({
     startup: startup as unknown as Input['startup'],
     admission: admission as unknown as Input['admission'],
     ...(holdAdmission && {
       vm: {
         resolve: vi.fn(async () => binding),
-        assertCurrentBinding: vi.fn(async () => {}),
+        assertCurrentBinding,
       },
     }),
     lifetime: signal,
@@ -224,6 +231,9 @@ function fixture(holdAdmission = false) {
     admit: admission.participant,
     admission,
     beforeProof,
+    needsEmployee,
+    synchronizeEmployee,
+    assertCurrentBinding,
     participant,
     prove,
     route,
@@ -644,4 +654,106 @@ it('requires a live DSH agent in the current pinned ancestry before authorizing 
     rootNativeSessionId: 'ordinary-fork',
     nativeAddress: { kind: 'session', sessionId: 'ordinary-fork' },
   });
+});
+
+it('starts only the exact running schedule owner under a joined entry permit with no editor graph', async () => {
+  const f = fixture(true);
+  f.needsEmployee.mockReturnValue(true);
+  const assertSource = vi.fn(async () => {});
+  f.synchronizeEmployee.mockImplementation(
+    async (_context, _binding, _identity, check, active) => {
+      await check(active);
+    },
+  );
+  const selection = {
+    context: f.context,
+    identity: f.identity,
+    binding: f.binding,
+    assertSource,
+  };
+  await f.port.prepareScheduleOwner!(selection, f.signal);
+  expect(f.admission.admit).toHaveBeenCalledOnce();
+  expect(f.admission.finish).toHaveBeenCalledOnce();
+  expect(f.synchronizeEmployee).toHaveBeenCalledWith(
+    f.context,
+    f.binding,
+    f.identity,
+    expect.any(Function),
+    expect.any(AbortSignal),
+    expect.any(Function),
+  );
+  expect(assertSource).toHaveBeenCalled();
+  expect(f.beforeProof).not.toHaveBeenCalled();
+  expect(f.readModels).not.toHaveBeenCalled();
+});
+
+it('joins the schedule preparation on capacity refusal without a detached waiter', async () => {
+  const f = fixture(true);
+  f.needsEmployee.mockReturnValue(true);
+  f.synchronizeEmployee.mockImplementation(
+    async (_context, _binding, _identity, _check, active, report) => {
+      report?.(4);
+      active.throwIfAborted();
+    },
+  );
+  await expect(
+    f.port.prepareScheduleOwner!(
+      {
+        context: f.context,
+        identity: f.identity,
+        binding: f.binding,
+        assertSource: async () => {},
+      },
+      f.signal,
+    ),
+  ).rejects.toMatchObject({ code: 'RUNTIME_NOT_READY' });
+  expect(f.admission.finish).toHaveBeenCalledOnce();
+});
+
+it('rechecks the source authority and the target lease before schedule startup', async () => {
+  const f = fixture(true);
+  f.needsEmployee.mockReturnValue(true);
+  const assertSource = vi.fn(async () => {});
+  await expect(
+    f.port.prepareScheduleOwner!(
+      {
+        context: f.context,
+        identity: f.identity,
+        binding: { ...f.binding, leaseEpoch: f.binding.leaseEpoch + 1 },
+        assertSource: async () => {
+          throw new DataAccessError('authorization_denied');
+        },
+      },
+      f.signal,
+    ),
+  ).rejects.toMatchObject({ code: 'authorization_denied' });
+  current.mockResolvedValueOnce({
+    ...f.identity,
+    employeeRevision: f.identity.employeeRevision + 1,
+  });
+  await expect(
+    f.port.prepareScheduleOwner!(
+      {
+        context: f.context,
+        identity: f.identity,
+        binding: f.binding,
+        assertSource,
+      },
+      f.signal,
+    ),
+  ).rejects.toMatchObject({ code: 'authorization_denied' });
+  f.assertCurrentBinding.mockRejectedValueOnce(new PersonVmError('LEASE_LOST'));
+  await expect(
+    f.port.prepareScheduleOwner!(
+      {
+        context: f.context,
+        identity: f.identity,
+        binding: { ...f.binding, leaseEpoch: f.binding.leaseEpoch + 1 },
+        assertSource,
+      },
+      f.signal,
+    ),
+  ).rejects.toMatchObject({ code: 'LEASE_LOST' });
+  expect(f.admission.admit).not.toHaveBeenCalled();
+  expect(f.synchronizeEmployee).not.toHaveBeenCalled();
 });

@@ -12,7 +12,10 @@ import {
 } from '@allrice/contracts';
 import { z } from 'zod';
 import { installPageWriteFence } from './page-write-safety';
-import { publishScheduleDirectory } from './schedule-directory';
+import {
+  publishScheduleDirectory,
+  scheduleManagerIsOpen,
+} from './schedule-directory';
 import type { EarlyProfileBundles } from './initial-document';
 import {
   findPublicProfileBundle,
@@ -538,7 +541,15 @@ export function nativeProfileDocument(
                 scopeId: current.scopeId,
                 rpcId: request.rpcId,
                 endpoint: request.method,
-                payload: request.payload,
+                payload:
+                  catalogRead !== undefined && scheduleManagerIsOpen()
+                    ? {
+                        args: {
+                          ...request.payload.args,
+                          prepareScheduleOwners: true,
+                        },
+                      }
+                    : request.payload,
               }),
             })
               .then(async (reply) => {

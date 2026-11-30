@@ -1,5 +1,6 @@
 import {
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   useSyncExternalStore,
@@ -11,6 +12,7 @@ import { Button, Modal } from '@deepseek-ai/dsh-client-ui-primitives';
 import type {} from '@deepseek-ai/dsh-client-ui-schedule/client';
 import {
   getScheduleDirectory,
+  registerScheduleManager,
   subscribeScheduleDirectory,
 } from '../../../apps/web/lib/d-entry/schedule-directory';
 import styles from './employee-automations.module.css';
@@ -24,7 +26,7 @@ type Sessions = {
   ids: readonly string[];
   byId: Record<string, { title?: string }>;
 };
-type Catalog = { records: readonly { id: string }[] };
+type Catalog = { records: readonly { id: string }[]; status: string };
 type NativeProps = {
   useSessions: <T>(select: (value: Sessions) => T) => T;
   useCatalog: <T>(select: (value: Catalog) => T) => T;
@@ -131,6 +133,17 @@ function wrapSchedule(
         return showEmployeeLabels(container.current, directory);
     }, [directory]);
 
+    useLayoutEffect(() => {
+      if (manager) return registerScheduleManager();
+    }, []);
+    useEffect(() => {
+      if (
+        manager &&
+        getScheduleDirectory()?.employees.some(({ available }) => !available)
+      )
+        void props.onRetry().catch(() => setFailure(true));
+    }, [props.onRetry]);
+
     useEffect(() => () => newTaskPending.current?.abort(), []);
     function start() {
       newTaskPending.current?.abort();
@@ -183,20 +196,25 @@ function wrapSchedule(
       <>
         {manager ? (
           <div className={styles.panel} ref={container}>
-            {(!!offline?.length || failure) && (
-              <div className={styles.notice} role="status">
-                {failure
-                  ? '暂时无法打开，请重试。'
-                  : `暂未取得任务清单：${offline?.map(({ name }) => name).join('、')}`}
-                <Button
-                  size="sm"
-                  onClick={() => {
-                    setFailure(false);
-                    void props.onRetry().catch(() => setFailure(true));
-                  }}
-                >
-                  重试
-                </Button>
+            {((!!offline?.length && catalog.status !== 'loading') ||
+              failure) && (
+              <div className={styles.noticeColumn}>
+                <div className={styles.notice} role="status">
+                  <span>
+                    {failure
+                      ? '暂时无法打开，请重试。'
+                      : `暂未取得任务清单：${offline?.map(({ name }) => name).join('、')}`}
+                  </span>
+                  <Button
+                    size="sm"
+                    onClick={() => {
+                      setFailure(false);
+                      void props.onRetry().catch(() => setFailure(true));
+                    }}
+                  >
+                    重试
+                  </Button>
+                </div>
               </div>
             )}
             {native}
