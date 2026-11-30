@@ -143,12 +143,14 @@ function signalGate(signal: AbortSignal) {
 async function commands(
   input: AsyncIterator<PrincipalScopeCommand>,
   stop: () => void,
-  skills: PrincipalSkillClient,
+  scope: Scope,
 ) {
   for (;;) {
     const next = await input.next();
     if (next.done || next.value === 'close') break;
-    skills.receive(next.value);
+    if (next.value.type === 'confirm-follow-delivery')
+      scope.confirmFollowDelivery(next.value.followId);
+    else scope.skills.receive(next.value);
   }
   stop();
 }
@@ -262,12 +264,15 @@ class Scope implements Projection {
   private readonly catalogQueue = new Set<() => void>();
   private catalogReading?: Promise<void>;
   private refreshQueue = Promise.resolve();
+  private pendingPageRefresh?: Promise<void>;
   private refreshGeneration = 0;
   private sessions = new Map<SessionId, SessionSummary>();
   private readonly follows = new Set<{
     chain: ReadonlyMap<SessionId, SessionSummary>;
     followId?: string;
     stop: AbortController;
+    signal: AbortSignal;
+    checkingDelivery: boolean;
   }>();
   private followTimer?: ReturnType<typeof setTimeout>;
   private followRead?: Promise<void>;
@@ -310,10 +315,9 @@ class Scope implements Projection {
       this.fenceFollowSession(session.sessionId, session);
       hint(session.sessionId);
     });
-    const removed = parent.ctx.on('api-session/removed', (id) => {
-      this.fenceFollowSession(id);
-      hint(id);
-    });
+    // Native disposal only removes the live Session. Its persisted summary
+    // still authorizes follow when the refreshed ancestry is unchanged.
+    const removed = parent.ctx.on('api-session/removed', hint);
     this.detach = () => {
       parent.signal.removeEventListener('abort', lost);
       added();
@@ -370,7 +374,12 @@ class Scope implements Projection {
         this.catalogQueue.delete(start);
         signal.removeEventListener('abort', cancel);
         const work = Promise.resolve().then(read);
-        this.catalogReading = work;
+        // The ordered read owns its error. An unrelated caller cancellation
+        // releases this fence without cancelling already-authorized follows.
+        this.catalogReading = work.then(
+          () => {},
+          () => {},
+        );
         void work.then(resolve, reject).finally(() => {
           this.catalogReading = undefined;
           this.catalogQueue.values().next().value?.();
@@ -431,7 +440,15 @@ class Scope implements Projection {
         throw error;
       }
     });
-    if (pageRefresh) this.refreshQueue = task;
+    if (pageRefresh) {
+      this.refreshQueue = task;
+      this.pendingPageRefresh = task;
+      const settled = () => {
+        if (this.pendingPageRefresh === task)
+          this.pendingPageRefresh = undefined;
+      };
+      void task.then(settled, settled);
+    }
     return this.track(task);
   }
   withdrawFollow(stop: AbortController, followId?: string) {
@@ -475,15 +492,83 @@ class Scope implements Projection {
       }
     }
   }
-  private fenceFollowSession(id: SessionId, current?: SessionSummary) {
+  private deliveryFollow(followId: string) {
+    for (const follow of this.follows) {
+      if (follow.followId === followId) return follow;
+    }
+  }
+  canDeliverFollowConfirmation(followId: string) {
+    const follow = this.deliveryFollow(followId);
+    if (!follow || follow.signal.aborted) return false;
+    if (this.pendingFollowRead()) {
+      // A hint or another catalog read can start after the reply is queued.
+      // Recheck off the control pump before handing the reply to the wire.
+      this.confirmFollowDelivery(followId);
+      return false;
+    }
+    if (this.archivedFollow(follow.chain)) {
+      this.withdrawFollow(follow.stop, followId);
+      return false;
+    }
+    return true;
+  }
+  confirmFollowDelivery(followId: string) {
+    const follow = this.deliveryFollow(followId);
+    if (!follow) {
+      this.notice({
+        type: 'follow-revoked',
+        scopeId: this.issue.scopeId,
+        followId,
+      });
+      return;
+    }
+    const { signal } = follow;
+    if (follow.checkingDelivery || signal.aborted) return;
+    follow.checkingDelivery = true;
+    // Keep the control uplink responsive to close while the catalog is read.
+    void this.own(async () => {
+      try {
+        let pending;
+        while ((pending = this.pendingFollowRead()))
+          await waitForRead(pending, signal);
+        signal.throwIfAborted();
+        if (this.archivedFollow(follow.chain)) {
+          this.withdrawFollow(follow.stop, followId);
+          return;
+        }
+        if (this.follows.has(follow))
+          this.notice({
+            type: 'follow-delivery-confirmed',
+            scopeId: this.issue.scopeId,
+            followId,
+          });
+      } finally {
+        follow.checkingDelivery = false;
+      }
+    }).catch(() => {
+      if (!signal.aborted) this.withdrawFollow(follow.stop, followId);
+    });
+  }
+  private fenceFollowSession(id: SessionId, current: SessionSummary) {
     for (const { chain, stop, followId } of this.follows) {
       const original = chain.get(id);
       if (original && !sameFollowSession(current, original))
         this.withdrawFollow(stop, followId);
     }
   }
+  private archivedFollow(chain: ReadonlyMap<SessionId, SessionSummary>) {
+    // Native list includes archived rows. The workspace registry owns that
+    // decision, including archives of any ancestor in the follow chain.
+    const workspace = this.ctx.get('workspaceRegistry') as
+      { readonly archivedSessionIds: readonly SessionId[] } | undefined;
+    return workspace?.archivedSessionIds.some((id) => chain.has(id));
+  }
   private verifyFollows(sessions: ReadonlyMap<SessionId, SessionSummary>) {
     for (const { chain, stop, followId } of this.follows) {
+      if (this.archivedFollow(chain)) {
+        this.withdrawFollow(stop, followId);
+        continue;
+      }
       for (const [id, original] of chain) {
         if (sameFollowSession(sessions.get(id), original)) continue;
         this.withdrawFollow(stop, followId);
@@ -502,13 +587,20 @@ class Scope implements Projection {
     this.followTimer = setTimeout(() => {
       this.followTimer = undefined;
       const signal = this.abort.signal;
+      const generation = this.refreshGeneration;
       this.followRead = this.track(
         this.readInOrder(signal, async () => {
           const { items } = await this.ctx.sessionController.list({}, signal);
           signal.throwIfAborted();
-          this.verifyFollows(new Map(items.map((row) => [row.sessionId, row])));
+          if (generation === this.refreshGeneration)
+            this.verifyFollows(
+              new Map(items.map((row) => [row.sessionId, row])),
+            );
         })
-          .catch(() => this.verifyFollows(new Map()))
+          .catch(() => {
+            if (generation === this.refreshGeneration)
+              this.verifyFollows(new Map());
+          })
           .finally(() => {
             this.followRead = undefined;
             this.scheduleFollowRead();
@@ -518,9 +610,14 @@ class Scope implements Projection {
     this.followTimer.unref();
   }
   pendingFollowRead() {
-    return this.followRead;
+    return this.pendingPageRefresh ?? this.followRead ?? this.catalogReading;
   }
-  watchFollow(args: unknown, stop: AbortController, followId?: string) {
+  watchFollow(
+    args: unknown,
+    stop: AbortController,
+    signal: AbortSignal,
+    followId?: string,
+  ) {
     const address = followAddress(args);
     if (!address) return;
     const chain = new Map<SessionId, SessionSummary>();
@@ -539,15 +636,27 @@ class Scope implements Projection {
     while (item && !chain.has(item.sessionId)) {
       chain.set(item.sessionId, { ...item });
       if (item.origin !== 'subagent') {
-        const follow = { chain, stop, followId };
+        const follow = {
+          chain,
+          stop,
+          signal,
+          followId,
+          checkingDelivery: false,
+        };
         this.follows.add(follow);
         this.scheduleFollowRead();
-        return () => {
-          this.follows.delete(follow);
-          if (!this.follows.size && this.followTimer) {
-            clearTimeout(this.followTimer);
-            this.followTimer = undefined;
-          }
+        return {
+          assertNotArchived: () => {
+            if (this.archivedFollow(chain)) this.withdrawFollow(stop, followId);
+            stop.signal.throwIfAborted();
+          },
+          close: () => {
+            this.follows.delete(follow);
+            if (!this.follows.size && this.followTimer) {
+              clearTimeout(this.followTimer);
+              this.followTimer = undefined;
+            }
+          },
         };
       }
       item = item.parentSessionId
@@ -929,7 +1038,7 @@ class PrincipalService extends TypertRemoteService {
     if (scope.abort.signal.aborted) withdraw();
     const uplink = invocation.uplink<PrincipalScopeCommand>();
     const input = uplink[Symbol.asyncIterator]();
-    const pump = commands(input, gate.stop, scope.skills).catch((error) => {
+    const pump = commands(input, gate.stop, scope).catch((error) => {
       gate.stop();
       throw error;
     });
@@ -994,7 +1103,13 @@ class PrincipalService extends TypertRemoteService {
           if (!gate.abort.signal.aborted) throw error;
           break;
         }
-        if (!gate.abort.signal.aborted) yield notice;
+        if (gate.abort.signal.aborted) break;
+        if (
+          notice.type === 'follow-delivery-confirmed' &&
+          !scope.canDeliverFollowConfirmation(notice.followId)
+        )
+          continue;
+        yield notice;
       }
       if (opened && withdrawn && !signal.aborted)
         yield { type: 'revoked', scopeId: issue.scopeId };
@@ -1371,7 +1486,7 @@ class PrincipalService extends TypertRemoteService {
     let pageMethod: ReturnType<PrincipalService['pageMethod']> | undefined;
     let inputFailure: unknown;
     const follow = new AbortController();
-    let unwatchFollow: (() => void) | undefined;
+    let followWatch: ReturnType<Scope['watchFollow']>;
     let followDeliveryId: string | undefined;
     const delivery =
       endpoint === 'session/follow'
@@ -1443,8 +1558,16 @@ class PrincipalService extends TypertRemoteService {
             );
           if (endpoint === 'session/follow') {
             const followId = UuidSchema.optional().parse(raw.followId);
-            unwatchFollow = scope.watchFollow(args, follow, followId);
-            if (unwatchFollow) followDeliveryId = followId;
+            // Invalid native input stops the reader early. A buffered item
+            // can still receive its proof until the delivery close is joined.
+            const lifetime = delivery
+              ? AbortSignal.any([delivery.abort.signal, follow.signal, signal])
+              : active;
+            followWatch = scope.watchFollow(args, follow, lifetime, followId);
+            if (followWatch) {
+              followDeliveryId = followId;
+              followWatch.assertNotArchived();
+            }
           }
           const values = await this.ctx.typertGateway.wireStream.open(
             endpoint,
@@ -1579,7 +1702,7 @@ class PrincipalService extends TypertRemoteService {
           throw error;
         }
         if (next.done && !followDeliveryId) break;
-        if (unwatchFollow) {
+        if (followWatch) {
           let checking;
           while (!active.aborted && (checking = scope.pendingFollowRead())) {
             try {
@@ -1591,7 +1714,7 @@ class PrincipalService extends TypertRemoteService {
         }
         if (active.aborted || next.done) break;
         if (pageMethod) {
-          if (pageMethod.endpoint === 'session/follow' && !unwatchFollow)
+          if (pageMethod.endpoint === 'session/follow' && !followWatch)
             throw new RemoteError(
               'remote-access/denied',
               'Native session follow unavailable',
@@ -1600,6 +1723,7 @@ class PrincipalService extends TypertRemoteService {
                 reason: 'session-changed',
               },
             );
+          followWatch?.assertNotArchived();
           const { value, attachments } = encodePageNativeResult(
             pageMethod.descriptor,
             next.value,
@@ -1698,7 +1822,7 @@ class PrincipalService extends TypertRemoteService {
       try {
         await (failed ? child.close().catch(() => {}) : child.close());
       } finally {
-        unwatchFollow?.();
+        followWatch?.close();
         delivery?.detach();
         gate.detach();
       }

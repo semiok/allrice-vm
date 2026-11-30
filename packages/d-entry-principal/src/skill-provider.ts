@@ -79,7 +79,12 @@ export class PrincipalSkillClient {
     }
   }
 
-  receive(command: Exclude<PrincipalScopeCommand, 'close'>) {
+  receive(
+    command: Extract<
+      PrincipalScopeCommand,
+      { type: 'skill-result' | 'skills-changed' }
+    >,
+  ) {
     if (command.type === 'skills-changed') this.invalidate();
     else this.reads.get(command.id)?.(command.result);
   }

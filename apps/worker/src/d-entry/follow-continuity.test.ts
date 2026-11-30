@@ -287,6 +287,8 @@ it('pauses for periodic verification and fails closed on a missed change hint', 
 function watchChild(f: Awaited<ReturnType<typeof fixture>>) {
   const pulled = deferred();
   const revoked = deferred();
+  const checking = deferred();
+  const confirmChunk = vi.fn();
   const mock = vi.mocked(f.owner.acquirePrincipal);
   const acquire = mock.getMockImplementation()!;
   mock.mockImplementation((...args) => {
@@ -304,15 +306,28 @@ function watchChild(f: Awaited<ReturnType<typeof fixture>>) {
               !JSON.stringify(call.args).includes('"childSessionId":"child"')
             )
               return stream;
+            let receivedChunk = false;
             stream.revoked?.addEventListener('abort', () => revoked.resolve(), {
               once: true,
             });
             return {
               ...stream,
+              ...(stream.confirmDelivery && {
+                confirmDelivery(waitedForAuthority: boolean) {
+                  const confirmed = stream.confirmDelivery!(waitedForAuthority);
+                  if (receivedChunk && confirmed) {
+                    confirmChunk();
+                    checking.resolve();
+                  }
+                  return confirmed;
+                },
+              }),
               async *[Symbol.asyncIterator]() {
                 for await (const frame of stream) {
-                  if (JSON.stringify(frame.value).includes('"type":"chunk"'))
+                  if (JSON.stringify(frame.value).includes('"type":"chunk"')) {
+                    receivedChunk = true;
                     pulled.resolve();
+                  }
                   yield frame;
                 }
               },
@@ -322,8 +337,30 @@ function watchChild(f: Awaited<ReturnType<typeof fixture>>) {
       },
     };
   });
-  return { pulled, revoked };
+  return { pulled, revoked, checking, confirmChunk };
 }
+
+it('forwards fresh native frames without a guest confirmation round trip', async () => {
+  const f = await fixture();
+  observe(f);
+  const watch = watchChild(f);
+  const release = deferred();
+  closes.push(async () => release.resolve());
+  f.host.catalog.followFrames = async function* (id) {
+    if (id !== 'child') return;
+    await release.promise;
+    yield chunk(0);
+  };
+  const channel = await connect(f);
+  await channel.follow('child', 'root');
+  await nextTurn();
+  release.resolve();
+  expect(await channel.next('child')).toMatchObject({
+    type: 'item',
+    value: chunk(0),
+  });
+  expect(watch.confirmChunk).not.toHaveBeenCalled();
+});
 
 it.each([true, false])(
   'withdraws an already-buffered child while the DB marker is held (native hint: %s)',
@@ -370,71 +407,198 @@ it.each([true, false])(
   12_000,
 );
 
-it('honors browser backpressure and suppresses a child withdrawn before the next send', async () => {
-  const f = await fixture();
-  observe(f);
-  const watch = watchChild(f);
-  const firstSend = deferred();
-  const finishSend = deferred();
-  const releaseChunks = deferred();
-  const secondProduced = deferred();
-  const sendFrame = WebSocket.prototype.send;
-  const spy = vi
-    .spyOn(WebSocket.prototype, 'send')
-    .mockImplementation(function (this: WebSocket, ...args) {
-      const [data, callback] = args;
-      if (
-        typeof data === 'string' &&
-        typeof callback === 'function' &&
-        data.includes('"streamId":"child"') &&
-        data.includes('"type":"chunk"') &&
-        data.includes('"index":0')
-      ) {
-        Reflect.apply(sendFrame, this, [
-          data,
-          (error?: Error) => {
-            firstSend.resolve();
-            void finishSend.promise.then(() =>
-              Reflect.apply(callback, undefined, [error]),
-            );
-          },
-        ]);
-        return;
-      }
-      Reflect.apply(sendFrame, this, args);
+it.each([
+  'cold',
+  'deleted',
+  'reply-queued-before-delete',
+  'invalid-uplink',
+] as const)(
+  'holds a Worker-buffered child frame during a native catalog refresh (%s)',
+  async (transition) => {
+    const f = await fixture();
+    const observation = observe(f);
+    const watch = watchChild(f);
+    const releaseChunk = deferred();
+    const atMarker = deferred();
+    const releaseMarker = deferred();
+    const nativeReadStarted = deferred();
+    const releaseNativeRead = deferred();
+    const replyQueued = deferred();
+    const releaseReply = deferred();
+    const readerStopped = deferred();
+    closes.push(async () => {
+      releaseChunk.resolve();
+      releaseMarker.resolve();
+      releaseNativeRead.resolve();
+      releaseReply.resolve();
     });
-  closes.push(async () => {
+    const child = summary('child', 'root').sessionId;
+    f.host.catalog.followFrames = async function* (id) {
+      if (id !== child) return;
+      await releaseChunk.promise;
+      yield chunk(0);
+    };
+    let holdReply = false;
+    if (transition === 'reply-queued-before-delete') {
+      const scopes = f.host.host.allricePrincipal.scopes;
+      const set = scopes.set.bind(scopes);
+      vi.spyOn(scopes, 'set').mockImplementation((id, scope) => {
+        const nextNotice = scope.nextNotice.bind(scope);
+        vi.spyOn(scope, 'nextNotice').mockImplementation(async (signal) => {
+          const notice = await nextNotice(signal);
+          if (holdReply && notice.type === 'follow-delivery-confirmed') {
+            replyQueued.resolve();
+            await releaseReply.promise;
+          }
+          return notice;
+        });
+        return set(id, scope);
+      });
+    }
+    const channel = await connect(f);
+    await channel.follow('child', 'root');
+    holdReply = true;
+    f.host.catalog.afterFollow = async () => readerStopped.resolve();
+    observation.marker.mockImplementationOnce(async () => {
+      atMarker.resolve();
+      await releaseMarker.promise;
+    });
+    observation.invalidate();
+    await atMarker.promise;
+    releaseChunk.resolve();
+    await watch.pulled.promise;
+    if (transition === 'reply-queued-before-delete') {
+      releaseMarker.resolve();
+      await replyQueued.promise;
+    }
+    const retained = transition === 'cold' || transition === 'invalid-uplink';
+    f.host.catalog.items = f.host.catalog.items.flatMap((row) =>
+      row.sessionId !== child
+        ? [row]
+        : retained
+          ? [{ ...row, cwd: '/work', running: false }]
+          : [],
+    );
+    f.host.catalog.beforeList = async () => {
+      nativeReadStarted.resolve();
+      await releaseNativeRead.promise;
+    };
+    const traffic = vi.fn();
+    channel.peer.on('message', traffic);
+    f.host.host.emit('api-session/removed', child);
+    await nativeReadStarted.promise;
+    releaseMarker.resolve();
+    releaseReply.resolve();
+    await watch.checking.promise;
+    if (transition === 'invalid-uplink') {
+      send(channel.peer, { type: 'item', streamId: 'child', value: null });
+      expect(await channel.next('child')).toMatchObject({
+        type: 'error',
+        error: { code: 'gateway/protocol' },
+      });
+      await readerStopped.promise;
+      expect(channel.peer.readyState).toBe(channel.peer.OPEN);
+      expect(traffic).toHaveBeenCalledTimes(1);
+      return;
+    }
+    await nextTurn();
+    expect(traffic).not.toHaveBeenCalled();
+    releaseNativeRead.resolve();
+
+    expect(await channel.next('child')).toMatchObject(
+      retained
+        ? { type: 'item', value: chunk(0) }
+        : { type: 'error', error: { code: 'remote-access/denied' } },
+    );
+  },
+);
+
+it.each([false, true])(
+  'honors browser backpressure and suppresses a child withdrawn before the next send (held catalog: %s)',
+  async (holdCatalog) => {
+    const f = await fixture();
+    observe(f);
+    const watch = watchChild(f);
+    const firstSend = deferred();
+    const finishSend = deferred();
+    const releaseChunks = deferred();
+    const secondProduced = deferred();
+    const readStarted = deferred();
+    const releaseRead = deferred();
+    const sendFrame = WebSocket.prototype.send;
+    const spy = vi
+      .spyOn(WebSocket.prototype, 'send')
+      .mockImplementation(function (this: WebSocket, ...args) {
+        const [data, callback] = args;
+        if (
+          typeof data === 'string' &&
+          typeof callback === 'function' &&
+          data.includes('"streamId":"child"') &&
+          data.includes('"type":"chunk"') &&
+          data.includes('"index":0')
+        ) {
+          Reflect.apply(sendFrame, this, [
+            data,
+            (error?: Error) => {
+              firstSend.resolve();
+              void finishSend.promise.then(() =>
+                Reflect.apply(callback, undefined, [error]),
+              );
+            },
+          ]);
+          return;
+        }
+        Reflect.apply(sendFrame, this, args);
+      });
+    closes.push(async () => {
+      releaseChunks.resolve();
+      finishSend.resolve();
+      releaseRead.resolve();
+      spy.mockRestore();
+    });
+    f.host.catalog.followFrames = async function* () {
+      await releaseChunks.promise;
+      yield chunk(0);
+      secondProduced.resolve();
+      yield chunk(1);
+    };
+    const channel = await connect(f);
+    await channel.follow('child', 'root');
     releaseChunks.resolve();
+    await firstSend.promise;
+    expect(await channel.next('child')).toMatchObject({
+      type: 'item',
+      value: chunk(0),
+    });
+    await secondProduced.promise;
+    await nextTurn();
+    const child = summary('child', 'root').sessionId;
+    f.host.catalog.items = f.host.catalog.items.filter(
+      (row) => row.sessionId !== child,
+    );
+    if (holdCatalog) {
+      expect(watch.confirmChunk).not.toHaveBeenCalled();
+      f.host.catalog.beforeList = async () => {
+        readStarted.resolve();
+        await releaseRead.promise;
+      };
+    }
+    f.host.host.emit('api-session/removed', child);
+    if (holdCatalog) {
+      await readStarted.promise;
+      finishSend.resolve();
+      await watch.checking.promise;
+      expect(watch.confirmChunk).toHaveBeenCalledTimes(1);
+      releaseRead.resolve();
+    }
+    await watch.revoked.promise;
     finishSend.resolve();
-    spy.mockRestore();
-  });
-  f.host.catalog.followFrames = async function* () {
-    await releaseChunks.promise;
-    yield chunk(0);
-    secondProduced.resolve();
-    yield chunk(1);
-  };
-  const channel = await connect(f);
-  await channel.follow('child', 'root');
-  releaseChunks.resolve();
-  await firstSend.promise;
-  expect(await channel.next('child')).toMatchObject({
-    type: 'item',
-    value: chunk(0),
-  });
-  await secondProduced.promise;
-  const child = summary('child', 'root').sessionId;
-  f.host.catalog.items = f.host.catalog.items.filter(
-    (row) => row.sessionId !== child,
-  );
-  f.host.host.emit('api-session/removed', child);
-  await watch.revoked.promise;
-  finishSend.resolve();
-  expect(await channel.next('child')).toMatchObject({
-    type: 'error',
-    error: { code: 'remote-access/denied' },
-  });
-});
+    expect(await channel.next('child')).toMatchObject({
+      type: 'error',
+      error: { code: 'remote-access/denied' },
+    });
+  },
+);
 
 it.each(['error', 'end'] as const)(
   'keeps watching a finished native child while its final queued frame awaits authority (%s)',
