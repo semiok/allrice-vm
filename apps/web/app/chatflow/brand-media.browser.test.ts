@@ -2304,7 +2304,7 @@ suite('MET-224 main-area brand media text workflow', () => {
     const scheduled = article();
     scheduled.publication = {
       state: 'scheduled',
-      schedule: { plannedAt: '2026-11-20T08:00:00.000Z', timezone: 'UTC' },
+      schedule: { plannedAt: '2026-12-20T08:00:00.000Z', timezone: 'UTC' },
       links: null,
     };
     const f = await fixture({
@@ -2312,6 +2312,8 @@ suite('MET-224 main-area brand media text workflow', () => {
       articles: [scheduled],
       runs: [missing],
     });
+    // The browser is already in December in Asia/Shanghai, while UTC is still in November.
+    await f.page.clock.setFixedTime(new Date('2026-11-30T16:00:00.000Z'));
     await f.open();
     await f.page.getByText('恢复读取暂时失败', { exact: false }).waitFor();
     await f.page
