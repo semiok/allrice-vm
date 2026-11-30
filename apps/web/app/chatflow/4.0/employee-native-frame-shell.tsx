@@ -348,6 +348,16 @@ export function EmployeeNativeFrameShell({
     (attempt: RetainedSelection) => {
       if (retainedSelection.current !== attempt) return;
       cancelRetainedSelection(true);
+      const { visible, wanted } = current.current;
+      if (visible !== undefined && !wanted) {
+        const record = directory.current.get(visible);
+        const confirmed = record && readFrameIntent(record.query);
+        if (confirmed) {
+          lastIntent.current = confirmed;
+          setDisplayed(confirmed.selection);
+          reportURL(confirmed.query, false);
+        }
+      }
       setSelectionFailure(attempt.creationRequestId ? 'create' : 'open');
     },
     [cancelRetainedSelection],
@@ -415,17 +425,14 @@ export function EmployeeNativeFrameShell({
       cancelRetainedSelection();
       setSelectionFailure(undefined);
       const revision = ++selectionRevision.current;
+      const active = current.current.visible;
+      if (outerSidebar && active !== undefined)
+        directory.current.get(active)?.controller.command({
+          action: 'cancel-creation-selection',
+        });
       const select = () => {
         const pool = current.current;
         const { selection } = intent;
-        const foreground =
-          pool.visible === undefined
-            ? undefined
-            : directory.current.get(pool.visible);
-        if (outerSidebar && foreground)
-          foreground.controller.command({
-            action: 'cancel-creation-selection',
-          });
         const retained =
           outerSidebar &&
           (!intent.fromHistory || !!selection.threadId) &&
@@ -1137,8 +1144,10 @@ export function EmployeeNativeFrameShell({
     const visible = current.current.visible;
     if (current.current.wanted || visible === undefined) return false;
     cancelRetainedSelection(true);
+    if (action === 'new-session') ++selectionRevision.current;
     const sent =
       directory.current.get(visible)?.controller.command({ action }) === true;
+    if (sent && action === 'new-session') setSelectionFailure(undefined);
     if (sent && action === 'settings')
       settingsReturn.current = returnFocus
         ? { entry: visible, target: returnFocus }

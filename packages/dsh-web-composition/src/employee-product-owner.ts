@@ -882,6 +882,7 @@ export function installEmployeeProductOwner(ctx: Context) {
               report({
                 sessionCreateFailed: true,
                 creationRequestId: requestId,
+                creationSelectionToken: selectionToken,
               });
             };
             const onRegistered = (nativeId: string) => {
