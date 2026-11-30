@@ -422,7 +422,10 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
     const closing = barrier(),
       finish = barrier();
     let activity: Partial<DEntryAccountIdleEvidence> = {};
-    const requestStop = vi.fn(async () => {
+    const requestStop = vi.fn(async (stopId: string) => {
+      await fixture.db`insert into person_vm_audit
+        (vm_id,person_id,organization_id,request_id,action,result,lease_epoch)
+        values (${vm.vmId},${vm.personId},${vm.organizationId},${stopId},'stop.idle-dispatch','started',${vm.leaseEpoch})`;
       closing.done();
       await finish.pending;
       throw Error('stop receipt lost');
@@ -618,6 +621,9 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
         continuousMs: PERSON_VM_IDLE_MS,
       });
       expect(stopId).toEqual(expect.any(String));
+      // The authorization marker can precede the canonical physical audit.
+      // Simulate losing the Worker in that gap.
+      await store.markIdleStopDispatch(current.host, stopId!, freezeOwner);
       jobs.set(current.host.generation, {
         kind: 'idle-undispatched',
         host: current.host,

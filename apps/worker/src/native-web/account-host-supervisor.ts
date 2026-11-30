@@ -57,8 +57,9 @@ export type DEntryAccountIdleEvidence = Readonly<{
 export type DEntryAccountIdleFence = Readonly<{
   sample: DEntryAccountIdleEvidence;
   freezeOwner: string;
-  /** A8 uses the existing Person VM physical stop/versioned wake barrier.
-   * A positive receipt means the exact compute stopped and its cleanup joined.
+  /** Use the existing Person VM physical stop and versioned wake barrier.
+   * Pass stopId as its requestId so the physical dispatch audit precedes
+   * native I/O. A positive receipt means exact compute and cleanup joined.
    * The only alternative is proof that this stop did not dispatch. */
   stop(
     stopId: string,
@@ -81,8 +82,8 @@ export interface DEntryAccountHostProcessPort {
   ): Promise<DEntryAccountProcessObservation>;
   /** Return idle-undispatched only with a still-live exact Host and a
    * released native/scheduler freeze. For a retained physical owner, also
-   * supply orphanedFreeze and the original freeze token. SQL reclaims it
-   * only before the dispatch marker and after the physical advisory lock joins. */
+   * supply orphanedFreeze and the original freeze token. SQL requires the
+   * physical advisory lock to have joined and no canonical stop dispatch audit. */
   observe(
     record: DEntryAccountHostRecord,
     signal: AbortSignal,

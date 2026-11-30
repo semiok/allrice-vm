@@ -400,8 +400,9 @@ export function createDEntryAccountHostStore(
       return sql.begin(async (tx) => {
         if (orphaned) {
           // Use the same advisory fence as PostgresPersonVmStore. This can
-          // clear only the original A3 read/freeze owner, while the recorded
-          // before-dispatch marker still proves it never entered stop.
+          // clear only the original A3 freeze owner. After A3 authorizes
+          // dispatch, the canonical physical owner must audit this stop id
+          // before touching the VM. Its audit makes an unknown ACK ineligible.
           const [lock] = await tx<{ held: boolean }[]>`select
             pg_try_advisory_xact_lock(hashtextextended(${'person-vm:' + key.personId},0)) as held`;
           if (!lock?.held) denied();
@@ -419,7 +420,16 @@ export function createDEntryAccountHostStore(
             last_activity_at=${await now(tx)}
           where person_id=${key.personId} and generation=${key.generation}
             and stop_id=${stopId} and stop_reason='idle'
-            and (not ${orphaned} or (stop_freeze_owner=${freezeOwner} and not stop_dispatched))
+            and (not ${orphaned} or (
+              stop_freeze_owner=${freezeOwner} and (
+                not stop_dispatched or not exists (
+                  select 1 from person_vm_audit a
+                  where a.person_id=${key.personId} and a.organization_id=${key.organizationId}
+                    and a.vm_id=${key.vmId} and a.lease_epoch=${key.leaseEpoch}
+                    and a.request_id=${stopId}
+                )
+              )
+            ))
           returning person_id`;
         if (!row) denied();
       });
