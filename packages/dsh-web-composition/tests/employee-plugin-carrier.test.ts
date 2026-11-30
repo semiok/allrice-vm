@@ -13,6 +13,10 @@ import type {
 } from '../src/employee-plugin-carrier-authority';
 import type { PluginNativeSessionId } from '../src/employee-plugin-carrier-selection';
 
+type RenderPanel = () => ReactElement<{
+  children: ReactElement<EmployeePluginPanel>;
+}> | null;
+
 function observable<T>(initial: T) {
   let value = initial;
   const listeners = new Set<() => void>();
@@ -59,10 +63,7 @@ function fixture() {
   const retainedBy = observable({ retainedBy: { mainView: 1 } });
   const lifetime = new AbortController();
   const panelInfo = observable({ activePanelId: null as MainPanelId | null });
-  const slots = new Map<
-    MainPanelId,
-    () => ReactElement<{ children: ReactElement<EmployeePluginPanel> }> | null
-  >();
+  const slots = new Map<MainPanelId, RenderPanel>();
   let navigation = new AbortController();
   const selectPanel = (activePanelId: MainPanelId | null) => {
     navigation.abort();
@@ -84,12 +85,7 @@ function fixture() {
     },
     slots: {
       inject: (_slot: 'main', callback: () => () => void) => callback(),
-      register(
-        { key }: { key: MainPanelId },
-        render: typeof slots extends Map<MainPanelId, infer Render>
-          ? Render
-          : never,
-      ) {
+      register({ key }: { key: MainPanelId }, render: RenderPanel) {
         slots.set(key, render);
         return () => slots.delete(key);
       },

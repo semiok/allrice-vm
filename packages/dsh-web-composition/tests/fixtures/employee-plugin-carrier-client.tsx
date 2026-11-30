@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react';
 import type { Context } from '@deepseek-ai/cordis';
 import type {} from '@deepseek-ai/dsh-api-session-controller/client';
+import type {} from '@deepseek-ai/dsh-client-ui-conversation/client';
 import type {} from '@deepseek-ai/dsh-client-ui-input-trigger/client';
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client';
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar-right/client';
@@ -35,6 +36,7 @@ export function createCarrierProbe(require: (name: string) => unknown) {
       'sessions',
       'sidebarRight',
       'inputTriggers',
+      'conversation',
     ],
     apply(ctx: Context) {
       const source = 'carrier-browser-reference';
@@ -177,6 +179,18 @@ export function createCarrierProbe(require: (name: string) => unknown) {
               aborted: lastPanel?.signal.aborted ?? false,
             }),
             theme: (mode: 'light' | 'dark') => ctx.theme.setTheme(mode),
+            inspectInput: (id: SessionId) =>
+              ctx.sessions.using(
+                id,
+                { source: 'workspaceOperation' },
+                async (reference) => {
+                  const { ctx: session } = await reference.ready;
+                  const { draft, occurrences } = ctx.conversation.input
+                    .for(session)
+                    .state.getSnapshot();
+                  return { draft, occurrences: [...occurrences] };
+                },
+              ),
             inspect: (id: SessionId) => ({
               phase: ctx.sessions.list.getSnapshot().phase,
               ids: ctx.sessions.list.getSnapshot().ids,
@@ -206,6 +220,9 @@ declare global {
       write(): Promise<EmployeePluginScope>;
       witness(): { committed: number; aborted: boolean };
       theme(mode: 'light' | 'dark'): void;
+      inspectInput(
+        id: SessionId,
+      ): Promise<{ draft: string; occurrences: readonly unknown[] }>;
       inspect(id: SessionId): {
         phase: string;
         ids: readonly SessionId[];

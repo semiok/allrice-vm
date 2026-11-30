@@ -208,6 +208,14 @@ return module.exports.createCarrierProbe(require);
       const before = await inspect();
       expect(before.mounted).toBe(processSession);
       expect(before.retain.referenceCount).toBeGreaterThan(0);
+      const readInput = () =>
+        frame.evaluate(
+          (id) => window.__carrierProbe!.inspectInput(id),
+          processSession,
+        );
+      const documentCreated = await frame.evaluate(
+        () => performance.timeOrigin,
+      );
       await editor.fill('请核对保留草稿');
       await editor.press('End');
       await page.keyboard.insertText(' @carrier');
@@ -221,6 +229,8 @@ return module.exports.createCarrierProbe(require);
       expect(
         await editor.locator('[contenteditable="false"]').count(),
       ).toBeGreaterThan(0);
+      const semanticDraft = await readInput();
+      expect(semanticDraft.occurrences).toHaveLength(1);
       await openPanel();
       await chat.waitFor({ state: 'detached' });
       const during = await inspect();
@@ -230,6 +240,10 @@ return module.exports.createCarrierProbe(require);
         .click();
       await editor.waitFor();
       const after = await inspect();
+      const returnedSemanticDraft = await readInput();
+      const sameFrameDocument =
+        (await frame.evaluate(() => performance.timeOrigin)) ===
+        documentCreated;
       await writeFile(
         join(artifacts, 'draft-state.json'),
         JSON.stringify(
@@ -239,7 +253,10 @@ return module.exports.createCarrierProbe(require);
             after,
             draft,
             returned: await editor.innerHTML(),
+            semanticDraft,
+            returnedSemanticDraft,
             sameFrame: page.frames().includes(frame),
+            sameFrameDocument,
           },
           null,
           2,
@@ -249,7 +266,9 @@ return module.exports.createCarrierProbe(require);
       expect(after.mounted).toBe(processSession);
       expect([...after.ids].sort()).toEqual([...before.ids].sort());
       expect(page.frames().includes(frame)).toBe(true);
+      expect(sameFrameDocument).toBe(true);
       expect(await editor.innerHTML()).toBe(draft);
+      expect(returnedSemanticDraft).toEqual(semanticDraft);
       expect(
         sent.filter((payload) => payload.includes('请核对保留草稿')),
       ).toEqual([]);

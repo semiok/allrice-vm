@@ -2,7 +2,7 @@ import { access, appendFile, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { argv } from 'node:process';
 import { setTimeout as delay } from 'node:timers/promises';
-import { pathToFileURL } from 'node:url';
+import { pathToFileURL, URL } from 'node:url';
 
 const require = createRequire(argv[1]);
 const { LlmAdapter } = await import(
