@@ -13,10 +13,7 @@ import {
   openDEntryAccountThread,
   readDEntryAccountDirectory,
   requireDEntryNativeIdentity,
-  requireDEntryAccountSessionChangeRoot,
-  runDEntryCutoverWrite,
-  syncDEntryNativeRootArchive,
-  syncDEntryNativeRootTitle,
+  writeDEntryAccountSessionMetadata,
 } from '@allrice/database';
 import type { createStageAAccountPersonVm } from '../native-web/account-runtime.js';
 import type { createAccountTaskRuntime } from '../native-web/account-task-runtime.js';
@@ -101,12 +98,16 @@ export function createStageAAccountWorkbenchOwner(input: {
       };
       let pendingClose: Promise<void> | undefined;
       let detachTimer: ReturnType<typeof setTimeout> | undefined;
+      let retiring = false;
+      const writes = new Set<Promise<unknown>>();
       function dispose() {
         clearTimeout(detachTimer);
         detachTimer = undefined;
         documents.delete(accountId);
         if (!pendingClose) {
-          pendingClose = Promise.resolve().then(() => carrier.close());
+          pendingClose = Promise.allSettled([...writes]).then(() =>
+            carrier.close(),
+          );
           joined.add(pendingClose);
           const closed = pendingClose;
           // Preserve a failed close as evidence for the owner shutdown.
@@ -167,6 +168,7 @@ export function createStageAAccountWorkbenchOwner(input: {
           activeSelection,
           binding.vmId,
           signal,
+          { allowArchivedAnchor: true },
         );
         await assertCurrent(next, signal);
         return { revision: mark, ...result };
@@ -188,6 +190,13 @@ export function createStageAAccountWorkbenchOwner(input: {
           vmId: binding.vmId,
           revoked,
           setConnected,
+          async retire() {
+            retiring = true;
+            documents.delete(accountId);
+            await Promise.allSettled([...writes]);
+            documentStop.abort();
+            await dispose();
+          },
           assertCurrent,
           directory,
           async select(next, { selection, operationId }, signal) {
@@ -219,7 +228,10 @@ export function createStageAAccountWorkbenchOwner(input: {
             };
           },
           changeSession(next, { selection, change }, signal) {
-            return runDEntryCutoverWrite('account', signal, async () => {
+            if (retiring) throw denied();
+            const operation = (async (): ReturnType<
+              NonNullable<DEntryAccountDocument['changeSession']>
+            > => {
               await assertCurrent(next, signal);
               const current = await runtime.runningControl(binding, signal);
               if (
@@ -235,88 +247,66 @@ export function createStageAAccountWorkbenchOwner(input: {
                   selection.workspaceId,
                   selection.threadId,
                 );
-              const pin = () =>
-                requireDEntryAccountSessionChangeRoot(
-                  next,
-                  selection,
-                  control.host,
-                );
               const before = await session();
               if (
                 before.employeeInstanceId !== selection.employeeInstanceId ||
                 before.visibility !== 'private'
               )
                 throw denied();
-              const root = await pin().catch((error: unknown) => {
+              let result;
+              try {
+                result = await writeDEntryAccountSessionMetadata(
+                  next,
+                  selection,
+                  control.host,
+                  change,
+                  signal,
+                  async (id, active) => {
+                    if ('title' in change) {
+                      await history.rename(id, change.title, active);
+                      const title = await history.readTitle(id, active);
+                      if (title === undefined)
+                        throw new DEntryNativeUnavailable();
+                      return { title };
+                    }
+                    try {
+                      await history.archive(
+                        id,
+                        change.archived,
+                        'stopActivity' in change && !!change.stopActivity,
+                        active,
+                      );
+                    } catch (error) {
+                      const fault = nativeSessionActiveFailure.safeParse(error);
+                      if (
+                        change.archived &&
+                        !change.stopActivity &&
+                        fault.success
+                      )
+                        return { activity: fault.data.details.activity };
+                      throw error;
+                    }
+                    return { archived: await history.readArchived(id, active) };
+                  },
+                );
+              } catch (error) {
                 if (
                   'archived' in change &&
                   error instanceof EmployeeInstanceError &&
                   error.code === 'instance_archived'
                 )
-                  return null;
+                  return { state: 'employee_archived' };
                 throw error;
-              });
-              if (!root) return { state: 'employee_archived' };
-              const id = root.rootNativeSessionId;
-              const currentRoot = async (active: AbortSignal) => {
-                await assertCurrent(next, active);
-                const fresh = await pin();
-                if (
-                  fresh.rootOriginDigest !== root.rootOriginDigest ||
-                  fresh.identity.employeeRevision !==
-                    root.identity.employeeRevision ||
-                  fresh.identity.employeeVersionId !==
-                    root.identity.employeeVersionId
-                )
-                  throw denied();
-                active.throwIfAborted();
-              };
-              await currentRoot(signal);
-              if ('title' in change) {
-                if ((await session()).archivedAt) throw denied();
-                await history.rename(id, change.title, signal);
-                await syncDEntryNativeRootTitle(
-                  next,
-                  root,
-                  binding,
-                  async (active) => {
-                    await currentRoot(active);
-                    return history.readTitle(id, active);
-                  },
-                  signal,
-                  true,
-                );
-              } else {
-                try {
-                  await history.archive(
-                    id,
-                    change.archived,
-                    'stopActivity' in change && !!change.stopActivity,
-                    signal,
-                  );
-                } catch (error) {
-                  const fault = nativeSessionActiveFailure.safeParse(error);
-                  if (change.archived && !change.stopActivity && fault.success)
-                    return {
-                      state: 'active',
-                      activity: fault.data.details.activity,
-                    };
-                  throw error;
-                }
-                await syncDEntryNativeRootArchive(
-                  next,
-                  root,
-                  binding,
-                  async (active) => {
-                    await currentRoot(active);
-                    return history.readArchived(id, active);
-                  },
-                  signal,
-                );
               }
-              await currentRoot(signal);
-              return { state: 'changed', session: await session() };
-            });
+              await assertCurrent(next, signal);
+              return result
+                ? { state: 'active', activity: result.activity }
+                : { state: 'changed', session: await session() };
+            })();
+            writes.add(operation);
+            const joined = () => writes.delete(operation);
+            void operation.then(joined, joined);
+            return operation;
           },
           rpc(next, request, active) {
             if (request.endpoint === 'session/prompt')

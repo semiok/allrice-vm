@@ -7,12 +7,15 @@ import {
   createDEntryCutoverGateStore,
   openDEntryAccountThread,
   readDEntryAccountDirectory,
+  readDEntrySessionArchivePage,
+  requireDEntryAccountSessionChangeRoot,
   createDEntryTaskQueue,
   createEmployeeInstance,
   createSession,
   DataAccessError,
   dEntryReleasePolicyKey,
   revokeSession,
+  writeDEntryAccountSessionMetadata,
   type DEntryTaskClaim,
   type DEntryTaskHostAuthority,
   type DEntryTaskExecutionTransition,
@@ -1138,6 +1141,86 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     await expect(
       readDEntryAccountDirectory(f.context, first, randomUUID(), signal),
     ).rejects.toMatchObject({ code: 'not_found' });
+
+    const root = await requireDEntryAccountSessionChangeRoot(
+      f.context,
+      first,
+      f.initial,
+    );
+    expect(root.rootNativeSessionId).toBe(binding.nativeSessionId);
+    await expect(
+      requireDEntryAccountSessionChangeRoot(
+        f.context,
+        {
+          ...first,
+          employeeInstanceId: f.b.employeeInstanceId,
+        },
+        f.initial,
+      ),
+    ).rejects.toMatchObject({ code: 'authorization_denied' });
+    const rename = vi.fn(async () => ({ title: 'Renamed in native' }));
+    await writeDEntryAccountSessionMetadata(
+      f.context,
+      first,
+      f.initial,
+      { title: 'Renamed in native' },
+      signal,
+      rename,
+    );
+    expect(rename).toHaveBeenCalledExactlyOnceWith(
+      binding.nativeSessionId,
+      signal,
+    );
+    await writeDEntryAccountSessionMetadata(
+      f.context,
+      first,
+      f.initial,
+      { archived: true },
+      signal,
+      async () => ({ archived: true }),
+    );
+    const archived = await readDEntrySessionArchivePage(
+      f.context,
+      first.workspaceId,
+      {
+        archivedOnly: true,
+        employeeInstanceId: first.employeeInstanceId,
+      },
+    );
+    expect(archived.sessions).toEqual([
+      expect.objectContaining({
+        id: first.threadId,
+        title: 'Renamed in native',
+        archivedAt: expect.any(String),
+      }),
+    ]);
+    const document = await readDEntryAccountDirectory(
+      f.context,
+      first,
+      f.initial.vmId,
+      signal,
+      { allowArchivedAnchor: true },
+    );
+    expect(
+      document.roots.some(({ threadId }) => threadId === first.threadId),
+    ).toBe(false);
+    await writeDEntryAccountSessionMetadata(
+      f.context,
+      first,
+      f.initial,
+      { archived: false },
+      signal,
+      async () => ({ archived: false }),
+    );
+    const restored = await readDEntrySessionArchivePage(
+      f.context,
+      first.workspaceId,
+      {
+        archivedOnly: true,
+        employeeInstanceId: first.employeeInstanceId,
+      },
+    );
+    expect(restored.sessions).toEqual([]);
 
     const replacement = await f.takeover(true);
     expect(replacement.generation).not.toBe(f.initial.generation);

@@ -12,20 +12,21 @@ import { chromium, type Page, type APIResponse } from 'playwright-core';
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { bootInjections } from '@deepseek-ai/dsh-client-modules';
-import { clientRequestSchema } from '@deepseek-ai/dsh-client-connection';
 import { dEntryEmployeeAgentPresetId } from '@allrice/contracts';
 import {
   authenticateSession,
   createChatSession,
+  createDEntryAccountHostStore,
+  createDEntryCutoverGateStore,
   createDEntryTaskQueue,
   createEmployeeInstance,
   createSession,
   dEntryReleasePolicyKey,
+  readDEntryEmployeeSessionOrigin,
 } from '../../database/src/index';
 import * as database from '../../database/src/core/client';
 import { createRunAuthorityFixture } from '../../database/src/run-authority.fixture';
 import { createRuntimeFixtureDatabase } from '../../database/src/runtime.fixture';
-import { setTimeout as delay } from 'node:timers/promises';
 import {
   accountBootstrapSchema,
   type AccountDirectory,
@@ -35,6 +36,7 @@ import {
   createDEntryAccountWorkbenchHandlers,
   type DEntryAccountDocument,
 } from '../../../apps/worker/src/d-entry/account-workbench-http';
+import { createAccountTaskRuntime } from '../../../apps/worker/src/native-web/account-task-runtime';
 import { employeeWebKernelOptions } from '../build-web-entry.mjs';
 import type { startEmployeeAccountWebEntry } from '../src/employee-account-entry';
 import type { EmployeeAccountWorkbenchPort } from '../src/employee-account-workbench';
@@ -792,6 +794,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         let isolated:
           Awaited<ReturnType<typeof createRuntimeFixtureDatabase>> | undefined;
         let databaseMock: { mockRestore(): void } | undefined;
+        let taskRuntime:
+          ReturnType<typeof createAccountTaskRuntime> | undefined;
         const allowReconnect = Promise.withResolvers<void>();
         try {
           const { roots } = await vi.waitFor(
@@ -920,10 +924,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             defaultGeneration: '3.x',
             selections: [{ organizationId, personId: viewerId }],
           })})`;
-          await db`insert into person_virtual_machines
-          (person_id,vm_id,organization_id,phase,disk_tier,native_created,instance_id,lease_epoch,egress_receipt)
-          values (${viewerId},${vmId},${organizationId},'running','warm',true,${randomUUID()},1,'{}')`;
-          const taskQueue = createDEntryTaskQueue(db);
           const directory = {
             revision: 1,
             workspace: {
@@ -1001,20 +1001,106 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             });
           }
           const { threadId, employeeInstanceId } = directory.roots[0]!;
-          const pendingB = directory.roots[1]!;
+          const hostKey = {
+            organizationId,
+            personId: viewerId,
+            vmId,
+            instanceId: randomUUID(),
+            leaseEpoch: 1,
+            generation: randomUUID(),
+          };
+          await db`insert into person_virtual_machines
+            (person_id,vm_id,organization_id,phase,disk_tier,native_created,instance_id,lease_epoch,egress_receipt)
+            values (${viewerId},${vmId},${organizationId},'running','warm',true,${hostKey.instanceId},1,'{}')`;
+          await db`insert into allrice_d_entry_account_hosts
+            (person_id,organization_id,vm_id,instance_id,lease_epoch,generation,phase,job_id,last_activity_at)
+            values (${viewerId},${organizationId},${vmId},${hostKey.instanceId},1,${hostKey.generation},'running',${randomUUID()},clock_timestamp())`;
+          const gate = createDEntryCutoverGateStore(db);
+          const plan = {
+            cutoverId: randomUUID(),
+            generation: '41',
+            fence: randomUUID(),
+            plan: 'b'.repeat(64),
+          };
+          const signed = 'c'.repeat(64);
+          await gate.freeze(plan);
+          await gate.openOnce(plan, signed, async () => signed);
+          const accountStore = createDEntryAccountHostStore(db, undefined, {
+            requireCutover: true,
+          });
+          const taskQueue = createDEntryTaskQueue(db, accountStore, {
+            requireCutover: true,
+          });
+          await taskQueue.configureAccount(viewerId, 1);
           const address = (nativeSessionId: string) => ({
             organizationId,
             personId: viewerId,
             vmId,
             nativeSessionId,
           });
+          const active = new AbortController().signal;
+          await taskQueue.enqueuePrompt(
+            context,
+            address(directory.roots[0]!.nativeSessionId),
+            { requestId: randomUUID(), input: {} },
+            active,
+          );
+          // Seed one in-flight A task, so any B prompt must wait and can be cancelled before dispatch.
+          const reserved = (await taskQueue.reserve(hostKey))!;
+          const armed = (await taskQueue.arm(hostKey, reserved, 'dispatch'))!;
+          await taskQueue.accepted(hostKey, armed, {
+            kind: 'accepted',
+            executionId: armed.id,
+            attemptId: armed.attempt!.attemptId,
+            receiptId: randomUUID(),
+            messageId: armed.attempt!.attemptId,
+            cursor: 1,
+          });
+          const pendingB = directory.roots[1]!;
           const queued = await taskQueue.enqueuePrompt(
             context,
             address(pendingB.nativeSessionId),
             { requestId: randomUUID(), input: {} },
-            new AbortController().signal,
+            active,
           );
-          let submitted: string | undefined;
+          const unexpected = vi.fn(async () => {
+            throw Error('An occupied account must not dispatch this fixture');
+          });
+          const runtime = (taskRuntime = createAccountTaskRuntime({
+            host: hostKey,
+            lifetime: active,
+            store: accountStore,
+            async authorizePrompt(next, sessionId) {
+              if (next.sessionId !== context.sessionId)
+                throw Error('Mismatched browser login');
+              const origin = await readDEntryEmployeeSessionOrigin(
+                address(sessionId),
+                db,
+              );
+              if (!origin) throw Error('Missing fixture origin');
+              return origin.binding;
+            },
+            businessProof: {
+              assertSource: unexpected,
+              assertBuiltinModule: unexpected,
+              assertScheduleAdmission: unexpected,
+            },
+            ports: {
+              sessionAuthority: { dispatch: unexpected },
+              sessionNative: {
+                ensurePreset: unexpected,
+                create: unexpected,
+                inspect: unexpected,
+                selectBlankPreset: unexpected,
+              },
+              recoveryAuthority: { withCurrent: unexpected },
+              nativeInbox: {
+                send: unexpected,
+                observe: unexpected,
+                resume: unexpected,
+              },
+            },
+          }));
           const stamp = 'a'.repeat(64);
           const state = {
             loginSessionId: context.sessionId,
@@ -1054,54 +1140,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               return { threadId: target.threadId, directory };
             },
             async rpc(login, { endpoint, envelope }, signal) {
-              if (endpoint === 'session/prompt') {
-                const wire = clientRequestSchema.parse(JSON.parse(envelope));
-                const args = z
-                  .object({
-                    request: z.looseObject({
-                      sessionId: z.string(),
-                      requestId: z.string(),
-                    }),
-                  })
-                  .parse(wire.payload.args);
-                const target = address(args.request.sessionId);
-                const ticket = await taskQueue.enqueuePrompt(
-                  login,
-                  target,
-                  {
-                    requestId: args.request.requestId,
-                    input: {
-                      request: z
-                        .record(z.string(), z.json())
-                        .parse(args.request),
-                    },
-                  },
-                  signal,
-                );
-                submitted = ticket.id;
-                for (;;) {
-                  signal.throwIfAborted();
-                  const receipt = await taskQueue.readPromptAcceptance(
-                    login,
-                    target,
-                    ticket.id,
-                  );
-                  if (receipt.state === 'cancelled')
-                    return Response.json({
-                      type: 'server-response',
-                      rpcId: wire.rpcId,
-                      result: {
-                        ok: false,
-                        error: {
-                          code: 'gateway/unavailable',
-                          message: 'ENTRY_ACTION_UNAVAILABLE',
-                          details: {},
-                        },
-                      },
-                    });
-                  await delay(50, undefined, { signal });
-                }
-              }
+              if (endpoint === 'session/prompt')
+                return runtime.prompt(login, envelope, signal);
               const result = await page.request.post(
                 host.origin + '/api/' + endpoint,
                 {
@@ -1406,6 +1446,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             .getByRole('button', { name: '发送消息', exact: true })
             .click();
           await queue.getByText('排队中', { exact: true }).waitFor();
+          const submitted = (
+            await taskQueue.read(context, undefined, pendingB.threadId)
+          ).tasks[0]?.id;
           expect(submitted).toBeDefined();
           expect(await states(submitted!)).toEqual([{ state: 'queued' }]);
           await queue
@@ -1413,6 +1456,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             .click();
           await queue.waitFor({ state: 'hidden' });
           expect(await states(submitted!)).toEqual([{ state: 'cancelled' }]);
+          expect(unexpected).not.toHaveBeenCalled();
           await expect(
             readFile(join(host.root, 'fixture-plugin', 'model-requests.json')),
           ).rejects.toMatchObject({ code: 'ENOENT' });
@@ -1526,8 +1570,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           try {
             await host.close();
           } finally {
-            databaseMock?.mockRestore();
-            await isolated?.close();
+            try {
+              await taskRuntime?.close();
+            } finally {
+              databaseMock?.mockRestore();
+              await isolated?.close();
+            }
           }
         }
       },

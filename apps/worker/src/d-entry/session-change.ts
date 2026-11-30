@@ -132,7 +132,11 @@ export async function changeDEntrySession(
       )
         throw error;
       await assertRoot(signal);
-      await deps.prewarm.prewarm(scope, identity, 'page', signal, signal, plan);
+      const prewarm = () =>
+        deps.prewarm.prewarm(scope, identity, 'page', signal, signal, plan);
+      if (deps.writeLegacySessionChange)
+        await deps.writeLegacySessionChange(signal, prewarm);
+      else await prewarm();
       return resolve();
     });
     const binding = current.view.receipt.binding;

@@ -44,6 +44,7 @@ const inputs = {
     selection: DEntrySelectionInputSchema,
   }),
   status: accountStatusSchema.extend({ organizationId }),
+  retire: accountStatusSchema.extend({ organizationId }),
   select: accountSelectSchema.extend({ organizationId }),
   rpc: accountRpcSchema.extend({ organizationId }),
   'session-change': accountSessionChangeSchema,
@@ -65,6 +66,7 @@ export interface DEntryAccountDocument {
   readonly vmId: string;
   readonly revoked: AbortSignal;
   setConnected?(connected: boolean): void;
+  retire?(): Promise<void>;
   assertCurrent(context: RequestContext, signal: AbortSignal): Promise<void>;
   directory(
     context: RequestContext,
@@ -360,7 +362,18 @@ export function createDEntryAccountWorkbenchHandlers(
         assertDirectory(result, document.scope, login.actor.id, document.vmId);
         return result;
       };
-      if (operation === 'status') {
+      if (operation === 'retire') {
+        if (
+          inputs.retire.parse(body).workspaceId !== document.scope.workspaceId
+        )
+          throw denied();
+        if (!document.retire) throw unavailable();
+        await document.retire();
+        if (!response.destroyed)
+          response
+            .writeHead(204, { 'cache-control': 'private, no-store' })
+            .end();
+      } else if (operation === 'status') {
         const input = inputs.status.parse(body);
         if (input.workspaceId !== document.scope.workspaceId) throw denied();
         const result = directory(await document.directory(login, active));

@@ -91,6 +91,16 @@ export async function controlAccountWorkbench(
       throw new DataAccessError('authorization_denied');
     const input = await currentAccountRequest(request);
     switch (operation) {
+      case 'retire': {
+        const fields = accountStatusSchema.parse(await request.json());
+        if (
+          input.context.workspaceId &&
+          input.context.workspaceId !== fields.workspaceId
+        )
+          throw new DataAccessError('authorization_denied');
+        const applied = await requestAccountWorkbench(input, operation, fields);
+        return reply(new Response(null, { status: applied.status }));
+      }
       case 'status': {
         const fields = accountStatusSchema.parse(await request.json());
         if (

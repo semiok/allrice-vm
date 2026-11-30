@@ -25,17 +25,23 @@ export function startAccountDocument(
     JSON.parse(state.textContent ?? ''),
   );
   state.remove();
-  const { workbench, profileTransport } = createAccountWorkbenchBrowser(
+  const { workbench, profileTransport, retire } = createAccountWorkbenchBrowser(
     bootstrap,
     loginSessionId,
     assets,
   );
   const entry = start(mount, workbench, profileTransport);
   let recovering = false;
-  async function recover(reason: 'sign-in' | 'denied' | 'failed') {
+  async function recover(reason: 'sign-in' | 'denied' | 'failed' | 'renew') {
     if (recovering) return;
     recovering = true;
     await entry.close();
+    if (reason === 'renew') {
+      // The complete document bootstrap must authenticate again. A lost or
+      // expired carrier grants no authority to the new document.
+      location.reload();
+      return;
+    }
     const query = new URLSearchParams(location.search);
     if (reason === 'sign-in') {
       const next = '/chatflow/4.0?' + query.toString();
@@ -49,14 +55,22 @@ export function startAccountDocument(
     'abort',
     () => {
       const reason: unknown = workbench.signal.reason;
-      if (reason === 'sign-in' || reason === 'denied') void recover(reason);
+      if (reason === 'sign-in' || reason === 'denied' || reason === 'renew')
+        void recover(reason);
     },
     { once: true },
   );
   void entry.started.then((result) => {
     if (result.state === 'failed') void recover('failed');
   });
-  window.addEventListener('pagehide', () => void entry.close(), { once: true });
+  window.addEventListener(
+    'pagehide',
+    () => {
+      retire();
+      void entry.close();
+    },
+    { once: true },
+  );
   window.addEventListener('pageshow', (event) => {
     if (event.persisted) location.reload();
   });

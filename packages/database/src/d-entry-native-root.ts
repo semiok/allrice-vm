@@ -6,6 +6,8 @@ import {
   ChatSessionSchema,
   DEntryIdentitySchema,
   DEntrySelectionInputSchema,
+  type DEntrySessionChangeSchema,
+  type DEntrySessionActivitySchema,
   UuidSchema,
   sameDEntryIdentity,
   selectDEntryGeneration,
@@ -74,7 +76,6 @@ export type DEntryHistoryRootPin = Readonly<{
   rootOriginDigest: string;
   rootBindingRef: string;
   vmId: string;
-  accountHost?: DEntryAccountHostKey;
   forkedFromNativeSessionId?: string;
 }>;
 export type DEntryPageForkSource = Readonly<{
@@ -357,7 +358,6 @@ async function readAccountSessionChangePin(
       createHash('sha256').update(JSON.stringify(origin)).digest('hex'),
     rootBindingRef: identity.threadId,
     vmId: host.vmId,
-    accountHost: host,
   };
 }
 
@@ -377,6 +377,78 @@ export async function requireDEntryAccountSessionChangeRoot(
       { ...current, threadId: selection.threadId },
       host,
     );
+  });
+}
+
+/** The account generation, current employee authority and session row stay
+ * locked through the native metadata acknowledgement and its projection. */
+export async function writeDEntryAccountSessionMetadata(
+  context: RequestContext,
+  selection: z.infer<typeof DEntrySelectionInputSchema> & { threadId: string },
+  host: DEntryAccountHostKey,
+  change: z.infer<typeof DEntrySessionChangeSchema>,
+  signal: AbortSignal,
+  invoke: (
+    nativeSessionId: string,
+    signal: AbortSignal,
+  ) => Promise<
+    | { title: string }
+    | { archived: boolean }
+    | { activity: z.infer<typeof DEntrySessionActivitySchema>[] }
+  >,
+) {
+  const identity = await requireDEntryNativeIdentity(context, {
+    workspaceId: selection.workspaceId,
+    employeeInstanceId: selection.employeeInstanceId,
+  });
+  const scope = { ...context, workspaceId: identity.workspaceId };
+  return getDatabase().begin(async (tx) => {
+    signal.throwIfAborted();
+    await assertDEntryAccountHostWriter(tx, host, true);
+    const employee = await getEmployeeInstance(
+      scope,
+      selection.employeeInstanceId,
+      tx,
+    );
+    const locked = await resolveEmployeeSessionInstance(
+      scope,
+      employee.assignmentId,
+      employee.id,
+      tx,
+    );
+    if (
+      locked.revision !== identity.employeeRevision ||
+      locked.source.employeeVersionId !== identity.employeeVersionId
+    )
+      return deny();
+    const policy = await readDEntryReleasePolicy(tx, true);
+    if (selectDEntryGeneration(policy, identity) !== '4.0') return deny();
+    const [session] = await tx<{ archived_at: Date | null }[]>`
+      select archived_at from allrice_chat_sessions
+      where id=${selection.threadId} and organization_id=${identity.organizationId}
+        and workspace_id=${identity.workspaceId} and owner_id=${identity.personId}
+        and employee_instance_id=${identity.employeeInstanceId} and execution_generation='4.0' and visibility='private'
+      for no key update`;
+    if (!session || ('title' in change && session.archived_at !== null))
+      return deny();
+    const root = await readAccountSessionChangePin(
+      tx,
+      { ...identity, threadId: selection.threadId },
+      host,
+    );
+    signal.throwIfAborted();
+    const result = await invoke(root.rootNativeSessionId, signal);
+    signal.throwIfAborted();
+    if ('activity' in result) return result;
+    const update =
+      'title' in change && 'title' in result
+        ? tx`title=${ChatSessionSchema.shape.title.parse(result.title)}`
+        : 'archived' in change && 'archived' in result
+          ? tx`archived_at=case when ${result.archived} then coalesce(archived_at, clock_timestamp()) else null end,
+             pinned_at=case when ${result.archived} then null else pinned_at end`
+          : deny();
+    await tx`update allrice_chat_sessions set ${update} where id=${selection.threadId}`;
+    return null;
   });
 }
 
@@ -497,10 +569,8 @@ async function syncDEntryNativeRootMetadata(
       and execution_generation='4.0' and visibility='private'
       and (${includeArchived} or archived_at is null)
     ${lock ? db`for no key update` : db``}`;
-  const ensureRoot = async (db: Sql | TransactionSql, value: unknown) => {
-    const pin = root.accountHost
-      ? await readAccountSessionChangePin(db, identity, root.accountHost)
-      : projectPin(value, identity);
+  const ensureRoot = (value: unknown) => {
+    const pin = projectPin(value, identity);
     if (
       pin.rootOriginDigest !== root.rootOriginDigest ||
       pin.rootNativeSessionId !== root.rootNativeSessionId ||
@@ -520,7 +590,7 @@ async function syncDEntryNativeRootMetadata(
     });
     signal.throwIfAborted();
     if (!before) return deny();
-    await ensureRoot(sql, before.d_entry_native_root);
+    ensureRoot(before.d_entry_native_root);
     const metadata = await readMetadata(signal);
     signal.throwIfAborted();
     if (!metadata) return false;
@@ -532,8 +602,6 @@ async function syncDEntryNativeRootMetadata(
         // A title is a projection. Its locks must not hold page handoff open.
         await tx`set local lock_timeout = '500ms'`;
         await tx`set local statement_timeout = '1500ms'`;
-        if (root.accountHost)
-          await assertDEntryAccountHostWriter(tx, root.accountHost, true);
         const employee = await resolveEmployeeSessionInstance(
           scope,
           before.employee_assignment_id,
@@ -547,7 +615,7 @@ async function syncDEntryNativeRootMetadata(
           return deny();
         const [locked] = await row(tx, true);
         if (!locked) return deny();
-        await ensureRoot(tx, locked.d_entry_native_root);
+        ensureRoot(locked.d_entry_native_root);
         if (locked.version !== before.version) return false;
         const policy = await readDEntryReleasePolicy(tx, true);
         if (selectDEntryGeneration(policy, identity) !== '4.0') return deny();

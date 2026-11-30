@@ -107,7 +107,13 @@ function workerBase() {
 export function requestAccountWorkbench(
   input: Pick<WorkerRequest, 'token' | 'context' | 'signal'>,
   operation:
-    'bootstrap' | 'select' | 'rpc' | 'bundle' | 'status' | 'session-change',
+    | 'bootstrap'
+    | 'select'
+    | 'rpc'
+    | 'bundle'
+    | 'status'
+    | 'retire'
+    | 'session-change',
   fields: Record<string, unknown>,
 ) {
   input.signal.throwIfAborted();

@@ -58,7 +58,7 @@ export function createAccountWorkbenchBrowser(
   let restoreVisibility: (() => void) | undefined;
   let reconnectCheck: AbortController | undefined;
 
-  function cancel(reason?: 'sign-in' | 'denied') {
+  function cancel(reason?: 'sign-in' | 'denied' | 'renew') {
     if (signal.aborted) return;
     owner.abort(reason);
     publishScheduleDirectory(null);
@@ -146,7 +146,8 @@ export function createAccountWorkbenchBrowser(
     try {
       const reply = await request('status', { workspaceId }, check.signal);
       check.signal.throwIfAborted();
-      if (reply.status === 403 || reply.status === 404) return cancel('denied');
+      if (reply.status === 403) return cancel('denied');
+      if (reply.status === 404) return cancel('renew');
       if (!reply.ok) return;
       const current = accountDirectorySchema.parse(await reply.json());
       signal.throwIfAborted();
@@ -413,5 +414,18 @@ export function createAccountWorkbenchBrowser(
       await closed;
     },
   };
-  return { workbench, profileTransport };
+  function retire() {
+    void fetch(controls + 'retire', {
+      method: 'POST',
+      credentials: 'same-origin',
+      cache: 'no-store',
+      redirect: 'error',
+      keepalive: true,
+      headers,
+      body: JSON.stringify({ accountId, workspaceId }),
+    }).catch(() => {
+      // The worker also expires disconnected documents without an explicit receipt.
+    });
+  }
+  return { workbench, profileTransport, retire };
 }

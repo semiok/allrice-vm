@@ -183,10 +183,30 @@ export async function readDEntryEmployeeDirectory(
     allowEmployeeOnly?: boolean;
     documentOnly?: boolean;
     accountVmId?: string;
+    accountWorkspaceOnly?: boolean;
   } = {},
 ) {
-  const identity = await requireDEntryNativeIdentity(context, input);
-  if (!identity.threadId && !options.allowEmployeeOnly)
+  const selection = DEntrySelectionInputSchema.parse(input);
+  const employee = options.accountWorkspaceOnly
+    ? null
+    : await requireDEntryNativeIdentity(context, selection);
+  if (
+    !employee &&
+    (!options.accountVmId ||
+      options.documentOnly ||
+      context.actor.type !== 'user' ||
+      context.workspaceId !== selection.workspaceId ||
+      selection.threadId)
+  )
+    throw new DataAccessError('authorization_denied');
+  const identity = employee ?? {
+    organizationId: context.organizationId,
+    personId: context.actor.id,
+    workspaceId: selection.workspaceId,
+    employeeInstanceId: selection.employeeInstanceId,
+    threadId: null,
+  };
+  if (!identity.threadId && !options.allowEmployeeOnly && employee)
     throw new DataAccessError('not_found');
   signal.throwIfAborted();
   const scope = { ...context, workspaceId: identity.workspaceId };
@@ -194,12 +214,18 @@ export async function readDEntryEmployeeDirectory(
     'isolation level repeatable read read only',
     async (sql) => {
       const policy = await readDEntryReleasePolicy(sql);
-      if (!hasDEntryPersonRelease(policy, identity))
+      if (
+        !hasDEntryPersonRelease(policy, identity) ||
+        (!employee && !(await readContentPrincipal(scope, sql)))
+      )
         throw new DataAccessError('authorization_denied');
       const instances = options.documentOnly
         ? [await getEmployeeInstance(scope, identity.employeeInstanceId, sql)]
         : await listEmployeeInstances(scope, identity.workspaceId, sql);
-      if (!instances.some(({ id }) => id === identity.employeeInstanceId))
+      if (
+        employee &&
+        !instances.some(({ id }) => id === identity.employeeInstanceId)
+      )
         throw new DataAccessError('authorization_denied');
       signal.throwIfAborted();
       // The inventory already checked the owned live instances in this cut.
@@ -257,7 +283,7 @@ export async function readDEntryEmployeeDirectory(
         ];
       });
       const employeeIds = employees.map(({ instanceId }) => instanceId);
-      if (!employeeIds.includes(identity.employeeInstanceId))
+      if (employee && !employeeIds.includes(identity.employeeInstanceId))
         throw new DataAccessError('authorization_denied');
       const sessions = [];
       let cursor: string | undefined;
@@ -293,13 +319,15 @@ export async function readDEntryEmployeeDirectory(
       return { employees, sessions, revision: policy.revision };
     },
   );
-  const checked = await requireDEntryNativeIdentity(context, input);
+  const current = employee
+    ? sameDEntryIdentity(
+        await requireDEntryNativeIdentity(context, selection),
+        employee,
+      )
+    : Boolean(await readContentPrincipal(scope));
   const currentPolicy = await readDEntryReleasePolicy();
   signal.throwIfAborted();
-  if (
-    !sameDEntryIdentity(checked, identity) ||
-    currentPolicy.revision !== result.revision
-  )
+  if (!current || currentPolicy.revision !== result.revision)
     throw new DataAccessError('authorization_denied');
   return {
     organizationId: identity.organizationId,

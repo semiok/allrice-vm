@@ -88,15 +88,29 @@ export async function readDEntryAccountDirectory(
   selection: DEntrySelectionInput,
   vmId: string,
   signal: AbortSignal,
+  options: { allowArchivedAnchor?: boolean } = {},
 ) {
+  if (options.allowArchivedAnchor) {
+    // A document can still show its directory after archiving its current
+    // thread. The anchor must still name the original private A1 root.
+    if (!selection.threadId || context.actor.type !== 'user') throw denied();
+    const [origin] = await getDatabase()`select thread_id
+      from allrice_d_entry_employee_sessions where vm_id=${vmId}
+        and organization_id=${context.organizationId} and person_id=${context.actor.id}
+        and workspace_id=${selection.workspaceId} and employee_instance_id=${selection.employeeInstanceId}
+        and thread_id=${selection.threadId} and parent_native_session_id is null`;
+    if (!origin) throw new DataAccessError('not_found');
+  }
   const workspace = await readDEntryEmployeeDirectory(
     context,
-    {
-      workspaceId: selection.workspaceId,
-      employeeInstanceId: selection.employeeInstanceId,
-    },
+    options.allowArchivedAnchor
+      ? {
+          workspaceId: selection.workspaceId,
+          employeeInstanceId: selection.employeeInstanceId,
+        }
+      : selection,
     signal,
-    { accountVmId: vmId, allowEmployeeOnly: true },
+    { accountVmId: vmId, accountWorkspaceOnly: options.allowArchivedAnchor },
   );
   const threads = new Map(
     workspace.sessions.map((session) => [session.id, session]),
