@@ -127,14 +127,31 @@ return module.exports.createCarrierProbe();
     await proceed.waitFor({ timeout: 5_000 }).catch(() => {});
     if (await proceed.isVisible()) await proceed.click();
     const outer = host.origin + '/__plugin_carrier_outer';
+    await page.addInitScript(() => {
+      if (window === top) return;
+      const mark = () =>
+        document.documentElement.toggleAttribute(
+          'data-allrice-embed-no-sidebar',
+          true,
+        );
+      if (document.documentElement) mark();
+      else {
+        const observer = new MutationObserver(() => {
+          if (!document.documentElement) return;
+          observer.disconnect();
+          mark();
+        });
+        observer.observe(document, { childList: true });
+      }
+    });
     await page.route(outer, (route) =>
       route.fulfill({
-        contentType: 'text/html',
-        body: '<!doctype html><meta name="viewport" content="width=device-width"><body style="margin:0"><iframe title="员工工作台" src="/" style="border:0;width:100%;height:100dvh;display:block"></iframe></body>',
+        contentType: 'text/html; charset=utf-8',
+        body: '<!doctype html><meta name="viewport" content="width=device-width"><body style="margin:0"><iframe title="workbench" src="/" style="border:0;width:100%;height:100dvh;display:block"></iframe></body>',
       }),
     );
     await page.goto(outer);
-    const workbench = page.frameLocator('iframe[title="员工工作台"]');
+    const workbench = page.frameLocator('iframe[title="workbench"]');
     const frame = await workbench
       .owner()
       .elementHandle()
