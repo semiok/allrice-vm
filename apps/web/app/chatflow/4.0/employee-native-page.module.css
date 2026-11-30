@@ -48,6 +48,12 @@
   background: var(--ar-surface-hover);
 }
 
+/* Do not inherit the document's classic scrollbar gutter during entry. */
+:global(html):has(.transition) {
+  overflow-y: hidden;
+  scrollbar-gutter: auto;
+}
+
 .transition.transition {
   position: fixed;
   inset: 0;

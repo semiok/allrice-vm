@@ -56,7 +56,7 @@ window.__ModuleLoader__.load({
             const id = await ctx.sessions.create({ workspaceId });
             ctx.uiWorkspace.openSession(id);
           },
-          selectFixtureEmployee(id) {
+          selectFixtureEmployee(id, accentColor) {
             snapshot = {
               settingsOpen: false,
               tree: {
@@ -67,7 +67,23 @@ window.__ModuleLoader__.load({
                   updatedAt: '2026-11-28T00:00:00Z',
                   archivedAt: null,
                 })),
-                workspace: { ...fixtureWorkspace, employees },
+                workspace: {
+                  ...fixtureWorkspace,
+                  employees: employees.map((employee) =>
+                    employee.id === id && accentColor
+                      ? {
+                          ...employee,
+                          currentVersion: {
+                            ...employee.currentVersion,
+                            manifest: {
+                              ...employee.currentVersion.manifest,
+                              appearance: { accentColor },
+                            },
+                          },
+                        }
+                      : employee,
+                  ),
+                },
                 onNewSession() {},
                 onDetails() {},
                 onEmployeeNavigate() {},

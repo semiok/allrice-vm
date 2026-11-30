@@ -67,12 +67,10 @@ function bindAccent(ctx: Context) {
     // rc.2 draws white composer glyphs. Darken the saved color for the button
     // while keeping a much lighter tint on the dark-mode running label.
     release = ctx.theme.overrideTokens(brand, {
-      ...(window.__ALLRICE_ACCOUNT_WORKBENCH__ && {
-        '--dsw-specific-bubble': {
-          light: `color-mix(in srgb, ${color} 10%, var(--dsw-alias-bg-base))`,
-          dark: `color-mix(in srgb, ${color} 18%, var(--dsw-alias-bg-base))`,
-        },
-      }),
+      '--dsw-specific-bubble': {
+        light: `color-mix(in srgb, ${color} 12%, var(--dsw-static-neutral-bluish-00))`,
+        dark: `color-mix(in srgb, ${color} 14%, var(--dsw-static-neutral-bluish-850))`,
+      },
       '--dsw-alias-button-info-fill': {
         light: `color-mix(in srgb, ${color} 54%, black)`,
         dark: `color-mix(in srgb, ${color} 54%, black)`,
