@@ -2464,6 +2464,44 @@ it
       { name: 'allrice_session', value: sessionToken, url: f.origin },
     ]);
     const page = await context.newPage();
+    // Install before React subscribes so the second click runs while the
+    // original native acknowledgement still belongs to the pending selection.
+    if (warmThreads)
+      await page.addInitScript((type) => {
+        if (window !== top) return;
+        const creation = Symbol.for('allrice:d-entry:creation-selection');
+        window.addEventListener(
+          'message',
+          (event) => {
+            const root = document.documentElement;
+            if (
+              root.dataset.fixtureCreationRepeated !== 'pending' ||
+              !event.isTrusted ||
+              event.origin !== location.origin ||
+              event.data?.type !== type ||
+              !event.data.creationSelectionToken
+            )
+              return;
+            const frame = Array.from(document.querySelectorAll('iframe')).find(
+              (candidate) => event.source === candidate.contentWindow,
+            );
+            const app = frame?.contentDocument?.getElementById('app');
+            const token = event.data.creationSelectionToken;
+            if (!app || Reflect.get(app, creation) !== token) {
+              root.dataset.fixtureCreationRepeated = 'late';
+              return;
+            }
+            const button = document.querySelector<HTMLButtonElement>(
+              'button[aria-label="和 大航哥 开新会话"]',
+            );
+            button?.click();
+            root.dataset.fixtureCreationRepeated = String(
+              !!button && Reflect.get(app, creation) === token,
+            );
+          },
+          true,
+        );
+      }, pageNativeThreadSelected);
     if (startupSelection) {
       const saved =
         scenario === 'outer-sidebar-startup-empty'
@@ -4809,30 +4847,10 @@ it
         expect(
           await editor.evaluate((node) => node === document.activeElement),
         ).toBe(true);
-        await page.evaluate((type) => {
-          const receive = (event: MessageEvent) => {
-            const frame = Array.from(document.querySelectorAll('iframe')).find(
-              (candidate) =>
-                candidate.getClientRects().length &&
-                getComputedStyle(candidate).visibility === 'visible',
-            );
-            if (
-              event.source !== frame?.contentWindow ||
-              event.origin !== location.origin ||
-              event.data?.type !== type ||
-              !event.data.creationSelectionToken
-            )
-              return;
-            window.removeEventListener('message', receive, true);
-            const button = document.querySelector<HTMLButtonElement>(
-              'button[aria-label="和 大航哥 开新会话"]',
-            );
-            button?.click();
-            document.documentElement.dataset.fixtureCreationRepeated =
-              String(!!button);
-          };
-          window.addEventListener('message', receive, true);
-        }, pageNativeThreadSelected);
+        expect(warmCreated).toHaveLength(warmed.created + 2);
+        await page.evaluate(() => {
+          document.documentElement.dataset.fixtureCreationRepeated = 'pending';
+        });
         await newB.click();
         await expect
           .poll(() =>
