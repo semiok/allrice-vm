@@ -568,7 +568,7 @@ it
         ['小夯哥', '大航哥', '小力士', '很可以'][index]!,
       ]),
     );
-    let appearance = unopenedAutomation ? 'system' : 'light';
+    let appearance = 'light';
     const appearanceWrites: string[] = [];
     let launchedEmployee:
       Awaited<ReturnType<typeof f.registerOtherEmployee>> | undefined;
@@ -3844,10 +3844,19 @@ it
             ? await mkdtemp(join(tmpdir(), 'allrice-automation-notice-'))
             : undefined;
         if (output) console.log('AUTOMATION_NOTICE_SHOTS', output);
+        const setNoticeAppearance = (theme: 'light' | 'dark') =>
+          page.evaluate((value) => {
+            const parent = window as Window & {
+              setFixtureAppearance?(value: string): void;
+            };
+            if (!parent.setFixtureAppearance)
+              throw Error('Missing fixture appearance writer');
+            parent.setFixtureAppearance(value);
+          }, theme);
         for (const width of [1440, 390]) {
           await page.setViewportSize({ width, height: 900 });
           for (const theme of ['light', 'dark'] as const) {
-            await page.emulateMedia({ colorScheme: theme });
+            await setNoticeAppearance(theme);
             const taskPage =
               currentWorkbench().getByTestId('task-manager-page');
             await expect
@@ -3873,7 +3882,7 @@ it
               });
           }
         }
-        await page.emulateMedia({ colorScheme: 'light' });
+        await setNoticeAppearance('light');
         await page.setViewportSize({ width: 1440, height: 1000 });
         unavailableSnapshot = undefined;
         await notice.getByRole('button', { name: '重试' }).click();
