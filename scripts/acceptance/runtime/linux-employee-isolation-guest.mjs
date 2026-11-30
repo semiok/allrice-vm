@@ -516,6 +516,7 @@ try {
     );
   } finally {
     execFileSync('/usr/bin/umount', [aliasDir]);
+    execFileSync('/usr/bin/rmdir', [aliasDir]);
   }
 
   const deep = Array(65).fill('nest').join('/');
