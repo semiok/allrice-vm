@@ -1,6 +1,7 @@
 import { notifyNativeRosterInsert } from '../employees/native-roster-notification.ts';
 import { hasDEntryPersonRelease } from '@allrice/contracts';
 import {
+  assertLegacyBrandMediaWriter,
   assertLegacyBrowserWriter,
   readDEntryReleasePolicy,
 } from '../d-entry-release-policy.ts';
@@ -534,14 +535,14 @@ export async function createChatSession(
   options: {
     sessionId?: string;
     freezeAccountCapabilities?: true;
-    requireLegacyBrowserWriter?: true;
+    requireLegacyBrowserWriter?: true | 'brand-media';
     /** Host-selected birth owner. Never copied from browser JSON. */
     executionGeneration?: ExecutionGeneration;
   } = {},
 ) {
   const parsed = CreateChatSessionInputSchema.parse(input);
-  if (options.requireLegacyBrowserWriter)
-    await assertLegacyBrowserWriter(context);
+  const legacyWriter = options.requireLegacyBrowserWriter;
+  if (legacyWriter) await legacySessionWriter(legacyWriter)(context);
   if (parsed.employeeInstanceId) {
     const { getEmployeeInstance } =
       await import('../employees/employee-instances.ts');
@@ -569,12 +570,19 @@ export async function createChatSession(
     },
     {
       ...options,
-      legacyBrowserSessionId: options.requireLegacyBrowserWriter
-        ? context.sessionId
+      legacyBrowser: legacyWriter
+        ? { sessionId: context.sessionId, writer: legacyWriter }
         : undefined,
     },
   );
 }
+
+function legacySessionWriter(writer: true | 'brand-media') {
+  return writer === 'brand-media'
+    ? assertLegacyBrandMediaWriter
+    : assertLegacyBrowserWriter;
+}
+
 /** Explicit-assignment core for server-authorized platform work. Membership,
  * current published version and private owner checks remain mandatory. */
 export async function createAssignedChatSession(
@@ -583,7 +591,7 @@ export async function createAssignedChatSession(
   options: {
     sessionId?: string;
     freezeAccountCapabilities?: true;
-    legacyBrowserSessionId?: string;
+    legacyBrowser?: { sessionId: string; writer: true | 'brand-media' };
     executionGeneration?: ExecutionGeneration;
   } = {},
   transaction?: TransactionSql,
@@ -625,14 +633,17 @@ export async function createAssignedChatSession(
       actor: context.actor,
       organizationId: context.organizationId,
       workspaceId,
-      sessionId: options.legacyBrowserSessionId,
+      sessionId: options.legacyBrowser?.sessionId,
     },
     parsed.employeeAssignmentId,
     parsed.employeeInstanceId,
     transaction,
   );
-  if (options.legacyBrowserSessionId)
-    await assertLegacyBrowserWriter(context, transaction);
+  if (options.legacyBrowser)
+    await legacySessionWriter(options.legacyBrowser.writer)(
+      context,
+      transaction,
+    );
   let assignment: EmployeeAssignment | null = null;
   if (parsed.employeeAssignmentId) {
     const assignments = await sql<AssignmentRow[]>`
@@ -1588,7 +1599,7 @@ async function persistChatMessageInTransaction(
     true,
   );
   if (input.legacyBrowserSessionId)
-    await assertLegacyBrowserWriter(context, transaction);
+    await assertLegacyBrandMediaWriter(context, transaction);
   const employeeRows = await transaction<
     { employee_id: string; employee_version_id: string }[]
   >`
@@ -2231,7 +2242,7 @@ export async function sendChatMessage(
   options: {
     folderEventId?: string;
     moduleInvocation?: BrandMediaInvocation;
-    requireLegacyBrowserWriter?: true;
+    requireLegacyBrandMediaWriter?: true;
   } = {},
 ) {
   const message = SendChatMessageInputSchema.parse(input);
@@ -2270,7 +2281,7 @@ export async function sendChatMessage(
       session,
       message,
       requestDigest,
-      legacyBrowserSessionId: options.requireLegacyBrowserWriter
+      legacyBrowserSessionId: options.requireLegacyBrandMediaWriter
         ? context.sessionId
         : undefined,
       options,
@@ -2332,7 +2343,7 @@ export async function sendChatMessage(
           where e.assistant_message_id=allrice_messages.id)
       returning *
     `;
-    const retries = options.requireLegacyBrowserWriter
+    const retries = options.requireLegacyBrandMediaWriter
       ? await sql.begin(async (tx) => {
           if (
             !(
@@ -2344,7 +2355,7 @@ export async function sendChatMessage(
             )?.writable
           )
             throw new DataAccessError('authorization_denied');
-          await assertLegacyBrowserWriter(context, tx);
+          await assertLegacyBrandMediaWriter(context, tx);
           return resetReply(tx);
         })
       : await resetReply(sql);
@@ -2407,7 +2418,7 @@ export async function sendChatMessage(
         and not exists (select 1 from allrice_employee_runs e
           where e.assistant_message_id=allrice_messages.id)
     `;
-    if (options.requireLegacyBrowserWriter) {
+    if (options.requireLegacyBrandMediaWriter) {
       await sql.begin(async (tx) => {
         // A parallel authorized retry can admit this reply even when this
         // attempt is denied. Match the queue's lock before settling it.

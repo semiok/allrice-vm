@@ -476,6 +476,71 @@ suite(
       await f?.close();
     }, 30000);
 
+    it('creates ordinary compose-smoke sessions for both a member and its platform administrator', async () => {
+      const member = await actor();
+      const admin = await actor();
+      const email = 'phase0-smoke@example.com';
+      const platformEmails = process.env.ALLRICE_PLATFORM_ADMIN_EMAILS;
+      await f.db`update allrice_users set email=${email} where id=${admin.context.actor.id}`;
+      process.env.ALLRICE_PLATFORM_ADMIN_EMAILS = email;
+      try {
+        for (const a of [member, admin]) {
+          expect(
+            await f.db`select 1 from allrice_employee_module_bindings
+              where instance_id=${a.scope.instanceId} and module_id=${brandMediaRelease.moduleId}`,
+          ).toHaveLength(0);
+          browser.token = a.token;
+          const origin = 'http://127.0.0.1:18080';
+          const response = await sessionListHttp.POST(
+            new Request(origin + '/api/v1/sessions', {
+              method: 'POST',
+              headers: {
+                host: new URL(origin).host,
+                origin,
+                'content-type': 'application/json',
+                'x-allrice-organization-id': a.context.organizationId,
+                'x-allrice-workspace-id': a.scope.workspaceId,
+              },
+              body: JSON.stringify({
+                workspaceId: a.scope.workspaceId,
+                title: 'Persistent smoke session',
+              }),
+            }),
+          );
+          const payload = await response.json();
+          expect(response.status, JSON.stringify(payload)).toBe(201);
+          expect(payload.session).toMatchObject({
+            organizationId: a.context.organizationId,
+            workspaceId: a.scope.workspaceId,
+            ownerId: a.context.actor.id,
+          });
+        }
+        await install(member);
+        const [moduleOwner] =
+          await f.db`select email from allrice_users where id=${member.context.actor.id}`;
+        process.env.ALLRICE_PLATFORM_ADMIN_EMAILS = `${email},${moduleOwner!.email}`;
+        await command(member, topicInput(member), 403);
+        expect(
+          (
+            await business.POST(
+              request(member, 'brand-media', {
+                ...member.scope,
+                operation: 'candidates',
+                requestId: randomUUID(),
+                direction: '合成品牌测试',
+                references: [],
+              }),
+              params(member.scope.instanceId),
+            )
+          ).status,
+        ).toBe(403);
+      } finally {
+        if (platformEmails === undefined)
+          delete process.env.ALLRICE_PLATFORM_ADMIN_EMAILS;
+        else process.env.ALLRICE_PLATFORM_ADMIN_EMAILS = platformEmails;
+      }
+    });
+
     it('reads application builtins with real Cookie/current scope, without adding bindings or admitting a default-off execution', async () => {
       const a = await actor();
       const before = await f.db`select
@@ -553,6 +618,15 @@ suite(
       };
       await f.db`insert into allrice_settings(scope_type,key,value) values('system','d_entry_rollout_policy',${f.db.json(policy)})
         on conflict(scope_type,scope_id,key) do update set value=excluded.value`;
+      browser.token = a.token;
+      const legacySession = await sessionListHttp.POST(
+        new Request('https://example.test/api/v1/sessions', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ workspaceId: a.scope.workspaceId }),
+        }),
+      );
+      expect(legacySession.status).toBe(403);
       const selection = {
         workspaceId: a.scope.workspaceId,
         employeeInstanceId: a.scope.instanceId,

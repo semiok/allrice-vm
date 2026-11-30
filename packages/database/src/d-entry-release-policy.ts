@@ -81,13 +81,23 @@ export async function assertLegacyBrowserWriter(
   if (context.actor.type !== 'user')
     throw new DataAccessError('authentication_required');
   if (
-    (await isPlatformAdmin(context, tx)) ||
     hasDEntryPersonRelease(await readDEntryReleasePolicy(tx, lock), {
       organizationId: context.organizationId,
       personId: context.actor.id,
     })
   )
     throw new DataAccessError('authorization_denied');
+}
+
+/** BrandMedia is an employee surface even on hosts with unified login. */
+export async function assertLegacyBrandMediaWriter(
+  context: Pick<RequestContext, 'actor' | 'organizationId'>,
+  tx?: postgres.TransactionSql,
+  lock = !!tx,
+) {
+  if (await isPlatformAdmin(context, tx))
+    throw new DataAccessError('authorization_denied');
+  await assertLegacyBrowserWriter(context, tx, lock);
 }
 
 export async function getDEntryReleasePolicy(context: RequestContext) {

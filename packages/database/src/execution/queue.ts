@@ -1078,7 +1078,7 @@ async function enqueueRunInTransaction(
   if (legacyBrowserModule) {
     const { lockEmployeeInstanceAdmissionIdentity } =
       await import('../employees/employee-instances.ts');
-    const { assertLegacyBrowserWriter } =
+    const { assertLegacyBrandMediaWriter } =
       await import('../d-entry-release-policy.ts');
     const browser = browserContext();
     // Bind the login before looking up an existing job or creating a Run.
@@ -1087,7 +1087,7 @@ async function enqueueRunInTransaction(
       ...instanceIdentity,
       sessionId: browser.sessionId,
     });
-    await assertLegacyBrowserWriter(browser, transaction);
+    await assertLegacyBrandMediaWriter(browser, transaction);
   }
   const existing = await transaction<
     {

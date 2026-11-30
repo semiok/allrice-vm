@@ -29,7 +29,7 @@ import {
   type RequestContext,
 } from '@allrice/contracts';
 import { getDatabase } from '../core/client.ts';
-import { assertLegacyBrowserWriter } from '../d-entry-release-policy.ts';
+import { assertLegacyBrandMediaWriter } from '../d-entry-release-policy.ts';
 import { readContentPrincipal } from '../content-maintenance.ts';
 import { DataAccessError } from '../data.ts';
 import { isPlatformAdmin } from '../platform-authority.ts';
@@ -466,7 +466,7 @@ export async function commandBrandMediaUser(
   return transaction(db, async (tx) => {
     const scope = await requireBrandContentScope(tx, context, input, true);
     if (access) await holdDEntryBrandMediaThread(tx, context, scope, access);
-    else await assertLegacyBrowserWriter(context, tx);
+    else await assertLegacyBrandMediaWriter(context, tx);
     await requireEmployeeModuleBinding(
       tx,
       scope,
@@ -827,7 +827,7 @@ export async function generateBrandMedia(
   raw: unknown,
 ) {
   let intent = BrandMediaGenerateInputSchema.parse(raw);
-  await assertLegacyBrowserWriter(context);
+  await assertLegacyBrandMediaWriter(context);
   const module = await transaction(getDatabase(), async (tx) => {
     const scope = await requireBrandContentScope(tx, context, intent, true);
     if (intent.operation === 'image' && intent.retryOfRunId)
@@ -869,14 +869,14 @@ export async function generateBrandMedia(
       {
         sessionId,
         freezeAccountCapabilities: true,
-        requireLegacyBrowserWriter: true,
+        requireLegacyBrowserWriter: 'brand-media',
       },
     );
   const { uploadIds, writingSource } = await transaction(
     getDatabase(),
     async (tx) => {
       const scope = await requireBrandContentScope(tx, context, intent, true);
-      await assertLegacyBrowserWriter(context, tx);
+      await assertLegacyBrandMediaWriter(context, tx);
       await requireEmployeeModuleBinding(
         tx,
         scope,
@@ -932,7 +932,7 @@ export async function generateBrandMedia(
         pin.origin === 'reference' ? [pin.revisionId] : [],
       ),
     },
-    { moduleInvocation: invocation, requireLegacyBrowserWriter: true },
+    { moduleInvocation: invocation, requireLegacyBrandMediaWriter: true },
   );
   // A repeated request can return an existing Run without entering the queue.
   // Qualify every receipt at the same current read boundary.
@@ -945,7 +945,7 @@ export async function generateBrandMedia(
       'user',
       false,
     );
-    await assertLegacyBrowserWriter(context, tx, false);
+    await assertLegacyBrandMediaWriter(context, tx, false);
     await requireEmployeeModuleBinding(
       tx,
       scope,
