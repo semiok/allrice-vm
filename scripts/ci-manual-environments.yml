@@ -115,6 +115,7 @@ files:
   publicHost:
     - apps/worker/src/native-schedule-once.test.ts
   db:
+    - apps/worker/src/native-web/account-host-supervisor.integration.test.ts
     - apps/worker/src/native-web/employee-session-authority.integration.test.ts
     - apps/worker/src/d-entry/entry-retirement.integration.test.ts
     - apps/worker/src/d-entry/business-attribution.integration.test.ts
