@@ -11,11 +11,15 @@ create table allrice_d_entry_account_hosts (
   last_activity_at timestamptz not null,
   stop_reason text check (stop_reason in ('idle','crash')),
   stop_id uuid,
+  stop_freeze_owner uuid,
+  stop_dispatched boolean not null default false,
   stop_receipt text check (length(stop_receipt) between 1 and 256),
   check (phase <> 'running' or job_id is not null),
   check ((phase in ('stopping','stopped')) = (stop_reason is not null)),
   check ((phase = 'stopped') = (stop_receipt is not null)),
-  check ((stop_reason is not distinct from 'idle') = (stop_id is not null))
+  check ((stop_reason is not distinct from 'idle') = (stop_id is not null)),
+  check ((stop_id is null) = (stop_freeze_owner is null)),
+  check (not stop_dispatched or stop_id is not null)
 );
 
 -- Recovery evidence only. A4 owns the queue and A5 owns bills/side effects.

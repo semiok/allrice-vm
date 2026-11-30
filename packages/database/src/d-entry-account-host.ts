@@ -28,6 +28,8 @@ type HostRow = {
   job_id: string | null;
   stop_reason: StopReason | null;
   stop_id: string | null;
+  stop_freeze_owner: string | null;
+  stop_dispatched: boolean;
   last_activity_at: Date;
 };
 
@@ -45,6 +47,8 @@ function hostRecord(row: HostRow) {
     jobId: row.job_id,
     stopReason: row.stop_reason,
     stopId: row.stop_id,
+    stopFreezeOwner: row.stop_freeze_owner,
+    stopDispatched: row.stop_dispatched,
     lastActivityAt: row.last_activity_at,
   };
 }
@@ -268,7 +272,7 @@ export function createDEntryAccountHostStore(
             organization_id=excluded.organization_id,vm_id=excluded.vm_id,
             instance_id=excluded.instance_id,lease_epoch=excluded.lease_epoch,
             generation=excluded.generation,phase='starting',job_id=null,
-            last_activity_at=excluded.last_activity_at,stop_reason=null,stop_id=null,stop_receipt=null
+            last_activity_at=excluded.last_activity_at,stop_reason=null,stop_id=null,stop_freeze_owner=null,stop_dispatched=false,stop_receipt=null
           where allrice_d_entry_account_hosts.phase='stopped'
           returning *`;
         if (row) return { kind: 'launch', record: hostRecord(row) } as const;
@@ -363,9 +367,26 @@ export function createDEntryAccountHostStore(
         if (inFlight) return null;
         const stopId = randomUUID();
         await tx`update allrice_d_entry_account_hosts
-          set phase='stopping',stop_reason='idle',stop_id=${stopId}
+          set phase='stopping',stop_reason='idle',stop_id=${stopId},stop_freeze_owner=${evidence.freezeOwner}
           where person_id=${key.personId} and generation=${key.generation}`;
         return stopId;
+      });
+    },
+
+    async markIdleStopDispatch(
+      key: DEntryAccountHostKey,
+      stopId: string,
+      freezeOwner: string,
+    ) {
+      return sql.begin(async (tx) => {
+        await lockCurrentVm(tx, key, freezeOwner);
+        await exact(tx, key, ['stopping']);
+        const [row] = await tx`update allrice_d_entry_account_hosts
+          set stop_dispatched=true
+          where person_id=${key.personId} and generation=${key.generation}
+            and stop_id=${stopId} and stop_freeze_owner=${freezeOwner}
+            and not stop_dispatched returning person_id`;
+        if (!row) denied();
       });
     },
 
@@ -374,14 +395,32 @@ export function createDEntryAccountHostStore(
       key: DEntryAccountHostKey,
       stopId: string,
       freezeOwner: string | null,
+      orphaned = false,
     ) {
       return sql.begin(async (tx) => {
-        await lockCurrentVm(tx, key, freezeOwner);
+        if (orphaned) {
+          // Use the same advisory fence as PostgresPersonVmStore. This can
+          // clear only the original A3 read/freeze owner, while the recorded
+          // before-dispatch marker still proves it never entered stop.
+          const [lock] = await tx<{ held: boolean }[]>`select
+            pg_try_advisory_xact_lock(hashtextextended(${'person-vm:' + key.personId},0)) as held`;
+          if (!lock?.held) denied();
+          const [vm] =
+            await tx`update person_virtual_machines set lease_owner=null,lease_expires_at=null
+            where person_id=${key.personId} and organization_id=${key.organizationId}
+              and vm_id=${key.vmId} and instance_id=${key.instanceId}
+              and lease_epoch=${key.leaseEpoch} and phase='running' and disk_retained
+              and lease_owner=${freezeOwner} returning vm_id`;
+          if (!vm) denied();
+        } else await lockCurrentVm(tx, key, freezeOwner);
         await exact(tx, key, ['stopping']);
         const [row] = await tx`update allrice_d_entry_account_hosts
-          set phase='running',stop_reason=null,stop_id=null,last_activity_at=${await now(tx)}
+          set phase='running',stop_reason=null,stop_id=null,stop_freeze_owner=null,stop_dispatched=false,
+            last_activity_at=${await now(tx)}
           where person_id=${key.personId} and generation=${key.generation}
-            and stop_id=${stopId} and stop_reason='idle' returning person_id`;
+            and stop_id=${stopId} and stop_reason='idle'
+            and (not ${orphaned} or (stop_freeze_owner=${freezeOwner} and not stop_dispatched))
+          returning person_id`;
         if (!row) denied();
       });
     },

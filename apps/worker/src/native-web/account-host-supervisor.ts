@@ -30,6 +30,7 @@ export type DEntryAccountProcessObservation =
       jobId: string;
       stopId: string;
       freezeOwner: string | null;
+      orphanedFreeze?: true;
     }>;
 
 export type DEntryAccountNativeRecoveryProof = Readonly<{
@@ -78,9 +79,10 @@ export interface DEntryAccountHostProcessPort {
     host: DEntryAccountHostKey,
     lifetime: AbortSignal,
   ): Promise<DEntryAccountProcessObservation>;
-  /** To withdraw an interrupted idle intent, the provider must prove that
-   * this stop id never dispatched and fence that id against late dispatch.
-   * Return idle-undispatched only with a still-live exact Host job. */
+  /** Return idle-undispatched only with a still-live exact Host and a
+   * released native/scheduler freeze. For a retained physical owner, also
+   * supply orphanedFreeze and the original freeze token. SQL reclaims it
+   * only before the dispatch marker and after the physical advisory lock joins. */
   observe(
     record: DEntryAccountHostRecord,
     signal: AbortSignal,
@@ -211,6 +213,7 @@ export function createAccountHostSupervisor(input: {
         record.key,
         native.stopId,
         native.freezeOwner,
+        native.orphanedFreeze === true,
       );
       return { kind: 'ready', host: record.key };
     } else if (
@@ -276,6 +279,7 @@ export function createAccountHostSupervisor(input: {
       if (!stop) return ready;
       // Once committed, the actual stop and its ACK belong to the Worker,
       // not to the inspection caller. A failed ACK remains in 'stopping'.
+      await store.markIdleStopDispatch(record.key, stop, fence.freezeOwner);
       const result = await fence.stop(stop, lifetime);
       if (result.kind === 'undispatched') {
         await store.withdrawIdleStop(record.key, stop, fence.freezeOwner);
