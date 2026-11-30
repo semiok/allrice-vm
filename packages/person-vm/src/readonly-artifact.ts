@@ -148,11 +148,46 @@ export function checkedPersonVmLaunchProfile(
   });
 }
 
-/** Resolve selected artifacts only inside the Host publisher's content store. */
+/** Original OCI bytes issued by the Host artifact publisher. */
+export type LaunchImageProof = Readonly<{
+  manifestJson: string;
+  configJson: string;
+}>;
+
+export function assertLaunchImagePlatform(
+  profile: PersonVmLaunchProfile,
+  proof: LaunchImageProof | undefined,
+) {
+  if (
+    !proof ||
+    typeof proof.manifestJson !== 'string' ||
+    typeof proof.configJson !== 'string'
+  )
+    invalid();
+  try {
+    const manifest = object(JSON.parse(proof.manifestJson));
+    const config = object(JSON.parse(proof.configJson));
+    const descriptor = object(manifest.config);
+    if (
+      manifest.schemaVersion !== 2 ||
+      'sha256:' + hash(Buffer.from(proof.manifestJson)) !==
+        profile.imageDigest ||
+      'sha256:' + hash(Buffer.from(proof.configJson)) !== descriptor.digest ||
+      config.os !== 'linux' ||
+      config.architecture !== 'arm64' ||
+      profile.platform !== 'linux/arm64'
+    )
+      invalid();
+  } catch {
+    invalid();
+  }
+}
+
 const GUEST_MOUNT_PROBE_DIRECTORY = '/opt/allrice/readonly-volume-probe';
 export const READONLY_GUEST_MOUNT_PROBE =
   GUEST_MOUNT_PROBE_DIRECTORY + '/mount-proof';
 
+/** Resolve selected artifacts only inside the Host publisher's content store. */
 export function createReadonlyVolumeResolver(
   root: string,
   probeSha256: string,

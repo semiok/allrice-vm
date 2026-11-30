@@ -15,6 +15,7 @@ import { MicrosandboxPersonVm } from './microsandbox.ts';
 import { PersonVmService } from './person-vm.ts';
 import { context, harness } from './test-support.ts';
 import {
+  assertLaunchImagePlatform,
   assertNoUnsealedNativeMounts,
   assertReadonlyArtifactInspection,
   assertReadonlyGuestMounts,
@@ -34,7 +35,14 @@ afterEach(async () => {
 });
 
 const signal = new AbortController().signal;
-const imageDigest = `sha256:${'a'.repeat(64)}`;
+const configJson = JSON.stringify({ os: 'linux', architecture: 'arm64' });
+const digest = (bytes: string) =>
+  'sha256:' + createHash('sha256').update(bytes).digest('hex');
+const manifestJson = JSON.stringify({
+  schemaVersion: 2,
+  config: { digest: digest(configJson) },
+});
+const imageDigest = digest(manifestJson);
 const profile: PersonVmLaunchProfile = {
   imageRef: 'docker.io/library/node@' + imageDigest,
   imageDigest,
@@ -90,6 +98,32 @@ async function library() {
     probeSha256,
   };
 }
+
+it('verifies unseeded OCI platform from the original digest-bound bytes', () => {
+  expect(() =>
+    assertLaunchImagePlatform(profile, { manifestJson, configJson }),
+  ).not.toThrow();
+  expect(() => assertLaunchImagePlatform(profile, undefined)).toThrow(
+    expect.objectContaining(failure),
+  );
+  const wrongConfig = JSON.stringify({ os: 'linux', architecture: 'amd64' });
+  const wrongManifest = JSON.stringify({
+    schemaVersion: 2,
+    config: { digest: digest(wrongConfig) },
+  });
+  expect(() =>
+    assertLaunchImagePlatform(profile, {
+      manifestJson,
+      configJson: wrongConfig,
+    }),
+  ).toThrow(expect.objectContaining(failure));
+  expect(() =>
+    assertLaunchImagePlatform(
+      { ...profile, imageDigest: digest(wrongManifest) },
+      { manifestJson: wrongManifest, configJson: wrongConfig },
+    ),
+  ).toThrow(expect.objectContaining(failure));
+});
 
 it.each([
   '/work',
@@ -372,6 +406,7 @@ it('rejects real startup orchestration before readiness and stops and detaches j
       probeSha256: f.probeSha256,
       organizationId: rc.organizationId,
       profile: f.selected,
+      imageProof: { manifestJson, configJson },
     },
     runner: async ({ args }) => {
       seen.push(args[0]!);

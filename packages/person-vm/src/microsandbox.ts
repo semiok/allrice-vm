@@ -34,6 +34,7 @@ import {
 } from './native-command-observer.ts';
 import { createPersonVmGuestMemoryReader } from './native-resource.ts';
 import {
+  assertLaunchImagePlatform,
   assertNoReadonlyArtifactReference,
   assertNoUnsealedNativeMounts,
   assertReadonlyArtifactInspection,
@@ -50,6 +51,7 @@ import {
   selectedReadonlyRuntimeDisk,
   verifyReadonlyCommandMemoryDirectory,
   verifyReadonlyDshDirectory,
+  type LaunchImageProof,
   type PersonVmLaunchProfile,
   type ReadonlyCommandMemoryDirectory,
   type ReadonlyDshDirectory,
@@ -269,6 +271,8 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
         profile: PersonVmLaunchProfile;
         artifactRoot: string;
         probeSha256: string;
+        /** Original digest-bound OCI bytes when no verified public cache is selected. */
+        imageProof?: LaunchImageProof;
       }>;
       readonlyDshDirectory?: ReadonlyDshDirectory;
       readonlyDshRuntimeDisk?: ReadonlyDshRuntimeDisk;
@@ -346,6 +350,8 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
         : options.memoryMiB;
     if (options.launch) {
       this.launch = checkedPersonVmLaunchProfile(options.launch.profile);
+      if (!this.options.publicImageCache)
+        assertLaunchImagePlatform(this.launch, options.launch.imageProof);
       this.resolveVolumes = createReadonlyVolumeResolver(
         options.launch.artifactRoot,
         options.launch.probeSha256,
@@ -1709,7 +1715,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
   }
   async ping(binding: PersonVmBinding, signal: AbortSignal) {
     await this.command(binding, ['ping', this.name(binding)], signal);
-    await this.assertArtifact(binding, signal);
+    await this.inspectAndAssertArtifact(binding, signal, true);
   }
   async bootstrap(
     scope: PersonVmStartingScope,
