@@ -215,9 +215,12 @@ def run_cutover(plan, store, control, approval=None, *, inject=lambda _: None, c
       drain(plan, fence) proves the exact legacy writer and schedules retired.
       verify_approval(token) authenticates a separate release decision.
       audit_new(plan, fence, inventory) independently reads retired storage and
-        prepared owner, Guest and root evidence against the approved inventory.
+        prepared owner, Guest and root evidence without writing to the final
+        new generation. Readiness may use a disposable Guest rehearsal.
       open_once(plan, fence, inventory, activation) atomically rechecks the fence,
-        retirement and actual readiness against the digest, then opens the new generation.
+        retirement and actual empty-root readiness against the digest, then
+        opens the new generation. First Host startup is separately admitted
+        after that commit.
 
     The external fence must survive failed calls, lost processes and lock release.
     No production port is installed by this module.
@@ -290,12 +293,14 @@ def _resume(plan, store, control, journal, approval, inject, clock):
     def audit(fence):
         check_drained()
         disposition = store.verify_disposition(plan, receipts["survey"])
-        layout = store.verify_new(plan, marker())
+        layout = store.verify_empty_generation(plan, marker())
         if not equal(receipts["initialize"], layout):
             raise Blocked("prepared generation changed after initialization")
         expected = verified(plan, fence, layout, receipts["drain"], disposition)
         if not equal(control.audit_new(plan, fence, receipts["survey"]), expected):
             raise Blocked("new writer or storage roots could not be sealed")
+        if not equal(store.verify_empty_generation(plan, marker()), layout):
+            raise Blocked("prepared generation changed during the readiness audit")
         check_frozen()
         return expected
 

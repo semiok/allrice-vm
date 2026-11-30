@@ -3,6 +3,7 @@ import {
   lstat,
   mkdtemp,
   open,
+  readFile,
   readdir,
   realpath,
   rename,
@@ -12,6 +13,11 @@ import { createHash } from 'node:crypto';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { PersonVmError, type PersonVmBinding } from './contract.ts';
+import type {
+  PersonVmDiskIdentity,
+  PersonVmDiskPort,
+} from './encrypted-disk.ts';
+import { LINUX_EMPLOYEE_GUEST } from './linux-employee-layout.ts';
 
 /** Expected hashes come from the trusted publisher receipt, never this file's contents. */
 export type ReadonlyDshDirectory = Readonly<{
@@ -52,10 +58,32 @@ export type PersonVmLaunchProfile = Readonly<{
   readOnlyVolumes: readonly ReadOnlyVolume[];
 }>;
 type ResolvedReadOnlyVolume = Readonly<ReadOnlyVolume & { hostPath: string }>;
+type WorkDiskIdentity = Readonly<{
+  hostPath: string;
+  device: string;
+  inode: string;
+  accountImage: PersonVmDiskIdentity;
+}>;
+export type PersonVmWorkDiskReceipt = Readonly<{
+  binding: PersonVmBinding;
+  disk: WorkDiskIdentity;
+}>;
+export type PersonVmWorkDiskOwner = Readonly<{
+  disk: Pick<PersonVmDiskPort, 'inspect'> &
+    Required<Pick<PersonVmDiskPort, 'inspectMount'>>;
+  /** Verify the current account/instance/lease. Keep the attached disk and its
+   * reserved image path stable until the operation has joined. */
+  withCurrent<T>(
+    binding: PersonVmBinding,
+    signal: AbortSignal,
+    operation: () => Promise<T>,
+  ): Promise<T>;
+}>;
 type SealedLaunch = Readonly<
   Omit<PersonVmLaunchProfile, 'readOnlyVolumes'> & {
     readOnlyVolumes: readonly ResolvedReadOnlyVolume[];
     mountProbe: Readonly<{ hostPath: string; sha256: string }>;
+    workDisk?: WorkDiskIdentity;
   }
 >;
 
@@ -184,6 +212,8 @@ export function assertLaunchImagePlatform(
 }
 
 const GUEST_MOUNT_PROBE_DIRECTORY = '/opt/allrice/readonly-volume-probe';
+const WORK_DISK_TARGET = '/work';
+export const ACCOUNT_WORK_DISK_NAME = 'work-4.1.ext4';
 export const READONLY_GUEST_MOUNT_PROBE =
   GUEST_MOUNT_PROBE_DIRECTORY + '/mount-proof';
 
@@ -243,6 +273,10 @@ export function createReadonlyVolumeResolver(
   return async (
     profile: PersonVmLaunchProfile,
     signal: AbortSignal,
+    work?: Readonly<{
+      receipt: PersonVmWorkDiskReceipt;
+      binding: PersonVmBinding;
+    }>,
   ): Promise<SealedLaunch> => {
     try {
       await publishedDirectory(root);
@@ -265,6 +299,9 @@ export function createReadonlyVolumeResolver(
         ...profile,
         mountProbe: Object.freeze({ hostPath: probe, sha256: probeSha256 }),
         readOnlyVolumes: Object.freeze(readOnlyVolumes),
+        ...(work && {
+          workDisk: await verifyWorkDisk(work.receipt, work.binding, signal),
+        }),
       });
     } catch {
       signal.throwIfAborted();
@@ -308,6 +345,139 @@ function owned(s: BigIntStats) {
 }
 function mode(s: BigIntStats) {
   return Number(s.mode & 0o7777n);
+}
+
+const issuedWorkDisks = new WeakMap<
+  PersonVmWorkDiskReceipt,
+  Readonly<{ owner: PersonVmWorkDiskOwner; mount: string }>
+>();
+
+async function assertSameLinuxMount(directory: number, file: number) {
+  const ids = await Promise.all(
+    [directory, file].map(async (fd) => {
+      const info = await readFile(`/proc/self/fdinfo/${fd}`, 'utf8');
+      return /^mnt_id:\s*([1-9]\d*)$/m.exec(info)?.[1];
+    }),
+  );
+  if (!ids[0] || ids[0] !== ids[1]) invalid();
+}
+
+async function workDiskIdentity(
+  owner: PersonVmWorkDiskOwner,
+  binding: PersonVmBinding,
+  mount: string,
+  signal: AbortSignal,
+): Promise<WorkDiskIdentity> {
+  signal.throwIfAborted();
+  const provisioned = await owner.disk.inspect(binding.vmId, signal);
+  if (provisioned.state !== 'ready' || provisioned.disk.vmId !== binding.vmId)
+    invalid();
+  const attached = await owner.disk.inspectMount(provisioned.disk, signal);
+  if (attached.state !== 'attached' || attached.mount !== mount) invalid();
+  const { device, inode } = attached.image;
+  if (!/^\d+$/.test(device) || !/^\d+$/.test(inode)) invalid();
+  const hostPath = join(mount, ACCOUNT_WORK_DISK_NAME);
+  if (
+    !isAbsolute(hostPath) ||
+    /[:,\0\s]/.test(hostPath) ||
+    (await realpath(hostPath)) !== hostPath
+  )
+    invalid();
+  const directory = await open(
+    mount,
+    constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
+  );
+  try {
+    const file = await open(
+      hostPath,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
+    try {
+      const opened = await file.stat({ bigint: true });
+      const named = await lstat(hostPath, { bigint: true });
+      const volume = await directory.stat({ bigint: true });
+      owned(opened);
+      if (
+        opened.dev !== volume.dev ||
+        !opened.isFile() ||
+        opened.nlink !== 1n ||
+        mode(opened) !== 0o600 ||
+        named.dev !== opened.dev ||
+        named.ino !== opened.ino ||
+        named.nlink !== 1n
+      )
+        invalid();
+      if (process.platform === 'linux')
+        await assertSameLinuxMount(directory.fd, file.fd);
+      signal.throwIfAborted();
+      return Object.freeze({
+        hostPath,
+        device: String(opened.dev),
+        inode: String(opened.ino),
+        accountImage: Object.freeze({ device, inode }),
+      });
+    } finally {
+      await file.close();
+    }
+  } finally {
+    await directory.close();
+  }
+}
+
+/** Issue only for the reserved image on the provider's exact mounted
+ * account disk, while the account lease is held by its owner. */
+export async function issuePersonVmWorkDisk(
+  owner: PersonVmWorkDiskOwner,
+  binding: PersonVmBinding,
+  mount: string,
+  signal: AbortSignal,
+): Promise<PersonVmWorkDiskReceipt> {
+  const scope = Object.freeze({ ...binding });
+  return owner.withCurrent(scope, signal, async () => {
+    const disk = await workDiskIdentity(owner, scope, mount, signal);
+    const receipt = Object.freeze({ binding: scope, disk });
+    issuedWorkDisks.set(receipt, { owner, mount });
+    return receipt;
+  });
+}
+
+async function verifyWorkDisk(
+  receipt: PersonVmWorkDiskReceipt,
+  binding: PersonVmBinding,
+  signal: AbortSignal,
+) {
+  const proof = issuedWorkDisks.get(receipt);
+  if (!proof || !isDeepStrictEqual(receipt.binding, binding)) invalid();
+  await withVerifiedPersonVmWorkDisk(
+    proof.owner,
+    binding,
+    proof.mount,
+    receipt.disk,
+    signal,
+    async () => {},
+  );
+  return receipt.disk;
+}
+
+export function withVerifiedPersonVmWorkDisk<T>(
+  owner: PersonVmWorkDiskOwner,
+  binding: PersonVmBinding,
+  mount: string,
+  disk: WorkDiskIdentity,
+  signal: AbortSignal,
+  operation: () => Promise<T>,
+) {
+  return owner.withCurrent(binding, signal, async () => {
+    if (
+      !isDeepStrictEqual(
+        await workDiskIdentity(owner, binding, mount, signal),
+        disk,
+      )
+    )
+      invalid();
+    signal.throwIfAborted();
+    return operation();
+  });
 }
 export function checkedReadonlyDshDirectory(
   value: ReadonlyDshDirectory,
@@ -732,6 +902,19 @@ export async function readonlyArtifactReference(
   if (c ? !digest(descriptorSha256) : !launch || descriptorSha256 !== undefined)
     invalid();
   const path = join(home, READONLY_ARTIFACT_REFERENCE);
+  // The mounted filesystem's device number can change across detach/attach.
+  // Keep it in live custody checks, and persist the stable backing identities.
+  const work = launch?.workDisk;
+  const savedLaunch = work
+    ? {
+        ...launch,
+        workDisk: {
+          hostPath: work.hostPath,
+          inode: work.inode,
+          accountImage: work.accountImage,
+        },
+      }
+    : launch;
   function reference(runtimeDisk?: ReadonlyDshRuntimeDisk) {
     return {
       version: launch ? 3 : 2,
@@ -739,7 +922,9 @@ export async function readonlyArtifactReference(
       personId: binding.personId,
       ...c,
       ...(c ? { descriptorSha256 } : {}),
-      ...(launch ? { organizationId: binding.organizationId, launch } : {}),
+      ...(savedLaunch
+        ? { organizationId: binding.organizationId, launch: savedLaunch }
+        : {}),
       ...(controls ? { commandMemorySha256: controls.sha256 } : {}),
       ...(runtimeDisk
         ? {
@@ -828,6 +1013,7 @@ type ExpectedMount = Readonly<{
   guest: string;
   type: 'Bind' | 'DiskImage';
   dataOnly: boolean;
+  writableWork?: true;
 }>;
 
 export function readonlyArtifactMounts(
@@ -858,8 +1044,32 @@ export function readonlyArtifactMounts(
       type: 'DiskImage',
       dataOnly: false,
     });
+  const workDisk = launch?.workDisk;
+  if (workDisk) {
+    if (
+      mounts.some(
+        (mount) =>
+          mount.host === workDisk.hostPath ||
+          overlaps(mount.guest, WORK_DISK_TARGET),
+      )
+    )
+      invalid();
+    mounts.push({
+      host: workDisk.hostPath,
+      guest: WORK_DISK_TARGET,
+      type: 'DiskImage',
+      dataOnly: false,
+      writableWork: true,
+    });
+  }
   for (const volume of launch?.readOnlyVolumes ?? []) {
-    if (mounts.some((mount) => overlaps(mount.guest, volume.guestMount)))
+    if (
+      mounts.some(
+        (mount) =>
+          overlaps(mount.guest, volume.guestMount) ||
+          (mount.writableWork && mount.host === volume.hostPath),
+      )
+    )
       invalid();
     mounts.push({
       host: volume.hostPath,
@@ -922,17 +1132,17 @@ export function assertReadonlyArtifactInspection(
     if (!Array.isArray(v.mounts) || v.mounts.length !== expected.length)
       invalid();
     const mounts = v.mounts.map(object);
-    for (const { type, host, guest, dataOnly } of expected) {
+    for (const { type, host, guest, dataOnly, writableWork } of expected) {
       const mount = mounts.find((candidate) => candidate.guest === guest);
       const common = {
         type,
         host,
         guest,
         options: {
-          readonly: true,
+          readonly: !writableWork,
           noexec: dataOnly,
-          nosuid: dataOnly,
-          nodev: dataOnly,
+          nosuid: dataOnly || !!writableWork,
+          nodev: dataOnly || !!writableWork,
         },
       };
       const sealed =
@@ -963,6 +1173,12 @@ function guestMountTag(guest: string) {
 
 const BLOCK_DEVICE_SECTION = '---allrice-block-devices---';
 const VISIBLE_MOUNT_SECTION = '---allrice-visible-mounts---';
+export function guestHasA2PrivateMount(report: string) {
+  return report
+    .split(BLOCK_DEVICE_SECTION + '\n')[0]!
+    .split('\n')
+    .some((line) => line.split(' ')[4] === LINUX_EMPLOYEE_GUEST.private);
+}
 /** Read from the initial guest mount namespace before publishing readiness. */
 export function assertReadonlyGuestMounts(
   report: string,
@@ -983,11 +1199,10 @@ export function assertReadonlyGuestMounts(
     invalid();
   const visible = new Map<string, string>();
   for (const line of visibleMounts.split('\n').filter(Boolean)) {
-    const match = /^(\d+) (\/[^\s]+)$/.exec(line);
+    const match = /^(\d+) (\/[^\s]*)$/.exec(line);
     if (!match || visible.has(match[2]!)) invalid();
     visible.set(match[2]!, match[1]!);
   }
-  if (visible.size !== expected.length) invalid();
   const devices = new Map<
     string,
     { source: string; serial: string; readonly: boolean }
@@ -1023,8 +1238,58 @@ export function assertReadonlyGuestMounts(
     });
 
   const targets = new Set(expected.map((mount) => mount.guest));
+  const withWork = expected.some((mount) => mount.writableWork);
+  const roots = mounts.filter((mount) => mount.guest === '/');
+  const [root] = roots;
+  const privateTarget = LINUX_EMPLOYEE_GUEST.private;
+  const privateMounts = mounts.filter(
+    (mount) =>
+      mount.guest === privateTarget ||
+      mount.guest.startsWith(privateTarget + '/'),
+  );
+  const [privateMount] = privateMounts;
+  if (
+    roots.length > 1 ||
+    visible.size !==
+      expected.length + Number(withWork) + Number(!!privateMount) ||
+    (withWork &&
+      (!root ||
+        visible.get('/') !== root.mountId ||
+        devices.get(root.device)?.source !== root.source ||
+        root.fsType !== 'ext4'))
+  )
+    invalid();
+  if (privateMount) {
+    const work = withWork
+      ? mounts.find((mount) => mount.guest === WORK_DISK_TARGET)
+      : undefined;
+    // A2 creates exactly this bind after startup. It is never a second disk
+    // or an alternative user-visible work path.
+    if (
+      !work ||
+      privateMounts.length !== 1 ||
+      privateMount.guest !== privateTarget ||
+      visible.get(privateTarget) !== privateMount.mountId ||
+      privateMount.root !==
+        LINUX_EMPLOYEE_GUEST.privateBacking.slice(WORK_DISK_TARGET.length) ||
+      privateMount.device !== work.device ||
+      privateMount.source !== work.source ||
+      privateMount.fsType !== 'ext4' ||
+      !['rw', 'nodev', 'nosuid'].every((flag) =>
+        privateMount.options.includes(flag),
+      ) ||
+      privateMount.options.includes('ro') ||
+      !privateMount.fsOptions.includes('rw') ||
+      privateMount.fsOptions.includes('ro') ||
+      mounts.some(
+        (mount) =>
+          mount.guest !== '/' && privateTarget.startsWith(mount.guest + '/'),
+      )
+    )
+      invalid();
+  }
   for (const mount of mounts) {
-    if (targets.has(mount.guest)) continue;
+    if (mount === privateMount || targets.has(mount.guest)) continue;
     if (mount.fsType === 'virtiofs') {
       if (mount.guest !== '/.msb' || mount.source !== 'msb_runtime') invalid();
     } else if (
@@ -1034,19 +1299,23 @@ export function assertReadonlyGuestMounts(
       invalid();
   }
   const used = new Set<string>();
-  for (const { guest, type, dataOnly } of expected) {
+  for (const { guest, type, dataOnly, writableWork } of expected) {
     const matching = mounts.filter(
       (mount) => mount.guest === guest || mount.guest.startsWith(guest + '/'),
     );
     const [mount] = matching;
-    const required = dataOnly ? ['ro', 'noexec', 'nosuid', 'nodev'] : ['ro'];
+    const access = writableWork ? 'rw' : 'ro';
+    const deniedAccess = writableWork ? 'ro' : 'rw';
+    const required = [access];
+    if (dataOnly || writableWork) required.push('nosuid', 'nodev');
+    if (dataOnly) required.push('noexec');
     if (
       matching.length !== 1 ||
       !mount ||
       mount.guest !== guest ||
       visible.get(guest) !== mount.mountId ||
       mount.root !== '/' ||
-      mount.options.includes('rw') ||
+      mount.options.includes(deniedAccess) ||
       !required.every((option) => mount.options.includes(option))
     )
       invalid();
@@ -1060,9 +1329,9 @@ export function assertReadonlyGuestMounts(
       mount.fsType !== 'ext4' ||
       (guest === GUEST_MOUNT_PROBE_DIRECTORY &&
         mount.options.includes('noexec')) ||
-      !mount.fsOptions.includes('ro') ||
-      mount.fsOptions.includes('rw') ||
-      !device?.readonly ||
+      !mount.fsOptions.includes(access) ||
+      mount.fsOptions.includes(deniedAccess) ||
+      device?.readonly !== !writableWork ||
       device.serial !== tag ||
       used.has(mount.device) ||
       (mount.source !== device.source &&
@@ -1074,4 +1343,6 @@ export function assertReadonlyGuestMounts(
       invalid();
     used.add(mount.device);
   }
+  for (const device of devices.keys())
+    if (!used.has(device) && root?.device !== device) invalid();
 }

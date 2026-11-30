@@ -473,9 +473,10 @@ class LocalStorage:
                         os.fsync(child)
                     os.fsync(owner)
                     inject("after-layout-directory")
-            return self.verify_new(plan, marker)
+            return self.verify_empty_generation(plan, marker)
 
-    def verify_new(self, plan, marker):
+    def verify_empty_generation(self, plan, marker):
+        """Allow the reserved directory layout only, until admission commits."""
         self.assert_topology()
         with directory(plan.new_name, self.fds["generations"]) as root:
             require_private(root)
