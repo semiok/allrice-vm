@@ -18,6 +18,14 @@ import { createEmployeeSessionAuthority } from './employee-session-authority.js'
 const suite =
   process.env.ALLRICE_RUN_DB_INTEGRATION === '1' ? describe : describe.skip;
 
+function gate() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
 function nativeFixture() {
   const sessions = new Map<
     string,
@@ -295,8 +303,8 @@ suite('MET-299 account Host employee origin on real PostgreSQL', () => {
         ),
       ).rejects.toMatchObject({ code: 'authorization_denied' });
       const raced = await thread(employeeA, targetA.nativeWorkspaceId);
-      const entered = Promise.withResolvers<void>();
-      const release = Promise.withResolvers<void>();
+      const entered = gate();
+      const release = gate();
       const allocate = n.create.getMockImplementation()!;
       n.create.mockImplementationOnce(async (request) => {
         entered.resolve();
