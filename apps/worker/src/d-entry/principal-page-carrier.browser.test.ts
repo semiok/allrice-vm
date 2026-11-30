@@ -43,6 +43,7 @@ import {
 import { publicProfileBundles } from '../../../web/lib/d-entry/public-profile-bundles.js';
 import { headlessPresentedHost } from '../../../web/lib/d-entry/presented-host.js';
 import {
+  pageNativeThreadSelected,
   pageWorkbenchCommand,
   pageWorkbenchState,
 } from '../../../web/lib/d-entry/page-messages.js';
@@ -4920,6 +4921,10 @@ it
         const timings: number[] = [];
         const selectB = async (threadId: string, nativeId: string) => {
           const row = bRow(threadId);
+          if (!(await row.isVisible()))
+            await page
+              .getByRole('button', { name: /展开其余 \d+ 个会话/ })
+              .click();
           await row.evaluate((node) => {
             node.addEventListener(
               'click',
@@ -5107,6 +5112,45 @@ it
         expect(
           await editor.evaluate((node) => node === document.activeElement),
         ).toBe(true);
+        await page.evaluate((type) => {
+          const receive = (event: MessageEvent) => {
+            const frame = Array.from(document.querySelectorAll('iframe')).find(
+              (candidate) =>
+                candidate.getClientRects().length &&
+                getComputedStyle(candidate).visibility === 'visible',
+            );
+            if (
+              event.source !== frame?.contentWindow ||
+              event.origin !== location.origin ||
+              event.data?.type !== type ||
+              !event.data.creationSelectionToken
+            )
+              return;
+            event.stopImmediatePropagation();
+            window.removeEventListener('message', receive, true);
+            Reflect.set(window, 'fixturePublishCreation', () =>
+              window.dispatchEvent(event),
+            );
+          };
+          window.addEventListener('message', receive, true);
+        }, pageNativeThreadSelected);
+        await newB.click();
+        await page.waitForFunction(
+          () =>
+            typeof Reflect.get(window, 'fixturePublishCreation') === 'function',
+        );
+        expect(warmCreated).toHaveLength(warmed.created + 3);
+        const awaitingParent = warmCreated.at(-1)!.threadId!;
+        await newB.click();
+        await page.evaluate(() => {
+          const publish = Reflect.get(window, 'fixturePublishCreation');
+          Reflect.deleteProperty(window, 'fixturePublishCreation');
+          publish();
+        });
+        await page.waitForURL(
+          (url) => url.searchParams.get('threadId') === awaitingParent,
+        );
+        expect(await scope()).toBe(secondScope);
         await open(a);
         await selectB(warmHistory.threadId!, 'warm-history');
         const priorAnswers = workbench.getByText(/供滚动验收的第\d+个回答/);
@@ -5123,7 +5167,7 @@ it
           documentLoads,
           socketCount,
           created: warmCreated.length,
-        }).toEqual({ ...warmed, created: warmed.created + 2 });
+        }).toEqual({ ...warmed, created: warmed.created + 3 });
         expect(await page.locator('iframe').count()).toBe(4);
         expect(
           await page.locator('html').getAttribute('data-warm-transition-count'),

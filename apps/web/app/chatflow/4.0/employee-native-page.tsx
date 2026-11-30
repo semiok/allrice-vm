@@ -1341,9 +1341,13 @@ function EmployeeNativePane({
           outerSidebar &&
           data.type === pageWorkbenchState &&
           data.sessionCreateFailed === true &&
-          typeof data.creationRequestId === 'string' &&
+          typeof data.creationSelectionToken === 'string' &&
           data.resourceScopeId === resourceScopeId
         ) {
+          const child = frame.current?.contentDocument;
+          if (readCreationSelection(child) !== data.creationSelectionToken)
+            return;
+          setCreationSelection(child, undefined);
           owner.workbenchState(data);
           return;
         }
@@ -1690,6 +1694,8 @@ function EmployeeNativePane({
         switching
       )
         return false;
+      if (command.action === 'new-session' && readCreationSelection(child))
+        return true;
       const creationSelectionToken =
         command.action === 'new-session' ? crypto.randomUUID() : undefined;
       if (
