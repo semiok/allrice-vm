@@ -226,3 +226,5 @@ export {
 } from './platform-person-vm-configuration.ts';
 export * from './employee-memory-port.ts';
 export * from './employee-file-mention.ts';
+
+export * from './d-entry-account-host.ts';
