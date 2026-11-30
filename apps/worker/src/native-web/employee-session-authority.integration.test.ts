@@ -109,14 +109,12 @@ suite('MET-299 account Host employee origin on real PostgreSQL', () => {
         instanceId: randomUUID(),
         leaseEpoch: 1,
       };
-      await db`insert into person_virtual_machines
-      (person_id,vm_id,organization_id,phase,disk_tier,native_created,instance_id,lease_epoch,egress_receipt)
-      values (${host.personId},${host.vmId},${host.organizationId},'running','warm',true,${host.instanceId},1,'{}')`;
+
       const n = nativeFixture();
       const signal = new AbortController().signal;
       const employee = (name: string) =>
         createEmployeeInstance(context, {
-          assignmentId: f.assignment,
+          expectedOwnerId: f.user,
           workspaceId: f.workspace,
           requestId: randomUUID(),
           profile: { name },
@@ -143,6 +141,9 @@ suite('MET-299 account Host employee origin on real PostgreSQL', () => {
       }
       const employeeA = await employee('Stage A original');
       const employeeB = await employee('Stage A sibling');
+      await db`insert into person_virtual_machines
+      (person_id,vm_id,organization_id,phase,disk_tier,native_created,instance_id,lease_epoch,egress_receipt)
+      values (${host.personId},${host.vmId},${host.organizationId},'running','warm',true,${host.instanceId},1,'{}')`;
       const targetA = await thread(employeeA);
       const targetB = await thread(employeeB);
       const a = await n.authority.open(context, host, targetA, signal);

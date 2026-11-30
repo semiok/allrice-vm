@@ -1,10 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, rename, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import { argv } from 'node:process';
+import { argv, cwd } from 'node:process';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { pathToFileURL } from 'node:url';
+import { pathToFileURL, URL } from 'node:url';
+
+/* global AbortController, AbortSignal */
 
 const require = createRequire(argv[1]);
 const { LlmAdapter } = await import(
@@ -35,12 +37,12 @@ async function publish(receipt) {
 }
 
 async function until(read, matches, signal) {
-  do {
+  for (;;) {
     signal.throwIfAborted();
     const result = await read();
     if (matches(result)) return result;
     await delay(25, undefined, { signal });
-  } while (true);
+  }
 }
 
 class FixtureModel extends LlmAdapter {
@@ -67,7 +69,7 @@ class FixtureModel extends LlmAdapter {
 }
 
 async function exercise(ctx, adapter, signal) {
-  const workspacePath = join(process.cwd(), 'stage-a');
+  const workspacePath = join(cwd(), 'stage-a');
   await mkdir(workspacePath);
   const workspace = await ctx.workspaceRegistry.create(
     workspacePath,
@@ -110,9 +112,8 @@ async function exercise(ctx, adapter, signal) {
     throw new Error('Native Workspace membership missing');
 
   const address = { kind: 'session', sessionId: a.sessionId };
-  const follow = ctx.sessionController
-    .follow({ address }, signal)
-    [Symbol.asyncIterator]();
+  const firstStream = ctx.sessionController.follow({ address }, signal);
+  const follow = firstStream[Symbol.asyncIterator]();
   let initial,
     committed = [],
     next;
@@ -137,9 +138,8 @@ async function exercise(ctx, adapter, signal) {
   } finally {
     await follow.return();
   }
-  const reopened = ctx.sessionController
-    .follow({ address }, signal)
-    [Symbol.asyncIterator]();
+  const reopenedStream = ctx.sessionController.follow({ address }, signal);
+  const reopened = reopenedStream[Symbol.asyncIterator]();
   let resumed, page;
   try {
     resumed = (await reopened.next()).value;
@@ -249,7 +249,7 @@ async function exercise(ctx, adapter, signal) {
     sandbox: {
       mode: sandboxPolicy.mode,
       exit: shell.exitCode,
-      stdout: shell.stdout,
+      stdout: shell.stdout.text,
     },
     terminal: {
       id: terminal.id,

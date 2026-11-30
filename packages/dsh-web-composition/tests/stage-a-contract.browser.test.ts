@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { createRequire } from 'node:module';
 import { chromium } from 'playwright-core';
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
@@ -112,6 +113,9 @@ suite('MET-299 Stage A public native upgrade contract', () => {
         new URL('./fixtures/stage-a-client.js', import.meta.url),
         {
           referenceOnly: true,
+          expectedDshVersion: createRequire(import.meta.url)(
+            '@deepseek-ai/dsh/package.json',
+          ).version,
           hostFixture: {
             source: new URL('./fixtures/stage-a-host.js', import.meta.url),
             patch: [

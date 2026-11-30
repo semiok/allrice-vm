@@ -107,7 +107,9 @@ export function employeePresetDefinition(
         name: '@deepseek-ai/dsh-persona',
         config: {
           ...basePersona?.config,
-          prefix: snapshot.instructions,
+          prefix: snapshot.instructions
+            .replaceAll('{', '\\u007b')
+            .replaceAll('}', '\\u007d'),
           complete: false,
         },
       },

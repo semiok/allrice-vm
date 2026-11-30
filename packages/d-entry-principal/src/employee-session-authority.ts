@@ -103,7 +103,11 @@ export function createDEntryEmployeeSessionGate(
         workspaceId: target.nativeWorkspaceId,
         agentPreset: snapshot.agentPreset,
       });
-      const { instructions: _, ...preset } = snapshot;
+      const preset = {
+        agentPreset: snapshot.agentPreset,
+        employeeRevision: snapshot.employeeRevision,
+        employeeVersionId: snapshot.employeeVersionId,
+      };
       const binding = {
         ...target,
         nativeSessionId: reply.sessionId,
