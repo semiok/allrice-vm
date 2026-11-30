@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { RequestContext } from '@allrice/contracts';
-import { DataAccessError } from '@allrice/database';
+import * as database from '@allrice/database';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { DELETE, GET } from './route';
 
@@ -13,7 +13,7 @@ vi.mock('../../../../../lib/identity/session', () => ({
   getRequestContext: ports.authenticate,
 }));
 vi.mock('@allrice/database', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('@allrice/database')>()),
+  ...(await importOriginal<typeof database>()),
   createDEntryTaskQueue: () => ({ read: ports.read, cancel: ports.cancel }),
 }));
 
@@ -102,7 +102,9 @@ describe('current account queue HTTP adapter', () => {
     const response = await DELETE(request('?id=' + id, 'DELETE'));
     expect(await response.json()).toEqual({ outcome: 'already_started' });
     expect(ports.cancel).toHaveBeenCalledExactlyOnceWith(context, id);
-    ports.cancel.mockRejectedValueOnce(new DataAccessError('not_found'));
+    ports.cancel.mockRejectedValueOnce(
+      new database.DataAccessError('not_found'),
+    );
     expect((await DELETE(request('?id=' + id, 'DELETE'))).status).toBe(404);
   });
 });
