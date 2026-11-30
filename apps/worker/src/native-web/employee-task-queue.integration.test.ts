@@ -1054,7 +1054,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     expect(await f.state(revokedHuman.id)).toBe('failed');
     expect(f.send).toHaveBeenCalledTimes(1);
   }, 30_000);
-  it('publishes only a current account A1 directory and gates initial business creation on cutover', async () => {
+  it('opens and binds a DSH-family thread after cutover, independently of the Host generation', async () => {
     const f = await setup();
     const selection = {
       workspaceId: f.a.workspaceId,
@@ -1105,6 +1105,70 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     expect(
       directory.roots.some((root) => root.threadId === first.threadId),
     ).toBe(false);
+    expect(
+      await isolated.db`select execution_generation from allrice_chat_sessions
+      where id=${first.threadId}`,
+    ).toEqual([{ execution_generation: '4.0' }]);
+    const authority = createEmployeeSessionAuthority(
+      f.sessionNative,
+      f.initial,
+      true,
+    );
+    const target = {
+      ...first,
+      organizationId: f.initial.organizationId,
+      personId: f.initial.personId,
+      vmId: f.initial.vmId,
+      nativeWorkspaceId: f.a.nativeWorkspaceId,
+      cwd: f.a.cwd,
+    };
+    const binding = await authority.open(f.context, f.initial, target, signal);
+    const selected = await readDEntryAccountDirectory(
+      f.context,
+      first,
+      f.initial.vmId,
+      signal,
+    );
+    expect(selected.roots).toContainEqual(
+      expect.objectContaining({
+        threadId: first.threadId,
+        nativeSessionId: binding.nativeSessionId,
+      }),
+    );
+    await expect(
+      readDEntryAccountDirectory(f.context, first, randomUUID(), signal),
+    ).rejects.toMatchObject({ code: 'not_found' });
+
+    const replacement = await f.takeover(true);
+    expect(replacement.generation).not.toBe(f.initial.generation);
+    const deliver = vi.fn(async () => 'native ACK');
+    await expect(
+      authority.dispatch(
+        f.context,
+        replacement,
+        target,
+        binding.nativeSessionId,
+        signal,
+        deliver,
+      ),
+    ).rejects.toThrow('D_ENTRY_ACCOUNT_HOST_FENCE');
+    expect(deliver).not.toHaveBeenCalled();
+    const current = createEmployeeSessionAuthority(
+      f.sessionNative,
+      replacement,
+      true,
+    );
+    await expect(
+      current.dispatch(
+        f.context,
+        replacement,
+        target,
+        binding.nativeSessionId,
+        signal,
+        deliver,
+      ),
+    ).resolves.toBe('native ACK');
+    expect(deliver).toHaveBeenCalledOnce();
   });
 
   it('uses A5 occurrence authority at schedule enqueue and again before the A4 native inbox write', async () => {

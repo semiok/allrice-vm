@@ -51,6 +51,8 @@ export async function openDEntryAccountThread(
       tx,
     );
     signal.throwIfAborted();
+    // 0249 and 0262 use 4.0 for the DSH execution family. The cutover and
+    // account Host use separate generation keys.
     const [existing] = await tx<{ id: string }[]>`
       select id from allrice_chat_sessions where organization_id=${identity.organizationId}
         and workspace_id=${identity.workspaceId} and owner_id=${identity.personId}
