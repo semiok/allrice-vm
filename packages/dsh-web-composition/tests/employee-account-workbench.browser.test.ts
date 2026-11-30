@@ -985,11 +985,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               ),
               employeeRevision: employee.revision,
               employeeVersionId: version.id,
-              instructions: 'Synthetic browser employee',
             };
             // The isolated rc.2 fixture has already created the native IDs.
             const claim = await db.begin((tx) =>
-              claimDEntryEmployeeSessionRoot(tx, target, preset),
+              claimDEntryEmployeeSessionRoot(tx, target, {
+                ...preset,
+                instructions: 'Synthetic browser employee',
+              }),
             );
             expect(claim).toBeTruthy();
             await db.begin((tx) =>
