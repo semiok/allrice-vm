@@ -79,10 +79,16 @@ export type {
   PersonVmNativeCommandExecution,
   PersonVmCommandMemoryCompletion,
 } from './native-command-observer.ts';
+export type { PublicImageCache } from './image-cache.ts';
+
 export {
   COMMAND_MEMORY_CONTROL_FILES,
   COMMAND_MEMORY_STATE_ROOT,
   checkedReadonlyCommandMemoryDirectory,
+  checkedPersonVmLaunchProfile,
+  INDUSTRY_VM_MEMORY_MIB,
+  type PersonVmLaunchProfile,
+  type ReadOnlyVolume,
   hashCommandMemoryControlFiles,
   verifyReadonlyCommandMemoryDirectory,
   type ReadonlyCommandMemoryDirectory,
