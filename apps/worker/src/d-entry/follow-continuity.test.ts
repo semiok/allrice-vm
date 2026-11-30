@@ -288,6 +288,7 @@ function watchChild(f: Awaited<ReturnType<typeof fixture>>) {
   const pulled = deferred();
   const revoked = deferred();
   const checking = deferred();
+  const confirmChunk = vi.fn();
   const mock = vi.mocked(f.owner.acquirePrincipal);
   const acquire = mock.getMockImplementation()!;
   mock.mockImplementation((...args) => {
@@ -312,10 +313,13 @@ function watchChild(f: Awaited<ReturnType<typeof fixture>>) {
             return {
               ...stream,
               ...(stream.confirmDelivery && {
-                async confirmDelivery() {
-                  const confirmed = stream.confirmDelivery!();
-                  if (receivedChunk) checking.resolve();
-                  await confirmed;
+                confirmDelivery(waitedForAuthority: boolean) {
+                  const confirmed = stream.confirmDelivery!(waitedForAuthority);
+                  if (receivedChunk && confirmed) {
+                    confirmChunk();
+                    checking.resolve();
+                  }
+                  return confirmed;
                 },
               }),
               async *[Symbol.asyncIterator]() {
@@ -333,8 +337,30 @@ function watchChild(f: Awaited<ReturnType<typeof fixture>>) {
       },
     };
   });
-  return { pulled, revoked, checking };
+  return { pulled, revoked, checking, confirmChunk };
 }
+
+it('forwards fresh native frames without a guest confirmation round trip', async () => {
+  const f = await fixture();
+  observe(f);
+  const watch = watchChild(f);
+  const release = deferred();
+  closes.push(async () => release.resolve());
+  f.host.catalog.followFrames = async function* (id) {
+    if (id !== 'child') return;
+    await release.promise;
+    yield chunk(0);
+  };
+  const channel = await connect(f);
+  await channel.follow('child', 'root');
+  await nextTurn();
+  release.resolve();
+  expect(await channel.next('child')).toMatchObject({
+    type: 'item',
+    value: chunk(0),
+  });
+  expect(watch.confirmChunk).not.toHaveBeenCalled();
+});
 
 it.each([true, false])(
   'withdraws an already-buffered child while the DB marker is held (native hint: %s)',
@@ -381,7 +407,12 @@ it.each([true, false])(
   12_000,
 );
 
-it.each(['cold', 'deleted', 'reply-queued-before-delete'] as const)(
+it.each([
+  'cold',
+  'deleted',
+  'reply-queued-before-delete',
+  'invalid-uplink',
+] as const)(
   'holds a Worker-buffered child frame during a native catalog refresh (%s)',
   async (transition) => {
     const f = await fixture();
@@ -394,6 +425,7 @@ it.each(['cold', 'deleted', 'reply-queued-before-delete'] as const)(
     const releaseNativeRead = deferred();
     const replyQueued = deferred();
     const releaseReply = deferred();
+    const readerStopped = deferred();
     closes.push(async () => {
       releaseChunk.resolve();
       releaseMarker.resolve();
@@ -426,6 +458,7 @@ it.each(['cold', 'deleted', 'reply-queued-before-delete'] as const)(
     const channel = await connect(f);
     await channel.follow('child', 'root');
     holdReply = true;
+    f.host.catalog.afterFollow = async () => readerStopped.resolve();
     observation.marker.mockImplementationOnce(async () => {
       atMarker.resolve();
       await releaseMarker.promise;
@@ -438,10 +471,11 @@ it.each(['cold', 'deleted', 'reply-queued-before-delete'] as const)(
       releaseMarker.resolve();
       await replyQueued.promise;
     }
+    const retained = transition === 'cold' || transition === 'invalid-uplink';
     f.host.catalog.items = f.host.catalog.items.flatMap((row) =>
       row.sessionId !== child
         ? [row]
-        : transition === 'cold'
+        : retained
           ? [{ ...row, cwd: '/work', running: false }]
           : [],
     );
@@ -456,12 +490,23 @@ it.each(['cold', 'deleted', 'reply-queued-before-delete'] as const)(
     releaseMarker.resolve();
     releaseReply.resolve();
     await watch.checking.promise;
+    if (transition === 'invalid-uplink') {
+      send(channel.peer, { type: 'item', streamId: 'child', value: null });
+      expect(await channel.next('child')).toMatchObject({
+        type: 'error',
+        error: { code: 'gateway/protocol' },
+      });
+      await readerStopped.promise;
+      expect(channel.peer.readyState).toBe(channel.peer.OPEN);
+      expect(traffic).toHaveBeenCalledTimes(1);
+      return;
+    }
     await nextTurn();
     expect(traffic).not.toHaveBeenCalled();
     releaseNativeRead.resolve();
 
     expect(await channel.next('child')).toMatchObject(
-      transition === 'cold'
+      retained
         ? { type: 'item', value: chunk(0) }
         : { type: 'error', error: { code: 'remote-access/denied' } },
     );

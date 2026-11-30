@@ -217,6 +217,9 @@ class Relay<T extends ScopeFrame | StreamFrame> {
   get acknowledgedClose() {
     return this.closed;
   }
+  get hasBufferedItem() {
+    return this.item !== undefined;
+  }
   async next(): Promise<IteratorResult<T>> {
     while (true) {
       if (this.item) {
@@ -717,7 +720,9 @@ export function createDEntryPrincipalControl(
               );
               if (current.aborted) cancelled();
               let taken = false;
+              let buffered = false;
               return {
+                isBuffered: () => buffered,
                 close: () => child.close(),
                 send(command: DEntryPageInput) {
                   current.throwIfAborted();
@@ -730,6 +735,7 @@ export function createDEntryPrincipalControl(
                   try {
                     while (true) {
                       current.throwIfAborted();
+                      buffered = child.hasBufferedItem;
                       const next = await child.next();
                       current.throwIfAborted();
                       if (next.done) return;
@@ -789,6 +795,18 @@ export function createDEntryPrincipalControl(
                 const finishCheck = () => {
                   follow?.check?.reject(current.reason ?? unknown());
                 };
+                const confirm = async () => {
+                  current.throwIfAborted();
+                  if (!follow || !followId || follow.check) throw unknown();
+                  const check = deferred<void>();
+                  follow.check = check;
+                  try {
+                    handle.send({ type: 'confirm-follow-delivery', followId });
+                    await check.promise;
+                  } finally {
+                    follow.check = undefined;
+                  }
+                };
                 if (followId && follow) {
                   follows.set(followId, follow);
                   current.addEventListener('abort', finishCheck, {
@@ -799,21 +817,10 @@ export function createDEntryPrincipalControl(
                   revoked: follow?.stop.signal,
                   confirmDelivery:
                     follow && followId
-                      ? async () => {
-                          current.throwIfAborted();
-                          if (follow.check) throw unknown();
-                          const check = deferred<void>();
-                          follow.check = check;
-                          try {
-                            handle.send({
-                              type: 'confirm-follow-delivery',
-                              followId,
-                            });
-                            await check.promise;
-                          } finally {
-                            follow.check = undefined;
-                          }
-                        }
+                      ? (waitedForAuthority) =>
+                          waitedForAuthority || child.isBuffered()
+                            ? confirm()
+                            : undefined
                       : undefined,
                   send: child.send,
                   async *[Symbol.asyncIterator]() {

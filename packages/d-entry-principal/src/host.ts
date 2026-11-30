@@ -1558,7 +1558,12 @@ class PrincipalService extends TypertRemoteService {
             );
           if (endpoint === 'session/follow') {
             const followId = UuidSchema.optional().parse(raw.followId);
-            followWatch = scope.watchFollow(args, follow, active, followId);
+            // Invalid native input stops the reader early. A buffered item
+            // can still receive its proof until the delivery close is joined.
+            const lifetime = delivery
+              ? AbortSignal.any([delivery.abort.signal, follow.signal, signal])
+              : active;
+            followWatch = scope.watchFollow(args, follow, lifetime, followId);
             if (followWatch) {
               followDeliveryId = followId;
               followWatch.assertNotArchived();

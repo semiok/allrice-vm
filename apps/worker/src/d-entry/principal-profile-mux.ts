@@ -950,12 +950,17 @@ function pageStreams(
           let revision: number | undefined;
           do {
             let pending;
-            while ((pending = follow?.pending())) await pending;
+            let waitedForAuthority = !!verifyRegistration;
+            while ((pending = follow?.pending())) {
+              waitedForAuthority = true;
+              await pending;
+            }
             follow?.signal.throwIfAborted();
             revision = follow?.revision();
             if (verifyRegistration) await verifyRegistration();
             if ('revoked' in stream) stream.revoked?.throwIfAborted();
-            if (confirmDelivery) await confirmDelivery();
+            const confirmed = confirmDelivery?.(waitedForAuthority);
+            if (confirmed) await confirmed;
           } while (revision !== follow?.revision());
           follow?.signal.throwIfAborted();
           if ('revoked' in stream) stream.revoked?.throwIfAborted();
@@ -1023,6 +1028,18 @@ function pageStreams(
         !openingSent && followedId === nativeId ? frame : undefined,
       sendInput(command) {
         if (settled || child.aborted) return;
+        if (frame.endpoint === 'session/follow' && command.type === 'input') {
+          failInput(
+            new RemoteError(
+              'gateway/protocol',
+              'Native stream does not accept input',
+              {
+                endpoint: frame.endpoint,
+              },
+            ),
+          );
+          return;
+        }
         const bytes = Buffer.byteLength(JSON.stringify(command));
         if (buffered + bytes > D_ENTRY_PAGE_UPLINK_BYTES) {
           failInput(
