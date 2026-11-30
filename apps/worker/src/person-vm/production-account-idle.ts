@@ -48,6 +48,7 @@ export function createProductionAccountIdle(input: {
     {
       host: DEntryAccountHostKey;
       revision: number;
+      physicalActivity: string;
       since: Date;
       sinceMono: number;
       sampled: number;
@@ -71,11 +72,22 @@ export function createProductionAccountIdle(input: {
     let offered = false;
     try {
       const started = monotonic();
-      const scope = await input.account.read(personId);
+      const [scope, physical] = await Promise.all([
+        input.account.read(personId),
+        input.store.read(personId),
+      ]);
       if (
         !scope ||
         scope.phase !== 'running' ||
-        !sameDEntryAccountHost(scope.key, host)
+        !sameDEntryAccountHost(scope.key, host) ||
+        !physical?.instanceId ||
+        physical.phase !== 'running' ||
+        physical.leaseOwner ||
+        physical.holds.length ||
+        !sameDEntryAccountVm(host, {
+          ...physical,
+          instanceId: physical.instanceId,
+        })
       )
         throw unavailable();
       const sample = await readNative(host, signal);
@@ -94,6 +106,7 @@ export function createProductionAccountIdle(input: {
         before &&
         sameDEntryAccountHost(before.host, host) &&
         before.revision === sample.revision &&
+        before.physicalActivity === physical.lastActivityAt &&
         sampled - before.sampled <= input.sampleIntervalMs * 2 &&
         scope.lastActivityAt.getTime() <= before.since.getTime();
       const window = continuous
@@ -101,6 +114,7 @@ export function createProductionAccountIdle(input: {
         : {
             host,
             revision: sample.revision,
+            physicalActivity: physical.lastActivityAt,
             since: now(),
             sinceMono: sampled,
             sampled,
@@ -121,6 +135,7 @@ export function createProductionAccountIdle(input: {
                 !owner ||
                 !row?.instanceId ||
                 row.holds.length ||
+                row.lastActivityAt !== window.physicalActivity ||
                 !sameDEntryAccountVm(host, {
                   ...row,
                   instanceId: row.instanceId,

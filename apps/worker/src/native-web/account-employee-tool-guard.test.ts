@@ -1,6 +1,10 @@
+import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { Writable } from 'node:stream';
+import { finished } from 'node:stream/promises';
+import { setTimeout as delay } from 'node:timers/promises';
 import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
+import type { createLinuxAccountGuest } from '@allrice/person-vm/linux-account-guest';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { Context } from '@deepseek-ai/cordis';
 import { createScope } from '@deepseek-ai/dsh-scope';
@@ -117,27 +121,64 @@ async function managedFixture() {
     options: {},
     session: { id: nativeSessionId, header: {}, append },
   } as unknown as Agent;
-  const shell = vi.fn(
-    async (
-      _sessionId: string,
-      _request: { entry: string },
-      signal: AbortSignal,
-    ) => ({
-      stdin: new Writable({
-        write(_value, _encoding, callback) {
+  const peerEmployeeId = randomUUID();
+  const peerBinding = {
+    ...binding,
+    employeeInstanceId: peerEmployeeId,
+    nativeSessionId: randomUUID(),
+    nativeWorkspaceId: randomUUID(),
+    threadId: randomUUID(),
+    cwd: '/work/employees/' + peerEmployeeId,
+  };
+  const peer = {
+    ...agent,
+    id: peerBinding.nativeSessionId,
+    session: { ...agent.session, id: peerBinding.nativeSessionId },
+  } as unknown as Agent;
+  const inputBytes: Buffer[] = [];
+  const inputFinished = vi.fn();
+  const shell = vi.fn<ReturnType<typeof createLinuxAccountGuest>['run']>(
+    async (_sessionId, _request, signal) => {
+      const stdin = new Writable({
+        write(value: Buffer, _encoding, callback) {
+          inputBytes.push(value);
           callback();
         },
-      }),
-      stdout: (async function* () {
-        yield Buffer.from('namespace stdout');
-      })(),
-      stderr: (async function* () {
-        yield Buffer.from('namespace stderr');
-      })(),
-      done: Promise.resolve({ code: 0, signal: null, revoked: false }),
-      assertCurrent: async () => signal.throwIfAborted(),
-      cancelAndWait: async () => {},
-    }),
+        final(callback) {
+          inputFinished();
+          callback();
+        },
+      });
+      // A2 acknowledges its own startup byte before handing over stdin. A
+      // no-input command can only finish after its caller writes EOF.
+      await new Promise<void>((resolve, reject) =>
+        stdin.write(Buffer.from([1]), (error) =>
+          error ? reject(error) : resolve(),
+        ),
+      );
+      const eof = finished(stdin, { signal, cleanup: true });
+      const done = eof.then(() => ({
+        code: 0,
+        signal: null,
+        revoked: false,
+      }));
+      return {
+        stdin,
+        stdout: (async function* () {
+          await eof;
+          yield Buffer.from('namespace stdout');
+        })(),
+        stderr: (async function* () {
+          await eof;
+          yield Buffer.from('namespace stderr');
+        })(),
+        done,
+        assertCurrent: async () => signal.throwIfAborted(),
+        cancelAndWait: async () => {
+          await done;
+        },
+      };
+    },
   );
   const list = vi.fn(async () => []);
   const reminder = {
@@ -149,12 +190,14 @@ async function managedFixture() {
     scheduledAt: '2099-01-01T00:00:00.000Z',
   };
   const create = vi.fn(async () => reminder);
-  const authorized = new AbortController();
+  let authorized = true;
   const readCurrent = vi.fn(async (current: Agent, signal: AbortSignal) => {
     signal.throwIfAborted();
-    authorized.signal.throwIfAborted();
+    if (current === peer)
+      return { binding: peerBinding, revoked: lifetime.signal };
+    if (!authorized) throw Error('Employee revoked');
     if (current !== agent) throw Error('Foreign employee');
-    return { binding, revoked: authorized.signal };
+    return { binding, revoked: lifetime.signal };
   });
 
   // Data plane stubs. Tool schema, runtime, dispatch, and built-in bodies
@@ -207,15 +250,21 @@ async function managedFixture() {
   return {
     ctx,
     agent,
+    peer,
     binding,
     shell,
     call,
-    authorized,
+    readCurrent,
+    revoke() {
+      authorized = false;
+    },
     list,
     create,
     reminder,
     append,
     shellArgs,
+    inputBytes,
+    inputFinished,
     publishSchedule() {
       ctx.provide('schedule', {
         list,
@@ -228,6 +277,112 @@ async function managedFixture() {
     },
   };
 }
+
+it('sends EOF to a native foreground Bash command after the A2 startup byte', async () => {
+  const h = await managedFixture();
+  try {
+    expect(
+      await h.call('bash', {
+        command: 'cat',
+        description: 'Read until EOF',
+        timeoutMs: 1_000,
+      }),
+    ).toMatchObject({
+      isError: false,
+      value: {
+        kind: 'foreground',
+        exitCode: 0,
+        stdout: { text: 'namespace stdout' },
+      },
+    });
+    expect(Buffer.concat(h.inputBytes)).toEqual(Buffer.from([1]));
+    expect(h.inputFinished).toHaveBeenCalledOnce();
+  } finally {
+    await h.close();
+  }
+});
+
+it.each(['denied', 'unreachable', 'rebound'] as const)(
+  'interrupts an installed native Bash tool and waits for its join when running authority is %s',
+  async (failure) => {
+    const h = await managedFixture();
+    const started = vi.fn();
+    const exited = vi.fn();
+    let confirmJoin!: () => void;
+    const join = new Promise<void>((resolve) => {
+      confirmJoin = resolve;
+    });
+    h.shell.mockImplementationOnce(async (_, _request, signal) => {
+      const child = spawn('/bin/sleep', ['30'], { stdio: 'pipe' });
+      const stop = () => child.kill('SIGTERM');
+      signal.addEventListener('abort', stop, { once: true });
+      if (signal.aborted) stop();
+      child.once('spawn', started);
+      const closed = new Promise<{
+        code: number | null;
+        signal: NodeJS.Signals | null;
+      }>((resolve, reject) => {
+        child.once('close', (code, signal) => resolve({ code, signal }));
+        child.once('error', reject);
+      });
+      const done = closed.then(async (result) => {
+        signal.removeEventListener('abort', stop);
+        exited(result.signal);
+        await join;
+        return { ...result, revoked: signal.aborted };
+      });
+      return {
+        stdin: child.stdin,
+        stdout: child.stdout,
+        stderr: child.stderr,
+        done,
+        assertCurrent: async () => signal.throwIfAborted(),
+        cancelAndWait: async () => {
+          stop();
+          await done;
+        },
+      };
+    });
+    let settled = false;
+    const result = h
+      .call('bash', { command: 'sleep 30', description: 'Wait briefly' })
+      .then((response) => {
+        settled = true;
+        return response;
+      });
+    try {
+      await vi.waitFor(() => expect(started).toHaveBeenCalledOnce());
+      expect(h.readCurrent).toHaveBeenCalledOnce();
+      const proven = await h.readCurrent.mock.results[0]!.value;
+      h.readCurrent.mockImplementationOnce(async (_agent, signal) => {
+        if (failure === 'unreachable')
+          await delay(30_000, undefined, { signal });
+        if (failure === 'rebound')
+          return {
+            ...proven,
+            binding: { ...proven.binding, employeeInstanceId: randomUUID() },
+          };
+        throw Error('Employee revoked');
+      });
+      await vi.waitFor(
+        () => expect(exited).toHaveBeenCalledExactlyOnceWith('SIGTERM'),
+        { timeout: 3_000 },
+      );
+      expect(h.readCurrent).toHaveBeenCalledTimes(2);
+      expect(h.readCurrent.mock.calls[1]?.[0]).toBe(h.agent);
+      expect(settled).toBe(false);
+      expect(await h.call('todo_write', { todos: [] }, h.peer)).toMatchObject({
+        isError: false,
+      });
+      confirmJoin();
+      expect(await result).toMatchObject({ isError: true });
+    } finally {
+      confirmJoin();
+      await h.close();
+      await result;
+    }
+  },
+);
 
 it('uses the native Bash contract to run only the authenticated employee shell and keeps native non-file tools', async () => {
   const h = await managedFixture();
@@ -320,7 +475,7 @@ it('denies a foreign cwd, forged calling agent, revoked worker, and scoped nativ
     } finally {
       await shadowed.dispose();
     }
-    h.authorized.abort();
+    h.revoke();
     expect(await h.call('bash', h.shellArgs)).toMatchObject({ isError: true });
     expect(h.shell).not.toHaveBeenCalled();
   } finally {

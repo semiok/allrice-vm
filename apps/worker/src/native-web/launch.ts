@@ -93,6 +93,25 @@ export type NativeWebModelAdapter = Readonly<{
   webSearchEnabled?: boolean;
 }>;
 
+// Keep fileUploads for sessionController. The account carrier never forwards
+// its raw HTTP route or upload RPC and the upload UI remains disabled.
+export const accountNativeProfileRestrictions = Object.freeze(
+  [
+    'bash-sandbox',
+    'terminal-controller',
+    'ui-sidebar-terminal',
+    'workspace-files',
+    'workspace-changes',
+    'ui-sidebar-files',
+    'ui-sidebar-documentpreview',
+    'file-reference-local',
+    'ui-attachment',
+    'office-to-pdf',
+    'mcp-resources',
+    'ui-settings-shell',
+  ].map((id) => Object.freeze({ id, disabled: true })),
+);
+
 async function managedModelFiles(directory: string, cliPath: string) {
   const resolve = createRequire(import.meta.url);
   const dist = dirname(resolve.resolve('@allrice/model-gateway'));
@@ -454,23 +473,7 @@ export function apply(ctx, config) {
                 { id: 'ui-sidebar-terminal', disabled: true },
               ]
             : []),
-          ...(config.account
-            ? [
-                'bash-sandbox',
-                'terminal-controller',
-                'ui-sidebar-terminal',
-                'workspace-files',
-                'workspace-changes',
-                'ui-sidebar-files',
-                'ui-sidebar-documentpreview',
-                'file-reference-local',
-                'file-upload',
-                'ui-attachment',
-                'office-to-pdf',
-                'mcp-resources',
-                'ui-settings-shell',
-              ].map((id) => ({ id, disabled: true }))
-            : []),
+          ...(config.account ? accountNativeProfileRestrictions : []),
           ...(commandMemory ?? []),
           ...modelPatches,
           ...(modelAdapter

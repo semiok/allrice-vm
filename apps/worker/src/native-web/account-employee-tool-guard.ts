@@ -1,7 +1,9 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createRequire } from 'node:module';
 import { posix } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
 import type * as LinuxAccount from '@allrice/person-vm/linux-account-guest';
 import type { Agent } from '@deepseek-ai/dsh-agent';
@@ -210,6 +212,9 @@ function accountShell(
       }
       const result = (async (): Promise<ShellRunResult> => {
         try {
+          // A2 has written its startup byte before returning the execution.
+          // Foreground Bash accepts no caller input, so send EOF before joining.
+          execution.stdin.end();
           const [exit, out, err] = await Promise.allSettled([
             execution.done,
             stdout.read(execution.stdout),
@@ -293,6 +298,43 @@ type ReadCurrent = (
   signal: AbortSignal,
 ) => Promise<{ binding: DEntryEmployeeSessionBinding; revoked: AbortSignal }>;
 
+const renewAfterMs = 1_000;
+const authorityLeaseMs = 2_000;
+
+async function superviseShellAuthority(
+  assertCurrent: () => Promise<void>,
+  checkedAt: number,
+  signal: AbortSignal,
+  retiring: AbortController,
+) {
+  try {
+    while (!signal.aborted) {
+      // Count from the start of the previous read. A slow response cannot
+      // extend the lease, and a hung renewal still stops the execution.
+      const expiresAt = checkedAt + authorityLeaseMs;
+      const expiry = setTimeout(
+        () => retiring.abort(Error(unavailable)),
+        Math.max(0, expiresAt - performance.now()),
+      ).unref();
+      try {
+        await delay(
+          Math.max(0, checkedAt + renewAfterMs - performance.now()),
+          undefined,
+          { signal, ref: false },
+        );
+        checkedAt = performance.now();
+        if (checkedAt >= expiresAt) throw Error(unavailable);
+        await assertCurrent();
+        if (performance.now() >= expiresAt) throw Error(unavailable);
+      } finally {
+        clearTimeout(expiry);
+      }
+    }
+  } catch (cause) {
+    if (!signal.aborted) retiring.abort(Error(unavailable, { cause }));
+  }
+}
+
 /** Only the sealed account plugin can admit definitions. Check object identity
  * at both native guard and dispatch, and abort a call if a layer shadows its
  * definition while an around-dispatch policy is yielding. */
@@ -329,21 +371,56 @@ export function installAccountEmployeeToolGuard(
         retiring.abort(Error(unavailable));
     });
     try {
+      const shell = exec.name === 'bash';
+      const read = shell
+        ? AbortSignal.any([signal, AbortSignal.timeout(authorityLeaseMs)])
+        : signal;
+      const checkedAt = performance.now();
       const { binding, revoked } = await options.readCurrent(
         access.agent,
-        signal,
+        read,
       );
+      read.throwIfAborted();
       const active = AbortSignal.any([signal, revoked]);
       active.throwIfAborted();
       if (approved(exec)?.definition !== access.definition)
         throw Error(unavailable);
+      const assertCurrent = async (readSignal: AbortSignal) => {
+        const fresh = await options.readCurrent(access.agent, readSignal);
+        readSignal.throwIfAborted();
+        fresh.revoked.throwIfAborted();
+        if (!isDeepStrictEqual(fresh.binding, binding))
+          throw Error(unavailable);
+      };
+      const joined = new AbortController();
+      let supervision: Promise<void> | undefined;
+      if (shell) {
+        if (performance.now() >= checkedAt + authorityLeaseMs)
+          throw Error(unavailable);
+        const watching = AbortSignal.any([active, joined.signal]);
+        supervision = superviseShellAuthority(
+          () => assertCurrent(watching),
+          checkedAt,
+          watching,
+          retiring,
+        );
+      }
       exec.signal = active;
-      const result =
-        exec.name === 'bash'
+      let result;
+      try {
+        result = shell
           ? await options.current.run({ binding, signal: active }, next)
           : await next();
+      } finally {
+        joined.abort();
+        await supervision;
+      }
       active.throwIfAborted();
-      await options.readCurrent(access.agent, active);
+      await assertCurrent(
+        shell
+          ? AbortSignal.any([active, AbortSignal.timeout(authorityLeaseMs)])
+          : active,
+      );
       return result;
     } finally {
       exec.signal = previous;

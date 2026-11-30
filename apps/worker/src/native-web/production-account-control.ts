@@ -12,6 +12,7 @@ import {
   DataAccessError,
   dEntryBusinessRootDigest,
   getDatabase,
+  hasUnsettledDEntryRootEffects,
   pinDEntryEmployeeSession,
   readContentPrincipal,
   readCurrentPersonVmWakeEmployee,
@@ -1197,20 +1198,9 @@ export function createProductionStageAAccountControl(input: {
     if (!native.complete || native.work.size) return null;
     // Terminal native state does not reconcile effects recorded elsewhere.
     // A5 must have settled the original Run and every related gateway attempt.
-    const [pending] = await getDatabase()`
-      select r.id from allrice_runs r
-      join allrice_d_entry_business_run_origins o on o.run_id=r.id
-      where r.organization_id=${host.organizationId} and r.owner_id=${host.personId}
-        and o.origin->'employee'->'session'->>'vmId'=${host.vmId}
-        and o.origin->'employee'->>'rootNativeSessionId'=${prior.nativeSessionId}
-        and (r.state='running' or exists (
-          select 1 from allrice_model_gateway_attempts a
-          join allrice_model_gateway_calls c on c.id=a.call_id
-          where c.organization_id=r.organization_id and c.person_id=r.owner_id
-            and c.binding->'execution'->>'runId'=r.id::text
-            and (a.closed_at is null or
-              (a.receipt->>'outcome'='unknown' and a.recovery_evidence_ref is null))))
-      limit 1`;
+    const pending = await getDatabase().begin((tx) =>
+      hasUnsettledDEntryRootEffects(tx, origin.binding),
+    );
     if (pending) return null;
     await ensure(signal);
     return {

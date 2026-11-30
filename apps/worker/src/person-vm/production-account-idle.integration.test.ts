@@ -195,7 +195,16 @@ suite('production account idle ownership', () => {
       // The real clock begins a fresh window when native evidence changes.
       await observe(2_999_000);
       expect(stopped).not.toHaveBeenCalled();
-      await expect(observe(3_001_000)).resolves.toEqual({
+      // A hold can begin and end between samples without changing native
+      // projections or the account writer. Its physical timestamp still
+      // establishes a new idle window.
+      await db`update person_virtual_machines set last_activity_at=${now()}
+        where person_id=${host.personId}`;
+      await observe(3_001_000);
+      await observe(3_601_000);
+      await observe(4_200_000);
+      expect(stopped).not.toHaveBeenCalled();
+      await expect(observe(4_201_000)).resolves.toEqual({
         kind: 'wake-required',
       });
       expect(stopped).toHaveBeenCalledOnce();

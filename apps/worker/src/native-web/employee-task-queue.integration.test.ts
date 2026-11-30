@@ -619,6 +619,25 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     await expect(
       readAccountRecoveryPrompt(f.a, { ...prior!, cursor: 8 }, signal),
     ).resolves.toBeNull();
+    const { db } = isolated;
+    const delegated = randomUUID();
+    await db`insert into allrice_runs (id,organization_id,workspace_id,owner_id,state,execution_spec)
+      values (${delegated},${replacement.organizationId},${f.a.workspaceId},${replacement.personId},'running','{}')`;
+    await db`insert into allrice_d_entry_business_run_origins (run_id,origin)
+      values (${delegated},${db.json({
+        employee: {
+          session: {
+            ...f.a,
+            nativeSessionId: randomUUID(),
+            parentNativeSessionId: f.a.nativeSessionId,
+          },
+          rootNativeSessionId: f.a.nativeSessionId,
+        },
+      })})`;
+    await expect(
+      readAccountRecoveryPrompt(f.a, prior!, signal),
+    ).resolves.toBeNull();
+    await db`update allrice_runs set state='succeeded' where id=${delegated}`;
     await f.hostStore.recordRecovery(replacement, prior!, {
       state: 'resume-native',
       cursor: acceptance.cursor,
@@ -645,6 +664,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       'resume',
       checkpoint,
     ))!;
+    await db`update allrice_runs set state='running' where id=${delegated}`;
+    await expect(
+      current(replacement, f.a, armed, checkpoint, signal, resumed),
+    ).rejects.toThrow();
+    expect(resumed).not.toHaveBeenCalled();
+    await db`update allrice_runs set state='succeeded' where id=${delegated}`;
     await expect(
       current(replacement, f.a, armed, checkpoint, signal, resumed),
     ).resolves.toBe(messageId);
@@ -1528,6 +1553,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     const deny = async () => {
       throw new DataAccessError('authorization_denied');
     };
+    const freeze = randomUUID();
+    const writer = vi.spyOn(store, 'withWriter');
+    await isolated.db`update person_virtual_machines set lease_owner=${freeze},
+      lease_expires_at=clock_timestamp()+interval '30 seconds'
+      where person_id=${f.initial.personId}`;
     const runtime = createAccountTaskRuntime({
       host: f.initial,
       lifetime: signal,
@@ -1555,6 +1585,20 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         signal,
       );
     try {
+      await vi.waitFor(async () => {
+        const attempts = await Promise.allSettled(
+          writer.mock.results.map(({ value }) => value),
+        );
+        expect(attempts).toContainEqual({
+          status: 'rejected',
+          reason: expect.objectContaining({
+            message: 'D_ENTRY_ACCOUNT_HOST_FENCE',
+          }),
+        });
+      });
+      await isolated.db`update person_virtual_machines set lease_owner=null,
+        lease_expires_at=null where person_id=${f.initial.personId} and lease_owner=${freeze}`;
+      expect(runtime.revoked.aborted).toBe(false);
       await expect(
         enqueue(f.a.nativeSessionId, trustedOccurrence),
       ).rejects.toMatchObject({
@@ -1600,6 +1644,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       ).resolves.toBe(true);
       expect(await f.state(accepted.id)).toBe('succeeded');
     } finally {
+      writer.mockRestore();
       await runtime.close();
     }
   }, 30_000);

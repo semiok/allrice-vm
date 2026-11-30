@@ -91,6 +91,12 @@ export function createAccountTaskRuntime(input: {
             await delay(200, undefined, { signal: lifetime, ref: false });
           }
         } catch (error) {
+          // An idle inspection owns the physical lease before dispatch. It
+          // can withdraw without retiring this native generation.
+          if (error instanceof DEntryAccountHostFenceError) {
+            await delay(200, undefined, { signal: lifetime, ref: false });
+            continue;
+          }
           // The dispatcher has joined and settled this known denial.
           if (!(
             error instanceof DataAccessError &&

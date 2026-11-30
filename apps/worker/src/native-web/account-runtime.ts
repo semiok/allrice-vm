@@ -36,7 +36,6 @@ import {
 import {
   createAccountHostSupervisor,
   type DEntryAccountHostProcessPort,
-  type DEntryAccountProcessObservation,
 } from './account-host-supervisor.js';
 import { createEmployeeSessionAuthority } from './employee-session-authority.js';
 import type { accountGuestHistory } from './account-guest-runtime.js';
@@ -145,14 +144,7 @@ export function createStageAAccountRuntime(input: {
     control: StageAAccountGuestControl,
     signal: AbortSignal,
   ): Promise<void>;
-  /** Final A8 supplies the exact cutover/stop custody receipt. */
-  observeIdleStop?: (
-    record: Parameters<DEntryAccountHostProcessPort['observe']>[0],
-    signal: AbortSignal,
-  ) => Promise<Extract<
-    DEntryAccountProcessObservation,
-    { kind: 'idle-undispatched' }
-  > | null>;
+  /** Final A8 supplies the exact physical stop custody receipt. */
   readPhysicalStop?: (
     host: DEntryAccountHostKey,
     signal: AbortSignal,
@@ -166,7 +158,11 @@ export function createStageAAccountRuntime(input: {
     input.accountStore ??
     createDEntryAccountHostStore(undefined, undefined, { requireCutover });
 
-  async function assertPhysical(binding: PersonVmBinding, signal: AbortSignal) {
+  async function assertPhysical(
+    binding: PersonVmBinding,
+    signal: AbortSignal,
+    freezeOwner?: string,
+  ) {
     signal.throwIfAborted();
     const row = await input.vmStore.read(binding.personId);
     if (
@@ -177,7 +173,7 @@ export function createStageAAccountRuntime(input: {
         instanceId: row.instanceId,
       }) ||
       row.phase !== 'running' ||
-      row.leaseOwner ||
+      (row.leaseOwner !== null && row.leaseOwner !== freezeOwner) ||
       !row.diskRetained ||
       !row.nativeCreated
     )
@@ -191,11 +187,12 @@ export function createStageAAccountRuntime(input: {
   function physicalScope(
     binding: PersonVmBinding,
     signal: AbortSignal,
+    freezeOwner?: string,
   ): PersonVmStartingScope {
     return {
       binding,
       signal,
-      assertCurrent: () => assertPhysical(binding, signal),
+      assertCurrent: () => assertPhysical(binding, signal, freezeOwner),
     };
   }
 
@@ -304,24 +301,64 @@ export function createStageAAccountRuntime(input: {
         return { kind: 'stopped', proof: stopped };
       }
       if (!jobId) return { kind: 'waiting' };
-      if (record.phase === 'stopping')
-        return (
-          (await input.observeIdleStop?.(record, signal)) ?? { kind: 'waiting' }
-        );
-      const scope = physicalScope(key, signal);
+      let idle: { stopId: string; freezeOwner: string } | undefined;
+      if (record.phase === 'stopping') {
+        const { stopId, stopFreezeOwner } = record;
+        if (
+          record.stopReason !== 'idle' ||
+          !stopId ||
+          !stopFreezeOwner ||
+          !(await store.canReclaimIdleStop(key, stopId, stopFreezeOwner, jobId))
+        )
+          return { kind: 'waiting' };
+        idle = { stopId, freezeOwner: stopFreezeOwner };
+      }
+      const originalStop = idle;
+      const physical = physicalScope(key, signal, originalStop?.freezeOwner);
+      const scope = originalStop
+        ? {
+            ...physical,
+            async assertCurrent() {
+              await physical.assertCurrent();
+              const current = await store.read(key.personId);
+              if (
+                !current ||
+                !sameDEntryAccountHost(current.key, key) ||
+                current.phase !== 'stopping' ||
+                current.stopReason !== 'idle' ||
+                current.stopId !== originalStop.stopId ||
+                current.stopFreezeOwner !== originalStop.freezeOwner ||
+                current.jobId !== jobId
+              )
+                return unavailable();
+              signal.throwIfAborted();
+            },
+          }
+        : physical;
       const mount = await attachedMount(scope);
       const result = await input.native.inspectAccountGuestJob(
         scope,
         jobId,
         mount,
       );
-      if (result.joined) {
-        await input.control.retireAfterJobJoin?.(key, jobId, signal);
+      if (originalStop) await scope.assertCurrent();
+      const proof = result.joined
+        ? { kind: 'job-joined' as const, host: key, jobId, receiptId: jobId }
+        : undefined;
+      if (proof) await input.control.retireAfterJobJoin?.(key, jobId, signal);
+      if (idle) {
+        if (!proof && result.job.state !== 'running')
+          return { kind: 'waiting' };
         return {
-          kind: 'stopped',
-          proof: { kind: 'job-joined', host: key, jobId, receiptId: jobId },
+          kind: 'idle-undispatched',
+          ...idle,
+          host: key,
+          jobId,
+          orphanedFreeze: true,
+          ...(proof && { joined: proof }),
         };
       }
+      if (proof) return { kind: 'stopped', proof };
       if (result.job.state !== 'running') return { kind: 'waiting' };
       return (await exactControl(key, jobId, signal))
         ? { kind: 'ready', host: key, jobId }
@@ -359,18 +396,30 @@ export function createStageAAccountRuntime(input: {
             !row ||
             !row.instanceId ||
             row.phase !== 'running' ||
-            row.leaseOwner ||
             !row.nativeCreated ||
             !row.diskRetained
           )
             return null;
-          return {
+          const binding = {
             personId,
             vmId: row.vmId,
             organizationId: row.organizationId,
             instanceId: row.instanceId,
             leaseEpoch: row.leaseEpoch,
           };
+          if (row.leaseOwner) {
+            const stopped = await store.read(personId);
+            if (
+              !stopped?.jobId ||
+              !stopped.stopId ||
+              stopped.phase !== 'stopping' ||
+              stopped.stopReason !== 'idle' ||
+              stopped.stopFreezeOwner !== row.leaseOwner ||
+              !sameDEntryAccountVm(stopped.key, binding)
+            )
+              return null;
+          }
+          return binding;
         },
         intervalMs: 1_000,
         onError,

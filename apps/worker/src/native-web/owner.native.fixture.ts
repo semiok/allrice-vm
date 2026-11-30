@@ -36,6 +36,7 @@ import {
 } from '../../../../packages/person-vm/src/native-web-auth.ts';
 import { runCommand } from '../../../../packages/person-vm/src/process.ts';
 import {
+  accountNativeProfileRestrictions,
   dEntryNativePublicUrl,
   prepareNativeWebLaunch,
   type NativeWebLaunch,
@@ -160,6 +161,7 @@ export async function setupNativeWebFixture(
     lifetime: AbortController,
   ) => void,
   isolated?: {
+    accountRestrictions?: true;
     resetProbe?: boolean;
     onPublicationDiagnostic?: (text: string) => void;
     nativeToolEvidenceProbe?: string;
@@ -272,6 +274,8 @@ export async function setupNativeWebFixture(
         file.path === join(dshHome, 'native-web/owner.patch.json')
       ) {
         const patch = JSON.parse(contents);
+        if (isolated.accountRestrictions)
+          patch.push(...accountNativeProfileRestrictions);
         if (isolated.terminalIdleTimeoutMs !== undefined) {
           // The native activity hook supports zsh and Bash 4.4+, not
           // arbitrary login shells or macOS's bundled Bash.

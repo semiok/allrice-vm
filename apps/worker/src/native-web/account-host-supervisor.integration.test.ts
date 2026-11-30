@@ -85,7 +85,16 @@ function stubProcess() {
       return observation;
     }),
     observe: vi.fn<DEntryAccountHostProcessPort['observe']>(
-      async ({ key }) => jobs.get(key.generation) ?? { kind: 'waiting' },
+      async ({ key, phase }) => {
+        const observation = jobs.get(key.generation);
+        if (
+          phase === 'running' &&
+          observation?.kind === 'idle-undispatched' &&
+          !observation.joined
+        )
+          return ready(key);
+        return observation ?? { kind: 'waiting' };
+      },
     ),
     recover: vi.fn<DEntryAccountHostProcessPort['recover']>(async () => null),
     withIdleFence: async (_host, _signal, run) => run(null),
@@ -940,6 +949,189 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
       for (const row of live.values()) await row.job.cancelAndWait(signal());
     }
   }, 45_000);
+
+  it.each([
+    'retained-freeze',
+    'released-freeze',
+    'unknown-audit',
+    'unknown-audit-after-release',
+    'different-freeze',
+    'audit-during-observation',
+  ] as const)(
+    'observes the exact production orphaned idle stop: %s',
+    async (scenario) => {
+      const baseline = Date.parse('2026-12-01T00:00:00Z');
+      let now = baseline;
+      const store = createDEntryAccountHostStore(
+        fixture.db,
+        () => new Date(now),
+      );
+      const vm = await makeVm();
+      const {
+        record: { key },
+      } = await store.reserve(vm);
+      const jobId = 'original-' + randomUUID();
+      await store.registerJob(key, jobId);
+      await store.publishReady(key);
+      now += PERSON_VM_IDLE_MS;
+
+      const freezeOwner = randomUUID();
+      const otherOwner = randomUUID();
+      const released =
+        scenario === 'released-freeze' ||
+        scenario === 'unknown-audit-after-release';
+      const physical = await fixture.db.reserve();
+      const lease = 'person-vm:' + vm.personId;
+      const errors: unknown[] = [];
+      const readOwner = () =>
+        fixture.db`select lease_owner from person_virtual_machines where person_id=${vm.personId}`;
+      let stopId: string | null = null;
+      const writeUnknown = (
+        id: string,
+      ) => fixture.db`insert into person_vm_audit
+      (vm_id,person_id,organization_id,request_id,action,result,lease_epoch)
+      values (${vm.vmId},${vm.personId},${vm.organizationId},${id},'stop.idle-dispatch','started',${vm.leaseEpoch})`;
+      const observed = vi.fn<
+        Parameters<
+          typeof createStageAAccountRuntime
+        >[0]['native']['inspectAccountGuestJob']
+      >(async (scope, id, mount) => {
+        expect(id).toBe(jobId);
+        expect(mount).toBe('/isolated-account-disk');
+        expect(scope.binding).toEqual(key);
+        await scope.assertCurrent();
+        if (scenario === 'audit-during-observation')
+          await writeUnknown(stopId!);
+        return {
+          job: {
+            state: 'running',
+            pid: 588,
+            runtimeBootId: vm.instanceId,
+            exitCode: null,
+            timedOut: false,
+          },
+          joined: null,
+        };
+      });
+      const launch = vi.fn(async () => {
+        throw Error('unexpected native launch');
+      });
+      const assembly = createStageAAccountRuntime({
+        accountStore: store,
+        lifetime: signal(),
+        vmStore: new PostgresPersonVmStore(() =>
+          database.createDedicatedDatabase(fixture.db),
+        ),
+        disk: {
+          inspect: async () => ({
+            state: 'ready',
+            disk: { vmId: vm.vmId, tier: 'warm' },
+          }),
+          inspectMount: async () => ({
+            state: 'attached',
+            mount: '/isolated-account-disk',
+            image: { device: '1', inode: '2' },
+          }),
+        },
+        resolveLaunchProfile: vi.fn(() => {
+          throw Error('unexpected profile');
+        }),
+        memoryGuestPlan: launch,
+        native: {
+          attestAccountGuest: launch,
+          launchPreparedAccountGuest: launch,
+          inspectAccountGuestJob: observed,
+        },
+        control: {
+          command: launch,
+          get: async () => null, // Restarted Worker has no authenticated old carrier.
+          retireAfterPhysicalStop: launch,
+        },
+      });
+      try {
+        try {
+          await physical`select pg_advisory_lock(hashtextextended(${lease},0))`;
+          await physical`update person_virtual_machines set lease_owner=${freezeOwner},
+          lease_expires_at=clock_timestamp()+interval '1 minute' where person_id=${vm.personId}`;
+          stopId = await store.beginIdleStop(key, {
+            freezeOwner,
+            continuousSince: new Date(baseline),
+            continuousMs: PERSON_VM_IDLE_MS,
+            nextWakeAt: null,
+          });
+          if (!stopId) throw Error('missing stop intent');
+          await store.markIdleStopDispatch(key, stopId, freezeOwner);
+          // The acknowledged physical lock precedes the actual dispatch audit.
+          await expect(
+            assembly.supervisor.reconcile(vm, signal()),
+          ).resolves.toMatchObject({ kind: 'waiting' });
+          expect(observed).not.toHaveBeenCalled();
+          if (released)
+            await physical`update person_virtual_machines set lease_owner=null,lease_expires_at=null where person_id=${vm.personId}`;
+          if (scenario === 'different-freeze')
+            await physical`update person_virtual_machines set lease_owner=${otherOwner} where person_id=${vm.personId}`;
+          if (
+            scenario === 'unknown-audit' ||
+            scenario === 'unknown-audit-after-release'
+          )
+            await writeUnknown(stopId);
+        } finally {
+          await physical`select pg_advisory_unlock(hashtextextended(${lease},0))`;
+          physical.release();
+        }
+
+        if (scenario === 'retained-freeze' || scenario === 'released-freeze') {
+          void assembly.watchAccount(vm.personId, (error) =>
+            errors.push(error),
+          );
+          await vi.waitFor(
+            async () => {
+              expect(await store.read(vm.personId)).toMatchObject({
+                key,
+                jobId,
+                phase: 'running',
+                stopId: null,
+                stopFreezeOwner: null,
+              });
+            },
+            { timeout: 2500 },
+          );
+          expect(await readOwner()).toEqual([{ lease_owner: null }]);
+          expect(observed).toHaveBeenCalled();
+          await expect(
+            assembly.supervisor.reconcile(vm, signal()),
+          ).resolves.toEqual({ kind: 'waiting', host: key });
+          expect(errors).toEqual([]);
+        } else {
+          const pending = assembly.supervisor.reconcile(vm, signal());
+          if (scenario !== 'audit-during-observation') {
+            await expect(pending).resolves.toMatchObject({ kind: 'waiting' });
+            expect(observed).not.toHaveBeenCalled();
+          } else {
+            await expect(pending).rejects.toThrow('D_ENTRY_ACCOUNT_HOST_FENCE');
+            expect(observed).toHaveBeenCalledTimes(1);
+          }
+          expect(await store.read(vm.personId)).toMatchObject({
+            key,
+            jobId,
+            phase: 'stopping',
+            stopId,
+            stopFreezeOwner: freezeOwner,
+          });
+          const owner = released
+            ? null
+            : scenario === 'different-freeze'
+              ? otherOwner
+              : freezeOwner;
+          expect(await readOwner()).toEqual([{ lease_owner: owner }]);
+        }
+        expect(launch).not.toHaveBeenCalled();
+      } finally {
+        await assembly.close();
+      }
+    },
+    25_000,
+  );
 
   it('durably owns the physical job before auth, then replaces only a joined predecessor', async () => {
     const vm = await makeVm();

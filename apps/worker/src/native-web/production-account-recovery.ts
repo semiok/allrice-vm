@@ -7,6 +7,7 @@ import type {
 import {
   DataAccessError,
   getDatabase,
+  hasUnsettledDEntryRootEffects,
   readContentPrincipal,
   withDEntryBusinessAuthority,
   type DEntryAccountHostStore,
@@ -65,6 +66,9 @@ export async function readAccountRecoveryPrompt(
           and g.binding->'execution'->>'runId'=q.id::text)`;
   if (
     !original ||
+    (await getDatabase().begin((tx) =>
+      hasUnsettledDEntryRootEffects(tx, binding),
+    )) ||
     !(
       await readContentPrincipal(
         login(binding, prior.executionId, original.login_session_id),
@@ -157,7 +161,8 @@ export function createAccountRecoveryAuthority(
                 where g.person_id=q.person_id and g.organization_id=q.organization_id
                   and g.binding->'execution'->>'runId'=q.id::text)
             for share of q,f`;
-          if (!arm) throw denied();
+          if (!arm || (await hasUnsettledDEntryRootEffects(tx, binding)))
+            throw denied();
           active.throwIfAborted();
           return operation(active);
         },

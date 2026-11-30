@@ -199,6 +199,39 @@ async function canReclaimIdleDispatch(
   ].includes(sequence);
 }
 
+async function lockOrphanedIdleStop(
+  tx: TransactionSql,
+  key: DEntryAccountHostKey,
+  stopId: string,
+  freezeOwner: string,
+) {
+  // Join the same session advisory fence used by the physical owner before
+  // trusting its audit. A lease timestamp does not prove that owner exited.
+  await tx`set local lock_timeout='500ms'`;
+  await tx`set local statement_timeout='1500ms'`;
+  const [lock] = await tx<{ held: boolean }[]>`select
+    pg_try_advisory_xact_lock(hashtextextended(${'person-vm:' + key.personId},0)) as held`;
+  if (!lock?.held) return denied();
+  const [vm] = await tx<{ lease_owner: string | null }[]>`select lease_owner
+    from person_virtual_machines
+    where person_id=${key.personId} and organization_id=${key.organizationId}
+      and vm_id=${key.vmId} and instance_id=${key.instanceId}
+      and lease_epoch=${key.leaseEpoch} and phase='running' and disk_retained
+      and (lease_owner=${freezeOwner} or (lease_owner is null and lease_expires_at is null))
+    for update`;
+  if (!vm) return denied();
+  const row = await exact(tx, key, ['stopping']);
+  if (
+    !row.jobId ||
+    row.stopReason !== 'idle' ||
+    row.stopId !== stopId ||
+    row.stopFreezeOwner !== freezeOwner ||
+    !(await canReclaimIdleDispatch(tx, key, stopId))
+  )
+    return denied();
+  return { row, vm };
+}
+
 function executionWriter(
   tx: TransactionSql,
   key: DEntryAccountHostKey,
@@ -646,32 +679,60 @@ export function createDEntryAccountHostStore(
       });
     },
 
+    /** Read-only preflight for the exact acknowledged Guest job. Withdrawal
+     * repeats the physical lock, identity and audit checks after that read. */
+    async canReclaimIdleStop(
+      key: DEntryAccountHostKey,
+      stopId: string,
+      freezeOwner: string,
+      jobId: string,
+    ) {
+      try {
+        return await sql.begin('isolation level read committed', async (tx) => {
+          const { row } = await lockOrphanedIdleStop(
+            tx,
+            key,
+            stopId,
+            freezeOwner,
+          );
+          return row.jobId === jobId;
+        });
+      } catch (error) {
+        if (!(error instanceof DEntryAccountHostFenceError)) throw error;
+        return false;
+      }
+    },
+
     /** The current provider fence proves this exact stop never dispatched. */
     async withdrawIdleStop(
       key: DEntryAccountHostKey,
       stopId: string,
-      freezeOwner: string | null,
+      freezeOwner: string,
       orphaned = false,
       joined?: DEntryAccountHostStop & { kind: 'job-joined' },
     ) {
       return sql.begin('isolation level read committed', async (tx) => {
+        let existing: DEntryAccountHostRecord;
         if (orphaned) {
-          // Use the same advisory fence as PostgresPersonVmStore. This can
-          // clear only the original A3 freeze owner. After A3 authorizes
-          // dispatch, the canonical physical owner must audit this stop id
-          // before touching the VM. Its audit makes an unknown ACK ineligible.
-          const [lock] = await tx<{ held: boolean }[]>`select
-            pg_try_advisory_xact_lock(hashtextextended(${'person-vm:' + key.personId},0)) as held`;
-          if (!lock?.held) denied();
-          const [vm] =
+          const { row, vm } = await lockOrphanedIdleStop(
+            tx,
+            key,
+            stopId,
+            freezeOwner,
+          );
+          existing = row;
+          // The physical owner may already have cleared its row. The original
+          // A3 stop token and no-dispatch audit still fence this withdrawal.
+          if (vm.lease_owner !== null)
             await tx`update person_virtual_machines set lease_owner=null,lease_expires_at=null
             where person_id=${key.personId} and organization_id=${key.organizationId}
               and vm_id=${key.vmId} and instance_id=${key.instanceId}
               and lease_epoch=${key.leaseEpoch} and phase='running' and disk_retained
-              and lease_owner=${freezeOwner} returning vm_id`;
-          if (!vm || !(await canReclaimIdleDispatch(tx, key, stopId))) denied();
-        } else await lockCurrentVm(tx, key, freezeOwner);
-        const existing = await exact(tx, key, ['stopping']);
+              and lease_owner=${freezeOwner}`;
+        } else {
+          await lockCurrentVm(tx, key, freezeOwner);
+          existing = await exact(tx, key, ['stopping']);
+        }
         if (
           joined &&
           (!sameDEntryAccountHost(key, joined.host) ||
@@ -684,7 +745,7 @@ export function createDEntryAccountHostStore(
             stop_dispatched=false,last_activity_at=${await now(tx)}
           where person_id=${key.personId} and generation=${key.generation}
             and stop_id=${stopId} and stop_reason='idle'
-            and (not ${orphaned} or stop_freeze_owner=${freezeOwner})
+            and stop_freeze_owner=${freezeOwner}
           returning person_id`;
         if (!row) denied();
       });
