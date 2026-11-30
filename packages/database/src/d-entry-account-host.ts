@@ -422,7 +422,7 @@ export function createDEntryAccountHostStore(
       orphaned = false,
       joined?: DEntryAccountHostStop & { kind: 'job-joined' },
     ) {
-      return sql.begin(async (tx) => {
+      return sql.begin('isolation level read committed', async (tx) => {
         if (orphaned) {
           // Use the same advisory fence as PostgresPersonVmStore. This can
           // clear only the original A3 freeze owner. After A3 authorizes
