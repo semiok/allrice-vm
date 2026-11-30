@@ -1,0 +1,129 @@
+import { describe, expect, it } from 'vitest';
+import type { DEntryAccountDirectory } from '@allrice/contracts';
+import { projectAccountCatalog } from './production-account-carrier.js';
+
+const root = {
+  organizationId: 'org',
+  workspaceId: 'current-business-space',
+  personId: 'person',
+  vmId: 'vm',
+  employeeInstanceId: 'current-employee',
+  threadId: 'current-thread',
+  nativeWorkspaceId: 'owned-native-workspace',
+  nativeSessionId: 'owned-native-session',
+};
+const allowed = { roots: [root] } satisfies Pick<
+  DEntryAccountDirectory,
+  'roots'
+>;
+const foreignId = 'foreign-native-session';
+const nativeWorkspace = {
+  workspaceId: root.nativeWorkspaceId,
+  sessionIds: [root.nativeSessionId, foreignId],
+};
+
+describe('account browser directory', () => {
+  it('projects Host-wide Workspace and Session catalogs against current A1 origins', () => {
+    for (const type of ['baseline', 'replace']) {
+      expect(
+        projectAccountCatalog(
+          'workspace/follow',
+          {
+            type,
+            value: {
+              items: [
+                nativeWorkspace,
+                { workspaceId: 'foreign-workspace', sessionIds: [foreignId] },
+              ],
+              archivedSessionIds: [foreignId],
+              pinnedSessionIds: [foreignId, root.nativeSessionId],
+            },
+          },
+          allowed,
+        ),
+      ).toEqual({
+        type,
+        value: {
+          items: [{ ...nativeWorkspace, sessionIds: [root.nativeSessionId] }],
+          archivedSessionIds: [],
+          pinnedSessionIds: [root.nativeSessionId],
+        },
+      });
+    }
+    expect(
+      projectAccountCatalog(
+        'session/list',
+        {
+          items: [
+            { sessionId: root.nativeSessionId },
+            { sessionId: foreignId },
+          ],
+        },
+        allowed,
+      ),
+    ).toEqual({ items: [{ sessionId: root.nativeSessionId }] });
+    expect(
+      projectAccountCatalog(
+        'workspace/follow',
+        {
+          type: 'remove',
+          workspaceId: 'foreign-workspace',
+        },
+        allowed,
+      ),
+    ).toBeUndefined();
+  });
+
+  it('does not deliver title, activity or grants for a withdrawn root', () => {
+    const event = {
+      type: 'emit',
+      event: 'api-session/status',
+      args: [root.nativeSessionId, true],
+    };
+    expect(projectAccountCatalog('$events', event, allowed)).toEqual(event);
+    expect(
+      projectAccountCatalog('$events', event, { roots: [] }),
+    ).toBeUndefined();
+    expect(
+      projectAccountCatalog(
+        'session/control',
+        {
+          type: 'projection',
+          sessionId: foreignId,
+          key: 'title',
+          value: 'Other scope',
+          seq: 1,
+        },
+        allowed,
+      ),
+    ).toBeUndefined();
+    const grant = {
+      resource: { kind: 'session', id: root.nativeSessionId },
+      actions: ['session/follow'],
+    };
+    expect(
+      projectAccountCatalog(
+        'remoteAccess/follow',
+        {
+          type: 'baseline',
+          owner: false,
+          grants: [
+            { ...grant, resource: { kind: 'session', id: foreignId } },
+            grant,
+          ],
+        },
+        allowed,
+      ),
+    ).toEqual({ type: 'baseline', owner: false, grants: [grant] });
+    expect(() =>
+      projectAccountCatalog(
+        'remoteAccess/follow',
+        {
+          type: 'baseline',
+          owner: true,
+        },
+        allowed,
+      ),
+    ).toThrow();
+  });
+});

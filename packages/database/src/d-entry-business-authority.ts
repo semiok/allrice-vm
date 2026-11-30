@@ -3,6 +3,7 @@ import type { TransactionSql } from 'postgres';
 import {
   UuidSchema,
   supportsEmployeeFileMentionText,
+  type DEntryAccountHostKey,
   type DEntryEmployeeSessionAddress,
   type DEntryEmployeeSessionBinding,
   type DEntryIdentity,
@@ -23,6 +24,8 @@ import {
   readDEntryEmployeeSessionRoot,
 } from './d-entry-employee-session.ts';
 import { DataAccessError } from './data.ts';
+import { assertDEntryAccountHostWriter } from './d-entry-account-host.ts';
+import { joinCallerSave } from './business-runtime/caller-transaction.ts';
 import type { DEntryHistoryRootPin } from './d-entry-native-root.ts';
 import { readDEntryReleasePolicy } from './d-entry-release-policy.ts';
 import { getEmployeeInstance } from './employees/employee-instances.ts';
@@ -222,6 +225,37 @@ export function unsettledDEntryModelAttempts(
         and c.binding->'vm'->>'leaseEpoch'=${live ? String(live.leaseEpoch) : null}
       ), false)
   )`;
+}
+
+/** Call under the account writer before advancing an A4 terminal or accepting
+ * recovery. A native terminal event cannot settle the business Run or any
+ * gateway attempt of the root or its delegated descendants. */
+export async function hasUnsettledDEntryRootEffects(
+  tx: TransactionSql,
+  root: DEntryEmployeeSessionAddress & {
+    workspaceId: string;
+    threadId: string;
+  },
+) {
+  const [pending] = await tx`
+    select r.id from allrice_d_entry_business_run_origins o
+    join allrice_runs r on r.id=o.run_id
+    where r.organization_id=${root.organizationId} and r.owner_id=${root.personId}
+      and r.workspace_id=${root.workspaceId}
+      and o.origin->'employee'->'session'->>'vmId'=${root.vmId}
+      and o.origin->'employee'->'session'->>'threadId'=${root.threadId}
+      and o.origin->'employee'->>'rootNativeSessionId'=${root.nativeSessionId}
+      and (r.state in ('queued','running','waiting_approval','needs_attention') or exists (
+        select 1 from allrice_model_gateway_attempts a
+        join allrice_model_gateway_calls c on c.id=a.call_id
+        where c.organization_id=r.organization_id and c.person_id=r.owner_id
+          and c.binding->'execution'->>'runId'=r.id::text
+          and (a.closed_at is null or exists (
+            select 1 from allrice_model_gateway_slots slot where slot.attempt_id=a.id
+          ) or (coalesce(a.receipt->>'outcome','unknown')='unknown'
+            and a.recovery_evidence_ref is null))))
+    limit 1`;
+  return Boolean(pending);
 }
 
 /** Caller is the authenticated account Host. The bounded SQL callback must
@@ -610,9 +644,12 @@ export async function readDEntryBusinessFileMention(
  * cascaded, previously bound A1 Session. Lookup remains scoped to this Host. */
 export async function withDEntryScheduleRetirement<T>(
   address: DEntryEmployeeSessionAddress,
-  host: PersonVmBinding,
+  host: PersonVmBinding | DEntryAccountHostKey,
   signal: AbortSignal,
-  retire: (signal: AbortSignal) => Promise<T>,
+  retire: (
+    signal: AbortSignal,
+    beforeDelete: () => Promise<void>,
+  ) => Promise<T>,
   sql = getDatabase(),
 ): Promise<{ kind: 'retired'; value: T } | { kind: 'current' | 'unknown' }> {
   if (
@@ -622,10 +659,17 @@ export async function withDEntryScheduleRetirement<T>(
   )
     return deny();
   signal.throwIfAborted();
-  return sql.begin(async (tx) => {
-    const active = AbortSignal.any([signal, AbortSignal.timeout(5_000)]);
+  const ended = new AbortController();
+  async function run(tx: TransactionSql) {
+    const active = AbortSignal.any([
+      signal,
+      ended.signal,
+      AbortSignal.timeout(5_000),
+    ]);
     await tx`set local lock_timeout = '500ms'`;
     await tx`set local statement_timeout = '1500ms'`;
+    if ('generation' in host)
+      await assertDEntryAccountHostWriter(tx, host, true);
     const stored = await readDEntryEmployeeSessionOrigin(address, tx);
     const [tombstone] = stored
       ? []
@@ -712,10 +756,22 @@ export async function withDEntryScheduleRetirement<T>(
         return { kind: 'current' } as const;
     }
     active.throwIfAborted();
-    const result = await retire(active);
+    const result = await retire(active, async () => {
+      active.throwIfAborted();
+      await tx`select 1`;
+      active.throwIfAborted();
+    });
     active.throwIfAborted();
     return { kind: 'retired', value: result } as const;
-  });
+  }
+  let joined: ReturnType<typeof run> | undefined;
+  const pending = sql
+    .begin((tx) => (joined = run(tx)))
+    .catch((error: unknown) => {
+      ended.abort(error);
+      throw error;
+    });
+  return joinCallerSave(pending, () => joined);
 }
 
 export async function assertDEntryBusinessRunOrigin(

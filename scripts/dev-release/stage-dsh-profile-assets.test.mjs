@@ -32,6 +32,8 @@ const script = (body, rev) =>
 const paths = {
   'managed/employee-web-entry.js': 'export const runtime = 1;',
   'managed/employee-web-entry.css': '.entry {color: black}',
+  'managed/employee-account-entry.js': 'export const accountRuntime = 1;',
+  'managed/employee-account-entry.css': '.account {color: black}',
   'managed/chunk-startup.js': 'export const dependency = 1;',
   'managed/lazy-language.js': 'export const language = 1;',
   'managed/entry.js.map': '{"privateSource":true}',
@@ -142,6 +144,8 @@ test('stages sealed JS and CSS under immutable paths and changes the URL on new 
     ).toBe('test font payload');
     expect(await readdir(join(directory, 'managed'))).toEqual([
       'chunk-startup.js',
+      'employee-account-entry.css',
+      'employee-account-entry.js',
       'employee-web-entry.css',
       'employee-web-entry.js',
       'lazy-language.js',
@@ -202,6 +206,24 @@ test('stages sealed JS and CSS under immutable paths and changes the URL on new 
     expect(await readFile(join(directory, bundle), 'utf8')).toBe(bytes);
   });
 });
+
+test.each(['js', 'css'])(
+  'refuses a manifest without the account entry %s',
+  async (extension) => {
+    await fixture(async (root, build) => {
+      await build('trusted');
+      const pathname = join(root, artifact, 'artifact.json');
+      const manifest = JSON.parse(await readFile(pathname, 'utf8'));
+      const missing = 'managed/employee-account-entry.' + extension;
+      manifest.files = manifest.files.filter(({ path }) => path !== missing);
+      await writeFile(pathname, JSON.stringify(manifest));
+      await expect(stageDshProfileAssets(root, head)).rejects.toThrow(
+        'Employee Web public entry is missing',
+      );
+      expect(await readdir(join(root, next, 'static/dsh-profile'))).toEqual([]);
+    });
+  },
+);
 
 test('does not publish an existing stamped directory with extra files', async () => {
   await fixture(async (root, build) => {

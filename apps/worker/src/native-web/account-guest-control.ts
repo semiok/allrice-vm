@@ -1,0 +1,485 @@
+import { timingSafeEqual } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
+import type {
+  DEntryAccountHostKey,
+  DEntryEmployeePresetSnapshot,
+  DEntryEmployeeSessionBinding,
+} from '@allrice/contracts';
+import type * as LinuxAccount from '@allrice/person-vm/linux-account-guest';
+import type { Context } from '@deepseek-ai/cordis';
+import type { PresetDefinition } from '@deepseek-ai/dsh-agent-preset-registry';
+import type { SessionId } from '@deepseek-ai/dsh-session/types';
+import {
+  accountEmployeePresetTools,
+  installAccountEmployeeTools,
+  loadAccountEmployeeToolModules,
+} from './account-employee-tool-guard.js';
+import type { AccountWorkspaceIdentity } from './account-employee-workspaces.js';
+import { createStageAAccountGuest } from './account-guest-runtime.js';
+import { assertNativeEmployeeAgent } from './employee-session-native.js';
+import {
+  activatePendingAccountRecovery,
+  readPendingAccountRecovery,
+  type PendingAccountRecovery,
+} from './account-pending-recovery.js';
+
+export const name = 'allrice-account-guest-control';
+export const inject = [
+  'agentPresets',
+  'agents',
+  'connection',
+  'sandboxPolicy',
+  'sessionController',
+  'sessionProjections',
+  'sessions',
+  'shellEnv',
+  'systemPrompt',
+  'tools',
+  'userQuestions',
+  'workingDirectory',
+  'workspaceController',
+  'workspaceRegistry',
+];
+
+type Configuration = {
+  host: DEntryAccountHostKey;
+  employees: readonly AccountWorkspaceIdentity[];
+  presets: readonly DEntryEmployeePresetSnapshot[];
+  seal: { runtimeDigest: string; bwrapSha256: string };
+  plugins: PresetDefinition['plugins'];
+  cliPath: string;
+  reverseOrigin: string;
+  egressCapability: string;
+  secret: string;
+};
+
+type Facts = Readonly<{
+  messageId: string;
+  cursor: number;
+  observedCursor: number;
+  terminal: 'succeeded' | 'failed' | null;
+}>;
+
+export function nativeInboxFacts(
+  inspection: Pick<
+    Awaited<ReturnType<Context['sessionController']['inspect']>>,
+    'events' | 'inheritedEventCount'
+  >,
+  wanted: Readonly<{
+    messageId: string;
+    source: 'prompt' | 'schedule' | 'recovery';
+    requestId?: string;
+  }>,
+): Facts | null {
+  // Seeded history belongs to another Session, even when it reuses the
+  // original message id. The accepted cursor is the first actual splice.
+  const events = inspection.events.slice(inspection.inheritedEventCount);
+  type Event = (typeof events)[number];
+  type Input = Extract<Event, { type: 'user/message' }>['data'];
+  function matchesInput({ id, source }: Input) {
+    if (id !== wanted.messageId) return false;
+    // The runtime schedule plugin extends the native discriminator when loaded.
+    const kind: string = String(source?.kind);
+    if (wanted.source === 'schedule') return kind === 'schedule';
+    if (wanted.source === 'recovery' && kind === 'schedule') return true;
+    return (
+      source?.kind === 'user' &&
+      'rpcId' in source &&
+      typeof source.rpcId === 'string' &&
+      (wanted.requestId === undefined || source.rpcId === wanted.requestId)
+    );
+  }
+  const insertion = events.find(
+    (event) =>
+      event.type === 'agent/inbox/spliced' &&
+      event.data.inserted.some(matchesInput),
+  );
+  const input = events.find(
+    (event) => event.type === 'user/message' && matchesInput(event.data),
+  );
+  const accepted = insertion ?? input;
+  if (!accepted) return null;
+  let terminal: Facts['terminal'] = null;
+  if (input) {
+    const start = events.findLast(
+      (event) =>
+        event.seq < input.seq &&
+        (event.type === 'turn/start' || event.type === 'turn/end'),
+    );
+    const ended = events.find(
+      (event) =>
+        event.seq > input.seq &&
+        (event.type === 'turn/start' || event.type === 'turn/end'),
+    );
+    if (
+      start?.type === 'turn/start' &&
+      ended?.type === 'turn/end' &&
+      ended.data.turn === start.data.turn
+    )
+      terminal =
+        ended.data.reason.kind === 'completed' ? 'succeeded' : 'failed';
+  }
+  return {
+    messageId: wanted.messageId,
+    cursor: accepted.seq,
+    observedCursor: events.at(-1)!.seq,
+    terminal,
+  };
+}
+
+function matches(expected: string, supplied: string | null) {
+  return (
+    supplied !== null &&
+    /^[0-9a-f]{64}$/.test(supplied) &&
+    timingSafeEqual(Buffer.from(supplied), Buffer.from(expected))
+  );
+}
+
+/** Only the original positive A2 join reaches this reporter. Keep delivering
+ * that exact receipt while the Guest is alive, including after a lost response
+ * to a committed acknowledgement. A failed send does not authorize any write. */
+export async function submitAccountWriteReceipt(
+  send: (signal: AbortSignal) => Promise<void>,
+  lifetime: AbortSignal,
+): Promise<void> {
+  async function resend() {
+    for (let wait = 125; ; wait = Math.min(wait * 2, 5_000)) {
+      try {
+        await delay(wait, undefined, { signal: lifetime, ref: false });
+      } catch (error) {
+        if (lifetime.aborted) return;
+        throw error;
+      }
+      try {
+        await send(AbortSignal.any([lifetime, AbortSignal.timeout(3_000)]));
+        return;
+      } catch {
+        if (lifetime.aborted) return;
+        // The same receipt is still pending. Back off before trying again.
+      }
+    }
+  }
+
+  try {
+    // One final delivery can still use the original egress during retirement.
+    await send(AbortSignal.timeout(3_000));
+  } catch (error) {
+    if (!lifetime.aborted)
+      void resend().catch(() =>
+        console.warn('[d-entry-a2] namespace receipt delivery unconfirmed'),
+      );
+    throw error;
+  }
+}
+
+export async function apply(ctx: Context, config: Configuration) {
+  const linuxHome = '/run/allrice-stage-a/linux-account-guest.js';
+  const linux: typeof LinuxAccount = await import(linuxHome);
+  const closing = new AbortController();
+  const { host, secret, reverseOrigin, egressCapability } = config;
+  if (!/^[0-9a-f]{64}$/.test(secret))
+    throw Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE');
+
+  function reverse(
+    command:
+      'read-session' | 'register-child' | 'begin-a2-write' | 'finish-a2-write',
+    args: object,
+    signal: AbortSignal,
+  ) {
+    // A2 joins still need to settle the original receipt during retirement.
+    const active =
+      command === 'finish-a2-write'
+        ? signal
+        : AbortSignal.any([signal, closing.signal]);
+    active.throwIfAborted();
+    return fetch(new URL('/v1/account-control', reverseOrigin), {
+      method: 'POST',
+      redirect: 'error',
+      signal: active,
+      headers: {
+        'content-type': 'application/json',
+        authorization: 'Bearer ' + egressCapability,
+        'x-allrice-account-control': secret,
+      },
+      body: JSON.stringify({ generation: host.generation, command, args }),
+    });
+  }
+
+  async function readSession(id: string, signal: AbortSignal) {
+    const response = await reverse('read-session', { id }, signal);
+    if (response.status === 404) return null;
+    if (!response.ok) throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+    const binding = (await response.json()) as DEntryEmployeeSessionBinding;
+    signal.throwIfAborted();
+    return { binding, revoked: closing.signal };
+  }
+
+  async function observeWrite(
+    command: 'begin-a2-write' | 'finish-a2-write',
+    id: string,
+    operationId: string,
+    signal: AbortSignal,
+  ) {
+    const response = await reverse(command, { id, operationId }, signal);
+    if (response.status !== 204) {
+      await response.body?.cancel();
+      throw Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE');
+    }
+  }
+
+  const guest = await createStageAAccountGuest(ctx, {
+    binding: host,
+    seal: config.seal,
+    lifetime: closing.signal,
+    linux,
+    plugins: accountEmployeePresetTools(config.plugins),
+    employees: config.employees,
+    authority: {
+      readSession,
+      // Employee directories are real A2 roots. This bridge grants no virtual
+      // files unless the Worker supplies exact immutable per-operation files.
+      async readCapabilityViews() {
+        return [];
+      },
+    },
+    async registerChild(parent, id, signal) {
+      const response = await reverse('register-child', { parent, id }, signal);
+      if (!response.ok) throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+      const binding = (await response.json()) as DEntryEmployeeSessionBinding;
+      signal.throwIfAborted();
+      return binding;
+    },
+  });
+  await installAccountEmployeeTools(ctx, {
+    modules: await loadAccountEmployeeToolModules(config.cliPath),
+    plugins: config.plugins,
+    linux: guest.linux,
+    writes: {
+      register(id, operationId, signal) {
+        return observeWrite('begin-a2-write', id, operationId, signal);
+      },
+      finish(id, operationId) {
+        return submitAccountWriteReceipt(
+          (signal) => observeWrite('finish-a2-write', id, operationId, signal),
+          closing.signal,
+        );
+      },
+    },
+    lifetime: closing.signal,
+    async readCurrent(agent, active) {
+      const current = await readSession(agent.id, active);
+      if (!current) throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+      assertNativeEmployeeAgent(ctx, agent, current.binding);
+      return current;
+    },
+  });
+  for (const preset of config.presets)
+    await guest.sessions.ensurePreset(preset);
+
+  type Resume = PendingAccountRecovery & {
+    binding: DEntryEmployeeSessionBinding;
+  };
+  async function pendingResume(wanted: Resume, signal: AbortSignal) {
+    const { binding, nativeSessionId } = wanted;
+    if (
+      binding.nativeSessionId !== nativeSessionId ||
+      binding.parentNativeSessionId !== null ||
+      binding.organizationId !== host.organizationId ||
+      binding.personId !== host.personId ||
+      binding.vmId !== host.vmId
+    )
+      return null;
+    const fact = await guest.sessions.inspect(
+      nativeSessionId,
+      binding.nativeWorkspaceId,
+      signal,
+    );
+    if (
+      fact.subagent ||
+      fact.parentNativeSessionId !== null ||
+      fact.nativeSessionId !== nativeSessionId ||
+      fact.nativeWorkspaceId !== binding.nativeWorkspaceId ||
+      fact.cwd !== binding.cwd ||
+      fact.agentPreset !== binding.preset.agentPreset ||
+      (fact.liveAgentPreset !== undefined &&
+        fact.liveAgentPreset !== binding.preset.agentPreset)
+    )
+      return null;
+    const id = nativeSessionId as SessionId;
+    const live = ctx.sessions.get(id);
+    const inspection = await ctx.sessionController.inspect(id, signal);
+    const proof = readPendingAccountRecovery(inspection, wanted);
+    if (!proof) return null;
+    if (
+      live &&
+      (!(await ctx.sessions.flush(live)) || live !== ctx.sessions.get(id))
+    )
+      return null;
+    signal.throwIfAborted();
+    return proof;
+  }
+
+  const commands = {
+    prove: async () => ({ host }),
+    'workspace-enroll': (args: AccountWorkspaceIdentity, signal: AbortSignal) =>
+      guest.enrollEmployee(args, signal),
+    workspace: (args: { id: string }, signal: AbortSignal) =>
+      guest.employeeWorkspace(args.id, signal),
+    'ensure-preset': async (
+      args: { preset: DEntryEmployeePresetSnapshot },
+      signal: AbortSignal,
+    ) => {
+      signal.throwIfAborted();
+      await guest.sessions.ensurePreset(args.preset);
+      signal.throwIfAborted();
+      return null;
+    },
+    'create-session': async (
+      args: Parameters<typeof guest.sessions.create>[0],
+      signal: AbortSignal,
+    ) => {
+      signal.throwIfAborted();
+      const created = await guest.sessions.create(args);
+      signal.throwIfAborted();
+      return created;
+    },
+    'inspect-session': (
+      args: { id: string; workspaceId: string },
+      signal: AbortSignal,
+    ) => guest.sessions.inspect(args.id, args.workspaceId, signal),
+    'select-blank-preset': async (
+      args: { id: string; preset: string },
+      signal: AbortSignal,
+    ) => {
+      signal.throwIfAborted();
+      await guest.sessions.selectBlankPreset(args.id, args.preset);
+      signal.throwIfAborted();
+      return null;
+    },
+    rename: async (
+      args: { id: string; title: string },
+      signal: AbortSignal,
+    ) => {
+      await guest.history.rename(args.id, args.title, signal);
+      return null;
+    },
+    'read-title': async (args: { id: string }, signal: AbortSignal) =>
+      (await guest.history.readTitle(args.id, signal)) ?? null,
+    archive: async (
+      args: { id: string; archived: boolean; stopActivity: boolean },
+      signal: AbortSignal,
+    ) => {
+      await guest.history.archive(
+        args.id,
+        args.archived,
+        args.stopActivity,
+        signal,
+      );
+      return null;
+    },
+    'read-archived': (args: { id: string }, signal: AbortSignal) =>
+      guest.history.readArchived(args.id, signal),
+    'read-resume': async (args: Resume, signal: AbortSignal) => {
+      const proof = await pendingResume(args, signal);
+      return proof ? { checkpointId: proof.checkpointId } : null;
+    },
+    resume: async (
+      args: Resume & { checkpointId: string },
+      signal: AbortSignal,
+    ) => {
+      const retained = await pendingResume(args, signal);
+      if (retained?.checkpointId !== args.checkpointId)
+        throw Error('D_ENTRY_ACCOUNT_NATIVE_RESUME_UNCONFIRMED');
+      // Resolving the original cold Agent restores its actual inbox. rc.2
+      // exposes no wake-only method and refuses steer while it is idle.
+      const result = await ctx.sessionController.resolveAgent(
+        args.nativeSessionId as SessionId,
+      );
+      if ('error' in result) throw result.error;
+      const { agent } = result;
+      const proof = await pendingResume(args, signal);
+      assertNativeEmployeeAgent(ctx, agent, args.binding);
+      if (!proof || proof.checkpointId !== args.checkpointId)
+        throw Error('D_ENTRY_ACCOUNT_NATIVE_RESUME_UNCONFIRMED');
+      const messageId = await activatePendingAccountRecovery(
+        agent,
+        proof.message,
+        () => ctx.sessions.flush(agent.session),
+        signal,
+      );
+      return { messageId, cursor: args.cursor };
+    },
+    'read-inbox': async (
+      args: Parameters<typeof nativeInboxFacts>[1] & { id: string },
+      signal: AbortSignal,
+    ) => {
+      const id = args.id as SessionId;
+      const live = ctx.sessions.get(id);
+      const snapshot = await ctx.sessionController.inspect(id, signal);
+      const facts = nativeInboxFacts(snapshot, args);
+      if (!facts) return null;
+      if (
+        live &&
+        (!(await ctx.sessions.flush(live)) || live !== ctx.sessions.get(id))
+      )
+        throw Error('D_ENTRY_ACCOUNT_NATIVE_INBOX_UNCONFIRMED');
+      signal.throwIfAborted();
+      return facts;
+    },
+  };
+  type Command = keyof typeof commands;
+
+  ctx.connection.fetch.register({
+    // rc.2 exact custom fetch routes run only for its authenticated Node peer.
+    path: '/api/allrice-account/control',
+    methods: ['POST'],
+    requestBody: 'buffered',
+    async fetch(request) {
+      if (
+        !matches(secret, request.headers.get('x-allrice-account-control')) ||
+        closing.signal.aborted
+      )
+        return new Response(null, { status: 404 });
+      const body: { generation?: unknown; command?: unknown; args?: unknown } =
+        await request.json();
+      if (
+        body.generation !== host.generation ||
+        typeof body.command !== 'string' ||
+        !Object.hasOwn(commands, body.command) ||
+        !body.args ||
+        typeof body.args !== 'object'
+      )
+        return new Response(null, { status: 404 });
+      const dispatch = commands[body.command as Command] as (
+        args: Record<string, unknown>,
+        signal: AbortSignal,
+      ) => Promise<unknown>;
+      const signal = AbortSignal.any([request.signal, closing.signal]);
+      try {
+        const value = await dispatch(
+          body.args as Record<string, unknown>,
+          signal,
+        );
+        signal.throwIfAborted();
+        return Response.json({ value });
+      } catch (error) {
+        if (error instanceof Error && error.name === 'ApiSessionNotFound')
+          return Response.json({ code: 'session/not-found' }, { status: 404 });
+        if (
+          error &&
+          typeof error === 'object' &&
+          'code' in error &&
+          error.code === 'workspace/session-active' &&
+          'details' in error
+        )
+          return Response.json(
+            { code: error.code, details: error.details },
+            { status: 409 },
+          );
+        return new Response(null, { status: 503 });
+      }
+    },
+  });
+  ctx.provide('allriceAccountGuestReady', true);
+  ctx.effect(() => () => closing.abort());
+}

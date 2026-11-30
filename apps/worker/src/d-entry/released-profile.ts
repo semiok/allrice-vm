@@ -378,18 +378,6 @@ const guestFiles = [
     'node_modules/@allrice/dsh-web-composition/host/plugin-manager.mjs',
   ],
   [
-    'guest/dist/native-layout/package.json',
-    'node_modules/@allrice/dsh-web-composition/dist/native-layout/package.json',
-  ],
-  [
-    'guest/dist/native-layout/lib/index.js',
-    'node_modules/@allrice/dsh-web-composition/dist/native-layout/lib/index.js',
-  ],
-  [
-    'guest/dist/native-layout/lib/client.js',
-    'node_modules/@allrice/dsh-web-composition/dist/native-layout/lib/client.js',
-  ],
-  [
     'allrice/client.js',
     'node_modules/@allrice/dsh-web-composition/dist/client.js',
   ],
@@ -500,6 +488,8 @@ export async function holdReleasedProfile(
   for (const pathname of [
     manifest.managedEntry,
     'managed/employee-web-entry.css',
+    'managed/employee-account-entry.js',
+    'managed/employee-account-entry.css',
     ...[...nativeAliases].map((alias) => 'native/' + alias),
   ])
     if (!files.has(pathname)) throw new DEntryNativeUnavailable();

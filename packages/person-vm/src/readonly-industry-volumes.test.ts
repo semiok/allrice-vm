@@ -26,6 +26,7 @@ import {
   ACCOUNT_WORK_DISK_NAME,
   checkedPersonVmLaunchProfile,
   createReadonlyVolumeResolver,
+  guestHasA2PrivateMount,
   issuePersonVmWorkDisk,
   readonlyArtifactMounts,
   readonlyArtifactReference,
@@ -435,6 +436,10 @@ async function checkMountProofs(withWork: boolean) {
     expect(() =>
       assertReadonlyGuestMounts(report([first, second, privateBind]), mounts),
     ).not.toThrow();
+    expect(guestHasA2PrivateMount(report([first, second]))).toBe(false);
+    expect(guestHasA2PrivateMount(report([first, second, privateBind]))).toBe(
+      true,
+    );
     for (const bad of [
       report([first, second, work.replace('/work', '/mnt/alias')]),
       report([first, second, work.replace('/work', '/work/nested')]),
@@ -538,7 +543,7 @@ function diskOwner(
       active.throwIfAborted();
       if (!isDeepStrictEqual(claimed, binding))
         throw new PersonVmError('LEASE_LOST');
-      return operation();
+      return operation(active, async () => active.throwIfAborted());
     },
   };
 }
@@ -643,6 +648,42 @@ it.each([
   checkFailedStartupCleanup,
 );
 
+it('requires the sealed writable work disk before attesting an account Guest', async () => {
+  const f = await library();
+  const binding = accountVm();
+  const socket = await mkdtemp('/tmp/v');
+  dirs.push(socket);
+  const native = new MicrosandboxPersonVm({
+    binary: '/fixture/msb',
+    libkrunfw: '/fixture/libkrunfw',
+    agentd: '/fixture/agentd',
+    image: profile.imageRef,
+    memoryMiB: profile.memoryMiB,
+    socketRoot: socket,
+    rootDiskGiB: 8,
+    launch: {
+      artifactRoot: f.dir,
+      probeSha256: f.probeSha256,
+      organizationId: binding.organizationId,
+      profile: f.selected,
+      imageProof: { manifestJson, configJson },
+    },
+  });
+  await expect(
+    native.attestAccountGuest(
+      {
+        binding,
+        signal,
+        async assertCurrent() {
+          throw Error('account attestation must stop before querying the VM');
+        },
+      },
+      f.selected,
+      { attachedMount: f.dir, stage: 'host-start' },
+    ),
+  ).rejects.toMatchObject(failure);
+});
+
 async function checkFailedStartupCleanup(
   scenario: 'legacy' | 'with work disk' | 'work disk replaced during pull',
 ) {
@@ -700,7 +741,9 @@ async function checkFailedStartupCleanup(
             expect(diskHeld).toBe(false);
             diskHeld = true;
             try {
-              return await operation();
+              return await operation(active, async () =>
+                active.throwIfAborted(),
+              );
             } finally {
               diskHeld = false;
             }

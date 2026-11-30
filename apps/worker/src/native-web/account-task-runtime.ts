@@ -1,0 +1,221 @@
+import { setTimeout as delay } from 'node:timers/promises';
+import type {
+  DEntryAccountHostKey,
+  DEntryEmployeeSessionBinding,
+  DEntryTaskEnqueue,
+  RequestContext,
+} from '@allrice/contracts';
+import {
+  assertDEntryAccountHostWriter,
+  assertDEntryCutoverOpen,
+  createDEntryTaskQueue,
+  DataAccessError,
+  DEntryAccountHostFenceError,
+  type createDEntryAccountHostStore,
+} from '@allrice/database';
+import { DEntryTaskEnqueueSchema } from '@allrice/contracts';
+import { clientRequestSchema } from '@deepseek-ai/dsh-client-connection';
+import { z } from 'zod';
+import { parseDEntryNativeInvocation } from '../d-entry/native-invocation.js';
+import {
+  createProductionDEntryBusiness,
+  type AccountBusinessProof,
+} from '../person-vm/production-dentry-business.js';
+import { createEmployeeTaskDispatcher } from './employee-task-queue.js';
+
+const denied = () => new DataAccessError('authorization_denied');
+const prompt = z.object({
+  requestId: z.string().min(1),
+  sessionId: z.string().min(1),
+});
+
+type NativeTaskPorts = Omit<
+  Parameters<typeof createEmployeeTaskDispatcher>[0],
+  'host' | 'queue' | 'lifetime' | 'scheduleAuthority'
+>;
+
+/** One dispatcher per authenticated A3 generation. The Guest supplies native
+ * evidence and inbox operations. A5 uses the same writer for Run attribution. */
+export function createAccountTaskRuntime(input: {
+  host: DEntryAccountHostKey;
+  lifetime: AbortSignal;
+  store: ReturnType<typeof createDEntryAccountHostStore>;
+  ports: NativeTaskPorts;
+  businessProof: AccountBusinessProof;
+  authorizePrompt(
+    context: RequestContext,
+    sessionId: string,
+    signal: AbortSignal,
+  ): Promise<DEntryEmployeeSessionBinding>;
+}) {
+  const closing = new AbortController();
+  const lifetime = AbortSignal.any([input.lifetime, closing.signal]);
+  const queue = createDEntryTaskQueue(undefined, input.store, {
+    requireCutover: true,
+  });
+  const business = createProductionDEntryBusiness({
+    host: input.host,
+    lifetime,
+    session: input.ports.sessionNative,
+    proof: input.businessProof,
+    async assertHostCurrent(signal, tx) {
+      signal.throwIfAborted();
+      try {
+        if (tx) await assertDEntryAccountHostWriter(tx, input.host, true);
+        else await input.store.withWriter(input.host, async () => {});
+      } catch (error) {
+        if (error instanceof DEntryAccountHostFenceError) throw denied();
+        throw error;
+      }
+      signal.throwIfAborted();
+    },
+    withHostWriter: (operation) =>
+      input.store.withWriter(input.host, ({ tx }) => operation(tx)),
+  });
+  const dispatcher = createEmployeeTaskDispatcher({
+    ...input.ports,
+    scheduleAuthority: business.scheduleAuthority,
+    host: input.host,
+    lifetime,
+    queue,
+  });
+  const done = (async () => {
+    try {
+      while (!lifetime.aborted) {
+        try {
+          if (
+            !(await dispatcher.recoverOne(lifetime)) &&
+            !(await dispatcher.dispatchOne(lifetime))
+          ) {
+            await dispatcher.observeRunning(lifetime);
+            await delay(200, undefined, { signal: lifetime, ref: false });
+          }
+        } catch (error) {
+          // An idle inspection owns the physical lease before dispatch. It
+          // can withdraw without retiring this native generation.
+          if (error instanceof DEntryAccountHostFenceError) {
+            await delay(200, undefined, { signal: lifetime, ref: false });
+            continue;
+          }
+          // The dispatcher has joined and settled this known denial.
+          if (!(
+            error instanceof DataAccessError &&
+            error.code === 'authorization_denied'
+          ))
+            throw error;
+          await assertDEntryCutoverOpen('account');
+        }
+      }
+    } catch (error) {
+      if (!lifetime.aborted) throw error;
+    }
+  })();
+  void done.catch((error: unknown) => closing.abort(error));
+
+  function address(sessionId: string) {
+    const { organizationId, personId, vmId } = input.host;
+    return { organizationId, personId, vmId, nativeSessionId: sessionId };
+  }
+
+  return {
+    done,
+    revoked: lifetime,
+    business,
+    finish: dispatcher.finish,
+    async close() {
+      closing.abort();
+      await done;
+    },
+    enqueueSchedule(
+      sessionId: string,
+      command: DEntryTaskEnqueue,
+      signal: AbortSignal,
+    ) {
+      const active = AbortSignal.any([signal, lifetime]);
+      return queue.enqueueSchedule(
+        address(sessionId),
+        command,
+        (tx, binding, occurrenceId) =>
+          business.scheduleAuthority.authorizeQueuedSchedule(
+            tx,
+            binding,
+            occurrenceId,
+            active,
+          ),
+        active,
+      );
+    },
+    async prompt(
+      context: RequestContext,
+      envelope: string,
+      signal: AbortSignal,
+    ) {
+      const active = AbortSignal.any([signal, lifetime]);
+      const message = clientRequestSchema.parse(JSON.parse(envelope));
+      if (message.method !== 'session/prompt') throw denied();
+      const invocation = parseDEntryNativeInvocation(
+        message.method,
+        message.payload,
+        'http',
+        active,
+      );
+      const request = z
+        .object({ request: prompt })
+        .parse(invocation.payload.args).request;
+      const target = address(request.sessionId);
+      const binding = await input.authorizePrompt(
+        context,
+        request.sessionId,
+        active,
+      );
+      if (
+        binding.organizationId !== target.organizationId ||
+        binding.personId !== target.personId ||
+        binding.vmId !== target.vmId ||
+        binding.nativeSessionId !== target.nativeSessionId ||
+        binding.parentNativeSessionId !== null
+      )
+        throw denied();
+      const submitted = DEntryTaskEnqueueSchema.parse({
+        requestId: request.requestId,
+        input: invocation.payload.args,
+      });
+      const task = await queue.enqueuePrompt(
+        context,
+        target,
+        submitted,
+        active,
+      );
+      // A detached HTTP wait does not cancel the durable ticket. Keep the
+      // native ack accurate when quota admission is still pending.
+      for (;;) {
+        active.throwIfAborted();
+        const receipt = await queue.readPromptAcceptance(
+          context,
+          target,
+          task.id,
+        );
+        if (receipt.nativeAccepted)
+          return Response.json({
+            type: 'server-response',
+            rpcId: message.rpcId,
+            result: { ok: true, value: { accepted: true } },
+          });
+        if (['uncertain', 'failed', 'cancelled'].includes(receipt.state))
+          return Response.json({
+            type: 'server-response',
+            rpcId: message.rpcId,
+            result: {
+              ok: false,
+              error: {
+                code: 'gateway/unavailable',
+                message: 'ENTRY_ACTION_UNAVAILABLE',
+                details: {},
+              },
+            },
+          });
+        await delay(200, undefined, { signal: active, ref: false });
+      }
+    },
+  };
+}

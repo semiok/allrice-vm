@@ -1038,6 +1038,8 @@ it('attests each exact resource in independent rc.2 graph orders and rejects a m
     for (const name of [
       'managed/employee-web-entry.js',
       'managed/employee-web-entry.css',
+      'managed/employee-account-entry.js',
+      'managed/employee-account-entry.css',
       'native/assets/index-CN7NIWNw.js',
       'native/assets/vendor-DcuzkuQH.js',
       'native/assets/vendor-DV2921Zo.css',
@@ -1130,7 +1132,7 @@ it('attests each exact resource in independent rc.2 graph orders and rejects a m
       manifestSha256,
     );
     expect(source.readImmutableBundle).toHaveBeenCalledTimes(nativeReads);
-    const staticPath = 'managed/employee-web-entry.js';
+    const staticPath = 'managed/employee-account-entry.js';
     const bytes = (await sameOwner.readStatic(staticPath, lifetime)).data;
     bytes.fill(0);
     expect((await serving.readStatic(staticPath, lifetime)).data).toEqual(

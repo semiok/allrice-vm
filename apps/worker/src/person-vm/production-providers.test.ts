@@ -1,10 +1,18 @@
 /** Actual provider construction/config serialization; synthetic command runner only. */
-import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rm, stat } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import {
+  mkdir,
+  readFile,
+  realpath,
+  rm,
+  stat,
+  writeFile,
+} from 'node:fs/promises';
 import type * as Process from '../../../../packages/person-vm/src/process.ts';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { ApfsPersonVmDisk, MicrosandboxPersonVm } from '@allrice/person-vm';
+import type { getDatabase } from '@allrice/database';
 import { productionInputsFixture } from './production-inputs.fixture.js';
 import type * as ProductionConfig from './production-config.js';
 const source = vi.hoisted(() => ({ read: vi.fn(), run: vi.fn() }));
@@ -201,6 +209,59 @@ it('refuses missing explicit egress at the new constructor without fabricating a
   await expect(
     createProductionPersonVmProviders(signal()),
   ).rejects.toMatchObject({ code: 'UNAVAILABLE' });
+  expect(source.run).not.toHaveBeenCalled();
+  await expect(stat(f.loaded.configuration.disk.root)).rejects.toMatchObject({
+    code: 'ENOENT',
+  });
+});
+
+it('requires and verifies the sealed account artifacts before publishing the native provider', async () => {
+  const database = vi.fn() as unknown as ReturnType<typeof getDatabase>;
+  const account = { lane: 'account' as const, database };
+  await expect(
+    createProductionPersonVmProviders(signal(), undefined, account),
+  ).rejects.toThrow('PERSON_VM_HOST_CONFIGURATION_UNAVAILABLE');
+  const root = await realpath(f.root);
+  const artifactRoot = join(root, 'account-volume-artifacts');
+  const hash = (data: Uint8Array | string) =>
+    createHash('sha256').update(data).digest('hex');
+  const configJson = JSON.stringify({ os: 'linux', architecture: 'arm64' });
+  const manifestJson = JSON.stringify({
+    schemaVersion: 2,
+    config: { digest: 'sha256:' + hash(configJson) },
+  });
+  const probe = Buffer.from('synthetic probe image');
+  const probeSha256 = hash(probe);
+  const probePath = join(artifactRoot, '.mount-probe', probeSha256);
+  await mkdir(probePath, { recursive: true, mode: 0o700 });
+  const control = join(probePath, 'volume.ext4');
+  await writeFile(control, probe, { mode: 0o444 });
+  const contents = Buffer.alloc(1024 ** 2);
+  contents.writeUInt16LE(0xef53, 1024 + 56);
+  const template = join(artifactRoot, 'empty-work.ext4');
+  await writeFile(template, contents, { mode: 0o444 });
+  f.loaded.configuration.native.image =
+    'example.test/platform-image@sha256:' + hash(manifestJson);
+  f.loaded.configuration.native.accountLaunch = {
+    artifactRoot,
+    probeSha256,
+    workTemplate: { path: template, sha256: hash(contents) },
+    imageProof: { manifestJson, configJson },
+  };
+  const value = await createProductionPersonVmProviders(
+    signal(),
+    undefined,
+    account,
+  );
+  expect(value.native.requireAccountLaunchProfile()).toEqual(
+    value.resolveLaunchProfile(randomUUID()),
+  );
+  await rm(control);
+  await writeFile(control, 'changed bytes', { mode: 0o444 });
+  await expect(
+    createProductionPersonVmProviders(signal(), undefined, account),
+  ).rejects.toMatchObject({ code: 'PROVIDER_FAILED' });
+  expect(database).not.toHaveBeenCalled();
   expect(source.run).not.toHaveBeenCalled();
   await expect(stat(f.loaded.configuration.disk.root)).rejects.toMatchObject({
     code: 'ENOENT',

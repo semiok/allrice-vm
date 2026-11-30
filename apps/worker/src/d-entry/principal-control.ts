@@ -377,7 +377,7 @@ export function createDEntryPrincipalControl(
     DEntryPrincipalActivity & {
       local(): Promise<void>;
       fence(reason?: unknown): void;
-      holdsTerminal(): boolean;
+      holdsTerminal(sessions?: ReadonlySet<string>): boolean;
       terminalChecks(): {
         identity: TerminalIdentity;
         confirmAbsent(): void;
@@ -467,9 +467,17 @@ export function createDEntryPrincipalControl(
         };
       }
       const activity = {
-        holdsTerminal() {
+        holdsTerminal(sessions?: ReadonlySet<string>) {
+          if (
+            sessions &&
+            issue.root &&
+            !sessions.has(issue.root.nativeSessionId)
+          )
+            return false;
           return (
-            (terminalHolds.size > 0 ||
+            ([...terminalHolds.values()].some(
+              ({ identity }) => !sessions || sessions.has(identity.agentId),
+            ) ||
               untrackedPending > 0 ||
               unknownTerminal) &&
             !relay?.acknowledgedClose
@@ -1115,8 +1123,10 @@ export function createDEntryPrincipalControl(
       if (results.some((result) => result.status === 'rejected'))
         throw unknown();
     },
-    holdsTerminal() {
-      return [...activities].some((activity) => activity.holdsTerminal());
+    holdsTerminal(sessions?: ReadonlySet<string>) {
+      return [...activities].some((activity) =>
+        activity.holdsTerminal(sessions),
+      );
     },
     async reconcileTerminals(
       read: (
@@ -1124,6 +1134,7 @@ export function createDEntryPrincipalControl(
         signal: AbortSignal,
       ) => Promise<ReadonlySet<string>>,
       signal: AbortSignal,
+      sessions?: ReadonlySet<string>,
     ) {
       const checks = [...activities].flatMap((activity) =>
         activity.terminalChecks(),
@@ -1131,6 +1142,7 @@ export function createDEntryPrincipalControl(
       const byAgent = new Map<string, typeof checks>();
       for (const check of checks) {
         const { agentId } = check.identity;
+        if (sessions && !sessions.has(agentId)) continue;
         const entries = byAgent.get(agentId) ?? [];
         entries.push(check);
         byAgent.set(agentId, entries);

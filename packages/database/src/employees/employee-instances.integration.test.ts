@@ -41,9 +41,14 @@ import { randomUUID } from 'node:crypto';
 
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
+  dEntryEmployeeAgentPresetId,
   DefaultPartnerProfile,
   EmployeeInstanceProfileSchema,
+  type DEntryEmployeeSessionBinding,
+  type EmployeeInstance,
 } from '@allrice/contracts';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import * as client from '../core/client.ts';
 import * as queue from '../execution/queue.ts';
 import * as accessCancellation from './employee-access-cancellation.ts';
@@ -55,6 +60,21 @@ import { lockSchedulePrincipal } from '../native-schedule-authority.ts';
 import { createRuntimeFixtureDatabase } from '../runtime.fixture.ts';
 import { readPersonVmEmployeeInstructions } from '../capabilities/person-vm-scheduled-wake.ts';
 import { dEntryReleasePolicyKey } from '../d-entry-release-policy.ts';
+import { createDEntryAccountHostStore } from '../d-entry-account-host.ts';
+import { createDEntryCutoverGateStore } from '../d-entry-account-cutover.ts';
+import {
+  assertDEntryA2WriteOpen,
+  finishDEntryA2Write,
+  recordDEntryA2Write,
+} from '../d-entry-a2-write-revocation.ts';
+import {
+  claimDEntryEmployeeSessionRoot,
+  pinDEntryEmployeeSession,
+} from '../d-entry-employee-session.ts';
+import {
+  listAdminTenantMembers,
+  updateAdminTenantMember,
+} from '../tenant-administration.ts';
 import { createEmployeeAdministrationFixture } from '../employee-administration.fixture.ts';
 import { assertWorkbenchSession } from '../artifact-review.ts';
 import { createRunAuthorityFixture } from '../run-authority.fixture.ts';
@@ -1547,6 +1567,225 @@ suite('MET179 employee instances (isolated PostgreSQL; no model)', () => {
       createEmployeeInstance(f.admin.context, f.input('Wrong company')),
     ).rejects.toMatchObject({ code: 'authorization_denied' });
   });
+  it.each(['archive', 'withdraw', 'demote', 'deactivate'] as const)(
+    'freezes writable A2 admission and preserves permissions until the original process joins before %s',
+    async (operation) => {
+      const f = await setup();
+      const { db } = fixture;
+      const i = await f.custom('Writable employee');
+      const peer = await createEmployeeInstance(f.b.context, {
+        workspaceId: f.b.workspaceId,
+        assignmentId: f.bAssignment.id,
+        requestId: randomUUID(),
+        profile: { name: 'Second employee process' },
+      });
+      await db`insert into allrice_settings(scope_type,key,value)
+        values('system',${dEntryReleasePolicyKey},${db.json({
+          revision: randomUUID(),
+          defaultGeneration: '3.x',
+          selections: [f.a, f.b].map((who) => ({
+            organizationId: who.organizationId,
+            personId: who.user.id,
+          })),
+        })}) on conflict (scope_type,scope_id,key) do update set value=excluded.value`;
+      const cutover = createDEntryCutoverGateStore(db);
+      if (!(await cutover.read()).gate) {
+        const plan = {
+          cutoverId: randomUUID(),
+          generation: '41',
+          fence: randomUUID(),
+          plan: 'a'.repeat(64),
+        };
+        const activation = 'b'.repeat(64);
+        await cutover.freeze(plan);
+        await cutover.openOnce(plan, activation, async () => activation);
+      }
+      const store = createDEntryAccountHostStore(db, undefined, {
+        requireCutover: true,
+      });
+      async function ownedProcess(who: typeof f.a, instance: EmployeeInstance) {
+        const host = {
+          organizationId: who.organizationId,
+          personId: who.user.id,
+          vmId: randomUUID(),
+          instanceId: randomUUID(),
+          leaseEpoch: 1,
+          generation: randomUUID(),
+        };
+        const jobId = randomUUID();
+        const thread = await createChatSession(
+          who.context,
+          {
+            workspaceId: who.workspaceId,
+            employeeInstanceId: instance.id,
+            title: 'A2 revocation fixture',
+          },
+          { executionGeneration: '4.0' },
+        );
+        const preset = {
+          agentPreset: dEntryEmployeeAgentPresetId(
+            instance.id,
+            instance.revision,
+            instance.source.employeeVersionId,
+          ),
+          employeeRevision: instance.revision,
+          employeeVersionId: instance.source.employeeVersionId,
+        };
+        const binding: DEntryEmployeeSessionBinding = {
+          organizationId: host.organizationId,
+          personId: host.personId,
+          vmId: host.vmId,
+          workspaceId: who.workspaceId,
+          employeeInstanceId: instance.id,
+          threadId: thread.id,
+          nativeWorkspaceId: randomUUID(),
+          cwd: '/work/employees/' + instance.id,
+          nativeSessionId: randomUUID(),
+          parentNativeSessionId: null,
+          preset,
+        };
+        await db.begin(async (tx) => {
+          await claimDEntryEmployeeSessionRoot(tx, binding, {
+            ...preset,
+            instructions: 'Synthetic revocation fixture',
+          });
+          await pinDEntryEmployeeSession(tx, binding);
+          await tx`insert into person_virtual_machines
+            (person_id,vm_id,organization_id,phase,disk_tier,native_created,instance_id,lease_epoch,egress_receipt)
+            values (${host.personId},${host.vmId},${host.organizationId},'running','warm',true,${host.instanceId},1,'{}')`;
+          await tx`insert into allrice_d_entry_account_hosts
+            (person_id,organization_id,vm_id,instance_id,lease_epoch,generation,phase,job_id,last_activity_at)
+            values (${host.personId},${host.organizationId},${host.vmId},${host.instanceId},1,${host.generation},'running',${jobId},clock_timestamp())`;
+        });
+        const admit = (id: string) =>
+          store.withWriter(host, ({ tx }) =>
+            recordDEntryA2Write(tx, host, jobId, binding, id),
+          );
+        const acknowledged = (id: string, generation = host.generation) =>
+          db.begin((tx) =>
+            finishDEntryA2Write(
+              tx,
+              { ...host, generation },
+              jobId,
+              binding.nativeSessionId,
+              id,
+            ),
+          );
+        return { admit, acknowledged, binding };
+      }
+
+      const original = await ownedProcess(f.a, i);
+      const other = await ownedProcess(f.b, peer);
+      const originalId = randomUUID();
+      const peerId = randomUUID();
+      await original.admit(originalId);
+      await other.admit(peerId);
+      const member = (
+        await listAdminTenantMembers(f.admin.context, f.a.organizationId, null)
+      ).members.find(({ userId }) => userId === f.a.user.id)!;
+      const archive = {
+        workspaceId: i.workspaceId,
+        requestId: randomUUID(),
+        expectedRevision: i.revision,
+        operation: 'archive',
+      };
+      const changeMembership = (active: boolean, role: 'member' | 'viewer') =>
+        updateAdminTenantMember(
+          f.admin.context,
+          f.a.organizationId,
+          member.id,
+          {
+            workspaceId: member.workspaceId,
+            expectedVersion: member.version,
+            active,
+            role,
+          },
+        );
+      const mutate = {
+        archive: () =>
+          changeEmployeeInstanceLifecycle(f.a.context, i.id, archive),
+        withdraw: () => f.change('withdraw'),
+        demote: () => changeMembership(true, 'viewer'),
+        deactivate: () => changeMembership(false, 'member'),
+      }[operation];
+      async function permissionRemains() {
+        const [row] = await db<{ allowed: boolean }[]>`select case ${operation}
+          when 'archive' then (select archived_at is null from allrice_employee_instances where id=${i.id})
+          when 'withdraw' then (select active from allrice_employee_assignments where id=${f.assignment.id})
+          else (select active and role<>'viewer' from allrice_memberships where id=${member.id}) end allowed`;
+        return row?.allowed;
+      }
+      // macOS PG suites use a real owned subprocess for the join ordering.
+      // The actual Linux namespace and its late-write denial are probed on Guest.
+      function startProcess() {
+        const child = spawn(
+          process.execPath,
+          [
+            '-e',
+            'process.stdout.write("started\\n"); setInterval(() => {}, 1000);',
+          ],
+          { stdio: ['ignore', 'pipe', 'ignore'] },
+        );
+        const ready = once(child.stdout!, 'data');
+        const exited = once(child, 'close');
+        return { child, ready, exited };
+      }
+      const primaryProcess = startProcess();
+      const peerProcess = startProcess();
+      let pending: Promise<unknown> | undefined;
+      try {
+        await Promise.all([primaryProcess.ready, peerProcess.ready]);
+        pending = mutate();
+        void pending.catch(() => {});
+        await vi.waitFor(async () => {
+          await expect(
+            db.begin((tx) => assertDEntryA2WriteOpen(tx, original.binding)),
+          ).rejects.toThrow();
+        });
+        await expect(original.admit(randomUUID())).rejects.toThrow();
+        expect(await permissionRemains()).toBe(true);
+        await expect(
+          original.acknowledged(originalId, randomUUID()),
+        ).rejects.toMatchObject({ code: 'authorization_denied' });
+        expect(await permissionRemains()).toBe(true);
+        if (operation === 'withdraw') {
+          await expect(other.admit(randomUUID())).rejects.toThrow();
+        } else {
+          await expect(
+            db.begin((tx) => assertDEntryA2WriteOpen(tx, other.binding)),
+          ).resolves.toBeUndefined();
+        }
+        expect(primaryProcess.child.kill('SIGTERM')).toBe(true);
+        expect(await primaryProcess.exited).toEqual([null, 'SIGTERM']);
+        expect(await permissionRemains()).toBe(true);
+        await original.acknowledged(originalId);
+        if (operation === 'withdraw') {
+          expect(await permissionRemains()).toBe(true);
+          expect(peerProcess.child.kill('SIGTERM')).toBe(true);
+          expect(await peerProcess.exited).toEqual([null, 'SIGTERM']);
+          await other.acknowledged(peerId);
+        }
+        await pending;
+        expect(await permissionRemains()).toBe(false);
+        await expect(original.admit(randomUUID())).rejects.toThrow();
+      } finally {
+        for (const { child, exited } of [primaryProcess, peerProcess]) {
+          if (child.exitCode === null && child.signalCode === null)
+            child.kill('SIGKILL');
+          await exited;
+        }
+        // The fixture only now knows that neither retained operation can write.
+        await Promise.allSettled([
+          original.acknowledged(originalId),
+          other.acknowledged(peerId),
+          ...(pending ? [pending] : []),
+        ]);
+        await db`delete from allrice_settings where key=${dEntryReleasePolicyKey}`;
+      }
+    },
+    30_000,
+  );
+
   it('archives only the selected instance and restores a source profile into a new immutable revision', async () => {
     const f = await setup(),
       i = await f.custom('Original'),

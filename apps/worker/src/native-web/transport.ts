@@ -236,6 +236,7 @@ export function nativeWebTransport(
       credential: 'none' | 'index' | 'api';
       accepts(response: IncomingMessage): boolean;
       body?: string;
+      headers?: Readonly<Record<string, string>>;
       onChunk?(chunk: Buffer): void;
     },
   ): Promise<{ data: Buffer; headers: IncomingHttpHeaders }> {
@@ -281,6 +282,7 @@ export function nativeWebTransport(
           method: bounds.body === undefined ? 'GET' : 'POST',
           headers: {
             connection: 'close',
+            ...bounds.headers,
             ...(bounds.body !== undefined && {
               'content-type': 'application/json',
             }),
@@ -369,6 +371,28 @@ export function nativeWebTransport(
   return {
     fetch,
     readExact,
+    async readAccountControl(
+      secret: string,
+      body: string,
+      caller: AbortSignal,
+    ) {
+      if (!cookie) throw new PersonVmError('PROVIDER_FAILED');
+      const { data } = await readOwned(
+        new URL('api/allrice-account/control', origin),
+        caller,
+        {
+          maxBytes: 1024 * 1024,
+          credential: 'api',
+          body,
+          headers: { 'x-allrice-account-control': secret },
+          accepts: ({ statusCode }) =>
+            statusCode === 200 || statusCode === 409 || statusCode === 404,
+        },
+      );
+      return data.length
+        ? (JSON.parse(data.toString('utf8')) as unknown)
+        : null;
+    },
     async readManagedModelProof(
       body: string,
       caller: AbortSignal,

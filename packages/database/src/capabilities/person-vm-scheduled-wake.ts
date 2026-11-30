@@ -1,3 +1,4 @@
+import { assertDEntryCutoverAdmission } from '../d-entry-account-cutover.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { addAbortListener } from 'node:events';
 import {
@@ -117,7 +118,7 @@ function hasInvalidation(sql: ISql, receiptIds: readonly string[]) {
 
 async function readWakeRosterEntries(
   tx: TransactionSql,
-  binding: PersonVmBinding,
+  binding: Pick<PersonVmBinding, 'organizationId' | 'personId'>,
   ids: readonly string[],
   lock: boolean | 'dispatch',
 ): Promise<PersonVmWebRoster | null> {
@@ -245,6 +246,22 @@ export async function readCurrentPersonVmWakeRoster(
   const census = await readNativeWebEmployeeIds(tx, binding, false, signal);
   signal?.throwIfAborted();
   return readWakeRosterEntries(tx, binding, [...census.keys()], false);
+}
+
+/** Existing employees retain their own current authority while another
+ * assignment is still being materialized for this running account. */
+export async function readCurrentPersonVmWakeEmployee(
+  tx: TransactionSql,
+  binding: Pick<PersonVmBinding, 'organizationId' | 'personId'>,
+  employeeInstanceId: string,
+) {
+  const roster = await readWakeRosterEntries(
+    tx,
+    binding,
+    [employeeInstanceId],
+    false,
+  );
+  return roster?.entries[0] ?? null;
 }
 
 /** Stop needs a current census, including employees with no local owner. */
@@ -827,6 +844,7 @@ export function createPostgresPersonVmScheduledWakeStore(sql: Sql) {
         'isolation level repeatable read',
         signal,
         async (tx, active) => {
+          await assertDEntryCutoverAdmission(tx, 'legacy');
           const startup = await readClaimStartup(tx, claim, true);
           active.throwIfAborted();
           return startup ? work(startup, active) : null;

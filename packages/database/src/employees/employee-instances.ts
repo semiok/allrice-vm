@@ -40,6 +40,10 @@ import {
   employeeManifestChecksum,
 } from './employee-config.ts';
 import { readDEntryReleasePolicy } from '../d-entry-release-policy.ts';
+import {
+  requireDEntryA2RevocationDrain,
+  withDEntryA2RevocationDrain,
+} from '../d-entry-a2-write-revocation.ts';
 import { platformEmployeeModelPolicy } from '../providers/platform-model-settings.ts';
 import { runtimePolicyDigest } from '../runtime-policy-digest.ts';
 import { assertNativeWebEmployeeCapacity } from './native-web-capacity.ts';
@@ -1272,7 +1276,8 @@ export async function changeEmployeeInstanceLifecycle(
   const value = EmployeeInstanceLifecycleInputSchema.parse(raw),
     id = UuidSchema.parse(idInput),
     context = { ...contextInput, workspaceId: value.workspaceId };
-  return employeeAccessTransaction(getDatabase(), async (tx) => {
+  const database = getDatabase();
+  const mutate = async (tx: Tx) => {
     await authority(
       context,
       tx,
@@ -1328,8 +1333,15 @@ export async function changeEmployeeInstanceLifecycle(
                 : {}),
             };
       } else profile = source.profile;
-    } else if (row.archived_at)
-      throw new EmployeeInstanceError('instance_conflict');
+    } else {
+      if (row.archived_at) throw new EmployeeInstanceError('instance_conflict');
+      await requireDEntryA2RevocationDrain(tx, {
+        kind: 'instance',
+        organizationId: context.organizationId,
+        workspaceId: context.workspaceId,
+        employeeInstanceId: id,
+      });
+    }
     const [updated] =
       await tx`update allrice_employee_instances set revision=${revision},profile=${tx.json(profile as postgres.JSONValue)},
       archived_at=${value.operation === 'archive' ? tx`clock_timestamp()` : tx`null`},updated_at=clock_timestamp() where id=${id} returning archived_at`;
@@ -1350,7 +1362,11 @@ export async function changeEmployeeInstanceLifecycle(
     await tx`update allrice_employee_instance_revisions set response=${tx.json(result)} where instance_id=${id} and revision=${revision}`;
     await auditInstance(tx, context, id, value.operation);
     return result;
-  });
+  };
+  return withDEntryA2RevocationDrain(
+    (run) => employeeAccessTransaction(database, run),
+    mutate,
+  );
 }
 
 /** Caller covers authorization and Session/message persistence in one

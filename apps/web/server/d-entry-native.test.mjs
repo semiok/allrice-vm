@@ -1,7 +1,7 @@
 /* global Response */
 import { once } from 'node:events';
 import { URLSearchParams } from 'node:url';
-import { WebSocket } from 'ws';
+import { WebSocket, WebSocketServer } from 'ws';
 import { afterEach, expect, it, vi } from 'vitest';
 import { AllRiceHttpServer } from '../server.mjs';
 import { createDEntryNativeGateway } from './d-entry-native.mjs';
@@ -143,4 +143,71 @@ it('keeps a failed authenticated Worker probe unavailable and closes the per-req
   response.resume();
   request.destroy();
   expect(f.worker.data.acquireMux).not.toHaveBeenCalled();
+});
+
+it('admits the account mux with business selectors and relays all native and authority frames in order', async () => {
+  const f = await fixture();
+  const worker = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await once(worker, 'listening');
+  cleanups.push(async () => {
+    for (const peer of worker.clients) peer.terminate();
+    await new Promise((resolve) => worker.close(resolve));
+  });
+  vi.stubEnv(
+    'ALLRICE_WORKER_INTERNAL_URL',
+    'http://127.0.0.1:' + worker.address().port,
+  );
+  f.probe.mockImplementationOnce(
+    async () => new Response(null, { status: 204 }),
+  );
+  const query = new URLSearchParams({
+    accountId: '9cb1d03d-297f-4d77-86fc-a02649d9156c',
+    organizationId: f.worker.identity.organizationId,
+    workspaceId: f.worker.identity.workspaceId,
+  });
+  const joined = once(worker, 'connection');
+  worker.once('connection', (ws) => ws.send('initial authority frame'));
+  const browser = new WebSocket(
+    f.origin.replace('http:', 'ws:') + '/api/v1/d-entry/account-mux?' + query,
+    {
+      headers: {
+        origin: f.origin,
+        cookie: 'allrice_session=original_browser_session_token',
+      },
+    },
+  );
+  browser.on('error', () => {});
+  const initial = once(browser, 'message');
+  cleanups.push(() => browser.terminate());
+  const [peer, request] = await joined;
+  await once(browser, 'open');
+  expect(request.url).toBe('/internal/d-entry/account/mux?' + query);
+  expect(request.headers.authorization).toBe(
+    'Bearer original_browser_session_token',
+  );
+  expect(request.headers.cookie).toBeUndefined();
+  expect(f.probe.mock.calls[0][0]).toBe(
+    f.origin + '/api/v1/d-entry/account/admission?' + query,
+  );
+  expect((await initial)[0].toString()).toBe('initial authority frame');
+  const incoming = once(peer, 'message');
+  browser.send('native prompt frame');
+  expect((await incoming)[0].toString()).toBe('native prompt frame');
+  const frames = [];
+  const done = new Promise((resolve) => {
+    browser.on('message', (body) => {
+      frames.push(body.toString());
+      if (frames.length === 2) resolve();
+    });
+  });
+  peer.send('native reply frame');
+  peer.send('allrice-account-v1 {"type":"revoked"}');
+  const closed = once(browser, 'close');
+  peer.close(4403);
+  await done;
+  expect(frames).toEqual([
+    'native reply frame',
+    'allrice-account-v1 {"type":"revoked"}',
+  ]);
+  expect((await closed)[0]).toBe(4403);
 });

@@ -1,0 +1,246 @@
+import { sameDEntryAccountVm, sameDEntryIdentity } from '@allrice/contracts';
+import {
+  assertDEntryCutoverAdmission,
+  assertDEntryCutoverOpen,
+  requireDEntryNativeIdentity,
+  type DEntryAccountHostStore,
+} from '@allrice/database';
+import { PersonVmError, type PersonVmBinding } from '@allrice/person-vm';
+import { installDEntryAccountWorkbench } from '../d-entry/account-workbench-http.js';
+import {
+  createStageAAccountWorkbenchOwner,
+  type OpenAccountNativeCarrier,
+} from '../d-entry/account-workbench-owner.js';
+import { createAccountScheduleRetirementOwner } from '../d-entry/business-schedule-retirement.js';
+import {
+  createStageAAccountPersonVm,
+  type StageAAccountControlPort,
+} from '../native-web/account-runtime.js';
+import type { createProductionPersonVmProviders } from './production-providers.js';
+import { createProductionAccountIdle } from './production-account-idle.js';
+import { createProductionCurrentPrewarm } from './production-prewarm.js';
+
+type Providers = Awaited<ReturnType<typeof createProductionPersonVmProviders>>;
+type VmOptions = Parameters<typeof createStageAAccountPersonVm>[0];
+type RuntimeOptions = Parameters<typeof createStageAAccountPersonVm>[1];
+
+/** Create the account runtime around the same physical VM options used by
+ * egress and maintenance. Publish HTTP and WS only after that Host is ready. */
+export function createProductionAccountWorkbench(input: {
+  providers: Pick<
+    Providers,
+    'native' | 'disk' | 'resolveLaunchProfile' | 'memoryGuestPlan'
+  >;
+  vm: Omit<VmOptions, 'native' | 'disk'>;
+  store: DEntryAccountHostStore;
+  control: StageAAccountControlPort;
+  openCarrier: OpenAccountNativeCarrier;
+  lifetime: AbortSignal;
+  recover?: RuntimeOptions['recover'];
+  idle?: {
+    idleMs: number;
+    sampleIntervalMs: number;
+    enabled(host: PersonVmBinding): boolean;
+  };
+  authority: Parameters<typeof createProductionCurrentPrewarm>[0]['current'];
+}) {
+  const { native, disk, resolveLaunchProfile, memoryGuestPlan } =
+    input.providers;
+  native.requireAccountLaunchProfile();
+  const scheduleOwner = createAccountScheduleRetirementOwner({
+    store: input.store,
+    lifetime: input.lifetime,
+    reportFailure: () =>
+      console.warn('[person-vm] account schedule retirement unconfirmed'),
+  });
+  const report = () =>
+    console.warn('[person-vm] account Host reconciliation unconfirmed');
+
+  async function readPhysicalStop(
+    host: Parameters<NonNullable<RuntimeOptions['readPhysicalStop']>>[0],
+    signal: AbortSignal,
+  ) {
+    signal.throwIfAborted();
+    const row = await input.vm.store.read(host.personId);
+    signal.throwIfAborted();
+    if (
+      !row?.instanceId ||
+      !sameDEntryAccountVm(host, { ...row, instanceId: row.instanceId }) ||
+      !['stopped', 'cold'].includes(row.phase) ||
+      !row.stoppedAt ||
+      row.egressReceipt
+    )
+      return null;
+    // PersonVmService only commits stopped after exact native status, owner
+    // and egress cleanup, and detach have joined under the physical lease.
+    return { kind: 'vm-stopped', host, receiptId: host.generation } as const;
+  }
+
+  const idle: ReturnType<typeof createProductionAccountIdle> | undefined =
+    input.idle &&
+    createProductionAccountIdle({
+      native: input.control,
+      account: input.store,
+      store: input.vm.store,
+      idleMs: input.idle.idleMs,
+      sampleIntervalMs: input.idle.sampleIntervalMs,
+      enabled: input.idle.enabled,
+      leaseTtlMs: input.vm.leaseTtlMs,
+      now: input.vm.now,
+      service: () => runtime.service,
+    });
+  const runtime = createStageAAccountPersonVm(
+    { ...input.vm, native, disk },
+    {
+      resolveLaunchProfile,
+      memoryGuestPlan,
+      accountStore: input.store,
+      requireCutover: true,
+      control: input.control,
+      lifetime: input.lifetime,
+      readPhysicalStop,
+      withIdleFence: idle?.withIdleFence,
+      recover: input.recover,
+      onSupervisorError: report,
+      async onReady(guest, signal) {
+        if (
+          !guest.revoked ||
+          !guest.scheduleRetirement ||
+          !guest.startTaskObserver
+        )
+          throw Error('D_ENTRY_ACCOUNT_SCHEDULE_CONTROL_UNAVAILABLE');
+        await guest.startTaskObserver(signal);
+        await scheduleOwner.ready(
+          {
+            host: guest.host,
+            jobId: guest.jobId,
+            revoked: guest.revoked,
+            native: guest.scheduleRetirement,
+          },
+          signal,
+        );
+      },
+    },
+  );
+  const workbench = createStageAAccountWorkbenchOwner({
+    runtime,
+    openCarrier: input.openCarrier,
+    lifetime: input.lifetime,
+    async startVm(context, identity, signal) {
+      try {
+        return await runtime.service.start(context, signal);
+      } catch (error) {
+        if (
+          !(error instanceof PersonVmError) ||
+          error.code !== 'UPGRADE_OPEN_REQUIRED'
+        )
+          throw error;
+      }
+      const predecessor = await input.vm.store.read(identity.personId);
+      const host = await input.store.read(identity.personId);
+      if (
+        !predecessor?.instanceId ||
+        !host ||
+        !sameDEntryAccountVm(host.key, {
+          ...predecessor,
+          instanceId: predecessor.instanceId,
+        }) ||
+        identity.organizationId !== host.key.organizationId
+      )
+        throw new PersonVmError('LEASE_LOST');
+
+      // A foreground open can recover a Worker that no longer owns its
+      // egress endpoint. PersonVmService fences the previous local process
+      // and port and joins the physical stop before recreating egress.
+      return createProductionCurrentPrewarm({
+        vm: runtime.service,
+        current: input.authority,
+      })(
+        context,
+        { ...identity, threadId: null },
+        {
+          trigger: 'open',
+          target: {
+            vmId: predecessor.vmId,
+            instanceId: null,
+            leaseEpoch: predecessor.leaseEpoch + 1,
+            deletionFence: predecessor.prewarmDeletionFence ?? null,
+            async assertAuthority(active) {
+              await assertDEntryCutoverOpen('account');
+              const current = await requireDEntryNativeIdentity(context, {
+                workspaceId: identity.workspaceId,
+                employeeInstanceId: identity.employeeInstanceId,
+                threadId: identity.threadId,
+              });
+              if (!sameDEntryIdentity(current, identity))
+                throw new PersonVmError('AUTHORIZATION_DENIED');
+              active.throwIfAborted();
+            },
+          },
+          async assertLockedUpgradeTicket(tx, active) {
+            await assertDEntryCutoverAdmission(tx, 'account');
+            const [row] =
+              await tx`select generation from allrice_d_entry_account_hosts
+              where person_id=${host.key.personId} and organization_id=${host.key.organizationId}
+                and vm_id=${host.key.vmId} and instance_id=${host.key.instanceId}
+                and lease_epoch=${host.key.leaseEpoch} and generation=${host.key.generation}
+              for share nowait`;
+            if (!row) throw new PersonVmError('LEASE_LOST');
+            active.throwIfAborted();
+          },
+        },
+        signal,
+      );
+    },
+  });
+  let uninstall: (() => void) | undefined;
+  let closing: Promise<void> | undefined;
+  return {
+    runtime,
+    stoppingIdle: () => idle?.stopping() ?? false,
+    publish() {
+      if (closing || uninstall)
+        throw Error('D_ENTRY_ACCOUNT_WORKBENCH_NOT_PUBLISHABLE');
+      input.lifetime.throwIfAborted();
+      uninstall = installDEntryAccountWorkbench(workbench);
+    },
+    watch(personId: string) {
+      // The runtime owns and joins the actual observation task at close.
+      void runtime.watchAccount(personId, report).catch(report);
+    },
+    async confirmPhysicalStop(binding: PersonVmBinding, signal: AbortSignal) {
+      idle?.forget(binding.personId);
+      const row = await input.store.read(binding.personId);
+      if (!row || !sameDEntryAccountVm(row.key, binding)) return;
+      const proof = await readPhysicalStop(row.key, signal);
+      if (
+        proof &&
+        !(await input.store.confirmStopped({
+          ...proof,
+          receiptId: row.stopId ?? proof.receiptId,
+        }))
+      )
+        throw Error('D_ENTRY_ACCOUNT_PHYSICAL_STOP_CHANGED');
+    },
+    close() {
+      if (closing) return closing;
+      uninstall?.();
+      uninstall = undefined;
+      closing = Promise.allSettled([
+        workbench.close(),
+        scheduleOwner.close(),
+        runtime.close(),
+      ]).then((results) => {
+        const errors = results.flatMap((result) =>
+          result.status === 'rejected' ? [result.reason] : [],
+        );
+        if (errors.length)
+          throw new AggregateError(
+            errors,
+            'D_ENTRY_ACCOUNT_WORKBENCH_NOT_JOINED',
+          );
+      });
+      return closing;
+    },
+  };
+}

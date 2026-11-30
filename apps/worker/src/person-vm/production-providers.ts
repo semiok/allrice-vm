@@ -1,3 +1,4 @@
+import { withDEntryAccountWorkDisk, type getDatabase } from '@allrice/database';
 import {
   ApfsPersonVmDisk,
   FilePersonVmKeyStore,
@@ -5,6 +6,9 @@ import {
   MicrosandboxPersonVm,
   PersonVmError,
   checkedPersonVmLaunchProfile,
+  createAccountWorkDiskProvisioner,
+  createReadonlyVolumeResolver,
+  type PersonVmWorkDiskOwner,
   type PersonVmDiskPoolOptions,
 } from '@allrice/person-vm';
 import { readVerifiedProductionPersonVmInputs } from './production-artifacts.js';
@@ -23,6 +27,10 @@ export async function createProductionPersonVmProviders(
   reserve?: NonNullable<
     ConstructorParameters<typeof MicrosandboxPersonVm>[0]['restartMemory']
   >['reserve'],
+  account?: {
+    lane: 'account';
+    database: ReturnType<typeof getDatabase>;
+  },
 ) {
   const loaded = await readVerifiedProductionPersonVmInputs(signal);
   signal.throwIfAborted();
@@ -82,8 +90,54 @@ export async function createProductionPersonVmProviders(
       cleanupTimeoutMs: lifecycle.cleanupTimeoutMs,
     });
   }
+  let launch: ConstructorParameters<typeof MicrosandboxPersonVm>[0]['launch'];
+  if (account) {
+    const { accountLaunch } = nativeConfiguration;
+    if (!accountLaunch || (!imageCache && !accountLaunch.imageProof))
+      throw new ProductionHostConfigurationUnavailable();
+    const { artifactRoot, probeSha256, imageProof, workTemplate } =
+      accountLaunch;
+    const provisioner = createAccountWorkDiskProvisioner(
+      disk,
+      workTemplate,
+      capacityGiB * 1024 ** 3,
+    );
+    await provisioner.verifyTemplate(signal);
+    await createReadonlyVolumeResolver(artifactRoot, probeSha256)(
+      platformLaunch,
+      signal,
+    );
+    const workDisk: PersonVmWorkDiskOwner = {
+      disk,
+      withCurrent: (binding, active, operation) =>
+        withDEntryAccountWorkDisk(
+          account.database,
+          binding,
+          false,
+          active,
+          operation,
+        ),
+      provisionFresh: (binding, mount, signal) =>
+        withDEntryAccountWorkDisk(
+          account.database,
+          binding,
+          true,
+          signal,
+          (active, assertCurrent) =>
+            provisioner.provision(binding, mount, active, assertCurrent),
+        ),
+    };
+    launch = {
+      artifactRoot,
+      probeSha256,
+      imageProof,
+      profile: platformLaunch,
+      workDisk,
+    };
+  }
   const native = new MicrosandboxPersonVm({
     ...nativeConfiguration,
+    ...(launch && { launch }),
     image: platformLaunch.imageRef,
     publicImageCache: imageCache,
     memoryMiB: platformLaunch.memoryMiB,

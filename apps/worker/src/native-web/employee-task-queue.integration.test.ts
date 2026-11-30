@@ -1,33 +1,65 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { ServerResponse, type IncomingMessage } from 'node:http';
+import { Readable } from 'node:stream';
 import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
 import {
   authenticateSession,
   createChatSession,
   createDEntryAccountHostStore,
+  createDEntryCutoverGateStore,
+  openDEntryAccountThread,
+  readDEntryAccountDirectory,
+  readDEntrySessionArchivePage,
+  requireDEntryAccountSessionChangeRoot,
   createDEntryTaskQueue,
   createEmployeeInstance,
   createSession,
   DataAccessError,
   dEntryReleasePolicyKey,
   revokeSession,
+  writeDEntryAccountSessionMetadata,
   type DEntryTaskClaim,
   type DEntryTaskHostAuthority,
   type DEntryTaskExecutionTransition,
 } from '@allrice/database';
 import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
+import { MessageId } from '@deepseek-ai/dsh-llm/brand';
+import {
+  createEveryScheduleRecord,
+  renderRecurringReminderBatchFraming,
+  ScheduleId,
+  type ScheduleCatalogEntry,
+} from '@deepseek-ai/dsh-schedule';
+import { SessionId, SessionSeq } from '@deepseek-ai/dsh-session';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as database from '../../../../packages/database/src/core/client.ts';
 import { createRunAuthorityFixture } from '../../../../packages/database/src/run-authority.fixture.ts';
 import { createRuntimeFixtureDatabase } from '../../../../packages/database/src/runtime.fixture.ts';
+import { createProductionAccountModel } from '../person-vm/production-account-model.js';
+import { createProductionPersonVmAuthority } from '../person-vm/production-authority.js';
+import { createProductionNativeModelExecution } from '../person-vm/production-native-model-execution.js';
+import { createAccountTaskRuntime } from './account-task-runtime.js';
 import { createEmployeeSessionAuthority } from './employee-session-authority.js';
 import {
   createEmployeeTaskDispatcher,
   type DEntryTaskNativeInbox,
 } from './employee-task-queue.js';
+import {
+  createAccountRecoveryAuthority,
+  readAccountRecoveryDecision,
+  readAccountRecoveryPrompt,
+} from './production-account-recovery.js';
 
 const suite =
   process.env.ALLRICE_RUN_DB_INTEGRATION === '1' ? describe : describe.skip;
 const signal = new AbortController().signal;
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
 type TransactionSql = Parameters<
   Parameters<DEntryTaskHostAuthority['withEvidenceWriter']>[1]
 >[0];
@@ -273,9 +305,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     };
     return {
       queue,
+      hostStore,
       fence,
       journal,
       sessionAuthority,
+      sessionNative,
       context,
       initial,
       login,
@@ -316,6 +350,75 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       },
     };
   }
+
+  it('keeps A4 capacity and the A3 fence until the original and delegated A5 effects settle', async () => {
+    const f = await setup();
+    const { db } = isolated;
+    const host = f.initial;
+    const queue = createDEntryTaskQueue(db, f.hostStore);
+    await f.prompt(f.a);
+    await f.prompt(f.b);
+
+    async function activeAttempt() {
+      const reserved = (await queue.reserve(host))!;
+      const task = (await queue.arm(host, reserved, 'dispatch'))!;
+      const receipt = acceptance(task);
+      expect(await queue.accepted(host, task, receipt)).toBe(true);
+      return {
+        task,
+        receipt,
+        finish: () =>
+          queue.terminal(host, task, 'succeeded', receipt.receiptId, receipt),
+      };
+    }
+    const a = await activeAttempt();
+    const b = await activeAttempt();
+    expect(a.task.nativeSessionId).toBe(f.a.nativeSessionId);
+    expect(b.task.nativeSessionId).toBe(f.b.nativeSessionId);
+
+    const childRun = randomUUID(),
+      charge = randomUUID(),
+      pending = randomUUID(),
+      unknown = randomUUID();
+    await db`insert into allrice_runs (id,organization_id,workspace_id,owner_id,state,execution_spec)
+      values (${childRun},${host.organizationId},${f.a.workspaceId},${host.personId},'running','{}')`;
+    const child = {
+      ...f.a,
+      nativeSessionId: randomUUID(),
+      parentNativeSessionId: f.a.nativeSessionId,
+    };
+    await db`insert into allrice_d_entry_business_run_origins (run_id, origin)
+      values (${childRun},${db.json({ employee: { session: child, rootNativeSessionId: f.a.nativeSessionId } })})`;
+    await db`insert into allrice_model_gateway_calls (id,native_key,person_id,organization_id,binding,request_digest)
+      values (${charge},${randomUUID()},${host.personId},${host.organizationId},${db.json({ execution: { runId: childRun } })},'fixture')`;
+    await db`insert into allrice_model_gateway_attempts (id,call_id,person_id,owner_id,kind,protocol)
+      values (${pending},${charge},${host.personId},'fixture','model','opaque'),
+        (${unknown},${charge},${host.personId},'fixture','model','opaque')`;
+    expect(await a.finish()).toBe(false);
+    expect(await b.finish()).toBe(true);
+    await db`update allrice_runs set state='succeeded' where id=${childRun}`;
+    expect(await a.finish()).toBe(false);
+    await db`update allrice_model_gateway_attempts set closed_at=clock_timestamp(),receipt='{"outcome":"closed"}'
+      where id=${pending}`;
+    await db`update allrice_model_gateway_attempts set closed_at=clock_timestamp(),receipt='{"outcome":"unknown"}'
+      where id=${unknown}`;
+    await db`insert into allrice_model_gateway_slots (person_id,slot,attempt_id,owner_id)
+      values (${host.personId},1,${unknown},'fixture')`;
+    expect(await a.finish()).toBe(false);
+    expect(await f.state(a.task.id)).toBe('running');
+    const stage =
+      () => db`select stage from allrice_d_entry_account_execution_fences
+      where person_id=${host.personId} and generation=${host.generation} and execution_id=${a.task.id}`;
+    expect(await stage()).toEqual([{ stage: 'accepted' }]);
+
+    await db`update allrice_model_gateway_attempts set recovery_evidence_ref='exact-transport-join'
+      where id=${unknown}`;
+    expect(await a.finish()).toBe(false);
+    await db`delete from allrice_model_gateway_slots where attempt_id=${unknown}`;
+    expect(await a.finish()).toBe(true);
+    expect(await f.state(a.task.id)).toBe('succeeded');
+    expect(await stage()).toEqual([{ stage: 'finished' }]);
+  });
 
   it('shares N across employees and schedules, admits the oldest eligible task and serializes a Session', async () => {
     const f = await setup();
@@ -390,6 +493,192 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     await expect(f.worker().dispatchOne(signal)).resolves.toBe(true);
     await expect(f.worker().dispatchOne(signal)).resolves.toBe(false);
     expect(f.send.mock.calls.map(([task]) => task.id)).toEqual([first.id]);
+  }, 30_000);
+
+  it('commits A4 native receipts together with the real A3 execution fence', async () => {
+    const f = await setup();
+    const queue = createDEntryTaskQueue(isolated.db, f.hostStore);
+    const first = await queue.enqueuePrompt(
+      f.context,
+      f.a,
+      { requestId: randomUUID(), input: {} },
+      signal,
+    );
+    const info = () => queue.readPromptAcceptance(f.context, f.a, first.id);
+    const stage = async () => {
+      const [row] = await isolated.db`select stage,message_id,cursor
+        from allrice_d_entry_account_execution_fences where execution_id=${first.id}`;
+      return row;
+    };
+    expect(await info()).toEqual({ state: 'queued', nativeAccepted: false });
+    const reserved = (await queue.reserve(f.initial))!;
+    expect(reserved.id).toBe(first.id);
+    expect(await stage()).toBeUndefined();
+    const armed = (await queue.arm(f.initial, reserved, 'dispatch'))!;
+    expect(await info()).toEqual({
+      state: 'dispatching',
+      nativeAccepted: false,
+    });
+    expect(await stage()).toMatchObject({
+      stage: 'dispatching',
+      message_id: null,
+    });
+    const receipt = {
+      receiptId: 'native-inbox',
+      messageId: 'native-message',
+      cursor: 13,
+    };
+    await expect(queue.accepted(f.initial, armed, receipt)).resolves.toBe(true);
+    expect(await info()).toEqual({ state: 'running', nativeAccepted: true });
+    expect(await stage()).toMatchObject({
+      stage: 'accepted',
+      message_id: receipt.messageId,
+    });
+    const [accepted] = await queue.readActiveAttempts(f.initial);
+    await expect(
+      queue.terminal(f.initial, accepted!, 'succeeded', 'native-terminal'),
+    ).resolves.toBe(true);
+    expect(await stage()).toMatchObject({
+      stage: 'finished',
+      message_id: receipt.messageId,
+    });
+  });
+
+  it('rolls back adoption without an A3 recovery decision and adopts the same native message once proved', async () => {
+    const f = await setup();
+    const queue = createDEntryTaskQueue(isolated.db, f.hostStore);
+    const job = await f.prompt(f.a);
+    const reserved = (await queue.reserve(f.initial))!;
+    const armed = (await queue.arm(f.initial, reserved, 'dispatch'))!;
+    const receipt = acceptance(armed);
+    await expect(queue.accepted(f.initial, armed, receipt)).resolves.toBe(true);
+    const replacement = await f.takeover(true);
+    const fences =
+      () => isolated.db`select generation,stage,message_id,cursor,superseded_by
+      from allrice_d_entry_account_execution_fences where execution_id=${job.id}`;
+
+    await expect(queue.recoverNext(replacement)).resolves.toBeNull();
+    expect(await f.state(job.id)).toBe('running');
+    expect(await fences()).toEqual([
+      expect.objectContaining({
+        generation: f.initial.generation,
+        stage: 'accepted',
+        message_id: receipt.messageId,
+        superseded_by: null,
+      }),
+    ]);
+    const [prior] = await f.hostStore.readRecoveryCandidates(replacement);
+    expect(prior?.executionId).toBe(job.id);
+    await f.hostStore.recordRecovery(replacement, prior!, {
+      state: 'resume-native',
+      cursor: receipt.cursor,
+    });
+    await expect(queue.recoverNext(replacement)).resolves.toMatchObject({
+      kind: 'reconcile',
+      task: {
+        id: job.id,
+        generation: replacement.generation,
+        attempt: { attemptId: receipt.attemptId, messageId: receipt.messageId },
+      },
+    });
+    expect(await f.state(job.id)).toBe('recovering');
+    expect(await fences()).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          generation: f.initial.generation,
+          superseded_by: replacement.generation,
+        }),
+        expect.objectContaining({
+          generation: replacement.generation,
+          stage: 'accepted',
+          message_id: receipt.messageId,
+          superseded_by: null,
+        }),
+      ]),
+    );
+    await expect(queue.recoverNext(replacement)).resolves.toBeNull();
+    expect(f.send).not.toHaveBeenCalled();
+  }, 30_000);
+
+  it('authorizes continuation only from the joined original acceptance and its current durable arm', async () => {
+    const f = await setup();
+    const queue = createDEntryTaskQueue(isolated.db, f.hostStore);
+    const requestId = randomUUID();
+    const ticket = await f.prompt(f.a, requestId);
+    const reserved = (await queue.reserve(f.initial))!;
+    const first = (await queue.arm(f.initial, reserved, 'dispatch'))!;
+    const messageId = randomUUID();
+    const acceptance = { receiptId: messageId, messageId, cursor: 9 };
+    await queue.accepted(f.initial, first, acceptance);
+    const replacement = await f.takeover(true);
+    const [prior] = await f.hostStore.readRecoveryCandidates(replacement);
+    expect(prior?.executionId).toBe(ticket.id);
+    await expect(readAccountRecoveryPrompt(f.a, prior!, signal)).resolves.toBe(
+      requestId,
+    );
+    await expect(
+      readAccountRecoveryPrompt(f.a, { ...prior!, cursor: 8 }, signal),
+    ).resolves.toBeNull();
+    const { db } = isolated;
+    const delegated = randomUUID();
+    await db`insert into allrice_runs (id,organization_id,workspace_id,owner_id,state,execution_spec)
+      values (${delegated},${replacement.organizationId},${f.a.workspaceId},${replacement.personId},'running','{}')`;
+    await db`insert into allrice_d_entry_business_run_origins (run_id,origin)
+      values (${delegated},${db.json({
+        employee: {
+          session: {
+            ...f.a,
+            nativeSessionId: randomUUID(),
+            parentNativeSessionId: f.a.nativeSessionId,
+          },
+          rootNativeSessionId: f.a.nativeSessionId,
+        },
+      })})`;
+    await expect(
+      readAccountRecoveryPrompt(f.a, prior!, signal),
+    ).resolves.toBeNull();
+    await db`update allrice_runs set state='succeeded' where id=${delegated}`;
+    await f.hostStore.recordRecovery(replacement, prior!, {
+      state: 'resume-native',
+      cursor: acceptance.cursor,
+    });
+    const reclaimed = await queue.recoverNext(replacement);
+    if (reclaimed?.kind !== 'reconcile')
+      throw Error('lost native recovery arm');
+    expect(await readAccountRecoveryDecision(replacement, reclaimed.task)).toBe(
+      true,
+    );
+    const checkpoint = {
+      checkpointId: 'a'.repeat(64),
+      source: reclaimed.task.attempt!,
+      evidenceId: messageId,
+    };
+    const current = createAccountRecoveryAuthority(f.hostStore).withCurrent;
+    const resumed = vi.fn(async () => messageId);
+    await expect(
+      current(replacement, f.a, reclaimed.task, checkpoint, signal, resumed),
+    ).rejects.toThrow();
+    const armed = (await queue.arm(
+      replacement,
+      reclaimed.task,
+      'resume',
+      checkpoint,
+    ))!;
+    await db`update allrice_runs set state='running' where id=${delegated}`;
+    await expect(
+      current(replacement, f.a, armed, checkpoint, signal, resumed),
+    ).rejects.toThrow();
+    expect(resumed).not.toHaveBeenCalled();
+    await db`update allrice_runs set state='succeeded' where id=${delegated}`;
+    await expect(
+      current(replacement, f.a, armed, checkpoint, signal, resumed),
+    ).resolves.toBe(messageId);
+    await revokeSession(f.login.token);
+    await expect(
+      current(replacement, f.a, armed, checkpoint, signal, resumed),
+    ).rejects.toThrow();
+    expect(resumed).toHaveBeenCalledTimes(1);
+    expect(f.send).not.toHaveBeenCalled();
   }, 30_000);
 
   it('linearizes cancellation against a claim and projects neither input nor native identifiers', async () => {
@@ -943,4 +1232,883 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     expect(await f.state(revokedHuman.id)).toBe('failed');
     expect(f.send).toHaveBeenCalledTimes(1);
   }, 30_000);
+  it('opens and binds a DSH-family thread after cutover, independently of the Host generation', async () => {
+    const f = await setup();
+    const selection = {
+      workspaceId: f.a.workspaceId,
+      employeeInstanceId: f.a.employeeInstanceId,
+    };
+    const operationId = randomUUID();
+    await expect(
+      openDEntryAccountThread(f.context, selection, operationId, signal),
+    ).rejects.toMatchObject({ code: 'authorization_denied' });
+    const gate = createDEntryCutoverGateStore(isolated.db);
+    const plan = {
+      cutoverId: randomUUID(),
+      generation: '41',
+      fence: randomUUID(),
+      plan: 'a'.repeat(64),
+    };
+    const receipt = 'b'.repeat(64);
+    await gate.freeze(plan);
+    await gate.openOnce(plan, receipt, async () => receipt);
+    const [first, retry] = await Promise.all([
+      openDEntryAccountThread(f.context, selection, operationId, signal),
+      openDEntryAccountThread(f.context, selection, operationId, signal),
+    ]);
+    expect(first).toEqual({ ...selection, threadId: operationId });
+    expect(retry).toEqual(first);
+    const directory = await readDEntryAccountDirectory(
+      f.context,
+      { ...selection, threadId: f.a.threadId },
+      f.initial.vmId,
+      signal,
+    );
+    expect(directory.roots).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          nativeSessionId: f.a.nativeSessionId,
+          threadId: f.a.threadId,
+        }),
+        expect.objectContaining({
+          nativeSessionId: f.b.nativeSessionId,
+          threadId: f.b.threadId,
+        }),
+      ]),
+    );
+    expect(
+      directory.roots.every((root) => root.personId === f.initial.personId),
+    ).toBe(true);
+    expect(JSON.stringify(directory.roots)).not.toContain(f.a.cwd);
+    expect(
+      directory.roots.some((root) => root.threadId === first.threadId),
+    ).toBe(false);
+    expect(
+      await isolated.db`select execution_generation from allrice_chat_sessions
+      where id=${first.threadId}`,
+    ).toEqual([{ execution_generation: '4.0' }]);
+    const authority = createEmployeeSessionAuthority(
+      f.sessionNative,
+      f.initial,
+      true,
+    );
+    const target = {
+      ...first,
+      organizationId: f.initial.organizationId,
+      personId: f.initial.personId,
+      vmId: f.initial.vmId,
+      nativeWorkspaceId: f.a.nativeWorkspaceId,
+      cwd: f.a.cwd,
+    };
+    const binding = await authority.open(f.context, f.initial, target, signal);
+    const selected = await readDEntryAccountDirectory(
+      f.context,
+      first,
+      f.initial.vmId,
+      signal,
+    );
+    expect(selected.roots).toContainEqual(
+      expect.objectContaining({
+        threadId: first.threadId,
+        nativeSessionId: binding.nativeSessionId,
+      }),
+    );
+    await expect(
+      readDEntryAccountDirectory(f.context, first, randomUUID(), signal),
+    ).rejects.toMatchObject({ code: 'not_found' });
+
+    const root = await requireDEntryAccountSessionChangeRoot(
+      f.context,
+      first,
+      f.initial,
+    );
+    expect(root.rootNativeSessionId).toBe(binding.nativeSessionId);
+    await expect(
+      requireDEntryAccountSessionChangeRoot(
+        f.context,
+        {
+          ...first,
+          employeeInstanceId: f.b.employeeInstanceId,
+        },
+        f.initial,
+      ),
+    ).rejects.toMatchObject({ code: 'authorization_denied' });
+    const entered = deferred();
+    const complete = deferred();
+    const rename = vi.fn(async () => {
+      entered.resolve();
+      await complete.promise;
+      return { title: 'Renamed in native' };
+    });
+    const renaming = writeDEntryAccountSessionMetadata(
+      f.context,
+      first,
+      f.initial,
+      { title: 'Renamed in native' },
+      signal,
+      rename,
+    );
+    try {
+      // Wait for native dispatch or propagate an unexpected pre-dispatch failure.
+      await Promise.race([entered.promise, renaming]);
+      await expect(
+        isolated.db`select person_id from allrice_d_entry_account_hosts
+          where person_id=${f.initial.personId} for update nowait`,
+      ).rejects.toMatchObject({ code: '55P03' });
+    } finally {
+      complete.resolve();
+      await renaming;
+    }
+    expect(rename).toHaveBeenCalledExactlyOnceWith(
+      binding.nativeSessionId,
+      expect.any(AbortSignal),
+      expect.any(Function),
+    );
+    const sessionLocked = deferred();
+    const releaseSessionLock = deferred();
+    const lockedSession = isolated.db.begin(async (tx) => {
+      await tx`select id from allrice_chat_sessions where id=${first.threadId} for no key update`;
+      sessionLocked.resolve();
+      await releaseSessionLock.promise;
+    });
+    try {
+      await Promise.race([sessionLocked.promise, lockedSession]);
+      const unexpectedWrite = vi.fn(async () => ({ title: 'Blocked' }));
+      await expect(
+        writeDEntryAccountSessionMetadata(
+          f.context,
+          first,
+          f.initial,
+          { title: 'Blocked' },
+          signal,
+          unexpectedWrite,
+        ),
+      ).rejects.toMatchObject({ code: '55P03' });
+      expect(unexpectedWrite).not.toHaveBeenCalled();
+    } finally {
+      releaseSessionLock.resolve();
+      await lockedSession;
+    }
+
+    const nativeReadStarted = deferred();
+    const allowNativeReturn = deferred();
+    let finished = false;
+    const unexpectedAfterDisconnect = vi.fn();
+    const loseProjection = writeDEntryAccountSessionMetadata(
+      f.context,
+      first,
+      f.initial,
+      { title: 'Unconfirmed projection' },
+      signal,
+      async (_id, _signal, beforeNativeWrite) => {
+        nativeReadStarted.resolve();
+        await allowNativeReturn.promise;
+        await beforeNativeWrite();
+        unexpectedAfterDisconnect();
+        return { title: 'Unconfirmed projection' };
+      },
+    ).then(
+      () => {
+        finished = true;
+        throw Error('Expected interrupted history projection');
+      },
+      (error: unknown) => {
+        finished = true;
+        return error;
+      },
+    );
+    try {
+      await Promise.race([nativeReadStarted.promise, loseProjection]);
+      const holders = await isolated.db<{ pid: number }[]>`
+        select pid from pg_locks where
+          locktype='relation' and relation='allrice_d_entry_account_hosts'::regclass
+          and mode='RowShareLock' and granted and pid<>pg_backend_pid()`;
+      expect(holders).toHaveLength(1);
+      expect(
+        await isolated.db`select pg_terminate_backend(${holders[0]!.pid}, 1000) as terminated`,
+      ).toEqual([{ terminated: true }]);
+      expect(finished).toBe(false);
+    } finally {
+      allowNativeReturn.resolve();
+      expect(await loseProjection).toBeInstanceOf(Error);
+    }
+    expect(unexpectedAfterDisconnect).not.toHaveBeenCalled();
+    expect(
+      await isolated.db`select title from allrice_chat_sessions where id=${first.threadId}`,
+    ).toEqual([{ title: 'Renamed in native' }]);
+
+    await writeDEntryAccountSessionMetadata(
+      f.context,
+      first,
+      f.initial,
+      { archived: true },
+      signal,
+      async () => ({ archived: true }),
+    );
+    const archived = await readDEntrySessionArchivePage(
+      f.context,
+      first.workspaceId,
+      {
+        archivedOnly: true,
+        employeeInstanceId: first.employeeInstanceId,
+      },
+    );
+    expect(archived.sessions).toEqual([
+      expect.objectContaining({
+        id: first.threadId,
+        title: 'Renamed in native',
+        archivedAt: expect.any(String),
+      }),
+    ]);
+    const document = await readDEntryAccountDirectory(
+      f.context,
+      first,
+      f.initial.vmId,
+      signal,
+      { allowArchivedAnchor: true },
+    );
+    expect(
+      document.roots.some(({ threadId }) => threadId === first.threadId),
+    ).toBe(false);
+    await writeDEntryAccountSessionMetadata(
+      f.context,
+      first,
+      f.initial,
+      { archived: false },
+      signal,
+      async () => ({ archived: false }),
+    );
+    const restored = await readDEntrySessionArchivePage(
+      f.context,
+      first.workspaceId,
+      {
+        archivedOnly: true,
+        employeeInstanceId: first.employeeInstanceId,
+      },
+    );
+    expect(restored.sessions).toEqual([]);
+
+    const replacement = await f.takeover(true);
+    expect(replacement.generation).not.toBe(f.initial.generation);
+    const deliver = vi.fn(async () => 'native ACK');
+    await expect(
+      authority.dispatch(
+        f.context,
+        replacement,
+        target,
+        binding.nativeSessionId,
+        signal,
+        deliver,
+      ),
+    ).rejects.toThrow('D_ENTRY_ACCOUNT_HOST_FENCE');
+    expect(deliver).not.toHaveBeenCalled();
+    const current = createEmployeeSessionAuthority(
+      f.sessionNative,
+      replacement,
+      true,
+    );
+    await expect(
+      current.dispatch(
+        f.context,
+        replacement,
+        target,
+        binding.nativeSessionId,
+        signal,
+        deliver,
+      ),
+    ).resolves.toBe('native ACK');
+    expect(deliver).toHaveBeenCalledOnce();
+  });
+
+  it('uses A5 occurrence authority at schedule enqueue and again before the A4 native inbox write', async () => {
+    const f = await setup();
+    const gate = createDEntryCutoverGateStore(isolated.db);
+    if (!(await gate.read()).gate) {
+      const plan = {
+        cutoverId: randomUUID(),
+        generation: '41',
+        fence: randomUUID(),
+        plan: 'a'.repeat(64),
+      };
+      await gate.freeze(plan);
+      const receipt = 'b'.repeat(64);
+      await gate.openOnce(plan, receipt, async () => receipt);
+    }
+    const store = createDEntryAccountHostStore(isolated.db, undefined, {
+      requireCutover: true,
+    });
+    const queue = createDEntryTaskQueue(isolated.db, store, {
+      requireCutover: true,
+    });
+    await queue.configureAccount(f.initial.personId, 1);
+    await f.prompt(f.a);
+    const reserved = (await queue.reserve(f.initial))!;
+    const armed = (await queue.arm(f.initial, reserved, 'dispatch'))!;
+    const active = acceptance(armed);
+    await queue.accepted(f.initial, armed, active);
+    const trustedOccurrence = randomUUID();
+    const withdrawnOccurrence = randomUUID();
+    f.scheduled.set(trustedOccurrence, f.b.nativeSessionId);
+    f.scheduled.set(withdrawnOccurrence, f.b.nativeSessionId);
+    const deny = async () => {
+      throw new DataAccessError('authorization_denied');
+    };
+    const freeze = randomUUID();
+    const writer = vi.spyOn(store, 'withWriter');
+    await isolated.db`update person_virtual_machines set lease_owner=${freeze},
+      lease_expires_at=clock_timestamp()+interval '30 seconds'
+      where person_id=${f.initial.personId}`;
+    const runtime = createAccountTaskRuntime({
+      host: f.initial,
+      lifetime: signal,
+      store,
+      authorizePrompt: deny,
+      businessProof: {
+        assertSource: deny,
+        assertBuiltinModule: deny,
+        async assertScheduleAdmission(occurrence, binding) {
+          if (f.scheduled.get(occurrence) !== binding.nativeSessionId)
+            await deny();
+        },
+      },
+      ports: {
+        sessionAuthority: f.sessionAuthority,
+        sessionNative: f.sessionNative,
+        recoveryAuthority: { withCurrent: deny },
+        nativeInbox: { send: f.send, observe: f.observe, resume: f.resume },
+      },
+    });
+    const enqueue = (nativeSessionId: string, requestId: string) =>
+      runtime.enqueueSchedule(
+        nativeSessionId,
+        { requestId, input: {} },
+        signal,
+      );
+    try {
+      await vi.waitFor(async () => {
+        const attempts = await Promise.allSettled(
+          writer.mock.results.map(({ value }) => value),
+        );
+        expect(attempts).toContainEqual({
+          status: 'rejected',
+          reason: expect.objectContaining({
+            message: 'D_ENTRY_ACCOUNT_HOST_FENCE',
+          }),
+        });
+      });
+      await isolated.db`update person_virtual_machines set lease_owner=null,
+        lease_expires_at=null where person_id=${f.initial.personId} and lease_owner=${freeze}`;
+      expect(runtime.revoked.aborted).toBe(false);
+      await expect(
+        enqueue(f.a.nativeSessionId, trustedOccurrence),
+      ).rejects.toMatchObject({
+        code: 'authorization_denied',
+      });
+      const withdrawn = await enqueue(f.b.nativeSessionId, withdrawnOccurrence);
+      const accepted = await enqueue(f.b.nativeSessionId, trustedOccurrence);
+      await expect(
+        enqueue(f.b.nativeSessionId, trustedOccurrence),
+      ).resolves.toEqual(accepted);
+      expect(await f.state(withdrawn.id)).toBe('queued');
+      expect(await f.state(accepted.id)).toBe('queued');
+      expect(f.send).not.toHaveBeenCalled();
+      f.scheduled.delete(withdrawnOccurrence);
+      await expect(
+        queue.terminal(
+          f.initial,
+          armed,
+          'succeeded',
+          'fixture-terminal',
+          active,
+        ),
+      ).resolves.toBe(true);
+
+      await vi.waitFor(
+        async () => {
+          expect(await f.state(withdrawn.id)).toBe('failed');
+          expect(await f.state(accepted.id)).toBe('running');
+        },
+        { timeout: 6000 },
+      );
+      expect(f.send.mock.calls.map(([task]) => task.id)).toEqual([accepted.id]);
+      const [task] = f.send.mock.lastCall!;
+      const receipt = (await f.send.mock.results[0]!.value) as ReturnType<
+        typeof acceptance
+      >;
+      await expect(
+        runtime.finish(task, {
+          ...receipt,
+          kind: 'succeeded',
+          acceptance: receipt,
+        }),
+      ).resolves.toBe(true);
+      expect(await f.state(accepted.id)).toBe('succeeded');
+    } finally {
+      writer.mockRestore();
+      await runtime.close();
+    }
+  }, 30_000);
+  async function openModelGate() {
+    const gate = createDEntryCutoverGateStore(isolated.db);
+    if (!(await gate.read()).gate) {
+      const plan = {
+        cutoverId: randomUUID(),
+        generation: '41',
+        fence: randomUUID(),
+        plan: 'a'.repeat(64),
+      };
+      await gate.freeze(plan);
+      const receipt = 'b'.repeat(64);
+      await gate.openOnce(plan, receipt, async () => receipt);
+    }
+  }
+
+  it('requires exact A3/A4 native acceptance and applies A5 to the production account model', async () => {
+    const f = await setup();
+    await openModelGate();
+    const queue = createDEntryTaskQueue(isolated.db, f.hostStore);
+    const login = f.context;
+    const task = await queue.enqueuePrompt(
+      login,
+      f.a,
+      { requestId: 'model-source', input: {} },
+      signal,
+    );
+    const held = await queue.reserve(f.initial);
+    if (!held) throw Error('Missing fixture reservation');
+    const armed = await queue.arm(f.initial, held, 'dispatch');
+    if (!armed?.attempt) throw Error('Missing fixture attempt');
+    const accepted = acceptance(armed);
+    await queue.accepted(f.initial, armed, accepted);
+
+    const guest = {
+      modelAdapterId: 'd'.repeat(64),
+      nativeInstanceId: randomUUID(),
+      revoked: signal,
+      readNativeAttemptFor: vi.fn(async () => ({
+        kind: 'assistant' as const,
+        id: randomUUID(),
+        turn: 1,
+        cursor: SessionSeq(accepted.cursor),
+        sourceTurn: 1,
+        rootSessionId: f.a.nativeSessionId,
+        delegated: false,
+        inheritedPromptIndexes: [],
+        observation: null,
+        recipient: 'e'.repeat(43),
+        prompts: [
+          {
+            sessionId: f.a.nativeSessionId,
+            messageId: accepted.messageId,
+            requestId: task.id,
+            scopeId: randomUUID(),
+            turn: 1,
+          },
+        ],
+        promptIds: ['model-source'],
+        scheduled: undefined,
+      })),
+      readScheduleCatalog: vi.fn(async () => []),
+      readScheduleDelivery: vi.fn(async () => undefined),
+      readManagedModelImageFor: vi.fn(async () => {
+        throw Error('No image in the fixture');
+      }),
+    };
+    const authorize = createProductionAccountModel({
+      runJournalOwners: () => [],
+      currentModel: async () => ({
+        key: f.initial,
+        guest,
+        sessions: f.sessionNative,
+        readAcceptedMessage: async () => null,
+      }),
+    });
+    const selector = {
+      sessionId: f.a.nativeSessionId,
+      adapterId: guest.modelAdapterId,
+      recipient: 'e'.repeat(43),
+    };
+    await expect(
+      authorize(f.initial, selector, 'assistant', signal),
+    ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+    const native = await guest.readNativeAttemptFor();
+    guest.readNativeAttemptFor.mockResolvedValue({
+      ...native,
+      prompts: [{ ...native.prompts[0]!, requestId: 'model-source' }],
+    });
+    await expect(
+      authorize(
+        f.initial,
+        { ...selector, recipient: 'f'.repeat(43) },
+        'assistant',
+        signal,
+      ),
+    ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+    const admitted = await authorize(f.initial, selector, 'assistant', signal);
+    expect(admitted.execution.runId).toBe(task.id);
+    expect(admitted.context.sessionId).toBe(login.sessionId);
+    const binding = await admitted.bind(
+      {
+        context: admitted.context,
+        vm: f.initial,
+        execution: admitted.execution,
+        employeeInstanceId: f.a.employeeInstanceId,
+        employeeRelease: admitted.identity.employeeVersionId,
+        allriceThreadRef: f.a.threadId,
+        native: {
+          instanceId: guest.nativeInstanceId,
+          profile: guest.modelAdapterId,
+          sessionId: f.a.nativeSessionId,
+          rootSessionId: f.a.nativeSessionId,
+          parentSessionId: null,
+          callId: randomUUID(),
+        },
+        executionGeneration: '4.0',
+        gatewayRelease: 'fixture',
+        provider: 'deepseek',
+        model: 'fixture',
+      },
+      signal,
+    );
+    await binding.assertCanIssue(signal);
+    await revokeSession(f.login.token);
+    await expect(binding.assertCanIssue(signal)).rejects.toMatchObject({
+      code: 'authorization_denied',
+    });
+  });
+
+  it.each(['schedule', 'mixed'] as const)(
+    'admits every accepted schedule contributor on one A4 slot for a %s turn',
+    async (mode) => {
+      const f = await setup();
+      await openModelGate();
+      const queue = createDEntryTaskQueue(isolated.db, f.hostStore);
+      await queue.configureAccount(f.initial.personId, 1);
+      const requestId = 'mixed-source';
+      const human =
+        mode === 'mixed'
+          ? await queue.enqueuePrompt(
+              f.context,
+              f.a,
+              { requestId, input: {} },
+              signal,
+            )
+          : undefined;
+      let promptMessage: ReturnType<typeof acceptance> | undefined;
+      if (human) {
+        const reserved = (await queue.reserve(f.initial))!;
+        const armed = (await queue.arm(f.initial, reserved, 'dispatch'))!;
+        promptMessage = acceptance(armed);
+        await queue.accepted(f.initial, armed, promptMessage);
+      }
+      const at = '2026-11-30T17:45:00.000Z';
+      const makeScheduleMessage = (cursor: number, batch: number) => {
+        const messageId = MessageId(randomUUID());
+        const catalog = Array.from(
+          { length: batch },
+          () =>
+            ({
+              ...createEveryScheduleRecord(
+                ScheduleId(randomUUID()),
+                'Reminder',
+                60,
+                Date.parse(at),
+                'Scheduled fixture',
+              ),
+              sessionId: SessionId(f.a.nativeSessionId),
+              status: 'active',
+              lastDelivery: { messageId, scheduledAt: at, deliveredAt: at },
+            }) satisfies ScheduleCatalogEntry,
+        );
+        const scheduleIds = catalog.map(({ id }) => id);
+        const digest = createHash('sha256')
+          .update(
+            renderRecurringReminderBatchFraming(
+              catalog.map((record) => ({ record, occurrenceAt: at })),
+            ),
+          )
+          .digest('hex');
+        return {
+          catalog,
+          receipt: { receiptId: digest, messageId, cursor, scheduleIds },
+          native: { messageId, scheduleIds, digest },
+        };
+      };
+      const first = makeScheduleMessage(23, 2);
+      const second = makeScheduleMessage(25, 1);
+      const schedule = { turn: 1, messages: [first.receipt, second.receipt] };
+      const acceptedMessages = new Map([
+        [first.receipt.messageId, first.receipt],
+      ]);
+      let adopted = [first.native, second.native];
+      const lifetime = new AbortController();
+      const scopeId = randomUUID();
+      let nativeTurn = 1;
+      let attemptId = randomUUID();
+      const guest = {
+        modelAdapterId: 'd'.repeat(64),
+        nativeInstanceId: randomUUID(),
+        revoked: lifetime.signal,
+        readNativeAttemptFor: vi.fn(async () => ({
+          kind: 'assistant' as const,
+          id: attemptId,
+          turn: nativeTurn,
+          cursor: SessionSeq(44),
+          sourceTurn: nativeTurn,
+          rootSessionId: f.a.nativeSessionId,
+          delegated: false,
+          inheritedPromptIndexes: [],
+          observation: null,
+          recipient: 'e'.repeat(43),
+          prompts: promptMessage
+            ? [
+                {
+                  messageId: promptMessage.messageId,
+                  sessionId: f.a.nativeSessionId,
+                  requestId,
+                  scopeId,
+                  turn: nativeTurn,
+                },
+              ]
+            : [],
+          promptIds: promptMessage ? [requestId] : [],
+          scheduled: adopted,
+        })),
+        readScheduleCatalog: vi.fn(
+          async (): Promise<ScheduleCatalogEntry[]> => [
+            ...first.catalog,
+            ...second.catalog,
+          ],
+        ),
+        readScheduleDelivery: vi.fn(async () => undefined),
+        readManagedModelImageFor: vi.fn(async () => {
+          throw Error('No image in the fixture');
+        }),
+      };
+      const readAcceptedMessage = vi.fn(
+        async (_id: string, messageId: string) =>
+          [...acceptedMessages.values()].find(
+            (receipt) => receipt.messageId === messageId,
+          ) ?? null,
+      );
+      const current = createProductionPersonVmAuthority(lifetime.signal);
+      const execution = createProductionNativeModelExecution();
+      type Attach = typeof execution.attach;
+      const reserveNativeModelCall =
+        vi.fn<Parameters<Attach>[0]['reserveNativeModelCall']>();
+      const issueReference: Parameters<Attach>[0]['issueReference'] = async (
+        call,
+        active,
+        issue,
+      ) => {
+        await current.authority.authorize(call.context, 'read', active);
+        return issue(active);
+      };
+      const issueCall = vi.fn(async () => 'fixture-reference');
+      const selection = { provider: 'deepseek' as const, model: 'fixture' };
+      const attached = await execution.attach(
+        {
+          lifetime: lifetime.signal,
+          current,
+          issueReference,
+          reserveNativeModelCall,
+          providers: { applicationBuild: { manifestDigest: 'fixture-build' } },
+          account: {
+            runJournalOwners: () => [],
+            currentModel: async () => ({
+              key: f.initial,
+              guest,
+              sessions: f.sessionNative,
+              readAcceptedMessage,
+            }),
+          },
+        } as unknown as Parameters<Attach>[0],
+        {
+          routeRevoked: lifetime.signal,
+          route: {
+            ...selection,
+            transport: 'sse',
+            classify: () => null,
+          },
+          assertRouteCurrent: async () => lifetime.signal,
+          bindReference() {},
+          issueCall,
+          confirmTransportStopped: vi.fn(),
+          readModelMetadata: vi.fn(),
+        },
+      );
+
+      async function issue() {
+        const content = Buffer.from(
+          JSON.stringify({
+            sessionId: f.a.nativeSessionId,
+            adapterId: guest.modelAdapterId,
+            recipient: 'e'.repeat(43),
+            ...selection,
+          }),
+        );
+        const request = Object.assign(Readable.from([content]), {
+          headers: {
+            'content-length': String(content.length),
+            'content-type': 'application/json',
+          },
+          method: 'POST',
+          httpVersionMajor: 1,
+          httpVersionMinor: 1,
+        }) as IncomingMessage;
+        const response = new ServerResponse(request);
+        const ref = await attached.references![0]!.resolve!(
+          request,
+          f.initial,
+          signal,
+        );
+        await ref.dispatch(response, signal);
+        return response.statusCode;
+      }
+      try {
+        // The first native receipt alone must not open a paid call.
+        await expect(issue()).rejects.toMatchObject({
+          code: 'AUTHORIZATION_DENIED',
+        });
+        expect(reserveNativeModelCall).not.toHaveBeenCalled();
+        expect(await queue.readHostActivity(f.initial)).toEqual({
+          queued: 0,
+          active: human ? 1 : 0,
+          uncertain: 0,
+        });
+        adopted = [first.native];
+        await expect(issue()).resolves.toBe(200);
+        const runId = reserveNativeModelCall.mock.calls[0]![0].execution.runId;
+        if (human) expect(runId).toBe(human.id);
+        const found = await queue.readModelAdmission(
+          f.initial,
+          f.a,
+          human ? 'prompt' : 'schedule',
+          promptMessage?.messageId ?? first.receipt.messageId,
+          44,
+          undefined,
+          { ...schedule, messages: [first.receipt] },
+        );
+        expect(found?.id).toBe(runId);
+
+        // A later step can adopt another schedule without changing the Run
+        // anchor. Both original exact receipts survive in its durable ledger.
+        acceptedMessages.set(second.receipt.messageId, second.receipt);
+        adopted = [first.native, second.native];
+        attemptId = randomUUID();
+        await expect(issue()).resolves.toBe(200);
+        expect(issueCall).toHaveBeenCalledTimes(2);
+        expect(reserveNativeModelCall).toHaveBeenCalledTimes(2);
+        expect(reserveNativeModelCall.mock.calls[1]![0].execution.runId).toBe(
+          runId,
+        );
+        expect(
+          await isolated.db`select execution_spec from allrice_runs where id=${runId}`,
+        ).toEqual([
+          {
+            execution_spec: expect.objectContaining(
+              human
+                ? {
+                    source: 'dsh-native-prompt',
+                    loginSessionId: f.context.sessionId,
+                  }
+                : {
+                    source: 'dsh-native-schedule',
+                    scheduledMessageIds: [first.receipt.messageId],
+                  },
+            ),
+          },
+        ]);
+        expect(await queue.readHostActivity(f.initial)).toEqual({
+          queued: 0,
+          active: 1,
+          uncertain: 0,
+        });
+        expect(
+          await isolated.db`select payload from allrice_run_events
+          where run_id=${runId} and event_type='step.started' order by sequence`,
+        ).toEqual([
+          {
+            payload: expect.objectContaining({
+              accountScheduleTurn: 1,
+              accountScheduleContributors: [first.receipt],
+            }),
+          },
+          {
+            payload: expect.objectContaining({
+              accountScheduleTurn: 1,
+              accountScheduleContributors: schedule.messages,
+            }),
+          },
+        ]);
+
+        nativeTurn = 2;
+        attemptId = randomUUID();
+        await expect(issue()).rejects.toMatchObject({
+          code: 'authorization_denied',
+        });
+        nativeTurn = 1;
+        acceptedMessages.set(second.receipt.messageId, {
+          ...second.receipt,
+          cursor: 27,
+        });
+        await expect(issue()).rejects.toMatchObject({
+          code: 'authorization_denied',
+        });
+        acceptedMessages.set(second.receipt.messageId, second.receipt);
+        guest.readScheduleCatalog.mockResolvedValue([
+          ...first.catalog,
+          { ...second.catalog[0]!, status: 'inactive' },
+        ]);
+        await expect(issue()).rejects.toMatchObject({
+          code: 'AUTHORIZATION_DENIED',
+        });
+        expect(reserveNativeModelCall).toHaveBeenCalledTimes(2);
+        expect(issueCall).toHaveBeenCalledTimes(2);
+        await expect(
+          queue.readModelAdmission(
+            f.initial,
+            f.b,
+            human ? 'prompt' : 'schedule',
+            promptMessage?.messageId ?? first.receipt.messageId,
+            44,
+            undefined,
+            schedule,
+          ),
+        ).resolves.toBeNull();
+        const other = makeScheduleMessage(26, 1);
+        await expect(
+          queue.adoptDeliveredSchedule(
+            f.initial,
+            f.b,
+            { turn: 1, messages: [other.receipt] },
+            44,
+            async () => {},
+            signal,
+          ),
+        ).rejects.toMatchObject({ code: 'authorization_denied' });
+        expect(await queue.reserve(f.initial)).toBeNull();
+        f.observe.mockResolvedValue({
+          ...witness(found!),
+          kind: 'succeeded',
+          acceptance: promptMessage ?? first.receipt,
+        });
+        await f.worker().observeRunning(signal);
+        expect(await f.state(runId)).toBe('running');
+        // The real A5 origin is already written. Settle its journal projection
+        // in this fixture, then observe the same exact native terminal again.
+        await isolated.db`update allrice_runs set state='succeeded' where id=${runId}`;
+        await f.worker().observeRunning(signal);
+        expect(await f.state(runId)).toBe('succeeded');
+        expect(await queue.readHostActivity(f.initial)).toEqual({
+          queued: 0,
+          active: 0,
+          uncertain: 0,
+        });
+      } finally {
+        await attached.close();
+        await current.close();
+      }
+    },
+  );
 });

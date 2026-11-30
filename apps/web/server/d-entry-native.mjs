@@ -12,6 +12,7 @@ import {
   dEntryPageReconnectHeader,
   dEntryPageReconnectProtocol,
   DEntryNativeOwnerRequestSchema,
+  UuidSchema,
 } from '@allrice/contracts';
 import { createPendingWork } from './pending-work.mjs';
 
@@ -31,7 +32,9 @@ export function createDEntryNativeGateway({
   let stopping = false,
     closing;
   const matches = (request) =>
-    request.url?.split('?')[0] === '/api/v1/d-entry/native-mux';
+    ['/api/v1/d-entry/native-mux', '/api/v1/d-entry/account-mux'].includes(
+      request.url?.split('?')[0],
+    );
   return {
     matches,
     upgrade(request, socket, head) {
@@ -74,7 +77,8 @@ export function createDEntryNativeGateway({
           )
             throw Error('D_ENTRY_ORIGIN');
           const url = new URL(request.url, origin);
-          const page = url.searchParams.has('carrier');
+          const account = url.pathname === '/api/v1/d-entry/account-mux';
+          const page = !account && url.searchParams.has('carrier');
           const protocols = request.headers['sec-websocket-protocol']
             ?.split(',')
             .map((value) => value.trim());
@@ -89,19 +93,38 @@ export function createDEntryNativeGateway({
             throw Error('D_ENTRY_SELECTORS');
           const selectors = Object.fromEntries(url.searchParams);
           const { organizationId, ...selection } = selectors;
-          const input = page
-            ? (() => {
-                const { carrier, organizationId, scopeId, warm, ...selection } =
-                  DEntryPageMuxQuerySchema.parse(selectors);
-                return { carrier, organizationId, selection, scopeId, warm };
-              })()
-            : DEntryNativeOwnerRequestSchema.parse({
-                organizationId,
-                selection,
-              });
+          const accountSelectors = account
+            ? {
+                accountId: UuidSchema.parse(selectors.accountId),
+                organizationId: UuidSchema.parse(organizationId),
+                workspaceId: UuidSchema.parse(selectors.workspaceId),
+              }
+            : undefined;
+          if (account && (Object.keys(selectors).length !== 3 || protocols))
+            throw Error('D_ENTRY_ACCOUNT_SELECTORS');
+          const input = accountSelectors
+            ? {
+                organizationId: accountSelectors.organizationId,
+                selection: { workspaceId: accountSelectors.workspaceId },
+              }
+            : page
+              ? (() => {
+                  const {
+                    carrier,
+                    organizationId,
+                    scopeId,
+                    warm,
+                    ...selection
+                  } = DEntryPageMuxQuerySchema.parse(selectors);
+                  return { carrier, organizationId, selection, scopeId, warm };
+                })()
+              : DEntryNativeOwnerRequestSchema.parse({
+                  organizationId,
+                  selection,
+                });
           if (input.warm && (input.scopeId || !input.selection.threadId))
             throw Error('D_ENTRY_WARM_SELECTION');
-          if (!page && !input.selection.threadId)
+          if (!account && !page && !input.selection.threadId)
             throw Error('D_ENTRY_THREAD_REQUIRED');
           // This name is the existing Web session cookie (identity/session.ts),
           // not a native Cookie. The actual Web probe and Worker authenticate it.
@@ -117,11 +140,14 @@ export function createDEntryNativeGateway({
           rejection = 503;
           // Only our own Web loopback receives the original browser Cookie;
           // portal and current tenant authentication stays at its normal owner.
-          const probeUrl = page
-            ? `/api/v1/d-entry/identity?${new URLSearchParams(input.selection)}`
-            : '/api/v1/d-entry/native-owner';
+          const probeUrl = accountSelectors
+            ? '/api/v1/d-entry/account/admission?' +
+              new URLSearchParams(accountSelectors)
+            : page
+              ? `/api/v1/d-entry/identity?${new URLSearchParams(input.selection)}`
+              : '/api/v1/d-entry/native-owner';
           response = await probe(`http://127.0.0.1:${port}${probeUrl}`, {
-            method: page ? 'GET' : 'POST',
+            method: page || account ? 'GET' : 'POST',
             redirect: 'error',
             signal: abort.signal,
             headers: {
@@ -132,7 +158,7 @@ export function createDEntryNativeGateway({
               'x-allrice-organization-id': input.organizationId,
               'x-allrice-workspace-id': input.selection.workspaceId,
             },
-            ...(!page && { body: JSON.stringify(input.selection) }),
+            ...(!page && !account && { body: JSON.stringify(input.selection) }),
           });
           if (!response.ok) {
             const status = [401, 403, 404].includes(response.status)
@@ -141,20 +167,21 @@ export function createDEntryNativeGateway({
             await rejectHttp(status);
             return;
           }
-          const result = await response.json();
-          const mount = page
-            ? undefined
-            : DEntryMountSchema.parse(result.mount);
+          const result = account ? undefined : await response.json();
+          const mount =
+            page || account ? undefined : DEntryMountSchema.parse(result.mount);
           const identity =
+            accountSelectors ??
             mount?.identity ??
             DEntryIdentityResultSchema.parse(result).identity;
           if (
-            identity.organizationId !== input.organizationId ||
-            identity.workspaceId !== input.selection.workspaceId ||
-            identity.employeeInstanceId !==
-              input.selection.employeeInstanceId ||
-            identity.threadId !== (input.selection.threadId ?? null) ||
-            (mount && mount.executionGeneration !== '4.0')
+            !account &&
+            (identity.organizationId !== input.organizationId ||
+              identity.workspaceId !== input.selection.workspaceId ||
+              identity.employeeInstanceId !==
+                input.selection.employeeInstanceId ||
+              identity.threadId !== (input.selection.threadId ?? null) ||
+              (mount && mount.executionGeneration !== '4.0'))
           )
             throw Error('D_ENTRY_BINDING');
           const base = new URL(
@@ -169,15 +196,22 @@ export function createDEntryNativeGateway({
             base.hash
           )
             throw Error('D_ENTRY_WORKER');
-          const target = new URL('/internal/d-entry/native-mux', base);
+          const target = new URL(
+            account
+              ? '/internal/d-entry/account/mux'
+              : '/internal/d-entry/native-mux',
+            base,
+          );
           target.protocol = base.protocol === 'https:' ? 'wss:' : 'ws:';
-          target.search = new URLSearchParams({
-            organizationId: identity.organizationId,
-            ...input.selection,
-            ...(page && { carrier: 'page' }),
-            ...(input.scopeId && { scopeId: input.scopeId }),
-            ...(input.warm && { warm: input.warm }),
-          }).toString();
+          target.search = new URLSearchParams(
+            accountSelectors ?? {
+              organizationId: identity.organizationId,
+              ...input.selection,
+              ...(page && { carrier: 'page' }),
+              ...(input.scopeId && { scopeId: input.scopeId }),
+              ...(input.warm && { warm: input.warm }),
+            },
+          ).toString();
           abort.signal.throwIfAborted();
           worker = connect(target, {
             headers: {
@@ -192,6 +226,17 @@ export function createDEntryNativeGateway({
             },
             followRedirects: false,
           });
+          const messages = (ws) =>
+            on(ws, 'message', {
+              signal: abort.signal,
+              close: ['close'],
+              highWaterMark: 1,
+              lowWaterMark: 1,
+            });
+          // The account Host can publish current authority in the same TCP
+          // read as the Worker Upgrade, before the browser peer has opened.
+          const accountDownlink = account ? messages(worker) : undefined;
+          let accountCloseCode = 1000;
           // An older Worker may accept the socket without implementing
           // reconnect. Only a positive response from the fixed Worker
           // permits the browser to send the newer commands.
@@ -203,15 +248,19 @@ export function createDEntryNativeGateway({
                 dEntryPageReconnectProtocol;
           });
           workerClosed = new Promise((resolve) =>
-            worker.once('close', resolve),
+            worker.once('close', (code) => {
+              if (account && [4401, 4403].includes(code))
+                accountCloseCode = code;
+              resolve();
+            }),
           );
           const terminate = () => worker.terminate();
           abort.signal.addEventListener('abort', terminate, { once: true });
           // Let an accepted page owner forward its exact closed/end frames
           // already delivered before the Worker WebSocket close event.
-          if (!page || input.scopeId) worker.once('close', stop);
+          if ((!page && !account) || input.scopeId) worker.once('close', stop);
           worker.on('error', stop);
-          if (page)
+          if (page || account)
             worker.once('unexpected-response', (_, response) => {
               if ([400, 401, 403, 404, 503].includes(response.statusCode))
                 rejection = response.statusCode;
@@ -267,7 +316,7 @@ export function createDEntryNativeGateway({
             });
             peer.once('close', stop);
             peer.on('error', stop);
-            if (page && !abort.signal.aborted) {
+            if ((page || account) && !abort.signal.aborted) {
               // Each WebSocket hop has its own pong deadline. Control frames
               // never reach the native RPC stream or prove owner closure.
               const pongs = new Map([
@@ -301,13 +350,8 @@ export function createDEntryNativeGateway({
                 { once: true },
               );
             }
-            const forward = async (from, to) => {
-              for await (const [message, binary] of on(from, 'message', {
-                signal: abort.signal,
-                close: ['close'],
-                highWaterMark: 1,
-                lowWaterMark: 1,
-              })) {
+            const forward = async (frames, to) => {
+              for await (const [message, binary] of frames) {
                 if (binary) throw Error('D_ENTRY_MUX_BINARY');
                 abort.signal.throwIfAborted();
                 await new Promise((resolve, reject) =>
@@ -318,8 +362,14 @@ export function createDEntryNativeGateway({
               }
             };
             const [, downlink] = await Promise.allSettled([
-              forward(peer, worker).finally(stop),
-              forward(worker, peer).finally(stop),
+              forward(messages(peer), worker).finally(stop),
+              forward(accountDownlink ?? messages(worker), peer)
+                .then(async () => {
+                  if (!account || abort.signal.aborted) return;
+                  peer.close(accountCloseCode);
+                  await browserClosed;
+                })
+                .finally(stop),
             ]);
             if (page && !input.scopeId && downlink.status === 'fulfilled') {
               // Follow the actual delivered native frames with the normal
@@ -329,6 +379,7 @@ export function createDEntryNativeGateway({
               await browserClosed;
             }
           } finally {
+            await accountDownlink?.return();
             abort.signal.removeEventListener('abort', terminate);
           }
         } catch {

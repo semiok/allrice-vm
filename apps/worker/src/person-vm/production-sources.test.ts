@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
+import { IncomingMessage, ServerResponse } from 'node:http';
+import { Socket } from 'node:net';
 import { afterEach, expect, it, vi } from 'vitest';
 import type * as Database from '@allrice/database';
 import { modelBinding } from '../../../../packages/model-gateway/src/gateway.fixture.js';
@@ -148,6 +150,7 @@ function fixture(useOpenAi = false) {
     authority: { context: vi.fn(), allow: vi.fn() },
     bindModelCall,
     bindWebSearch: vi.fn(),
+    bindAccountControl: vi.fn(),
   });
   const nativeClose = vi.fn(async () => {});
   const authority = {
@@ -271,6 +274,84 @@ it.each([false, true])(
     expect(f.codexClose).toHaveBeenCalledTimes(1);
   },
 );
+
+it('installs the account model and only lets the private Guest route use its original operation context', async () => {
+  const f = fixture();
+  const { context } = f.issued;
+  const binding = f.issued.vm;
+  const signal = f.lifetime.signal;
+  const verify = vi.fn(async () => {});
+  const dispatch = vi.fn(async () => {});
+  const close = vi.fn(async () => {});
+  const releaseRead = vi.fn();
+  const releaseEgress = vi.fn();
+  const registerModelRead = vi.fn(() => releaseRead);
+  const bindAccountControl = vi.fn(() => releaseEgress);
+  io.egress.mockReturnValueOnce({
+    authority: { context: vi.fn(), allow: vi.fn() },
+    bindModelCall: f.bindModelCall,
+    bindWebSearch: vi.fn(),
+    bindAccountControl,
+  });
+  const sources = createProductionPersonVmSources({
+    authority: f.authority,
+    attach: f.attach,
+  });
+  const bound = await sources.bind({
+    ...f.host,
+    current: { ...f.host.current, registerModelRead },
+    account: {
+      currentModel: vi.fn(),
+      runJournalOwners: () => [],
+      controlService: {
+        id: 'account-control',
+        path: '/v1/account-control',
+        method: 'POST',
+        admissionOwner: 'service',
+        resolve: vi.fn(async () => ({
+          context,
+          assertCurrent: verify,
+          dispatch,
+          close,
+        })),
+      },
+    },
+  });
+  expect(io.entry).not.toHaveBeenCalled();
+  expect(io.wake).not.toHaveBeenCalled();
+  const request = new IncomingMessage(new Socket());
+  try {
+    const resolved = await bound.egress.services?.[0]?.resolve?.(
+      request,
+      binding,
+      signal,
+    );
+    expect(resolved?.context).toBe(context);
+    expect(registerModelRead).toHaveBeenCalledExactlyOnceWith(
+      context,
+      signal,
+      verify,
+    );
+    expect(bindAccountControl).toHaveBeenCalledExactlyOnceWith(
+      context,
+      binding,
+      signal,
+      verify,
+    );
+    const response = new ServerResponse(request);
+    await resolved?.dispatch(response, signal);
+    expect(verify).toHaveBeenCalledExactlyOnceWith(signal);
+    expect(dispatch).toHaveBeenCalledExactlyOnceWith(response, signal);
+    await resolved?.close?.();
+    expect(releaseRead).toHaveBeenCalledOnce();
+    expect(releaseEgress).toHaveBeenCalledOnce();
+    expect(close).toHaveBeenCalledOnce();
+  } finally {
+    request.destroy();
+    await bound.runtime.close();
+    await bound.egress.close();
+  }
+});
 
 it.each(['ready', 'failed', 'waiting'] as const)(
   'uses actual production slotted proof on direct and ticket HTTP paths after a sibling hot-add (%s)',

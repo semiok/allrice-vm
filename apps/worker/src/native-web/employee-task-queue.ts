@@ -404,6 +404,42 @@ export function createEmployeeTaskDispatcher(input: {
         await reconcile(recovered.task, active);
       return true;
     },
+    /** The native log owns terminal status, including an already delivered
+     * schedule admitted at model ingress. A missing read does not release
+     * the account or Session slot. A native terminal may precede the A5
+     * disposition, including after recovery; observe until both settle. */
+    async observeRunning(signal: AbortSignal) {
+      const active = AbortSignal.any([lifetime, signal]);
+      active.throwIfAborted();
+      const observedAttempts = (await queue.readActiveAttempts(host)).filter(
+        (task) =>
+          task.state === 'running' ||
+          task.state === 'recovering' ||
+          task.state === 'uncertain',
+      );
+      await Promise.all(
+        observedAttempts.map(async (task) => {
+          const observed = await nativeInbox
+            .observe(task, active)
+            .catch((error: unknown) => {
+              if (active.aborted) throw error;
+              // The next observation can retry this read on the same generation.
+              return null;
+            });
+          if (observed?.kind !== 'succeeded' && observed?.kind !== 'failed')
+            return;
+          assertWitness(task, observed);
+          assertDEntryTaskNativeAcceptance(observed.acceptance);
+          await queue.terminal(
+            host,
+            task,
+            observed.kind,
+            observed.receiptId,
+            observed.acceptance,
+          );
+        }),
+      );
+    },
     async recheckUncertain(executionId: string, signal: AbortSignal) {
       const active = AbortSignal.any([lifetime, signal]);
       active.throwIfAborted();

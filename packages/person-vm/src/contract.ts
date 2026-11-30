@@ -127,6 +127,14 @@ export type PersonVmActivity = Readonly<{
 }>;
 
 export interface PersonVmRuntimePort {
+  /** Account mode prepares the Guest in start(), then launches or attaches
+   * the account Host only after the physical VM and its lease are settled. */
+  afterAccountPhysicalStart?(
+    binding: PersonVmBinding,
+    check: (signal: AbortSignal) => Promise<void>,
+    signal: AbortSignal,
+    context?: RequestContext,
+  ): Promise<void>;
   /** Trusted MET267 guest plan injection, never a guest-selected policy. */
   memoryGuestPlan(
     binding: PersonVmBinding,

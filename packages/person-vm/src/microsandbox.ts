@@ -26,6 +26,11 @@ import {
 import { hostEnvironment, runCommand, type CommandRunner } from './process.ts';
 import {
   bootstrapMicrosandbox,
+  microsandboxPreparedLauncher,
+  microsandboxWebProbes,
+  stageAccountWebFiles,
+  readMicrosandboxJobExit,
+  readMicrosandboxJobInspection,
   spawnMicrosandboxManagedProbe,
 } from './microsandbox-bootstrap.ts';
 import {
@@ -65,6 +70,7 @@ import { LINUX_EMPLOYEE_GUEST } from './linux-employee-layout.ts';
 import type {
   PersonVmGuestBootstrapPort,
   PersonVmGuestCommand,
+  PersonVmGuestLaunchDispatch,
   PersonVmMemoryGuestPlan,
   PersonVmStartingScope,
 } from './guest-bootstrap.ts';
@@ -73,6 +79,7 @@ import {
   assertPreparedWebEndpoints,
   commitWebUpgrade,
   prepareWebEndpoints,
+  readPreparedWebEndpoints,
   readWebUpgrade,
   type PersonVmWebEndpointReceipt,
   type PersonVmWebRoster,
@@ -89,6 +96,12 @@ type NativePaths = {
   config: string;
   userHome: string;
   upgrade?: PersonVmWebEndpointReceipt['upgrade'];
+};
+
+type AccountArtifactScope = {
+  paths: NativePaths;
+  scope: PersonVmStartingScope;
+  requirePrivateMount: boolean;
 };
 type RestartMemoryRequest = Readonly<{
   binding: PersonVmBinding;
@@ -272,7 +285,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       image: string;
       /** Host-selected boot specification, scoped to this organization. */
       launch?: Readonly<{
-        organizationId: string;
+        organizationId?: string;
         profile: PersonVmLaunchProfile;
         artifactRoot: string;
         probeSha256: string;
@@ -560,21 +573,22 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     binding: PersonVmBinding,
     signal: AbortSignal,
     create = false,
-    home = this.homes.get(binding.vmId)?.home,
+    paths = this.homes.get(binding.vmId),
   ) {
     const c = this.options.readonlyDshDirectory;
+    const home = paths?.home;
     if (!c && !this.launch) {
       if (home) await assertNoReadonlyArtifactReference(home);
       return;
     }
     if (
+      !paths ||
       !home ||
-      (this.options.launch &&
+      (this.options.launch?.organizationId !== undefined &&
         this.options.launch.organizationId !== binding.organizationId)
     )
       throw new PersonVmError('PROVIDER_FAILED');
     const owner = this.options.launch?.workDisk;
-    const mount = this.homes.get(binding.vmId)?.config;
     // The retained read path has verified its on-disk config even when this
     // process has not reconstructed the live home map yet.
     const launch =
@@ -586,7 +600,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
           receipt: await issuePersonVmWorkDisk(
             owner,
             binding,
-            mount ? dirname(mount) : dirname(await readlink(home)),
+            dirname(paths.config),
             signal,
           ),
           binding,
@@ -641,6 +655,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     signal: AbortSignal,
     running = true,
     web?: PersonVmWebEndpointReceipt,
+    account?: AccountArtifactScope,
   ) {
     if (!this.options.readonlyDshDirectory && !this.launch && !web)
       return this.artifact(binding, signal);
@@ -649,6 +664,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       signal,
       running,
       web,
+      account,
     );
     return artifact;
   }
@@ -657,11 +673,14 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     signal: AbortSignal,
     running: boolean,
     web?: PersonVmWebEndpointReceipt,
+    account?: AccountArtifactScope,
   ) {
     const c = this.options.readonlyDshDirectory;
+    const name = this.name(binding, account?.paths);
     const [artifact, inspection] = await this.inspectWithArtifact(
       binding,
       signal,
+      account?.paths,
     );
     if (artifact.status === 'rejected') throw artifact.reason;
     if (inspection.status === 'rejected') throw inspection.reason;
@@ -669,7 +688,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     if (c || this.launch)
       assertReadonlyArtifactInspection(
         inspection.value,
-        this.name(binding),
+        name,
         c,
         running,
         this.options.readonlyCommandMemoryDirectory,
@@ -690,26 +709,29 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
         binding,
         verified,
         signal,
-        async () => {
+        async (active) => {
           const targets = mounts.map((mount) => mount.guest);
           if (verified.launch?.workDisk) targets.push('/');
-          let report = await this.readLiveMountReport(binding, signal, targets);
-          if (verified.launch?.workDisk && guestHasA2PrivateMount(report))
-            report = await this.readLiveMountReport(binding, signal, [
-              ...targets,
-              LINUX_EMPLOYEE_GUEST.private,
-            ]);
-          assertReadonlyGuestMounts(report, mounts);
-          const live: unknown = JSON.parse(
-            await this.command(
-              binding,
-              ['inspect', this.name(binding), '--format', 'json'],
-              signal,
-            ),
+          let report = await this.readLiveMountReport(
+            binding,
+            active,
+            targets,
+            account,
           );
+          if (verified.launch?.workDisk && guestHasA2PrivateMount(report))
+            report = await this.readLiveMountReport(
+              binding,
+              active,
+              [...targets, LINUX_EMPLOYEE_GUEST.private],
+              account,
+            );
+          if (account?.requirePrivateMount && !guestHasA2PrivateMount(report))
+            throw new PersonVmError('PROVIDER_FAILED');
+          assertReadonlyGuestMounts(report, mounts);
+          const live = await this.inspectJson(binding, active, account?.paths);
           assertReadonlyArtifactInspection(
             live,
-            this.name(binding),
+            name,
             c,
             true,
             this.options.readonlyCommandMemoryDirectory,
@@ -718,22 +740,22 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
           );
           return live;
         },
+        account?.paths,
       );
     }
-    if (web)
-      assertWebEndpointInspection(snapshot, this.name(binding), web, true);
+    if (web) assertWebEndpointInspection(snapshot, name, web, true);
     return [artifact.value, snapshot] as const;
   }
   private withWorkDisk<T>(
     binding: PersonVmBinding,
     artifact: Awaited<ReturnType<MicrosandboxPersonVm['artifact']>>,
     signal: AbortSignal,
-    operation: () => Promise<T>,
+    operation: (active: AbortSignal) => Promise<T>,
+    paths = this.homes.get(binding.vmId),
   ) {
     const owner = this.options.launch?.workDisk;
-    if (!owner) return operation();
+    if (!owner) return operation(signal);
     const disk = artifact?.launch?.workDisk;
-    const paths = this.homes.get(binding.vmId);
     if (!disk || !paths) throw new PersonVmError('PROVIDER_FAILED');
     return withVerifiedPersonVmWorkDisk(
       owner,
@@ -748,25 +770,28 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     binding: PersonVmBinding,
     signal: AbortSignal,
     targets: readonly string[],
+    account?: AccountArtifactScope,
   ) {
-    const paths = this.homes.get(binding.vmId);
+    const paths = account?.paths ?? this.homes.get(binding.vmId);
     if (!paths) throw new PersonVmError('PROVIDER_FAILED');
     const name = this.name(binding, paths);
     const cleanupTimeoutMs = this.options.jobCleanupTimeoutMs ?? 10_000;
     // The caller holds the physical lease. Detached exec only connects to a
     // running sandbox, unlike the foreground CLI which can implicitly boot it.
-    const scope = {
-      binding,
-      signal,
-      assertCurrent: async () => {
-        signal.throwIfAborted();
-        if (
-          paths !== this.homes.get(binding.vmId) ||
-          name !== this.name(binding)
-        )
-          throw new PersonVmError('LEASE_LOST');
-      },
-    };
+    const scope = account
+      ? { ...account.scope, signal }
+      : {
+          binding,
+          signal,
+          assertCurrent: async () => {
+            signal.throwIfAborted();
+            if (
+              paths !== this.homes.get(binding.vmId) ||
+              name !== this.name(binding)
+            )
+              throw new PersonVmError('LEASE_LOST');
+          },
+        };
     const job = await spawnMicrosandboxManagedProbe(
       {
         scope,
@@ -796,16 +821,29 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       throw new PersonVmError('PROVIDER_FAILED');
     return job.stdout(signal);
   }
-  private inspectWithArtifact(binding: PersonVmBinding, signal: AbortSignal) {
-    // Both reads can overlap under the same owner. Join the native CLI even
-    // when the sealed reference fails before the caller can touch the VM.
-    return Promise.allSettled([
-      this.artifact(binding, signal),
-      this.command(
-        binding,
-        ['inspect', this.name(binding), '--format', 'json'],
+  private async inspectJson(
+    binding: PersonVmBinding,
+    signal: AbortSignal,
+    paths = this.homes.get(binding.vmId),
+  ): Promise<unknown> {
+    if (!paths) throw new PersonVmError('PROVIDER_FAILED');
+    return JSON.parse(
+      await this.runWithPaths(
+        paths,
+        ['inspect', this.name(binding, paths), '--format', 'json'],
         signal,
-      ).then((output): unknown => JSON.parse(output)),
+      ),
+    );
+  }
+  private inspectWithArtifact(
+    binding: PersonVmBinding,
+    signal: AbortSignal,
+    paths = this.homes.get(binding.vmId),
+  ) {
+    // Join both reads even if the sealed reference rejects before the CLI.
+    return Promise.allSettled([
+      this.artifact(binding, signal, false, paths),
+      this.inspectJson(binding, signal, paths),
     ]);
   }
   private configurationBytes(
@@ -1004,7 +1042,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     signal.throwIfAborted();
     const paths = await this.readAttachedPaths(binding, mount);
     const directory = this.options.readonlyDshDirectory;
-    const artifact = await this.artifact(binding, signal, false, paths.home);
+    const artifact = await this.artifact(binding, signal, false, paths);
     if (!directory || !artifact) throw new PersonVmError('PROVIDER_FAILED');
     const command = (args: string[], active: AbortSignal, nonzero?: boolean) =>
       this.runWithPaths(paths, args, active, nonzero);
@@ -1153,6 +1191,11 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     if (web) await assertPreparedWebEndpoints(paths.home, binding, web);
     if ((await this.status(binding, signal)) !== 'absent')
       throw new PersonVmError('PROVIDER_FAILED');
+    await this.options.launch?.workDisk?.provisionFresh?.(
+      binding,
+      dirname(paths.config),
+      signal,
+    );
     const artifact = await this.artifact(binding, signal, true);
     if (this.options.publicImageCache) {
       const hasSeed = await this.options.seededPublicCache?.(
@@ -1212,8 +1255,8 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       ...this.networkArguments(receipt, web),
     );
     // No native idle-timeout: detached DSH jobs may be active without touching it.
-    await this.withWorkDisk(binding, artifact, signal, () =>
-      this.command(binding, args, signal),
+    await this.withWorkDisk(binding, artifact, signal, (active) =>
+      this.command(binding, args, active),
     );
     await this.assertArtifact(binding, signal);
   }
@@ -1402,11 +1445,11 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
         !matchesNativeMemory(saved.config, this.memoryMiB)
       )
         throw new PersonVmError('PROVIDER_FAILED');
-      await this.withWorkDisk(binding, artifact, signal, () =>
+      await this.withWorkDisk(binding, artifact, signal, (active) =>
         this.dispatchStart(
           binding,
           ['start', this.name(binding)],
-          signal,
+          active,
           onDispatch,
         ),
       );
@@ -1484,8 +1527,8 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
         throw new PersonVmError('PROVIDER_FAILED');
     }
     await assertCapacity();
-    await this.withWorkDisk(binding, stopped.artifact, active, () =>
-      this.dispatchStart(binding, ['start', name], active, onDispatch),
+    await this.withWorkDisk(binding, stopped.artifact, active, (custody) =>
+      this.dispatchStart(binding, ['start', name], custody, onDispatch),
     );
     await assertCapacity();
     const { value: started } = await inspect(active, true);
@@ -1621,7 +1664,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       const active = capacity?.signal ?? signal;
       await capacity?.assertCurrent();
       active.throwIfAborted();
-      await this.withWorkDisk(binding, artifact, active, () =>
+      await this.withWorkDisk(binding, artifact, active, (custody) =>
         this.dispatchStart(
           binding,
           [
@@ -1638,7 +1681,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
             ...this.mountArguments(artifact, '--volume'),
             ...this.networkArguments(egress, web),
           ],
-          active,
+          custody,
           onDispatch,
         ),
       );
@@ -1785,6 +1828,188 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     await this.command(binding, ['ping', this.name(binding)], signal);
     await this.inspectAndAssertArtifact(binding, signal, true);
   }
+  /** The production owner checks this before publishing the account entry.
+   * The mounted disk and Guest are still attested on the current VM lease. */
+  requireAccountLaunchProfile(): PersonVmLaunchProfile {
+    if (
+      !this.launch ||
+      !this.options.launch?.workDisk ||
+      !this.options.readonlyDshDirectory
+    )
+      throw new PersonVmError('PROVIDER_FAILED');
+    return this.launch;
+  }
+
+  /** Bind the selected profile to this compute and its inspected work and
+   * readonly volumes before exposing the A2 sandbox seal. */
+  async attestAccountGuest(
+    scope: PersonVmStartingScope,
+    profile: PersonVmLaunchProfile,
+    options: {
+      attachedMount: string;
+      stage: 'before-layout' | 'host-start';
+    },
+  ) {
+    const configured = this.requireAccountLaunchProfile();
+    if (
+      JSON.stringify(checkedPersonVmLaunchProfile(profile)) !==
+      JSON.stringify(configured)
+    )
+      throw new PersonVmError('PROVIDER_FAILED');
+    await scope.assertCurrent();
+    const paths = await this.accountPaths(scope, options.attachedMount);
+    const artifact = await this.assertArtifact(
+      scope.binding,
+      scope.signal,
+      true,
+      undefined,
+      { scope, paths, requirePrivateMount: options.stage === 'host-start' },
+    );
+    const guestRoot = this.options.readonlyDshDirectory?.guestDirectory;
+    const runtimeDigest = guestRoot?.slice('/opt/allrice/dsh/'.length);
+    if (
+      !guestRoot?.startsWith('/opt/allrice/dsh/') ||
+      !runtimeDigest ||
+      !/^[a-f0-9]{64}$/.test(runtimeDigest) ||
+      !artifact?.launch?.workDisk ||
+      !artifact?.sandboxSha256
+    )
+      throw new PersonVmError('PROVIDER_FAILED');
+    await scope.assertCurrent();
+    return {
+      runtimeDigest,
+      bwrapSha256: artifact.sandboxSha256,
+      cliSha256: artifact.cliSha256,
+    };
+  }
+
+  async openAccountWebGuest(
+    scope: PersonVmStartingScope,
+    attachedMount: string,
+  ) {
+    const paths = await this.accountPaths(scope, attachedMount);
+    const { binding, signal } = scope;
+    const receipt = await readPreparedWebEndpoints(paths.home, binding);
+    const name = this.name(binding, paths);
+    const options = {
+      scope,
+      name,
+      cleanupTimeoutMs: this.options.jobCleanupTimeoutMs ?? 10_000,
+      command: (args: string[], active: AbortSignal, nonzero?: boolean) =>
+        this.runWithPaths(paths, args, active, nonzero),
+    };
+    assertWebEndpointInspection(
+      JSON.parse(
+        await options.command(['inspect', name, '--format', 'json'], signal),
+      ),
+      name,
+      receipt,
+      true,
+    );
+    await scope.assertCurrent();
+    return {
+      receipt,
+      ...microsandboxWebProbes(options),
+      stage: (files: PersonVmMemoryGuestPlan['files']) =>
+        stageAccountWebFiles({
+          ...options,
+          files,
+          stagingRoot: paths.userHome,
+        }),
+    };
+  }
+
+  /** A restart uses the same attested VM, installed launcher and sandbox. */
+  async launchPreparedAccountGuest(
+    scope: PersonVmStartingScope,
+    plan: Pick<PersonVmMemoryGuestPlan, 'launcher' | 'env'>,
+    command: PersonVmGuestCommand,
+    profile: PersonVmLaunchProfile,
+    attachedMount: string,
+    dispatch: PersonVmGuestLaunchDispatch,
+  ) {
+    const seal = await this.attestAccountGuest(scope, profile, {
+      attachedMount,
+      stage: 'host-start',
+    });
+    const paths = await this.accountPaths(scope, attachedMount);
+    const readonly = this.options.readonlyDshDirectory;
+    if (!readonly) throw new PersonVmError('PROVIDER_FAILED');
+    const launch = microsandboxPreparedLauncher({
+      scope,
+      plan,
+      name: this.name(scope.binding, paths),
+      command: (args, signal, nonzero) =>
+        this.runWithPaths(paths, args, signal, nonzero),
+      cleanupTimeoutMs: this.options.jobCleanupTimeoutMs ?? 10_000,
+      retained: 'hot-retained',
+      dshSandbox: {
+        guestDirectory: readonly.guestDirectory,
+        sha256: seal.bwrapSha256,
+        cliSha256: seal.cliSha256,
+      },
+    });
+    return launch(command, dispatch);
+  }
+
+  private async accountPaths(
+    scope: PersonVmStartingScope,
+    attachedMount?: string,
+  ) {
+    await scope.assertCurrent();
+    const paths =
+      attachedMount === undefined
+        ? this.homes.get(scope.binding.vmId)
+        : await this.readAttachedPaths(scope.binding, attachedMount);
+    if (
+      !paths ||
+      (await this.predecessorStatuses(scope.binding, paths, scope.signal))
+        .selected !== 'running'
+    )
+      throw new PersonVmError('ACTIVITY_UNKNOWN');
+    await scope.assertCurrent();
+    return paths;
+  }
+
+  /** Observe only a durably acknowledged managed job. No new exec and no
+   * treating an absent job, missing socket, or audit timeout as a join. */
+  async inspectAccountGuestJob(
+    scope: PersonVmStartingScope,
+    jobId: string,
+    attachedMount?: string,
+  ) {
+    if (!jobId || jobId.length > 256 || /[\s\0]/.test(jobId))
+      throw new PersonVmError('PROVIDER_FAILED');
+    const paths = await this.accountPaths(scope, attachedMount);
+    const name = this.name(scope.binding, paths);
+    const inspect = (active: AbortSignal) =>
+      this.runWithPaths(
+        paths,
+        ['inspect', name, '--job', jobId, '--format', 'json'],
+        active,
+      ).then((output) => readMicrosandboxJobInspection(output, jobId));
+    const job = await inspect(scope.signal);
+    const joined =
+      job.state === 'exited'
+        ? readMicrosandboxJobExit(
+            await this.runWithPaths(
+              paths,
+              ['wait', name, '--job', jobId, '--format', 'json'],
+              scope.signal,
+              true,
+            ),
+          )
+        : null;
+    await scope.assertCurrent();
+    scope.signal.throwIfAborted();
+    if (
+      joined &&
+      (job.exitCode !== joined.exitCode || job.timedOut !== joined.timedOut)
+    )
+      throw new PersonVmError('CLEANUP_INCOMPLETE');
+    return { job, joined };
+  }
+
   async bootstrap(
     scope: PersonVmStartingScope,
     plan: PersonVmMemoryGuestPlan,

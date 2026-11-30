@@ -159,7 +159,12 @@ export async function stageDshProfileAssets(root, sourceSha) {
     const paths = [...proofs.keys()].filter(
       (path) => typeof path === 'string' && browserAsset.test(path),
     );
-    const required = [managedEntry, 'managed/employee-web-entry.css'];
+    const required = [
+      managedEntry,
+      'managed/employee-web-entry.css',
+      'managed/employee-account-entry.js',
+      'managed/employee-account-entry.css',
+    ];
     if (required.some((path) => !paths.includes(path)))
       throw new Error('Employee Web public entry is missing');
     for (const path of paths) await writeAsset(path, await readAsset(path));

@@ -813,15 +813,15 @@ export function readDEntrySidebarSessionPage(
     | 'archivedOnly'
     | 'includeEmployeeGroups'
     | 'employeeInstanceId'
-  > & { threadId?: string } = {},
+  > & { threadId?: string; accountVmId?: string | null } = {},
 ) {
-  const { threadId, ...page } = options;
+  const { threadId, accountVmId, ...page } = options;
   return readChatSessionPage(
     context,
     workspaceId,
     { ...page, cursor, limit: 50 },
     sql,
-    { employeeIds: currentEmployeeIds, threadId },
+    { employeeIds: currentEmployeeIds, threadId, accountVmId },
   );
 }
 
@@ -830,7 +830,11 @@ async function readChatSessionPage(
   workspaceIdInput: string,
   options: ChatSessionPageOptions,
   sql: ReturnType<typeof getDatabase> | TransactionSql,
-  dEntry?: { employeeIds: readonly string[] | undefined; threadId?: string },
+  dEntry?: {
+    employeeIds: readonly string[] | undefined;
+    threadId?: string;
+    accountVmId?: string | null;
+  },
 ) {
   const workspaceId = await resolveWorkspaceId(context, workspaceIdInput, sql);
   const cursor = decodeCursor(options.cursor);
@@ -844,7 +848,16 @@ async function readChatSessionPage(
   const dEntryFilter = dEntry
     ? sql`and s.owner_id=${requireUser(context)}
       and s.execution_generation='4.0'
-      and s.d_entry_native_root->>'nativeSessionId' is not null
+      ${
+        dEntry.accountVmId !== undefined
+          ? sql`and s.visibility='private' and exists (
+              select 1 from allrice_d_entry_employee_sessions origin
+              where origin.vm_id=${dEntry.accountVmId} and origin.thread_id=s.id
+                and origin.organization_id=s.organization_id and origin.workspace_id=s.workspace_id
+                and origin.person_id=s.owner_id and origin.employee_instance_id=s.employee_instance_id
+                and origin.parent_native_session_id is null)`
+          : sql`and s.d_entry_native_root->>'nativeSessionId' is not null`
+      }
       ${dEntry.threadId ? sql`and s.id=${dEntry.threadId}` : sql``}
       ${
         dEntry.employeeIds

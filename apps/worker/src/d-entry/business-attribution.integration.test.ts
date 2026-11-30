@@ -9,7 +9,10 @@ import type { ModelCallBinding } from '@allrice/model-gateway';
 import { MessageId } from '@deepseek-ai/dsh-llm';
 import {
   authenticateSession,
+  closeDEntryAuthorityFeeds,
   createChatSession,
+  createDEntryAccountHostStore,
+  createDEntryCutoverGateStore,
   createEmployeeInstance,
   createSession,
   dEntryReleasePolicyKey,
@@ -33,7 +36,10 @@ import {
 import { createEmployeeSessionAuthority } from '../native-web/employee-session-authority.js';
 import { createProductionDEntryBusiness } from '../person-vm/production-dentry-business.js';
 import { createProductionFileMentionContext } from '../person-vm/production-file-mentions.js';
-import { createDEntryBusinessScheduleRetirement } from './business-schedule-retirement.js';
+import {
+  createAccountScheduleRetirementOwner,
+  createDEntryBusinessScheduleRetirement,
+} from './business-schedule-retirement.js';
 
 const suite =
   process.env.ALLRICE_RUN_DB_INTEGRATION === '1' ? describe : describe.skip;
@@ -811,6 +817,76 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
       await expect(f.issue(reqB, f.call(f.b))).resolves.toBeDefined();
     },
   );
+  it('owns archive and authority notifications on the exact production account generation', async () => {
+    const f = await setup();
+    const host = { ...f.host, generation: randomUUID() };
+    const jobId = randomUUID();
+    const gate = createDEntryCutoverGateStore(f.db);
+    const plan = {
+      cutoverId: randomUUID(),
+      generation: '41',
+      fence: randomUUID(),
+      plan: 'a'.repeat(64),
+    };
+    const receipt = 'b'.repeat(64);
+    await gate.freeze(plan);
+    await gate.openOnce(plan, receipt, async () => receipt);
+    await f.db`insert into allrice_d_entry_account_hosts
+      (person_id,organization_id,vm_id,instance_id,lease_epoch,generation,phase,job_id,last_activity_at)
+      values (${host.personId},${host.organizationId},${host.vmId},${host.instanceId},${host.leaseEpoch},
+        ${host.generation},'running',${jobId},clock_timestamp())`;
+    let catalog = [
+      { id: 'A-task', sessionId: f.a.address.nativeSessionId },
+      { id: 'B-task', sessionId: f.b.address.nativeSessionId },
+    ];
+    const failures = vi.fn();
+    const revoked = new AbortController();
+    const remove = vi.fn(async (target: (typeof catalog)[number]) => {
+      catalog = catalog.filter(({ id }) => id !== target.id);
+    });
+    const owner = createAccountScheduleRetirementOwner({
+      store: createDEntryAccountHostStore(f.db, undefined, {
+        requireCutover: true,
+      }),
+      lifetime: signal,
+      reportFailure: failures,
+    });
+    const accepted = {
+      host,
+      jobId,
+      revoked: revoked.signal,
+      native: { active: async () => catalog, delete: remove },
+    };
+    vi.stubEnv('DATABASE_URL', process.env.ALLRICE_TEST_DATABASE_URL);
+    try {
+      await owner.ready(accepted, signal);
+      expect(remove).not.toHaveBeenCalled();
+      await f.db`update allrice_employee_instances set archived_at=now() where id=${f.a.employee.id}`;
+      await vi.waitFor(() =>
+        expect(remove).toHaveBeenCalledExactlyOnceWith(
+          catalog.find((task) => task.id === 'A-task') ?? {
+            id: 'A-task',
+            sessionId: f.a.address.nativeSessionId,
+          },
+          expect.any(AbortSignal),
+        ),
+      );
+      await f.db`update allrice_employee_assignments set active=false where id=${f.b.employee.assignmentId}`;
+      await vi.waitFor(() => expect(remove).toHaveBeenCalledTimes(2));
+      expect(catalog).toEqual([]);
+      expect(failures).not.toHaveBeenCalled();
+      revoked.abort();
+      await expect(owner.ready(accepted, signal)).rejects.toMatchObject({
+        name: 'AbortError',
+      });
+    } finally {
+      revoked.abort();
+      await owner.close();
+      await closeDEntryAuthorityFeeds();
+      await f.db`delete from allrice_settings where scope_type='system' and key='d_entry_account_cutover'`;
+    }
+  }, 15_000);
+
   it(
     'preserves delivery thread ACL and the current enterprise reference policy',
     { timeout: 30_000 },

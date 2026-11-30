@@ -35,7 +35,7 @@ import {
 } from '@deepseek-ai/dsh-api-gateway/stream-protocol';
 import { z } from 'zod';
 import { TYPERT, TYPERT_REMOTE } from '#principal-artifacts';
-import { UuidSchema } from '@allrice/contracts';
+import { UuidSchema, type DEntryIdentity } from '@allrice/contracts';
 import {
   issueSchema,
   pageEventRoles,
@@ -90,16 +90,15 @@ type TerminalReservation = {
 const terminalKey = ({ agentId, id }: TerminalRef) =>
   JSON.stringify([agentId, id]);
 const eventRoles = pageEventRoles(API_REMOTE_FORWARDED_EVENTS);
+const principalProfile = z.strictObject({
+  workspaceId: UuidSchema,
+  employeeInstanceId: UuidSchema,
+  employeeRevision: z.number().int().positive(),
+  employeeVersionId: UuidSchema,
+});
 const configSchema = z
   .object({
-    profile: z
-      .object({
-        workspaceId: UuidSchema,
-        employeeInstanceId: UuidSchema,
-        employeeRevision: z.number().int().positive(),
-        employeeVersionId: UuidSchema,
-      })
-      .strict(),
+    profile: z.union([principalProfile, z.array(principalProfile).min(1)]),
     binding: z
       .object({
         organizationId: UuidSchema,
@@ -1005,11 +1004,19 @@ class PrincipalService extends TypertRemoteService {
       (issue.access !== 'page' && !issue.identity.threadId) ||
       issue.identity.organizationId !== binding.organizationId ||
       issue.identity.personId !== binding.personId ||
-      Object.keys(profile).some(
-        (key) => Reflect.get(issue.identity, key) !== Reflect.get(profile, key),
-      ) ||
       this.scopes.has(issue.scopeId)
     )
+      throw Error('PRINCIPAL_ISSUE_INVALID');
+    const allowed = Array.isArray(profile)
+      ? await this.hostContext
+          .get('allriceAccountWorkspaceScope')
+          ?.permits(issue.identity, signal)
+      : Object.keys(profile).every(
+          (key) =>
+            Reflect.get(issue.identity, key) === Reflect.get(profile, key),
+        );
+    signal.throwIfAborted();
+    if (!allowed || this.scopes.has(issue.scopeId))
       throw Error('PRINCIPAL_ISSUE_INVALID');
     const observer = this.graphObserver;
     const observerCurrent = observer?.current();
@@ -1875,6 +1882,12 @@ class PrincipalService extends TypertRemoteService {
 declare module '@deepseek-ai/cordis' {
   interface Context {
     allricePrincipal: PrincipalService;
+    allriceAccountWorkspaceScope: {
+      permits(
+        identity: Pick<DEntryIdentity, 'workspaceId' | 'employeeInstanceId'>,
+        signal: AbortSignal,
+      ): Promise<boolean>;
+    };
   }
 }
 export const name = 'allrice-current-principal';

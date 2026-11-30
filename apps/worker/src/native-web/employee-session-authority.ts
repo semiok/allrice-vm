@@ -1,5 +1,7 @@
 import {
   dEntryEmployeeAgentPresetId,
+  sameDEntryAccountVm,
+  type DEntryAccountHostKey,
   type DEntryEmployeePresetRevision,
   type DEntryEmployeePresetSnapshot,
   type DEntryEmployeeSessionBinding,
@@ -8,6 +10,7 @@ import {
   type RequestContext,
 } from '@allrice/contracts';
 import {
+  assertDEntryAccountHostWriter,
   claimDEntryEmployeeSessionRoot,
   pinDEntryEmployeeSession,
   readDEntryEmployeeSessionOrigin,
@@ -43,8 +46,32 @@ function assertRevision(
  * port and a server-selected Workspace. UI values cannot supply either. */
 export function createEmployeeSessionAuthority(
   native: DEntryEmployeeSessionNativePort,
+  accountHost?: DEntryAccountHostKey,
+  requireCutover = false,
 ) {
   const gate = createDEntryEmployeeSessionGate(native);
+
+  function withAuthority<T>(
+    context: RequestContext,
+    host: PersonVmBinding,
+    target: DEntryEmployeeSessionTarget,
+    signal: AbortSignal,
+    operation: Parameters<typeof withDEntryEmployeeSessionAuthority<T>>[4],
+  ) {
+    if (accountHost && !sameDEntryAccountVm(accountHost, host)) return deny();
+    return withDEntryEmployeeSessionAuthority(
+      context,
+      host,
+      target,
+      signal,
+      async (tx, current, active) => {
+        if (accountHost)
+          await assertDEntryAccountHostWriter(tx, accountHost, requireCutover);
+        active.throwIfAborted();
+        return operation(tx, current, active);
+      },
+    );
+  }
 
   function read(
     context: RequestContext,
@@ -53,21 +80,15 @@ export function createEmployeeSessionAuthority(
     nativeSessionId: string,
     signal: AbortSignal,
   ) {
-    return withDEntryEmployeeSessionAuthority(
-      context,
-      host,
-      target,
-      signal,
-      async (tx) => {
-        const stored = await readDEntryEmployeeSessionOrigin(
-          { ...target, nativeSessionId },
-          tx,
-        );
-        if (!stored) return deny();
-        requireDEntryEmployeeSessionTarget(target, stored.binding);
-        return stored;
-      },
-    );
+    return withAuthority(context, host, target, signal, async (tx) => {
+      const stored = await readDEntryEmployeeSessionOrigin(
+        { ...target, nativeSessionId },
+        tx,
+      );
+      if (!stored) return deny();
+      requireDEntryEmployeeSessionTarget(target, stored.binding);
+      return stored;
+    });
   }
 
   function prepare(
@@ -79,13 +100,7 @@ export function createEmployeeSessionAuthority(
     signal: AbortSignal,
   ) {
     return gate.beforeDispatch(binding, preset, signal, () =>
-      withDEntryEmployeeSessionAuthority(
-        context,
-        host,
-        target,
-        signal,
-        async () => {},
-      ),
+      withAuthority(context, host, target, signal, async () => {}),
     );
   }
 
@@ -99,7 +114,7 @@ export function createEmployeeSessionAuthority(
     ) {
       if (target.cwd !== '/work/employees/' + target.employeeInstanceId)
         return deny();
-      const plan = await withDEntryEmployeeSessionAuthority(
+      const plan = await withAuthority(
         context,
         host,
         target,
@@ -142,7 +157,7 @@ export function createEmployeeSessionAuthority(
       if (plan.kind === 'existing') {
         const { binding, preset } = plan.existing;
         await prepare(context, host, target, binding, preset, signal);
-        return withDEntryEmployeeSessionAuthority(
+        return withAuthority(
           context,
           host,
           target,
@@ -161,12 +176,8 @@ export function createEmployeeSessionAuthority(
           snapshot,
           signal,
           () =>
-            withDEntryEmployeeSessionAuthority(
-              context,
-              host,
-              target,
-              signal,
-              async (_tx, current) => assertRevision(snapshot, current),
+            withAuthority(context, host, target, signal, async (_tx, current) =>
+              assertRevision(snapshot, current),
             ),
           () => {
             dispatched = true;
@@ -177,7 +188,7 @@ export function createEmployeeSessionAuthority(
             await releaseUnsentDEntryEmployeeSessionRoot(target, operationId);
           throw error;
         });
-      return withDEntryEmployeeSessionAuthority(
+      return withAuthority(
         context,
         host,
         target,
@@ -205,7 +216,7 @@ export function createEmployeeSessionAuthority(
         parentNativeSessionId,
         signal,
       );
-      return withDEntryEmployeeSessionAuthority(
+      return withAuthority(
         context,
         host,
         target,
@@ -239,7 +250,7 @@ export function createEmployeeSessionAuthority(
         signal,
       );
       await prepare(context, host, target, binding, preset, signal);
-      return withDEntryEmployeeSessionAuthority(
+      return withAuthority(
         context,
         host,
         target,

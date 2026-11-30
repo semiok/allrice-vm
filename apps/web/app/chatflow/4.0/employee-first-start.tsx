@@ -11,8 +11,8 @@ import { OpenEmployeeArchive } from './employee-sidebar-management';
 import archiveStyles from '../session-archive.module.css';
 import { EmployeeCreateDialog } from '../employee-create-dialog';
 import styles from './employee-native-page.module.css';
-import { EntryStatus } from './employee-native-page';
-import { EmployeeEntryTransition } from './employee-native-frame-shell';
+import { EntryStatus } from './employee-entry-status';
+import { EmployeeEntryTransition } from './employee-entry-transition';
 
 export function EmployeeFirstStart({
   organizationId,

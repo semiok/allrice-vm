@@ -13,6 +13,7 @@ import {
 import {
   confirmDEntryEmployeeArchive,
   createDedicatedDatabase,
+  createDEntryAccountHostStore,
   createDEntryAuthorityFeed,
   createPostgresPersonVmScheduledWakeStore,
   getDatabase,
@@ -83,6 +84,13 @@ import {
 } from '../native-web/composition.js';
 import { dEntryNativePublicUrl } from '../native-web/launch.js';
 import { renderEmployeeInstructions } from '../native-web/employee-instructions.js';
+import { createProductionAccountCarrier } from '../native-web/production-account-carrier.js';
+import { createProductionStageAAccountControl } from '../native-web/production-account-control.js';
+import { createProductionAccountWorkbench } from './production-account-workbench.js';
+import type {
+  ProductionAccountControlService,
+  ProductionAccountModelOwner,
+} from './production-account-model.js';
 import {
   authorizeProductionPersonVmDeletion,
   createProductionPersonVmAuthority,
@@ -143,6 +151,9 @@ export type ProductionPersonVmHostSources = Readonly<{
   bind(input: {
     vm: PersonVmService;
     startup: Startup;
+    account?: ProductionAccountModelOwner & {
+      controlService: ProductionAccountControlService;
+    };
     admission: Admission;
     providers: Providers;
     current: Current;
@@ -253,6 +264,11 @@ export function createProductionPersonVmHost(input: {
   lifetime: AbortSignal;
   sources?: ProductionPersonVmHostSources;
   nativeMemory?: ProductionNativeMemorySource;
+  account?: {
+    prepareGuestModelAdapter: Parameters<
+      typeof createProductionStageAAccountControl
+    >[0]['prepareGuestModelAdapter'];
+  };
 }): Promise<ProductionPersonVmHost> {
   if (!input.sources)
     return Promise.reject(
@@ -308,6 +324,10 @@ export function createProductionPersonVmHost(input: {
     }
   >();
   let personVm: PersonVmService | undefined;
+  let accountWorkbench:
+    ReturnType<typeof createProductionAccountWorkbench> | undefined;
+  let accountControl:
+    ReturnType<typeof createProductionStageAAccountControl> | undefined;
   let diskPreprovision:
     ReturnType<typeof startProductionDiskPreprovision> | undefined;
   let gracefulStop = false;
@@ -552,6 +572,7 @@ export function createProductionPersonVmHost(input: {
       if (scheduledWake) await settle('scheduled_wake', [scheduledWake.close]);
       await settle('host_sources', [
         ...(installation ? [() => installation.close()] : []),
+        ...(accountWorkbench ? [() => accountWorkbench!.close()] : []),
         ...(preparation ? [() => preparation.close()] : []),
         ...(authorityOwner ? [() => authorityOwner.close()] : []),
         ...(sourceOwner ? [() => sourceOwner.runtime.close()] : []),
@@ -605,6 +626,8 @@ export function createProductionPersonVmHost(input: {
       const nativeStartupFailures = startupOwner
         ? await collectFailures([() => startupOwner.close()])
         : [];
+      if (accountControl)
+        await settle('account_guest_control', [() => accountControl!.close()]);
       const providerOwner = providers;
       const installationFailures = providerOwner
         ? await collectFailures([
@@ -742,6 +765,7 @@ export function createProductionPersonVmHost(input: {
     try {
       lifetime.throwIfAborted();
       let capacityStore: PostgresPersonVmStore | undefined;
+      const accountDatabase = input.account ? getDatabase() : undefined;
       providers = await createProductionPersonVmProviders(
         lifetime,
         async ({ binding, memoryMiB }, signal) => {
@@ -785,13 +809,14 @@ export function createProductionPersonVmHost(input: {
             commitRunning: assertCurrent,
           };
         },
+        accountDatabase && { lane: 'account', database: accountDatabase },
       );
       await primeWorkerEmployeeWebRelease(lifetime);
       lifetime.throwIfAborted();
       current = createProductionPersonVmAuthority(lifetime);
       // The shared client supplies trusted connection options only. Every
       // actual store/admission operation opens its own dedicated SQL client.
-      const trustedDatabase = getDatabase();
+      const trustedDatabase = accountDatabase ?? getDatabase();
       const wakeStore =
         createPostgresPersonVmScheduledWakeStore(trustedDatabase);
       const assertNoCommittedWake = async (signal: AbortSignal) => {
@@ -873,7 +898,7 @@ export function createProductionPersonVmHost(input: {
             ),
           ),
       };
-      const vm = new PersonVmService({
+      const vmOptions = {
         authorizePlatformDeletion: authorizeProductionPersonVmDeletion,
         store,
         authority: current.authority,
@@ -883,8 +908,9 @@ export function createProductionPersonVmHost(input: {
         diskPool,
         nativeWeb: personNativeWebRoster,
         employeeMaxRunning: employeeRuntime?.maxRunning,
-        retainedWake: createProductionRetainedWake(wakeStore),
-        runtime,
+        ...(!input.account && {
+          retainedWake: createProductionRetainedWake(wakeStore),
+        }),
         egress,
         observeOwnedStart(binding, context) {
           ownedVms.set(binding.personId, {
@@ -936,7 +962,14 @@ export function createProductionPersonVmHost(input: {
             stopNative: false,
           });
         },
-        observeOwnedStop(binding) {
+        async observeOwnedStop(binding) {
+          if (accountWorkbench)
+            await accountWorkbench.confirmPhysicalStop(
+              binding,
+              AbortSignal.timeout(
+                providers!.configuration.lifecycle.cleanupTimeoutMs,
+              ),
+            );
           const entry = ownedVms.get(binding.personId);
           if (entry && sameVmBinding(entry.binding, binding))
             ownedVms.delete(binding.personId);
@@ -994,7 +1027,61 @@ export function createProductionPersonVmHost(input: {
           });
         },
         ...providers.configuration.lifecycle,
-      });
+      } satisfies ConstructorParameters<typeof PersonVmService>[0];
+      if (input.account) {
+        const accountStore = createDEntryAccountHostStore(
+          trustedDatabase,
+          undefined,
+          { requireCutover: true },
+        );
+        accountControl = createProductionStageAAccountControl({
+          native: providers.native,
+          vmStore: store,
+          store: accountStore,
+          configuration: {
+            ...providers.configuration.web,
+            cleanupTimeoutMs:
+              providers.configuration.lifecycle.cleanupTimeoutMs,
+          },
+          lifetime,
+          prepareGuestModelAdapter: input.account.prepareGuestModelAdapter,
+        });
+        accountWorkbench = createProductionAccountWorkbench({
+          providers,
+          vm: vmOptions,
+          store: accountStore,
+          control: accountControl.control,
+          recover: accountControl.recover,
+          ...(providers.configuration.lifecycle.idleStopEnabled === true && {
+            idle: {
+              idleMs: providers.platform.idleMs,
+              sampleIntervalMs:
+                providers.configuration.lifecycle.idleSampleIntervalMs ??
+                DEFAULT_IDLE_SAMPLE_INTERVAL_MS,
+              enabled: (binding) => {
+                const owned = ownedVms.get(binding.personId);
+                return (
+                  !pauseIdle &&
+                  Boolean(
+                    owned?.stopNative && sameVmBinding(owned.binding, binding),
+                  )
+                );
+              },
+            },
+          }),
+          openCarrier: createProductionAccountCarrier(
+            accountControl.openNativeDocument,
+          ),
+          authority: current,
+          lifetime,
+        });
+      }
+      const vm =
+        accountWorkbench?.runtime.service ??
+        new PersonVmService({
+          ...vmOptions,
+          runtime,
+        });
       personVm = vm;
       const { native, web } = providers.configuration;
       const memory = web.nativeMemoryEnabled
@@ -1199,6 +1286,13 @@ export function createProductionPersonVmHost(input: {
         vm,
         admission,
         startup,
+        ...(accountControl && {
+          account: {
+            currentModel: accountControl.currentModel,
+            runJournalOwners: accountControl.runJournalOwners,
+            controlService: accountControl.service,
+          },
+        }),
         current,
         providers,
         lifetime,
@@ -1321,20 +1415,29 @@ export function createProductionPersonVmHost(input: {
         provisioner: providers.egressInstallation.provisioner,
       });
       lifetime.throwIfAborted();
-      installed = installAssignedDEntryNativeRuntime({
-        vm,
-        startup,
-        lifetime,
-        isLiveSlottedBinding: startup.isLiveSlottedBinding,
-        prewarmCurrent: createProductionCurrentPrewarm({ vm, current }),
-        ownsRunningBinding,
-        reconcileStoppedEntry: createProductionStoppedEntryReconciliation({
+      if (accountWorkbench) {
+        for (const row of await store.listUpgradeCandidates(lifetime)) {
+          if (row.phase === 'running' && row.instanceId)
+            accountWorkbench.watch(row.personId);
+        }
+        lifetime.throwIfAborted();
+        accountWorkbench.publish();
+      } else {
+        installed = installAssignedDEntryNativeRuntime({
           vm,
-          current,
-        }),
-      });
+          startup,
+          lifetime,
+          isLiveSlottedBinding: startup.isLiveSlottedBinding,
+          prewarmCurrent: createProductionCurrentPrewarm({ vm, current }),
+          ownsRunningBinding,
+          reconcileStoppedEntry: createProductionStoppedEntryReconciliation({
+            vm,
+            current,
+          }),
+        });
+      }
       lifetime.throwIfAborted();
-      if (bound.scheduledWake) {
+      if (!accountWorkbench && bound.scheduledWake) {
         const wake = createProductionScheduledWake({
           startup,
           database: trustedDatabase,
@@ -1523,11 +1626,11 @@ export function createProductionPersonVmHost(input: {
         });
       }
 
-      if (scheduledWake)
+      if (scheduledWake || accountWorkbench)
         void own(async () => {
           while (!lifetime.aborted) {
             try {
-              if (!pauseIdle) {
+              if (!pauseIdle && !accountWorkbench?.stoppingIdle()) {
                 const active = AbortSignal.any([
                   lifetime,
                   AbortSignal.timeout(3000),
@@ -1658,7 +1761,7 @@ export function createProductionPersonVmHost(input: {
         }
       }).catch(() => {}); // Host close aborts and joins the inventory loop.
       const { disk } = providers.configuration;
-      if (disk.preprovision?.enabled) {
+      if (!accountWorkbench && disk.preprovision?.enabled) {
         const databaseUrl = process.env.DATABASE_URL;
         if (!databaseUrl) throw Error('DATABASE_URL is required');
         diskPreprovision = startProductionDiskPreprovision({
@@ -1748,7 +1851,7 @@ export function createProductionPersonVmHost(input: {
           try {
             // An older idle inspection can still publish its wake after
             // dispatch. Let it finish with the scheduler running.
-            if (inspectingIdle.size)
+            if (inspectingIdle.size || accountWorkbench?.stoppingIdle())
               throw new PersonVmError('ACTIVITY_UNKNOWN');
             await assertNoCommittedWake(active);
             await scheduledWake?.pause(active);
@@ -1995,7 +2098,7 @@ export function createProductionPersonVmHost(input: {
           pauseIdle = true;
           let reopen: (() => void) | undefined;
           try {
-            if (inspectingIdle.size)
+            if (inspectingIdle.size || accountWorkbench?.stoppingIdle())
               throw new PersonVmError('ACTIVITY_UNKNOWN');
             await assertNoCommittedWake(signal);
             await scheduledWake?.pause(signal);

@@ -34,9 +34,6 @@ const guestInputs = [
   'host/settings-models.mjs',
   'host/settings-account.mjs',
   'host/plugin-manager.mjs',
-  'dist/native-layout/package.json',
-  'dist/native-layout/lib/index.js',
-  'dist/native-layout/lib/client.js',
 ];
 const diagnostics = [
   'kernel-inputs.json',
@@ -387,6 +384,8 @@ async function verifyEmployeeWebArtifact(directory, artifact) {
     'allrice/client.js',
     'managed/employee-web-entry.js',
     'managed/employee-web-entry.css',
+    'managed/employee-account-entry.js',
+    'managed/employee-account-entry.css',
     ...profile.files.map(({ path, bytes, sha256: digest }) => {
       if (
         !isDeepStrictEqual(fingerprints.get(path), {

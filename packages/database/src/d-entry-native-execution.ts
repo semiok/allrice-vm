@@ -69,11 +69,43 @@ const attempt = z
       .min(1)
       .max(64)
       .optional(),
+    accountScheduleTurn: z.number().int().positive().optional(),
+    accountScheduleContributors: z
+      .array(
+        z
+          .object({
+            receiptId: z.string().regex(/^[a-f0-9]{64}$/),
+            messageId: z.string().min(1).max(256),
+            cursor: z.number().int().nonnegative(),
+            scheduleIds: z.array(z.string().min(1).max(256)).min(1),
+          })
+          .strict(),
+      )
+      .min(1)
+      .max(64)
+      .optional(),
     directRequestIds: z.array(z.string().min(1)).optional(),
     recoveredAccount: z.literal(true).optional(),
     accountDelegated: z.literal(true).optional(),
   })
-  .strict();
+  .strict()
+  .refine(
+    ({
+      accountScheduleContributors,
+      accountScheduleTurn,
+      cursor,
+      scheduledMessageIds,
+    }) =>
+      accountScheduleContributors
+        ? accountScheduleTurn !== undefined &&
+          scheduledMessageIds?.length === accountScheduleContributors.length &&
+          accountScheduleContributors.every(
+            (entry, index) =>
+              entry.messageId === scheduledMessageIds[index] &&
+              entry.cursor <= cursor,
+          )
+        : accountScheduleTurn === undefined,
+  );
 
 /** The two IDs stored by the model ledger refer to an actual DSH prompt
  * projection and its observed execution event. The 3.x Run/Job reader is
@@ -324,8 +356,11 @@ function isDeliveryAttempt(
   return (
     (run.source !== 'dsh-native-schedule' ||
       (accountAttributed &&
-        JSON.stringify(run.scheduledMessageIds) ===
-          JSON.stringify(execution.scheduledMessageIds))) &&
+        (execution.accountScheduleContributors
+          ? run.scheduledMessageIds?.length === 1 &&
+            run.scheduledMessageIds[0] === execution.scheduledMessageIds?.[0]
+          : JSON.stringify(run.scheduledMessageIds) ===
+            JSON.stringify(execution.scheduledMessageIds)))) &&
     execution.kind === 'assistant' &&
     execution.turn !== null &&
     execution.turn > 0 &&

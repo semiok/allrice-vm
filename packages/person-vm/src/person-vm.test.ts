@@ -22,6 +22,34 @@ import {
 } from './test-support.ts';
 
 describe('host lifecycle service entrypoints (synthetic runtime; not real VM acceptance)', () => {
+  it('settles the physical start lease before starting the account Host', async () => {
+    const h = harness();
+    const rc = context();
+    const authenticate = vi.spyOn(h.runtime, 'readiness');
+    const afterAccountPhysicalStart = vi.fn<
+      NonNullable<typeof h.runtime.afterAccountPhysicalStart>
+    >(async (binding, check, active) => {
+      expect(await h.store.read(rc.actor.id)).toMatchObject({
+        phase: 'running',
+        leaseOwner: null,
+        vmId: binding.vmId,
+      });
+      await check(active);
+      expect(h.log).toContain('runtime:start');
+    });
+    const service = new PersonVmService({
+      ...h.options,
+      runtime: { ...h.runtime, afterAccountPhysicalStart },
+    });
+    await service.create(rc, signal());
+    await expect(service.start(rc, signal())).resolves.toMatchObject({
+      phase: 'running',
+      ready: true,
+    });
+    expect(afterAccountPhysicalStart).toHaveBeenCalledOnce();
+    expect(authenticate).not.toHaveBeenCalled();
+  });
+
   it.each([
     'fresh disk and attach',
     'previous disk',

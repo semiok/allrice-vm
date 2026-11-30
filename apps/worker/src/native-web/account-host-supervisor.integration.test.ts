@@ -7,6 +7,9 @@ import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
+  assertDEntryAccountHostWriter,
+  assertDEntryCutoverAdmission,
+  createDEntryCutoverGateStore,
   createDEntryAccountHostStore,
   authenticateSession,
   createChatSession,
@@ -14,6 +17,7 @@ import {
   createSession,
   dEntryReleasePolicyKey,
   readDEntryEmployeeSessionOrigin,
+  runDEntryCutoverWrite,
 } from '@allrice/database';
 import {
   dEntryEmployeeAgentPresetId,
@@ -22,7 +26,11 @@ import {
   type DEntryAccountHostStop,
   type DEntryAccountVm,
 } from '@allrice/contracts';
-import { PERSON_VM_IDLE_MS, type PersonVmManagedJob } from '@allrice/person-vm';
+import {
+  PostgresPersonVmStore,
+  PERSON_VM_IDLE_MS,
+  type PersonVmManagedJob,
+} from '@allrice/person-vm';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as database from '../../../../packages/database/src/core/client.ts';
 import { createRunAuthorityFixture } from '../../../../packages/database/src/run-authority.fixture.ts';
@@ -34,6 +42,12 @@ import {
   type DEntryAccountIdleEvidence,
   type DEntryAccountProcessObservation,
 } from './account-host-supervisor.js';
+
+import { createStageAAccountRuntime } from './account-runtime.js';
+import {
+  startCurrentDEntryPersonVmHost,
+  startDEntryPersonVmHost,
+} from '../person-vm/start-dentry-person-vm-host.js';
 
 const suite =
   process.env.ALLRICE_RUN_DB_INTEGRATION === '1' ? describe : describe.skip;
@@ -71,7 +85,16 @@ function stubProcess() {
       return observation;
     }),
     observe: vi.fn<DEntryAccountHostProcessPort['observe']>(
-      async ({ key }) => jobs.get(key.generation) ?? { kind: 'waiting' },
+      async ({ key, phase }) => {
+        const observation = jobs.get(key.generation);
+        if (
+          phase === 'running' &&
+          observation?.kind === 'idle-undispatched' &&
+          !observation.joined
+        )
+          return ready(key);
+        return observation ?? { kind: 'waiting' };
+      },
     ),
     recover: vi.fn<DEntryAccountHostProcessPort['recover']>(async () => null),
     withIdleFence: async (_host, _signal, run) => run(null),
@@ -927,6 +950,436 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
     }
   }, 45_000);
 
+  it.each([
+    'retained-freeze',
+    'released-freeze',
+    'unknown-audit',
+    'unknown-audit-after-release',
+    'different-freeze',
+    'audit-during-observation',
+  ] as const)(
+    'observes the exact production orphaned idle stop: %s',
+    async (scenario) => {
+      const baseline = Date.parse('2026-12-01T00:00:00Z');
+      let now = baseline;
+      const store = createDEntryAccountHostStore(
+        fixture.db,
+        () => new Date(now),
+      );
+      const vm = await makeVm();
+      const {
+        record: { key },
+      } = await store.reserve(vm);
+      const jobId = 'original-' + randomUUID();
+      await store.registerJob(key, jobId);
+      await store.publishReady(key);
+      now += PERSON_VM_IDLE_MS;
+
+      const freezeOwner = randomUUID();
+      const otherOwner = randomUUID();
+      const released =
+        scenario === 'released-freeze' ||
+        scenario === 'unknown-audit-after-release';
+      const physical = await fixture.db.reserve();
+      const lease = 'person-vm:' + vm.personId;
+      const errors: unknown[] = [];
+      const readOwner = () =>
+        fixture.db`select lease_owner from person_virtual_machines where person_id=${vm.personId}`;
+      let stopId: string | null = null;
+      const writeUnknown = (
+        id: string,
+      ) => fixture.db`insert into person_vm_audit
+      (vm_id,person_id,organization_id,request_id,action,result,lease_epoch)
+      values (${vm.vmId},${vm.personId},${vm.organizationId},${id},'stop.idle-dispatch','started',${vm.leaseEpoch})`;
+      const observed = vi.fn<
+        Parameters<
+          typeof createStageAAccountRuntime
+        >[0]['native']['inspectAccountGuestJob']
+      >(async (scope, id, mount) => {
+        expect(id).toBe(jobId);
+        expect(mount).toBe('/isolated-account-disk');
+        expect(scope.binding).toEqual(key);
+        await scope.assertCurrent();
+        if (scenario === 'audit-during-observation')
+          await writeUnknown(stopId!);
+        return {
+          job: {
+            state: 'running',
+            pid: 588,
+            runtimeBootId: vm.instanceId,
+            exitCode: null,
+            timedOut: false,
+          },
+          joined: null,
+        };
+      });
+      const launch = vi.fn(async () => {
+        throw Error('unexpected native launch');
+      });
+      const assembly = createStageAAccountRuntime({
+        accountStore: store,
+        lifetime: signal(),
+        vmStore: new PostgresPersonVmStore(() =>
+          database.createDedicatedDatabase(fixture.db),
+        ),
+        disk: {
+          inspect: async () => ({
+            state: 'ready',
+            disk: { vmId: vm.vmId, tier: 'warm' },
+          }),
+          inspectMount: async () => ({
+            state: 'attached',
+            mount: '/isolated-account-disk',
+            image: { device: '1', inode: '2' },
+          }),
+        },
+        resolveLaunchProfile: vi.fn(() => {
+          throw Error('unexpected profile');
+        }),
+        memoryGuestPlan: launch,
+        native: {
+          attestAccountGuest: launch,
+          launchPreparedAccountGuest: launch,
+          inspectAccountGuestJob: observed,
+        },
+        control: {
+          command: launch,
+          get: async () => null, // Restarted Worker has no authenticated old carrier.
+          retireAfterPhysicalStop: launch,
+        },
+      });
+      try {
+        try {
+          await physical`select pg_advisory_lock(hashtextextended(${lease},0))`;
+          await physical`update person_virtual_machines set lease_owner=${freezeOwner},
+          lease_expires_at=clock_timestamp()+interval '1 minute' where person_id=${vm.personId}`;
+          stopId = await store.beginIdleStop(key, {
+            freezeOwner,
+            continuousSince: new Date(baseline),
+            continuousMs: PERSON_VM_IDLE_MS,
+            nextWakeAt: null,
+          });
+          if (!stopId) throw Error('missing stop intent');
+          await store.markIdleStopDispatch(key, stopId, freezeOwner);
+          // The acknowledged physical lock precedes the actual dispatch audit.
+          await expect(
+            assembly.supervisor.reconcile(vm, signal()),
+          ).resolves.toMatchObject({ kind: 'waiting' });
+          expect(observed).not.toHaveBeenCalled();
+          if (released)
+            await physical`update person_virtual_machines set lease_owner=null,lease_expires_at=null where person_id=${vm.personId}`;
+          if (scenario === 'different-freeze')
+            await physical`update person_virtual_machines set lease_owner=${otherOwner} where person_id=${vm.personId}`;
+          if (
+            scenario === 'unknown-audit' ||
+            scenario === 'unknown-audit-after-release'
+          )
+            await writeUnknown(stopId);
+        } finally {
+          await physical`select pg_advisory_unlock(hashtextextended(${lease},0))`;
+          physical.release();
+        }
+
+        if (scenario === 'retained-freeze' || scenario === 'released-freeze') {
+          void assembly.watchAccount(vm.personId, (error) =>
+            errors.push(error),
+          );
+          await vi.waitFor(
+            async () => {
+              expect(await store.read(vm.personId)).toMatchObject({
+                key,
+                jobId,
+                phase: 'running',
+                stopId: null,
+                stopFreezeOwner: null,
+              });
+            },
+            { timeout: 2500 },
+          );
+          expect(await readOwner()).toEqual([{ lease_owner: null }]);
+          expect(observed).toHaveBeenCalled();
+          await expect(
+            assembly.supervisor.reconcile(vm, signal()),
+          ).resolves.toEqual({ kind: 'waiting', host: key });
+          expect(errors).toEqual([]);
+        } else {
+          const pending = assembly.supervisor.reconcile(vm, signal());
+          if (scenario !== 'audit-during-observation') {
+            await expect(pending).resolves.toMatchObject({ kind: 'waiting' });
+            expect(observed).not.toHaveBeenCalled();
+          } else {
+            await expect(pending).rejects.toThrow('D_ENTRY_ACCOUNT_HOST_FENCE');
+            expect(observed).toHaveBeenCalledTimes(1);
+          }
+          expect(await store.read(vm.personId)).toMatchObject({
+            key,
+            jobId,
+            phase: 'stopping',
+            stopId,
+            stopFreezeOwner: freezeOwner,
+          });
+          const owner = released
+            ? null
+            : scenario === 'different-freeze'
+              ? otherOwner
+              : freezeOwner;
+          expect(await readOwner()).toEqual([{ lease_owner: owner }]);
+        }
+        expect(launch).not.toHaveBeenCalled();
+      } finally {
+        await assembly.close();
+      }
+    },
+    25_000,
+  );
+
+  it('durably owns the physical job before auth, then replaces only a joined predecessor', async () => {
+    const vm = await makeVm();
+    const store = createDEntryAccountHostStore(fixture.db);
+    const runtimeDigest = 'b'.repeat(64);
+    const readonly = {
+      runtimeDigest,
+      bwrapSha256: 'a'.repeat(64),
+      cliSha256: undefined,
+    };
+    const current = new Set<string>();
+    let authenticated = false;
+    const home = '/var/lib/allrice/host-private/dsh';
+    const resolveLaunchProfile = vi.fn(() => ({
+      imageRef: 'fixture@sha256:' + runtimeDigest,
+      imageDigest: 'sha256:' + runtimeDigest,
+      platform: 'linux/arm64' as const,
+      memoryMiB: 2048,
+      readOnlyVolumes: [],
+    }));
+    const attest = vi.fn<
+      Parameters<
+        typeof createStageAAccountRuntime
+      >[0]['native']['attestAccountGuest']
+    >(async () => readonly);
+    const launch: Parameters<
+      typeof createStageAAccountRuntime
+    >[0]['native']['launchPreparedAccountGuest'] = async (
+      scope,
+      _plan,
+      _command,
+      _profile,
+      mount,
+      receipt,
+    ) => {
+      expect(mount).toBe('/isolated-mount');
+      await scope.assertCurrent();
+      const jobId = 'managed-' + randomUUID();
+      const exit = { exitCode: 137, timedOut: false };
+      await receipt(scope.signal, async () => {
+        // The physical stop writer cannot overtake exec dispatch.
+        await expect(
+          fixture.db.begin(
+            (tx) => tx`
+          select vm_id from person_virtual_machines where vm_id=${vm.vmId} for update nowait`,
+          ),
+        ).rejects.toMatchObject({ code: '55P03' });
+        current.add(jobId);
+        return jobId;
+      });
+      expect(await store.read(vm.personId)).toMatchObject({
+        phase: 'starting',
+        jobId,
+      });
+      await scope.assertCurrent();
+      return {
+        binding: scope.binding,
+        jobId,
+        wait: async () => exit,
+        cancelAndWait: async () => exit,
+      };
+    };
+    const assembly = createStageAAccountRuntime({
+      accountStore: store,
+      lifetime: signal(),
+      vmStore: new PostgresPersonVmStore(() =>
+        database.createDedicatedDatabase(fixture.db),
+      ),
+      disk: {
+        inspect: async () => ({
+          state: 'ready',
+          disk: { vmId: vm.vmId, tier: 'warm' },
+        }),
+        inspectMount: async () => ({
+          state: 'attached',
+          mount: '/isolated-mount',
+          image: { device: '1', inode: '2' },
+        }),
+      },
+      resolveLaunchProfile,
+      memoryGuestPlan: async () => ({
+        files: [],
+        initialize: { executable: 'node', args: [] },
+        launcher: '/launcher',
+        env: {},
+      }),
+      native: {
+        attestAccountGuest: attest,
+        launchPreparedAccountGuest: launch,
+        async inspectAccountGuestJob(_scope, id) {
+          return current.has(id)
+            ? {
+                job: {
+                  state: 'running',
+                  pid: 123,
+                  runtimeBootId: vm.instanceId,
+                  exitCode: null,
+                  timedOut: false,
+                },
+                joined: null,
+              }
+            : {
+                job: {
+                  state: 'exited',
+                  pid: 123,
+                  runtimeBootId: vm.instanceId,
+                  exitCode: 137,
+                  timedOut: false,
+                },
+                joined: { exitCode: 137, timedOut: false },
+              };
+        },
+      },
+      control: {
+        command: async () => ({
+          executable: 'node',
+          args: [
+            '/opt/allrice/dsh/' +
+              runtimeDigest +
+              '/node_modules/@deepseek-ai/dsh/lib/bin.js',
+          ],
+          workdir: home,
+          env: { DSH_HOME: home },
+        }),
+        get: async (host, jobId) =>
+          authenticated
+            ? {
+                host,
+                jobId,
+                employeeWorkspace: async () => null,
+                assertScheduledReady: async () => {},
+                sessions: {
+                  ensurePreset: async () => {
+                    throw Error('unexpected session create');
+                  },
+                  create: async () => {
+                    throw Error('unexpected session create');
+                  },
+                  inspect: async () => {
+                    throw Error('unexpected session read');
+                  },
+                  selectBlankPreset: async () => {
+                    throw Error('unexpected preset change');
+                  },
+                },
+                editor: async () => ({
+                  authenticated: true,
+                  editorReady: true,
+                  canSend: true,
+                }),
+                activity: async () => ({
+                  binding: vm,
+                  state: 'known',
+                  observedAt: new Date().toISOString(),
+                  activeTurns: 0,
+                  activeJobs: 0,
+                  activeSubtasks: 0,
+                  pendingApprovals: 0,
+                }),
+              }
+            : null,
+        retireAfterPhysicalStop: async () => {},
+      },
+    });
+    const active = signal();
+    const employeeInstanceId = randomUUID();
+    await assembly.runtime.start(
+      vm,
+      active,
+      {
+        binding: vm,
+        signal: active,
+        async assertCurrent() {},
+        async launch() {
+          expect(attest.mock.lastCall?.[2]).toEqual({
+            attachedMount: '/isolated-mount',
+            stage: 'before-layout',
+          });
+          const exit = { exitCode: 0, timedOut: false };
+          return {
+            binding: vm,
+            jobId: 'fixture-provision',
+            wait: async () => exit,
+            cancelAndWait: async () => exit,
+          };
+        },
+      },
+      {
+        purpose: 'scheduled-wake',
+        scheduledEmployeeIds: [employeeInstanceId],
+        receipt: {
+          binding: vm,
+          rosterDigest: 'fixture-roster',
+          endpoints: [
+            {
+              employeeInstanceId,
+              employeeRevision: 1,
+              employeeVersionId: randomUUID(),
+              workspaceId: randomUUID(),
+              hostPort: 9000,
+              guestPort: 3000,
+            },
+          ],
+        },
+      },
+    );
+    expect(await assembly.supervisor.acquire(vm, signal())).toMatchObject({
+      kind: 'waiting',
+    });
+    const predecessor = (await store.read(vm.personId))!;
+    expect(predecessor).toMatchObject({
+      phase: 'starting',
+      jobId: expect.any(String),
+    });
+    await expect(
+      fixture.db.begin((tx) =>
+        assertDEntryAccountHostWriter(tx, predecessor.key),
+      ),
+    ).rejects.toThrow('D_ENTRY_ACCOUNT_HOST_FENCE');
+    authenticated = true;
+    await expect(
+      assembly.supervisor.reconcile(vm, signal()),
+    ).resolves.toMatchObject({ kind: 'ready' });
+    await expect(
+      fixture.db.begin((tx) =>
+        assertDEntryAccountHostWriter(tx, predecessor.key),
+      ),
+    ).resolves.toBeUndefined();
+    current.delete(predecessor.jobId!);
+    const next = await assembly.supervisor.reconcile(vm, signal());
+    expect(next).toMatchObject({ kind: 'ready' });
+    expect((await store.read(vm.personId))?.key.generation).not.toBe(
+      predecessor.key.generation,
+    );
+    expect(current.size).toBe(1);
+    expect(attest.mock.calls.map(([, , options]) => options)).toEqual([
+      { attachedMount: '/isolated-mount', stage: 'before-layout' },
+      { attachedMount: '/isolated-mount', stage: 'host-start' },
+      { attachedMount: '/isolated-mount', stage: 'host-start' },
+    ]);
+    expect(resolveLaunchProfile).toHaveBeenCalledWith(vm.organizationId);
+    await expect(
+      fixture.db.begin((tx) =>
+        assertDEntryAccountHostWriter(tx, predecessor.key),
+      ),
+    ).rejects.toThrow('D_ENTRY_ACCOUNT_HOST_FENCE');
+  });
+
   it('uses the real database wall clock at the final second of idle time', async () => {
     const vm = await makeVm();
     const store = createDEntryAccountHostStore(fixture.db);
@@ -967,4 +1420,114 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
       ).resolves.toEqual(expect.any(String));
     });
   }, 10_000);
+  it('keeps cutover frozen on an invalid proof and excludes legacy and account writers in opposite generations', async () => {
+    const db = fixture.db;
+    const gate = createDEntryCutoverGateStore(db);
+    const check = (lane: 'account' | 'legacy') =>
+      db.begin(async (tx) => {
+        await assertDEntryCutoverAdmission(tx, lane);
+      });
+    const plan = {
+      cutoverId: randomUUID(),
+      generation: '41',
+      fence: randomUUID(),
+      plan: 'a'.repeat(64),
+    };
+    const receipt = 'b'.repeat(64);
+    await expect(check('legacy')).resolves.toBeUndefined();
+    await expect(check('account')).rejects.toMatchObject({
+      code: 'authorization_denied',
+    });
+    const laneHost = { close: vi.fn(async () => {}) };
+    const selectLane = vi.fn(async () => laneHost);
+    await expect(
+      startCurrentDEntryPersonVmHost(signal(), selectLane),
+    ).resolves.toBe(laneHost);
+    expect(selectLane).toHaveBeenCalledExactlyOnceWith('legacy');
+    const constructorEntered = barrier();
+    const finishConstruction = barrier();
+    const host = { close: vi.fn(async () => {}) };
+    const construct = vi.fn(async () => {
+      constructorEntered.done();
+      await finishConstruction.pending;
+      return host;
+    });
+    const starting = startDEntryPersonVmHost('legacy', signal(), construct);
+    const revokedStart = expect(starting).rejects.toMatchObject({
+      code: 'authorization_denied',
+    });
+    await constructorEntered.pending;
+    const entered = barrier(),
+      release = barrier();
+    const legacy = runDEntryCutoverWrite('legacy', signal(), async () => {
+      entered.done();
+      await release.pending;
+    });
+    await entered.pending;
+    const freeze = gate.freeze(plan);
+    try {
+      try {
+        await expect(
+          Promise.race([freeze, delay(100, 'waiting')]),
+        ).resolves.toBe('waiting');
+      } finally {
+        release.done();
+        await legacy;
+      }
+      await expect(freeze).resolves.toMatchObject({ state: 'frozen' });
+    } finally {
+      finishConstruction.done();
+      await revokedStart;
+    }
+    expect(host.close).toHaveBeenCalledOnce();
+    await expect(
+      startCurrentDEntryPersonVmHost(signal(), selectLane),
+    ).rejects.toMatchObject({ code: 'authorization_denied' });
+    expect(selectLane).toHaveBeenCalledTimes(1);
+    await expect(
+      startDEntryPersonVmHost('legacy', signal(), construct),
+    ).rejects.toMatchObject({ code: 'authorization_denied' });
+    expect(construct).toHaveBeenCalledOnce();
+    await expect(check('legacy')).rejects.toMatchObject({
+      code: 'authorization_denied',
+    });
+    const legacyWrite = vi.fn(async () => {});
+    await expect(
+      runDEntryCutoverWrite('legacy', signal(), legacyWrite),
+    ).rejects.toMatchObject({ code: 'authorization_denied' });
+    expect(legacyWrite).not.toHaveBeenCalled();
+    await expect(check('account')).rejects.toMatchObject({
+      code: 'authorization_denied',
+    });
+    await expect(
+      gate.openOnce(plan, receipt, async () => 'c'.repeat(64)),
+    ).rejects.toMatchObject({ code: 'authorization_denied' });
+    await expect(check('account')).rejects.toMatchObject({
+      code: 'authorization_denied',
+    });
+    await expect(
+      gate.openOnce(plan, receipt, async () => receipt),
+    ).resolves.toMatchObject({ state: 'new-open' });
+    await expect(check('account')).resolves.toBeUndefined();
+    const fresh = { close: vi.fn(async () => {}) };
+    await expect(
+      startCurrentDEntryPersonVmHost(signal(), selectLane),
+    ).resolves.toBe(laneHost);
+    expect(selectLane.mock.calls).toEqual([['legacy'], ['account']]);
+    await expect(
+      startDEntryPersonVmHost('account', signal(), async () => fresh),
+    ).resolves.toBe(fresh);
+    expect(fresh.close).not.toHaveBeenCalled();
+    await expect(check('legacy')).rejects.toMatchObject({
+      code: 'authorization_denied',
+    });
+    await expect(gate.freeze(plan)).rejects.toMatchObject({
+      code: 'authorization_denied',
+    });
+    const verifyAgain = vi.fn(async () => receipt);
+    await expect(
+      gate.openOnce(plan, receipt, verifyAgain),
+    ).resolves.toMatchObject({ activation: receipt });
+    expect(verifyAgain).not.toHaveBeenCalled();
+  });
 });

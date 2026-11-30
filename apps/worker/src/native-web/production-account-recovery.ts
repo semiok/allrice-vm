@@ -1,0 +1,187 @@
+import type {
+  DEntryAccountExecutionFence,
+  DEntryAccountHostKey,
+  DEntryEmployeeSessionBinding,
+  RequestContext,
+} from '@allrice/contracts';
+import {
+  DataAccessError,
+  getDatabase,
+  hasUnsettledDEntryRootEffects,
+  readContentPrincipal,
+  withDEntryBusinessAuthority,
+  type DEntryAccountHostStore,
+  type DEntryTaskCheckpoint,
+  type DEntryTaskClaim,
+} from '@allrice/database';
+import type { DEntryTaskRecoveryAuthority } from './employee-task-queue.js';
+
+const denied = () => new DataAccessError('authorization_denied');
+
+function login(
+  binding: DEntryEmployeeSessionBinding,
+  requestId: string,
+  sessionId: string,
+): RequestContext {
+  return {
+    requestId,
+    sessionId,
+    actor: { type: 'user', id: binding.personId },
+    organizationId: binding.organizationId,
+    workspaceId: binding.workspaceId,
+    memberships: [],
+    authenticatedAt: new Date().toISOString(),
+  };
+}
+
+export async function readAccountRecoveryPrompt(
+  binding: DEntryEmployeeSessionBinding,
+  prior: DEntryAccountExecutionFence,
+  signal: AbortSignal,
+) {
+  if (prior.stage !== 'accepted' || prior.cursor === null || !prior.messageId)
+    return null;
+  signal.throwIfAborted();
+  const [original] = await getDatabase()<
+    {
+      request_id: string;
+      login_session_id: string;
+    }[]
+  >`
+    select q.request_id,q.login_session_id
+    from allrice_d_entry_task_queue q
+    where q.id=${prior.executionId} and q.person_id=${binding.personId}
+      and q.organization_id=${binding.organizationId} and q.vm_id=${binding.vmId}
+      and q.workspace_id=${binding.workspaceId} and q.thread_id=${binding.threadId}
+      and q.employee_instance_id=${binding.employeeInstanceId}
+      and q.native_session_id=${binding.nativeSessionId} and q.source='prompt'
+      and q.state='running' and q.claim_generation=${prior.generation}
+      and q.native_generation=${prior.generation} and q.native_operation='dispatch'
+      and q.native_message_id=${prior.messageId} and q.native_cursor=${prior.cursor}
+      and q.native_receipt_id=q.native_message_id and q.login_session_id is not null
+      and not exists (select 1 from allrice_runs r where r.id=q.id)
+      and not exists (
+        select 1 from allrice_model_gateway_calls g
+        where g.person_id=q.person_id and g.organization_id=q.organization_id
+          and g.binding->'execution'->>'runId'=q.id::text)`;
+  if (
+    !original ||
+    (await getDatabase().begin((tx) =>
+      hasUnsettledDEntryRootEffects(tx, binding),
+    )) ||
+    !(
+      await readContentPrincipal(
+        login(binding, prior.executionId, original.login_session_id),
+      )
+    )?.writable
+  )
+    return null;
+  signal.throwIfAborted();
+  return original.request_id;
+}
+
+export async function readAccountRecoveryDecision(
+  host: DEntryAccountHostKey,
+  task: DEntryTaskClaim,
+) {
+  const attempt = task.attempt;
+  if (
+    task.state !== 'recovering' ||
+    task.source !== 'prompt' ||
+    !attempt ||
+    attempt.operation !== 'dispatch' ||
+    attempt.generation === host.generation ||
+    attempt.cursor === null ||
+    !attempt.messageId
+  )
+    return false;
+  const [prior] = await getDatabase()`
+    select execution_id from allrice_d_entry_account_execution_fences
+    where person_id=${host.personId} and organization_id=${host.organizationId}
+      and vm_id=${host.vmId} and execution_id=${task.id}
+      and native_session_id=${task.nativeSessionId}
+      and generation=${attempt.generation} and stage='accepted'
+      and recovery='resume-native' and recovery_generation=${host.generation}
+      and superseded_by=${host.generation}
+      and message_id=${attempt.messageId} and recovery_cursor=${attempt.cursor}`;
+  return Boolean(prior);
+}
+
+export function createAccountRecoveryAuthority(
+  store: DEntryAccountHostStore,
+): DEntryTaskRecoveryAuthority {
+  return {
+    async withCurrent(host, binding, task, checkpoint, signal, operation) {
+      const source = checkpoint.source;
+      if (
+        task.state !== 'dispatching' ||
+        task.source !== 'prompt' ||
+        !task.loginSessionId ||
+        !task.attempt ||
+        task.attempt.operation !== 'resume' ||
+        task.attempt.generation !== host.generation ||
+        source.operation !== 'dispatch' ||
+        source.generation === host.generation ||
+        !source.messageId ||
+        source.receiptId !== source.messageId ||
+        source.cursor === null ||
+        !sameCheckpoint(task.checkpoint, checkpoint)
+      )
+        throw denied();
+      return withDEntryBusinessAuthority(
+        {
+          address: binding,
+          host,
+          source: {
+            kind: 'human',
+            context: login(binding, task.id, task.loginSessionId),
+          },
+        },
+        signal,
+        async (_scope, tx, active) => {
+          const [arm] = await tx`
+            select q.id from allrice_d_entry_task_queue q
+            join allrice_d_entry_account_execution_fences f
+              on f.person_id=q.person_id and f.organization_id=q.organization_id
+              and f.execution_id=q.id and f.vm_id=q.vm_id
+              and f.native_session_id=q.native_session_id and f.generation=q.claim_generation
+            where q.id=${task.id} and q.person_id=${host.personId}
+              and q.organization_id=${host.organizationId} and q.vm_id=${host.vmId}
+              and q.claim_id=${task.claimId} and q.claim_generation=${host.generation}
+              and q.native_attempt_id=${task.attempt!.attemptId}
+              and q.native_session_id=${binding.nativeSessionId}
+              and q.state='dispatching' and q.native_operation='resume'
+              and q.native_message_id is null
+              and q.checkpoint->>'checkpointId'=${checkpoint.checkpointId}
+              and f.stage='dispatching' and f.superseded_by is null
+              and f.message_id=${source.messageId} and f.cursor=${source.cursor}
+              and not exists (select 1 from allrice_runs r where r.id=q.id)
+              and not exists (
+                select 1 from allrice_model_gateway_calls g
+                where g.person_id=q.person_id and g.organization_id=q.organization_id
+                  and g.binding->'execution'->>'runId'=q.id::text)
+            for share of q,f`;
+          if (!arm || (await hasUnsettledDEntryRootEffects(tx, binding)))
+            throw denied();
+          active.throwIfAborted();
+          return operation(active);
+        },
+        (use) => store.withWriter(host, ({ tx }) => use(tx)),
+      );
+    },
+  };
+}
+
+function sameCheckpoint(
+  actual: DEntryTaskCheckpoint | null,
+  expected: DEntryTaskCheckpoint,
+) {
+  return (
+    actual?.checkpointId === expected.checkpointId &&
+    actual.evidenceId === expected.evidenceId &&
+    actual.source.attemptId === expected.source.attemptId &&
+    actual.source.generation === expected.source.generation &&
+    actual.source.messageId === expected.source.messageId &&
+    actual.source.cursor === expected.source.cursor
+  );
+}

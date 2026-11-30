@@ -3,7 +3,10 @@ import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client';
 import type { Context } from '@deepseek-ai/cordis';
 import type {} from '@deepseek-ai/dsh-client-ui-workspace/client';
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar-right/client';
-import type { DEntrySelectionInput } from '@allrice/contracts';
+import {
+  DEntrySelectionInputSchema,
+  type DEntrySelectionInput,
+} from '@allrice/contracts';
 import {
   employeeChoice,
   sessionEmployeeKey,
@@ -23,6 +26,9 @@ import { bindEmployeeBrandMedia } from './employee-brand-media';
 import { bindEmployeePluginCarrier } from './employee-plugin-carrier';
 import { trackEmployeePluginSelection } from './employee-plugin-carrier-selection';
 import { readEmployeePluginGrant } from './employee-plugin-carrier-http';
+import { bindEmployeeAccountPanels } from './employee-account-panels';
+import { bindEmployeeAutomations } from './employee-automations';
+import { bindEmployeeAccountTaskQueue } from './employee-account-task-queue';
 
 export interface EmployeeAccountActiveRoot {
   readonly root: AccountWorkbenchRoot;
@@ -35,29 +41,11 @@ export interface EmployeeAccountSelection {
   subscribe(listener: () => void): () => void;
 }
 
-/** A4 provides the authorized current queue projection and cancellation
- * receipt. A8 may render it in the public conversation.composer.dock slot. */
-export interface EmployeeAccountQueuePort {
-  subscribe(root: AccountWorkbenchRoot, listener: () => void): () => void;
-  getSnapshot(root: AccountWorkbenchRoot): Readonly<{
-    tasks: readonly {
-      id: string;
-      source: 'prompt' | 'schedule';
-      state: 'queued' | 'uncertain';
-    }[];
-    cancelling: string | null;
-  }> | null;
-  cancel(
-    root: AccountWorkbenchRoot,
-    taskId: string,
-    signal: AbortSignal,
-  ): Promise<{ outcome: 'cancelled' | 'already_started' }>;
-}
-
 export interface EmployeeAccountWorkbenchPort {
   readonly principal: AccountWorkbenchPrincipal;
   readonly signal: AbortSignal;
-  readonly initial: DEntrySelectionInput & { threadId: string };
+  readonly initial: DEntrySelectionInput;
+  readonly loginSessionId?: string;
   readonly sidebar: Pick<
     EmployeeSidebarPort,
     'createEmployee' | 'management' | 'openArchive' | 'openEmployeeSettings'
@@ -75,7 +63,16 @@ export interface EmployeeAccountWorkbenchPort {
     ctx: Context,
     selection: EmployeeAccountSelection,
   ): void;
-  readonly queue?: EmployeeAccountQueuePort;
+  onSelectionCommitted?(
+    selection: DEntrySelectionInput,
+    replace: boolean,
+  ): void;
+}
+
+declare global {
+  interface Window {
+    __ALLRICE_ACCOUNT_WORKBENCH__?: EmployeeAccountWorkbenchPort;
+  }
 }
 
 declare module '@deepseek-ai/cordis' {
@@ -223,7 +220,10 @@ export function bindEmployeeAccountWorkbench(
         native.layout.selectPanel(unavailable);
       }
 
-      function commit(root: AccountWorkbenchRoot, initial: boolean) {
+      function commit(
+        root: AccountWorkbenchRoot,
+        source: 'initial' | 'history' | 'user',
+      ) {
         const { nativeSessionId, nativeWorkspaceId } = root.target;
         const id = native.sessions.list
           .getSnapshot()
@@ -267,7 +267,7 @@ export function bindEmployeeAccountWorkbench(
         selected = { root, signal };
         withdrawn = false;
         try {
-          if (initial) native.layout.beginNavigation();
+          if (source === 'initial') native.layout.beginNavigation();
           native.uiWorkspace.openSession(id);
         } catch (reason) {
           clearSelected();
@@ -276,15 +276,24 @@ export function bindEmployeeAccountWorkbench(
         }
         previous.clearSelected?.();
         publish();
+        port.onSelectionCommitted?.(
+          {
+            workspaceId: root.target.workspaceId,
+            employeeInstanceId: root.target.employeeInstanceId,
+            threadId: root.target.threadId,
+          },
+          source !== 'user',
+        );
         return true;
       }
 
       function select(
         selection: DEntrySelectionInput,
         create: boolean,
-        initial = false,
+        source: 'initial' | 'history' | 'user' = 'user',
       ) {
         if (active.aborted) return;
+        const initial = source === 'initial';
         request?.abort();
         const current = new AbortController();
         request = current;
@@ -308,6 +317,15 @@ export function bindEmployeeAccountWorkbench(
           if (signal.aborted) return;
           error = '暂时无法打开会话。';
           current.abort();
+          const retained = source === 'history' && activeRoot();
+          if (retained) {
+            const { workspaceId, employeeInstanceId, threadId } =
+              retained.target;
+            port.onSelectionCommitted?.(
+              { workspaceId, employeeInstanceId, threadId },
+              true,
+            );
+          }
           publish();
         };
         function open(target: DEntrySelectionInput) {
@@ -315,12 +333,12 @@ export function bindEmployeeAccountWorkbench(
           const tryOpen = () => {
             if (signal.aborted || committing) return;
             const root = rootFor(target);
-            if (!root) return;
+            if (!root) return failed();
             // Retaining a native root can synchronously publish the catalog.
             // The same listener must never retain again during that call.
             committing = true;
             try {
-              if (commit(root, initial)) current.abort();
+              if (commit(root, source)) current.abort();
             } catch {
               failed();
             } finally {
@@ -343,7 +361,7 @@ export function bindEmployeeAccountWorkbench(
         }
         try {
           const root = rootFor(selection);
-          if (!create && root && commit(root, initial)) {
+          if (!create && root && commit(root, source)) {
             current.abort();
             return;
           }
@@ -401,12 +419,60 @@ export function bindEmployeeAccountWorkbench(
       bindEmployeeBrandMedia(native);
       const selection = { getSnapshot: getSelected, subscribe };
       native.provide('allriceEmployeeAccountSelection', selection);
+      if (port.loginSessionId) {
+        bindEmployeeAccountPanels(native, port, selection);
+        bindEmployeeAccountTaskQueue(native, port.loginSessionId, selection);
+        bindEmployeeAutomations(native, {
+          create: (employee) =>
+            select(
+              {
+                workspaceId: employee.workspaceId,
+                employeeInstanceId: employee.id,
+              },
+              true,
+            ),
+          open: (employee, threadId) =>
+            select(
+              {
+                workspaceId: employee.workspaceId,
+                employeeInstanceId: employee.id,
+                threadId,
+              },
+              false,
+            ),
+        });
+        window.addEventListener(
+          'allrice-account-navigate',
+          (event) => {
+            const result = DEntrySelectionInputSchema.safeParse(
+              (event as CustomEvent).detail,
+            );
+            if (result.success) select(result.data, false);
+          },
+          { signal: active },
+        );
+        window.addEventListener(
+          'popstate',
+          () => {
+            const query = new URLSearchParams(location.search);
+            const result = DEntrySelectionInputSchema.safeParse(
+              Object.fromEntries(query),
+            );
+            if (
+              result.success &&
+              query.size === [...new Set(query.keys())].length
+            )
+              select(result.data, false, 'history');
+          },
+          { signal: active },
+        );
+      }
       port.bindWorkspaceContributions?.(native, selection);
       publish();
       // The first catalog may already be loaded. Keep it ahead of the native
       // fallback navigation once the A1 guarded Session becomes visible.
       queueMicrotask(() => {
-        if (!request) select(port.initial, false, true);
+        if (!request) select(port.initial, false, 'initial');
       });
       const clear = () => {
         offDirectory();

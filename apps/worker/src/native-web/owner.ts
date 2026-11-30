@@ -232,6 +232,7 @@ export async function openNativeWebOwner(input: {
   vm: Pick<PersonVmPort, 'assertCurrentBinding'>;
   lifetime: AbortSignal;
   cleanupTimeoutMs: number;
+  account?: true;
   startupPending?(): boolean;
   recordStartupFailure?(
     failure: NativeWebSetupFailure,
@@ -1064,6 +1065,36 @@ export async function openNativeWebOwner(input: {
       controlReady: () => ready && !signal.aborted,
       /** The Worker first proves a newer revision under current authority.
        * Join old scoped invocations before sampling work for replacement. */
+      readAccountControl(
+        secret: string,
+        body: string,
+        assertCurrent: (signal: AbortSignal) => Promise<void>,
+        caller: AbortSignal,
+      ) {
+        if (!input.account) throw new PersonVmError('AUTHORIZATION_DENIED');
+        const active = AbortSignal.any([
+          caller,
+          AbortSignal.timeout(input.launch.auth.timeoutMs),
+        ]);
+        return readCurrent(active, assertCurrent, (current) =>
+          transport.readAccountControl(secret, body, current),
+        );
+      },
+      observeAccountPrompt(
+        wanted: Parameters<typeof observeNativePrompt>[1],
+        caller: AbortSignal,
+      ) {
+        if (!input.account || installedModelAdapter !== wanted.adapterId)
+          throw new PersonVmError('AUTHORIZATION_DENIED');
+        const observation = observeNativePrompt(
+          transport,
+          wanted,
+          AbortSignal.any([signal, caller]),
+          input.launch.auth.timeoutMs,
+        );
+        own(observation.settled);
+        return observation;
+      },
       joinStaleProfilePrincipals() {
         return principals.close();
       },
@@ -1379,6 +1410,7 @@ export async function openNativeWebOwner(input: {
       readNativeActivity(
         assertCurrent: (signal: AbortSignal) => Promise<void>,
         caller: AbortSignal,
+        taskRoot?: string,
       ) {
         const current = AbortSignal.any([
           caller,
@@ -1388,23 +1420,27 @@ export async function openNativeWebOwner(input: {
           readNativeProfileActivity(
             {
               holdsTerminal: principals.holdsTerminal,
-              reconcileTerminals: (signal) =>
-                principals.reconcileTerminals(async (sessionId, active) => {
-                  const result = await readUnaryReply(
-                    'terminal/list',
-                    { sessionId },
-                    active,
-                  );
-                  // rc.2 lists committed terminals and any failed allocation
-                  // whose process cleanup remains unconfirmed.
-                  const terminals = nativeTerminalInventory.parse(
-                    replyValue(result),
-                  );
-                  const ids = new Set(terminals.map(({ id }) => id));
-                  if (ids.size !== terminals.length)
-                    throw new PersonVmError('PROVIDER_FAILED');
-                  return ids;
-                }, signal),
+              reconcileTerminals: (signal, sessions) =>
+                principals.reconcileTerminals(
+                  async (sessionId, active) => {
+                    const result = await readUnaryReply(
+                      'terminal/list',
+                      { sessionId },
+                      active,
+                    );
+                    // rc.2 lists committed terminals and any failed allocation
+                    // whose process cleanup remains unconfirmed.
+                    const terminals = nativeTerminalInventory.parse(
+                      replyValue(result),
+                    );
+                    const ids = new Set(terminals.map(({ id }) => id));
+                    if (ids.size !== terminals.length)
+                      throw new PersonVmError('PROVIDER_FAILED');
+                    return ids;
+                  },
+                  signal,
+                  sessions,
+                ),
               sessions: async (signal) => {
                 const method = TYPERT_REMOTE.methods['session/list'];
                 const args = method
@@ -1459,6 +1495,7 @@ export async function openNativeWebOwner(input: {
               },
             },
             active,
+            taskRoot === undefined ? undefined : SessionId(taskRoot),
           ),
         );
       },

@@ -82,9 +82,9 @@ export interface DEntryAccountHostProcessPort {
     lifetime: AbortSignal,
   ): Promise<DEntryAccountProcessObservation>;
   /** Return idle-undispatched only with an exact live or joined Host and
-   * released native/scheduler freeze. For a retained physical owner, also
-   * supply orphanedFreeze and the original freeze token. SQL requires the
-   * physical advisory lock to have joined and a canonical audit history that proves no dispatch. */
+   * released native/scheduler freeze. Restart observations use the original
+   * token and orphanedFreeze even when the physical row has cleared it. SQL
+   * requires the physical advisory lock and its canonical no-dispatch audit. */
   observe(
     record: DEntryAccountHostRecord,
     signal: AbortSignal,
@@ -173,6 +173,11 @@ export function createAccountHostSupervisor(input: {
   process: DEntryAccountHostProcessPort;
   /** Worker lifecycle, independent of page requests. */
   lifetime: AbortSignal;
+  onReady?(
+    host: DEntryAccountHostKey,
+    jobId: string,
+    signal: AbortSignal,
+  ): Promise<void>;
 }) {
   const { store, process: port, lifetime } = input;
 
@@ -191,6 +196,7 @@ export function createAccountHostSupervisor(input: {
     }
     signal.throwIfAborted();
     await store.publishReady(key);
+    await input.onReady?.(key, live.jobId, signal);
     return { kind: 'ready', host: key } as const;
   }
 
@@ -212,16 +218,32 @@ export function createAccountHostSupervisor(input: {
       record.phase === 'stopping' &&
       record.stopReason === 'idle' &&
       record.stopId === native.stopId &&
+      record.stopFreezeOwner !== null &&
+      (native.freezeOwner === null ||
+        native.freezeOwner === record.stopFreezeOwner) &&
       observing(record, vm, native)
     ) {
       await store.withdrawIdleStop(
         record.key,
         native.stopId,
-        native.freezeOwner,
-        native.orphanedFreeze === true,
+        record.stopFreezeOwner,
+        native.orphanedFreeze === true || native.freezeOwner === null,
         native.joined,
       );
-      return native.joined ? null : { kind: 'ready', host: record.key };
+      if (native.joined) return null;
+      // Process presence proves custody, not that this Worker still owns an
+      // authenticated carrier. Observe again after the physical freeze lifts.
+      const current = await store.read(record.key.personId);
+      if (
+        current?.phase === 'running' &&
+        sameDEntryAccountHost(current.key, record.key)
+      )
+        return observe(
+          current,
+          vm,
+          await port.observe(current, signal),
+          signal,
+        );
     } else if (
       native.kind === 'ready' &&
       record.phase !== 'stopping' &&

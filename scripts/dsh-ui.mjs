@@ -16,7 +16,7 @@ import { parseArgs } from 'node:util';
 import ts from 'typescript';
 import { parse } from 'yaml';
 import {
-  readPatchedDshLayout,
+  verifyStockDshLayout,
   verifyDshControlledPatch,
 } from './verify-dsh-controlled-patches.mjs';
 
@@ -73,15 +73,12 @@ async function dependencyMetadata(resolver, name) {
 const { version: installedVersion } = JSON.parse(
   await readFile(join(root, 'apps/worker/dsh/upstream.json'), 'utf8'),
 );
-await readPatchedDshLayout(
+await verifyDshControlledPatch({
   root,
-  await verifyDshControlledPatch({
-    root,
-    version: installedVersion,
-    workspace: parse(await readFile(join(root, 'pnpm-workspace.yaml'), 'utf8')),
-    lock: parse(await readFile(join(root, 'pnpm-lock.yaml'), 'utf8')),
-  }),
-);
+  workspace: parse(await readFile(join(root, 'pnpm-workspace.yaml'), 'utf8')),
+  lock: parse(await readFile(join(root, 'pnpm-lock.yaml'), 'utf8')),
+});
+await verifyStockDshLayout(root, installedVersion);
 const staged = await mkdtemp(join(tmpdir(), 'allrice-dsh-ui-'));
 const writes = new Map();
 const probes = [];

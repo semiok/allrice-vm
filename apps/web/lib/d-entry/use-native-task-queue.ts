@@ -34,13 +34,14 @@ const changed = '登录或权限已变化，请刷新工作台。';
 export function useNativeTaskQueue(
   scope: NativeTaskQueueScope | null,
   threadId?: string,
+  lifetime?: AbortSignal,
 ) {
   const organization = scope?.organizationId;
   const workspace = scope?.workspaceId;
   const viewer = scope?.viewerId;
   const session = scope?.loginSessionId;
   const selection = useMemo(() => {
-    if (!organization || !viewer || !session) return null;
+    if (!organization || !viewer || !session || lifetime?.aborted) return null;
     return {
       threadId,
       headers: {
@@ -52,7 +53,7 @@ export function useNativeTaskQueue(
         'x-allrice-expected-workspace-id': workspace ?? '',
       },
     };
-  }, [organization, workspace, viewer, session, threadId]);
+  }, [organization, workspace, viewer, session, threadId, lifetime]);
   const owner = useRef<{
     selection: typeof selection;
     cancel(id: string): Promise<void>;
@@ -65,10 +66,12 @@ export function useNativeTaskQueue(
   const result = snapshot?.selection === selection ? snapshot.result : empty;
 
   useEffect(() => {
-    if (!selection) return;
+    if (!selection || lifetime?.aborted) return;
     const { headers: requestHeaders, threadId } = selection;
     const controller = new AbortController();
-    const { signal } = controller;
+    const signal = lifetime
+      ? AbortSignal.any([controller.signal, lifetime])
+      : controller.signal;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let pending: Promise<void> | undefined;
     let cancellation: string | null = null;
@@ -122,6 +125,7 @@ export function useNativeTaskQueue(
           if (permitted && requestVersion === version)
             show({
               view: { ...first, tasks, nextCursor },
+              // r1-exempt(own-text): Clear this hook's fixed queue-read error after recovery.
               error: current.error === unavailable ? null : current.error,
             });
         } catch {
@@ -221,7 +225,8 @@ export function useNativeTaskQueue(
       if (document.visibilityState === 'visible') void poll();
     };
     owner.current = { selection, cancel, loadMore };
-    document.addEventListener('visibilitychange', visible);
+    document.addEventListener('visibilitychange', visible, { signal });
+    signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
     void poll();
     return () => {
       controller.abort();
@@ -229,7 +234,7 @@ export function useNativeTaskQueue(
       document.removeEventListener('visibilitychange', visible);
       owner.current = null;
     };
-  }, [selection]);
+  }, [selection, lifetime]);
 
   const cancel = useCallback(
     async (id: string) => {

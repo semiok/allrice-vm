@@ -44,6 +44,7 @@ export function createProductionEgressAuthority(input: {
   modelRoute:
     | Pick<ModelCallBinding, 'provider' | 'model'>
     | ((call: ModelCallBinding) => boolean);
+  accountHost?: boolean;
   lifetime: AbortSignal;
 }) {
   const route = input.modelRoute;
@@ -72,6 +73,14 @@ export function createProductionEgressAuthority(input: {
       assertCurrent(signal: AbortSignal): Promise<void>;
     }
   >();
+  const accountControls = new WeakMap<
+    RequestContext,
+    {
+      binding: PersonVmBinding;
+      signal: AbortSignal;
+      assertCurrent(signal: AbortSignal): Promise<void>;
+    }
+  >();
 
   const authority: EgressAuthority = {
     async context(_binding, signal) {
@@ -82,6 +91,20 @@ export function createProductionEgressAuthority(input: {
     async allow(context, binding, routeId, signal) {
       input.lifetime.throwIfAborted();
       signal.throwIfAborted();
+      if (routeId === 'account-control') {
+        const control = accountControls.get(context);
+        accountControls.delete(context);
+        if (
+          !input.accountHost ||
+          !control ||
+          control.signal !== signal ||
+          !sameVmBinding(control.binding, binding)
+        )
+          throw denied();
+        await control.assertCurrent(signal);
+        signal.throwIfAborted();
+        return;
+      }
       if (routeId === webSearchRoute) {
         const search = webSearches.get(context);
         webSearches.delete(context);
@@ -103,6 +126,13 @@ export function createProductionEgressAuthority(input: {
       if (!sameVmBinding(call.vm, binding)) throw stale();
 
       try {
+        if (input.accountHost) {
+          if (!input.modelAuthority.hasAccountAttribution?.(call))
+            throw denied();
+          await input.modelAuthority.assertCall(call, signal);
+          signal.throwIfAborted();
+          return;
+        }
         // Gateway already checks the shared VM admission binding. The startup
         // catalog supplies the profile this exact epoch actually published.
         const selected = input.startup.catalog(
@@ -191,6 +221,27 @@ export function createProductionEgressAuthority(input: {
 
   return Object.freeze({
     authority: Object.freeze(authority),
+    bindAccountControl(
+      context: RequestContext,
+      binding: PersonVmBinding,
+      signal: AbortSignal,
+      assertCurrent: (signal: AbortSignal) => Promise<void>,
+    ) {
+      input.lifetime.throwIfAborted();
+      signal.throwIfAborted();
+      if (
+        !input.accountHost ||
+        accountControls.has(context) ||
+        context.actor.type !== 'user' ||
+        context.actor.id !== binding.personId ||
+        context.organizationId !== binding.organizationId
+      )
+        throw denied();
+      accountControls.set(context, { binding, signal, assertCurrent });
+      return () => {
+        accountControls.delete(context);
+      };
+    },
     bindWebSearch(
       context: RequestContext,
       binding: PersonVmBinding,
