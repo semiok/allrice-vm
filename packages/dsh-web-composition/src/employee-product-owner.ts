@@ -130,6 +130,7 @@ export function installEmployeeProductOwner(ctx: Context) {
   let startNativeSession:
     | ((onError: () => void, onRegistered?: (id: string) => void) => boolean)
     | undefined;
+  let cancelCreationSelection: (() => void) | undefined;
   let requestedCreation: { requestId: string; nativeId: string } | undefined;
   let reflectNativeTitle: (() => void) | undefined;
   let observeMemoryTurn: (() => void) | undefined;
@@ -560,7 +561,16 @@ export function installEmployeeProductOwner(ctx: Context) {
         return true;
       };
       let disposed = false;
-      let creating = false;
+      type Creation = {
+        scopeId: string;
+        intent?: { open(id: string): void; fail(): void };
+      };
+      let creation: Creation | undefined;
+      const cancelCreation = () => {
+        if (creation) creation.intent = undefined;
+        requestedCreation = undefined;
+      };
+      cancelCreationSelection = cancelCreation;
       const start = (
         onError: () => void,
         onRegistered?: (id: string) => void,
@@ -584,9 +594,9 @@ export function installEmployeeProductOwner(ctx: Context) {
         const workspace = native.workspaces.list
           .getSnapshot()
           .items.find((item) => item.sessionIds.some((id) => id === source));
-        if (!workspace) return false;
-        if (creating || requestedCreation) return !onRegistered;
-        creating = true;
+        if (!workspace || (creation && creation.scopeId !== sourceScope))
+          return false;
+        if (requestedCreation) return !onRegistered;
         const sourceThread = activeThreadId;
         native.layout.selectPanel(null);
         const navigation = beginNavigation();
@@ -597,11 +607,8 @@ export function installEmployeeProductOwner(ctx: Context) {
           !switchingScope &&
           activeThreadId === sourceThread &&
           resourceScopeId === sourceScope;
-        // rc.2 makes the created session addressable before resolving.
-        // Its business registration arrived on this same authenticated scope.
-        void native.sessions
-          .create({ workspaceId: workspace.workspaceId })
-          .then((id) => {
+        const intent = {
+          open(id: string) {
             if (!current()) {
               if (onRegistered) onError();
               return;
@@ -613,12 +620,27 @@ export function installEmployeeProductOwner(ctx: Context) {
               if (onRegistered) onError();
               else navigate(selection.employeeInstanceId, root.threadId);
             }
-          })
-          .catch(() => {
+          },
+          fail() {
             if (onRegistered || current()) onError();
-          })
+          },
+        };
+        // A selection can be superseded after the native write has started.
+        // A renewed request on this scope selects the result of that write.
+        if (creation) {
+          creation.intent = intent;
+          return true;
+        }
+        const pending: Creation = { scopeId: sourceScope, intent };
+        creation = pending;
+        // rc.2 makes the created session addressable before resolving.
+        // Its business registration arrived on this same authenticated scope.
+        void native.sessions
+          .create({ workspaceId: workspace.workspaceId })
+          .then((id) => pending.intent?.open(id))
+          .catch(() => pending.intent?.fail())
           .finally(() => {
-            creating = false;
+            if (creation === pending) creation = undefined;
           });
         return true;
       };
@@ -646,6 +668,10 @@ export function installEmployeeProductOwner(ctx: Context) {
       open();
       return () => {
         disposed = true;
+        if (cancelCreationSelection === cancelCreation) {
+          cancelCreation();
+          cancelCreationSelection = undefined;
+        }
         if (openRegisteredSession === select) openRegisteredSession = undefined;
         if (startNativeSession === start) startNativeSession = undefined;
         if (reflectNativeTitle === reflect) reflectNativeTitle = undefined;
@@ -696,7 +722,7 @@ export function installEmployeeProductOwner(ctx: Context) {
         };
         const onScope = (event: Event) => {
           if (signal.aborted) return;
-          requestedCreation = undefined;
+          cancelCreationSelection?.();
           const next = (event as CustomEvent<PageThreadScope>).detail;
           beginNativeNavigation?.();
           resourceScopeId = next.scopeId;
@@ -770,7 +796,6 @@ export function installEmployeeProductOwner(ctx: Context) {
     bindEmployeeAutomations(native, {
       create(employee) {
         if (signal.aborted || switchingScope) return;
-        native.layout.selectPanel(null);
         if (
           employee.id === selection.employeeInstanceId &&
           startNativeSession?.(() => {
@@ -780,6 +805,7 @@ export function installEmployeeProductOwner(ctx: Context) {
           })
         )
           return;
+        native.layout.selectPanel(null);
         navigate(employee.id, undefined, false, false, employee.workspaceId);
       },
       open(employee, target) {
@@ -872,6 +898,8 @@ export function installEmployeeProductOwner(ctx: Context) {
             }
           } else if (message.action === 'conversation') {
             native.layout.selectPanel(null);
+          } else if (message.action === 'cancel-creation-selection') {
+            cancelCreationSelection?.();
           } else if (
             message.action === 'automations' &&
             !document.documentElement.inert

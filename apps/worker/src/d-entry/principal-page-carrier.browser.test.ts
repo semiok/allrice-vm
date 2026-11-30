@@ -1133,6 +1133,7 @@ it
       nativeIdsByThread.set(warmBlank.threadId!, 'warm-blank');
       nativeIdsByThread.set(warmHistory.threadId!, 'warm-history');
       const host = cross.host;
+      host.catalog.allocateSessionId = () => summary(randomUUID()).sessionId;
       host.catalog.snapshotRecords = (id) =>
         id === 'warm-history'
           ? (f.host.catalog.snapshotRecords?.(summary('root').sessionId) ?? [])
@@ -1197,8 +1198,8 @@ it
     let registered = false;
     const createReplies: unknown[] = [];
     const promptReplies: unknown[] = [];
-    const createdResponse = deferred();
-    const deliverCreatedResponse = deferred();
+    let createdResponse = deferred();
+    let deliverCreatedResponse = deferred();
     const initialCatalog = deferred();
     const allowInitialCatalog = deferred();
     let holdInitialCatalog = scenario === 'outer-sidebar-startup-foreign';
@@ -4956,15 +4957,41 @@ it
         expect(warmCreated).toHaveLength(warmed.created);
         const beforeCreate = page.url();
         const beforeCreateHistory = await page.evaluate(() => history.length);
+        const newB = page.getByRole('button', { name: '和 大航哥 开新会话' });
+        await page.evaluate(
+          ({ employee, type }) => {
+            for (const frame of document.querySelectorAll('iframe')) {
+              const app =
+                frame.contentDocument?.querySelector<HTMLElement>('#app');
+              if (!app || app.dataset.employeeInstanceId !== employee) continue;
+              frame.dataset.fixtureCreationIntents = '0';
+              frame.contentWindow?.addEventListener('message', (event) => {
+                if (
+                  event.source === window &&
+                  event.origin === location.origin &&
+                  event.data?.type === type &&
+                  event.data.action === 'new-session'
+                )
+                  frame.dataset.fixtureCreationIntents = String(
+                    Number(frame.dataset.fixtureCreationIntents) + 1,
+                  );
+              });
+            }
+          },
+          { employee: b, type: pageWorkbenchCommand },
+        );
+        const creationIntents = () =>
+          page
+            .locator('iframe[data-fixture-creation-intents]')
+            .getAttribute('data-fixture-creation-intents');
         holdCreatedResponse = true;
         try {
-          await page
-            .getByRole('button', { name: '和 大航哥 开新会话' })
-            .click();
+          await newB.click();
           await createdResponse.promise;
-          await page
-            .getByRole('button', { name: '和 大航哥 开新会话' })
-            .click();
+          await newB.click();
+          await bRow(f.selection.threadId).click();
+          await newB.click();
+          await expect.poll(creationIntents).toBe('2');
           expect(await scope()).toBe(firstScope);
           expect(page.url()).toBe(beforeCreate);
           expect(await page.evaluate(() => history.length)).toBe(
@@ -4995,6 +5022,25 @@ it
         await createdRow.waitFor();
         expect(await createdRow.getAttribute('aria-selected')).toBe('true');
         await editor.fill('刚建会话的稿件');
+        createdResponse = deferred();
+        deliverCreatedResponse = deferred();
+        holdCreatedResponse = true;
+        try {
+          await newB.click();
+          await createdResponse.promise;
+          await open(a);
+        } finally {
+          deliverCreatedResponse.resolve();
+        }
+        await expect.poll(() => warmCreated.length).toBe(warmed.created + 2);
+        await bRow(warmCreated.at(-1)!.threadId!).waitFor({
+          state: 'attached',
+        });
+        await page.goBack();
+        await page.waitForURL(
+          (url) => url.searchParams.get('threadId') === created,
+        );
+        expect(await editor.innerText()).toBe('刚建会话的稿件');
         await open(a);
         await selectB(created, nativeIdsByThread.get(created)!);
         expect(await editor.innerText()).toBe('刚建会话的稿件');
@@ -5017,7 +5063,7 @@ it
           documentLoads,
           socketCount,
           created: warmCreated.length,
-        }).toEqual({ ...warmed, created: warmed.created + 1 });
+        }).toEqual({ ...warmed, created: warmed.created + 2 });
         expect(await page.locator('iframe').count()).toBe(4);
         expect(
           await page.locator('html').getAttribute('data-warm-transition-count'),

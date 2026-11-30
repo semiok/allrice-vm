@@ -254,6 +254,14 @@ export function EmployeeNativeFrameShell({
     window.clearTimeout(attempt?.timer);
     retainedSelection.current = undefined;
     if (
+      attempt?.creationRequestId &&
+      attempt.started &&
+      !attempt.confirmedQuery
+    )
+      directory.current.get(attempt.id)?.controller.command({
+        action: 'cancel-creation-selection',
+      });
+    if (
       restoreHistory &&
       attempt?.intent.fromHistory &&
       location.search === '?' + attempt.intent.query
@@ -410,6 +418,14 @@ export function EmployeeNativeFrameShell({
       const select = () => {
         const pool = current.current;
         const { selection } = intent;
+        const foreground =
+          pool.visible === undefined
+            ? undefined
+            : directory.current.get(pool.visible);
+        if (outerSidebar && foreground)
+          foreground.controller.command({
+            action: 'cancel-creation-selection',
+          });
         const retained =
           outerSidebar &&
           (!intent.fromHistory || !!selection.threadId) &&
@@ -759,15 +775,15 @@ export function EmployeeNativeFrameShell({
         if (
           push !== undefined &&
           current.current.visible === id &&
-          !current.current.wanted
+          !current.current.wanted &&
+          !retainedSelection.current
         ) {
           ++selectionRevision.current;
           if (outerSidebar) {
             const selected = readFrameIntent(query)?.selection;
             if (selected) setDisplayed(selected);
           }
-          if (!retainedSelection.current?.intent.fromHistory)
-            reportURL(query, push);
+          reportURL(query, push);
         }
       },
       retainedSelectionCurrent(id: number, selection: DEntrySelectionInput) {
@@ -1113,7 +1129,7 @@ export function EmployeeNativeFrameShell({
   const command = (
     action: Exclude<
       WorkbenchCommand['action'],
-      'appearance' | 'select-session'
+      'appearance' | 'select-session' | 'cancel-creation-selection'
     >,
     returnFocus?: HTMLElement | null,
   ) => {
