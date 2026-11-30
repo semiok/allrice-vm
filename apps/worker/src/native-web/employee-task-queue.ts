@@ -3,6 +3,7 @@ import type {
   RequestContext,
 } from '@allrice/contracts';
 import {
+  assertDEntryTaskNativeAcceptance,
   DataAccessError,
   DEntryEmployeeVmUnavailableError,
   EmployeeInstanceError,
@@ -31,11 +32,19 @@ export type DEntryTaskInboxReceipt = Witness &
     | Readonly<{ kind: 'not-accepted'; retryable: boolean }>
   );
 export type DEntryTaskTerminalReceipt = Witness &
-  Readonly<{ kind: 'succeeded' | 'failed' }>;
+  Readonly<{
+    kind: 'succeeded' | 'failed';
+    acceptance: DEntryTaskNativeAcceptance;
+  }>;
 export type DEntryTaskRecoveryObservation =
   | DEntryTaskInboxReceipt
   | DEntryTaskTerminalReceipt
-  | (Witness & Readonly<{ kind: 'checkpoint'; checkpointId: string }>)
+  | (Witness &
+      Readonly<{
+        kind: 'checkpoint';
+        checkpointId: string;
+        acceptance: DEntryTaskNativeAcceptance;
+      }>)
   | Readonly<{ kind: 'unknown' }>;
 
 /** A8 binds this to the actual native inbox and A3 supervisor. Use task.id as
@@ -224,12 +233,14 @@ export function createEmployeeTaskDispatcher(input: {
     task: DEntryTaskClaim,
     signal: AbortSignal,
     checkpoint?: DEntryTaskCheckpoint,
+    notAcceptedReceiptId?: string,
   ): Promise<boolean> {
     const armed = await queue.arm(
       host,
       task,
       checkpoint ? 'resume' : 'dispatch',
       checkpoint,
+      notAcceptedReceiptId,
     );
     if (!armed) return false;
     let invoked = false;
@@ -289,7 +300,7 @@ export function createEmployeeTaskDispatcher(input: {
             task.attempt?.operation === 'resume' &&
             task.checkpoint
           )
-            await dispatch(task, signal, task.checkpoint);
+            await dispatch(task, signal, task.checkpoint, observed.receiptId);
           else await disposeRejection(task, observed);
           break;
         case 'accepted':
@@ -302,15 +313,29 @@ export function createEmployeeTaskDispatcher(input: {
             observed.checkpointId.length > 256
           )
             throw Error('D_ENTRY_TASK_INVALID_CHECKPOINT');
+          assertDEntryTaskNativeAcceptance(observed.acceptance);
+          if (
+            task.attempt.messageId !== null &&
+            (task.attempt.messageId !== observed.acceptance.messageId ||
+              (task.attempt.cursor ?? 0) > observed.acceptance.cursor)
+          )
+            throw Error('D_ENTRY_TASK_RECEIPT_MISMATCH');
           await dispatch(task, signal, {
             checkpointId: observed.checkpointId,
-            source: task.attempt,
+            source: { ...task.attempt, ...observed.acceptance },
             evidenceId: observed.receiptId,
           });
           break;
         case 'succeeded':
         case 'failed':
-          await queue.terminal(host, task, observed.kind, observed.receiptId);
+          assertDEntryTaskNativeAcceptance(observed.acceptance);
+          await queue.terminal(
+            host,
+            task,
+            observed.kind,
+            observed.receiptId,
+            observed.acceptance,
+          );
           break;
         default:
           throw Error('D_ENTRY_TASK_RECEIPT_MISMATCH');
@@ -368,7 +393,14 @@ export function createEmployeeTaskDispatcher(input: {
       assertWitness(task, receipt);
       if (receipt.kind !== 'succeeded' && receipt.kind !== 'failed')
         throw Error('D_ENTRY_TASK_RECEIPT_MISMATCH');
-      return queue.terminal(host, task, receipt.kind, receipt.receiptId);
+      assertDEntryTaskNativeAcceptance(receipt.acceptance);
+      return queue.terminal(
+        host,
+        task,
+        receipt.kind,
+        receipt.receiptId,
+        receipt.acceptance,
+      );
     },
   };
 }

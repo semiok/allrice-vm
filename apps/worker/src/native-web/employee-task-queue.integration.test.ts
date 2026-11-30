@@ -40,7 +40,7 @@ function acceptance(task: DEntryTaskClaim) {
   return {
     ...witness(task),
     kind: 'accepted' as const,
-    messageId: randomUUID(),
+    messageId: task.attempt!.attemptId,
     cursor: 7,
   };
 }
@@ -357,11 +357,19 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     const first = sent.find((task) => task.id === a1.id)!;
     const other = sent.find((task) => task.id !== a1.id)!;
     await expect(
-      worker.finish(first, { ...witness(first), kind: 'succeeded' }),
+      worker.finish(first, {
+        ...witness(first),
+        kind: 'succeeded',
+        acceptance: acceptance(first),
+      }),
     ).resolves.toBe(true);
     await expect(worker.dispatchOne(signal)).resolves.toBe(false);
     await expect(
-      worker.finish(other, { ...witness(other), kind: 'succeeded' }),
+      worker.finish(other, {
+        ...witness(other),
+        kind: 'succeeded',
+        acceptance: acceptance(other),
+      }),
     ).resolves.toBe(true);
     await expect(worker.dispatchOne(signal)).resolves.toBe(true);
     expect(f.send.mock.lastCall![0].id).toBe(a2.id);
@@ -483,7 +491,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     await expect(next.recoverOne(signal)).resolves.toBe(true);
     await expect(next.dispatchOne(signal)).resolves.toBe(false);
     await expect(
-      current.finish(dispatched, { ...witness(dispatched), kind: 'succeeded' }),
+      current.finish(dispatched, {
+        ...witness(dispatched),
+        kind: 'succeeded',
+        acceptance: acceptance(dispatched),
+      }),
     ).resolves.toBe(false);
     f.observe.mockImplementationOnce(async (task) => ({
       ...witness(task),
@@ -498,7 +510,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     expect(unrelated).toBe(true);
     const sent = f.send.mock.lastCall![0];
     expect(sent.id).not.toBe(job.id);
-    await next.finish(sent, { ...witness(sent), kind: 'succeeded' });
+    await next.finish(sent, {
+      ...witness(sent),
+      kind: 'succeeded',
+      acceptance: acceptance(sent),
+    });
     await vi.waitFor(
       async () => {
         expect(await next.dispatchOne(signal)).toBe(true);
@@ -637,7 +653,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     expect(await worker.recheckJoinedAttempt(running!, signal)).toBe(true);
     expect(await f.state(job.id)).toBe('uncertain');
     expect(
-      await worker.finish(armed, { ...witness(armed), kind: 'succeeded' }),
+      await worker.finish(armed, {
+        ...witness(armed),
+        kind: 'succeeded',
+        acceptance: acceptance(armed),
+      }),
     ).toBe(true);
     expect(await f.state(job.id)).toBe('succeeded');
     expect(f.send).toHaveBeenCalledTimes(1);
@@ -653,6 +673,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       ...witness(task),
       kind: 'checkpoint',
       checkpointId: 'native-checkpoint-1',
+      acceptance: acceptance(task),
     }));
     f.resume.mockImplementationOnce(async (task) => ({
       ...witness(task),
@@ -689,6 +710,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     f.observe.mockImplementationOnce(async (task) => ({
       ...witness(task),
       kind: 'succeeded',
+      acceptance: acceptance(task),
     }));
     await expect(worker.recheckUncertain(job.id, signal)).resolves.toBe(true);
     expect(await f.state(job.id)).toBe('succeeded');
@@ -738,11 +760,16 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           ...witness(armed),
           attemptId: randomUUID(),
           kind: 'succeeded',
+          acceptance: acceptance(armed),
         }),
       ).toThrow('D_ENTRY_TASK_RECEIPT_MISMATCH');
       // Terminal notification can reach PostgreSQL before the submission ACK.
       await expect(
-        worker.finish(armed, { ...witness(armed), kind: 'succeeded' }),
+        worker.finish(armed, {
+          ...witness(armed),
+          kind: 'succeeded',
+          acceptance: acceptance(armed),
+        }),
       ).resolves.toBe(true);
     } finally {
       release();
