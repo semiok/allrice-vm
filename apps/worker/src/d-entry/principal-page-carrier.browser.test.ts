@@ -1213,6 +1213,7 @@ it
           release: ReturnType<typeof deferred>;
         }
       | undefined;
+    let holdSwitchProof: typeof holdSwitchAuth;
     let switchProofRequests = 0;
     let loseNextSwitchProofReply = false;
     if (automation)
@@ -2045,6 +2046,12 @@ it
         }
         if (url.pathname === '/api/v1/d-entry/profile/switch') {
           switchProofRequests++;
+          const hold = holdSwitchProof;
+          if (hold) {
+            holdSwitchProof = undefined;
+            hold.started.resolve();
+            await hold.release.promise;
+          }
           const cookie =
             request.headers.cookie
               ?.split('; ')
@@ -4958,6 +4965,32 @@ it
         await workbench.locator('[data-allrice-hero-brand]').waitFor();
         expect(await editor.innerText()).toBe('');
         await editor.fill('空会话保留的独立草稿');
+        const newB = page.getByRole('button', { name: '和 大航哥 开新会话' });
+        const handoff = { started: deferred(), release: deferred() };
+        const proofsBeforeHandoff = switchProofRequests;
+        holdSwitchProof = handoff;
+        try {
+          await bRow(warmHistory.threadId!).click();
+          await handoff.started.promise;
+          await newB.click();
+          await expect
+            .poll(() => bRow(warmBlank.threadId!).getAttribute('aria-selected'))
+            .toBe('true');
+          await bRow(warmBlank.threadId!).click();
+        } finally {
+          holdSwitchProof = undefined;
+          handoff.release.resolve();
+        }
+        await expect
+          .poll(() => switchProofRequests)
+          .toBe(proofsBeforeHandoff + 2);
+        await expect
+          .poll(() => editor.innerText())
+          .toBe('空会话保留的独立草稿');
+        expect(new URL(page.url()).searchParams.get('threadId')).toBe(
+          warmBlank.threadId,
+        );
+        expect(warmCreated).toHaveLength(warmed.created);
         await open(a);
         await selectB(warmBlank.threadId!, 'warm-blank');
         expect(await editor.innerText()).toBe('空会话保留的独立草稿');
@@ -4969,7 +5002,6 @@ it
         expect(warmCreated).toHaveLength(warmed.created);
         const beforeCreate = page.url();
         const beforeCreateHistory = await page.evaluate(() => history.length);
-        const newB = page.getByRole('button', { name: '和 大航哥 开新会话' });
         await page.evaluate(
           ({ employee, type }) => {
             for (const frame of document.querySelectorAll('iframe')) {
