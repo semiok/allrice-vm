@@ -394,6 +394,7 @@ export async function writeDEntryAccountSessionMetadata(
   invoke: (
     nativeSessionId: string,
     signal: AbortSignal,
+    beforeNativeWrite: () => Promise<void>,
   ) => Promise<
     | { title: string }
     | { archived: boolean }
@@ -407,8 +408,10 @@ export async function writeDEntryAccountSessionMetadata(
   const scope = { ...context, workspaceId: identity.workspaceId };
   // Own and join the Guest call even if the SQL connection closes before it
   // returns. A lost commit or projection must fail this request without replay.
+  const transactionEnded = new AbortController();
+  const active = AbortSignal.any([signal, transactionEnded.signal]);
   async function mutate(tx: TransactionSql) {
-    signal.throwIfAborted();
+    active.throwIfAborted();
     await tx`set local lock_timeout = '500ms'`;
     await tx`set local statement_timeout = '1500ms'`;
     await assertDEntryAccountHostWriter(tx, host, true);
@@ -443,9 +446,14 @@ export async function writeDEntryAccountSessionMetadata(
       { ...identity, threadId: selection.threadId },
       host,
     );
-    signal.throwIfAborted();
-    const result = await invoke(root.rootNativeSessionId, signal);
-    signal.throwIfAborted();
+    active.throwIfAborted();
+    const result = await invoke(root.rootNativeSessionId, active, async () => {
+      active.throwIfAborted();
+      // Recheck the connection that owns the locks after any native read.
+      await tx`select 1`;
+      active.throwIfAborted();
+    });
+    active.throwIfAborted();
     if ('activity' in result) return result;
     const update =
       'title' in change && 'title' in result
@@ -458,10 +466,13 @@ export async function writeDEntryAccountSessionMetadata(
     return null;
   }
   let joined: ReturnType<typeof mutate> | undefined;
-  return joinCallerSave(
-    getDatabase().begin((tx) => (joined = mutate(tx))),
-    () => joined,
-  );
+  const transaction = getDatabase()
+    .begin((tx) => (joined = mutate(tx)))
+    .catch((error: unknown) => {
+      transactionEnded.abort(error);
+      throw error;
+    });
+  return joinCallerSave(transaction, () => joined);
 }
 
 async function lockRunningVm(

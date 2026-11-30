@@ -281,10 +281,11 @@ export function createStageAAccountWorkbenchOwner(input: {
                   control.host,
                   change,
                   signal,
-                  async (id, active) => {
+                  async (id, active, beforeNativeWrite) => {
                     if ('title' in change) {
                       const existing = await history.readTitle(id, active);
                       if (existing === change.title) return { title: existing };
+                      await beforeNativeWrite();
                       await history.rename(id, change.title, active);
                       const title = await history.readTitle(id, active);
                       if (title === undefined)
@@ -293,6 +294,7 @@ export function createStageAAccountWorkbenchOwner(input: {
                     }
                     const archived = await history.readArchived(id, active);
                     if (archived === change.archived) return { archived };
+                    await beforeNativeWrite();
                     try {
                       await history.archive(
                         id,

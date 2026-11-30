@@ -1193,7 +1193,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     }
     expect(rename).toHaveBeenCalledExactlyOnceWith(
       binding.nativeSessionId,
-      signal,
+      expect.any(AbortSignal),
+      expect.any(Function),
     );
     const sessionLocked = deferred();
     const releaseSessionLock = deferred();
@@ -1221,18 +1222,21 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       await lockedSession;
     }
 
-    const nativeDispatched = deferred();
+    const nativeReadStarted = deferred();
     const allowNativeReturn = deferred();
     let finished = false;
+    const unexpectedAfterDisconnect = vi.fn();
     const loseProjection = writeDEntryAccountSessionMetadata(
       f.context,
       first,
       f.initial,
       { title: 'Unconfirmed projection' },
       signal,
-      async () => {
-        nativeDispatched.resolve();
+      async (_id, _signal, beforeNativeWrite) => {
+        nativeReadStarted.resolve();
         await allowNativeReturn.promise;
+        await beforeNativeWrite();
+        unexpectedAfterDisconnect();
         return { title: 'Unconfirmed projection' };
       },
     ).then(
@@ -1246,7 +1250,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       },
     );
     try {
-      await Promise.race([nativeDispatched.promise, loseProjection]);
+      await Promise.race([nativeReadStarted.promise, loseProjection]);
       const holders = await isolated.db<{ pid: number }[]>`
         select pid from pg_locks where
           locktype='relation' and relation='allrice_d_entry_account_hosts'::regclass
@@ -1260,6 +1264,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       allowNativeReturn.resolve();
       expect(await loseProjection).toBeInstanceOf(Error);
     }
+    expect(unexpectedAfterDisconnect).not.toHaveBeenCalled();
     expect(
       await isolated.db`select title from allrice_chat_sessions where id=${first.threadId}`,
     ).toEqual([{ title: 'Renamed in native' }]);
