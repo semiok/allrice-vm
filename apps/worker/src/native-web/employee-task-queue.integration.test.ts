@@ -4,6 +4,9 @@ import {
   authenticateSession,
   createChatSession,
   createDEntryAccountHostStore,
+  createDEntryCutoverGateStore,
+  openDEntryAccountThread,
+  readDEntryAccountDirectory,
   createDEntryTaskQueue,
   createEmployeeInstance,
   createSession,
@@ -273,6 +276,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     };
     return {
       queue,
+      hostStore,
       fence,
       journal,
       sessionAuthority,
@@ -391,6 +395,55 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     await expect(f.worker().dispatchOne(signal)).resolves.toBe(false);
     expect(f.send.mock.calls.map(([task]) => task.id)).toEqual([first.id]);
   }, 30_000);
+
+  it('commits A4 native receipts together with the real A3 execution fence', async () => {
+    const f = await setup();
+    const queue = createDEntryTaskQueue(isolated.db, f.hostStore);
+    const first = await queue.enqueuePrompt(
+      f.context,
+      f.a,
+      { requestId: randomUUID(), input: {} },
+      signal,
+    );
+    const info = () => queue.readPromptAcceptance(f.context, f.a, first.id);
+    const stage = async () => {
+      const [row] = await isolated.db`select stage,message_id,cursor
+        from allrice_d_entry_account_execution_fences where execution_id=${first.id}`;
+      return row;
+    };
+    expect(await info()).toEqual({ state: 'queued', nativeAccepted: false });
+    const reserved = (await queue.reserve(f.initial))!;
+    expect(reserved.id).toBe(first.id);
+    expect(await stage()).toBeUndefined();
+    const armed = (await queue.arm(f.initial, reserved, 'dispatch'))!;
+    expect(await info()).toEqual({
+      state: 'dispatching',
+      nativeAccepted: false,
+    });
+    expect(await stage()).toMatchObject({
+      stage: 'dispatching',
+      message_id: null,
+    });
+    const receipt = {
+      receiptId: 'native-inbox',
+      messageId: 'native-message',
+      cursor: 13,
+    };
+    await expect(queue.accepted(f.initial, armed, receipt)).resolves.toBe(true);
+    expect(await info()).toEqual({ state: 'running', nativeAccepted: true });
+    expect(await stage()).toMatchObject({
+      stage: 'accepted',
+      message_id: receipt.messageId,
+    });
+    const [accepted] = await queue.readActiveAttempts(f.initial);
+    await expect(
+      queue.terminal(f.initial, accepted!, 'succeeded', 'native-terminal'),
+    ).resolves.toBe(true);
+    expect(await stage()).toMatchObject({
+      stage: 'finished',
+      message_id: receipt.messageId,
+    });
+  });
 
   it('linearizes cancellation against a claim and projects neither input nor native identifiers', async () => {
     const f = await setup();
@@ -943,4 +996,56 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     expect(await f.state(revokedHuman.id)).toBe('failed');
     expect(f.send).toHaveBeenCalledTimes(1);
   }, 30_000);
+  it('publishes only a current account A1 directory and gates initial business creation on cutover', async () => {
+    const f = await setup();
+    const selection = {
+      workspaceId: f.a.workspaceId,
+      employeeInstanceId: f.a.employeeInstanceId,
+    };
+    const operationId = randomUUID();
+    await expect(
+      openDEntryAccountThread(f.context, selection, operationId, signal),
+    ).rejects.toMatchObject({ code: 'authorization_denied' });
+    const gate = createDEntryCutoverGateStore(isolated.db);
+    const plan = {
+      cutoverId: randomUUID(),
+      generation: '41',
+      fence: randomUUID(),
+      plan: 'a'.repeat(64),
+    };
+    const receipt = 'b'.repeat(64);
+    await gate.freeze(plan);
+    await gate.openOnce(plan, receipt, async () => receipt);
+    const [first, retry] = await Promise.all([
+      openDEntryAccountThread(f.context, selection, operationId, signal),
+      openDEntryAccountThread(f.context, selection, operationId, signal),
+    ]);
+    expect(first).toEqual({ ...selection, threadId: operationId });
+    expect(retry).toEqual(first);
+    const directory = await readDEntryAccountDirectory(
+      f.context,
+      { ...selection, threadId: f.a.threadId },
+      f.initial.vmId,
+      signal,
+    );
+    expect(directory.roots).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          nativeSessionId: f.a.nativeSessionId,
+          threadId: f.a.threadId,
+        }),
+        expect.objectContaining({
+          nativeSessionId: f.b.nativeSessionId,
+          threadId: f.b.threadId,
+        }),
+      ]),
+    );
+    expect(
+      directory.roots.every((root) => root.personId === f.initial.personId),
+    ).toBe(true);
+    expect(JSON.stringify(directory.roots)).not.toContain(f.a.cwd);
+    expect(
+      directory.roots.some((root) => root.threadId === first.threadId),
+    ).toBe(false);
+  });
 });

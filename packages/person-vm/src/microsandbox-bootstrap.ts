@@ -139,6 +139,23 @@ export function readMicrosandboxJobInspection(text: string, jobId: string) {
   });
 }
 
+export function readMicrosandboxJobExit(text: string): PersonVmJobExit {
+  const result: unknown = JSON.parse(text);
+  if (
+    !result ||
+    typeof result !== 'object' ||
+    !('code' in result) ||
+    typeof result.code !== 'number' ||
+    !Number.isInteger(result.code) ||
+    !('success' in result) ||
+    result.success !== (result.code === 0) ||
+    !('timed_out' in result) ||
+    typeof result.timed_out !== 'boolean'
+  )
+    throw new PersonVmError('CLEANUP_INCOMPLETE');
+  return Object.freeze({ exitCode: result.code, timedOut: result.timed_out });
+}
+
 function guestPath(path: string) {
   if (
     !isAbsolute(path) ||
@@ -263,30 +280,15 @@ async function spawnMicrosandboxJob(
     signal: AbortSignal,
   ): Promise<PersonVmJobExit> {
     signal.throwIfAborted();
-    const result: unknown = JSON.parse(
+    const result = readMicrosandboxJobExit(
       await command(
         ['wait', name, '--job', jobId, '--format', 'json'],
         signal,
         true,
       ),
     );
-    if (
-      !result ||
-      typeof result !== 'object' ||
-      !('code' in result) ||
-      typeof result.code !== 'number' ||
-      !Number.isInteger(result.code) ||
-      !('success' in result) ||
-      result.success !== (result.code === 0) ||
-      !('timed_out' in result) ||
-      typeof result.timed_out !== 'boolean'
-    )
-      throw new PersonVmError('CLEANUP_INCOMPLETE');
     signal.throwIfAborted();
-    return Object.freeze({
-      exitCode: result.code,
-      timedOut: result.timed_out,
-    });
+    return result;
   }
   async function observeExit(
     jobId: string,
@@ -729,56 +731,76 @@ export async function bootstrapMicrosandbox(input: {
       active.throwIfAborted();
       return parseNativeWebAuth(text, request);
     },
-    launch: async (
-      spec: PersonVmGuestCommand,
-      dispatch?: PersonVmGuestLaunchDispatch,
-    ) => {
-      commandInput(spec);
-      if (
-        Object.entries(plan.env).some(
-          ([key, value]) => key in (spec.env ?? {}) && spec.env![key] !== value,
-        )
-      )
-        throw new PersonVmError('PROVIDER_FAILED');
-      const env = { ...spec.env, ...plan.env };
-      let argv = [spec.executable, ...spec.args];
-      if (
-        sandbox &&
-        spec.executable === 'node' &&
-        spec.args[0] === posix.join(sandbox.guestDirectory, DSH_CLI)
-      ) {
-        env.PATH = BASE_IMAGE_PATH;
-        argv = [
-          '/bin/sh',
-          '-c',
-          launchDshSandbox,
-          'allrice-dsh',
-          (sandbox.cliSha256
-            ? posix.join(sandbox.guestDirectory, 'sandbox-bin')
-            : posix.join(DSH_SANDBOX_ROOT, sandbox.sha256)) +
-            ':' +
-            BASE_IMAGE_PATH,
-          '/usr/local/bin/node',
-          ...spec.args,
-        ];
-      }
-      if (plan.env.ALLRICE_PUBLIC_PROXY_CONFIG)
-        argv = [
-          '/bin/sh',
-          '-c',
-          launchDshPublicProxy,
-          'allrice-public-proxy',
-          ...argv,
-        ];
-      return spawn(
-        {
-          executable: plan.launcher,
-          args: argv,
-          env,
-          ...(spec.workdir ? { workdir: spec.workdir } : {}),
-        },
-        dispatch,
-      );
-    },
+    launch: microsandboxPreparedLauncher({
+      ...input,
+      plan,
+      retained: employee ? 'hot-retained' : 'bootstrap-retained',
+    }),
   });
+}
+
+/** Reopen only the command launcher. Account Host recovery must never
+ * rewrite the Guest filesystem or rerun bootstrap inside a live VM. */
+export function microsandboxPreparedLauncher(
+  input: Parameters<typeof spawnMicrosandboxManagedProbe>[0] & {
+    plan: Pick<PersonVmMemoryGuestPlan, 'launcher' | 'env'>;
+    dshSandbox?: Readonly<{
+      guestDirectory: string;
+      sha256: string;
+      cliSha256?: string;
+    }>;
+    retained: 'hot-retained' | 'bootstrap-retained';
+  },
+): PersonVmBootstrapScope['launch'] {
+  const { plan, dshSandbox: sandbox } = input;
+  return async (spec, dispatch) => {
+    commandInput(spec);
+    if (
+      Object.entries(plan.env).some(
+        ([key, value]) => key in (spec.env ?? {}) && spec.env![key] !== value,
+      )
+    )
+      throw new PersonVmError('PROVIDER_FAILED');
+    const env = { ...spec.env, ...plan.env };
+    let argv = [spec.executable, ...spec.args];
+    if (
+      sandbox &&
+      spec.executable === 'node' &&
+      spec.args[0] === posix.join(sandbox.guestDirectory, DSH_CLI)
+    ) {
+      env.PATH = BASE_IMAGE_PATH;
+      argv = [
+        '/bin/sh',
+        '-c',
+        launchDshSandbox,
+        'allrice-dsh',
+        (sandbox.cliSha256
+          ? posix.join(sandbox.guestDirectory, 'sandbox-bin')
+          : posix.join(DSH_SANDBOX_ROOT, sandbox.sha256)) +
+          ':' +
+          BASE_IMAGE_PATH,
+        '/usr/local/bin/node',
+        ...spec.args,
+      ];
+    }
+    if (plan.env.ALLRICE_PUBLIC_PROXY_CONFIG)
+      argv = [
+        '/bin/sh',
+        '-c',
+        launchDshPublicProxy,
+        'allrice-public-proxy',
+        ...argv,
+      ];
+    return spawnMicrosandboxJob(
+      input,
+      {
+        executable: plan.launcher,
+        args: argv,
+        env,
+        ...(spec.workdir ? { workdir: spec.workdir } : {}),
+      },
+      input.retained,
+      dispatch,
+    );
+  };
 }

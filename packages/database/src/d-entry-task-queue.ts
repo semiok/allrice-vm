@@ -16,6 +16,7 @@ import {
 import type { PersonVmBinding } from '@allrice/person-vm';
 import { readContentPrincipal } from './content-maintenance.ts';
 import { getDatabase } from './core/client.ts';
+import { assertDEntryCutoverAdmission } from './d-entry-account-cutover.ts';
 import { readDEntryEmployeeSessionOrigin } from './d-entry-employee-session.ts';
 import { DataAccessError } from './data.ts';
 import { getEmployeeInstance } from './employees/employee-instances.ts';
@@ -85,6 +86,7 @@ export type DEntryTaskExecutionTransition = Readonly<{
   previousGeneration: string;
   previousState: DEntryTaskQueueState;
   previousAttempt: DEntryQueuedNativeAttempt | null;
+  priorNoAcceptance: boolean;
   notAcceptedReceiptId: string | null;
   acceptance: DEntryTaskNativeAcceptance | null;
   state: DEntryTaskQueueState;
@@ -170,6 +172,7 @@ function advance(
     previousGeneration: previous.claim_generation!,
     previousState: previous.state,
     previousAttempt: nativeAttempt(previous),
+    priorNoAcceptance: previous.no_acceptance_retryable !== null,
     notAcceptedReceiptId,
     acceptance,
     state: row.state,
@@ -275,6 +278,7 @@ export type AuthorizeQueuedSchedule = (
 export function createDEntryTaskQueue(
   db = getDatabase(),
   authority?: DEntryTaskHostAuthority,
+  options: { requireCutover?: boolean } = {},
 ) {
   async function transaction<T>(fn: (tx: TransactionSql) => Promise<T>) {
     const { value } = await db.begin(async (tx) => ({
@@ -320,6 +324,8 @@ export function createDEntryTaskQueue(
     signal.throwIfAborted();
     const input = DEntryTaskEnqueueSchema.parse(submitted);
     return transaction(async (tx) => {
+      if (options.requireCutover)
+        await assertDEntryCutoverAdmission(tx, 'account');
       const origin = await readDEntryEmployeeSessionOrigin(address, tx);
       if (!origin || origin.binding.parentNativeSessionId !== null)
         return deny();
@@ -531,6 +537,49 @@ export function createDEntryTaskQueue(
         },
         signal,
       );
+    },
+
+    /** Return only acknowledgement state for the original current login.
+     * An A4 ticket by itself is not an rc.2 inbox acknowledgement. */
+    readPromptAcceptance(
+      context: RequestContext,
+      address: DEntryEmployeeSessionAddress,
+      id: string,
+    ) {
+      if (
+        !context.sessionId ||
+        context.actor.type !== 'user' ||
+        address.organizationId !== context.organizationId ||
+        address.personId !== context.actor.id
+      )
+        return deny();
+      const taskId = UuidSchema.parse(id);
+      return transaction(async (tx) => {
+        if (options.requireCutover)
+          await assertDEntryCutoverAdmission(tx, 'account');
+        const [row] = await tx<
+          Pick<Row, 'workspace_id' | 'state' | 'native_message_id'>[]
+        >`
+          select q.workspace_id,q.state,q.native_message_id from allrice_d_entry_task_queue q
+          where q.id=${taskId} and q.source='prompt' and q.vm_id=${address.vmId}
+            and q.native_session_id=${address.nativeSessionId}
+            and q.login_session_id=${context.sessionId} and ${visible(tx, context)}`;
+        if (
+          !row ||
+          !(
+            await readContentPrincipal(
+              { ...context, workspaceId: row.workspace_id },
+              tx,
+              true,
+            )
+          )?.writable
+        )
+          return deny();
+        return {
+          state: row.state,
+          nativeAccepted: row.native_message_id !== null,
+        };
+      });
     },
 
     enqueueSchedule(

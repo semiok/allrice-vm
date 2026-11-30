@@ -1,0 +1,583 @@
+import { on } from 'node:events';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { Duplex } from 'node:stream';
+import {
+  DEntrySelectionInputSchema,
+  accountBootstrapSchema,
+  accountBundleSchema,
+  accountDirectorySchema,
+  accountFramePrefix,
+  accountRpcSchema,
+  accountSelectReceiptSchema,
+  accountSelectSchema,
+  accountSocketQuerySchema,
+  accountStatusSchema,
+  type DEntryAccountBootstrap,
+  type DEntryAccountDirectory,
+  type RequestContext,
+  UuidSchema,
+} from '@allrice/contracts';
+import {
+  authenticateSession,
+  assertDEntryCutoverOpen,
+  DataAccessError,
+} from '@allrice/database';
+import { parseRemoteStreamClientMessage } from '@deepseek-ai/dsh-api-gateway/stream-protocol';
+import { clientRequestSchema } from '@deepseek-ai/dsh-client-connection';
+import { D_ENTRY_PAGE_UPLINK_BYTES } from '@allrice/d-entry-principal/types';
+import { WebSocket, WebSocketServer } from 'ws';
+import { z } from 'zod';
+import {
+  dEntryBearer,
+  dEntryHttpProblem,
+  sendDEntryHttpProblem,
+} from './http.js';
+import { DEntryNativeUnavailable } from './native-owner.js';
+
+const prefix = '/internal/d-entry/account/';
+const organizationId = UuidSchema;
+const inputs = {
+  bootstrap: z.strictObject({
+    organizationId,
+    selection: DEntrySelectionInputSchema,
+  }),
+  status: accountStatusSchema.extend({ organizationId }),
+  select: accountSelectSchema.extend({ organizationId }),
+  rpc: accountRpcSchema.extend({ organizationId }),
+  bundle: accountBundleSchema.extend({ organizationId }),
+};
+type Frame = ReturnType<typeof parseRemoteStreamClientMessage>;
+type Scope = z.infer<typeof accountSocketQuerySchema>;
+
+const unavailable = () => new DEntryNativeUnavailable();
+const denied = () => new DataAccessError('authorization_denied');
+type MaybeAsync<T> = T | Promise<T>;
+
+/** Host-owned document on one exact A3 generation. The native port supplies
+ * actual per-operation A1/A4/A5 authorizers and joins its upstream work. */
+export interface DEntryAccountDocument {
+  readonly scope: Scope;
+  readonly personId: string;
+  readonly loginSessionId: string;
+  readonly vmId: string;
+  readonly revoked: AbortSignal;
+  assertCurrent(context: RequestContext, signal: AbortSignal): Promise<void>;
+  directory(
+    context: RequestContext,
+    signal: AbortSignal,
+  ): Promise<DEntryAccountDirectory>;
+  select(
+    context: RequestContext,
+    input: z.infer<typeof accountSelectSchema>,
+    signal: AbortSignal,
+  ): Promise<z.infer<typeof accountSelectReceiptSchema>>;
+  /** Decodes the native envelope against the actual method descriptor before
+   * accepting ingress. Prompt ingress must only enqueue in A4. */
+  rpc(
+    context: RequestContext,
+    input: z.infer<typeof accountRpcSchema>,
+    signal: AbortSignal,
+  ): Promise<Response>;
+  bundle(
+    input: z.infer<typeof accountBundleSchema>,
+    signal: AbortSignal,
+  ): Promise<Uint8Array>;
+  /** Use the rc.2 logical stream parser and per-resource authority. A raw
+   * dial to a Guest listener does not implement this contract. */
+  mux(input: {
+    signal: AbortSignal;
+    current(signal: AbortSignal): Promise<RequestContext>;
+    incoming: AsyncIterable<Frame>;
+    send(frame: string): Promise<void>;
+    publish(directory: DEntryAccountDirectory): Promise<void>;
+  }): Promise<void>;
+}
+
+export interface DEntryAccountWorkbenchOwner {
+  bootstrap(
+    context: RequestContext,
+    selection: z.infer<typeof DEntrySelectionInputSchema>,
+    signal: AbortSignal,
+  ): Promise<DEntryAccountBootstrap>;
+  lookup(id: string): MaybeAsync<DEntryAccountDocument | undefined>;
+}
+
+let activeOwner: DEntryAccountWorkbenchOwner | undefined;
+
+/** Only called by the production account Host assembly. Installation and
+ * disposal are worker-local; the durable cutover gate is checked separately. */
+export function installDEntryAccountWorkbench(
+  owner: DEntryAccountWorkbenchOwner,
+) {
+  if (activeOwner) throw Error('D_ENTRY_ACCOUNT_OWNER_ALREADY_INSTALLED');
+  activeOwner = owner;
+  return () => {
+    if (activeOwner === owner) activeOwner = undefined;
+  };
+}
+
+function assertDirectory(
+  directory: DEntryAccountDirectory,
+  scope: Scope,
+  personId: string,
+  vmId: string,
+) {
+  const { workspace, roots } = directory;
+  if (
+    workspace.organizationId !== scope.organizationId ||
+    workspace.workspaceId !== scope.workspaceId ||
+    workspace.viewerId !== personId ||
+    workspace.sessions.some((thread) => thread.ownerId !== personId) ||
+    roots.some(
+      (root) =>
+        root.organizationId !== scope.organizationId ||
+        root.workspaceId !== scope.workspaceId ||
+        root.personId !== personId ||
+        root.vmId !== vmId,
+    )
+  )
+    throw denied();
+}
+
+function json(response: ServerResponse, value: unknown) {
+  response.writeHead(200, {
+    'content-type': 'application/json',
+    'cache-control': 'private, no-store',
+  });
+  response.end(JSON.stringify(value));
+}
+
+async function readBody(
+  request: IncomingMessage,
+  maxBytes: number,
+  signal: AbortSignal,
+) {
+  const chunks: Buffer[] = [];
+  let bytes = 0;
+  for await (const chunk of request) {
+    signal.throwIfAborted();
+    const part = Buffer.from(chunk);
+    bytes += part.length;
+    if (bytes > maxBytes) throw new SyntaxError('Invalid account request size');
+    chunks.push(part);
+  }
+  return JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown;
+}
+
+export function createDEntryAccountWorkbenchHandlers(
+  lifetime: AbortSignal,
+  dependencies = {
+    owner: () => activeOwner,
+    authenticate: authenticateSession,
+    assertOpen: () => assertDEntryCutoverOpen('account'),
+  },
+) {
+  const closing = new AbortController();
+  const service = AbortSignal.any([closing.signal, lifetime]);
+  const pending = new Set<Promise<unknown>>();
+  const wss = new WebSocketServer({
+    noServer: true,
+    maxPayload: D_ENTRY_PAGE_UPLINK_BYTES,
+  });
+  const peers = new Map<string, WebSocket>();
+
+  function track<T>(task: Promise<T>) {
+    pending.add(task);
+    const joined = () => pending.delete(task);
+    void task.then(joined, joined);
+    return task;
+  }
+
+  async function context(
+    token: string,
+    org: string,
+    workspace: string | undefined,
+    signal: AbortSignal,
+  ) {
+    signal.throwIfAborted();
+    const authenticated = await dependencies.authenticate(token, {
+      organizationId: org,
+      ...(workspace && { workspaceId: workspace }),
+    });
+    signal.throwIfAborted();
+    if (
+      !authenticated ||
+      authenticated.actor.type !== 'user' ||
+      !authenticated.sessionId
+    )
+      throw new DataAccessError('authentication_required');
+    if (
+      authenticated.organizationId !== org ||
+      (workspace && authenticated.workspaceId !== workspace)
+    )
+      throw denied();
+    return authenticated;
+  }
+
+  async function enter(
+    owner: DEntryAccountWorkbenchOwner,
+    token: string,
+    org: string,
+    id: string,
+    signal: AbortSignal,
+  ) {
+    const login = await context(token, org, undefined, signal);
+    const document = await owner.lookup(id);
+    if (
+      !document ||
+      document.scope.accountId !== id ||
+      document.scope.organizationId !== org ||
+      document.loginSessionId !== login.sessionId ||
+      document.personId !== login.actor.id
+    )
+      throw denied();
+    const active = AbortSignal.any([signal, document.revoked]);
+    async function current(caller: AbortSignal) {
+      const check = AbortSignal.any([active, caller]);
+      check.throwIfAborted();
+      if (dependencies.owner() !== owner) throw unavailable();
+      await dependencies.assertOpen();
+      const current = await context(
+        token,
+        org,
+        document!.scope.workspaceId,
+        check,
+      );
+      if (
+        current.sessionId !== document!.loginSessionId ||
+        current.actor.id !== document!.personId
+      )
+        throw denied();
+      await document!.assertCurrent(current, check);
+      check.throwIfAborted();
+      return current;
+    }
+    return { document, active, current };
+  }
+
+  async function handle(
+    request: IncomingMessage,
+    response: ServerResponse,
+    stopping: boolean,
+  ) {
+    const pathname = request.url ?? '';
+    const operation = pathname.slice(prefix.length) as keyof typeof inputs;
+    if (!pathname.startsWith(prefix) || !Object.hasOwn(inputs, operation))
+      return false;
+    const stop = new AbortController();
+    const close = () => stop.abort();
+    response.once('close', close);
+    const signal = AbortSignal.any([service, stop.signal]);
+    const cancelBody = () => {
+      if (!request.complete) request.destroy();
+    };
+    signal.addEventListener('abort', cancelBody, { once: true });
+    try {
+      if (request.method !== 'POST' || request.headers.origin) throw denied();
+      signal.throwIfAborted();
+      if (stopping) throw unavailable();
+      const token = dEntryBearer(request);
+      if (!(await dependencies.authenticate(token)))
+        throw new DataAccessError('authentication_required');
+      const body = await readBody(
+        request,
+        operation === 'rpc' ? 2 * 1024 * 1024 : 16384 + 4096,
+        signal,
+      );
+      const owner = dependencies.owner();
+      if (!owner) throw unavailable();
+      if (operation === 'bootstrap') {
+        const { organizationId, selection } = inputs.bootstrap.parse(body);
+        const login = await context(
+          token,
+          organizationId,
+          selection.workspaceId,
+          signal,
+        );
+        await dependencies.assertOpen();
+        const value = accountBootstrapSchema.parse(
+          await owner.bootstrap(login, selection, signal),
+        );
+        const admission = await enter(
+          owner,
+          token,
+          organizationId,
+          value.accountId,
+          signal,
+        );
+        const current = await admission.current(signal);
+        if (
+          value.initial.workspaceId !== selection.workspaceId ||
+          value.initial.workspaceId !== admission.document.scope.workspaceId ||
+          value.initial.employeeInstanceId !== selection.employeeInstanceId ||
+          (selection.threadId &&
+            value.initial.threadId !== selection.threadId) ||
+          value.vmId !== admission.document.vmId ||
+          !value.directory.roots.some(
+            (root) =>
+              root.threadId === value.initial.threadId &&
+              root.employeeInstanceId === selection.employeeInstanceId,
+          )
+        )
+          throw denied();
+        assertDirectory(
+          value.directory,
+          admission.document.scope,
+          current.actor.id,
+          value.vmId,
+        );
+        json(response, value);
+        return true;
+      }
+
+      const { organizationId, accountId } = inputs[operation].parse(body);
+      const { document, current, active } = await enter(
+        owner,
+        token,
+        organizationId,
+        accountId,
+        signal,
+      );
+      const login = await current(active);
+      const directory = (value: unknown) => {
+        const result = accountDirectorySchema.parse(value);
+        assertDirectory(result, document.scope, login.actor.id, document.vmId);
+        return result;
+      };
+      if (operation === 'status') {
+        const input = inputs.status.parse(body);
+        if (input.workspaceId !== document.scope.workspaceId) throw denied();
+        const result = directory(await document.directory(login, active));
+        await current(active);
+        json(response, result);
+      } else if (operation === 'select') {
+        const { accountId, selection, operationId } = inputs.select.parse(body);
+        const input = { accountId, selection, operationId };
+        if (input.selection.workspaceId !== document.scope.workspaceId)
+          throw denied();
+        const result = accountSelectReceiptSchema.parse(
+          await document.select(login, input, active),
+        );
+        if (
+          (input.selection.threadId &&
+            input.selection.threadId !== result.threadId) ||
+          !result.directory.roots.some(
+            (root) =>
+              root.threadId === result.threadId &&
+              root.employeeInstanceId === input.selection.employeeInstanceId,
+          )
+        )
+          throw denied();
+        const selected = directory(result.directory);
+        await current(active);
+        json(response, { threadId: result.threadId, directory: selected });
+      } else if (operation === 'rpc') {
+        const { accountId, endpoint, envelope } = inputs.rpc.parse(body);
+        const input = { accountId, endpoint, envelope };
+        const message = clientRequestSchema.parse(JSON.parse(input.envelope));
+        if (message.method !== input.endpoint) throw denied();
+        const reply = await document.rpc(login, input, active);
+        // Complete the admitted response before writing bytes. Neither a
+        // redirect nor upstream auth material crosses the browser boundary.
+        if (reply.status >= 300 && reply.status < 400) throw unavailable();
+        const bytes = Buffer.from(await reply.arrayBuffer());
+        await current(active);
+        response
+          .writeHead(reply.status, {
+            'content-type': 'application/json',
+            'cache-control': 'private, no-store',
+          })
+          .end(bytes);
+      } else {
+        const { accountId, reference, revision } = inputs.bundle.parse(body);
+        const input = { accountId, reference, revision };
+        const bytes = await document.bundle(input, active);
+        await current(active);
+        response
+          .writeHead(200, {
+            'content-type': 'application/javascript',
+            'cache-control': 'private, no-store',
+          })
+          .end(Buffer.from(bytes));
+      }
+    } catch (error) {
+      sendDEntryHttpProblem(response, error);
+    } finally {
+      response.off('close', close);
+      signal.removeEventListener('abort', cancelBody);
+    }
+    return true;
+  }
+
+  const matches = (request: IncomingMessage) =>
+    request.url?.split('?')[0] === prefix + 'mux';
+
+  async function upgrade(
+    request: IncomingMessage,
+    socket: Duplex,
+    head: Buffer,
+    stopping: boolean,
+  ) {
+    const stop = new AbortController();
+    const joined = () => stop.abort();
+    socket.once('close', joined).on('error', joined);
+    const signal = AbortSignal.any([service, stop.signal]);
+    let peer: WebSocket | undefined;
+    let document: DEntryAccountDocument | undefined;
+    try {
+      if (
+        !matches(request) ||
+        request.method !== 'GET' ||
+        request.headers.origin ||
+        request.headers['sec-websocket-protocol']
+      )
+        throw denied();
+      if (stopping) throw unavailable();
+      const owner = dependencies.owner();
+      if (!owner) throw unavailable();
+      const query = new URL(request.url!, 'http://worker.invalid').searchParams;
+      if ([...query.keys()].some((key) => query.getAll(key).length !== 1))
+        throw new SyntaxError('Invalid account mux query');
+      const scope = accountSocketQuerySchema.parse(Object.fromEntries(query));
+      const admission = await enter(
+        owner,
+        dEntryBearer(request),
+        scope.organizationId,
+        scope.accountId,
+        signal,
+      );
+      const { current, active } = admission;
+      document = admission.document;
+      if (
+        scope.workspaceId !== document.scope.workspaceId ||
+        peers.has(scope.accountId)
+      )
+        throw denied();
+      const initial = await current(active);
+      // The check above has yielded. Re-test at the synchronous upgrade edge.
+      if (peers.has(scope.accountId)) throw denied();
+      const admitted = document;
+      const ws: WebSocket = await new Promise((resolve, reject) => {
+        const joined = () => {
+          cleanup();
+          reject(active.reason ?? unavailable());
+        };
+        const cleanup = () => active.removeEventListener('abort', joined);
+        active.addEventListener('abort', joined, { once: true });
+        try {
+          active.throwIfAborted();
+          wss.handleUpgrade(request, socket, head, (opened) => {
+            cleanup();
+            if (active.aborted) {
+              opened.terminate();
+              reject(active.reason);
+              return;
+            }
+            peers.set(scope.accountId, opened);
+            resolve(opened);
+          });
+        } catch (error) {
+          cleanup();
+          reject(error);
+        }
+      });
+      peer = ws;
+      const onRevoke = () => {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(accountFramePrefix + JSON.stringify({ type: 'revoked' }));
+          ws.close(4403);
+        }
+      };
+      const onStop = () => ws.terminate();
+      const stream = on(ws, 'message', {
+        signal: active,
+        close: ['close'],
+        highWaterMark: 1,
+      });
+      function send(value: string) {
+        return new Promise<void>((resolve, reject) =>
+          ws.send(value, (error) => (error ? reject(error) : resolve())),
+        );
+      }
+      async function publish(value: DEntryAccountDirectory) {
+        const login = await current(active);
+        const directory = accountDirectorySchema.parse(value);
+        assertDirectory(directory, scope, login.actor.id, admitted.vmId);
+        await send(
+          accountFramePrefix + JSON.stringify({ type: 'directory', directory }),
+        );
+      }
+      const incoming = (async function* () {
+        for await (const [data, binary] of stream) {
+          if (binary || !Buffer.isBuffer(data)) throw denied();
+          await current(active);
+          yield parseRemoteStreamClientMessage(data.toString('utf8'));
+        }
+      })();
+      service.addEventListener('abort', onStop, { once: true });
+      admitted.revoked.addEventListener('abort', onRevoke, { once: true });
+      if (admitted.revoked.aborted) onRevoke();
+      try {
+        await publish(await admitted.directory(initial, active));
+        await admitted.mux({
+          signal: active,
+          current,
+          incoming,
+          publish,
+          async send(frame) {
+            await current(active);
+            if (frame.startsWith(accountFramePrefix)) throw denied();
+            await send(frame);
+          },
+        });
+      } finally {
+        service.removeEventListener('abort', onStop);
+        admitted.revoked.removeEventListener('abort', onRevoke);
+        await stream.return?.();
+      }
+    } catch (error) {
+      const status = dEntryHttpProblem(error).status;
+      if (!peer) {
+        if (!socket.destroyed)
+          socket.end(
+            'HTTP/1.1 ' +
+              status +
+              ' Account Workbench\r\nConnection: close\r\nContent-Length: 0\r\n\r\n',
+          );
+      } else if (peer.readyState === WebSocket.OPEN) {
+        if (status === 401) peer.close(4401);
+        else if (status === 404 || document?.revoked.aborted) {
+          peer.send(accountFramePrefix + JSON.stringify({ type: 'revoked' }));
+          peer.close(4403);
+        } else peer.terminate();
+      }
+    } finally {
+      if (document && peer && peers.get(document.scope.accountId) === peer) {
+        if (peer.readyState === WebSocket.OPEN) peer.close();
+        peers.delete(document.scope.accountId);
+      }
+      socket.off('close', joined).off('error', joined);
+    }
+  }
+
+  return {
+    handle: (
+      request: IncomingMessage,
+      response: ServerResponse,
+      stopping = false,
+    ) => track(handle(request, response, stopping)),
+    matches,
+    upgrade: (
+      request: IncomingMessage,
+      socket: Duplex,
+      head: Buffer,
+      stopping = false,
+    ) => track(upgrade(request, socket, head, stopping)),
+    async close() {
+      closing.abort();
+      for (const peer of peers.values()) peer.terminate();
+      await Promise.allSettled([...pending]);
+      await new Promise<void>((resolve) => wss.close(() => resolve()));
+    },
+  };
+}

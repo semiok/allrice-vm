@@ -14,6 +14,8 @@ import {
 } from '@allrice/contracts';
 import type { TransactionSql } from 'postgres';
 import { getDatabase } from './core/client.ts';
+import { assertDEntryCutoverAdmission } from './d-entry-account-cutover.ts';
+import type { DEntryTaskExecutionTransition } from './d-entry-task-queue.ts';
 
 type HostPhase = 'starting' | 'running' | 'stopping' | 'stopped';
 type StopReason = 'idle' | 'crash';
@@ -65,6 +67,8 @@ type ExecutionRow = {
   cursor: string | null;
   recovery: DEntryAccountRecoveryState | null;
   recovery_cursor: string | null;
+  recovery_generation: string | null;
+  superseded_by: string | null;
 };
 
 function execution(row: ExecutionRow): DEntryAccountExecutionFence {
@@ -146,6 +150,24 @@ async function exact(
   return row;
 }
 
+/** Join A1's existing transaction so a change of Host generation cannot
+ * overtake a bounded native admission. Keep the lock order physical VM then
+ * account Host, as in reserve, stop, and execution attribution. */
+export async function assertDEntryAccountHostWriter(
+  tx: TransactionSql,
+  key: DEntryAccountHostKey,
+  requireCutover = false,
+) {
+  if (requireCutover) await assertDEntryCutoverAdmission(tx, 'account');
+  await lockCurrentVm(tx, key);
+  const [row] = await tx`select generation from allrice_d_entry_account_hosts
+    where person_id=${key.personId} and organization_id=${key.organizationId}
+      and vm_id=${key.vmId} and instance_id=${key.instanceId}
+      and lease_epoch=${key.leaseEpoch} and generation=${key.generation}
+      and phase='running' and job_id is not null for share`;
+  if (!row) denied();
+}
+
 async function canReclaimIdleDispatch(
   tx: TransactionSql,
   key: DEntryAccountHostKey,
@@ -200,9 +222,159 @@ function executionWriter(
     if (!row) denied();
   }
 
+  async function readFence(ref: DEntryAccountExecutionKey, generation: string) {
+    const [row] = await tx<ExecutionRow[]>`
+      select * from allrice_d_entry_account_execution_fences
+      where person_id=${key.personId} and organization_id=${key.organizationId}
+        and execution_id=${ref.executionId} and vm_id=${key.vmId}
+        and native_session_id=${ref.nativeSessionId} and generation=${generation}
+      for update`;
+    return row;
+  }
+
+  async function writeFence(
+    ref: DEntryAccountExecutionKey,
+    stage: DEntryAccountExecutionStage,
+    messageId: string | null,
+    cursor: number | null,
+  ) {
+    const [row] = await tx`update allrice_d_entry_account_execution_fences
+      set stage=${stage},message_id=${messageId},cursor=${cursor}
+      where person_id=${key.personId} and organization_id=${key.organizationId}
+        and execution_id=${ref.executionId} and vm_id=${key.vmId}
+        and native_session_id=${ref.nativeSessionId} and generation=${key.generation}
+        and superseded_by is null returning execution_id`;
+    if (!row) denied();
+  }
+
   return {
     tx,
     touch,
+    /** A4's queue and this A3 execution row commit or roll back together.
+     * A reservation by itself needs no inbox fence. Armed attempts do. */
+    async advance(change: DEntryTaskExecutionTransition) {
+      const ref = {
+        executionId: change.executionId,
+        nativeSessionId: change.nativeSessionId,
+      };
+      const prior = await readFence(ref, change.previousGeneration);
+      if (change.previousGeneration !== key.generation) {
+        if (
+          change.state !== 'recovering' ||
+          !prior ||
+          prior.recovery_generation !== key.generation ||
+          !prior.recovery ||
+          prior.superseded_by !== null
+        )
+          return denied();
+        const [moved] = await tx`update allrice_d_entry_account_execution_fences
+          set superseded_by=${key.generation}
+          where person_id=${key.personId} and execution_id=${ref.executionId}
+            and generation=${change.previousGeneration} and superseded_by is null
+          returning execution_id`;
+        if (!moved) return denied();
+        const resume = prior.recovery === 'resume-native';
+        await insert(
+          ref,
+          resume ? 'accepted' : 'effect-unknown',
+          prior.message_id,
+          resume
+            ? Number(prior.recovery_cursor)
+            : prior.cursor === null
+              ? null
+              : Number(prior.cursor),
+        );
+        touch();
+        return;
+      }
+
+      if (change.state === 'dispatching') {
+        const attempt = change.attempt;
+        if (
+          !attempt ||
+          attempt.generation !== key.generation ||
+          attempt.instanceId !== key.instanceId ||
+          attempt.leaseEpoch !== key.leaseEpoch
+        )
+          return denied();
+        if (attempt.operation === 'dispatch') {
+          if (
+            change.previousState !== 'reserved' ||
+            (prior && (prior.stage !== 'finished' || prior.message_id !== null))
+          )
+            return denied();
+          if (prior) await writeFence(ref, 'dispatching', null, null);
+          else await insert(ref, 'dispatching', null, null);
+        } else {
+          const source = change.checkpoint?.source;
+          if (
+            !source ||
+            !prior ||
+            !prior.message_id ||
+            prior.cursor === null ||
+            source.messageId !== prior.message_id ||
+            source.cursor === null ||
+            source.cursor < Number(prior.cursor)
+          )
+            return denied();
+          if (
+            prior.stage !== 'accepted' &&
+            !change.priorNoAcceptance &&
+            !change.notAcceptedReceiptId
+          )
+            return denied();
+          // A continuation keeps the original accepted message. This receipt
+          // never authorizes replay of the original side-effecting prompt.
+          await writeFence(ref, 'dispatching', source.messageId, source.cursor);
+        }
+      } else if (change.state === 'recovering') {
+        if (!prior || prior.stage === 'finished') return denied();
+        // Same-generation observer takeover keeps the existing execution fact.
+      } else if (
+        change.state === 'running' ||
+        change.state === 'uncertain' ||
+        change.state === 'failed' ||
+        change.state === 'succeeded' ||
+        change.state === 'queued'
+      ) {
+        if (
+          !prior &&
+          change.previousState === 'reserved' &&
+          (change.state === 'queued' || change.state === 'failed')
+        )
+          return;
+        if (!prior || prior.stage === 'finished') return denied();
+        const acceptance = change.acceptance;
+        if (
+          acceptance &&
+          ((prior.message_id && prior.message_id !== acceptance.messageId) ||
+            (prior.cursor !== null && acceptance.cursor < Number(prior.cursor)))
+        )
+          return denied();
+        const messageId = acceptance?.messageId ?? prior.message_id;
+        const cursor =
+          acceptance?.cursor ??
+          (prior.cursor === null ? null : Number(prior.cursor));
+        if (change.state === 'running') {
+          if (!acceptance) return denied();
+          await writeFence(ref, 'accepted', messageId, cursor);
+        } else if (change.state === 'uncertain') {
+          await writeFence(ref, 'effect-unknown', messageId, cursor);
+        } else {
+          const unsent =
+            change.priorNoAcceptance || Boolean(change.notAcceptedReceiptId);
+          const terminal =
+            change.state !== 'queued' &&
+            Boolean(change.attempt?.receiptId) &&
+            Boolean(
+              acceptance || (messageId && change.previousState === 'running'),
+            );
+          if (!(terminal || (unsent && messageId === null))) return denied();
+          await writeFence(ref, 'finished', messageId, cursor);
+        }
+      } else return denied();
+      touch();
+    },
     async claim(ref: DEntryAccountExecutionKey) {
       const [previous] =
         await tx`select execution_id from allrice_d_entry_account_execution_fences
@@ -277,6 +449,7 @@ export type DEntryAccountHostWriter = ReturnType<typeof executionWriter>;
 export function createDEntryAccountHostStore(
   sql = getDatabase(),
   clock?: () => Date,
+  options: { requireCutover?: boolean } = {},
 ) {
   async function now(tx: TransactionSql) {
     if (clock) return clock();
@@ -295,6 +468,8 @@ export function createDEntryAccountHostStore(
     async reserve(vm: DEntryAccountVm) {
       const key = { ...vm, generation: randomUUID() };
       return sql.begin(async (tx) => {
+        if (options.requireCutover)
+          await assertDEntryCutoverAdmission(tx, 'account');
         await lockCurrentVm(tx, vm);
         const [row] = await tx<
           HostRow[]
@@ -315,6 +490,34 @@ export function createDEntryAccountHostStore(
       });
     },
 
+    /** The physical lease cannot change between exec dispatch and receipt
+     * ownership. A lost COMMIT or missing result leaves the generation
+     * reserved; only real stop evidence can make it replaceable. */
+    async dispatchManagedJob(
+      key: DEntryAccountHostKey,
+      signal: AbortSignal,
+      dispatch: (active: AbortSignal) => Promise<string>,
+    ) {
+      signal.throwIfAborted();
+      return sql.begin(async (tx) => {
+        const active = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
+        await tx`set local lock_timeout='500ms'`;
+        await tx`set local statement_timeout='1500ms'`;
+        if (options.requireCutover)
+          await assertDEntryCutoverAdmission(tx, 'account');
+        await lockCurrentVm(tx, key);
+        const row = await exact(tx, key, ['starting']);
+        if (row.jobId !== null) denied();
+        active.throwIfAborted();
+        const jobId = await dispatch(active);
+        if (!jobId || jobId.length > 256 || /[\s\0]/.test(jobId)) denied();
+        // Persist a returned ID even if cancellation arrived with it.
+        await tx`update allrice_d_entry_account_hosts set job_id=${jobId}
+          where person_id=${key.personId} and generation=${key.generation}`;
+        return jobId;
+      });
+    },
+
     async registerJob(key: DEntryAccountHostKey, jobId: string) {
       return sql.begin(async (tx) => {
         await lockCurrentVm(tx, key);
@@ -327,6 +530,8 @@ export function createDEntryAccountHostStore(
 
     async publishReady(key: DEntryAccountHostKey) {
       return sql.begin(async (tx) => {
+        if (options.requireCutover)
+          await assertDEntryCutoverAdmission(tx, 'account');
         await lockCurrentVm(tx, key);
         const row = await exact(tx, key, ['starting', 'running']);
         if (!row.jobId) denied();
@@ -351,6 +556,8 @@ export function createDEntryAccountHostStore(
       operation: (writer: DEntryAccountHostWriter) => Promise<T>,
     ): Promise<T> {
       const result = await sql.begin(async (tx) => {
+        if (options.requireCutover)
+          await assertDEntryCutoverAdmission(tx, 'account');
         await lockCurrentVm(tx, key);
         await exact(tx, key, ['running']);
         let active = false;

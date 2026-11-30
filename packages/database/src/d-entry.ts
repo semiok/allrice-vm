@@ -167,7 +167,11 @@ export async function readDEntryEmployeeDirectory(
   context: RequestContext,
   input: unknown,
   signal: AbortSignal,
-  options: { allowEmployeeOnly?: boolean; documentOnly?: boolean } = {},
+  options: {
+    allowEmployeeOnly?: boolean;
+    documentOnly?: boolean;
+    accountVmId?: string;
+  } = {},
 ) {
   const identity = await requireDEntryNativeIdentity(context, input);
   if (!identity.threadId && !options.allowEmployeeOnly)
@@ -253,9 +257,13 @@ export async function readDEntryEmployeeDirectory(
           employeeIds,
           cursor,
           sql,
-          options.documentOnly && identity.threadId
-            ? { threadId: identity.threadId }
-            : undefined,
+          {
+            ...(options.documentOnly &&
+              identity.threadId && { threadId: identity.threadId }),
+            ...(options.accountVmId && {
+              accountVmId: UuidSchema.parse(options.accountVmId),
+            }),
+          },
         );
         sessions.push(...page.sessions);
         cursor = page.nextCursor ?? undefined;

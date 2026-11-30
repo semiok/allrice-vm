@@ -1,0 +1,183 @@
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import type { RequestContext } from '@allrice/contracts';
+import { DataAccessError } from '@allrice/database';
+import { WebSocket } from 'ws';
+import { expect, it, vi } from 'vitest';
+import {
+  createDEntryAccountWorkbenchHandlers,
+  type DEntryAccountDocument,
+  type DEntryAccountWorkbenchOwner,
+} from './account-workbench-http.js';
+
+async function fixture(t: {
+  onTestFinished(callback: () => Promise<void>): void;
+}) {
+  const scope = {
+    accountId: randomUUID(),
+    organizationId: randomUUID(),
+    workspaceId: randomUUID(),
+  };
+  const original: RequestContext = {
+    requestId: randomUUID(),
+    sessionId: randomUUID(),
+    organizationId: scope.organizationId,
+    workspaceId: scope.workspaceId,
+    actor: { type: 'user', id: randomUUID() },
+    memberships: [],
+    authenticatedAt: new Date().toISOString(),
+  };
+  const bearer = 'Bearer fixture-original-web-session';
+  const revoke = new AbortController();
+  let cutover = true;
+  const directory = {
+    revision: 2,
+    workspace: {
+      organizationId: scope.organizationId,
+      workspaceId: scope.workspaceId,
+      viewerId: original.actor.id,
+      employees: [],
+      sessions: [],
+    },
+    roots: [],
+  };
+  const rpc = vi.fn<DEntryAccountDocument['rpc']>(async () =>
+    Response.json({ native: true }),
+  );
+  const document: DEntryAccountDocument = {
+    scope,
+    personId: original.actor.id,
+    loginSessionId: original.sessionId,
+    vmId: randomUUID(),
+    revoked: revoke.signal,
+    assertCurrent: async () => {},
+    directory: async () => directory,
+    select: async () => {
+      throw Error('unexpected select');
+    },
+    rpc,
+    bundle: async () => {
+      throw Error('unexpected bundle');
+    },
+    async mux({ incoming }) {
+      for await (const message of incoming) expect(message).toBeDefined();
+    },
+  };
+  const owner: DEntryAccountWorkbenchOwner = {
+    bootstrap: async () => {
+      throw Error('unexpected bootstrap');
+    },
+    lookup: (id) => (id === scope.accountId ? document : undefined),
+  };
+  const route = createDEntryAccountWorkbenchHandlers(
+    new AbortController().signal,
+    {
+      owner: () => owner,
+      authenticate: async (token) =>
+        token === bearer.slice(7)
+          ? original
+          : { ...original, sessionId: randomUUID() },
+      assertOpen: async () => {
+        if (!cutover) throw new DataAccessError('authorization_denied');
+      },
+    },
+  );
+  const server = createServer(async (request, response) => {
+    if (!(await route.handle(request, response))) response.writeHead(404).end();
+  });
+  server.on('upgrade', (request, socket, head) => {
+    void route.upgrade(request, socket, head);
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const host = '127.0.0.1:' + (server.address() as AddressInfo).port;
+  t.onTestFinished(async () => {
+    await route.close();
+    await new Promise<void>((resolve, reject) =>
+      server.close((error) => (error ? reject(error) : resolve())),
+    );
+  });
+  function post(op: string, body: object, authorization = bearer) {
+    return fetch('http://' + host + '/internal/d-entry/account/' + op, {
+      method: 'POST',
+      headers: { authorization, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        organizationId: scope.organizationId,
+        accountId: scope.accountId,
+        ...body,
+      }),
+    });
+  }
+  function connect() {
+    const peer = new WebSocket(
+      'ws://' +
+        host +
+        '/internal/d-entry/account/mux?' +
+        new URLSearchParams(scope),
+      { headers: { authorization: bearer } },
+    );
+    return peer;
+  }
+  return {
+    scope,
+    directory,
+    revoke,
+    rpc,
+    post,
+    connect,
+    freeze: () => {
+      cutover = false;
+    },
+  };
+}
+
+it('uses the same account ID and exact original login for directory and native RPC', async (t) => {
+  const f = await fixture(t);
+  expect(
+    await (await f.post('status', { workspaceId: f.scope.workspaceId })).json(),
+  ).toEqual(f.directory);
+  expect(
+    (
+      await f.post(
+        'status',
+        { workspaceId: f.scope.workspaceId },
+        'Bearer fixture-another-web-session',
+      )
+    ).status,
+  ).toBe(404);
+  expect((await f.post('status', { workspaceId: randomUUID() })).status).toBe(
+    404,
+  );
+  expect(
+    (
+      await f.post('rpc', {
+        endpoint: 'session/page',
+        envelope: JSON.stringify({
+          type: 'client-request',
+          method: 'session/prompt',
+          rpcId: 'fixture-rpc',
+          payload: {},
+        }),
+      })
+    ).status,
+  ).toBe(404);
+  expect(f.rpc).not.toHaveBeenCalled();
+  f.freeze();
+  expect(
+    (await f.post('status', { workspaceId: f.scope.workspaceId })).status,
+  ).toBe(404);
+});
+
+it('publishes one directory on the account socket, rejects the second physical peer, and revokes the original', async (t) => {
+  const f = await fixture(t);
+  const first = f.connect();
+  const [data] = await once(first, 'message');
+  expect(data.toString()).toContain('allrice-account-v1 {"type":"directory"');
+  const second = f.connect();
+  await expect(once(second, 'open')).rejects.toThrow('404');
+  const closed = once(first, 'close');
+  f.revoke.abort();
+  const [code] = await closed;
+  expect(code).toBe(4403);
+});

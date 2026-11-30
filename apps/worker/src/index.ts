@@ -29,6 +29,8 @@ import { mkdir } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { createNativeRunDiagnosticsHttpHandler } from './native-run-diagnostics-http.js';
 import { createDEntryHttpHandler, dEntryHttpDefaults } from './d-entry/http.js';
+import { createDEntryAccountWorkbenchHandlers } from './d-entry/account-workbench-http.js';
+import { assertDEntryCutoverOpen } from '@allrice/database';
 import {
   createDEntryPageRequests,
   dEntryPageHistory,
@@ -532,11 +534,13 @@ const currentBusiness = createWorkerCurrentBusinessRuntime({
 const dEntryDependencies = {
   ...dEntryHttpDefaults,
   identity: currentBusiness.identity,
+  assertLegacyCutover: () => assertDEntryCutoverOpen('legacy'),
 };
 const dEntryHttp = createDEntryHttpHandler(
   dEntryDependencies,
   httpAborter.signal,
 );
+const dEntryAccount = createDEntryAccountWorkbenchHandlers(httpAborter.signal);
 const dEntryMux = createDEntryMuxHandler(
   dEntryDependencies,
   httpAborter.signal,
@@ -567,6 +571,7 @@ const server = createServer(async (request, response) => {
   if (await personVmDeleteHttp.handle(request, response)) return;
   if (await dEntryProfile.handle(request, response)) return;
   if (await dEntryPageRpc.handle(request, response)) return;
+  if (await dEntryAccount.handle(request, response, stopping)) return;
   if (await dEntryHttp(request, response, stopping)) return;
   if (await nativeRunDiagnosticsHttp(request, response, stopping)) return;
   response.setHeader('content-type', 'application/json; charset=utf-8');
@@ -952,7 +957,9 @@ const cloudPreviewTransport = process.env.ALLRICE_CLOUD_PREVIEW_SOCKET
   : null;
 const httpListenObservation = startup.start('http_listen');
 server.on('upgrade', (request, socket, head) => {
-  if (dEntryPageMux.matches(request)) {
+  if (dEntryAccount.matches(request)) {
+    void dEntryAccount.upgrade(request, socket, head, stopping).catch(() => {});
+  } else if (dEntryPageMux.matches(request)) {
     void dEntryPageMux.upgrade(request, socket, head).catch(() => {});
   } else if (dEntryMux.matches(request)) {
     void dEntryMux.upgrade(request, socket, head).catch(() => {});
@@ -993,6 +1000,7 @@ function shutdown(signal: string) {
       { name: 'pressure_log', run: stopPressureLog },
       { name: 'queue_wakeup', run: () => queueWakeup?.stop() },
       { name: 'mcp_abort', run: () => mcpDiscoveryAborter.abort() },
+      { name: 'd_entry_account', run: () => dEntryAccount.close() },
       { name: 'd_entry_mux', run: () => dEntryMux.close() },
       { name: 'd_entry_page_mux', run: () => dEntryPageMux.close() },
       { name: 'd_entry_page_rpc', run: () => dEntryPageRpc.close() },

@@ -1,3 +1,4 @@
+import { assertDEntryCutoverAdmission } from '../d-entry-account-cutover.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { addAbortListener } from 'node:events';
 import {
@@ -827,6 +828,7 @@ export function createPostgresPersonVmScheduledWakeStore(sql: Sql) {
         'isolation level repeatable read',
         signal,
         async (tx, active) => {
+          await assertDEntryCutoverAdmission(tx, 'legacy');
           const startup = await readClaimStartup(tx, claim, true);
           active.throwIfAborted();
           return startup ? work(startup, active) : null;

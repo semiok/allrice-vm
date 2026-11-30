@@ -67,6 +67,7 @@ export type DEntryHttpDependencies = {
   watch: typeof watchDEntryNativeAuthority;
   ensureRoot: typeof ensureDEntryNativeRoot;
   prewarm: DEntryNativePrewarmPort;
+  assertLegacyCutover?: () => Promise<void>;
 };
 export const dEntryHttpDefaults: DEntryHttpDependencies = {
   authenticate: authenticateSession,
@@ -94,6 +95,7 @@ export async function currentDEntryRequest(
   signal: AbortSignal,
 ) {
   signal.throwIfAborted();
+  await deps.assertLegacyCutover?.();
   const context = await deps.authenticate(token, {
     organizationId: input.organizationId,
     workspaceId: input.selection.workspaceId,

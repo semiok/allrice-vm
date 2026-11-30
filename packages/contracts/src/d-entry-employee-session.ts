@@ -67,6 +67,17 @@ export type DEntryEmployeeSessionBinding = Readonly<
   z.infer<typeof DEntryEmployeeSessionBindingSchema>
 >;
 
+/** Trusted Web bootstrap address. This is neither a native grant nor a
+ * browser-supplied selector. Never include presets, paths or Host credentials. */
+export const DEntryAccountWorkbenchRootSchema =
+  DEntryEmployeeWorkspaceSchema.omit({ cwd: true }).extend({
+    threadId: UuidSchema,
+    nativeSessionId: nativeId,
+  });
+export type DEntryAccountWorkbenchRoot = Readonly<
+  z.infer<typeof DEntryAccountWorkbenchRootSchema>
+>;
+
 export function dEntryEmployeeAgentPresetId(
   employeeInstanceId: string,
   employeeRevision: number,
