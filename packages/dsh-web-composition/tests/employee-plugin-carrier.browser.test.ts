@@ -6,7 +6,14 @@ import { build } from 'esbuild';
 import { chromium, type Browser } from 'playwright-core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createBrowserArtifacts } from './browser-artifacts';
-import type {} from './fixtures/employee-plugin-carrier-client';
+import { brandMediaFixtureScope } from './fixtures/employee-plugin-carrier-client';
+import {
+  brandBody,
+  brandBodyName,
+  longTitle,
+  startBrandMediaBrowserApi,
+  topicTitle,
+} from './fixtures/employee-brand-media-http';
 import { startInstalledProfile } from './installed-profile';
 import { documentSession, processSession } from './native-history.mjs';
 
@@ -104,11 +111,14 @@ return module.exports.createCarrierProbe(require);
     width = 1440,
     theme: 'light' | 'dark' = 'light',
     session = processSession,
+    brand?: Awaited<ReturnType<typeof startBrandMediaBrowserApi>>,
   ) {
     const context = await browser.newContext({
       viewport: { width, height: width === 390 ? 844 : 1000 },
       deviceScaleFactor: 1,
       reducedMotion: 'reduce',
+      timezoneId: 'UTC',
+      acceptDownloads: true,
     });
     const page = await context.newPage();
     page.setDefaultTimeout(8_000);
@@ -130,23 +140,40 @@ return module.exports.createCarrierProbe(require);
     await proceed.waitFor({ timeout: 5_000 }).catch(() => {});
     if (await proceed.isVisible()) await proceed.click();
     const outer = host.origin + '/__plugin_carrier_outer';
-    await page.addInitScript(() => {
-      if (window === top) return;
-      const mark = () =>
-        document.documentElement.toggleAttribute(
-          'data-allrice-embed-no-sidebar',
-          true,
-        );
-      if (document.documentElement) mark();
-      else {
-        const observer = new MutationObserver(() => {
-          if (!document.documentElement) return;
-          observer.disconnect();
-          mark();
-        });
-        observer.observe(document, { childList: true });
-      }
-    });
+    if (brand) {
+      await page.addInitScript(() => {
+        window.__brandMediaBrowser = true;
+      });
+      await page.route(
+        /\/api\/v1\/(d-entry\/panels\/|workbench\/files)/,
+        (route) => {
+          const url = new URL(route.request().url());
+          return route.continue({
+            url: brand.origin + url.pathname + url.search,
+          });
+        },
+      );
+    }
+    await page.addInitScript(
+      (showSidebar) => {
+        if (window === top || showSidebar) return;
+        const mark = () =>
+          document.documentElement.toggleAttribute(
+            'data-allrice-embed-no-sidebar',
+            true,
+          );
+        if (document.documentElement) mark();
+        else {
+          const observer = new MutationObserver(() => {
+            if (!document.documentElement) return;
+            observer.disconnect();
+            mark();
+          });
+          observer.observe(document, { childList: true });
+        }
+      },
+      Boolean(brand && width === 1440),
+    );
     await page.route(outer, (route) =>
       route.fulfill({
         contentType: 'text/html; charset=utf-8',
@@ -175,11 +202,18 @@ return module.exports.createCarrierProbe(require);
       '[data-composer-input][contenteditable="true"]',
     );
     await editor.waitFor();
-    const panel = workbench.getByRole('region', {
-      name: /员工插件主区载体验收样例/,
-    });
+    const panel = brand
+      ? workbench.locator('[data-employee-brand-media]')
+      : workbench.getByRole('region', {
+          name: /员工插件主区载体验收样例/,
+        });
     const openPanel = async () => {
-      await frame.evaluate(() => window.__carrierProbe!.open());
+      if (brand)
+        await workbench
+          .getByRole('region', { name: '能力', exact: true })
+          .getByRole('button', { name: '打开 品牌自媒体' })
+          .click();
+      else await frame.evaluate(() => window.__carrierProbe!.open());
       await panel.waitFor();
     };
     const inspect = () =>
@@ -297,7 +331,8 @@ return module.exports.createCarrierProbe(require);
     }
   }, 50_000);
 
-  it('returns to the same in-flight native turn and finishes the reply exactly once', async () => {
+  it('returns from BrandMedia to the same in-flight native turn and finishes the reply exactly once', async () => {
+    const api = await startBrandMediaBrowserApi();
     const {
       context,
       page,
@@ -307,7 +342,12 @@ return module.exports.createCarrierProbe(require);
       openPanel,
       inspect,
       prompts,
-    } = await openWorkbench(1440, 'light', documentSession);
+    } = await openWorkbench(1440, 'light', documentSession, api).catch(
+      async (error) => {
+        await api.close();
+        throw error;
+      },
+    );
     const fixture = join(host.root, 'fixture-plugin');
     try {
       const request = '请保持这次流式回复，不要重发。';
@@ -382,8 +422,252 @@ return module.exports.createCarrierProbe(require);
       throw error;
     } finally {
       await context.close();
+      await api.close();
     }
   }, 55_000);
+
+  it('opens BrandMedia from capabilities, saves private assets and returns the exact draft on revoke', async () => {
+    const api = await startBrandMediaBrowserApi();
+    const view = await openWorkbench(1440, 'light', processSession, api).catch(
+      async (error) => {
+        await api.close();
+        throw error;
+      },
+    );
+    const {
+      context,
+      page,
+      frame,
+      panel,
+      editor,
+      openPanel,
+      workbench,
+      inspect,
+      prompts,
+      muxes,
+    } = view;
+    try {
+      const before = await inspect();
+      const documentCreated = await frame.evaluate(
+        () => performance.timeOrigin,
+      );
+      const muxCount = muxes.length;
+      await editor.fill('这份资料留在原员工草稿');
+      await editor.press('End');
+      await page.keyboard.insertText(' @carrier');
+      await workbench
+        .getByRole('option', { name: 'carrier-reference.md', exact: false })
+        .click();
+      const draft = await editor.innerHTML();
+      const input = await frame.evaluate(
+        (id) => window.__carrierProbe!.inspectInput(id),
+        processSession,
+      );
+      expect(input.occurrences).toHaveLength(1);
+      await openPanel();
+      await panel.getByText('纸间小岛', { exact: false }).first().waitFor();
+      await panel.getByRole('tab', { name: '选题库' }).click();
+      await panel.getByRole('button', { name: '创建稿件' }).click();
+      await workbench
+        .getByRole('dialog')
+        .getByRole('button', { name: '创建稿件', exact: true })
+        .click();
+      await panel.getByRole('heading', { name: topicTitle }).waitFor();
+
+      const privateFile = {
+        name: '私有品牌参考.txt',
+        mimeType: 'text/plain',
+        buffer: Buffer.from('授权预览只能读取这份私有品牌参考。'),
+      };
+      await panel.getByRole('button', { name: '上传参考资料' }).click();
+      const uploadDialog = workbench.getByRole('dialog');
+      await uploadDialog
+        .locator('input[type="file"]')
+        .setInputFiles(privateFile);
+      await uploadDialog.getByRole('button', { name: '添加' }).click();
+      await panel.getByText(privateFile.name, { exact: true }).waitFor();
+      await panel.getByRole('button', { name: '预览', exact: true }).click();
+      await workbench
+        .getByRole('dialog', { name: '稿件预览' })
+        .getByText(privateFile.buffer.toString('utf8'), { exact: false })
+        .waitFor();
+      await page.keyboard.press('Escape');
+      await workbench.getByRole('dialog').waitFor({ state: 'hidden' });
+      expect(await panel.isVisible()).toBe(true);
+      const download = page.waitForEvent('download');
+      await panel
+        .getByRole('button', { name: '下载 ' + privateFile.name })
+        .click();
+      expect((await download).suggestedFilename()).toBe(privateFile.name);
+
+      await panel.getByRole('button', { name: '排期', exact: true }).click();
+      await workbench.getByLabel('发布时间').fill('2026-12-18T12:30');
+      await workbench
+        .getByRole('button', { name: '保存排期', exact: true })
+        .click();
+      await panel.getByText('排期已保存。', { exact: true }).waitFor();
+      expect(api.calls).toMatchObject({ writes: 3, uploads: 1, downloads: 1 });
+      expect(api.calls.previews).toBeGreaterThan(0);
+
+      await panel.getByRole('button', { name: '排期', exact: true }).click();
+      await workbench.getByRole('dialog', { name: '修改排期' }).waitFor();
+      api.revoke();
+      await panel.waitFor({ state: 'detached' });
+      await workbench.getByRole('dialog').waitFor({ state: 'hidden' });
+      await editor.waitFor();
+      expect(await editor.innerHTML()).toBe(draft);
+      expect(
+        await frame.evaluate(
+          (id) => window.__carrierProbe!.inspectInput(id),
+          processSession,
+        ),
+      ).toEqual(input);
+      const after = await inspect();
+      expect(after.mounted).toBe(before.mounted);
+      expect([...after.ids].sort()).toEqual([...before.ids].sort());
+      expect(await frame.evaluate(() => performance.timeOrigin)).toBe(
+        documentCreated,
+      );
+      expect(muxes).toHaveLength(muxCount);
+      expect(prompts).toEqual([]);
+
+      const launcher = workbench.getByRole('button', {
+        name: '打开 品牌自媒体',
+      });
+      if (await launcher.isVisible()) await launcher.click();
+      await launcher.waitFor({ state: 'hidden' });
+      const refused = await frame.evaluate(async (scope) => {
+        const query = new URLSearchParams({
+          workspaceId: scope.workspaceId,
+          threadId: scope.threadId,
+        });
+        const response = await fetch(
+          `/api/v1/d-entry/panels/${scope.employeeInstanceId}/brand-media/workspace?${query}`,
+          {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              'x-allrice-expected-viewer-id': scope.personId,
+              'x-allrice-module-binding-revision': '1',
+            },
+            body: '{}',
+          },
+        );
+        return response.status;
+      }, brandMediaFixtureScope);
+      expect(refused).toBe(403);
+      expect(api.calls.writes).toBe(3);
+      await writeFile(
+        join(artifacts, 'brand-media-state.json'),
+        JSON.stringify(
+          { before, after, input, sameDraft: true, calls: api.calls },
+          null,
+          2,
+        ),
+      );
+    } catch (error) {
+      await page.screenshot({
+        path: join(artifacts, 'brand-media-flow-failure.png'),
+      });
+      await writeFile(
+        join(artifacts, 'brand-media-flow-failure.txt'),
+        await workbench.locator('body').ariaSnapshot(),
+      );
+      throw error;
+    } finally {
+      await context.close();
+      await api.close();
+    }
+  }, 55_000);
+
+  it.each([
+    [1440, 'light'],
+    [1440, 'dark'],
+    [390, 'light'],
+    [390, 'dark'],
+  ] as const)(
+    'renders BrandMedia on the real main slot at %ipx %s and restores keyboard focus',
+    async (width, theme) => {
+      const api = await startBrandMediaBrowserApi();
+      const { context, page, frame, workbench, panel, editor } =
+        await openWorkbench(width, theme, processSession, api).catch(
+          async (error) => {
+            await api.close();
+            throw error;
+          },
+        );
+      try {
+        const launcher = workbench.getByRole('button', {
+          name: '打开 品牌自媒体',
+        });
+        await launcher.focus();
+        await page.keyboard.press('Enter');
+        const back = panel.getByRole('button', {
+          name: '返回聊天',
+          exact: true,
+        });
+        const help = panel.getByRole('button', {
+          name: '使用说明',
+          exact: true,
+        });
+        const focused = (node: Element) => node === document.activeElement;
+        await expect.poll(() => back.evaluate(focused)).toBe(true);
+        await page.keyboard.press('Tab');
+        expect(await help.evaluate(focused)).toBe(true);
+        await page.keyboard.press('Shift+Tab');
+        expect(await back.evaluate(focused)).toBe(true);
+        await frame.waitForFunction(
+          (mode) => document.documentElement.style.colorScheme === mode,
+          theme,
+        );
+        await panel.getByText('微信公众号 · 小红书').waitFor();
+        await panel
+          .getByRole('button', {
+            name: '从一页笔记开始，把年末的生活重新理一遍',
+          })
+          .waitFor();
+        if (width === 390) {
+          await panel.getByRole('tab', { name: '文章库' }).click();
+          await panel.getByRole('button', { name: longTitle }).click();
+          const title = panel.getByRole('heading', { name: longTitle });
+          await title.waitFor();
+          expect(
+            await title.evaluate((heading) => {
+              const range = document.createRange();
+              range.selectNodeContents(heading);
+              return new Set(
+                [...range.getClientRects()].map((rect) => rect.top),
+              ).size;
+            }),
+          ).toBeGreaterThan(1);
+          await panel.getByText(brandBodyName, { exact: true }).waitFor();
+          await panel
+            .getByText(brandBody.replace(/\s+/g, ' '), { exact: true })
+            .waitFor();
+        }
+        expect(
+          await frame.evaluate(() => document.documentElement.scrollWidth),
+        ).toBeLessThanOrEqual(width);
+        expect(
+          await panel
+            .locator('[role="tabpanel"]')
+            .evaluate((node) => node.scrollWidth <= node.clientWidth),
+        ).toBe(true);
+        await page.screenshot({
+          path: join(artifacts, `brand-media-${width}-${theme}.png`),
+          animations: 'disabled',
+        });
+        await page.keyboard.press('Escape');
+        await panel.waitFor({ state: 'detached' });
+        await editor.waitFor();
+        await expect.poll(() => launcher.evaluate(focused)).toBe(true);
+      } finally {
+        await context.close();
+        await api.close();
+      }
+    },
+    30_000,
+  );
 
   it.each(['module', 'scope'] as const)(
     'closes immediately after %s revocation and denies stale writes and reopen',

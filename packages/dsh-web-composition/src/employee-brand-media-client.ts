@@ -6,6 +6,7 @@ import {
   BrandMediaWorkspaceContextSchema,
   DeliverableUploadResultProjectionSchema,
   UuidSchema,
+  WorkbenchDeliverablesCatalogSchema,
   WorkbenchFileUploadSchema,
   brandMediaRelease,
   type BrandMediaReadInput,
@@ -88,8 +89,11 @@ export function createEmployeeBrandMediaClient(
     return data;
   }
 
-  function fileUrl(objectId: string, action: 'preview' | 'download') {
-    const query = new URLSearchParams({ workspaceId: scope.workspaceId });
+  function fileUrl(
+    objectId: string,
+    action: 'preview' | 'download',
+    query = new URLSearchParams({ workspaceId: scope.workspaceId }),
+  ) {
     return `/api/v1/workbench/files/${UuidSchema.parse(objectId)}/${action}?${query}`;
   }
 
@@ -129,11 +133,42 @@ export function createEmployeeBrandMediaClient(
         await json('/files', upload.parse(input)),
       );
     },
-    async previewFile(objectId: string) {
-      const result: unknown = await (
-        await call(fileUrl(objectId, 'preview'), signal)
-      ).json();
+    async fileInfo(file: { objectId: string; checksum: string }) {
+      const objectId = UuidSchema.parse(file.objectId);
+      const query = new URLSearchParams({
+        workspaceId: scope.workspaceId,
+        view: 'deliverables',
+        objectId,
+      });
+      const catalog = WorkbenchDeliverablesCatalogSchema.parse(
+        await (await call(`/api/v1/workbench/files?${query}`, signal)).json(),
+      );
+      const result = catalog.files.find(
+        (item) =>
+          item.objectId === objectId &&
+          item.checksum === file.checksum &&
+          item.ownedByMe,
+      );
       signal.throwIfAborted();
+      if (!result || catalog.viewerId !== scope.personId)
+        throw Error('当前版本的文件不可用。');
+      return result;
+    },
+    async previewFile(
+      objectId: string,
+      page?: { source?: boolean; offset?: number },
+      readerSignal?: AbortSignal,
+    ) {
+      const active = readerSignal
+        ? AbortSignal.any([signal, readerSignal])
+        : signal;
+      const query = new URLSearchParams({ workspaceId: scope.workspaceId });
+      if (page?.source) query.set('source', '1');
+      if (page?.offset) query.set('offset', String(page.offset));
+      const result: unknown = await (
+        await call(fileUrl(objectId, 'preview', query), active)
+      ).json();
+      active.throwIfAborted();
       return parseArtifactPreview(result);
     },
     async downloadFile(objectId: string) {

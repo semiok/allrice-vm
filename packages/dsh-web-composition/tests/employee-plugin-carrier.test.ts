@@ -381,7 +381,11 @@ it('reads the exact grant from the authenticated directory using the business th
       {
         cache: 'no-store',
         credentials: 'same-origin',
-        headers: { 'x-allrice-expected-viewer-id': scope.personId },
+        headers: {
+          'x-allrice-expected-viewer-id': scope.personId,
+          'x-allrice-organization-id': scope.organizationId,
+          'x-allrice-workspace-id': scope.workspaceId,
+        },
         signal,
       },
     );

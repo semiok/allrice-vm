@@ -1,4 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis';
+import { createElement } from 'react';
 import { ChatSessionSchema } from '@allrice/contracts';
 import type {} from '@deepseek-ai/dsh-client-ui-workspace/client';
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar-right/client';
@@ -67,6 +68,10 @@ import {
   type EmployeePluginCarrierOwner,
 } from './employee-plugin-carrier';
 import { readEmployeePluginGrant } from './employee-plugin-carrier-http';
+import {
+  bindEmployeeBrandMedia,
+  EmployeeBrandMediaLauncher,
+} from './employee-brand-media';
 
 import {
   rememberNativeTitle,
@@ -75,6 +80,7 @@ import {
 } from './employee-directory-title';
 
 export { bindEmployeePluginCarrier };
+export { bindEmployeeBrandMedia, EmployeeBrandMediaLauncher };
 export { EmployeePluginUnavailableError } from './employee-plugin-carrier-authority';
 
 function position<T>() {
@@ -432,7 +438,7 @@ export function installEmployeeProductOwner(ctx: Context) {
       update();
       return unsubscribe;
     }, 'AllRice selected native conversation');
-    if (resolvePluginSelection)
+    if (resolvePluginSelection) {
       bindEmployeePluginCarrier(native, {
         signal: signal!,
         resolveScope(nativeId) {
@@ -446,6 +452,8 @@ export function installEmployeeProductOwner(ctx: Context) {
         readGrant: readEmployeePluginGrant,
         subscribe: panels.subscribe,
       });
+      bindEmployeeBrandMedia(native);
+    }
   });
 
   const clear = () => {
@@ -1164,6 +1172,12 @@ export function installEmployeeProductOwner(ctx: Context) {
         const scopeKey = panels.getSnapshot()?.scopeKey ?? ownerKey;
         const root = activeNativeSession;
         const selectedThread = activeThreadId;
+        const brandMedia =
+          root &&
+          registeredSelection(root) &&
+          resolvePluginSelection?.(
+            root as Parameters<EmployeePluginCarrierOwner['resolveScope']>[0],
+          );
         const skillScope = {
           scopeId: scopeKey,
           workspaceId: selection.workspaceId,
@@ -1176,6 +1190,15 @@ export function installEmployeeProductOwner(ctx: Context) {
           onRead() {},
           showSkills: true,
           children: null,
+          pluginAction:
+            brandMedia && brandMedia.scope.threadId === selectedThread
+              ? createElement(EmployeeBrandMediaLauncher, {
+                  key: scopeKey,
+                  selection: brandMedia,
+                  active: tabSignal,
+                  carrier: () => ctx.get('allriceEmployeePluginCarrier'),
+                })
+              : undefined,
           skillsHost: {
             scope: skillScope,
             ownerView: true,

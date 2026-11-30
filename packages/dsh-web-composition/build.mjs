@@ -109,6 +109,8 @@ ${js}
     exports.bindEmployeeSettings = settings.bindEmployeeSettings;
     exports.bindEmployeePanels = panels.bindEmployeePanels;
     exports.bindEmployeePluginCarrier = product.bindEmployeePluginCarrier;
+    exports.bindEmployeeBrandMedia = product.bindEmployeeBrandMedia;
+    exports.EmployeeBrandMediaLauncher = product.EmployeeBrandMediaLauncher;
     exports.EmployeePluginUnavailableError = product.EmployeePluginUnavailableError;
     exports.bindEmployeePanelsData = panels.bindEmployeePanelsData;
     exports.bindEmployeePanelsHttp = panels.bindEmployeePanelsHttp;

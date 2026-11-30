@@ -23,15 +23,18 @@ type CapabilitiesBodyProps = {
  * reader, list and detail components. */
 export function EmployeeCapabilitiesPanel({
   skillsHost,
+  pluginAction,
   ...props
 }: CapabilitiesBodyProps & {
   skillsHost?: Omit<EmployeeSkillsHostProps, 'children'>;
+  pluginAction?: ReactNode;
 }) {
   if (!skillsHost) return <EmployeeCapabilitiesBody {...props} />;
   return (
     <EmployeeSkillsHost {...skillsHost}>
       {(skills) => (
         <EmployeeCapabilitiesBody {...props}>
+          {pluginAction}
           {props.children ?? skills.section}
         </EmployeeCapabilitiesBody>
       )}
