@@ -294,6 +294,8 @@ suite('browser exact Workflow source confirmation', () => {
   }
   it('installs a Workflow in a 4.0 thread, binds the native Skill, and revokes it on pause or loss of current authority', async () => {
     const s = await setup();
+    if (!('assignmentId' in s.instance))
+      throw Error('expected personal employee instance');
     const owner = s.owner.context;
     const instanceId = s.instance.id;
     const workspaceId = s.owner.workspaceId;
@@ -307,13 +309,14 @@ suite('browser exact Workflow source confirmation', () => {
     };
     const { readDEntryWorkflowSkills } =
       await import('./d-entry-workflow-skills.ts');
+    const routeSource =
+      '../../../../apps/web/lib/d-entry/employee-capability-workflows.ts';
     const {
       readEmployeePanelWorkflows,
       previewEmployeePanelWorkflow,
       confirmEmployeePanelWorkflow,
       setEmployeePanelWorkflowActivation,
-    } =
-      await import('../../../../apps/web/lib/d-entry/employee-capability-workflows.ts');
+    } = await import(routeSource);
     const rollout = (value: typeof policy) => f.db`
       insert into allrice_settings(scope_type,key,value)
       values('system','d_entry_rollout_policy',${f.db.json(value)})
