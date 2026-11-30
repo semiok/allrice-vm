@@ -1694,10 +1694,10 @@ function EmployeeNativePane({
         switching
       )
         return false;
-      if (command.action === 'new-session' && readCreationSelection(child))
-        return true;
       const creationSelectionToken =
-        command.action === 'new-session' ? crypto.randomUUID() : undefined;
+        command.action === 'new-session'
+          ? (readCreationSelection(child) ?? crypto.randomUUID())
+          : undefined;
       if (
         creationSelectionToken &&
         !setCreationSelection(child, creationSelectionToken)
