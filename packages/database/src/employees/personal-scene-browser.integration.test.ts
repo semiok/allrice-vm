@@ -406,8 +406,9 @@ suite('browser exact Workflow source confirmation', () => {
     );
     const native = () =>
       readDEntryWorkflowSkills(owner, instanceId, new AbortController().signal);
-    expect(await native()).toMatchObject([
-      { name: 'weekly-review', revision: receipt.bundleChecksum },
+    const originalNative = await native();
+    expect(originalNative).toMatchObject([
+      { name: 'weekly-review', whenToUse: 'A weekly review' },
     ]);
     const directory = await readEmployeePanelWorkflows(request('GET'), params);
     expect(directory.status).toBe(200);
@@ -479,9 +480,11 @@ suite('browser exact Workflow source confirmation', () => {
     await rollout({ ...policy, revision: randomUUID() });
     const resume = await enable();
     expect(resume.status).toBe(200);
-    expect(await native()).toMatchObject([
-      { name: 'weekly-review', revision: receipt.bundleChecksum },
+    const currentNative = await native();
+    expect(currentNative).toMatchObject([
+      { name: 'weekly-review', content: originalNative[0]!.content },
     ]);
+    expect(currentNative[0]!.revision).not.toBe(originalNative[0]!.revision);
     browser.context = s.peer.context;
     expect(
       (await readEmployeePanelWorkflows(request('GET'), params)).status,

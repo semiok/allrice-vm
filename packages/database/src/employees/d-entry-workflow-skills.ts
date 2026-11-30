@@ -4,6 +4,7 @@ import type {
   RequestContext,
 } from '@allrice/contracts';
 import { DataAccessError } from '../data.ts';
+import { runtimePolicyDigest } from '../runtime-policy-digest.ts';
 import { EmployeeContentError } from './employee-content-model.ts';
 import { getEmployeeInstance } from './employee-instances.ts';
 import { canUsePersonalEmployeeScenes } from './employee-instance-policy.ts';
@@ -11,10 +12,7 @@ import {
   getEmployeeSceneSkill,
   listEmployeeSceneSkills,
 } from './employee-scene-skills.ts';
-import {
-  getPersonalSceneSkill,
-  listPersonalSceneSkills,
-} from './personal-scene-skills.ts';
+import { listCurrentPersonalSceneDefinitions } from './personal-scene-skills.ts';
 
 /** The 4.0 principal provider carries instruction bodies, not mounted files.
  * Packages with resources retain their authoring views and cannot run here. */
@@ -35,7 +33,11 @@ export function dEntryWorkflowSkill(
     whenToUse: frontmatter.whenToUse,
     userInvocable: frontmatter.invocation.userInvocable,
     modelInvocable: frontmatter.invocation.modelInvocable,
-    revision: scene.bundleChecksum,
+    revision: runtimePolicyDigest({
+      pin: 'sceneId' in scene ? scene.contentRef : scene.pin,
+      bundleChecksum: scene.bundleChecksum,
+      frontmatter,
+    }),
     content: scene.content,
   };
 }
@@ -59,25 +61,18 @@ export async function readDEntryWorkflowSkills(
     }
   };
   if (personal) {
-    const current = await listPersonalSceneSkills(context, instanceId).catch(
-      (error: unknown) => {
-        // A conflicting Workflow layer supplies no executable packages. Keep
-        // unrelated, independently validated native skills available.
-        if (
-          error instanceof EmployeeContentError &&
-          error.code === 'version_conflict'
-        )
-          return { skills: [] };
-        throw error;
-      },
-    );
-    for (const scene of current.skills) {
-      if (scene.nativeDisabled || (name && name !== scene.nativeName)) continue;
-      const detail = await ignoreWithdrawn(() =>
-        getPersonalSceneSkill(context, instanceId, scene.sceneId),
+    try {
+      candidates.push(
+        ...(await listCurrentPersonalSceneDefinitions(context, instanceId)),
       );
-      if (detail && detail.contentRef === scene.contentRef)
-        candidates.push(detail);
+    } catch (error) {
+      // A conflicting Workflow layer supplies no executable packages. Keep
+      // unrelated, independently validated native skills available.
+      if (!(
+        error instanceof EmployeeContentError &&
+        error.code === 'version_conflict'
+      ))
+        throw error;
     }
   } else {
     const current = await listEmployeeSceneSkills(context, instanceId);

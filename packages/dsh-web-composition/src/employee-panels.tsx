@@ -1005,19 +1005,28 @@ export function apply(ctx: Context) {
             ...(kind === 'experience' && { keepMounted: true }),
           }),
         );
-        scope.slots.inject('sidebar.right.pane.tab', () =>
-          scope.slots.register(
-            { name: 'sidebar.right.pane.tab', key: id },
-            (props: PropsRuntime<'sidebar.right.pane.tab'>) => (
-              <EmployeePanelBody
-                {...props}
-                ctx={scope}
-                binding={binding}
-                kind={kind}
-              />
+        const registerBody = (panelScope: Context) =>
+          panelScope.slots.inject('sidebar.right.pane.tab', () =>
+            panelScope.slots.register(
+              { name: 'sidebar.right.pane.tab', key: id },
+              (props: PropsRuntime<'sidebar.right.pane.tab'>) => (
+                <EmployeePanelBody
+                  {...props}
+                  ctx={panelScope}
+                  binding={binding}
+                  kind={kind}
+                />
+              ),
             ),
-          ),
-        );
+          );
+        if (kind === 'workflow')
+          scope.inject(
+            ['sessions', 'remote', 'remote.skills', 'conversation'],
+            (workflowScope) => {
+              registerBody(workflowScope);
+            },
+          );
+        else registerBody(scope);
       }
       scope.slots.inject('conversation.session.header.actions', () =>
         scope.slots.register(

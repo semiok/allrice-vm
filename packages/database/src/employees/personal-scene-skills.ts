@@ -351,6 +351,20 @@ async function currentPersonalPackages(
   return packages;
 }
 
+/** Current packages after the personal layer and all original reference
+ * checks. Use one snapshot so discovery does not rescan the layer per Skill. */
+export async function listCurrentPersonalSceneDefinitions(
+  context: Context,
+  instanceId: string,
+  db = getDatabase(),
+) {
+  return db.begin('isolation level repeatable read read only', async (tx) => {
+    const view = await readPersonalEmployeeSceneLayer(context, instanceId, tx);
+    const packages = await currentPersonalPackages(context, view, tx, false);
+    return packages.map(({ skill }) => skill);
+  });
+}
+
 export async function listPersonalSceneSkills(
   context: Context,
   instanceId: string,
@@ -591,15 +605,22 @@ export async function savePersonalSceneSkillInTransaction(
             (item) => item.id === sceneId,
           );
           if (!restoredScene) throw new DataAccessError('not_found');
+          const { nativeDisabled: historicalDisabled, ...definition } =
+            restoredScene;
+          const disabled = scene ? scene.nativeDisabled : historicalDisabled;
+          const restored = {
+            ...definition,
+            ...(disabled && { nativeDisabled: true as const }),
+          };
           return {
             ...mutation,
             manifest: {
               ...previous,
               scenes: scene
                 ? previous.scenes.map((item) =>
-                    item.id === sceneId ? restoredScene : item,
+                    item.id === sceneId ? restored : item,
                   )
-                : [...previous.scenes, restoredScene],
+                : [...previous.scenes, restored],
             },
             textEdits: [],
           };
