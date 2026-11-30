@@ -2083,7 +2083,7 @@ export async function openNativeWebOwner(input: {
       retireAfterJobExit(current: PersonVmBinding) {
         if (!sameVmBinding(binding, current))
           throw new PersonVmError('LEASE_LOST');
-        if (nativeJobExited && !principals.hasUnconfirmedTerminalExit())
+        if (nativeJobExited && !principals.holdsTerminal())
           return retireExitedOwner();
       },
       /** Only the trusted runtime's confirmed-native-stop hook may use this. */

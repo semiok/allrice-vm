@@ -51,6 +51,11 @@ type FollowDelivery = {
 };
 const unknown = (cause?: unknown) => Error('PRINCIPAL_JOIN_UNKNOWN', { cause });
 const maxTrackedTerminalHolds = 128;
+type TerminalHold = {
+  pending: number;
+  possiblyAllocated: boolean;
+  revision: number;
+};
 
 function nativeTerminalKey(call: DEntryPageNativeCall) {
   const { agentId, request } = call.args;
@@ -345,8 +350,8 @@ export function createDEntryPrincipalControl(
     DEntryPrincipalActivity & {
       local(): Promise<void>;
       fence(reason?: unknown): void;
-      hasUnconfirmedTerminalExit(): boolean;
       holdsTerminal(): boolean;
+      prepareTerminalClose(key: string): (() => void) | undefined;
     }
   >();
   const shutdown = new AbortController();
@@ -392,20 +397,51 @@ export function createDEntryPrincipalControl(
       let detachSkills: (() => void) | undefined;
       let detachRun = () => {};
       let published = false;
-      let terminalDispatched = false;
-      const terminalHolds = new Map<string, number>();
-      let terminalRevision = 0;
+      const terminalHolds = new Map<string, TerminalHold>();
       let unknownTerminal = false;
       const opened = deferred<Extract<ScopeFrame, { type: 'opened' }>>();
+      function reserveTerminal(key: string | undefined) {
+        input.terminalDispatched?.();
+        const existing = key ? terminalHolds.get(key) : undefined;
+        if (
+          !key ||
+          (!existing && terminalHolds.size >= maxTrackedTerminalHolds)
+        ) {
+          unknownTerminal = true;
+          return;
+        }
+        const hold = existing ?? {
+          pending: 0,
+          possiblyAllocated: false,
+          revision: 0,
+        };
+        hold.pending++;
+        hold.revision++;
+        terminalHolds.set(key, hold);
+        return (unallocated: boolean) => {
+          hold.pending--;
+          if (!unallocated) hold.possiblyAllocated = true;
+          if (!hold.pending && !hold.possiblyAllocated)
+            terminalHolds.delete(key);
+        };
+      }
       const activity = {
-        hasUnconfirmedTerminalExit() {
-          return terminalDispatched && !relay?.acknowledgedClose;
-        },
         holdsTerminal() {
           return (
             (terminalHolds.size > 0 || unknownTerminal) &&
             !relay?.acknowledgedClose
           );
+        },
+        prepareTerminalClose(key: string) {
+          const hold = terminalHolds.get(key);
+          // The remote close may complete before an unpublished create
+          // reaches the Guest. Only settled reservations can use this ACK.
+          if (!hold || hold.pending) return;
+          const revision = hold.revision;
+          return () => {
+            if (terminalHolds.get(key) === hold && hold.revision === revision)
+              terminalHolds.delete(key);
+          };
         },
         fence(reason?: unknown) {
           revoked.abort(reason);
@@ -643,34 +679,25 @@ export function createDEntryPrincipalControl(
                   await observation?.undispatched();
                   throw error;
                 }
-                let known = false;
-                try {
-                  // A lost create reply can still leave a native PTY. The
-                  // owning scope's closed frame means the Guest joined it.
-                  const terminalCall =
-                    'kind' in call &&
-                    issue.access === 'page' &&
-                    issue.terminalOwner &&
-                    (call.endpoint === 'terminal/create' ||
-                      call.endpoint === 'terminal/close');
-                  const key = terminalCall
+                const terminalCreate =
+                  'kind' in call &&
+                  issue.access === 'page' &&
+                  issue.terminalOwner &&
+                  call.endpoint === 'terminal/create'
+                    ? reserveTerminal(nativeTerminalKey(call))
+                    : undefined;
+                const closeKey =
+                  'kind' in call && call.endpoint === 'terminal/close'
                     ? nativeTerminalKey(call)
                     : undefined;
-                  const closing =
-                    key && call.endpoint === 'terminal/close'
-                      ? terminalHolds.get(key)
-                      : undefined;
-                  if (terminalCall && call.endpoint === 'terminal/create') {
-                    terminalDispatched = true;
-                    if (
-                      key &&
-                      (terminalHolds.has(key) ||
-                        terminalHolds.size < maxTrackedTerminalHolds)
+                const terminalClosures = closeKey
+                  ? [...activities].map((entry) =>
+                      entry.prepareTerminalClose(closeKey),
                     )
-                      terminalHolds.set(key, ++terminalRevision);
-                    else unknownTerminal = true;
-                    input.terminalDispatched?.();
-                  }
+                  : [];
+                let known = false;
+                let terminalUnallocated = false;
+                try {
                   const result = await TYPERT_REMOTE.methods[
                     'allricePrincipal/invokeScoped'
                   ].invoke(
@@ -679,14 +706,15 @@ export function createDEntryPrincipalControl(
                     AbortSignal.any([active, business]),
                   );
                   if (!result.ok) {
+                    const code = String(result.error?.code);
+                    terminalUnallocated =
+                      code === 'terminal/limit-reached' ||
+                      code === 'gateway/arguments-invalid';
                     // These rc.2 prompt-specific failures precede inbox
                     // admission. Generic gateway failures prove no outcome.
                     if (
                       protectedCall &&
-                      isCertainNativePromptRejection(
-                        protectedCall,
-                        String(result.error?.code),
-                      )
+                      isCertainNativePromptRejection(protectedCall, code)
                     ) {
                       known = true;
                       await observation?.undispatched();
@@ -700,14 +728,7 @@ export function createDEntryPrincipalControl(
                     .parse(result.value);
                   if (value.endpoint !== call.endpoint)
                     throw Error('PRINCIPAL_REMOTE_RESULT_INVALID');
-                  // The native close joins the process range. Never clear a
-                  // later create's reservation using an older close reply.
-                  if (
-                    key &&
-                    closing !== undefined &&
-                    terminalHolds.get(key) === closing
-                  )
-                    terminalHolds.delete(key);
+                  for (const confirm of terminalClosures) confirm?.();
                   if (protectedCall?.endpoint === 'subagents/prompt') {
                     if (!('kind' in value) || !observation?.assertInserted)
                       throw Error('PRINCIPAL_REMOTE_RESULT_INVALID');
@@ -725,6 +746,7 @@ export function createDEntryPrincipalControl(
                   active.throwIfAborted();
                   return value;
                 } finally {
+                  terminalCreate?.(terminalUnallocated);
                   if (!known) observation?.unknown();
                 }
               });
@@ -1000,17 +1022,12 @@ export function createDEntryPrincipalControl(
       if (results.some((result) => result.status === 'rejected'))
         throw unknown();
     },
-    hasUnconfirmedTerminalExit() {
-      return [...activities].some((activity) =>
-        activity.hasUnconfirmedTerminalExit(),
-      );
-    },
     holdsTerminal() {
       return [...activities].some((activity) => activity.holdsTerminal());
     },
     async retireAfterJobExit() {
       await control.drainLocal();
-      if (control.hasUnconfirmedTerminalExit()) throw unknown();
+      if (control.holdsTerminal()) throw unknown();
       activities.clear();
     },
     async retireAfterNativeStop() {
