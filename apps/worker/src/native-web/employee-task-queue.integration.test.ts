@@ -326,22 +326,38 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       uncertain: 0,
     });
 
-    await expect(
-      f.queue.configureAccount(f.initial.personId, 1),
-    ).rejects.toThrow('D_ENTRY_TASK_LIMIT_IN_USE');
-    expect((await f.queue.read(f.context)).activeLimit).toBe(2);
+    await f.queue.configureAccount(f.initial.personId, 1);
+    expect((await f.queue.read(f.context)).activeLimit).toBe(1);
     const first = sent.find((task) => task.id === a1.id)!;
     const other = sent.find((task) => task.id !== a1.id)!;
     await expect(
       worker.finish(first, { ...witness(first), kind: 'succeeded' }),
     ).resolves.toBe(true);
-    await f.queue.configureAccount(f.initial.personId, 1);
     await expect(worker.dispatchOne(signal)).resolves.toBe(false);
     await expect(
       worker.finish(other, { ...witness(other), kind: 'succeeded' }),
     ).resolves.toBe(true);
     await expect(worker.dispatchOne(signal)).resolves.toBe(true);
     expect(f.send.mock.lastCall![0].id).toBe(a2.id);
+  }, 30_000);
+
+  it('returns excess unarmed reservations to the queue when the limit is lowered', async () => {
+    const f = await setup();
+    await f.queue.configureAccount(f.initial.personId, 2);
+    const first = await f.prompt(f.a);
+    const second = await f.prompt(f.b);
+    const firstTicket = await f.queue.reserve(f.initial);
+    const secondTicket = await f.queue.reserve(f.initial);
+    expect(firstTicket?.id).toBe(first.id);
+    expect(secondTicket?.id).toBe(second.id);
+    await f.queue.configureAccount(f.initial.personId, 1);
+    await expect(
+      f.queue.arm(f.initial, secondTicket!, 'dispatch'),
+    ).resolves.toBeNull();
+    expect(await f.state(second.id)).toBe('queued');
+    await expect(f.worker().dispatchOne(signal)).resolves.toBe(true);
+    await expect(f.worker().dispatchOne(signal)).resolves.toBe(false);
+    expect(f.send.mock.calls.map(([task]) => task.id)).toEqual([first.id]);
   }, 30_000);
 
   it('linearizes cancellation against a claim and projects neither input nor native identifiers', async () => {
