@@ -108,6 +108,67 @@ async function fixtureApis(page: Page, requests: string[]) {
     expect(url.searchParams.get('threadId')).toBe(threadId);
     const key = url.pathname.slice(prefix.length);
     if (key === 'skills') return route.fulfill({ json: sample.skills });
+    if (key === 'capabilities/workflows' && method === 'GET') {
+      expect(url.searchParams.get('workspaceId')).toBe(panelsWorkspace);
+      expect(url.searchParams.has('sceneId')).toBe(false);
+      const employeeId = uid(5);
+      const source = { kind: 'tenant_version', employeeVersionId: uid(6) };
+      const digest = 'sha256:' + 'a'.repeat(64);
+      return route.fulfill({
+        json: {
+          instance: {
+            id: panelsEmployee,
+            organizationId,
+            workspaceId: panelsWorkspace,
+            assignmentId: employeeId,
+            ownerId: panelsViewer,
+            kind: 'custom',
+            revision: 1,
+            profile: {},
+            source,
+            creationSource: source,
+            createdAt: panelsClock,
+            updatedAt: panelsClock,
+            archivedAt: null,
+          },
+          details: {
+            profile: {
+              instanceId: panelsEmployee,
+              revision: 1,
+              source,
+              kind: 'custom',
+              name: employeeName,
+              description: '合成员工',
+              personalFields: [],
+              canMaintainPersonal: true,
+              identity: {
+                role: '助手',
+                mission: '工作',
+                workStyle: '事实',
+                behaviorRules: [],
+                safetyBoundaries: [],
+              },
+            },
+            content: {
+              instanceId: panelsEmployee,
+              employeeId,
+              platform: { revisionId: null, digest, requirements: [] },
+              layers: [],
+              common: [],
+              scenes: [],
+              sources: [],
+              validation: {
+                valid: true,
+                issues: [],
+                semanticConsistency: 'not_proven',
+                dependencyDigest: digest,
+              },
+            },
+          },
+          catalog: { instanceId: panelsEmployee, revision: 1, skills: [] },
+        },
+      });
+    }
     if (key === 'materials') {
       const search = url.searchParams.get('query') ?? '';
       return route.fulfill({
@@ -483,6 +544,10 @@ suite('R3 preintegration through the installed workbench', () => {
         await capability
           .getByRole('button', { name: /销售数据分析/ })
           .waitFor();
+        await capability
+          .getByRole('button', { name: '添加场景', exact: true })
+          .waitFor();
+        await capability.getByText('还没有场景', { exact: true }).waitFor();
         await shot('capability');
 
         await open('企业资料');
