@@ -1,0 +1,42 @@
+'use client';
+
+import { Button } from '@deepseek-ai/dsh-client-ui-primitives';
+import type { useNativeTaskQueue } from '../../../lib/d-entry/use-native-task-queue';
+
+export function NativeTaskQueueStatus({
+  queue,
+  threadId,
+}: {
+  queue: ReturnType<typeof useNativeTaskQueue>;
+  threadId: string;
+}) {
+  const tasks = queue.view?.tasks.filter(
+    (task) => task.threadId === threadId && task.state === 'queued',
+  );
+  if (!tasks?.length && !queue.error) return null;
+  return (
+    <div aria-label="任务队列">
+      {queue.error && <div role="alert">{queue.error}</div>}
+      {tasks?.length ? (
+        <ul>
+          {tasks.map((task) => (
+            <li key={task.id}>
+              <span>
+                {task.source === 'schedule' ? '自动化任务排队中' : '排队中'}
+              </span>{' '}
+              <Button
+                size="sm"
+                variant="outline"
+                type="button"
+                disabled={queue.cancelling !== null}
+                onClick={() => void queue.cancel(task.id)}
+              >
+                {queue.cancelling === task.id ? '正在取消…' : '取消'}
+              </Button>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+    </div>
+  );
+}
