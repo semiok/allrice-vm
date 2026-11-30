@@ -112,6 +112,12 @@
   pointer-events: none;
 }
 
+/* Do not inherit the document's classic scrollbar gutter during entry. */
+:global(html):has(.transition) {
+  overflow-y: hidden;
+  scrollbar-gutter: auto;
+}
+
 /* The pending surface owns the viewport. The kept frames retain their geometry
    and connections, and regain visibility only after the same pool commit. */
 .transition.transition {

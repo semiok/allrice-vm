@@ -753,20 +753,29 @@ suite('4.0 browser cold entry', () => {
         const heading = ssr
           .locator('[data-employee-transition]')
           .getByRole('heading');
-        const centered = async () => {
-          const box = (await heading.boundingBox())!;
-          return box.x + box.width / 2;
-        };
-        const before = await centered();
-        expect(before).toBe(720);
+        const geometry = () =>
+          heading.evaluate((element) => {
+            const { x, width } = element.getBoundingClientRect();
+            const root = document.documentElement;
+            return {
+              headingCenter: x + width / 2,
+              viewportWidth: root.clientWidth,
+              windowWidth: window.innerWidth,
+              gutter: getComputedStyle(root).scrollbarGutter,
+            };
+          });
+        const before = await geometry();
+        expect(before.viewportWidth).toBe(before.windowWidth);
+        expect(before.gutter).toBe('auto');
+        expect(before.headingCenter).toBe(before.viewportWidth / 2);
         await ssr.evaluate(() =>
           (
             window as unknown as { hydrateEntryProbe(): void }
           ).hydrateEntryProbe(),
         );
         await ssr.getByRole('dialog', { name: '打开员工工作台' }).waitFor();
-        const after = await centered();
-        expect(after).toBe(before);
+        const after = await geometry();
+        expect(after).toEqual(before);
         console.info('ENTRY_SSR_CENTER_X', { before, after });
       } finally {
         await ssr.close();
