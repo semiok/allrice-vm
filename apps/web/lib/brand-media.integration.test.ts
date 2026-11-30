@@ -904,13 +904,16 @@ suite(
           ).toEqual([{ state: 'deleted' }]);
           await f.db`update allrice_storage_objects set deleted_at=clock_timestamp()-interval '6 minutes',
             updated_at=clock_timestamp()-interval '6 minutes' where id=${object.id}`;
-          const bothDeleting = Promise.withResolvers<void>();
+          let releaseDeletes!: () => void;
+          const bothDeleting = new Promise<void>((resolve) => {
+            releaseDeletes = resolve;
+          });
           let deleting = 0;
           const deleteTogether: typeof storage.delete = async (file) => {
             if (file.id === object.id) {
               deleting += 1;
-              if (deleting === 2) bothDeleting.resolve();
-              await bothDeleting.promise;
+              if (deleting === 2) releaseDeletes();
+              await bothDeleting;
             }
             await erase(file);
           };
