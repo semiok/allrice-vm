@@ -7,7 +7,7 @@ import { basename, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
-import { chromium, type Page } from 'playwright-core';
+import { chromium, type Page, type APIResponse } from 'playwright-core';
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { bootInjections } from '@deepseek-ai/dsh-client-modules';
@@ -818,7 +818,7 @@ suite('A8 managed account transport with genuine rc.2', () => {
           listener.listen(0, '127.0.0.1', resolve),
         );
         const port = (listener.address() as AddressInfo).port;
-        const origin = 'http://127.0.0.1:' + port;
+        const origin = 'http://localhost:' + port;
         gateway = createDEntryNativeGateway({
           port,
           probe: async () => {
@@ -933,54 +933,67 @@ suite('A8 managed account transport with genuine rc.2', () => {
         const styles = [...index.matchAll(/href="([^"]+\.css)"/g)]
           .map(([, path]) => new URL(path!, host.origin).pathname)
           .filter((path) => path.startsWith('/assets/'));
-        await page.route(origin + '/**', async (route) => {
-          const url = new URL(route.request().url());
-          if (url.pathname === '/api/v1/d-entry/account-mux')
-            return route.continue();
-          if (url.pathname === '/chatflow/4.0/account')
-            return route.fulfill({
-              contentType: 'text/html; charset=utf-8',
-              body: `<!doctype html><html lang="zh-CN"><head><meta name="viewport" content="width=device-width, initial-scale=1">${styles.map((src) => `<link rel="stylesheet" href="${src}">`).join('')}<link rel="stylesheet" href="/managed/employee-account-entry.css"></head><body><div id="app" style="height:100%"></div><script id="allrice-account-bootstrap" type="application/json">${JSON.stringify(state).replaceAll('<', '\\u003c')}</script><script type="module" src="/managed/employee-account-entry.js"></script></body></html>`,
-            });
-          if (url.pathname.startsWith('/managed/')) {
-            const data = managed.get(basename(url.pathname));
-            return data
-              ? route.fulfill({
-                  contentType: url.pathname.endsWith('.css')
-                    ? 'text/css'
-                    : 'text/javascript',
-                  body: Buffer.from(data),
-                })
-              : route.abort();
-          }
-          if (url.pathname.startsWith('/assets/'))
-            return route.fulfill({
-              response: await page.request.get(host.origin + url.pathname),
-            });
-          if (url.pathname === '/api/v1/d-entry/account/bundle') {
-            const { reference } = route.request().postDataJSON();
-            return route.fulfill({
-              response: await page.request.get(host.origin + '/' + reference),
-            });
-          }
-          if (url.pathname === '/api/v1/d-entry/account/rpc') {
-            const { endpoint, envelope } = route.request().postDataJSON();
-            return route.fulfill({
-              response: await page.request.post(
-                host.origin + '/api/' + endpoint,
-                {
-                  data: envelope,
-                  headers: {
-                    'content-type': 'application/json',
-                    origin: host.origin,
-                  },
-                },
-              ),
-            });
-          }
-          if (url.pathname === '/api/v1/d-entry/account/status')
-            return route.fulfill({ json: directory });
-          return route.fulfill({ status: 403, json: {} });
+        listener.on('request', (request, response) => {
+          const send = (body: string | Buffer, type: string, status = 200) => {
+            response.writeHead(status, { 'content-type': type }).end(body);
+          };
+          const serve = async () => {
+            const url = new URL(request.url!, origin);
+            if (url.pathname === '/chatflow/4.0/account')
+              return send(
+                `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">${styles.map((src) => `<link rel="stylesheet" href="${src}">`).join('')}<link rel="stylesheet" href="/managed/employee-account-entry.css"></head><body><div id="app" style="height:100%"></div><script id="allrice-account-bootstrap" type="application/json">${JSON.stringify(state).replaceAll('<', '\\u003c')}</script><script type="module" src="/managed/employee-account-entry.js"></script></body></html>`,
+                'text/html; charset=utf-8',
+              );
+            if (url.pathname.startsWith('/managed/')) {
+              const data = managed.get(basename(url.pathname));
+              return data
+                ? send(
+                    Buffer.from(data),
+                    url.pathname.endsWith('.css')
+                      ? 'text/css'
+                      : 'text/javascript',
+                  )
+                : send('', 'text/plain', 404);
+            }
+            const forward = async (reply: APIResponse) =>
+              send(
+                await reply.body(),
+                reply.headers()['content-type'] ?? 'application/octet-stream',
+                reply.status(),
+              );
+            if (url.pathname.startsWith('/assets/'))
+              return forward(
+                await page.request.get(host.origin + url.pathname),
+              );
+            if (url.pathname === '/api/v1/d-entry/account/status')
+              return send(JSON.stringify(directory), 'application/json');
+            if (
+              url.pathname === '/api/v1/d-entry/account/bundle' ||
+              url.pathname === '/api/v1/d-entry/account/rpc'
+            ) {
+              const input: Buffer[] = [];
+              for await (const chunk of request) input.push(chunk);
+              const { endpoint, envelope, reference } = JSON.parse(
+                Buffer.concat(input).toString('utf8'),
+              );
+              const result = reference
+                ? await page.request.get(host.origin + '/' + reference)
+                : await page.request.post(host.origin + '/api/' + endpoint, {
+                    data: envelope,
+                    headers: {
+                      'content-type': 'application/json',
+                      origin: host.origin,
+                    },
+                  });
+              return forward(result);
+            }
+            return send('{}', 'application/json', 403);
+          };
+          void serve().catch((error: Error) => {
+            exchanges.push(error.message);
+            if (!response.headersSent) send('', 'text/plain', 500);
+            else response.destroy(error);
+          });
         });
         const sockets: string[] = [];
         page.on('websocket', (socket) =>

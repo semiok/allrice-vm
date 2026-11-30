@@ -128,9 +128,35 @@ export function bindEmployeeAccountPanels(
       : null;
   }
 
+  function employeeLabel(view: EmployeeAccountActiveRoot) {
+    const workspace = workbench.getDirectory()?.workspace;
+    const employee =
+      workspace &&
+      employeeChoice(workspace, view.root.target.employeeInstanceId);
+    return employee?.currentVersion.manifest.name;
+  }
+
   function update() {
     const view = selection.getSnapshot();
-    if (view === selected) return;
+    if (view === selected) {
+      if (!view || !snapshot?.files.currentEmployee) return;
+      const name = employeeLabel(view);
+      if (!name || name === snapshot.files.currentEmployee.name) return;
+      const memory = snapshot.experience;
+      snapshot = {
+        ...snapshot,
+        files: {
+          ...snapshot.files,
+          currentEmployee: { ...snapshot.files.currentEmployee, name },
+        },
+        experience:
+          memory && 'management' in memory
+            ? { management: { ...memory.management, employeeName: name } }
+            : memory,
+      };
+      notify();
+      return;
+    }
     selected = view;
     snapshot = view && makeSnapshot(view);
     notify();
@@ -146,9 +172,8 @@ export function bindEmployeeAccountPanels(
       personId,
       organizationId,
     } = view.root.target;
-    const workspace = workbench.getDirectory()?.workspace;
-    const employee = workspace && employeeChoice(workspace, employeeInstanceId);
-    if (!employee) return null;
+    const employeeName = employeeLabel(view);
+    if (!employeeName) return null;
     const ownerKey = JSON.stringify([
       organizationId,
       personId,
@@ -157,7 +182,6 @@ export function bindEmployeeAccountPanels(
     ]);
     const scopeKey = JSON.stringify([ownerKey, threadId, ++focus]);
     const active = view.signal;
-    const employeeName = employee.currentVersion.manifest.name;
     const headers = {
       'x-allrice-organization-id': organizationId,
       'x-allrice-workspace-id': workspaceId,
@@ -261,7 +285,7 @@ export function bindEmployeeAccountPanels(
         },
       },
       workflow: ({ signal: tabSignal }) => ({
-        employeeName,
+        employeeName: employeeLabel(view) ?? employeeName,
         scopeKey,
         onRead() {},
         showSkills: true,
@@ -275,7 +299,7 @@ export function bindEmployeeAccountPanels(
         skillsHost: {
           scope: skillScope,
           ownerView: true,
-          employeeName,
+          employeeName: employeeLabel(view) ?? employeeName,
           writes: employeeSkillWrites,
           copy: employeeSkillHostCopy,
           backLabel: '返回能力列表',
