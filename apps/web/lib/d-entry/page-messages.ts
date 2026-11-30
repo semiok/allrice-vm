@@ -16,6 +16,7 @@ export const pageRevoked = 'allrice:d-entry:revoked';
 export const pageStartupFailed = 'allrice:d-entry:startup-failed';
 export const pageDocumentReady = 'allrice:d-entry:document-ready';
 export const pageEditorMounted = 'allrice:d-entry:editor-mounted';
+export const pageInitialRootOpened = 'allrice:d-entry:initial-root-opened';
 export const pageMuxAttach = 'allrice:d-entry:mux-attach';
 export const pageSwitchReady = 'allrice:d-entry:switch-ready';
 export const pageThreadSwitchPrepare = 'allrice:d-entry:thread-switch-prepare';
@@ -46,9 +47,35 @@ export const pageWorkbenchCommand = 'allrice:d-entry:workbench-command';
 export const pageWorkbenchState = 'allrice:d-entry:workbench-state';
 
 export type WorkbenchCommand =
-  | { action: 'settings' | 'automations' | 'conversation' | 'new-session' }
+  | {
+      action:
+        | 'settings'
+        | 'automations'
+        | 'conversation'
+        | 'cancel-creation-selection';
+    }
+  | { action: 'new-session'; requestId?: string }
   | { action: 'select-session'; threadId: string; requestId: string }
   | { action: 'appearance'; preference: Appearance };
+
+// This selection belongs to the same-origin document, including across the
+// native owner's separate bundle. A posted cancellation alone can arrive late.
+const creationSelection = Symbol.for('allrice:d-entry:creation-selection');
+
+export function readCreationSelection(doc: Document | null | undefined) {
+  const app = doc?.getElementById('app');
+  return app
+    ? (Reflect.get(app, creationSelection) as string | undefined)
+    : undefined;
+}
+
+export function setCreationSelection(
+  doc: Document | null | undefined,
+  token: string | undefined,
+) {
+  const app = doc?.getElementById('app');
+  return !!app && Reflect.set(app, creationSelection, token);
+}
 
 export function readWorkbenchAppearance(
   value: unknown,

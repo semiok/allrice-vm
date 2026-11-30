@@ -354,11 +354,19 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         expect(
           await iframe.evaluate((frame) => getComputedStyle(frame).visibility),
         ).toBe('hidden');
-        expect(
-          await page.evaluate(
-            () => getComputedStyle(document.documentElement).overflowY,
-          ),
-        ).toBe('scroll');
+        const waiting = await page.evaluate(() => {
+          const root = document.documentElement;
+          const style = getComputedStyle(root);
+          return {
+            overflowY: style.overflowY,
+            gutter: style.scrollbarGutter,
+            viewportWidth: root.clientWidth,
+            windowWidth: window.innerWidth,
+          };
+        });
+        expect(waiting.overflowY).toBe('hidden');
+        expect(waiting.gutter).toBe('auto');
+        expect(waiting.viewportWidth).toBe(waiting.windowWidth);
       } finally {
         loadDocument.resolve();
       }

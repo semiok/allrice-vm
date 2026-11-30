@@ -372,16 +372,7 @@ async function exerciseMultiEmployeeNavigation(
     expect(await editor.inputValue()).toBe('丙的草稿');
     expect(opens).toEqual([a, c, b]);
 
-    await employeeButton(3).click();
-    await firstClose.promise;
-    await expect
-      .poll(() => page.locator('[data-employee-transition]').count())
-      .toBe(1);
-    expect(currentEmployee()).toBe(c);
-    expect(opens).toEqual([a, c, b]);
-    expect(await page.locator('iframe').count()).toBe(3);
-    releaseClose.resolve();
-    await expect.poll(currentEmployee).toBe(d);
+    await choose(3, d);
     await choose(4, e);
     await choose(2, c);
     expect(opens).toEqual([a, c, b, d, e]);
@@ -444,6 +435,14 @@ async function exerciseMultiEmployeeNavigation(
     await createSeen.promise;
     await capture('create-submitting');
     createReceipt.resolve();
+    await firstClose.promise;
+    await expect
+      .poll(() => page.locator('[data-employee-transition]').count())
+      .toBe(1);
+    expect(currentEmployee()).toBe(c);
+    expect(opens).toEqual([a, c, b, d, e]);
+    expect(await page.locator('iframe').count()).toBe(5);
+    releaseClose.resolve();
     const retry = layer.getByRole('button', { name: '重试', exact: true });
     await expect.poll(() => retry.isEnabled()).toBe(true);
     expect(await page.locator('iframe:visible').count()).toBe(0);
@@ -547,7 +546,8 @@ suite('4.0 browser cold entry', () => {
           import './app/dsh-upstream/base.css';
           import '@allrice/ui/tokens.css';
           import './app/styles/base.css';
-          import { createRoot } from 'react-dom/client';
+          import { createRoot, hydrateRoot } from 'react-dom/client';
+          import { renderToString } from 'react-dom/server.browser';
           import { useSyncExternalStore, useState } from 'react';
           import { EmployeeNativePage } from './app/chatflow/4.0/employee-native-page';
           import { EmployeeFirstStart } from './app/chatflow/4.0/employee-first-start';
@@ -583,6 +583,11 @@ suite('4.0 browser cold entry', () => {
               if (window.__waitForEditor) window.addEventListener('release-editor', mounted, { once: true });
               else mounted();
             }});
+          } else if (location.pathname === '/entry-transition-ssr') {
+            const root = document.getElementById('root');
+            const view = <EmployeeNativePage prepare outerSidebar query={location.search.slice(1)} />;
+            root.innerHTML = renderToString(view);
+            window.hydrateEntryProbe = () => hydrateRoot(root, view);
           } else createRoot(document.getElementById('root')).render(new URLSearchParams(location.search).has("employeeInstanceId")
             ? <EmployeeNativePage prepare query={location.search.slice(1)} />
             : <EmployeeFirstStart workspaceId={${JSON.stringify(workspaceId)}} organizationId={${JSON.stringify(f.identity.organizationId)}} viewerId={${JSON.stringify(f.identity.personId)}} />);`,
@@ -733,6 +738,48 @@ suite('4.0 browser cold entry', () => {
         { executablePath },
       );
       closes.push(() => browser.close());
+      const ssr = await browser.newPage({
+        viewport: { width: 1440, height: 900 },
+      });
+      try {
+        await ssr.addInitScript(() =>
+          Object.defineProperty(document, 'hidden', { get: () => true }),
+        );
+        await ssr.goto(
+          f.origin +
+            '/entry-transition-ssr?' +
+            new URLSearchParams(f.selection),
+        );
+        const heading = ssr
+          .locator('[data-employee-transition]')
+          .getByRole('heading');
+        const geometry = () =>
+          heading.evaluate((element) => {
+            const { x, width } = element.getBoundingClientRect();
+            const root = document.documentElement;
+            return {
+              headingCenter: x + width / 2,
+              viewportWidth: root.clientWidth,
+              windowWidth: window.innerWidth,
+              gutter: getComputedStyle(root).scrollbarGutter,
+            };
+          });
+        const before = await geometry();
+        expect(before.viewportWidth).toBe(before.windowWidth);
+        expect(before.gutter).toBe('auto');
+        expect(before.headingCenter).toBe(before.viewportWidth / 2);
+        await ssr.evaluate(() =>
+          (
+            window as unknown as { hydrateEntryProbe(): void }
+          ).hydrateEntryProbe(),
+        );
+        await ssr.getByRole('dialog', { name: '打开员工工作台' }).waitFor();
+        const after = await geometry();
+        expect(after).toEqual(before);
+        console.info('ENTRY_SSR_CENTER_X', { before, after });
+      } finally {
+        await ssr.close();
+      }
       const context = await browser.newContext({
         viewport: { width: 390, height: 844 },
         reducedMotion: 'no-preference',

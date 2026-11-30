@@ -67,6 +67,10 @@ function bindAccent(ctx: Context) {
     // rc.2 draws white composer glyphs. Darken the saved color for the button
     // while keeping a much lighter tint on the dark-mode running label.
     release = ctx.theme.overrideTokens(brand, {
+      '--dsw-specific-bubble': {
+        light: `color-mix(in srgb, ${color} 12%, var(--dsw-static-neutral-bluish-00))`,
+        dark: `color-mix(in srgb, ${color} 14%, var(--dsw-static-neutral-bluish-850))`,
+      },
       '--dsw-alias-button-info-fill': {
         light: `color-mix(in srgb, ${color} 54%, black)`,
         dark: `color-mix(in srgb, ${color} 54%, black)`,

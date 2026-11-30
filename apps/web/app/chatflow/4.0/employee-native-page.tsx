@@ -39,9 +39,12 @@ import {
   pageWorkbenchState,
   pageRevoked,
   pageStartupFailed,
+  readCreationSelection,
   readPageMessage,
   sendPageMessage,
+  setCreationSelection,
   type ActiveSessionArchiveHost,
+  type WorkbenchCommand,
 } from '../../../lib/d-entry/page-messages';
 import { takePageMuxPort } from '../../../lib/d-entry/page-mux-handoff';
 import {
@@ -108,6 +111,7 @@ type ThreadHandoff = {
   submitted?: boolean;
   scopeId?: string;
   restored?: boolean;
+  parked?: boolean;
 };
 
 type ActiveArchive = {
@@ -254,8 +258,13 @@ export function EmployeeNativePage(props: EmployeeNativePageProps) {
           pendingArea={pendingArea}
         />
       )}
-      fallback={(status) => (
-        <EntryStatus status={status} settled retry={() => location.reload()} />
+      fallback={(status, stop) => (
+        <EntryStatus
+          status={status}
+          settled
+          stop={stop}
+          retry={() => location.reload()}
+        />
       )}
     />
   );
@@ -355,11 +364,18 @@ function EmployeeNativePane({
     let resourceScopeId: string | undefined;
     const nativeRegisteredThreads = new Set<string>();
     let nativeSelection:
-      | { requestId: string; selection: DEntrySelectionInput; reopen: boolean }
+      | {
+          requestId: string;
+          selection: DEntrySelectionInput;
+          reopen: boolean;
+          parked?: boolean;
+        }
       | undefined;
     let queuedRowSelection:
-      { selection: DEntrySelectionInput; reopen: boolean } | undefined;
+      | { selection: DEntrySelectionInput; reopen: boolean; parked?: boolean }
+      | undefined;
     let documentIdentity: DEntryIdentity | undefined;
+    let queuedCreation: string | undefined;
     let archiveForOuter:
       ((id: string, stop: boolean) => Promise<Response>) | undefined;
     let navigating = false;
@@ -524,8 +540,12 @@ function EmployeeNativePane({
         });
       return replacing;
     }
-    function commitRoute(query: string, push?: boolean) {
-      if (owner) owner.route(query, push);
+    function commitRoute(
+      query: string,
+      push?: boolean,
+      creationRequestId?: string,
+    ) {
+      if (owner) owner.route(query, push, creationRequestId);
       else if (push)
         history.pushState(history.state, '', '/chatflow/4.0?' + query);
       else if (push === false)
@@ -1028,9 +1048,28 @@ function EmployeeNativePane({
       const queued = queuedRowSelection;
       if (!queued) return false;
       queuedRowSelection = undefined;
+      if (queued.parked) {
+        if (!owner?.retainedSelectionCurrent(queued.selection)) return false;
+        if (!selectRetained(queued.selection)) failRetained(queued.selection);
+        return true;
+      }
+      if (outerSidebar && !owner?.visible()) return true;
       if (stillSelected(queued.selection) && selectedQuery)
         commitRoute(selectedQuery, true);
       else requestNavigation(queued.selection, queued.reopen, true);
+      return true;
+    }
+    function dispatchQueuedCreation() {
+      const requestId = queuedCreation;
+      queuedCreation = undefined;
+      if (!requestId || !owner?.retainedCreationCurrent(requestId))
+        return false;
+      queuedRowSelection = undefined;
+      if (!postWorkbenchCommand({ action: 'new-session', requestId }))
+        owner.workbenchState({
+          sessionCreateFailed: true,
+          creationRequestId: requestId,
+        });
       return true;
     }
     function submitSwitch(target: ThreadHandoff) {
@@ -1038,7 +1077,11 @@ function EmployeeNativePane({
       target.submitted = true;
       window.clearTimeout(switchTimer);
       switchTimer = window.setTimeout(() => {
-        if (switching === target) finish('failed');
+        if (switching !== target) return;
+        if (target.parked) {
+          failRetained(target.selection);
+          owner?.revoked();
+        } else finish('failed');
       }, liveSwitchWaitMs);
       void carrier
         .switchThread(target.selection.threadId, target.requestId)
@@ -1047,7 +1090,9 @@ function EmployeeNativePane({
             return;
           if (!issued) {
             cancelSwitch(target);
+            if (dispatchQueuedCreation()) return;
             if (navigateQueuedRow()) return;
+            if (target.parked) return failRetained(target.selection);
             if (target.restored) restoreUnavailable();
             else navigate(target.selection);
             return;
@@ -1062,6 +1107,11 @@ function EmployeeNativePane({
           if (target.restored && restoredQuery !== undefined)
             nextQuery.current = restoredQuery;
           cancelSwitch(target);
+          if (target.parked) {
+            failRetained(target.selection);
+            owner?.revoked();
+            return;
+          }
           if (error instanceof EmployeeEntryError) {
             if (error.status === 401) return finish('sign-in');
             if ([403, 404].includes(error.status))
@@ -1073,6 +1123,7 @@ function EmployeeNativePane({
     function beginLiveSwitch(
       selection: DEntrySelectionInput,
       restored = false,
+      parked = false,
     ) {
       if (
         !prepare ||
@@ -1098,13 +1149,20 @@ function EmployeeNativePane({
         selection: { ...selection, threadId: selection.threadId },
         requestId: crypto.randomUUID(),
         restored,
+        parked,
       };
       switching = target;
       switchTimer = window.setTimeout(() => {
         if (switching !== target) return;
         cancelSwitch(target);
+        if (dispatchQueuedCreation()) return;
         if (navigateQueuedRow()) return;
+        if (target.parked) return failRetained(target.selection);
         if (target.restored) restoreUnavailable();
+        else if (owner && selectedQuery) {
+          commitRoute(selectedQuery, false);
+          owner.workbenchState({ foregroundThreadFailed: true });
+        }
       }, liveSwitchWaitMs);
       sendToFrame({
         type: pageThreadSwitchPrepare,
@@ -1112,6 +1170,30 @@ function EmployeeNativePane({
         requestId: target.requestId,
       });
       return true;
+    }
+    function failRetained(selection: DEntrySelectionInput) {
+      owner?.workbenchState({ retainedThreadFailed: selection.threadId });
+    }
+    function selectRetained(selection: DEntrySelectionInput) {
+      if (
+        !editorMounted ||
+        recovering ||
+        navigating ||
+        navigationClosed ||
+        detached ||
+        remoteRevoked ||
+        activeArchive ||
+        !owner?.retainedSelectionCurrent(selection)
+      )
+        return false;
+      if (switching) {
+        queuedRowSelection = { selection, reopen: false, parked: true };
+        return true;
+      }
+      if (!postWorkbenchCommand({ action: 'conversation' })) return false;
+      if (selection.threadId && nativeRegisteredThreads.has(selection.threadId))
+        return selectNativeThread(selection, false, true);
+      return beginLiveSwitch(selection, false, true);
     }
     function verifyMountedEditor() {
       if (mountObserver) return;
@@ -1256,6 +1338,20 @@ function EmployeeNativePane({
         !remoteRevoked
       ) {
         if (
+          outerSidebar &&
+          data.type === pageWorkbenchState &&
+          data.sessionCreateFailed === true &&
+          typeof data.creationSelectionToken === 'string' &&
+          data.resourceScopeId === resourceScopeId
+        ) {
+          const child = frame.current?.contentDocument;
+          if (readCreationSelection(child) !== data.creationSelectionToken)
+            return;
+          setCreationSelection(child, undefined);
+          owner.workbenchState(data);
+          return;
+        }
+        if (
           data.type === pageDirectoryChanged &&
           (!outerSidebar || data.resourceScopeId === resourceScopeId)
         )
@@ -1270,7 +1366,7 @@ function EmployeeNativePane({
         if (
           outerSidebar &&
           data.type === pageWorkbenchState &&
-          owner.interactive() &&
+          (owner.interactive() || nativeSelection?.parked) &&
           !switching &&
           !navigating &&
           data.resourceScopeId === resourceScopeId
@@ -1281,15 +1377,35 @@ function EmployeeNativePane({
           ) {
             const intent = nativeSelection;
             nativeSelection = undefined;
-            requestNavigation(intent.selection, intent.reopen);
+            if (intent.parked) {
+              if (
+                owner.retainedSelectionCurrent(intent.selection) &&
+                !beginLiveSwitch(intent.selection, false, true)
+              )
+                failRetained(intent.selection);
+            } else requestNavigation(intent.selection, intent.reopen);
           } else if (
             nativeSelection &&
             data.nativeSelectionSettled === nativeSelection.requestId
           ) {
+            if (
+              nativeSelection.parked &&
+              selectedQuery &&
+              stillSelected(nativeSelection.selection)
+            )
+              commitRoute(selectedQuery, false);
             nativeSelection = undefined;
           } else owner.workbenchState(data);
         }
         if (data.type === pageDirectoryLoginChanged)
+          void owner.confirmLogin().catch(() => {});
+        if (
+          outerSidebar &&
+          data.type === pageWorkbenchState &&
+          data.sessionCreateFailed === true &&
+          data.resourceScopeId === resourceScopeId &&
+          !owner.interactive()
+        )
           void owner.confirmLogin().catch(() => {});
       }
       if (data.type === pageMuxAttach) {
@@ -1376,6 +1492,15 @@ function EmployeeNativePane({
         selectedQuery = query;
         nextQuery.current = displayedQuery.current = query;
         if (outerSidebar) owner?.workbenchReconnected();
+        if (dispatchQueuedCreation()) {
+          commitRoute(query);
+          return;
+        }
+        if (
+          queuedRowSelection?.parked &&
+          !owner?.retainedSelectionCurrent(queuedRowSelection.selection)
+        )
+          queuedRowSelection = undefined;
         if (queuedRowSelection) {
           commitRoute(query);
           navigateQueuedRow();
@@ -1465,6 +1590,9 @@ function EmployeeNativePane({
           navigating ||
           remoteRevoked ||
           detached ||
+          (typeof data.creationSelectionToken === 'string' &&
+            data.creationSelectionToken !==
+              readCreationSelection(frame.current?.contentDocument)) ||
           nextQuery.current !== displayedQuery.current ||
           location.pathname !== '/chatflow/4.0'
         )
@@ -1474,6 +1602,8 @@ function EmployeeNativePane({
           employeeInstanceId: next.data.employeeInstanceId,
           threadId: next.data.threadId,
         }).toString();
+        if (typeof data.creationSelectionToken === 'string')
+          setCreationSelection(frame.current?.contentDocument, undefined);
         // The child already mounted a root registered in this resource
         // scope. Only the saved route changes. External thread selection
         // still uses the existing proof and in-place scope handoff.
@@ -1488,7 +1618,13 @@ function EmployeeNativePane({
           commitRoute(query);
         else {
           nativeSelection = undefined;
-          commitRoute(query, false);
+          commitRoute(
+            query,
+            false,
+            typeof data.creationRequestId === 'string'
+              ? data.creationRequestId
+              : undefined,
+          );
         }
       }
       if (
@@ -1535,6 +1671,65 @@ function EmployeeNativePane({
         }
       }
     };
+    function postWorkbenchCommand(command: WorkbenchCommand) {
+      const peer = frame.current?.contentWindow;
+      const child = frame.current?.contentDocument;
+      if (command.action === 'cancel-creation-selection')
+        return setCreationSelection(child, undefined);
+      if (
+        command.action === 'conversation' ||
+        command.action === 'select-session'
+      )
+        setCreationSelection(child, undefined);
+      if (
+        !peer ||
+        !scopeId ||
+        !resourceScopeId ||
+        !editorMounted ||
+        recovering ||
+        detached ||
+        navigating ||
+        navigationClosed ||
+        remoteRevoked ||
+        switching
+      )
+        return false;
+      const creationSelectionToken =
+        command.action === 'new-session'
+          ? (readCreationSelection(child) ?? crypto.randomUUID())
+          : undefined;
+      if (
+        creationSelectionToken &&
+        !setCreationSelection(child, creationSelectionToken)
+      )
+        return false;
+      sendPageMessage(peer, {
+        type: pageWorkbenchCommand,
+        scopeId,
+        resourceScopeId,
+        ...command,
+        ...(creationSelectionToken && { creationSelectionToken }),
+      });
+      return true;
+    }
+    function selectNativeThread(
+      selection: DEntrySelectionInput,
+      reopen: boolean,
+      parked = false,
+    ) {
+      if (!selection.threadId) return false;
+      const requestId = crypto.randomUUID();
+      if (
+        !postWorkbenchCommand({
+          action: 'select-session',
+          threadId: selection.threadId,
+          requestId,
+        })
+      )
+        return false;
+      nativeSelection = { requestId, selection, reopen, parked };
+      return true;
+    }
     function requestNavigation(
       selection: DEntrySelectionInput,
       reopen: boolean,
@@ -1547,41 +1742,39 @@ function EmployeeNativePane({
         nextQuery.current = params.toString();
         return;
       }
-      if (outerSidebar && preferNative) {
+      if (selection.threadId && owner?.wasThreadArchived(selection.threadId)) {
+        owner.navigate(selection, reopen, false);
+        return;
+      }
+      if (
+        outerSidebar &&
+        preferNative &&
+        owner?.visible() &&
+        selection.workspaceId === selectedEmployee?.workspaceId &&
+        selection.employeeInstanceId === selectedEmployee.employeeInstanceId
+      ) {
         const target = selection.threadId;
-        if (switching && target) {
+        if (switching) {
           queuedRowSelection = { selection, reopen };
           switching.restored = false;
           return;
         }
-        const peer = frame.current?.contentWindow;
-        if (
-          peer &&
-          scopeId &&
-          resourceScopeId &&
-          editorMounted &&
-          !navigating &&
-          !activeArchive &&
-          target &&
-          nativeRegisteredThreads.has(target)
-        ) {
-          const requestId = crypto.randomUUID();
-          nativeSelection = { requestId, selection, reopen };
-          sendPageMessage(peer, {
-            type: pageWorkbenchCommand,
-            scopeId,
-            resourceScopeId,
-            action: 'select-session',
-            threadId: target,
-            requestId,
-          });
-          return;
+        if (!activeArchive) {
+          if (
+            !target &&
+            !reopen &&
+            owner.interactive() &&
+            postWorkbenchCommand({ action: 'new-session' })
+          )
+            return;
+          if (
+            target &&
+            nativeRegisteredThreads.has(target) &&
+            selectNativeThread(selection, reopen)
+          )
+            return;
         }
         nativeSelection = undefined;
-      }
-      if (selection.threadId && owner?.wasThreadArchived(selection.threadId)) {
-        owner.navigate(selection, reopen, false);
-        return;
       }
       if (
         !pendingNavigation &&
@@ -1593,7 +1786,9 @@ function EmployeeNativePane({
         return;
       if (activeArchive) {
         activeArchive.navigation = { selection, reopen };
-      } else if (!beginLiveSwitch(selection)) navigate(selection, reopen);
+      } else if (!beginLiveSwitch(selection)) {
+        navigate(selection, reopen);
+      }
     }
     window.addEventListener('message', receive);
     const leaving = () => {
@@ -2204,27 +2399,28 @@ function EmployeeNativePane({
     const unregister = owner?.register({
       element: () => frame.current,
       command(command) {
-        const peer = frame.current?.contentWindow;
+        if (command.action === 'cancel-creation-selection') {
+          queuedCreation = undefined;
+          queuedRowSelection = undefined;
+          return postWorkbenchCommand(command);
+        }
         if (
-          !peer ||
-          !scopeId ||
-          !resourceScopeId ||
-          !editorMounted ||
-          detached ||
-          navigating ||
-          navigationClosed ||
-          remoteRevoked ||
-          switching ||
-          (command.action !== 'appearance' && !owner.interactive())
-        )
-          return false;
-        sendPageMessage(peer, {
-          type: pageWorkbenchCommand,
-          scopeId,
-          resourceScopeId,
-          ...command,
-        });
-        return true;
+          command.action === 'new-session' &&
+          command.requestId &&
+          switching &&
+          !activeArchive
+        ) {
+          queuedCreation = command.requestId;
+          return true;
+        }
+        return (
+          (command.action === 'appearance' ||
+            (command.action === 'new-session' &&
+              !!command.requestId &&
+              !activeArchive) ||
+            owner.interactive()) &&
+          postWorkbenchCommand(command)
+        );
       },
       archive: (id, stop) =>
         archiveForOuter?.(id, stop) ??
@@ -2244,6 +2440,7 @@ function EmployeeNativePane({
       },
       select: (selection, reopen) =>
         requestNavigation(selection, reopen, outerSidebar),
+      selectRetained,
       restore,
       async retire() {
         navigating = true;
@@ -2403,6 +2600,15 @@ export function EntryStatus({
   retry(): void;
 }) {
   const surface = useRef<HTMLDivElement>(null);
+  const resumeButton = useRef<HTMLButtonElement>(null);
+  function holdInlineFocus(button: HTMLButtonElement) {
+    const node = surface.current;
+    if (
+      node?.closest('[role="region"][data-employee-transition]') &&
+      button === node.ownerDocument.activeElement
+    )
+      node.focus({ preventScroll: true });
+  }
   useLayoutEffect(() => {
     const node = surface.current;
     const dialog = node
@@ -2410,7 +2616,14 @@ export function EntryStatus({
       ?.closest<HTMLElement>('[role="dialog"]');
     if (node && dialog && !dialog.contains(node.ownerDocument.activeElement))
       dialog.focus({ preventScroll: true });
-  }, [status]);
+    if (
+      node &&
+      status === 'cancelled' &&
+      settled &&
+      node.ownerDocument.activeElement === node
+    )
+      resumeButton.current?.focus({ preventScroll: true });
+  }, [status, settled]);
   const [title, description] = messages[status];
   const starting = [
     'warming',
@@ -2436,7 +2649,7 @@ export function EntryStatus({
       'unknown',
     ].includes(status);
   return (
-    <div className={styles.status} ref={surface}>
+    <div className={styles.status} ref={surface} tabIndex={-1}>
       <section>
         <div role={attention ? 'alert' : 'status'} aria-atomic="true">
           {starting && <StateDot state="ongoing" size={28} />}
@@ -2452,16 +2665,27 @@ export function EntryStatus({
           )}
         </div>
         {starting && stop && (
-          <Button variant="outline" className={styles.action} onClick={stop}>
+          <Button
+            variant="outline"
+            className={styles.action}
+            onClick={(event) => {
+              holdInlineFocus(event.currentTarget);
+              stop();
+            }}
+          >
             取消等待
           </Button>
         )}
         {resumable && (
           <Button
             variant="primary"
+            ref={resumeButton}
             className={styles.action}
             disabled={!settled}
-            onClick={retry}
+            onClick={(event) => {
+              holdInlineFocus(event.currentTarget);
+              retry();
+            }}
           >
             {status === 'restart-confirmation'
               ? '打开员工'

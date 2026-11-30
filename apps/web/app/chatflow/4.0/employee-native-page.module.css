@@ -90,6 +90,17 @@
   height: 100%;
 }
 
+.paneTransition .status {
+  box-sizing: border-box;
+  min-height: 100%;
+}
+
+.paneTransition {
+  position: absolute;
+  inset: 0;
+  overflow: auto;
+}
+
 .foregroundFrame,
 .backgroundFrame {
   position: absolute;
@@ -99,6 +110,12 @@
 .backgroundFrame {
   visibility: hidden;
   pointer-events: none;
+}
+
+/* Do not inherit the document's classic scrollbar gutter during entry. */
+:global(html):has(.transition) {
+  overflow-y: hidden;
+  scrollbar-gutter: auto;
 }
 
 /* The pending surface owns the viewport. The kept frames retain their geometry

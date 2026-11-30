@@ -55,7 +55,7 @@ it('fences the old plugin scope at thread switch prepare, before the native hand
         bindingRef: 'binding',
         graphRev: 'revision',
       },
-      ownerDocument: {
+      ownerDocument: Object.assign(new EventTarget(), {
         getElementById: () => ({
           textContent: JSON.stringify({
             version: 1,
@@ -77,7 +77,7 @@ it('fences the old plugin scope at thread switch prepare, before the native hand
             injections: [{ kind: 'global', name: '__DSH_BOOT__', value: {} }],
           }),
         }),
-      },
+      }),
     } as unknown as HTMLElement,
     vi.fn(),
     vi.fn(),
