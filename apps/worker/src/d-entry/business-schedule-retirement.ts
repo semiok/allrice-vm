@@ -1,8 +1,9 @@
-import type { Context } from '@deepseek-ai/cordis';
-import { ScheduleId } from '@deepseek-ai/dsh-schedule';
-import { SessionId } from '@deepseek-ai/dsh-session/types';
 import type { PersonVmBinding } from '@allrice/person-vm';
-import { withDEntryScheduleRetirement } from '@allrice/database';
+import {
+  subscribeDEntryEmployeeArchive,
+  withDEntryScheduleRetirement,
+} from '@allrice/database';
+import type { NativeWebOwner } from '../native-web/owner.js';
 
 type ScheduleAddress = Readonly<{ id: string; sessionId: string }>;
 type NativeScheduleRetirement = Readonly<{
@@ -11,22 +12,29 @@ type NativeScheduleRetirement = Readonly<{
 }>;
 
 export function createNativeScheduleRetirement(
-  ctx: Pick<Context, 'schedule'>,
+  owner: Pick<NativeWebOwner, 'readScheduleCatalog' | 'runSchedule'>,
+  assertHostCurrent: (signal: AbortSignal) => Promise<void>,
 ): NativeScheduleRetirement {
   return {
     async active(signal) {
-      signal.throwIfAborted();
-      const catalog = await ctx.schedule.catalog();
-      signal.throwIfAborted();
+      const catalog = await owner.readScheduleCatalog(
+        assertHostCurrent,
+        signal,
+      );
       return catalog
         .filter((entry) => entry.status === 'active')
         .map(({ id, sessionId }) => ({ id, sessionId }));
     },
-    async delete({ id, sessionId }, signal) {
-      await ctx.schedule.delete(
-        { id: ScheduleId(id), sessionId: SessionId(sessionId) },
+    async delete(address, signal) {
+      const result = await owner.runSchedule(
+        'schedule/delete',
+        {
+          request: address,
+        },
+        assertHostCurrent,
         signal,
       );
+      if (!result.ok) throw Error('D_ENTRY_SCHEDULE_RETIREMENT_UNCONFIRMED');
     },
   };
 }
@@ -93,4 +101,72 @@ export function createDEntryBusinessScheduleRetirement(input: {
     }
     return results;
   };
+}
+
+/** Account Host installation for A8. Subscribe before the initial scan so an
+ * archive or withdrawal racing adoption schedules a second pass. The shared
+ * notification owner reconnects and reconciles missed commits. */
+export async function installDEntryBusinessScheduleRetirement(input: {
+  host: PersonVmBinding;
+  owner: Pick<NativeWebOwner, 'readScheduleCatalog' | 'runSchedule'>;
+  lifetime: AbortSignal;
+  assertHostCurrent(signal: AbortSignal): Promise<void>;
+  reportFailure(error: unknown): void;
+}) {
+  const stopped = new AbortController();
+  const signal = AbortSignal.any([stopped.signal, input.lifetime]);
+  const sweep = createDEntryBusinessScheduleRetirement({
+    host: input.host,
+    native: createNativeScheduleRetirement(
+      input.owner,
+      input.assertHostCurrent,
+    ),
+    assertHostCurrent: input.assertHostCurrent,
+  });
+  let dirty = false;
+  let running: Promise<void> | undefined;
+  function refresh() {
+    signal.throwIfAborted();
+    dirty = true;
+    return (running ??= Promise.resolve().then(async () => {
+      try {
+        while (dirty && !signal.aborted) {
+          dirty = false;
+          await sweep(signal);
+        }
+      } finally {
+        running = undefined;
+      }
+    }));
+  }
+  async function notify() {
+    if (signal.aborted) return;
+    try {
+      await refresh();
+    } catch (error) {
+      if (!signal.aborted) input.reportFailure(error);
+      throw error;
+    }
+  }
+  const unsubscribe = await subscribeDEntryEmployeeArchive(
+    input.host,
+    async (employeeId) => {
+      // Ordinary instance notifications already reach the roster callback.
+      if (employeeId === null) await notify();
+    },
+    signal,
+    notify,
+  );
+  async function close() {
+    stopped.abort();
+    await unsubscribe();
+    await running?.catch(() => undefined);
+  }
+  try {
+    await refresh();
+    return close;
+  } catch (error) {
+    await close();
+    throw error;
+  }
 }

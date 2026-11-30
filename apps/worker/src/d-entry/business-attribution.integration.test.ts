@@ -64,9 +64,7 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
       instanceId: randomUUID(),
       leaseEpoch: 1,
     };
-    await db`insert into person_virtual_machines
-      (person_id,vm_id,organization_id,phase,disk_tier,native_created,instance_id,lease_epoch,egress_receipt)
-      values (${host.personId},${host.vmId},${host.organizationId},'running','warm',true,${host.instanceId},1,'{}')`;
+
     const sessions = new Map<
       string,
       Awaited<ReturnType<DEntryEmployeeSessionNativePort['inspect']>>
@@ -121,13 +119,23 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
         cwd: '/work/employees/' + employee.id,
       };
       paths.set(target.nativeWorkspaceId, target.cwd);
-      const address = await authority.open(context!, host, target, signal);
       const [assignment] = await db<{ employee_id: string }[]>`
         select employee_id from allrice_employee_assignments where id=${employee.assignmentId}`;
-      return { employee, employeeId: assignment!.employee_id, address, target };
+      return { employee, employeeId: assignment!.employee_id, target };
     }
-    const a = await create('employee A');
-    const b = await create('employee B');
+    const first = await create('employee A');
+    const second = await create('employee B');
+    await db`insert into person_virtual_machines
+      (person_id,vm_id,organization_id,phase,disk_tier,native_created,instance_id,lease_epoch,egress_receipt)
+      values (${host.personId},${host.vmId},${host.organizationId},'running','warm',true,${host.instanceId},1,'{}')`;
+    const a = {
+      ...first,
+      address: await authority.open(context, host, first.target, signal),
+    };
+    const b = {
+      ...second,
+      address: await authority.open(context, host, second.target, signal),
+    };
     const adopted = new WeakMap<DEntryBusinessSource, string>();
     function requests(currentHost: typeof host) {
       return createProductionDEntryBusiness({
@@ -376,10 +384,10 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
     },
   );
 
-  it(
-    'refuses new work after effective withdrawal and retires exact native tasks with readback',
+  it.each(['withdraw', 'archive', 'purge'] as const)(
+    'refuses new work and retires exact native tasks with readback after %s',
     { timeout: 30_000 },
-    async () => {
+    async (transition) => {
       const f = await setup();
       const reqA = f.request(f.a.address);
       const reqB = f.request(f.b.address);
@@ -405,7 +413,12 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
       });
       await sweep(signal);
       expect(remove).not.toHaveBeenCalled();
-      await f.db`update allrice_employee_assignments set active=false where id=${f.a.employee.assignmentId}`;
+      if (transition === 'withdraw')
+        await f.db`update allrice_employee_assignments set active=false where id=${f.a.employee.assignmentId}`;
+      if (transition === 'archive')
+        await f.db`update allrice_employee_instances set archived_at=now() where id=${f.a.employee.id}`;
+      if (transition === 'purge')
+        await f.db`delete from allrice_chat_sessions where id=${f.a.address.threadId}`;
       await expect(f.business.memoryIndex(reqA, signal)).rejects.toThrow();
       const blockedCall = f.call(f.a);
       await expect(f.issue(reqA, blockedCall)).rejects.toThrow();

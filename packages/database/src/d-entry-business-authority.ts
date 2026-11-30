@@ -345,7 +345,7 @@ export async function readDEntryBusinessDelivery(
     origin: { session },
   } = scope;
   await assertWorkbenchSession(tx, principal, session.threadId, false, false);
-  return readArtifact(tx, principal, session.threadId, versionId);
+  return readArtifact(tx, principal, session.threadId, versionId, true);
 }
 
 /** A missing address is not a retirement grant. Tombstones only come from a

@@ -555,7 +555,13 @@ export function createProductionNativeModelExecution(
       >;
       const toolRequests = new WeakMap<
         PromptOwner,
-        Map<string, EvidenceReceipt & { memoryExecutionRef?: string }>
+        Map<
+          string,
+          EvidenceReceipt & {
+            memoryExecutionRef?: string;
+            business?: NativeModelBusinessAdmission;
+          }
+        >
       >();
       const memory = host.nativeMemory;
       function matchesMemoryTools(
@@ -701,6 +707,7 @@ export function createProductionNativeModelExecution(
               !matchNativeToolObservation(receipt.request, fact)
             )
               return null;
+            await receipt.business?.assertCurrent(active);
             const { occurrence, kind, digest } = fact.human;
             await prompt.assertObserved(active);
             active.throwIfAborted();
@@ -2383,6 +2390,7 @@ export function createProductionNativeModelExecution(
                             .get(author)
                             ?.set(evidence.request.nativeAttemptId, {
                               ...evidence,
+                              business: entry.business,
                             });
                         }
                         return input.issueCall(
