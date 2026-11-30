@@ -12,6 +12,7 @@ import {
   GET,
   POST,
 } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/workspace/route';
+import { GET as workspaceContext } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/workspace/context/route';
 import { GET as events } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/workspace/events/route';
 import { POST as upload } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/workspace/files/route';
 
@@ -21,9 +22,10 @@ const ports = vi.hoisted(() => ({
   liveAccess: vi.fn(),
   list: vi.fn(),
   read: vi.fn(),
+  listBrands: vi.fn<typeof Database.listBrandContentBrands>(),
   command: vi.fn(),
   upload: vi.fn<typeof Database.uploadWorkbenchFile>(),
-  qualifyUpload: vi.fn(),
+  qualify: vi.fn(),
   observe: vi.fn<typeof Database.watchDEntryNativeAuthority>(),
 }));
 vi.mock('@allrice/database', async (original) => ({
@@ -32,9 +34,10 @@ vi.mock('@allrice/database', async (original) => ({
   requireDEntryNativeIdentity: ports.liveAccess,
   listEmployeeInstanceModules: ports.list,
   readBrandMedia: ports.read,
+  listBrandContentBrands: ports.listBrands,
   commandBrandMediaUser: ports.command,
   uploadWorkbenchFile: ports.upload,
-  requireDEntryBrandMediaUploadAccess: ports.qualifyUpload,
+  requireDEntryBrandMediaAccess: ports.qualify,
   watchDEntryNativeAuthority: ports.observe,
 }));
 vi.mock('../identity/session', () => ({ getRequestContext: ports.context }));
@@ -189,6 +192,55 @@ it('rejects browser authority fields and generation before calling the PG port',
   expect(ports.command).not.toHaveBeenCalled();
 });
 
+it('projects only scoped PG brand names and the supported publication platforms', async () => {
+  const id = randomUUID();
+  const transaction = {} as Parameters<
+    typeof Database.requireDEntryBrandMediaAccess
+  >[2];
+  ports.listBrands.mockImplementation(async (_context, _scope, options) => {
+    await options?.beforeCommit?.(transaction);
+    return {
+      brands: [
+        {
+          id,
+          name: '当前员工的品牌',
+          revision: 1,
+          contextRevisionId: randomUUID(),
+          createdAt: '2026-11-01T00:00:00.000Z',
+          updatedAt: '2026-11-01T00:00:00.000Z',
+        },
+      ],
+      truncated: false,
+    };
+  });
+  const selected = request('/context');
+  const response = await workspaceContext(selected, route);
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual({
+    brands: [{ id, name: '当前员工的品牌' }],
+    truncated: false,
+    publicationPlatforms: ['wechat', 'xiaohongshu'],
+  });
+  expect(ports.listBrands).toHaveBeenCalledWith(
+    context,
+    target,
+    expect.objectContaining({ beforeCommit: expect.any(Function) }),
+  );
+  expect(ports.qualify).toHaveBeenCalledWith(
+    context,
+    { identity, bindingRevision, signal: selected.signal },
+    transaction,
+    'read',
+  );
+
+  ports.qualify.mockRejectedValueOnce(
+    new EmployeeModuleError('module_unavailable'),
+  );
+  const revoked = await workspaceContext(request('/context'), route);
+  expect(revoked.status).toBe(403);
+  expect(await revoked.json()).not.toHaveProperty('brands');
+});
+
 it('qualifies upload reservation and finalization and rejects a lost binding', async () => {
   const uploadBody = {
     requestId: randomUUID(),
@@ -203,10 +255,10 @@ it('qualifies upload reservation and finalization and rejects a lost binding', a
         workspaceId: selection.workspaceId,
       });
       const transaction = {} as Parameters<
-        typeof Database.requireDEntryBrandMediaUploadAccess
+        typeof Database.requireDEntryBrandMediaAccess
       >[2];
       await qualification!.current(transaction);
-      ports.qualifyUpload.mockRejectedValueOnce(
+      ports.qualify.mockRejectedValueOnce(
         new EmployeeModuleError('module_unavailable'),
       );
       await qualification!.current(transaction);
@@ -214,7 +266,7 @@ it('qualifies upload reservation and finalization and rejects a lost binding', a
     },
   );
   expect((await upload(request('/files', uploadBody), route)).status).toBe(403);
-  expect(ports.qualifyUpload).toHaveBeenCalledTimes(2);
+  expect(ports.qualify).toHaveBeenCalledTimes(2);
 });
 
 it('closes the ready stream and its observer when the binding is revoked', async () => {

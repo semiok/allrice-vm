@@ -136,11 +136,13 @@ async function holdDEntryBrandMediaThread(
   access.signal.throwIfAborted();
 }
 
-/** Workbench storage calls this in both its reservation and ready finalizer. */
-export async function requireDEntryBrandMediaUploadAccess(
+/** Used by other business readers and writers to hold the plugin grant in
+ * their transaction. Uploads qualify both reservation and finalization. */
+export async function requireDEntryBrandMediaAccess(
   context: RequestContext,
   access: DEntryBrandMediaAccess,
   tx: Tx,
+  mode: 'read' | 'write',
 ) {
   const scope = await requireBrandContentScope(
     tx,
@@ -149,7 +151,7 @@ export async function requireDEntryBrandMediaUploadAccess(
       workspaceId: access.identity.workspaceId,
       instanceId: access.identity.employeeInstanceId,
     },
-    true,
+    mode === 'write',
   );
   await holdDEntryBrandMediaThread(tx, context, scope, access);
   await requireEmployeeModuleBinding(

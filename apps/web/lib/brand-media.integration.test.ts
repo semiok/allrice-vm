@@ -43,6 +43,7 @@ import * as buildIdentity from '../../../packages/database/src/service-build-ide
 import { readApplicationBuiltinModules } from '../../../packages/database/src/builtin-modules.ts';
 import { requireDEntryNativeIdentity } from '../../../packages/database/src/d-entry.ts';
 import { closeDEntryAuthorityFeeds } from '../../../packages/database/src/d-entry-authority.ts';
+import { mutateBrandContent } from '../../../packages/database/src/brand-content/service.ts';
 import { readDEntryReleasePolicy } from '../../../packages/database/src/d-entry-release-policy.ts';
 import {
   createStorageMetadata,
@@ -120,7 +121,9 @@ import * as imageDownloadHttp from '../app/api/v1/workbench/files/[id]/download/
 import * as catalog from '../app/api/v1/employee-instances/[id]/modules/route';
 import * as business from '../app/api/v1/employee-instances/[id]/brand-media/route';
 import * as nativeBusiness from '../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/workspace/route';
+import * as nativeContext from '../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/workspace/context/route';
 import * as nativeEvents from '../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/workspace/events/route';
+import * as nativeUpload from '../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/workspace/files/route';
 import * as sessionListHttp from '../app/api/v1/sessions/route';
 
 const jpeg =
@@ -521,6 +524,19 @@ suite(
       const a = await actor();
       const { binding } = await install(a);
       const article = await draft(a);
+      const brand = await mutateBrandContent(a.context, {
+        ...a.scope,
+        operation: 'context.save',
+        requestId: randomUUID(),
+        expectedRevision: 0,
+        name: '纸间小岛',
+        content: {
+          audience: '手账用户',
+          tone: '亲切',
+          requirements: '以实际商品为准',
+          facts: [{ id: 'source', text: '用户已确认品牌名称' }],
+        },
+      });
       const policy = {
         revision: randomUUID(),
         defaultGeneration: '3.x',
@@ -568,10 +584,52 @@ suite(
           },
         );
       }
+      const workspace = await nativeContext.GET(
+        nativeRequest('/context'),
+        route,
+      );
+      expect(workspace.status).toBe(200);
+      expect(await workspace.json()).toEqual({
+        brands: [{ id: brand.result.brandId, name: '纸间小岛' }],
+        publicationPlatforms: ['wechat', 'xiaohongshu'],
+        truncated: false,
+      });
+      const bytes = Buffer.from('已确认的私有参考资料。', 'utf8');
+      const uploadInput = {
+        requestId: randomUUID(),
+        fileName: '品牌参考.txt',
+        mediaType: 'text/plain',
+        contentBase64: bytes.toString('base64'),
+      };
+      const upload = await nativeUpload.POST(
+        nativeRequest('/files', uploadInput),
+        route,
+      );
+      expect(upload.status).toBe(200);
+      const { objectId } = await upload.json();
+      const attachment = await nativeBusiness.POST(
+        nativeRequest('', {
+          operation: 'article.references',
+          articleId: article.id,
+          expectedRevision: article.revision,
+          requestId: randomUUID(),
+          references: [
+            {
+              origin: 'upload',
+              file: {
+                objectId,
+                checksum: `sha256:${createHash('sha256').update(bytes).digest('hex')}`,
+              },
+            },
+          ],
+        }),
+        route,
+      );
+      expect(attachment.status).toBe(200);
       const input = {
         operation: 'article.publication',
         articleId: article.id,
-        expectedRevision: article.revision,
+        expectedRevision: article.revision + 1,
         requestId: randomUUID(),
         change: { action: 'schedule', schedule },
       };
@@ -583,7 +641,7 @@ suite(
         result: {
           kind: 'article',
           article: {
-            revision: article.revision + 1,
+            revision: article.revision + 2,
             publication: { state: 'scheduled' },
           },
         },
@@ -617,7 +675,21 @@ suite(
           (await nativeEvents.GET(nativeRequest('/events'), route)).status,
         ).toBe(403);
         expect(
+          (await nativeContext.GET(nativeRequest('/context'), route)).status,
+        ).toBe(403);
+        expect(
           (await nativeBusiness.POST(nativeRequest('', input), route)).status,
+        ).toBe(403);
+        expect(
+          (
+            await nativeUpload.POST(
+              nativeRequest('/files', {
+                ...uploadInput,
+                requestId: randomUUID(),
+              }),
+              route,
+            )
+          ).status,
         ).toBe(403);
       } finally {
         stop.abort();

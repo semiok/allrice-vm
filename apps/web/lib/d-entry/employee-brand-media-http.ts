@@ -1,7 +1,9 @@
 import { z } from 'zod';
 import {
+  BrandMediaPublicationPlatformSchema,
   BrandMediaReadInputSchema,
   BrandMediaUserCommandSchema,
+  BrandMediaWorkspaceContextSchema,
   brandMediaRelease,
   sameDEntryIdentity,
   WorkbenchFileUploadSchema,
@@ -10,10 +12,11 @@ import {
   commandBrandMediaUser,
   DataAccessError,
   EmployeeModuleError,
+  listBrandContentBrands,
   listEmployeeInstanceModules,
   readBrandMedia,
   ReferenceLibraryError,
-  requireDEntryBrandMediaUploadAccess,
+  requireDEntryBrandMediaAccess,
   requireDEntryNativeIdentity,
   uploadWorkbenchFile,
   watchDEntryNativeAuthority,
@@ -137,6 +140,38 @@ export async function readEmployeeBrandMedia(
   }
 }
 
+export async function readEmployeeBrandMediaContext(
+  request: Request,
+  route: PanelRoute,
+) {
+  try {
+    const { target, current, assertBinding } = await brandMediaRequest(
+      request,
+      route,
+      false,
+    );
+    const { context, access } = await current();
+    const { brands, truncated } = await listBrandContentBrands(
+      context,
+      target,
+      {
+        beforeCommit: (tx) =>
+          requireDEntryBrandMediaAccess(context, access, tx, 'read'),
+      },
+    );
+    await current();
+    await assertBinding(request.signal);
+    const data = BrandMediaWorkspaceContextSchema.parse({
+      brands: brands.map(({ id, name }) => ({ id, name })),
+      truncated,
+      publicationPlatforms: BrandMediaPublicationPlatformSchema.options,
+    });
+    return Response.json(data, { headers: workbenchFileHeaders });
+  } catch (error) {
+    return errorResponse(error);
+  }
+}
+
 export async function commandEmployeeBrandMedia(
   request: Request,
   route: PanelRoute,
@@ -186,7 +221,7 @@ export async function uploadEmployeeBrandMediaFile(
         signal: request.signal,
         async current(tx) {
           if (tx) {
-            await requireDEntryBrandMediaUploadAccess(context, access, tx);
+            await requireDEntryBrandMediaAccess(context, access, tx, 'write');
           } else {
             await current();
             await assertBinding(request.signal);
