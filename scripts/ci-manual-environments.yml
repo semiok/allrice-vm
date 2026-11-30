@@ -118,6 +118,7 @@ files:
   db:
     - apps/worker/src/native-web/account-host-supervisor.integration.test.ts
     - apps/worker/src/native-web/employee-session-authority.integration.test.ts
+    - apps/worker/src/native-web/employee-task-queue.integration.test.ts
     - apps/worker/src/d-entry/entry-retirement.integration.test.ts
     - apps/worker/src/person-vm/scheduled-wake.integration.test.ts
     - apps/worker/src/person-vm/production-disk-preprovision.integration.test.ts

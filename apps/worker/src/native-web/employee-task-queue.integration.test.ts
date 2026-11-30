@@ -1,0 +1,893 @@
+import { randomUUID } from 'node:crypto';
+import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
+import {
+  authenticateSession,
+  createChatSession,
+  createDEntryAccountHostStore,
+  createDEntryTaskQueue,
+  createEmployeeInstance,
+  createSession,
+  DataAccessError,
+  dEntryReleasePolicyKey,
+  revokeSession,
+  type DEntryTaskClaim,
+  type DEntryTaskHostAuthority,
+  type DEntryTaskExecutionTransition,
+} from '@allrice/database';
+import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import * as database from '../../../../packages/database/src/core/client.ts';
+import { createRunAuthorityFixture } from '../../../../packages/database/src/run-authority.fixture.ts';
+import { createRuntimeFixtureDatabase } from '../../../../packages/database/src/runtime.fixture.ts';
+import { createEmployeeSessionAuthority } from './employee-session-authority.js';
+import {
+  createEmployeeTaskDispatcher,
+  type DEntryTaskNativeInbox,
+} from './employee-task-queue.js';
+
+const suite =
+  process.env.ALLRICE_RUN_DB_INTEGRATION === '1' ? describe : describe.skip;
+const signal = new AbortController().signal;
+
+function witness(task: DEntryTaskClaim) {
+  return {
+    executionId: task.id,
+    attemptId: task.attempt!.attemptId,
+    receiptId: randomUUID(),
+  };
+}
+
+function acceptance(task: DEntryTaskClaim) {
+  return {
+    ...witness(task),
+    kind: 'accepted' as const,
+    messageId: task.attempt!.attemptId,
+    cursor: 7,
+  };
+}
+
+suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
+  let isolated: Awaited<ReturnType<typeof createRuntimeFixtureDatabase>>;
+  const selections: { organizationId: string; personId: string }[] = [];
+
+  beforeAll(async () => {
+    vi.stubEnv('ALLRICE_DSH_NATIVE_ARTIFACT_ID', 'sha256:' + 'a'.repeat(64));
+    isolated = await createRuntimeFixtureDatabase({ ownSchemaOnly: true });
+    vi.spyOn(database, 'getDatabase').mockReturnValue(isolated.db);
+    await isolated.db`create table a4_test_execution_journal (
+      execution_id uuid not null, generation uuid not null, evidence jsonb not null
+    )`;
+  }, 120_000);
+
+  afterAll(async () => {
+    try {
+      await isolated?.close();
+    } finally {
+      vi.restoreAllMocks();
+      vi.unstubAllEnvs();
+    }
+  }, 30_000);
+
+  async function setup() {
+    const { db } = isolated;
+    const f = await createRunAuthorityFixture(db, { configure: false });
+    selections.push({ organizationId: f.org, personId: f.user });
+    await db`insert into allrice_settings(scope_type,key,value)
+      values ('system',${dEntryReleasePolicyKey},${db.json({
+        revision: randomUUID(),
+        defaultGeneration: '3.x',
+        selections,
+      })}) on conflict (scope_type,scope_id,key) do update set value=excluded.value`;
+    const login = await createSession(f.user);
+    const context = await authenticateSession(login.token, {
+      organizationId: f.org,
+      workspaceId: f.workspace,
+    });
+    if (!context) throw Error('fixture_login');
+    const initial = {
+      organizationId: f.org,
+      personId: f.user,
+      vmId: randomUUID(),
+      instanceId: randomUUID(),
+      leaseEpoch: 1,
+      generation: randomUUID(),
+    };
+    let host = initial;
+    const paths = new Map<string, string>();
+    const sessions = new Map<
+      string,
+      Awaited<ReturnType<DEntryEmployeeSessionNativePort['inspect']>>
+    >();
+    const sessionNative: DEntryEmployeeSessionNativePort = {
+      async ensurePreset() {},
+      async create({ workspaceId, agentPreset }) {
+        const id = randomUUID();
+        sessions.set(id, {
+          nativeSessionId: id,
+          parentNativeSessionId: null,
+          nativeWorkspaceId: workspaceId,
+          cwd: paths.get(workspaceId),
+          agentPreset,
+          liveAgentPreset: agentPreset,
+          started: false,
+          subagent: false,
+        });
+        return { sessionId: id, agentPreset };
+      },
+      async inspect(id) {
+        const found = sessions.get(id);
+        if (!found) throw Error('fixture_missing_native_session');
+        return found;
+      },
+      async selectBlankPreset(id, agentPreset) {
+        const found = sessions.get(id)!;
+        sessions.set(id, {
+          ...found,
+          agentPreset,
+          liveAgentPreset: agentPreset,
+        });
+      },
+    };
+    const sessionAuthority = createEmployeeSessionAuthority(sessionNative);
+    async function makeEmployee(name: string) {
+      const employee = await createEmployeeInstance(context!, {
+        expectedOwnerId: f.user,
+        workspaceId: f.workspace,
+        requestId: randomUUID(),
+        profile: { name },
+      });
+      const workspace = randomUUID();
+      const cwd = '/work/employees/' + employee.id;
+      paths.set(workspace, cwd);
+      return async () => {
+        const thread = await createChatSession(
+          context!,
+          {
+            workspaceId: f.workspace,
+            employeeInstanceId: employee.id,
+            title: 'queue fixture',
+          },
+          { executionGeneration: '4.0' },
+        );
+        return sessionAuthority.open(
+          context!,
+          host,
+          {
+            vmId: host.vmId,
+            personId: host.personId,
+            organizationId: host.organizationId,
+            workspaceId: f.workspace,
+            employeeInstanceId: employee.id,
+            nativeWorkspaceId: workspace,
+            cwd,
+            threadId: thread.id,
+          },
+          signal,
+        );
+      };
+    }
+    const employeeA = await makeEmployee('Queue A');
+    const employeeB = await makeEmployee('Queue B');
+    await db`insert into person_virtual_machines
+      (person_id,vm_id,organization_id,phase,disk_tier,native_created,instance_id,lease_epoch,egress_receipt)
+      values (${host.personId},${host.vmId},${host.organizationId},'running','warm',true,${host.instanceId},1,'{}')`;
+    const a = await employeeA();
+    const b = await employeeB();
+    await db`insert into allrice_d_entry_account_hosts
+      (person_id,organization_id,vm_id,instance_id,lease_epoch,generation,phase,job_id,last_activity_at)
+      values (${host.personId},${host.organizationId},${host.vmId},${host.instanceId},${host.leaseEpoch},
+        ${host.generation},'running',${randomUUID()},clock_timestamp())`;
+    const hostStore = createDEntryAccountHostStore(db);
+    const journal =
+      vi.fn<(transition: DEntryTaskExecutionTransition) => void>();
+    const fence: DEntryTaskHostAuthority = {
+      withEvidenceWriter: hostStore.withEvidenceWriter,
+      withWriter(key, operation) {
+        return hostStore.withWriter(key, (writer) =>
+          operation({
+            ...writer,
+            async advance(transition) {
+              await writer.tx`insert into a4_test_execution_journal values (
+                ${transition.executionId},${key.generation},${writer.tx.json(transition)})`;
+              journal(transition);
+            },
+          }),
+        );
+      },
+    };
+    const queue = createDEntryTaskQueue(db, fence);
+    const send = vi.fn<DEntryTaskNativeInbox['send']>(async (task) =>
+      acceptance(task),
+    );
+    const observe = vi.fn<DEntryTaskNativeInbox['observe']>(async () => ({
+      kind: 'unknown',
+    }));
+    const resume = vi.fn<DEntryTaskNativeInbox['resume']>(async (task) =>
+      acceptance(task),
+    );
+    const scheduled = new Map<string, string>();
+    const worker = (lease = host, dispatch = sessionAuthority.dispatch) =>
+      createEmployeeTaskDispatcher({
+        host: lease,
+        lifetime: signal,
+        queue: createDEntryTaskQueue(db, fence),
+        sessionNative,
+        sessionAuthority: { dispatch },
+        nativeInbox: { send, observe, resume },
+        recoveryAuthority: {
+          async withCurrent(
+            _host,
+            binding,
+            task,
+            checkpoint,
+            active,
+            operation,
+          ) {
+            if (
+              binding.nativeSessionId !== task.nativeSessionId ||
+              checkpoint.source.receiptId === null
+            )
+              throw new DataAccessError('authorization_denied');
+            return operation(active);
+          },
+        },
+        scheduleAuthority: {
+          async withCurrent(_host, binding, occurrence, active, operation) {
+            if (scheduled.get(occurrence) !== binding.nativeSessionId)
+              throw new DataAccessError('authorization_denied');
+            return operation(active);
+          },
+        },
+      });
+    function prompt(
+      binding: DEntryEmployeeSessionBinding,
+      requestId = randomUUID(),
+      text = 'private prompt',
+    ) {
+      return queue.enqueuePrompt(
+        context!,
+        binding,
+        { requestId, input: { text } },
+        signal,
+      );
+    }
+    const submitScheduled = async (binding: DEntryEmployeeSessionBinding) => {
+      const occurrence = randomUUID();
+      scheduled.set(occurrence, binding.nativeSessionId);
+      const job = await queue.enqueueSchedule(
+        binding,
+        {
+          requestId: occurrence,
+          input: { text: 'scheduled prompt' },
+        },
+        async (_tx, current, requestId) => {
+          if (scheduled.get(requestId) !== current.nativeSessionId)
+            throw new DataAccessError('authorization_denied');
+        },
+        signal,
+      );
+      return { ...job, occurrence };
+    };
+    return {
+      queue,
+      fence,
+      journal,
+      sessionAuthority,
+      context,
+      initial,
+      login,
+      a,
+      b,
+      employeeA,
+      prompt,
+      submitScheduled,
+      send,
+      observe,
+      resume,
+      scheduled,
+      worker,
+      sessions,
+      async state(id: string) {
+        const [row] =
+          await db`select state from allrice_d_entry_task_queue where id=${id}`;
+        return row?.state;
+      },
+      async takeover(logicalOnly = false, replaceVm = false) {
+        host = {
+          ...host,
+          vmId: replaceVm ? randomUUID() : host.vmId,
+          ...(logicalOnly
+            ? {}
+            : { instanceId: randomUUID(), leaseEpoch: host.leaseEpoch + 1 }),
+          generation: randomUUID(),
+        };
+        await db.begin(async (tx) => {
+          if (!logicalOnly)
+            await tx`update person_virtual_machines set vm_id=${host.vmId},instance_id=${host.instanceId},lease_epoch=${host.leaseEpoch}
+              where person_id=${host.personId}`;
+          await tx`update allrice_d_entry_account_hosts set vm_id=${host.vmId},
+            instance_id=${host.instanceId},lease_epoch=${host.leaseEpoch},generation=${host.generation}
+            where person_id=${host.personId}`;
+        });
+        return host;
+      },
+    };
+  }
+
+  it('shares N across employees and schedules, admits the oldest eligible task and serializes a Session', async () => {
+    const f = await setup();
+    expect((await f.queue.read(f.context)).activeLimit).toBe(4);
+    expect(await f.queue.readHostActivity(f.initial)).toEqual({
+      queued: 0,
+      active: 0,
+      uncertain: 0,
+    });
+    await f.queue.configureAccount(f.initial.personId, 2);
+    const a1 = await f.prompt(f.a);
+    const a2 = await f.prompt(f.a);
+    const a3 = await f.employeeA();
+    const submissions = await Promise.all([
+      f.submitScheduled(f.b),
+      f.prompt(a3),
+    ]);
+    const worker = f.worker();
+    const dispatched = await Promise.all(
+      Array.from({ length: 8 }, () => worker.dispatchOne(signal)),
+    );
+    expect(dispatched.filter(Boolean)).toHaveLength(2);
+    const sent = f.send.mock.calls.map(([task]) => task);
+    expect(sent.map((task) => task.id)).toContain(a1.id);
+    expect(sent.map((task) => task.id)).not.toContain(a2.id);
+    expect(
+      submissions.some(({ id }) => sent.some((task) => task.id === id)),
+    ).toBe(true);
+    expect(await f.queue.readHostActivity(f.initial)).toEqual({
+      queued: 2,
+      active: 2,
+      uncertain: 0,
+    });
+
+    await f.queue.configureAccount(f.initial.personId, 1);
+    expect((await f.queue.read(f.context)).activeLimit).toBe(1);
+    const first = sent.find((task) => task.id === a1.id)!;
+    const other = sent.find((task) => task.id !== a1.id)!;
+    await expect(
+      worker.finish(first, {
+        ...witness(first),
+        kind: 'succeeded',
+        acceptance: acceptance(first),
+      }),
+    ).resolves.toBe(true);
+    await expect(worker.dispatchOne(signal)).resolves.toBe(false);
+    await expect(
+      worker.finish(other, {
+        ...witness(other),
+        kind: 'succeeded',
+        acceptance: acceptance(other),
+      }),
+    ).resolves.toBe(true);
+    await expect(worker.dispatchOne(signal)).resolves.toBe(true);
+    expect(f.send.mock.lastCall![0].id).toBe(a2.id);
+  }, 30_000);
+
+  it('returns excess unarmed reservations to the queue when the limit is lowered', async () => {
+    const f = await setup();
+    await f.queue.configureAccount(f.initial.personId, 2);
+    const first = await f.prompt(f.a);
+    const second = await f.prompt(f.b);
+    const firstTicket = await f.queue.reserve(f.initial);
+    const secondTicket = await f.queue.reserve(f.initial);
+    expect(firstTicket?.id).toBe(first.id);
+    expect(secondTicket?.id).toBe(second.id);
+    await f.queue.configureAccount(f.initial.personId, 1);
+    await expect(
+      f.queue.arm(f.initial, secondTicket!, 'dispatch'),
+    ).resolves.toBeNull();
+    expect(await f.state(second.id)).toBe('queued');
+    await expect(f.worker().dispatchOne(signal)).resolves.toBe(true);
+    await expect(f.worker().dispatchOne(signal)).resolves.toBe(false);
+    expect(f.send.mock.calls.map(([task]) => task.id)).toEqual([first.id]);
+  }, 30_000);
+
+  it('linearizes cancellation against a claim and projects neither input nor native identifiers', async () => {
+    const f = await setup();
+    const first = await f.prompt(f.a);
+    const view = await f.queue.read(f.context);
+    expect(view.tasks).toEqual([
+      expect.objectContaining({
+        id: first.id,
+        state: 'queued',
+        threadId: f.a.threadId,
+      }),
+    ]);
+    expect(JSON.stringify(view)).not.toContain('private prompt');
+    expect(JSON.stringify(view)).not.toContain(f.a.nativeSessionId);
+    expect(
+      await f.queue.read(f.context, undefined, f.b.threadId),
+    ).toMatchObject({ tasks: [] });
+
+    const [cancel, reserved] = await Promise.all([
+      f.queue.cancel(f.context, first.id),
+      f.queue.reserve(f.initial),
+    ]);
+    if (cancel === 'cancelled') {
+      expect(reserved).toBeNull();
+      expect(await f.queue.cancel(f.context, first.id)).toBe('cancelled');
+    } else {
+      expect(reserved?.id).toBe(first.id);
+      expect(await f.queue.arm(f.initial, reserved!, 'dispatch')).toMatchObject(
+        { id: first.id },
+      );
+    }
+    const second = await f.prompt(f.b);
+    await expect(f.queue.cancel(f.context, second.id)).resolves.toBe(
+      'cancelled',
+    );
+    const reloaded = createDEntryTaskQueue(isolated.db, f.fence);
+    expect((await reloaded.reserve(f.initial))?.id).not.toBe(second.id);
+  }, 30_000);
+
+  it('scopes state and mutations to the current account and deduplicates exact submissions', async () => {
+    const a = await setup();
+    const b = await setup();
+    const request = randomUUID();
+    const original = await a.prompt(a.a, request);
+    expect(await a.prompt(a.a, request)).toEqual(original);
+    await expect(a.prompt(a.a, request, 'different')).rejects.toThrow(
+      'D_ENTRY_TASK_REQUEST_CONFLICT',
+    );
+    await expect(b.queue.cancel(b.context, original.id)).rejects.toThrow(
+      'not_found',
+    );
+    await expect(b.queue.read(b.context)).resolves.toMatchObject({ tasks: [] });
+    expect(() =>
+      b.queue.enqueuePrompt(
+        b.context,
+        a.a,
+        { requestId: request, input: {} },
+        signal,
+      ),
+    ).toThrow('authorization_denied');
+    const other = await b.prompt(b.a, request);
+    expect(other.id).not.toBe(original.id);
+    const positions = await isolated.db<{ position: string }[]>`select position
+      from allrice_d_entry_task_queue where id in ${isolated.db([other.id, original.id])}`;
+    expect(positions.map(({ position }) => position)).toEqual(['1', '1']);
+    await a.queue.configureAccount(a.initial.personId, 1);
+    await b.queue.configureAccount(b.initial.personId, 1);
+    const rows = await Promise.all([
+      a.queue.reserve(a.initial),
+      b.queue.reserve(b.initial),
+    ]);
+    expect(rows.map((row) => row?.id)).toEqual([original.id, other.id]);
+  }, 30_000);
+
+  it('requeues a fenced prior reservation without replaying an ambiguous inbox write', async () => {
+    const f = await setup();
+    await f.queue.configureAccount(f.initial.personId, 1);
+    const job = await f.prompt(f.a);
+    const old = await f.queue.reserve(f.initial);
+    const newHost = await f.takeover();
+    await expect(f.queue.arm(f.initial, old!, 'dispatch')).resolves.toBeNull();
+    const current = f.worker(newHost);
+    await expect(current.recoverOne(signal)).resolves.toBe(true);
+    expect(await f.state(job.id)).toBe('queued');
+    f.send.mockRejectedValueOnce(Error('lost inbox ACK'));
+    await expect(current.dispatchOne(signal)).rejects.toThrow('lost inbox ACK');
+    const dispatched = f.send.mock.lastCall![0];
+    expect(dispatched.id).toBe(job.id);
+    expect(await f.state(job.id)).toBe('uncertain');
+    await f.prompt(f.b);
+    await expect(current.dispatchOne(signal)).resolves.toBe(false);
+
+    const nextHost = await f.takeover(true);
+    expect(nextHost.leaseEpoch).toBe(newHost.leaseEpoch);
+    const next = f.worker(nextHost);
+    await expect(next.recoverOne(signal)).resolves.toBe(true);
+    await expect(next.dispatchOne(signal)).resolves.toBe(false);
+    await expect(
+      current.finish(dispatched, {
+        ...witness(dispatched),
+        kind: 'succeeded',
+        acceptance: acceptance(dispatched),
+      }),
+    ).resolves.toBe(false);
+    f.observe.mockImplementationOnce(async (task) => ({
+      ...witness(task),
+      kind: 'not-accepted',
+      retryable: true,
+    }));
+    await expect(next.recheckUncertain(job.id, signal)).resolves.toBe(true);
+    expect(await f.state(job.id)).toBe('queued');
+    // Simulate a later scheduler tick when both Session heads are already eligible.
+    await isolated.db`update allrice_d_entry_task_queue set eligible_at=clock_timestamp()
+      where id=${job.id}`;
+    const unrelated = await next.dispatchOne(signal);
+    expect(unrelated).toBe(true);
+    const sent = f.send.mock.lastCall![0];
+    expect(sent.id).not.toBe(job.id);
+    await next.finish(sent, {
+      ...witness(sent),
+      kind: 'succeeded',
+      acceptance: acceptance(sent),
+    });
+    await vi.waitFor(
+      async () => {
+        expect(await next.dispatchOne(signal)).toBe(true);
+      },
+      { timeout: 4000 },
+    );
+    expect(f.send.mock.lastCall![0].id).toBe(job.id);
+    expect(f.send.mock.lastCall![0].attempt?.attemptId).not.toBe(
+      dispatched.attempt?.attemptId,
+    );
+  }, 30_000);
+
+  it('fences submissions during physical idle-stop and reclaims an unarmed ticket in the same Host', async () => {
+    const f = await setup();
+    await f.queue.configureAccount(f.initial.personId, 1);
+    const job = await f.prompt(f.a);
+    const abandoned = await f.queue.reserve(f.initial);
+    expect(abandoned?.id).toBe(job.id);
+    const freezeOwner = randomUUID();
+    await isolated.db`update person_virtual_machines set lease_owner=${freezeOwner},
+      lease_expires_at=clock_timestamp()+interval '30 seconds' where person_id=${f.initial.personId}`;
+    expect(await f.queue.readHostActivity(f.initial, randomUUID())).toBeNull();
+    expect(await f.queue.readHostActivity(f.initial, freezeOwner)).toEqual({
+      queued: 0,
+      active: 1,
+      uncertain: 0,
+    });
+    await expect(f.prompt(f.b)).rejects.toThrow('D_ENTRY_TASK_VM_TRANSITION');
+    await isolated.db`update person_virtual_machines set lease_owner=null,lease_expires_at=null
+      where person_id=${f.initial.personId}`;
+    const reloaded = createDEntryTaskQueue(isolated.db, f.fence);
+    const reclaimed = await reloaded.reserve(f.initial);
+    expect(reclaimed?.id).toBe(job.id);
+    expect(reclaimed?.claimId).not.toBe(abandoned?.claimId);
+    expect(await f.queue.arm(f.initial, abandoned!, 'dispatch')).toBeNull();
+    await expect(f.worker().dispatchOne(signal)).resolves.toBe(true);
+    expect(f.send).toHaveBeenCalledTimes(1);
+  }, 30_000);
+
+  it('releases an unarmed old VM reservation after replacement without replaying it', async () => {
+    const f = await setup();
+    await f.queue.configureAccount(f.initial.personId, 1);
+    const old = await f.prompt(f.a);
+    const oldReservation = await f.queue.reserve(f.initial);
+    expect(oldReservation?.id).toBe(old.id);
+    const replacement = await f.takeover(false, true);
+    expect(replacement.vmId).not.toBe(f.initial.vmId);
+    const next = await f.prompt(await f.employeeA());
+    await expect(f.worker().dispatchOne(signal)).resolves.toBe(true);
+    expect(f.send.mock.calls.map(([task]) => task.id)).toEqual([next.id]);
+    expect(await f.state(old.id)).toBe('failed');
+    await expect(
+      f.queue.arm(f.initial, oldReservation!, 'dispatch'),
+    ).resolves.toBeNull();
+  }, 30_000);
+
+  it('commits the dispatch marker and execution fence together before original intake', async () => {
+    const f = await setup();
+    const queued = await f.prompt(f.a);
+    const worker = f.worker();
+    f.journal.mockImplementationOnce(() => {
+      throw Error('fixture_execution_fence');
+    });
+    await expect(worker.dispatchOne(signal)).rejects.toThrow(
+      'fixture_execution_fence',
+    );
+    expect(await f.state(queued.id)).toBe('reserved');
+    expect(f.send).not.toHaveBeenCalled();
+    const journal =
+      () => isolated.db`select evidence from a4_test_execution_journal
+      where execution_id=${queued.id} order by evidence->>'state'`;
+    expect(await journal()).toEqual([]);
+    expect(await worker.dispatchOne(signal)).toBe(true);
+    expect(await journal()).toEqual([
+      { evidence: expect.objectContaining({ state: 'dispatching' }) },
+      {
+        evidence: expect.objectContaining({
+          state: 'running',
+          attempt: expect.objectContaining({
+            cursor: 7,
+            messageId: expect.any(String),
+          }),
+        }),
+      },
+    ]);
+  }, 30_000);
+
+  it('retries an expired physical freeze that still holds the A1 fence without passing a later input in the same Session', async () => {
+    const f = await setup();
+    const first = await f.prompt(f.a);
+    const second = await f.prompt(f.a);
+    const other = await f.prompt(f.b);
+    const owner = randomUUID();
+    const withFrozenVm: typeof f.sessionAuthority.dispatch = async (
+      ...args
+    ) => {
+      await isolated.db`update person_virtual_machines set lease_owner=${owner},
+        lease_expires_at=clock_timestamp()-interval '1 second' where person_id=${f.initial.personId}`;
+      return f.sessionAuthority.dispatch(...args);
+    };
+    await expect(
+      f.worker(f.initial, withFrozenVm).dispatchOne(signal),
+    ).rejects.toThrow('authorization_denied');
+    expect(await f.state(first.id)).toBe('dispatching');
+    expect(f.send).not.toHaveBeenCalled();
+    await isolated.db`update person_virtual_machines set lease_owner=null,lease_expires_at=null
+      where person_id=${f.initial.personId}`;
+    const worker = f.worker();
+    expect(await worker.dispatchOne(signal)).toBe(true);
+    expect(await f.state(first.id)).toBe('queued');
+    expect(f.observe).not.toHaveBeenCalled();
+    expect(f.send).not.toHaveBeenCalled();
+    expect(await worker.dispatchOne(signal)).toBe(true);
+    expect(f.send.mock.lastCall?.[0].id).toBe(other.id);
+    expect(await f.state(second.id)).toBe('queued');
+  }, 30_000);
+
+  it('rejects no-intake evidence from a superseded Host even before the next Host adopts the task', async () => {
+    const f = await setup();
+    await f.queue.configureAccount(f.initial.personId, 1);
+    const original = await f.prompt(f.a);
+    const ticket = await f.queue.reserve(f.initial);
+    const armed = await f.queue.arm(f.initial, ticket!, 'dispatch');
+    if (!armed) throw Error('fixture_arm');
+    const next = await f.takeover(true);
+    expect(next.leaseEpoch).toBe(f.initial.leaseEpoch);
+    await expect(
+      f.queue.noteNoAcceptance(f.initial, armed, {
+        retryable: true,
+        receiptId: null,
+      }),
+    ).resolves.toBe(false);
+    const worker = f.worker(next);
+    expect(await worker.recoverOne(signal)).toBe(true);
+    expect(f.observe).toHaveBeenCalledOnce();
+    expect(await f.state(original.id)).toBe('uncertain');
+    await f.prompt(f.b);
+    expect(await worker.dispatchOne(signal)).toBe(false);
+    expect(f.send).not.toHaveBeenCalled();
+  }, 30_000);
+
+  it('recovers a joined lost ACK in the same generation and settles a late matching native terminal', async () => {
+    const f = await setup();
+    await f.queue.configureAccount(f.initial.personId, 1);
+    const job = await f.prompt(f.a);
+    const ticket = await f.queue.reserve(f.initial);
+    const armed = await f.queue.arm(f.initial, ticket!, 'dispatch');
+    if (!armed) throw Error('fixture_arm');
+    const worker = f.worker();
+    expect(await worker.recheckUncertain(job.id, signal)).toBe(false);
+    const accepted = await f.send(armed, signal);
+    f.observe.mockResolvedValueOnce(accepted);
+    const reloaded = createDEntryTaskQueue(isolated.db, f.fence);
+    const [recovered] = await reloaded.readActiveAttempts(f.initial);
+    expect(recovered).toEqual(armed);
+    expect(await worker.recheckJoinedAttempt(recovered!, signal)).toBe(true);
+    expect(await f.state(job.id)).toBe('running');
+    const [running] = await reloaded.readActiveAttempts(f.initial);
+    expect(await worker.recheckJoinedAttempt(running!, signal)).toBe(true);
+    expect(await f.state(job.id)).toBe('uncertain');
+    expect(
+      await worker.finish(armed, {
+        ...witness(armed),
+        kind: 'succeeded',
+        acceptance: acceptance(armed),
+      }),
+    ).toBe(true);
+    expect(await f.state(job.id)).toBe('succeeded');
+    expect(f.journal.mock.lastCall?.[0]).toMatchObject({
+      state: 'succeeded',
+      previousAttempt: { messageId: armed.attempt?.attemptId, cursor: 7 },
+    });
+    expect(f.send).toHaveBeenCalledTimes(1);
+  }, 30_000);
+
+  it('uses the durable checkpoint and keeps the slot if a resume was not accepted', async () => {
+    const f = await setup();
+    await f.queue.configureAccount(f.initial.personId, 1);
+    const job = await f.prompt(f.a);
+    f.send.mockRejectedValueOnce(Error('lost initial native ACK'));
+    await expect(f.worker().dispatchOne(signal)).rejects.toThrow(
+      'lost initial native ACK',
+    );
+    const original = f.send.mock.lastCall![0];
+    f.observe.mockImplementationOnce(async (task) => ({
+      ...witness(task),
+      kind: 'checkpoint',
+      checkpointId: 'native-checkpoint-1',
+      acceptance: { ...acceptance(task), attemptId: randomUUID() },
+    }));
+    f.resume.mockImplementationOnce(async (task) => ({
+      ...witness(task),
+      kind: 'not-accepted',
+      retryable: false,
+    }));
+    await revokeSession(f.login.token);
+    const host = await f.takeover(true);
+    const worker = f.worker(host);
+    await expect(worker.recoverOne(signal)).resolves.toBe(true);
+    expect(f.send).toHaveBeenCalledTimes(1);
+    const [resumed, checkpoint] = f.resume.mock.lastCall!;
+    expect(resumed.id).toBe(original.id);
+    expect(resumed.attempt?.attemptId).not.toBe(original.attempt?.attemptId);
+    expect(checkpoint).toBe('native-checkpoint-1');
+    const rejected = {
+      ...witness(resumed),
+      kind: 'not-accepted' as const,
+      retryable: true,
+    };
+    f.observe.mockResolvedValueOnce(rejected);
+    f.resume.mockImplementationOnce(async (task) => {
+      expect(task.checkpoint?.source.attemptId).toBe(
+        original.attempt?.attemptId,
+      );
+      throw Error('lost resume reply');
+    });
+    await expect(worker.recheckUncertain(job.id, signal)).rejects.toThrow(
+      'lost resume reply',
+    );
+    expect(
+      f.journal.mock.calls.some(
+        ([transition]) =>
+          transition.state === 'dispatching' &&
+          transition.notAcceptedReceiptId === rejected.receiptId &&
+          transition.previousAttempt?.attemptId === resumed.attempt?.attemptId,
+      ),
+    ).toBe(true);
+    expect(await f.state(job.id)).toBe('uncertain');
+    await f.submitScheduled(f.b);
+    expect(await worker.dispatchOne(signal)).toBe(false);
+
+    f.observe.mockImplementationOnce(async (task) => ({
+      ...witness(task),
+      kind: 'succeeded',
+      acceptance: acceptance(task),
+    }));
+    await expect(worker.recheckUncertain(job.id, signal)).resolves.toBe(true);
+    expect(await f.state(job.id)).toBe('succeeded');
+    expect(await worker.dispatchOne(signal)).toBe(true);
+  }, 30_000);
+
+  it('durably retains an immediate resume refusal and retries only its original checkpoint', async () => {
+    const f = await setup();
+    const job = await f.prompt(f.a);
+    await f.worker().dispatchOne(signal);
+    f.observe.mockImplementationOnce(async (task) => ({
+      ...witness(task),
+      kind: 'checkpoint',
+      checkpointId: 'immediate-refusal-checkpoint',
+      acceptance: acceptance(task),
+    }));
+    const refusal = randomUUID();
+    const freezeOwner = randomUUID();
+    f.resume.mockImplementationOnce(async (task) => {
+      await isolated.db`update person_virtual_machines set lease_owner=${freezeOwner},
+        lease_expires_at=clock_timestamp()+interval '30 seconds' where person_id=${f.initial.personId}`;
+      return {
+        ...witness(task),
+        kind: 'not-accepted',
+        retryable: true,
+        receiptId: refusal,
+      };
+    });
+    const current = await f.takeover(true);
+    const worker = f.worker(current);
+    expect(await worker.recoverOne(signal)).toBe(true);
+    expect(await f.state(job.id)).toBe('dispatching');
+    await isolated.db`update person_virtual_machines set lease_owner=null,lease_expires_at=null
+      where person_id=${f.initial.personId}`;
+    const interrupted = await f.queue.reconcileUncertain(current, job.id);
+    if (!interrupted?.checkpoint) throw Error('fixture_missing_checkpoint');
+    await isolated.db`update person_virtual_machines set lease_owner=${freezeOwner},
+      lease_expires_at=clock_timestamp()+interval '30 seconds' where person_id=${f.initial.personId}`;
+    await expect(
+      f.queue.arm(
+        current,
+        interrupted,
+        'resume',
+        interrupted.checkpoint,
+        refusal,
+      ),
+    ).resolves.toBeNull();
+    expect(await f.state(job.id)).toBe('recovering');
+    await isolated.db`update person_virtual_machines set lease_owner=null,lease_expires_at=null
+      where person_id=${f.initial.personId}`;
+    expect(await worker.recheckUncertain(job.id, signal)).toBe(true);
+    expect(
+      f.journal.mock.calls.some(
+        ([transition]) =>
+          transition.state === 'dispatching' &&
+          transition.notAcceptedReceiptId === refusal,
+      ),
+    ).toBe(true);
+    expect(await f.state(job.id)).toBe('running');
+    expect(f.observe).toHaveBeenCalledTimes(1);
+    expect(f.send).toHaveBeenCalledTimes(1);
+    expect(f.resume.mock.calls.map(([, checkpoint]) => checkpoint)).toEqual([
+      'immediate-refusal-checkpoint',
+      'immediate-refusal-checkpoint',
+    ]);
+  }, 30_000);
+
+  it('joins native intake across a cancel race, repairs a blank preset, and rejects revoked authority', async () => {
+    const f = await setup();
+    const scheduled = await f.submitScheduled(f.a);
+    const found = f.sessions.get(f.a.nativeSessionId)!;
+    f.sessions.set(f.a.nativeSessionId, {
+      ...found,
+      agentPreset: 'standard',
+      liveAgentPreset: 'standard',
+    });
+    let enter!: (task: DEntryTaskClaim) => void;
+    const entered = new Promise<DEntryTaskClaim>((resolve) => {
+      enter = resolve;
+    });
+    let release!: () => void;
+    const hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    f.send.mockImplementationOnce(async (task) => {
+      enter(task);
+      await hold;
+      return acceptance(task);
+    });
+    const worker = f.worker();
+    const dispatch = worker.dispatchOne(signal);
+    try {
+      const armed = await Promise.race([
+        entered,
+        dispatch.then(() => {
+          throw Error('missing dispatch');
+        }),
+      ]);
+      expect(armed.id).toBe(scheduled.id);
+      expect(await f.queue.cancel(f.context, scheduled.id)).toBe(
+        'already_started',
+      );
+      expect(f.sessions.get(f.a.nativeSessionId)?.agentPreset).toBe(
+        f.a.preset.agentPreset,
+      );
+      expect(() =>
+        worker.finish(armed, {
+          ...witness(armed),
+          attemptId: randomUUID(),
+          kind: 'succeeded',
+          acceptance: acceptance(armed),
+        }),
+      ).toThrow('D_ENTRY_TASK_RECEIPT_MISMATCH');
+      // Terminal notification can reach PostgreSQL before the submission ACK.
+      await expect(
+        worker.finish(armed, {
+          ...witness(armed),
+          kind: 'succeeded',
+          acceptance: acceptance(armed),
+        }),
+      ).resolves.toBe(true);
+    } finally {
+      release();
+      await dispatch;
+    }
+    expect(await f.state(scheduled.id)).toBe('succeeded');
+
+    const revokedSchedule = await f.submitScheduled(f.b);
+    f.scheduled.delete(revokedSchedule.occurrence);
+    await expect(worker.dispatchOne(signal)).rejects.toThrow(
+      'authorization_denied',
+    );
+    expect(await f.state(revokedSchedule.id)).toBe('failed');
+    const revokedHuman = await f.prompt(f.a);
+    await revokeSession(f.login.token);
+    await expect(worker.dispatchOne(signal)).rejects.toThrow(
+      'authorization_denied',
+    );
+    await expect(f.queue.read(f.context)).rejects.toThrow(
+      'authorization_denied',
+    );
+    expect(await f.state(revokedHuman.id)).toBe('failed');
+    expect(f.send).toHaveBeenCalledTimes(1);
+  }, 30_000);
+});
