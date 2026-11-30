@@ -915,6 +915,16 @@ suite('A8 managed account transport with genuine rc.2', () => {
           });
         }
         const { threadId, employeeInstanceId } = directory.roots[0]!;
+        const queued = {
+          id: randomUUID(),
+          workspaceId,
+          employeeInstanceId: directory.roots[1]!.employeeInstanceId,
+          threadId: directory.roots[1]!.threadId,
+          source: 'prompt',
+          state: 'queued',
+          enqueuedAt: '2026-11-30T06:00:00Z',
+        };
+        let cancelled = false;
         const stamp = 'a'.repeat(64);
         const state = {
           loginSessionId: randomUUID(),
@@ -966,6 +976,35 @@ suite('A8 managed account transport with genuine rc.2', () => {
               return forward(
                 await page.request.get(host.origin + url.pathname),
               );
+            if (url.pathname === '/api/v1/me/native-task-queue') {
+              if (
+                request.headers['x-allrice-expected-viewer-id'] !== viewerId ||
+                request.headers['x-allrice-expected-session-id'] !==
+                  state.loginSessionId ||
+                request.headers['x-allrice-expected-workspace-id'] !==
+                  workspaceId
+              )
+                return send('{}', 'application/json', 409);
+              if (
+                request.method === 'DELETE' &&
+                url.searchParams.get('id') === queued.id
+              ) {
+                cancelled = true;
+                return send(
+                  JSON.stringify({ outcome: 'cancelled' }),
+                  'application/json',
+                );
+              }
+              const tasks =
+                !cancelled &&
+                url.searchParams.get('threadId') === queued.threadId
+                  ? [queued]
+                  : [];
+              return send(
+                JSON.stringify({ activeLimit: 4, tasks, nextCursor: null }),
+                'application/json',
+              );
+            }
             if (url.pathname === '/api/v1/d-entry/account/status')
               return send(
                 JSON.stringify(directory),
@@ -1030,6 +1069,11 @@ suite('A8 managed account transport with genuine rc.2', () => {
           });
         await page.getByRole('treeitem', { name: /数据分析.*个工作/ }).click();
         await editor(roots[1]!).waitFor();
+        const queue = page.getByLabel('任务队列', { exact: true });
+        await queue.getByText('排队中', { exact: true }).waitFor();
+        await queue.getByRole('button', { name: '取消', exact: true }).click();
+        await queue.waitFor({ state: 'hidden' });
+        expect(cancelled).toBe(true);
         await page.evaluate(() => history.back());
         await editor(roots[0]!).waitFor();
         await page.evaluate(() => history.forward());

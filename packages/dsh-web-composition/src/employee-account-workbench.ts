@@ -28,6 +28,7 @@ import { trackEmployeePluginSelection } from './employee-plugin-carrier-selectio
 import { readEmployeePluginGrant } from './employee-plugin-carrier-http';
 import { bindEmployeeAccountPanels } from './employee-account-panels';
 import { bindEmployeeAutomations } from './employee-automations';
+import { bindEmployeeAccountTaskQueue } from './employee-account-task-queue';
 
 export interface EmployeeAccountActiveRoot {
   readonly root: AccountWorkbenchRoot;
@@ -38,25 +39,6 @@ export interface EmployeeAccountActiveRoot {
 export interface EmployeeAccountSelection {
   getSnapshot(): EmployeeAccountActiveRoot | null;
   subscribe(listener: () => void): () => void;
-}
-
-/** A4 provides the authorized current queue projection and cancellation
- * receipt. A8 may render it in the public conversation.composer.dock slot. */
-export interface EmployeeAccountQueuePort {
-  subscribe(root: AccountWorkbenchRoot, listener: () => void): () => void;
-  getSnapshot(root: AccountWorkbenchRoot): Readonly<{
-    tasks: readonly {
-      id: string;
-      source: 'prompt' | 'schedule';
-      state: 'queued' | 'uncertain';
-    }[];
-    cancelling: string | null;
-  }> | null;
-  cancel(
-    root: AccountWorkbenchRoot,
-    taskId: string,
-    signal: AbortSignal,
-  ): Promise<{ outcome: 'cancelled' | 'already_started' }>;
 }
 
 export interface EmployeeAccountWorkbenchPort {
@@ -85,7 +67,6 @@ export interface EmployeeAccountWorkbenchPort {
     selection: DEntrySelectionInput,
     replace: boolean,
   ): void;
-  readonly queue?: EmployeeAccountQueuePort;
 }
 
 declare global {
@@ -440,6 +421,7 @@ export function bindEmployeeAccountWorkbench(
       native.provide('allriceEmployeeAccountSelection', selection);
       if (port.loginSessionId) {
         bindEmployeeAccountPanels(native, port, selection);
+        bindEmployeeAccountTaskQueue(native, port.loginSessionId, selection);
         bindEmployeeAutomations(native, {
           create: (employee) =>
             select(

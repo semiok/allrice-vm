@@ -11,9 +11,6 @@ overrides:
 packageExtensionsChecksum: sha256-id3Z+owJZaBng7ZvPE8hSPmPFjiD2lfA0B4XXQ5RZj8=
 
 patchedDependencies:
-  '@deepseek-ai/dsh-client-ui-layout@0.2.1-rc.2':
-    hash: 68d03592332e6628c009a92da00570c03dbb217e28894fc7ec5f51f545779317
-    path: patches/dsh-custom/layout-no-sidebar.patch
   next@16.2.1:
     hash: 5c271ca6e6c099a69a31bf99c1e046ed5523623a0102fff23f6ed2b45122ce49
     path: patches/next@16.2.1.patch
@@ -950,7 +947,7 @@ importers:
         version: 0.2.1-rc.2(@deepseek-ai/cordis@4.0.5)
       '@deepseek-ai/dsh-client-ui-layout':
         specifier: 0.2.1-rc.2
-        version: 0.2.1-rc.2(patch_hash=68d03592332e6628c009a92da00570c03dbb217e28894fc7ec5f51f545779317)(@deepseek-ai/cordis@4.0.5)
+        version: 0.2.1-rc.2(@deepseek-ai/cordis@4.0.5)
       '@deepseek-ai/dsh-client-ui-primitives':
         specifier: 0.2.1-rc.2
         version: 0.2.1-rc.2(@deepseek-ai/cordis@4.0.5)(@types/react@19.2.18)
@@ -8697,7 +8694,7 @@ snapshots:
     dependencies:
       '@deepseek-ai/cordis': 4.0.5(@deepseek-ai/cordis-plugin-include@1.0.10)(@deepseek-ai/cordis-plugin-loader@1.0.6)
 
-  '@deepseek-ai/dsh-client-ui-layout@0.2.1-rc.2(patch_hash=68d03592332e6628c009a92da00570c03dbb217e28894fc7ec5f51f545779317)(@deepseek-ai/cordis@4.0.5)':
+  '@deepseek-ai/dsh-client-ui-layout@0.2.1-rc.2(@deepseek-ai/cordis@4.0.5)':
     dependencies:
       '@deepseek-ai/cordis': 4.0.5(@deepseek-ai/cordis-plugin-include@1.0.10)(@deepseek-ai/cordis-plugin-loader@1.0.6)
 
@@ -10970,7 +10967,7 @@ snapshots:
       '@deepseek-ai/dsh-client-ui-goal': 0.2.1-rc.2(@deepseek-ai/cordis@4.0.5)
       '@deepseek-ai/dsh-client-ui-input-trigger': 0.2.1-rc.2(@deepseek-ai/cordis@4.0.5)
       '@deepseek-ai/dsh-client-ui-jobs': 0.2.1-rc.2(@deepseek-ai/cordis@4.0.5)
-      '@deepseek-ai/dsh-client-ui-layout': 0.2.1-rc.2(patch_hash=68d03592332e6628c009a92da00570c03dbb217e28894fc7ec5f51f545779317)(@deepseek-ai/cordis@4.0.5)
+      '@deepseek-ai/dsh-client-ui-layout': 0.2.1-rc.2(@deepseek-ai/cordis@4.0.5)
       '@deepseek-ai/dsh-client-ui-message-feedback': 0.2.1-rc.2(@deepseek-ai/cordis@4.0.5)
       '@deepseek-ai/dsh-client-ui-model-selection': 0.2.1-rc.2(@deepseek-ai/cordis@4.0.5)
       '@deepseek-ai/dsh-client-ui-open-in-app': 0.2.1-rc.2(@deepseek-ai/cordis@4.0.5)

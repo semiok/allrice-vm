@@ -112,10 +112,11 @@ export async function collectProfileArtifacts({
     const layoutEntry = modules.clientPath('@deepseek-ai/dsh-client-ui-layout');
     if (
       !layoutEntry ||
-      (await realpath(layoutEntry)) !==
-        (await realpath(join(packageRoot, 'dist/native-layout/lib/client.js')))
+      !(await realpath(layoutEntry)).endsWith(
+        '/node_modules/@deepseek-ai/dsh-client-ui-layout/lib/client.js',
+      )
     )
-      throw new Error('Profile did not select the sealed controlled layout');
+      throw new Error('Profile did not select the pinned native layout');
     if (web.host !== host)
       throw new Error('Employee profile listener mismatch');
     const graph = modules.graph();

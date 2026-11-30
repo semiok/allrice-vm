@@ -34,9 +34,6 @@ const guestInputs = [
   'host/settings-models.mjs',
   'host/settings-account.mjs',
   'host/plugin-manager.mjs',
-  'dist/native-layout/package.json',
-  'dist/native-layout/lib/index.js',
-  'dist/native-layout/lib/client.js',
 ];
 const diagnostics = [
   'kernel-inputs.json',

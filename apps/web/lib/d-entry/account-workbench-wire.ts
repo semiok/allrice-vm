@@ -66,7 +66,7 @@ export const accountDirectorySchema = z.strictObject({
 export const accountBootstrapSchema = z.strictObject({
   accountId: UuidSchema,
   vmId: UuidSchema,
-  initial: DEntrySelectionInputSchema,
+  initial: DEntrySelectionInputSchema.extend({ threadId: UuidSchema }),
   profile: DEntryProfileAddressSchema.pick({ manifestSha256: true }).extend({
     graph: DEntryProfileGraphSchema,
     injections: z.array(DEntryProfileInjectionSchema).min(1),
@@ -94,7 +94,7 @@ export const accountSocketQuerySchema = z.strictObject({
 export const accountRpcSchema = z.strictObject({
   accountId: UuidSchema,
   endpoint: DEntryPageUnarySchema,
-  envelope: z.string(),
+  envelope: z.string().max(1024 * 1024),
 });
 
 export const accountStatusSchema = accountSocketQuerySchema.omit({

@@ -1,8 +1,5 @@
 import { distributionFacts } from './dsh-distribution-facts.mjs';
-import {
-  readDshControlledPatch,
-  readPatchedDshLayout,
-} from './verify-dsh-controlled-patches.mjs';
+import { verifyStockDshLayout } from './verify-dsh-controlled-patches.mjs';
 import { readFile, readdir, realpath, stat } from 'node:fs/promises';
 import ts from 'typescript';
 import { isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
@@ -96,10 +93,7 @@ const generationInventory = await verifyDshSingleGeneration({
   manifests: await readImporterManifests(root, lock),
   version: installed.version,
 });
-await readPatchedDshLayout(
-  root,
-  await readDshControlledPatch(root, installed.version),
-);
+await verifyStockDshLayout(root, installed.version);
 const realRoot = await realpath(root);
 const ledgerIds = new Set();
 for (const patch of ledger.patches) {

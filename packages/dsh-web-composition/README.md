@@ -354,16 +354,9 @@ this kernel until the original runtime producers exist. Cross-frame navigation,
 real product-owner installation and positive browser acceptance remain later
 integration work. No private browser Context is read or passed across frames.
 
-### Embed without the left sidebar
+### Account workbench layout
 
-Put `data-allrice-embed-no-sidebar` on the embedding Web document's `<html>`
-before boot. It is a document-level presentation opt-in. The normal employee
-document leaves it absent. The installed composition mounts the same native
-settings shell under `shell.bottom` in embed mode, clear of the composer. Its existing launcher and
-native settings shortcut are available in that document.
-
-The release copies the exact pnpm-verified browser layout contribution into
-the employee profile. The original Web layout row is disabled in this profile.
-The native capture and live Guest start from the same sealed profile bytes,
-so the existing graph and byte attestations continue to apply. See the
+The employee account document uses the stock DSH layout and mounts the AllRice
+employee directory in the public `sidebar` slot. The release profile uses the
+layout from the pinned DSH installation. See the
 [controlled patch record](../../patches/dsh-custom/README.md).

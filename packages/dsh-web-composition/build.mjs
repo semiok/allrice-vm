@@ -1,11 +1,7 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { fileURLToPath, URL } from 'node:url';
+import { URL } from 'node:url';
 import { Buffer } from 'node:buffer';
 import { build } from 'esbuild';
-import {
-  readDshControlledPatch,
-  readPatchedDshLayout,
-} from '../../scripts/verify-dsh-controlled-patches.mjs';
 
 // The fixed rc.2 Web shell supplies these public baseline module-table faces.
 // Requiring them shares the native atoms/CSS and avoids another Shiki/KaTeX copy.
@@ -126,25 +122,6 @@ ${js}
   },
 });
 `;
-const workspace = fileURLToPath(new URL('../../', import.meta.url));
-const { version } = JSON.parse(
-  await readFile(
-    new URL('../../apps/worker/dsh/upstream.json', import.meta.url),
-    'utf8',
-  ),
-);
-const layout = await readPatchedDshLayout(
-  workspace,
-  await readDshControlledPatch(workspace, version),
-);
-await mkdir(new URL('./dist/native-layout/lib/', import.meta.url), {
-  recursive: true,
-});
-for (const [path, bytes] of Object.entries(layout))
-  await writeFile(
-    new URL('./dist/native-layout/' + path, import.meta.url),
-    bytes,
-  );
 await mkdir(new URL('./dist/', import.meta.url), { recursive: true });
 await writeFile(new URL('./dist/client.js', import.meta.url), artifact);
 await writeFile(

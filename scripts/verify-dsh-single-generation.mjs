@@ -236,7 +236,7 @@ export async function verifyDshSingleGeneration({
   checkOverrides(workspace.overrides, 'override');
   checkOverrides(lock.overrides, 'lockfile override');
 
-  await verifyDshControlledPatch({ root, version, workspace, lock });
+  await verifyDshControlledPatch({ root, workspace, lock });
   const files = await patchFiles(root);
   check(files.length === 0, `patch files remain: ${files.join(', ')}`);
 
