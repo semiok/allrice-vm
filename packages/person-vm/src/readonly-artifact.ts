@@ -55,6 +55,7 @@ type ResolvedReadOnlyVolume = Readonly<ReadOnlyVolume & { hostPath: string }>;
 type SealedLaunch = Readonly<
   Omit<PersonVmLaunchProfile, 'readOnlyVolumes'> & {
     readOnlyVolumes: readonly ResolvedReadOnlyVolume[];
+    mountProbe: Readonly<{ hostDirectory: string; sha256: string }>;
   }
 >;
 
@@ -148,8 +149,58 @@ export function checkedPersonVmLaunchProfile(
 }
 
 /** Resolve selected artifacts only inside the Host publisher's content store. */
-export function createReadonlyVolumeResolver(root: string) {
+const GUEST_MOUNT_PROBE_DIRECTORY = '/opt/allrice/readonly-volume-probe';
+export const READONLY_GUEST_MOUNT_PROBE =
+  GUEST_MOUNT_PROBE_DIRECTORY + '/mount-proof';
+
+async function checkMountProbe(
+  root: string,
+  sha256: string,
+  signal: AbortSignal,
+) {
+  const control = join(root, '.mount-probe');
+  const hostDirectory = join(control, sha256);
+  await publishedDirectory(root);
+  await publishedDirectory(control);
+  await publishedDirectory(hostDirectory);
+  if (!isDeepStrictEqual(await readdir(hostDirectory), ['mount-proof']))
+    invalid();
+  const bytes = await metadataFile(
+    join(hostDirectory, 'mount-proof'),
+    2 * 1024 * 1024,
+    signal,
+    0o555,
+  );
+  // A dynamic interpreter can load an untrusted library from the retained root.
   if (
+    hash(bytes) !== sha256 ||
+    bytes.length < 120 ||
+    bytes.readUInt32BE(0) !== 0x7f454c46 ||
+    bytes[4] !== 2 ||
+    bytes[5] !== 1 ||
+    bytes.readUInt16LE(18) !== 183 ||
+    bytes.readUInt16LE(54) !== 56
+  )
+    invalid();
+  const offset = Number(bytes.readBigUInt64LE(32));
+  const count = bytes.readUInt16LE(56);
+  if (offset < 64 || offset + count * 56 > bytes.length) invalid();
+  let load = false;
+  for (let i = 0; i < count; i++) {
+    const type = bytes.readUInt32LE(offset + i * 56);
+    if (type === 3) invalid(); // PT_INTERP
+    if (type === 1) load = true; // PT_LOAD
+  }
+  if (!load) invalid();
+  return Object.freeze({ hostDirectory, sha256 });
+}
+
+export function createReadonlyVolumeResolver(
+  root: string,
+  probeSha256: string,
+) {
+  if (
+    !digest(probeSha256) ||
     !isAbsolute(root) ||
     resolve(root) !== root ||
     root === '/' ||
@@ -161,6 +212,7 @@ export function createReadonlyVolumeResolver(root: string) {
     profile: PersonVmLaunchProfile,
     signal: AbortSignal,
   ): Promise<SealedLaunch> => {
+    const mountProbe = await checkMountProbe(root, probeSha256, signal);
     const readOnlyVolumes: ResolvedReadOnlyVolume[] = [];
     for (const volume of profile.readOnlyVolumes) {
       signal.throwIfAborted();
@@ -204,6 +256,7 @@ export function createReadonlyVolumeResolver(root: string) {
     }
     return Object.freeze({
       ...profile,
+      mountProbe,
       readOnlyVolumes: Object.freeze(readOnlyVolumes),
     });
   };
@@ -637,6 +690,20 @@ export async function selectedReadonlyRuntimeDisk(
   }
 }
 
+const READONLY_ARTIFACT_REFERENCE = 'allrice-readonly-dsh.json';
+
+/** An unconfigured provider may still shut down an owned sandbox. It cannot
+ * bring a previously sealed sandbox to readiness without its original inputs. */
+export async function assertNoReadonlyArtifactReference(home: string) {
+  try {
+    await lstat(join(home, READONLY_ARTIFACT_REFERENCE));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw error;
+  }
+  invalid();
+}
+
 /** Derived persistent VM reference, not an epoch/permission authority. */
 export async function readonlyArtifactReference(
   home: string,
@@ -653,7 +720,7 @@ export async function readonlyArtifactReference(
   signal.throwIfAborted();
   if (c ? !digest(descriptorSha256) : !launch || descriptorSha256 !== undefined)
     invalid();
-  const path = join(home, 'allrice-readonly-dsh.json');
+  const path = join(home, READONLY_ARTIFACT_REFERENCE);
   function reference(runtimeDisk?: ReadonlyDshRuntimeDisk) {
     return {
       version: launch ? 3 : 2,
@@ -773,6 +840,13 @@ export function readonlyArtifactMounts(
       type: 'Bind',
       dataOnly: false,
     });
+  if (launch)
+    mounts.push({
+      host: launch.mountProbe.hostDirectory,
+      guest: GUEST_MOUNT_PROBE_DIRECTORY,
+      type: 'Bind',
+      dataOnly: false,
+    });
   for (const volume of launch?.readOnlyVolumes ?? []) {
     if (mounts.some((mount) => overlaps(mount.guest, volume.guestMount)))
       invalid();
@@ -857,11 +931,39 @@ export function assertReadonlyArtifactInspection(
     config(inspection.active_config);
 }
 
+// v0.7.16 identifies block devices by the guest mount tag in virtio-blk serial
+// and exposes the same tag as the virtiofs source of directory mounts.
+function guestMountTag(guest: string) {
+  const slug = guest.replaceAll('/', '_').replace(/^_+/, '').slice(0, 11);
+  const suffix = createHash('sha256').update(guest).digest('hex').slice(0, 8);
+  return slug ? slug + '_' + suffix : suffix;
+}
+
+const BLOCK_DEVICE_SECTION = '---allrice-block-devices---';
 /** Read from the initial guest mount namespace before publishing readiness. */
 export function assertReadonlyGuestMounts(
-  mountinfo: string,
+  report: string,
   expected: readonly ExpectedMount[],
 ) {
+  const [mountinfo, blockDevices, extra] = report.split(
+    BLOCK_DEVICE_SECTION + '\n',
+  );
+  if (!mountinfo || blockDevices === undefined || extra !== undefined)
+    invalid();
+  const devices = new Map<
+    string,
+    { source: string; serial: string; readonly: boolean }
+  >();
+  for (const line of blockDevices.split('\n').filter(Boolean)) {
+    const match = /^(vd[a-z]+) (\d+:\d+) ([01]) (.*)$/.exec(line);
+    if (!match || devices.has(match[2]!)) invalid();
+    const [, source, number, readonly, serial] = match;
+    devices.set(number!, {
+      source: '/dev/' + source,
+      serial: serial!.trim(),
+      readonly: readonly === '1',
+    });
+  }
   const mounts = mountinfo
     .trim()
     .split('\n')
@@ -869,19 +971,33 @@ export function assertReadonlyGuestMounts(
       const [local, filesystem] = line.split(' - ');
       const fields = local?.split(' ');
       const remote = filesystem?.split(' ');
+      if (!fields?.[4] || !remote?.[1]) invalid();
       return {
-        guest: fields?.[4],
-        root: fields?.[3],
-        options: fields?.[5]?.split(',') ?? [],
-        fsType: remote?.[0],
-        source: remote?.[1] ?? '',
-        fsOptions: remote?.[2]?.split(',') ?? [],
+        guest: fields[4],
+        device: fields[2] ?? '',
+        root: fields[3],
+        options: fields[5]?.split(',') ?? [],
+        fsType: remote[0],
+        source: remote[1],
+        fsOptions: remote[2]?.split(',') ?? [],
       };
     });
-  const devices = new Set<string>();
+
+  const targets = new Set(expected.map((mount) => mount.guest));
+  for (const mount of mounts) {
+    if (targets.has(mount.guest)) continue;
+    if (mount.fsType === 'virtiofs') {
+      if (mount.guest !== '/.msb' || mount.source !== 'msb_runtime') invalid();
+    } else if (
+      mount.guest !== '/' &&
+      (devices.has(mount.device) || mount.source.startsWith('/dev/vd'))
+    )
+      invalid();
+  }
+  const used = new Set<string>();
   for (const { guest, type, dataOnly } of expected) {
     const matching = mounts.filter(
-      (mount) => mount.guest === guest || mount.guest?.startsWith(guest + '/'),
+      (mount) => mount.guest === guest || mount.guest.startsWith(guest + '/'),
     );
     const [mount] = matching;
     const required = dataOnly ? ['ro', 'noexec', 'nosuid', 'nodev'] : ['ro'];
@@ -891,16 +1007,29 @@ export function assertReadonlyGuestMounts(
       mount.guest !== guest ||
       mount.root !== '/' ||
       mount.options.includes('rw') ||
-      !required.every((option) => mount.options.includes(option)) ||
-      (type === 'Bind'
-        ? mount.fsType !== 'virtiofs'
-        : mount.fsType !== 'ext4' ||
-          !/^\/dev\/vd[a-z]+$/.test(mount.source) ||
-          !mount.fsOptions.includes('ro') ||
-          mount.fsOptions.includes('rw') ||
-          devices.has(mount.source))
+      !required.every((option) => mount.options.includes(option))
     )
       invalid();
-    if (type === 'DiskImage') devices.add(mount.source);
+    const tag = guestMountTag(guest);
+    if (type === 'Bind') {
+      if (mount.fsType !== 'virtiofs' || mount.source !== tag) invalid();
+      continue;
+    }
+    const device = devices.get(mount.device);
+    if (
+      mount.fsType !== 'ext4' ||
+      !mount.fsOptions.includes('ro') ||
+      mount.fsOptions.includes('rw') ||
+      !device?.readonly ||
+      device.serial !== tag ||
+      used.has(mount.device) ||
+      (mount.source !== device.source &&
+        mount.source !== '/dev/disk/by-id/virtio-' + tag) ||
+      mounts.some(
+        (entry) => entry.guest === '/' && entry.device === mount.device,
+      )
+    )
+      invalid();
+    used.add(mount.device);
   }
 }
