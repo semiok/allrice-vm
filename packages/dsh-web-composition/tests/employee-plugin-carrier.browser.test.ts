@@ -8,11 +8,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createBrowserArtifacts } from './browser-artifacts';
 import type {} from './fixtures/employee-plugin-carrier-client';
 import { startInstalledProfile } from './installed-profile';
-import {
-  deliveryName,
-  documentSession,
-  processSession,
-} from './native-history.mjs';
+import { documentSession, processSession } from './native-history.mjs';
 
 const suite =
   process.env.ALLRICE_RUN_BROWSER_INTEGRATION === '1'
@@ -212,15 +208,16 @@ return module.exports.createCarrierProbe();
       const before = await inspect();
       expect(before.mounted).toBe(processSession);
       expect(before.retain.referenceCount).toBeGreaterThan(0);
-      await editor.fill('请核对保留草稿 ');
+      await editor.fill('请核对保留草稿');
       await editor.press('End');
-      await page.keyboard.insertText('@');
+      await page.keyboard.insertText(' @carrier');
+      const reference = 'carrier-reference.md';
       await workbench
-        .getByRole('option', { name: deliveryName, exact: false })
+        .getByRole('option', { name: reference, exact: false })
         .click();
       const draft = await editor.innerHTML();
       expect(draft).toContain('请核对保留草稿');
-      expect(draft).toContain(deliveryName);
+      expect(draft).toContain(reference);
       expect(
         await editor.locator('[contenteditable="false"]').count(),
       ).toBeGreaterThan(0);

@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react';
 import type { Context } from '@deepseek-ai/cordis';
 import type {} from '@deepseek-ai/dsh-api-session-controller/client';
+import type {} from '@deepseek-ai/dsh-client-ui-input-trigger/client';
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client';
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar-right/client';
 import type {} from '@deepseek-ai/dsh-client-ui-theme/client';
@@ -11,6 +12,7 @@ type SessionId = Parameters<Context['sessions']['retainInfo']>[0];
 const panelKey = 'allrice-plugin-carrier-probe' as MainPanelId;
 
 export const title = '用于验证窄屏中文长标题自然换行的员工插件主区载体验收样例';
+const reference = 'carrier-reference.md';
 
 export function createCarrierProbe() {
   return {
@@ -21,9 +23,36 @@ export function createCarrierProbe() {
       'uiWorkspace',
       'sessions',
       'sidebarRight',
+      'inputTriggers',
     ],
     apply(ctx: Context) {
       const close = () => ctx.layout.selectPanel(null);
+      const source = 'carrier-browser-reference';
+      ctx.effect(() =>
+        ctx.inputTriggers.registerSource({
+          trigger: '@',
+          name: source,
+          async candidates() {
+            return [{ name: reference, value: reference, icon: 'file' }];
+          },
+          onPick({ candidate }) {
+            if (candidate.value !== reference) return;
+            return {
+              insert: {
+                source,
+                ref: reference,
+                label: reference,
+                appearance: 'file',
+                clipboardText: '@' + reference,
+              },
+            };
+          },
+          codec: {
+            clipboardText: (value) => '@' + value,
+            serialize: async (value) => value,
+          },
+        }),
+      );
 
       function Panel() {
         const back = useRef<HTMLButtonElement>(null);
