@@ -160,9 +160,12 @@ export async function buildEmployeeWebArtifact(
   const kernel = await build({
     ...employeeWebKernelOptions,
     absWorkingDir: packageRoot,
-    entryPoints: { 'employee-web-entry': 'src/employee-product-entry.ts' },
+    entryPoints: {
+      'employee-web-entry': 'src/employee-product-entry.ts',
+      'employee-account-entry': 'src/employee-account-entry.ts',
+    },
     outdir: managedDirectory,
-    entryNames: 'employee-web-entry',
+    entryNames: '[name]',
     assetNames: 'assets/[name]-[hash]',
     write: false,
     splitting: true,

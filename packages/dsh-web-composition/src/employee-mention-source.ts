@@ -70,7 +70,11 @@ export function materialTarget(reference: ReferenceRevision): MentionTarget {
 }
 
 export const conversationPick = z
-  .object({ kind: z.literal('session'), mention: z.string().min(1) })
+  .object({
+    kind: z.literal('session'),
+    mention: z.string().min(1),
+    nativeSessionId: z.string().min(1).optional(),
+  })
   .strict();
 
 function conversationTitle(title: string | undefined, sessionId: string) {
@@ -115,6 +119,10 @@ export function conversationCandidate(
     name,
     icon: 'session',
     section: '对话',
-    value: JSON.stringify({ kind: 'session', mention }),
+    value: JSON.stringify({
+      kind: 'session',
+      mention,
+      nativeSessionId: candidate.sessionId,
+    }),
   };
 }
