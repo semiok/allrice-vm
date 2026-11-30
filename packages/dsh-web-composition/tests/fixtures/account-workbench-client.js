@@ -1,0 +1,61 @@
+/* global window, document, performance, AbortController, Error */
+window.__ModuleLoader__.load({
+  id: '@allrice/composition-test-fixture',
+  factory: (require) => ({
+    inject: [
+      'slots',
+      'layout',
+      'theme',
+      'allriceEmployeeSidebar',
+      'sessions',
+      'workspaces',
+      'sidebarRight',
+      'connection',
+    ],
+    apply(ctx) {
+      const React = require('react');
+      const sidebar = ctx.allriceEmployeeSidebar;
+      const id = 'a6-verified-main-slot';
+      ctx.slots.inject('sidebar.panellist', () =>
+        ctx.slots.register(
+          { name: 'sidebar.panellist', id, label: 'A6 主区验收' },
+          () => null,
+        ),
+      );
+      ctx.slots.inject('main', () =>
+        ctx.slots.register({ name: 'main', key: id }, () =>
+          React.createElement(
+            'button',
+            { onClick: () => ctx.layout.selectPanel(null) },
+            '返回原生对话',
+          ),
+        ),
+      );
+      ctx.effect(() => {
+        const selections = [];
+        const off = sidebar.subscribe(() => {
+          const activeId = sidebar.getSnapshot()?.tree.activeId;
+          if (activeId && activeId !== selections.at(-1)?.threadId)
+            selections.push({ threadId: activeId, at: performance.now() });
+        });
+        window.__a6Observed = {
+          selections,
+          inspect: () => ({
+            workspaces: ctx.workspaces.list.getSnapshot().items,
+            sessions: ctx.sessions.list
+              .getSnapshot()
+              .ids.map((id) => [id, ctx.sessions.retainInfo(id).getSnapshot()]),
+            active: ctx.sidebarRight.mounted.getSnapshot(),
+          }),
+          generation: () => ctx.connection.generation.getSnapshot()?.id ?? null,
+          setTheme: (mode) => ctx.theme.setTheme(mode),
+          openMain: () => ctx.layout.selectPanel(id),
+        };
+        return () => {
+          off();
+          delete window.__a6Observed;
+        };
+      });
+    },
+  }),
+});

@@ -1,0 +1,455 @@
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
+import { chromium, type Page } from 'playwright-core';
+import { describe, expect, it, vi } from 'vitest';
+import { z } from 'zod';
+import type { EmployeeAccountWorkbenchPort } from '../src/employee-account-workbench';
+import { startInstalledProfile } from './installed-profile';
+
+declare global {
+  interface Window {
+    __a6Sockets: WebSocket[];
+    __a6PeakSockets: number;
+    __a6Observed?: {
+      selections: { threadId: string; at: number }[];
+      setTheme(mode: 'light' | 'dark'): void;
+      openMain(): void;
+      inspect(): unknown;
+      generation(): number | null;
+    };
+  }
+}
+
+const receipt = z.object({
+  roots: z
+    .array(
+      z.object({
+        employee: z.enum(['a', 'b']),
+        nativeWorkspaceId: z.string().min(1),
+        nativeSessionId: z.string().min(1),
+      }),
+    )
+    .length(2),
+});
+
+const rates = (values: number[]) => {
+  const sorted = [...values].sort((a, b) => a - b);
+  return {
+    count: sorted.length,
+    p50: sorted[Math.ceil(sorted.length * 0.5) - 1],
+    p95: sorted[Math.ceil(sorted.length * 0.95) - 1],
+  };
+};
+
+const suite =
+  process.env.ALLRICE_RUN_BROWSER_INTEGRATION === '1'
+    ? describe
+    : describe.skip;
+
+suite('A6 account workbench with the stock rc.2 AppFrame', () => {
+  it(
+    'uses one native document and mux, switches real sessions and survives reconnect',
+    { timeout: 120_000 },
+    async () => {
+      const host = await startInstalledProfile(
+        new URL('./fixtures/account-workbench-client.js', import.meta.url),
+        {
+          expectedDshVersion: '0.2.1-rc.2',
+          hostFixture: {
+            source: new URL(
+              './fixtures/account-workbench-host.js',
+              import.meta.url,
+            ),
+            patch: [
+              { id: 'ui-layout', disabled: false },
+              { id: 'allrice-controlled-ui-layout', disabled: true },
+              {
+                id: 'agent-default-model',
+                config: {
+                  provider: 'account-workbench-fixture',
+                  model: 'workbench-model',
+                },
+              },
+            ],
+          },
+        },
+      );
+      try {
+        const fixture = join(host.root, 'fixture-plugin');
+        const native = await vi.waitFor(
+          async () => {
+            const value: unknown = JSON.parse(
+              await readFile(join(fixture, 'account-workbench.json'), 'utf8'),
+            );
+            return receipt.parse(value);
+          },
+          { timeout: 15000 },
+        );
+        const browser = await chromium.launch({
+          headless: true,
+          executablePath: process.env.ALLRICE_BROWSER_EXECUTABLE,
+        });
+        try {
+          const login = await browser.newPage();
+          await login.goto(host.authUrl);
+          const proceed = login.getByRole('button', {
+            name: /^(Continue|继续)$/,
+          });
+          if (await proceed.isVisible()) await proceed.click();
+          const storageState = await login.context().storageState();
+          await login.close();
+
+          const page = await browser.newPage({
+            storageState,
+            viewport: { width: 1440, height: 900 },
+            reducedMotion: 'reduce',
+            deviceScaleFactor: 1,
+          });
+          page.setDefaultTimeout(7000);
+          const errors: string[] = [];
+          page.on('pageerror', (error) =>
+            errors.push(error.stack ?? error.message),
+          );
+          const docRequests: string[] = [];
+          const sockets: string[] = [];
+          page.on('websocket', (socket) =>
+            sockets.push(new URL(socket.url()).pathname),
+          );
+          page.on('request', (request) => {
+            if (
+              request.isNavigationRequest() &&
+              request.frame() === page.mainFrame()
+            )
+              docRequests.push(request.url());
+          });
+          await page.addInitScript(({ roots }) => {
+            window.__a6Sockets = [];
+            window.__a6PeakSockets = 0;
+            const Socket = window.WebSocket;
+            window.WebSocket = class extends Socket {
+              constructor(url: string | URL, protocols?: string | string[]) {
+                super(url, protocols);
+                if (new URL(this.url).pathname !== '/api/remote.mux') return;
+                window.__a6Sockets.push(this);
+                const owned = window.__a6Sockets.filter(
+                  (socket) => socket.readyState !== Socket.CLOSED,
+                ).length;
+                window.__a6PeakSockets = Math.max(
+                  window.__a6PeakSockets,
+                  owned,
+                );
+              }
+            };
+            const org = '11111111-1111-4111-8111-111111111111';
+            const person = '22222222-2222-4222-8222-222222222222';
+            const vm = '33333333-3333-4333-8333-333333333333';
+            const workspaceId = '44444444-4444-4444-8444-444444444444';
+            const controller = new AbortController();
+            const directory = {
+              workspace: {
+                organizationId: org,
+                workspaceId,
+                viewerId: person,
+                employees: roots.map(({ employee }) => ({
+                  id: employee,
+                  employeeId: 'profile-' + employee,
+                  isDefault: employee === 'a',
+                  versions: [],
+                  currentVersion: {
+                    id: 'version-' + employee,
+                    manifest: {
+                      name: employee === 'a' ? '产品策划' : '数据分析',
+                      appearance: {
+                        accentColor: employee === 'a' ? 'amber' : 'teal',
+                      },
+                    },
+                  },
+                })),
+                sessions: roots.map(({ employee }) => ({
+                  id: 'thread-' + employee,
+                  title:
+                    employee === 'a' ? '新品产品方案' : '渠道调研与数据分析',
+                  ownerId: person,
+                  employeeAssignmentId: employee,
+                  employeeVersionId: 'version-' + employee,
+                  visibility: 'private' as const,
+                  archivedAt: null,
+                  updatedAt: '2026-11-30T10:00:00Z',
+                })),
+                employeeProfiles: [],
+                sessionModels: [],
+                canAdminister: false,
+              },
+              roots: roots.map(({ employee, ...target }) => ({
+                target: {
+                  ...target,
+                  organizationId: org,
+                  personId: person,
+                  workspaceId,
+                  vmId: vm,
+                  employeeInstanceId: employee,
+                  threadId: 'thread-' + employee,
+                },
+                signal: controller.signal,
+              })),
+            };
+            window.__ALLRICE_ACCOUNT_WORKBENCH__ = {
+              principal: { organizationId: org, personId: person, vmId: vm },
+              signal: controller.signal,
+              initial: {
+                workspaceId,
+                employeeInstanceId: 'a',
+                threadId: 'thread-a',
+              },
+              sidebar: { createEmployee() {}, openEmployeeSettings() {} },
+              getDirectory: () => directory,
+              subscribeDirectory: () => () => {},
+              async openThread() {
+                throw Error(
+                  'The fixture only admits its two initialized A1 roots',
+                );
+              },
+            } satisfies EmployeeAccountWorkbenchPort;
+          }, native);
+          await page.goto(host.origin);
+          await page.waitForFunction(() => !!window.__a6Observed);
+          const a = native.roots.find(({ employee }) => employee === 'a')!;
+          const b = native.roots.find(({ employee }) => employee === 'b')!;
+          const editor = (id: string) =>
+            page.locator(
+              `[data-conversation-session="${id}"] [data-composer-input][contenteditable="true"]`,
+            );
+          const button = (employee: 'a' | 'b') =>
+            page.getByRole('treeitem', {
+              name: employee === 'a' ? /产品策划.*个工作/ : /数据分析.*个工作/,
+            });
+          const send = async (id: string, text: string) => {
+            await editor(id)
+              .waitFor()
+              .catch(async (cause: unknown) => {
+                const state = await page.evaluate(() =>
+                  window.__a6Observed?.inspect(),
+                );
+                const selection = await page.evaluate(
+                  () => window.__a6Observed?.selections,
+                );
+                throw Error(
+                  JSON.stringify({
+                    state,
+                    errors,
+                    selection,
+                    id,
+                    ui: await page.locator('body').ariaSnapshot(),
+                  }),
+                  { cause },
+                );
+              });
+            await editor(id).fill(text);
+            await page
+              .getByRole('button', { name: '发送消息', exact: true })
+              .click();
+          };
+          const bubble = (id: string) =>
+            editor(id).evaluate((input) =>
+              getComputedStyle(input)
+                .getPropertyValue('--dsw-specific-bubble')
+                .trim(),
+            );
+          await editor(a.nativeSessionId).waitFor();
+          const firstBubble = await bubble(a.nativeSessionId);
+          await button('b').click();
+          await editor(b.nativeSessionId).waitFor();
+          expect(await bubble(b.nativeSessionId)).not.toBe(firstBubble);
+          await button('a').click();
+          await send(a.nativeSessionId, '发送给员工 A');
+          const modelRequests = async () => {
+            try {
+              return JSON.parse(
+                await readFile(join(fixture, 'model-requests.json'), 'utf8'),
+              );
+            } catch (error) {
+              if ((error as NodeJS.ErrnoException).code !== 'ENOENT')
+                throw error;
+              return [];
+            }
+          };
+          await expect.poll(modelRequests).toEqual(['a']);
+          await button('b').click();
+          await send(b.nativeSessionId, '发送给员工 B');
+          await expect.poll(modelRequests).toEqual(['a', 'b']);
+          await editor(b.nativeSessionId).fill('员工 B 的独立草稿');
+          await button('a').click();
+          await editor(a.nativeSessionId).fill('员工 A 的独立草稿');
+
+          const switches: { selected: number; usable: number }[] = [];
+          for (let index = 0; index < 20; index++) {
+            const next = index % 2 === 0 ? b : a;
+            switches.push(
+              await button(next.employee).evaluate(async (node, target) => {
+                const start = performance.now();
+                (node as HTMLElement).click();
+                const deadline = start + 5000;
+                for (;;) {
+                  const selection = window.__a6Observed?.selections.at(-1);
+                  const composer = document.querySelector(
+                    `[data-conversation-session="${CSS.escape(target.nativeSessionId)}"] [data-composer-input][contenteditable="true"]`,
+                  );
+                  if (
+                    selection?.threadId === 'thread-' + target.employee &&
+                    composer?.getClientRects().length
+                  )
+                    return {
+                      selected: selection.at - start,
+                      usable: performance.now() - start,
+                    };
+                  if (performance.now() > deadline)
+                    throw Error('Native editor did not switch');
+                  await new Promise<void>((next) =>
+                    requestAnimationFrame(() => next()),
+                  );
+                }
+              }, next),
+            );
+            expect(await editor(next.nativeSessionId).innerText()).toContain(
+              next.employee === 'a' ? '员工 A 的独立草稿' : '员工 B 的独立草稿',
+            );
+          }
+
+          await page.evaluate(() => window.__a6Observed!.openMain());
+          await page.getByRole('button', { name: '返回原生对话' }).click();
+          expect(await editor(a.nativeSessionId).innerText()).toContain(
+            '员工 A 的独立草稿',
+          );
+          await writeFile(join(fixture, 'release-b'), '');
+          await writeFile(join(fixture, 'release-a'), '');
+          await visibleText(page, 'A6-a-start A6-a-complete');
+          await button('b').click();
+          await visibleText(page, 'A6-b-start A6-b-complete');
+          expect(await modelRequests()).toEqual(['a', 'b']);
+          expect(docRequests).toEqual([host.origin + '/']);
+          expect(sockets).toEqual(['/api/remote.mux']);
+          expect(await page.locator('iframe').count()).toBe(0);
+          expect(page.frames()).toHaveLength(1);
+
+          const generation = await page.evaluate(() =>
+            window.__a6Observed!.generation(),
+          );
+          expect(generation).not.toBeNull();
+          await page.evaluate(() =>
+            window.__a6Sockets[0]!.close(4000, 'fixture transport drop'),
+          );
+          await page.waitForFunction((prior) => {
+            const current = window.__a6Observed?.generation();
+            return (
+              current != null &&
+              current !== prior &&
+              window.__a6Sockets.length === 2 &&
+              window.__a6Sockets[0]?.readyState === WebSocket.CLOSED &&
+              window.__a6Sockets[1]?.readyState === WebSocket.OPEN
+            );
+          }, generation);
+          await visibleText(page, 'A6-b-start A6-b-complete');
+          await send(b.nativeSessionId, '断线恢复后发送');
+          await expect.poll(modelRequests).toEqual(['a', 'b', 'b']);
+          await page
+            .getByText('断线恢复后发送', { exact: true })
+            .first()
+            .waitFor();
+          await button('a').click();
+          expect(await editor(a.nativeSessionId).innerText()).toContain(
+            '员工 A 的独立草稿',
+          );
+          expect(docRequests).toHaveLength(1);
+
+          const artifacts = resolve(
+            process.env.ALLRICE_COMPOSITION_TEST_ARTIFACT_DIR ??
+              join(tmpdir(), 'allrice-a6-evidence'),
+          );
+          await mkdir(artifacts, { recursive: true });
+          for (const width of [1440, 390]) {
+            await page.setViewportSize({
+              width,
+              height: width === 1440 ? 900 : 844,
+            });
+            if (width === 390) {
+              const expand = page.getByRole('button', {
+                name: '展开侧边栏',
+                exact: true,
+              });
+              await expand.focus();
+              await expand.press('Enter');
+              const sidebar = page.getByRole('dialog', { name: '任务与历史' });
+              await sidebar.waitFor();
+              expect(
+                await sidebar.evaluate(
+                  (node) => node === document.activeElement,
+                ),
+              ).toBe(true);
+              await page.keyboard.press('Escape');
+              await expand.waitFor();
+              await expect
+                .poll(() =>
+                  expand.evaluate((node) => node === document.activeElement),
+                )
+                .toBe(true);
+            }
+            for (const theme of ['light', 'dark'] as const) {
+              await page.evaluate(
+                (mode) => window.__a6Observed!.setTheme(mode),
+                theme,
+              );
+              await page.waitForFunction(
+                (mode) =>
+                  document.body.hasAttribute('data-ds-dark-theme') ===
+                  (mode === 'dark'),
+                theme,
+              );
+              await page.evaluate(() => document.fonts.ready);
+              expect(
+                await page.evaluate(() => document.documentElement.scrollWidth),
+              ).toBe(width);
+              await page.screenshot({
+                path: join(artifacts, `a6-${width}-${theme}.png`),
+                animations: 'disabled',
+              });
+            }
+          }
+          const peakSockets = await page.evaluate(() => window.__a6PeakSockets);
+          expect(peakSockets).toBe(1);
+          const metrics = {
+            browser: browser.version(),
+            selected: rates(switches.map(({ selected }) => selected)),
+            usable: rates(switches.map(({ usable }) => usable)),
+            topology: {
+              documents: docRequests.length,
+              peakSockets,
+              iframes: 0,
+            },
+            reconnectSockets: sockets.length,
+            samples: switches,
+          };
+          expect(errors).toEqual([]);
+          await writeFile(
+            join(artifacts, 'metrics.json'),
+            JSON.stringify(metrics, null, 2) + '\n',
+          );
+          console.log('A6 artifacts:', artifacts);
+          console.log('A6 workbench:', JSON.stringify(metrics));
+        } finally {
+          await browser.close();
+        }
+      } finally {
+        await host.close();
+      }
+    },
+  );
+});
+
+function visibleText(page: Page, text: string) {
+  return page
+    .getByText(text, { exact: true })
+    .filter({ visible: true })
+    .first()
+    .waitFor();
+}
