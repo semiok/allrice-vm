@@ -489,3 +489,5 @@ export {
   withEmployeeFileMentions,
   type EmployeeFileMentionTarget,
 } from './employee-file-mention.ts';
+
+export * from './d-entry-account-host.ts';
