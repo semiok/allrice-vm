@@ -490,6 +490,7 @@ export async function fixture(
         reconnect,
         onRetired,
         backgroundSource,
+        durableRetirement,
       ) {
         return pages.own(
           token,
@@ -507,6 +508,7 @@ export async function fixture(
           reconnect,
           onRetired,
           backgroundSource,
+          durableRetirement,
         );
       },
     },

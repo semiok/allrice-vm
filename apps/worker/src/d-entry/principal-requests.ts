@@ -359,6 +359,7 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
     },
     onRetired?: () => void,
     backgroundSource?: string,
+    durableRetirement = false,
   ) {
     if (!borrowable && (previous || input.selection.threadId)) throw denied();
     // The explicit editor open may bind a new root on an existing Host.
@@ -595,7 +596,9 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
           ports: data.admission,
           signal: current.signal,
           mapSettledFailure: pageAuthorityFailure,
-          ...(source ? { onReleased: settled } : { onRetired: settled }),
+          ...(durableRetirement
+            ? { onReleased: settled }
+            : { onRetired: settled }),
           owner: {
             ...owner,
             async assertCurrent(caller) {
