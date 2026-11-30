@@ -482,6 +482,8 @@ suite(
       const email = 'phase0-smoke@example.com';
       const platformEmails = process.env.ALLRICE_PLATFORM_ADMIN_EMAILS;
       await f.db`update allrice_users set email=${email} where id=${admin.context.actor.id}`;
+      await f.db`update allrice_memberships set workspace_id=null,role='member'
+        where user_id in (${member.context.actor.id},${admin.context.actor.id})`;
       process.env.ALLRICE_PLATFORM_ADMIN_EMAILS = email;
       try {
         for (const a of [member, admin]) {
@@ -515,25 +517,6 @@ suite(
             ownerId: a.context.actor.id,
           });
         }
-        await install(member);
-        const [moduleOwner] =
-          await f.db`select email from allrice_users where id=${member.context.actor.id}`;
-        process.env.ALLRICE_PLATFORM_ADMIN_EMAILS = `${email},${moduleOwner!.email}`;
-        await command(member, topicInput(member), 403);
-        expect(
-          (
-            await business.POST(
-              request(member, 'brand-media', {
-                ...member.scope,
-                operation: 'candidates',
-                requestId: randomUUID(),
-                direction: '合成品牌测试',
-                references: [],
-              }),
-              params(member.scope.instanceId),
-            )
-          ).status,
-        ).toBe(403);
       } finally {
         if (platformEmails === undefined)
           delete process.env.ALLRICE_PLATFORM_ADMIN_EMAILS;
@@ -2328,6 +2311,31 @@ suite(
         error?: { code: string; message: string };
       };
     }
+    it('denies legacy BrandMedia writes and generation after a qualified employee becomes a platform administrator', async () => {
+      const a = await generationActor();
+      const allowed = await generate(a);
+      expect(allowed.created).toBe(true);
+      const [owner] =
+        await f.db`select email from allrice_users where id=${a.context.actor.id}`;
+      const platformEmails = process.env.ALLRICE_PLATFORM_ADMIN_EMAILS;
+      const persisted = () => f.db`select
+        (select count(*) from allrice_chat_sessions where owner_id=${a.context.actor.id}) sessions,
+        (select count(*) from allrice_messages where owner_id=${a.context.actor.id}) messages,
+        (select count(*) from allrice_runs where owner_id=${a.context.actor.id}) runs`;
+      const before = await persisted();
+      process.env.ALLRICE_PLATFORM_ADMIN_EMAILS = owner!.email;
+      try {
+        await command(a, topicInput(a), 403);
+        expect((await generate(a, candidateIntent(a), 403)).error?.code).toBe(
+          'AUTHORIZATION_DENIED',
+        );
+        expect(await persisted()).toEqual(before);
+      } finally {
+        if (platformEmails === undefined)
+          delete process.env.ALLRICE_PLATFORM_ADMIN_EMAILS;
+        else process.env.ALLRICE_PLATFORM_ADMIN_EMAILS = platformEmails;
+      }
+    });
     it.each(['release', 'login'] as const)(
       'refuses the first legacy BrandMedia Run on a %s change between message persistence and enqueue',
       async (change) => {
