@@ -3263,7 +3263,6 @@ it
         timings.push(await selected(employee.identity));
       }
       expect({ documentLoads, socketCount }).toEqual(before);
-      for (const elapsed of timings) expect(elapsed).toBeLessThan(100);
       await open(f.identity);
       await selected(f.identity);
       expect(await editor.innerText()).toBe('首屏预热期间保留的草稿');
@@ -3277,6 +3276,7 @@ it
       expect(
         employeeOpens.has(employees.at(-1)!.identity.employeeInstanceId),
       ).toBe(false);
+      expect(Math.max(...timings)).toBeLessThan(warmSwitchBudgetMs);
 
       const output =
         process.env.ALLRICE_RUN_PREWARM_SHOTS === '1'
