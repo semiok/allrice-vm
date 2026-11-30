@@ -1,4 +1,8 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { createServer } from 'node:http';
+import type { AddressInfo, Socket } from 'node:net';
+import { createRequire } from 'node:module';
 import { basename, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -6,6 +10,12 @@ import { build } from 'esbuild';
 import { chromium, type Page } from 'playwright-core';
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
+import { bootInjections } from '@deepseek-ai/dsh-client-modules';
+import {
+  accountBootstrapSchema,
+  type AccountDirectory,
+} from '../../../apps/web/lib/d-entry/account-workbench-wire';
+import { createDEntryNativeGateway } from '../../../apps/web/server/d-entry-native.mjs';
 import { employeeWebKernelOptions } from '../build-web-entry.mjs';
 import type { startEmployeeAccountWebEntry } from '../src/employee-account-entry';
 import type { EmployeeAccountWorkbenchPort } from '../src/employee-account-workbench';
@@ -638,7 +648,7 @@ function visibleText(page: Page, text: string) {
     .waitFor();
 }
 
-async function routeManagedAccountEntry(page: Page, origin: string) {
+async function buildManagedAccountAssets() {
   const kernel = await build({
     ...employeeWebKernelOptions,
     absWorkingDir: fileURLToPath(new URL('..', import.meta.url)),
@@ -647,9 +657,13 @@ async function routeManagedAccountEntry(page: Page, origin: string) {
     format: 'esm',
     write: false,
   });
-  const files = new Map(
+  return new Map(
     kernel.outputFiles.map((file) => [basename(file.path), file.contents]),
   );
+}
+
+async function routeManagedAccountEntry(page: Page, origin: string) {
+  const files = await buildManagedAccountAssets();
   const directory = '/a6-managed-test/';
   await page.route(origin + directory + '*', (route) => {
     const name = basename(new URL(route.request().url()).pathname);
@@ -716,3 +730,316 @@ async function routeManagedAccountEntry(page: Page, origin: string) {
       }),
   );
 }
+
+suite('A8 managed account transport with genuine rc.2', () => {
+  it(
+    'loads the browser adapter, preserves one socket, and withdraws from an authority frame',
+    { timeout: 120_000 },
+    async () => {
+      const host = await startInstalledProfile(
+        new URL('./fixtures/account-workbench-client.js', import.meta.url),
+        {
+          stockLayout: true,
+          hostFixture: {
+            source: new URL(
+              './fixtures/account-workbench-host.js',
+              import.meta.url,
+            ),
+            patch: [
+              {
+                id: 'agent-default-model',
+                config: {
+                  provider: 'account-workbench-fixture',
+                  model: 'workbench-model',
+                },
+              },
+            ],
+          },
+        },
+      );
+      let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
+      const listener = createServer();
+      const serverSockets = new Set<Socket>();
+      listener.on('connection', (socket) => {
+        serverSockets.add(socket);
+        socket.once('close', () => serverSockets.delete(socket));
+      });
+      let gateway: ReturnType<typeof createDEntryNativeGateway> | undefined;
+      try {
+        const { roots } = await vi.waitFor(
+          async () =>
+            receipt.parse(
+              JSON.parse(
+                await readFile(
+                  join(host.root, 'fixture-plugin', 'account-workbench.json'),
+                  'utf8',
+                ),
+              ),
+            ),
+          { timeout: 15000 },
+        );
+        browser = await chromium.launch({
+          headless: true,
+          executablePath: process.env.ALLRICE_BROWSER_EXECUTABLE,
+        });
+        const page = await browser.newPage({
+          viewport: { width: 1440, height: 900 },
+          reducedMotion: 'reduce',
+        });
+        await page.goto(host.authUrl);
+        const proceed = page.getByRole('button', { name: /^(Continue|继续)$/ });
+        if (await proceed.isVisible()) await proceed.click();
+        const index = await (await page.request.get(host.origin)).text();
+        const graph = JSON.parse(
+          index.match(
+            /<script>globalThis\["__DSH_BOOT__"\] = ([^<]+)<\/script>/,
+          )![1]!,
+        );
+        const remote = index.match(
+          /<script>globalThis\["__DSH_REMOTE_ACCESS__"\] = ([^<]+)<\/script>/,
+        );
+        const injections = [...bootInjections(graph)];
+        if (remote)
+          injections.push({
+            kind: 'global',
+            name: '__DSH_REMOTE_ACCESS__',
+            value: JSON.parse(remote[1]!),
+          });
+        const cookies = (await page.context().cookies(host.origin))
+          .map(({ name, value }) => name + '=' + value)
+          .join('; ');
+        const nativeConnect = createRequire(
+          new URL('../../../apps/web/package.json', import.meta.url),
+        )('ws');
+        let wire: InstanceType<typeof nativeConnect> | undefined;
+        await new Promise<void>((resolve) =>
+          listener.listen(0, '127.0.0.1', resolve),
+        );
+        const port = (listener.address() as AddressInfo).port;
+        const origin = 'http://127.0.0.1:' + port;
+        gateway = createDEntryNativeGateway({
+          port,
+          probe: async () => new Response(null, { status: 204 }),
+          connect: () =>
+            (wire = new nativeConnect(
+              host.origin.replace('http:', 'ws:') + '/api/remote.mux',
+              {
+                headers: { cookie: cookies, origin: host.origin },
+              },
+            )),
+        });
+        const relay = gateway;
+        listener.on(
+          'upgrade',
+          (request, socket, head) => void relay.upgrade(request, socket, head),
+        );
+        await page
+          .context()
+          .addCookies([
+            {
+              name: 'allrice_session',
+              value: 'account_browser_fixture_session',
+              url: origin,
+            },
+          ]);
+        const organizationId = randomUUID(),
+          viewerId = randomUUID(),
+          workspaceId = randomUUID(),
+          vmId = randomUUID();
+        const directory = {
+          revision: 1,
+          workspace: {
+            organizationId,
+            viewerId,
+            workspaceId,
+            employees: [],
+            sessions: [],
+          },
+          roots: [],
+        } as AccountDirectory;
+        for (const native of roots) {
+          const employeeInstanceId = randomUUID(),
+            version = {
+              id: randomUUID(),
+              manifest: {
+                name: native.employee === 'a' ? '产品策划' : '数据分析',
+              },
+            };
+          directory.workspace.employees.push({
+            id: employeeInstanceId,
+            instanceId: employeeInstanceId,
+            employeeId: employeeInstanceId,
+            isDefault: native.employee === 'a',
+            currentVersion: version,
+            versions: [version],
+          });
+          const threadId = randomUUID();
+          directory.workspace.sessions.push({
+            id: threadId,
+            ownerId: viewerId,
+            title: version.manifest.name,
+            employeeAssignmentId: employeeInstanceId,
+            employeeInstanceId,
+            employeeVersionId: version.id,
+            visibility: 'private',
+            archivedAt: null,
+            updatedAt: '2026-11-30T06:00:00Z',
+          });
+          directory.roots.push({
+            nativeSessionId: native.nativeSessionId,
+            nativeWorkspaceId: native.nativeWorkspaceId,
+            organizationId,
+            personId: viewerId,
+            vmId,
+            workspaceId,
+            employeeInstanceId,
+            threadId,
+          });
+        }
+        const { threadId, employeeInstanceId } = directory.roots[0]!;
+        const stamp = 'a'.repeat(64);
+        const state = {
+          loginSessionId: randomUUID(),
+          assets: {
+            root: '/_next/static/dsh-profile/' + stamp + '/',
+            bundles: [],
+          },
+          bootstrap: accountBootstrapSchema.parse({
+            accountId: randomUUID(),
+            vmId,
+            initial: { threadId, employeeInstanceId, workspaceId },
+            directory,
+            profile: { manifestSha256: stamp, graph, injections },
+          }),
+        };
+        const managed = await buildManagedAccountAssets();
+        const styles = [...index.matchAll(/href="([^"]+\.css)"/g)]
+          .map(([, path]) => new URL(path!, host.origin).pathname)
+          .filter((path) => path.startsWith('/assets/'));
+        await page.route(origin + '/**', async (route) => {
+          const url = new URL(route.request().url());
+          if (url.pathname === '/chatflow/4.0/account')
+            return route.fulfill({
+              contentType: 'text/html',
+              body: `<!doctype html><html lang="zh-CN"><head><meta name="viewport" content="width=device-width, initial-scale=1">${styles.map((src) => `<link rel="stylesheet" href="${src}">`).join('')}<link rel="stylesheet" href="/managed/employee-account-entry.css"></head><body><div id="app" style="height:100%"></div><script id="allrice-account-bootstrap" type="application/json">${JSON.stringify(state).replaceAll('<', '\\u003c')}</script><script type="module" src="/managed/employee-account-entry.js"></script></body></html>`,
+            });
+          if (url.pathname.startsWith('/managed/')) {
+            const data = managed.get(basename(url.pathname));
+            return data
+              ? route.fulfill({
+                  contentType: url.pathname.endsWith('.css')
+                    ? 'text/css'
+                    : 'text/javascript',
+                  body: Buffer.from(data),
+                })
+              : route.abort();
+          }
+          if (url.pathname.startsWith('/assets/'))
+            return route.fulfill({
+              response: await page.request.get(host.origin + url.pathname),
+            });
+          if (url.pathname === '/api/v1/d-entry/account/bundle') {
+            const { reference } = route.request().postDataJSON();
+            return route.fulfill({
+              response: await page.request.get(host.origin + '/' + reference),
+            });
+          }
+          if (url.pathname === '/api/v1/d-entry/account/rpc') {
+            const { endpoint, envelope } = route.request().postDataJSON();
+            return route.fulfill({
+              response: await page.request.post(
+                host.origin + '/api/' + endpoint,
+                {
+                  data: envelope,
+                  headers: {
+                    'content-type': 'application/json',
+                    origin: host.origin,
+                  },
+                },
+              ),
+            });
+          }
+          return route.fulfill({ status: 403, json: {} });
+        });
+        const sockets: string[] = [];
+        page.on('websocket', (socket) =>
+          sockets.push(new URL(socket.url()).pathname),
+        );
+        const errors: string[] = [];
+        page.on('pageerror', (error) => errors.push(error.message));
+        await page.goto(origin + '/chatflow/4.0/account');
+        const editor = (native: (typeof roots)[number]) =>
+          page.locator(
+            `[data-conversation-session="${native.nativeSessionId}"] [data-composer-input][contenteditable="true"]`,
+          );
+        await editor(roots[0]!)
+          .waitFor()
+          .catch(async (cause: unknown) => {
+            throw Error(
+              JSON.stringify({
+                errors,
+                ui: await page.locator('body').ariaSnapshot(),
+                sockets,
+              }),
+              { cause },
+            );
+          });
+        await page.getByRole('treeitem', { name: /数据分析.*个工作/ }).click();
+        await editor(roots[1]!).waitFor();
+        expect(sockets).toEqual(['/api/v1/d-entry/account-mux']);
+        expect(await page.locator('iframe').count()).toBe(0);
+        expect(
+          await page.getByRole('button', { name: '企业资料' }).count(),
+        ).toBeGreaterThan(0);
+        expect(
+          await page.getByRole('button', { name: '能力' }).count(),
+        ).toBeGreaterThan(0);
+        const artifacts = process.env.ALLRICE_COMPOSITION_TEST_ARTIFACT_DIR;
+        if (artifacts) {
+          for (const width of [1440, 390]) {
+            await page.setViewportSize({
+              width,
+              height: width === 1440 ? 900 : 844,
+            });
+            for (const theme of ['light', 'dark'] as const) {
+              await page.evaluate(
+                (theme) => window.__a6Observed!.setTheme(theme),
+                theme,
+              );
+              await page.waitForFunction(
+                (theme) =>
+                  document.body.hasAttribute('data-ds-dark-theme') ===
+                  (theme === 'dark'),
+                theme,
+              );
+              await page.evaluate(() => document.fonts.ready);
+              expect(
+                await page.evaluate(() => document.documentElement.scrollWidth),
+              ).toBe(width);
+              await page.screenshot({
+                animations: 'disabled',
+                path: join(artifacts, 'a8-' + width + '-' + theme + '.png'),
+              });
+            }
+          }
+        }
+        expect(wire).toBeDefined();
+        wire?.emit(
+          'message',
+          Buffer.from('allrice-account-v1 {"type":"revoked"}'),
+          false,
+        );
+        await page.waitForFunction(() => document.documentElement.inert);
+        await editor(roots[1]!).waitFor({ state: 'hidden' });
+        expect(errors).toEqual([]);
+      } finally {
+        await browser?.close();
+        await gateway?.close();
+        for (const socket of serverSockets) socket.destroy();
+        if (listener.listening)
+          await new Promise<void>((resolve) => listener.close(() => resolve()));
+        await host.close();
+      }
+    },
+  );
+});
