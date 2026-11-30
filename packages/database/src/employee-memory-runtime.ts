@@ -23,7 +23,7 @@ import {
   type EmployeeBusinessTargetProjection,
   type RequestContext,
 } from '@allrice/contracts';
-import type { Sql } from 'postgres';
+import type { Sql, TransactionSql } from 'postgres';
 import { z } from 'zod';
 import { getDatabase } from './core/client.ts';
 import {
@@ -609,7 +609,7 @@ type NativeMemoryCodexRoute = Readonly<{
 }>;
 
 export async function lockNativeMemoryCodexDispatch(
-  tx: Sql,
+  tx: Sql | TransactionSql,
   route: NativeMemoryCodexRoute,
 ) {
   // Lock the exact ready generation after every awaited memory read. A

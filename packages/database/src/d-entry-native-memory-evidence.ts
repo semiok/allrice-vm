@@ -1,3 +1,4 @@
+import { readDEntryBusinessMemoryRoot } from './d-entry-business-authority.ts';
 /** Workflow-owned reads for the memory owner's existing caller transaction.
  * Current principal, employee and rollout locks must already be held there. */
 import { isDeepStrictEqual } from 'node:util';
@@ -150,21 +151,6 @@ export async function readLockedNativeMemoryExecutionEvidence(
       context.workspaceId.toLowerCase() !== workspaceId)
   )
     return deny();
-  const pin = await readLockedDEntryNativeRootPin(tx, identity);
-  if (!pin) return deny();
-  const live = selection.mode === 'issue' || selection.mode === 'call';
-  const currentVm = live
-    ? requireOne(
-        await tx<{ instance_id: string; lease_epoch: string }[]>`
-        select instance_id, lease_epoch::text from person_virtual_machines
-        where vm_id=${pin.vmId} and organization_id=${organizationId}
-          and person_id=${personId} and phase='running'
-        for share
-      `,
-      )
-    : null;
-  signal.throwIfAborted();
-
   const nativeRef =
     selection.mode === 'restore'
       ? null
@@ -185,6 +171,23 @@ export async function readLockedNativeMemoryExecutionEvidence(
       ? callRow!.run_id
       : UuidSchema.parse(selection.runId);
   if (callRow && callRow.run_id !== runId) return deny();
+  const pin =
+    (await readDEntryBusinessMemoryRoot(tx, identity, runId)) ??
+    (await readLockedDEntryNativeRootPin(tx, identity));
+  if (!pin) return deny();
+  const live = selection.mode === 'issue' || selection.mode === 'call';
+  const currentVm = live
+    ? requireOne(
+        await tx<{ instance_id: string; lease_epoch: string }[]>`
+        select instance_id, lease_epoch::text from person_virtual_machines
+        where vm_id=${pin.vmId} and organization_id=${organizationId}
+          and person_id=${personId} and phase='running'
+        for share
+      `,
+      )
+    : null;
+  signal.throwIfAborted();
+
   const run = requireOne(
     await tx<{ id: string }[]>`
     select id from allrice_runs

@@ -846,12 +846,10 @@ export function createDEntryTaskQueue(
         cursor === undefined ? '0' : DEntryTaskQueueCursorSchema.parse(cursor);
       const thread = threadId === undefined ? null : UuidSchema.parse(threadId);
       return transaction(async (tx) => {
-        if (context.workspaceId) {
-          if (!(await readContentPrincipal(context, tx, true))) return deny();
-        } else {
-          // Account reads may span workspace-only memberships. Lock the
-          // active login using one valid scope; each projected task still
-          // requires its own live workspace membership.
+        let access = context;
+        if (!context.workspaceId) {
+          // An account can read across workspace-only memberships. Select a
+          // valid login scope; each task still checks its own workspace.
           const [scope] = await tx<{ workspace_id: string | null }[]>`
             select m.workspace_id from allrice_memberships m
             where m.user_id=${context.actor.id} and m.organization_id=${context.organizationId}
@@ -859,16 +857,10 @@ export function createDEntryTaskQueue(
                 select 1 from allrice_workspaces w where w.id=m.workspace_id
                   and w.organization_id=m.organization_id and w.archived_at is null))
             order by m.workspace_id nulls first limit 1`;
-          if (
-            !scope ||
-            !(await readContentPrincipal(
-              { ...context, workspaceId: scope.workspace_id },
-              tx,
-              true,
-            ))
-          )
-            return deny();
+          if (!scope) return deny();
+          access = { ...context, workspaceId: scope.workspace_id };
         }
+        if (!(await readContentPrincipal(access, tx))) return deny();
         const [quota] = await tx<{ active_limit: number }[]>`select active_limit
           from allrice_d_entry_task_quotas where person_id=${context.actor.id}`;
         const tasks = await tx<
@@ -889,6 +881,24 @@ export function createDEntryTaskQueue(
             and (${thread}::uuid is null or q.thread_id=${thread})
             and q.state in ${tx(['queued', ...active])} and q.position>${after}::bigint
           order by q.position limit 101`;
+        // Check the whole page at a fresh read snapshot. Account views can
+        // span other workspaces, so a valid login scope alone does not suffice.
+        if (!(await readContentPrincipal(access, tx))) return deny();
+        // The lookahead row authorizes the presence of the next cursor.
+        if (tasks.length) {
+          const current = await tx`
+            select q.id from allrice_d_entry_task_queue q
+            where q.id in ${tx(tasks.map(({ id }) => id))} and ${visible(tx, context)}
+              and exists (
+                select 1 from allrice_sessions login
+                join allrice_users person on person.id=login.user_id and person.status='active'
+                join allrice_organizations organization on organization.id=q.organization_id
+                  and organization.archived_at is null
+                where login.id=${context.sessionId} and login.user_id=q.person_id
+                  and login.revoked_at is null and login.expires_at>clock_timestamp()
+              )`;
+          if (current.length !== tasks.length) return deny();
+        }
         const page = tasks.slice(0, 100);
         return DEntryTaskQueueViewSchema.parse({
           activeLimit: quota?.active_limit ?? D_ENTRY_DEFAULT_ACTIVE_TASK_LIMIT,

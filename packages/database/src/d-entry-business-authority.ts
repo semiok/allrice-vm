@@ -1,0 +1,748 @@
+import { createHash } from 'node:crypto';
+import type { TransactionSql } from 'postgres';
+import {
+  UuidSchema,
+  supportsEmployeeFileMentionText,
+  type DEntryEmployeeSessionAddress,
+  type DEntryEmployeeSessionBinding,
+  type DEntryIdentity,
+  type EmployeeFileMentionPin,
+  type StorageObject,
+  type RequestContext,
+} from '@allrice/contracts';
+import type { PersonVmBinding } from '@allrice/person-vm';
+import { assertWorkbenchSession, readArtifact } from './artifact-review.ts';
+import { readPersonVmWakeRoster } from './capabilities/person-vm-scheduled-wake.ts';
+import {
+  readContentPrincipal,
+  type ContentIdentity,
+} from './content-maintenance.ts';
+import { getDatabase } from './core/client.ts';
+import {
+  readDEntryEmployeeSessionOrigin,
+  readDEntryEmployeeSessionRoot,
+} from './d-entry-employee-session.ts';
+import { DataAccessError } from './data.ts';
+import type { DEntryHistoryRootPin } from './d-entry-native-root.ts';
+import { readDEntryReleasePolicy } from './d-entry-release-policy.ts';
+import { getEmployeeInstance } from './employees/employee-instances.ts';
+import { lockEmployeeMemoryOrder } from './employee-memory-management.ts';
+import {
+  readReferenceSelection,
+  ReferenceRuntimeError,
+} from './reference-runtime.ts';
+import type { EmployeeFileMentionTarget } from './employee-file-mention.ts';
+import { businessDeliverablePredicate } from './workbench-file-personal.ts';
+import { personalMemoryIndexReadPredicate } from './workspace/employee-memory-read.ts';
+
+function deny(): never {
+  throw new DataAccessError('authorization_denied');
+}
+
+/** Phase C can add another issuer. The phase A gate only issues employees. */
+export type DEntryExecutionSubject =
+  | Readonly<{ kind: 'employee'; employeeInstanceId: string }>
+  | Readonly<{ kind: 'builtin-role'; roleId: string }>;
+
+export type DEntryBusinessSource =
+  | Readonly<{ kind: 'human'; context: RequestContext }>
+  | Readonly<{ kind: 'resume'; runId: string }>
+  | Readonly<{
+      kind: 'child';
+      parentSessionId: string;
+      parentRunId: string;
+      inheritedRequestIds: readonly string[];
+    }>
+  | Readonly<{ kind: 'schedule'; scheduleId: string; messageId: string }>;
+
+export type DEntryBusinessRequest = Readonly<{
+  address: DEntryEmployeeSessionAddress;
+  host: PersonVmBinding;
+  source: DEntryBusinessSource;
+}>;
+
+export type DEntryScheduledAdmission = Readonly<{
+  kind: 'schedule-admission';
+  occurrenceId: string;
+}>;
+
+export type DEntryBusinessAccessRequest = Omit<
+  DEntryBusinessRequest,
+  'source'
+> &
+  Readonly<{ source: DEntryBusinessSource | DEntryScheduledAdmission }>;
+
+export type DEntryEmployeeBusinessOrigin = Readonly<{
+  subject: Extract<DEntryExecutionSubject, { kind: 'employee' }>;
+  session: DEntryEmployeeSessionBinding;
+  rootNativeSessionId: string;
+}>;
+
+export type DEntryBusinessScope = Readonly<{
+  origin: DEntryEmployeeBusinessOrigin;
+  principal: ContentIdentity;
+  currentEmployeeRelease: string;
+  memoryScope: {
+    organizationId: string;
+    workspaceId: string;
+    ownerId: string;
+    instanceId: string;
+    employeeId: string;
+  };
+}>;
+
+function sameOrigin(
+  a: DEntryEmployeeBusinessOrigin,
+  b: DEntryEmployeeBusinessOrigin,
+) {
+  return (
+    a.subject.kind === b.subject.kind &&
+    a.subject.employeeInstanceId === b.subject.employeeInstanceId &&
+    a.session.vmId === b.session.vmId &&
+    a.session.organizationId === b.session.organizationId &&
+    a.session.personId === b.session.personId &&
+    a.session.workspaceId === b.session.workspaceId &&
+    a.session.threadId === b.session.threadId &&
+    a.session.nativeWorkspaceId === b.session.nativeWorkspaceId &&
+    a.session.nativeSessionId === b.session.nativeSessionId &&
+    a.session.parentNativeSessionId === b.session.parentNativeSessionId &&
+    a.session.cwd === b.session.cwd &&
+    a.session.preset.agentPreset === b.session.preset.agentPreset &&
+    a.session.preset.employeeRevision === b.session.preset.employeeRevision &&
+    a.session.preset.employeeVersionId === b.session.preset.employeeVersionId &&
+    a.rootNativeSessionId === b.rootNativeSessionId
+  );
+}
+
+type RunOrigin = {
+  employee: DEntryEmployeeBusinessOrigin;
+  source:
+    | { kind: 'human'; loginSessionId: string }
+    | {
+        kind: 'child';
+        parentRunId: string;
+        parentSessionId: string;
+        inheritedRequestIds: readonly string[];
+      }
+    | { kind: 'schedule'; scheduleId: string; messageId: string };
+};
+
+async function readRunOrigin(
+  tx: TransactionSql,
+  runId: string,
+  session: DEntryEmployeeSessionBinding,
+  running: boolean,
+) {
+  const [row] = await tx<{ origin: RunOrigin }[]>`
+    select b.origin from allrice_d_entry_business_run_origins b
+    join allrice_runs r on r.id=b.run_id
+    where r.id=${UuidSchema.parse(runId)} and r.organization_id=${session.organizationId}
+      and r.workspace_id=${session.workspaceId} and r.owner_id=${session.personId}
+      and (${!running} or r.state='running') for share of r,b`;
+  if (!row) return deny();
+  return row.origin;
+}
+
+export type DEntryBusinessTransaction = <T>(
+  use: (tx: TransactionSql) => Promise<T>,
+) => Promise<T>;
+
+export function dEntryBusinessRootDigest(root: DEntryEmployeeSessionBinding) {
+  return (
+    'sha256:' + createHash('sha256').update(JSON.stringify(root)).digest('hex')
+  );
+}
+
+export async function readDEntryBusinessMemoryRoot(
+  tx: ReturnType<typeof getDatabase> | TransactionSql,
+  identity: DEntryIdentity,
+  runId: string,
+): Promise<DEntryHistoryRootPin | null> {
+  const [row] = await tx<{ origin: RunOrigin }[]>`
+    select b.origin from allrice_d_entry_business_run_origins b
+    join allrice_runs r on r.id=b.run_id
+    where r.id=${UuidSchema.parse(runId)} and r.organization_id=${identity.organizationId}
+      and r.workspace_id=${identity.workspaceId} and r.owner_id=${identity.personId}`;
+  if (!row) return null;
+  const { session, rootNativeSessionId } = row.origin.employee;
+  if (
+    row.origin.source.kind !== 'human' ||
+    session.nativeSessionId !== rootNativeSessionId ||
+    session.employeeInstanceId !== identity.employeeInstanceId ||
+    session.threadId !== identity.threadId
+  )
+    return deny();
+  const current = await readDEntryEmployeeSessionOrigin(
+    { ...session, nativeSessionId: rootNativeSessionId },
+    tx,
+  );
+  if (
+    !current ||
+    !sameOrigin(
+      { ...row.origin.employee, session: current.binding },
+      row.origin.employee,
+    )
+  )
+    return deny();
+  return {
+    identity,
+    vmId: current.binding.vmId,
+    rootNativeSessionId,
+    rootOriginDigest: dEntryBusinessRootDigest(current.binding),
+    rootBindingRef: current.binding.preset.agentPreset,
+  };
+}
+
+export type DEntryLiveModelAttempt = Readonly<{
+  callId: string;
+  executionId: string;
+  nativeInstanceId: string;
+}>;
+
+/** A ledger row without a definite receipt keeps the original execution
+ * pending. The active wire call can exclude only its own open intent. */
+export function unsettledDEntryModelAttempts(
+  tx: TransactionSql,
+  identity: { organizationId: string; personId: string; runId: string },
+  live?: DEntryLiveModelAttempt &
+    Pick<PersonVmBinding, 'instanceId' | 'leaseEpoch'>,
+) {
+  return tx`exists (
+    select 1 from allrice_model_gateway_attempts a
+    join allrice_model_gateway_calls c on c.id=a.call_id
+    where c.organization_id=${identity.organizationId} and c.person_id=${identity.personId}
+      and c.binding->'execution'->>'runId'=${identity.runId}
+      and (a.closed_at is null or coalesce(a.receipt->>'outcome','unknown')='unknown')
+      and not coalesce((
+        a.closed_at is null
+        and c.binding->'execution'->>'executionId'=${live?.executionId ?? null}
+        and c.binding->'native'->>'callId'=${live?.callId ?? null}
+        and c.binding->'native'->>'instanceId'=${live?.nativeInstanceId ?? null}
+        and c.binding->'vm'->>'instanceId'=${live?.instanceId ?? null}
+        and c.binding->'vm'->>'leaseEpoch'=${live ? String(live.leaseEpoch) : null}
+      ), false)
+  )`;
+}
+
+/** Caller is the authenticated account Host. The bounded SQL callback must
+ * use this transaction for its PG reads/writes. Native observation happens
+ * before the lock, then the caller's live Host/lifetime fences dispatch. */
+export async function withDEntryBusinessAuthority<T>(
+  request: DEntryBusinessAccessRequest,
+  signal: AbortSignal,
+  use: (
+    scope: DEntryBusinessScope,
+    tx: TransactionSql,
+    signal: AbortSignal,
+  ) => Promise<T>,
+  withTransaction?: DEntryBusinessTransaction,
+  liveAttempt?: DEntryLiveModelAttempt,
+): Promise<T> {
+  const { address, host, source } = request;
+  if (
+    address.organizationId !== host.organizationId ||
+    address.personId !== host.personId ||
+    address.vmId !== host.vmId
+  )
+    return deny();
+  signal.throwIfAborted();
+  const transaction: DEntryBusinessTransaction =
+    withTransaction ??
+    (async (run) => {
+      const receipt = await getDatabase().begin(async (tx) => ({
+        value: await run(tx),
+      }));
+      return receipt.value;
+    });
+  return transaction(async (tx) => {
+    const active = AbortSignal.any([signal, AbortSignal.timeout(3_000)]);
+    await tx`set local lock_timeout = '500ms'`;
+    await tx`set local statement_timeout = '1500ms'`;
+    const selected = await readDEntryEmployeeSessionOrigin(address, tx);
+    if (!selected) return deny();
+    const { binding: session } = selected;
+    const root = await readDEntryEmployeeSessionRoot(tx, session);
+    if (
+      !root ||
+      root.binding.employeeInstanceId !== session.employeeInstanceId ||
+      root.binding.workspaceId !== session.workspaceId ||
+      root.binding.nativeWorkspaceId !== session.nativeWorkspaceId ||
+      root.binding.preset.agentPreset !== session.preset.agentPreset
+    )
+      return deny();
+
+    if (source.kind === 'human') {
+      const { context } = source;
+      if (
+        !context.sessionId ||
+        context.actor.type !== 'user' ||
+        context.actor.id !== session.personId ||
+        context.organizationId !== session.organizationId ||
+        (context.workspaceId !== null &&
+          context.workspaceId !== session.workspaceId) ||
+        session.parentNativeSessionId !== null
+      )
+        return deny();
+    } else if (
+      source.kind === 'schedule' ||
+      source.kind === 'schedule-admission'
+    ) {
+      if (session.parentNativeSessionId !== null) return deny();
+      if (
+        source.kind === 'schedule' &&
+        (!source.scheduleId || !source.messageId)
+      )
+        return deny();
+      if (source.kind === 'schedule-admission' && !source.occurrenceId)
+        return deny();
+    }
+    const principal: ContentIdentity = {
+      actor: { type: 'user', id: session.personId },
+      organizationId: session.organizationId,
+      workspaceId: session.workspaceId,
+      ...(source.kind === 'human' && { sessionId: source.context.sessionId }),
+    };
+    if (!(await readContentPrincipal(principal, tx, true))?.writable)
+      return deny();
+    const employee = await getEmployeeInstance(
+      principal,
+      session.employeeInstanceId,
+      tx,
+    );
+    if (
+      !(await readPersonVmWakeRoster(
+        tx,
+        host,
+        [
+          {
+            workspaceId: session.workspaceId,
+            employeeInstanceId: session.employeeInstanceId,
+            employeeRevision: employee.revision,
+            employeeVersionId: employee.source.employeeVersionId,
+          },
+        ],
+        'dispatch',
+      ))
+    )
+      return deny();
+    const [assignment] = await tx<{ employee_id: string }[]>`
+        select employee_id from allrice_employee_assignments
+        where id=${employee.assignmentId} and organization_id=${session.organizationId}
+          and workspace_id=${session.workspaceId} and user_id=${session.personId} and active`;
+    if (!assignment) return deny();
+    const [vm] = await tx`select vm_id from person_virtual_machines
+      where vm_id=${host.vmId} and organization_id=${host.organizationId}
+      and person_id=${host.personId} and instance_id=${host.instanceId}
+      and lease_epoch=${host.leaseEpoch} and phase='running' and disk_retained
+      and lease_owner is null for share`;
+    const [thread] = await tx`select id from allrice_chat_sessions
+      where id=${session.threadId} and organization_id=${session.organizationId}
+      and workspace_id=${session.workspaceId} and owner_id=${session.personId}
+      and employee_instance_id=${session.employeeInstanceId} and archived_at is null
+      and visibility='private' and execution_generation='4.0' for share`;
+    if (!vm || !thread) return deny();
+    const origin: DEntryEmployeeBusinessOrigin = {
+      subject: {
+        kind: 'employee',
+        employeeInstanceId: session.employeeInstanceId,
+      },
+      session,
+      rootNativeSessionId: root.binding.nativeSessionId,
+    };
+    if (source.kind === 'resume') {
+      const old = await readRunOrigin(tx, source.runId, session, true);
+      if (!sameOrigin(origin, old.employee)) return deny();
+      const [ledger] = await tx<{ unsettled: boolean }[]>`
+        select ${unsettledDEntryModelAttempts(
+          tx,
+          { ...host, runId: source.runId },
+          liveAttempt && {
+            ...liveAttempt,
+            instanceId: host.instanceId,
+            leaseEpoch: host.leaseEpoch,
+          },
+        )} as unsettled`;
+      if (ledger?.unsettled !== false) return deny();
+    } else if (source.kind === 'child') {
+      if (session.parentNativeSessionId !== source.parentSessionId)
+        return deny();
+      const parent = await readDEntryEmployeeSessionOrigin(
+        { ...address, nativeSessionId: source.parentSessionId },
+        tx,
+      );
+      if (!parent) return deny();
+      const old = await readRunOrigin(tx, source.parentRunId, session, false);
+      if (!sameOrigin({ ...origin, session: parent.binding }, old.employee))
+        return deny();
+      if (!source.inheritedRequestIds.length) return deny();
+      const [accepted] = await tx`
+        select id from allrice_run_events
+        where run_id=${source.parentRunId} and event_type='step.started'
+          and organization_id=${session.organizationId} and workspace_id=${session.workspaceId}
+          and payload->>'source'='dsh-native-attempt' and payload->>'sessionId'=${source.parentSessionId}
+          and payload->>'kind'='assistant'
+          and payload->'contributingRequestIds' ?& ${[...source.inheritedRequestIds]}::text[]
+        limit 1`;
+      if (!accepted) return deny();
+    }
+    active.throwIfAborted();
+    const value = await use(
+      {
+        origin,
+        principal,
+        currentEmployeeRelease: employee.source.employeeVersionId,
+        memoryScope: {
+          organizationId: session.organizationId,
+          workspaceId: session.workspaceId,
+          ownerId: session.personId,
+          instanceId: session.employeeInstanceId,
+          employeeId: assignment.employee_id,
+        },
+      },
+      tx,
+      active,
+    );
+    active.throwIfAborted();
+    return value;
+  });
+}
+
+/** Attach provenance only to the billing Run that already exists. An existing
+ * attribution is an immutable compare-and-set, including native delivery ID. */
+export async function recordDEntryBusinessRunOrigin(
+  tx: TransactionSql,
+  scope: DEntryBusinessScope,
+  runId: string,
+  source: DEntryBusinessSource,
+) {
+  const { session } = scope.origin;
+  if (source.kind === 'resume') {
+    if (source.runId !== runId) return deny();
+    return;
+  }
+  const recorded = {
+    employee: scope.origin,
+    source:
+      source.kind === 'human'
+        ? {
+            kind: 'human',
+            loginSessionId: UuidSchema.parse(source.context.sessionId),
+          }
+        : source,
+  } satisfies RunOrigin;
+  const [run] =
+    await tx`select id from allrice_runs where id=${UuidSchema.parse(runId)}
+    and organization_id=${session.organizationId} and workspace_id=${session.workspaceId}
+    and owner_id=${session.personId} and state='running'
+    and execution_spec->>'generation'='4.0' and execution_spec->>'threadId'=${session.threadId}
+    and execution_spec->>'employeeInstanceId'=${session.employeeInstanceId}
+    and execution_spec->>'vmId'=${session.vmId}
+    and execution_spec->>'rootSessionId'=${scope.origin.rootNativeSessionId} for share`;
+  if (!run) return deny();
+  await tx`insert into allrice_d_entry_business_run_origins(run_id,origin)
+    values (${runId},${tx.json(recorded)}) on conflict (run_id) do nothing`;
+  const [matched] =
+    await tx`select run_id from allrice_d_entry_business_run_origins
+    where run_id=${runId} and origin=${tx.json(recorded)} for share`;
+  if (!matched) return deny();
+}
+
+export async function readDEntryBusinessMemory(
+  tx: TransactionSql,
+  scope: DEntryBusinessScope,
+  memoryId?: string,
+) {
+  await lockEmployeeMemoryOrder(tx, scope.memoryScope);
+  return tx<
+    { id: string; summary: string; details: string | null; revision: number }[]
+  >`
+    select m.id,m.summary,${memoryId ? tx`m.details` : tx`null::text as details`},m.revision
+    from allrice_memories m where ${personalMemoryIndexReadPredicate(tx, scope.memoryScope)}
+      and m.summary is not null and (${memoryId ?? null}::uuid is null or m.id=${memoryId ?? null})
+    order by m.updated_at desc,m.id limit 100 for share of m`;
+}
+
+export async function readDEntryBusinessReference(
+  tx: TransactionSql,
+  scope: DEntryBusinessScope,
+  revisionId: string,
+) {
+  const result = await readReferenceSelection(
+    scope.principal,
+    revisionId,
+    tx,
+    true,
+    undefined,
+    'quote-original',
+  );
+  if (
+    !result.publication ||
+    (!supportsEmployeeFileMentionText(result.object) &&
+      !result.readCapabilities.archive)
+  )
+    return deny();
+  return result;
+}
+
+export async function readDEntryBusinessDelivery(
+  tx: TransactionSql,
+  scope: DEntryBusinessScope,
+  versionId: string,
+) {
+  const {
+    principal,
+    origin: { session },
+  } = scope;
+  const [original] = await tx<{ session_id: string }[]>`
+    select session_id from allrice_deliverable_versions
+    where id=${UuidSchema.parse(versionId)} and platform_test_run_id is null
+      and organization_id=${session.organizationId} and workspace_id=${session.workspaceId}
+      and owner_id=${session.personId}`;
+  if (!original) return deny();
+  // The receiver owns its trusted execution identity. An explicit reference
+  // can name an older or sibling thread under the same account content ACL.
+  await assertWorkbenchSession(
+    tx,
+    principal,
+    original.session_id,
+    false,
+    'share',
+  );
+  const [eligible] = await tx`select dv.id
+    from allrice_deliverable_versions dv
+    join allrice_storage_objects o on o.id=dv.object_id and o.immutable
+      and o.organization_id=dv.organization_id and o.workspace_id=dv.workspace_id and o.owner_id=dv.owner_id
+    left join allrice_workbench_artifacts a on a.version_id=dv.id
+      and a.organization_id=dv.organization_id and a.workspace_id=dv.workspace_id and a.owner_id=dv.owner_id
+    where dv.id=${versionId} and dv.session_id=${original.session_id}
+      and dv.organization_id=${session.organizationId} and dv.workspace_id=${session.workspaceId}
+      and dv.owner_id=${session.personId} and dv.platform_test_run_id is null
+      and ${businessDeliverablePredicate(tx)} for share of dv,o`;
+  if (!eligible) return deny();
+  return readArtifact(tx, principal, original.session_id, versionId, true);
+}
+
+export type DEntryBusinessReference = {
+  pin: EmployeeFileMentionPin;
+  object: StorageObject;
+  fileName: string;
+  archive: boolean;
+};
+
+export async function readDEntryBusinessFileMention(
+  tx: TransactionSql,
+  scope: DEntryBusinessScope,
+  target: EmployeeFileMentionTarget,
+): Promise<DEntryBusinessReference | null> {
+  if (target.kind === 'deliverable') {
+    const { session } = scope.origin;
+    const [version] = await tx<{ id: string }[]>`
+      select id from allrice_deliverable_versions
+      where object_id=${target.objectId} and organization_id=${session.organizationId}
+        and workspace_id=${session.workspaceId} and owner_id=${session.personId}
+        and platform_test_run_id is null order by version desc,id limit 1`;
+    if (!version) return deny();
+    const {
+      object,
+      version: { fileName },
+    } = await readDEntryBusinessDelivery(tx, scope, version.id);
+    if (object.checksum !== target.checksum) return deny();
+    return {
+      pin: target,
+      object,
+      fileName,
+      archive: object.mediaType === 'application/zip',
+    };
+  }
+
+  const location = target.kind === 'material-link' ? target.location : target;
+  if (
+    'organizationId' in location &&
+    location.organizationId &&
+    location.organizationId !== scope.origin.session.organizationId
+  )
+    return null;
+  try {
+    const file = await readDEntryBusinessReference(
+      tx,
+      scope,
+      location.revisionId,
+    );
+    const exact = file.selection;
+    if (
+      (location.sourceId && location.sourceId !== exact.sourceId) ||
+      (target.kind === 'material' &&
+        (target.revision !== exact.revision ||
+          target.checksum !== exact.checksum ||
+          (target.digest && target.digest !== exact.digest)))
+    )
+      return deny();
+    const pin: EmployeeFileMentionPin =
+      target.kind === 'material'
+        ? target
+        : {
+            kind: 'material',
+            sourceId: exact.sourceId,
+            revisionId: exact.revisionId,
+            revision: exact.revision,
+            checksum: exact.checksum,
+            digest: exact.digest,
+          };
+    return {
+      pin,
+      object: file.object,
+      fileName: exact.fileName,
+      archive: file.readCapabilities.archive,
+    };
+  } catch (error) {
+    if (
+      target.kind === 'material-link' &&
+      (error instanceof ReferenceRuntimeError ||
+        (error instanceof DataAccessError &&
+          error.code === 'authorization_denied'))
+    )
+      return null;
+    throw error;
+  }
+}
+
+/** A missing address is not a retirement grant. Tombstones only come from a
+ * cascaded, previously bound A1 Session. Lookup remains scoped to this Host. */
+export async function withDEntryScheduleRetirement<T>(
+  address: DEntryEmployeeSessionAddress,
+  host: PersonVmBinding,
+  signal: AbortSignal,
+  retire: (signal: AbortSignal) => Promise<T>,
+  sql = getDatabase(),
+): Promise<{ kind: 'retired'; value: T } | { kind: 'current' | 'unknown' }> {
+  if (
+    address.organizationId !== host.organizationId ||
+    address.personId !== host.personId ||
+    address.vmId !== host.vmId
+  )
+    return deny();
+  signal.throwIfAborted();
+  return sql.begin(async (tx) => {
+    const active = AbortSignal.any([signal, AbortSignal.timeout(5_000)]);
+    await tx`set local lock_timeout = '500ms'`;
+    await tx`set local statement_timeout = '1500ms'`;
+    const stored = await readDEntryEmployeeSessionOrigin(address, tx);
+    const [tombstone] = stored
+      ? []
+      : await tx`
+      select employee_instance_id,workspace_id
+      from allrice_d_entry_retired_session_addresses
+      where organization_id=${host.organizationId} and person_id=${host.personId}
+        and vm_id=${host.vmId} and native_session_id=${address.nativeSessionId} for share`;
+    if (!stored && !tombstone) return { kind: 'unknown' } as const;
+    const workspaceId =
+      stored?.binding.workspaceId ?? (tombstone!.workspace_id as string);
+    const employeeInstanceId =
+      stored?.binding.employeeInstanceId ??
+      (tombstone!.employee_instance_id as string);
+    const principal: ContentIdentity = {
+      actor: { type: 'user', id: host.personId },
+      organizationId: host.organizationId,
+      workspaceId,
+    };
+    const account = await readContentPrincipal(principal, tx, true);
+    const [employee] = await tx<
+      {
+        revision: number;
+        release: string;
+        archived_at: Date | null;
+        employee_id: string;
+      }[]
+    >`select i.revision,a.employee_version_id release,i.archived_at,a.employee_id
+      from allrice_employee_instances i
+      join allrice_employee_assignments a on a.id=i.assignment_id
+      join allrice_employees e on e.id=a.employee_id
+      where i.id=${employeeInstanceId} and i.organization_id=${host.organizationId}
+        and i.workspace_id=${workspaceId} and i.owner_id=${host.personId}
+      for share of i,a,e nowait`;
+    if (employee)
+      await tx`select id from allrice_platform_employee_tenant_assignments
+        where organization_id=${host.organizationId} and workspace_id=${workspaceId}
+          and tenant_employee_id=${employee.employee_id} order by id for share nowait`;
+    const roster =
+      stored &&
+      account?.writable &&
+      employee &&
+      !employee.archived_at &&
+      (await readPersonVmWakeRoster(
+        tx,
+        host,
+        [
+          {
+            workspaceId,
+            employeeInstanceId,
+            employeeRevision: employee.revision,
+            employeeVersionId: employee.release,
+          },
+        ],
+        'dispatch',
+      ));
+    // Even the negative decision must serialize with a rollout change.
+    await readDEntryReleasePolicy(tx, true);
+    const [vm] = await tx`select vm_id from person_virtual_machines
+      where vm_id=${host.vmId} and organization_id=${host.organizationId}
+        and person_id=${host.personId} and instance_id=${host.instanceId}
+        and lease_epoch=${host.leaseEpoch} and phase='running' and disk_retained
+        and lease_owner is null for share`;
+    if (!vm) return deny();
+    if (stored) {
+      const [thread] = await tx<
+        {
+          archived_at: Date | null;
+          visibility: string;
+          execution_generation: string;
+        }[]
+      >`
+        select archived_at,visibility,execution_generation from allrice_chat_sessions
+        where id=${stored.binding.threadId} and organization_id=${host.organizationId}
+          and workspace_id=${workspaceId} and owner_id=${host.personId}
+          and employee_instance_id=${employeeInstanceId} for share`;
+      if (
+        roster &&
+        thread &&
+        !thread.archived_at &&
+        thread.visibility === 'private' &&
+        thread.execution_generation === '4.0'
+      )
+        return { kind: 'current' } as const;
+    }
+    active.throwIfAborted();
+    const result = await retire(active);
+    active.throwIfAborted();
+    return { kind: 'retired', value: result } as const;
+  });
+}
+
+export async function assertDEntryBusinessRunOrigin(
+  tx: TransactionSql,
+  scope: DEntryBusinessScope,
+  runId: string,
+  source: DEntryBusinessSource,
+) {
+  const stored = await readRunOrigin(tx, runId, scope.origin.session, true);
+  if (
+    !sameOrigin(scope.origin, stored.employee) ||
+    (source.kind === 'resume'
+      ? source.runId !== runId
+      : source.kind !== stored.source.kind) ||
+    (source.kind === 'human' &&
+      (stored.source.kind !== 'human' ||
+        source.context.sessionId !== stored.source.loginSessionId)) ||
+    (source.kind === 'child' &&
+      (stored.source.kind !== 'child' ||
+        source.parentRunId !== stored.source.parentRunId ||
+        source.parentSessionId !== stored.source.parentSessionId ||
+        JSON.stringify(source.inheritedRequestIds) !==
+          JSON.stringify(stored.source.inheritedRequestIds))) ||
+    (source.kind === 'schedule' &&
+      (stored.source.kind !== 'schedule' ||
+        source.scheduleId !== stored.source.scheduleId ||
+        source.messageId !== stored.source.messageId))
+  )
+    return deny();
+}

@@ -1,0 +1,1000 @@
+import { createHash, randomUUID } from 'node:crypto';
+import {
+  makeObjectKey,
+  encodeEmployeeFileMention,
+  type DEntryEmployeeSessionBinding,
+} from '@allrice/contracts';
+import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
+import type { ModelCallBinding } from '@allrice/model-gateway';
+import { MessageId } from '@deepseek-ai/dsh-llm';
+import {
+  authenticateSession,
+  createChatSession,
+  createEmployeeInstance,
+  createSession,
+  dEntryReleasePolicyKey,
+  getRunForRead,
+  assertDEntryNativeDeliveryRun,
+  findDEntryNativeDelivery,
+  publishCapturedDEntryDelivery,
+  publishReference,
+  listDEntryNativeRunCandidates,
+  publishDEntryNativeRunTerminal,
+  type DEntryBusinessRequest,
+  type DEntryBusinessSource,
+} from '@allrice/database';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import * as database from '../../../../packages/database/src/core/client.ts';
+import { createRunAuthorityFixture } from '../../../../packages/database/src/run-authority.fixture.ts';
+import {
+  createRuntimeFixtureDatabase,
+  runtimeFixtureStorage,
+} from '../../../../packages/database/src/runtime.fixture.ts';
+import { createEmployeeSessionAuthority } from '../native-web/employee-session-authority.js';
+import { createProductionDEntryBusiness } from '../person-vm/production-dentry-business.js';
+import { createProductionFileMentionContext } from '../person-vm/production-file-mentions.js';
+import { createDEntryBusinessScheduleRetirement } from './business-schedule-retirement.js';
+
+const suite =
+  process.env.ALLRICE_RUN_DB_INTEGRATION === '1' ? describe : describe.skip;
+
+suite('4.1 account Host business attribution on PostgreSQL', () => {
+  let fixture: Awaited<ReturnType<typeof createRuntimeFixtureDatabase>>;
+  const signal = new AbortController().signal;
+
+  beforeAll(async () => {
+    vi.stubEnv('ALLRICE_DSH_NATIVE_ARTIFACT_ID', 'sha256:' + 'a'.repeat(64));
+    fixture = await createRuntimeFixtureDatabase({ ownSchemaOnly: true });
+    vi.spyOn(database, 'getDatabase').mockReturnValue(fixture.db);
+  }, 120_000);
+
+  afterAll(async () => {
+    try {
+      await fixture?.close();
+    } finally {
+      vi.restoreAllMocks();
+      vi.unstubAllEnvs();
+    }
+  }, 30_000);
+
+  async function setup() {
+    const { db } = fixture;
+    const f = await createRunAuthorityFixture(db, { configure: false });
+    const login = await createSession(f.user);
+    const context = await authenticateSession(login.token, {
+      organizationId: f.org,
+      workspaceId: f.workspace,
+    });
+    if (!context) throw Error('fixture_login');
+    // Each test has a fresh fixture account. Keep all established 4.0 cases.
+    await db`insert into allrice_settings(scope_type,key,value)
+      values ('system',${dEntryReleasePolicyKey},${db.json({
+        revision: randomUUID(),
+        defaultGeneration: '3.x',
+        selections: [{ organizationId: f.org, personId: f.user }],
+      })}) on conflict (scope_type,scope_id,key) do update set value=excluded.value`;
+    const host = {
+      organizationId: f.org,
+      personId: f.user,
+      vmId: randomUUID(),
+      instanceId: randomUUID(),
+      leaseEpoch: 1,
+    };
+
+    const sessions = new Map<
+      string,
+      Awaited<ReturnType<DEntryEmployeeSessionNativePort['inspect']>>
+    >();
+    const paths = new Map<string, string>();
+    const session: DEntryEmployeeSessionNativePort = {
+      async ensurePreset() {},
+      async create({ workspaceId, agentPreset }) {
+        const sessionId = randomUUID();
+        sessions.set(sessionId, {
+          nativeSessionId: sessionId,
+          nativeWorkspaceId: workspaceId,
+          cwd: paths.get(workspaceId),
+          agentPreset,
+          liveAgentPreset: agentPreset,
+          parentNativeSessionId: null,
+          started: false,
+          subagent: false,
+        });
+        return { sessionId, agentPreset };
+      },
+      async inspect(id) {
+        const observed = sessions.get(id);
+        if (!observed) throw Error('fixture_unknown_session');
+        return observed;
+      },
+      async selectBlankPreset() {},
+    };
+    const authority = createEmployeeSessionAuthority(session);
+    async function create(name: string) {
+      const employee = await createEmployeeInstance(context!, {
+        expectedOwnerId: f.user,
+        workspaceId: f.workspace,
+        requestId: randomUUID(),
+        profile: { name },
+      });
+      const thread = await createChatSession(
+        context!,
+        {
+          workspaceId: f.workspace,
+          employeeInstanceId: employee.id,
+          title: name,
+        },
+        { executionGeneration: '4.0' },
+      );
+      const target = {
+        organizationId: host.organizationId,
+        personId: host.personId,
+        vmId: host.vmId,
+        workspaceId: f.workspace,
+        employeeInstanceId: employee.id,
+        threadId: thread.id,
+        nativeWorkspaceId: randomUUID(),
+        cwd: '/work/employees/' + employee.id,
+      };
+      paths.set(target.nativeWorkspaceId, target.cwd);
+      const [assignment] = await db<{ employee_id: string }[]>`
+        select employee_id from allrice_employee_assignments where id=${employee.assignmentId}`;
+      return { employee, employeeId: assignment!.employee_id, target };
+    }
+    const first = await create('employee A');
+    const second = await create('employee B');
+    await db`insert into person_virtual_machines
+      (person_id,vm_id,organization_id,phase,disk_tier,native_created,instance_id,lease_epoch,egress_receipt)
+      values (${host.personId},${host.vmId},${host.organizationId},'running','warm',true,${host.instanceId},1,'{}')`;
+    const a = {
+      ...first,
+      address: await authority.open(context, host, first.target, signal),
+    };
+    const b = {
+      ...second,
+      address: await authority.open(context, host, second.target, signal),
+    };
+    const adopted = new WeakMap<DEntryBusinessSource, string>();
+    function requests(currentHost: typeof host) {
+      return createProductionDEntryBusiness({
+        host: currentHost,
+        session,
+        lifetime: signal,
+        async assertHostCurrent() {},
+        proof: {
+          async assertBuiltinModule() {},
+          async assertScheduleAdmission(occurrenceId, session) {
+            if (
+              occurrenceId !== 'pending-task-B' ||
+              session.nativeSessionId !== b.address.nativeSessionId
+            )
+              throw Error('fixture_schedule_admission_denied');
+          },
+          async assertSource(source, session) {
+            if (adopted.get(source) !== session.nativeSessionId)
+              throw Error('fixture_native_occurrence_denied');
+          },
+        },
+      });
+    }
+    function request(
+      address: DEntryEmployeeSessionBinding,
+      source: DEntryBusinessSource = { kind: 'human', context: context! },
+      currentHost = host,
+    ): DEntryBusinessRequest {
+      adopted.set(source, address.nativeSessionId);
+      return { address, host: currentHost, source };
+    }
+    function call(
+      member: typeof a,
+      address = member.address,
+      currentHost = host,
+      runId: string = randomUUID(),
+    ): ModelCallBinding {
+      return {
+        provider: 'deepseek',
+        model: 'test',
+        context: context!,
+        vm: currentHost,
+        execution: { runId, executionId: randomUUID() },
+        employeeInstanceId: member.employee.id,
+        employeeRelease: member.employee.source.employeeVersionId,
+        allriceThreadRef: address.threadId,
+        native: {
+          instanceId: 'authenticated-test-host',
+          profile: 'account-host',
+          sessionId: address.nativeSessionId,
+          rootSessionId: member.address.nativeSessionId,
+          parentSessionId: address.parentNativeSessionId,
+          callId: randomUUID(),
+        },
+        executionGeneration: '4.0',
+        gatewayRelease: 'test',
+      };
+    }
+    const business = requests(host);
+    async function issue(
+      request: DEntryBusinessRequest,
+      proposed: ModelCallBinding,
+      owner = business,
+    ) {
+      const admission = await owner.bindModel(request, proposed, signal);
+      const { call } = admission;
+      return admission.persist(signal, async (tx) => {
+        const { runId } = call.execution;
+        await tx`insert into allrice_runs(id,organization_id,workspace_id,owner_id,state,execution_spec)
+          values (${runId},${f.org},${f.workspace},${f.user},'running',${tx.json(
+            {
+              generation: '4.0',
+              threadId: call.allriceThreadRef,
+              employeeInstanceId: call.employeeInstanceId,
+              vmId: host.vmId,
+              rootSessionId: call.native.rootSessionId,
+            },
+          )}) on conflict (id) do nothing`;
+        return runId;
+      });
+    }
+    async function seedMemory(member: typeof a, summary: string) {
+      const id = randomUUID();
+      await db`insert into allrice_memories(id,organization_id,workspace_id,employee_id,owner_id,instance_id,
+        content,summary,details,source_type,lifecycle_state,trust_level)
+        values(${id},${f.org},${f.workspace},${member.employeeId},${f.user},${member.employee.id},
+        ${summary + '\nprivate detail'},${summary},'private detail','user','durable','user_confirmed')`;
+      return id;
+    }
+    async function child(member = a) {
+      const parent = member.address.nativeSessionId;
+      const id = randomUUID();
+      sessions.set(id, {
+        ...sessions.get(parent)!,
+        nativeSessionId: id,
+        parentNativeSessionId: parent,
+        subagent: true,
+      });
+      return authority.inherit(
+        context!,
+        host,
+        member.target,
+        parent,
+        id,
+        signal,
+      );
+    }
+    return {
+      db,
+      context,
+      a,
+      b,
+      host,
+      business,
+      requests,
+      request,
+      call,
+      issue,
+      seedMemory,
+      child,
+    };
+  }
+
+  it(
+    'interleaves two employees, and binds model admission, recovery, child, and schedule to the real origin',
+    { timeout: 30_000 },
+    async () => {
+      const f = await setup();
+      await expect(
+        f.business.scheduledEmployee(
+          f.host,
+          f.b.address.nativeSessionId,
+          signal,
+        ),
+      ).resolves.toBe(f.b.employee.id);
+      await expect(
+        f.business.scheduledEmployee(f.host, randomUUID(), signal),
+      ).resolves.toBeNull();
+      const reqA = f.request(f.a.address);
+      const reqB = f.request(f.b.address);
+      const callA = f.call(f.a);
+      const callB = f.call(f.b);
+      await Promise.all([f.issue(reqA, callA), f.issue(reqB, callB)]);
+      await Promise.all([
+        f.business.assertModelCall(reqA, callA, signal),
+        f.business.assertModelCall(reqB, callB, signal),
+      ]);
+      const [ma, mb] = await Promise.all([
+        f.seedMemory(f.a, 'employee A only'),
+        f.seedMemory(f.b, 'employee B only'),
+      ]);
+      const [a, b] = await Promise.all([
+        f.business.memoryIndex(reqA, signal),
+        f.business.memoryIndex(reqB, signal),
+      ]);
+      expect(a).toEqual([
+        { id: ma, summary: 'employee A only', details: null, revision: 1 },
+      ]);
+      expect(b).toEqual([
+        { id: mb, summary: 'employee B only', details: null, revision: 1 },
+      ]);
+      await expect(f.business.memoryDetail(reqA, mb, signal)).rejects.toThrow();
+      await expect(
+        f.business.memoryDetail({ ...reqA, address: f.b.address }, mb, signal),
+      ).rejects.toThrow('fixture_native_occurrence_denied');
+      await expect(
+        f.business.assertModelCall(reqA, callB, signal),
+      ).rejects.toThrow();
+      await expect(
+        f.business.assertModelCall(
+          reqA,
+          { ...callA, employeeRelease: randomUUID() },
+          signal,
+        ),
+      ).rejects.toThrow();
+      await expect(
+        f.business.memoryIndex(
+          {
+            ...reqA,
+            address: { ...reqA.address, organizationId: randomUUID() },
+          },
+          signal,
+        ),
+      ).rejects.toThrow();
+      const inherited = randomUUID();
+      await f.db`update allrice_runs set execution_spec=execution_spec || ${f.db.json(
+        {
+          source: 'dsh-native-prompt',
+          personId: f.host.personId,
+          employeeRelease: randomUUID(),
+          loginSessionId: callA.context.sessionId,
+          adapterId: callA.native.profile,
+          nativeRequestId: inherited,
+        },
+      )} where id=${callA.execution.runId}`;
+      await f.db`insert into allrice_run_events
+        (id,organization_id,workspace_id,run_id,sequence,event_type,payload)
+        values(${callA.execution.executionId},${f.host.organizationId},${f.a.address.workspaceId},
+          ${callA.execution.runId},0,'step.started',${f.db.json({
+            source: 'dsh-native-attempt',
+            sessionId: f.a.address.nativeSessionId,
+            parentSessionId: null,
+            profile: 'current-account-adapter',
+            nativeInstanceId: callA.native.instanceId,
+            vmInstanceId: f.host.instanceId,
+            leaseEpoch: f.host.leaseEpoch,
+            attemptId: 'accepted-A',
+            kind: 'assistant',
+            cursor: 1,
+            turn: 1,
+            contributingRequestIds: [inherited],
+          })})`;
+      await expect(
+        getRunForRead(
+          f.context!,
+          f.a.address.workspaceId,
+          callA.execution.runId,
+        ),
+      ).resolves.toMatchObject({
+        generation: '4.0',
+        id: callA.execution.runId,
+      });
+      await f.db`update allrice_runs set execution_spec=jsonb_set(execution_spec,'{rootSessionId}',to_jsonb(${f.b.address.nativeSessionId}::text))
+        where id=${callA.execution.runId}`;
+      await expect(
+        getRunForRead(
+          f.context!,
+          f.a.address.workspaceId,
+          callA.execution.runId,
+        ),
+      ).rejects.toMatchObject({ code: 'not_found' });
+      await f.db`update allrice_runs set execution_spec=jsonb_set(execution_spec,'{rootSessionId}',to_jsonb(${f.a.address.nativeSessionId}::text))
+        where id=${callA.execution.runId}`;
+      const journalOwner = {
+        organizationId: f.host.organizationId,
+        workspaceId: f.a.address.workspaceId,
+        personId: f.host.personId,
+        vmId: f.host.vmId,
+        vmInstanceId: f.host.instanceId,
+        leaseEpoch: f.host.leaseEpoch,
+        employeeInstanceId: f.a.employee.id,
+        employeeRelease: callA.employeeRelease,
+      };
+      const journal = await listDEntryNativeRunCandidates(journalOwner);
+      const run = journal.candidates.find(
+        ({ runId }) => runId === callA.execution.runId,
+      );
+      expect(run?.executionId).toBe(callA.execution.executionId);
+      expect(run).toBeDefined();
+      const storage = runtimeFixtureStorage(f.db);
+      const path = '/work/a5-report.txt';
+      await publishCapturedDEntryDelivery(
+        run!,
+        {
+          ticket: randomUUID(),
+          sessionId: f.a.address.nativeSessionId,
+          turn: 1,
+          callId: 'original-delivery',
+          callSequence: 2,
+          attemptId: run!.attempt.attemptId,
+          cursor: run!.attempt.cursor,
+          files: [
+            {
+              path,
+              base64: Buffer.from('A owns the original').toString('base64'),
+            },
+          ],
+        },
+        storage,
+        (tx) => assertDEntryNativeDeliveryRun(tx, run!, journalOwner, signal),
+        signal,
+      );
+      const coordinate = createHash('sha256')
+        .update(JSON.stringify([f.a.address.nativeSessionId, path]))
+        .digest('hex');
+      const objectId = await findDEntryNativeDelivery(
+        f.context!,
+        f.a.address,
+        coordinate,
+      );
+      await expect(
+        findDEntryNativeDelivery(f.context!, f.b.address, coordinate),
+      ).rejects.toMatchObject({ code: 'not_found' });
+      await expect(
+        publishReference(
+          f.context!,
+          {
+            workspaceId: f.a.address.workspaceId,
+            requestId: randomUUID(),
+            origin: 'file',
+            objectId,
+            purpose: 'A5 owned capture',
+            audience: { scope: 'company', departmentIds: [] },
+          },
+          storage,
+        ),
+      ).resolves.toMatchObject({ revisionId: expect.any(String) });
+      const child = await f.child();
+      const childReq = f.request(child, {
+        kind: 'child',
+        parentSessionId: f.a.address.nativeSessionId,
+        parentRunId: callA.execution.runId,
+        inheritedRequestIds: [inherited],
+      });
+      const childCall = f.call(f.a, child);
+      await expect(f.issue(childReq, childCall)).resolves.toBe(
+        childCall.execution.runId,
+      );
+      await expect(
+        f.business.memoryDetail(childReq, ma, signal),
+      ).resolves.toMatchObject({ id: ma, details: 'private detail' });
+      await expect(
+        f.issue(
+          f.request(child, {
+            kind: 'child',
+            parentSessionId: f.a.address.nativeSessionId,
+            parentRunId: callB.execution.runId,
+            inheritedRequestIds: [inherited],
+          }),
+          f.call(f.a, child),
+        ),
+      ).rejects.toThrow();
+      const fire = vi.fn(async () => 'actual inbox ACK');
+      await expect(
+        f.business.scheduleAuthority.withCurrent(
+          f.host,
+          f.a.address,
+          'pending-task-B',
+          signal,
+          fire,
+        ),
+      ).rejects.toThrow('fixture_schedule_admission_denied');
+      expect(fire).not.toHaveBeenCalled();
+      await expect(
+        f.business.scheduleAuthority.withCurrent(
+          f.host,
+          f.b.address,
+          'pending-task-B',
+          signal,
+          fire,
+        ),
+      ).resolves.toBe('actual inbox ACK');
+
+      const scheduled = f.request(f.b.address, {
+        kind: 'schedule',
+        scheduleId: 'official-task',
+        messageId: 'adopted-message',
+      });
+      const scheduleBase = f.call(f.b);
+      const scheduleCall = {
+        ...scheduleBase,
+        native: {
+          ...scheduleBase.native,
+          scheduledMessageIds: ['adopted-message'],
+        },
+      };
+      await f.issue(scheduled, scheduleCall);
+      await expect(
+        f.business.memoryDetail(scheduled, mb, signal),
+      ).resolves.toMatchObject({ id: mb });
+      await expect(
+        f.business.assertModelCall(
+          f.request(f.b.address, {
+            kind: 'schedule',
+            scheduleId: 'different-task',
+            messageId: 'adopted-message',
+          }),
+          scheduleCall,
+          signal,
+        ),
+      ).rejects.toThrow();
+
+      await f.db`update allrice_runs set execution_spec=execution_spec || ${f.db.json(
+        {
+          source: 'dsh-native-schedule',
+          personId: f.host.personId,
+          employeeRelease: scheduleCall.employeeRelease,
+          adapterId: scheduleCall.native.profile,
+          nativeRequestId: 'adopted-message',
+          scheduledMessageIds: ['adopted-message'],
+        },
+      )} where id=${scheduleCall.execution.runId}`;
+      const scheduledAttempt = {
+        ...run!.attempt,
+        sessionId: f.b.address.nativeSessionId,
+        turn: 1,
+        attemptId: 'native-schedule-assistant',
+        contributingRequestIds: ['adopted-message'],
+        scheduledMessageIds: ['adopted-message'],
+      };
+      await f.db`insert into allrice_run_events
+        (id,organization_id,workspace_id,run_id,sequence,event_type,payload)
+        values(${scheduleCall.execution.executionId},${f.host.organizationId},${f.b.address.workspaceId},
+          ${scheduleCall.execution.runId},0,'step.started',${f.db.json(scheduledAttempt)})`;
+      const scheduleOwner = {
+        ...journalOwner,
+        employeeInstanceId: f.b.employee.id,
+        employeeRelease: scheduleCall.employeeRelease,
+      };
+      const scheduleRun = (
+        await listDEntryNativeRunCandidates(
+          scheduleOwner,
+          undefined,
+          64,
+          scheduledAttempt,
+        )
+      ).candidates.find(
+        (record) => record.runId === scheduleCall.execution.runId,
+      );
+      expect(scheduleRun?.prompt.source).toBe('dsh-native-schedule');
+      await publishCapturedDEntryDelivery(
+        scheduleRun!,
+        {
+          ticket: randomUUID(),
+          sessionId: f.b.address.nativeSessionId,
+          turn: 1,
+          callId: 'scheduled-delivery',
+          callSequence: 2,
+          attemptId: scheduledAttempt.attemptId,
+          cursor: scheduledAttempt.cursor,
+          files: [
+            {
+              path: '/work/scheduled.txt',
+              base64: Buffer.from('owned scheduled result').toString('base64'),
+            },
+          ],
+        },
+        storage,
+        (tx) =>
+          assertDEntryNativeDeliveryRun(
+            tx,
+            scheduleRun!,
+            scheduleOwner,
+            signal,
+          ),
+        signal,
+      );
+
+      const scheduledChild = await f.child(f.b);
+      const inheritedSchedule = f.request(scheduledChild, {
+        kind: 'child',
+        parentSessionId: f.b.address.nativeSessionId,
+        parentRunId: scheduleCall.execution.runId,
+        inheritedRequestIds: ['adopted-message'],
+      });
+      const childOfSchedule = f.call(f.b, scheduledChild);
+      const childAdmission = await f.business.bindModel(
+        inheritedSchedule,
+        childOfSchedule,
+        signal,
+      );
+      expect(childAdmission.childParentRunId).toBe(
+        scheduleCall.execution.runId,
+      );
+      expect(() =>
+        childAdmission.assertInherited(['adopted-message']),
+      ).not.toThrow();
+      expect(() => childAdmission.assertInherited(['wrong-message'])).toThrow();
+      await expect(
+        childAdmission.assertCanIssue(signal),
+      ).resolves.toBeUndefined();
+      await expect(childAdmission.assertCurrent(signal)).rejects.toThrow();
+      await expect(f.issue(inheritedSchedule, childOfSchedule)).resolves.toBe(
+        childOfSchedule.execution.runId,
+      );
+      await expect(
+        childAdmission.assertCurrent(signal),
+      ).resolves.toBeUndefined();
+      const continuationChild = await f.child();
+      const next = { ...f.host, instanceId: randomUUID(), leaseEpoch: 2 };
+      await f.db`update person_virtual_machines set instance_id=${next.instanceId},lease_epoch=2 where vm_id=${next.vmId}`;
+      await expect(
+        f.business.assertModelCall(reqA, callA, signal),
+      ).rejects.toThrow();
+      const resumed = f.requests(next);
+      const resumedRequest = f.request(
+        f.a.address,
+        { kind: 'resume', runId: callA.execution.runId },
+        next,
+      );
+      const recovered = await resumed.bindModel(
+        resumedRequest,
+        f.call(f.a, f.a.address, next),
+        signal,
+      );
+      await expect(
+        recovered.withConfirmedMemory(signal, async (index) => index),
+      ).resolves.toContain('employee A only');
+      expect(recovered.call.execution.runId).toBe(callA.execution.runId);
+      expect(recovered.root.rootNativeSessionId).toBe(
+        f.a.address.nativeSessionId,
+      );
+      await f.db`update allrice_sessions set revoked_at=now() where id=${f.context!.sessionId}`;
+      const recoveredExecution = recovered.call.execution.executionId;
+      const resumedAttempt = {
+        ...run!.attempt,
+        vmInstanceId: next.instanceId,
+        leaseEpoch: next.leaseEpoch,
+        attemptId: 'resumed-attempt-for-delivery',
+        recoveredAccount: true,
+      };
+      await recovered.persist(signal, async (tx) => {
+        await tx`insert into allrice_run_events
+          (id,organization_id,workspace_id,run_id,sequence,event_type,payload)
+          values(${recoveredExecution},${f.host.organizationId},${f.a.address.workspaceId},
+            ${callA.execution.runId},1,'step.started',${tx.json(resumedAttempt)})`;
+      });
+      const recoveredOwner = {
+        ...journalOwner,
+        vmInstanceId: next.instanceId,
+        leaseEpoch: next.leaseEpoch,
+      };
+      const recoveredRun = (
+        await listDEntryNativeRunCandidates(recoveredOwner, undefined, 64, {
+          sessionId: resumedAttempt.sessionId,
+          turn: 1,
+          attemptId: resumedAttempt.attemptId,
+          cursor: resumedAttempt.cursor,
+        })
+      ).candidates.find((record) => record.executionId === recoveredExecution);
+      expect(recoveredRun?.attempt.recoveredAccount).toBe(true);
+      await f.db.begin((tx) =>
+        assertDEntryNativeDeliveryRun(
+          tx,
+          recoveredRun!,
+          recoveredOwner,
+          signal,
+        ),
+      );
+      const inheritedRecovery = f.request(
+        continuationChild,
+        {
+          kind: 'child',
+          parentSessionId: f.a.address.nativeSessionId,
+          parentRunId: callA.execution.runId,
+          inheritedRequestIds: [inherited],
+        },
+        next,
+      );
+      const childOfRecovery = f.call(f.a, continuationChild, next);
+      await expect(
+        f.issue(inheritedRecovery, childOfRecovery, resumed),
+      ).resolves.toBe(childOfRecovery.execution.runId);
+      await expect(recovered.assertCurrent(signal)).resolves.toBeUndefined();
+      await expect(
+        resumed.assertModelCall(
+          f.request(
+            f.b.address,
+            {
+              kind: 'resume',
+              runId: callA.execution.runId,
+            },
+            next,
+          ),
+          f.call(f.b, f.b.address, next, callA.execution.runId),
+          signal,
+        ),
+      ).rejects.toThrow();
+      const liveCharge = randomUUID();
+      const liveIntent = randomUUID();
+      await f.db`insert into allrice_model_gateway_calls(id,native_key,person_id,organization_id,binding,request_digest)
+        values (${liveCharge},${randomUUID()},${f.host.personId},${f.host.organizationId},${f.db.json(recovered.call)},'current')`;
+      await f.db`insert into allrice_model_gateway_attempts(id,call_id,person_id,owner_id,kind,protocol)
+        values (${liveIntent},${liveCharge},${f.host.personId},'current-account-host','model','opaque')`;
+      await expect(recovered.assertCurrent(signal)).resolves.toBeUndefined();
+      const charge = randomUUID();
+      const intent = randomUUID();
+      await f.db`insert into allrice_model_gateway_calls(id,native_key,person_id,organization_id,binding,request_digest)
+        values (${charge},${randomUUID()},${f.host.personId},${f.host.organizationId},${f.db.json(callA)},'original')`;
+      await f.db`insert into allrice_model_gateway_attempts(id,call_id,person_id,owner_id,kind,protocol)
+        values (${intent},${charge},${f.host.personId},'old-account-host','model','opaque')`;
+      await expect(recovered.assertCurrent(signal)).rejects.toThrow();
+      expect(run).toBeDefined();
+      const closeOriginal = () =>
+        publishDEntryNativeRunTerminal(
+          run!,
+          {
+            sessionId: f.a.address.nativeSessionId,
+            turn: 1,
+            sequence: 2,
+            reason: 'completed',
+            occurredAt: new Date().toISOString(),
+          },
+          signal,
+          {
+            owner: {
+              ...journalOwner,
+              vmInstanceId: next.instanceId,
+              leaseEpoch: next.leaseEpoch,
+            },
+          },
+        );
+      await expect(closeOriginal()).resolves.toBe(false);
+      await f.db`update allrice_model_gateway_attempts set closed_at=now(),receipt='{"outcome":"closed"}'
+        where id in (${intent},${liveIntent})`;
+      await expect(closeOriginal()).resolves.toBe(true);
+      const rows = await f.db<
+        { count: string }[]
+      >`select count(*) from allrice_d_entry_business_run_origins
+      where run_id in (${callA.execution.runId},${callB.execution.runId},${childCall.execution.runId},${scheduleCall.execution.runId})`;
+      expect(Number(rows[0]?.count)).toBe(4);
+    },
+  );
+
+  it.each(['withdraw', 'archive', 'purge'] as const)(
+    'refuses new work and retires exact native tasks with readback after %s',
+    { timeout: 30_000 },
+    async (transition) => {
+      const f = await setup();
+      const reqA = f.request(f.a.address);
+      const reqB = f.request(f.b.address);
+      const addressA = {
+        id: 'occurrence-A',
+        sessionId: f.a.address.nativeSessionId,
+      };
+      const addressB = {
+        id: 'occurrence-B',
+        sessionId: f.b.address.nativeSessionId,
+      };
+      const unknown = { id: 'unattributed', sessionId: randomUUID() };
+      let catalog = [addressA, addressB, unknown];
+      const remove = vi.fn(async (address: typeof addressA) => {
+        expect(address).toEqual(addressA);
+        catalog = catalog.filter(({ id }) => id !== address.id);
+        throw Error('native acknowledgement lost after commit');
+      });
+      const sweep = createDEntryBusinessScheduleRetirement({
+        host: f.host,
+        async assertHostCurrent() {},
+        native: { active: async () => catalog, delete: remove },
+      });
+      await sweep(signal);
+      expect(remove).not.toHaveBeenCalled();
+      if (transition === 'withdraw')
+        await f.db`update allrice_employee_assignments set active=false where id=${f.a.employee.assignmentId}`;
+      if (transition === 'archive')
+        await f.db`update allrice_employee_instances set archived_at=now() where id=${f.a.employee.id}`;
+      if (transition === 'purge')
+        await f.db`delete from allrice_chat_sessions where id=${f.a.address.threadId}`;
+      await expect(f.business.memoryIndex(reqA, signal)).rejects.toThrow();
+      const blockedCall = f.call(f.a);
+      await expect(f.issue(reqA, blockedCall)).rejects.toThrow();
+      expect(
+        await f.db`select id from allrice_runs where id=${blockedCall.execution.runId}`,
+      ).toEqual([]);
+      await expect(f.business.memoryIndex(reqB, signal)).resolves.toEqual([]);
+      expect(await sweep(signal)).toContainEqual({
+        nativeSessionId: addressA.sessionId,
+        kind: 'retired',
+        value: 1,
+      });
+      expect(catalog).toEqual([addressB, unknown]);
+      await sweep(signal);
+      expect(remove).toHaveBeenCalledTimes(1);
+      await expect(f.issue(reqB, f.call(f.b))).resolves.toBeDefined();
+    },
+  );
+  it(
+    'preserves delivery thread ACL and the current enterprise reference policy',
+    { timeout: 30_000 },
+    async () => {
+      const f = await setup();
+      const { db } = f;
+      const { organizationId, personId } = f.host;
+      const { workspaceId, threadId } = f.a.address;
+      const object = randomUUID();
+      const referenceObject = randomUUID();
+      const delivery = randomUUID();
+      const source = randomUUID();
+      const revision = randomUUID();
+      const checksum = 'sha256:' + 'b'.repeat(64);
+      const key = (objectId: string, category: 'artifacts' | 'uploads') =>
+        makeObjectKey({
+          organizationId,
+          workspaceId,
+          ownerId: personId,
+          objectId,
+          category,
+        });
+      await db`insert into allrice_storage_objects
+      (id,organization_id,workspace_id,owner_id,object_key,category,media_type,size_bytes,checksum,state,immutable)
+      values (${object},${organizationId},${workspaceId},${personId},${key(object, 'artifacts')},'artifacts','text/plain',1,${checksum},'ready',true),
+        (${referenceObject},${organizationId},${workspaceId},${personId},${key(referenceObject, 'uploads')},'uploads','text/plain',1,${checksum},'ready',true)`;
+      await db`insert into allrice_deliverable_versions
+      (id,organization_id,workspace_id,owner_id,object_id,series_id,version,session_id,file_name,format)
+      values (${delivery},${organizationId},${workspaceId},${personId},${object},${randomUUID()},1,${threadId},'a.txt','text')`;
+      await db`insert into allrice_knowledge_sources (id,organization_id,workspace_id,slug,name,description,created_by,ownership)
+      values (${source},${organizationId},${workspaceId},${'test-' + source},'company reference','',
+        ${personId},${db.json({ organizationId, scope: 'company' })})`;
+      await db`insert into allrice_knowledge_revisions
+      (id,organization_id,workspace_id,knowledge_source_id,revision,name,description,definition,checksum,created_by,
+        published_at,file_object_id,file_name,request_id,request_input)
+      values (${revision},${organizationId},${workspaceId},${source},1,'test','','{}',${checksum},${personId},
+        now(),${referenceObject},'source.txt',${randomUUID()},'{}')`;
+      const a = f.request(f.a.address);
+      const b = f.request(f.b.address);
+      await expect(
+        f.business.deliveryVersion(a, delivery, signal),
+      ).resolves.toMatchObject({ object: { id: object } });
+      await expect(
+        f.business.deliveryVersion(b, delivery, signal),
+      ).resolves.toMatchObject({ object: { id: object } });
+      await expect(
+        f.business.deliveryVersion(b, randomUUID(), signal),
+      ).rejects.toThrow();
+      const receiver = f.call(f.b);
+      await f.issue(b, receiver);
+      const siblingReference = await f.business.bindModel(b, receiver, signal);
+      const deliveryPin = {
+        kind: 'deliverable' as const,
+        objectId: object,
+        checksum,
+      };
+      await expect(
+        siblingReference.withReferences(
+          [deliveryPin],
+          signal,
+          async ([file]) => file?.object.id,
+        ),
+      ).resolves.toBe(object);
+      await expect(
+        siblingReference.withReferences(
+          [{ ...deliveryPin, checksum: 'sha256:' + 'c'.repeat(64) }],
+          signal,
+          async ([file]) => file,
+        ),
+      ).rejects.toThrow();
+      await expect(
+        f.business.enterpriseReference(b, revision, signal),
+      ).rejects.toThrow();
+      const published = await publishReference(
+        f.context,
+        {
+          origin: 'upload',
+          workspaceId,
+          requestId: randomUUID(),
+          audience: { scope: 'personal', departmentIds: [] },
+          fileName: 'source.txt',
+          mediaType: 'text/plain',
+          contentBase64: Buffer.from('employee-shared content').toString(
+            'base64',
+          ),
+        },
+        runtimeFixtureStorage(db),
+      );
+      await expect(
+        f.business.enterpriseReference(b, published.revisionId, signal),
+      ).resolves.toMatchObject({
+        selection: {
+          revisionId: published.revisionId,
+          sourceId: published.sourceId,
+        },
+      });
+      const reference = await f.business.enterpriseReference(
+        b,
+        published.revisionId,
+        signal,
+      );
+      const scheduled = f.request(f.b.address, {
+        kind: 'schedule',
+        scheduleId: 'native-schedule',
+        messageId: 'scheduled-message',
+      });
+      const proposed = f.call(f.b);
+      const call = {
+        ...proposed,
+        native: {
+          ...proposed.native,
+          scheduledOnly: true as const,
+          scheduledMessageIds: ['scheduled-message'],
+        },
+      };
+      await f.issue(scheduled, call);
+      const admission = await f.business.bindModel(scheduled, call, signal);
+      const mention = encodeEmployeeFileMention({
+        threadId: f.b.address.threadId,
+        label: 'source.txt',
+        pin: {
+          kind: 'material',
+          sourceId: published.sourceId,
+          revisionId: published.revisionId,
+          revision: reference.selection.revision,
+          checksum: reference.object.checksum,
+        },
+      });
+      const frame =
+        '[SCHEDULE REMINDER BATCH]\nNative framing\nreminders_json: ' +
+        JSON.stringify([
+          { schedule_id: 'native-schedule', reminder_prompt: mention },
+        ]);
+      const nativeMessage = {
+        id: MessageId('scheduled-message'),
+        role: 'user' as const,
+        source: { kind: 'user' as const },
+        content: [{ type: 'text' as const, text: frame }],
+      };
+      const receipt = [
+        {
+          messageId: nativeMessage.id,
+          scheduleIds: ['native-schedule'],
+          digest: createHash('sha256').update(frame).digest('hex'),
+        },
+      ];
+      const parse = createProductionFileMentionContext(
+        runtimeFixtureStorage(db),
+      );
+      const prepared = await parse(
+        call,
+        [nativeMessage],
+        new Set(),
+        signal,
+        admission,
+        receipt,
+      );
+      expect(JSON.stringify(prepared?.messages)).toContain(
+        'employee-shared content',
+      );
+      await expect(
+        parse(
+          call,
+          [
+            {
+              ...nativeMessage,
+              content: [{ type: 'text', text: frame + '\nextra' }],
+            },
+          ],
+          new Set(),
+          signal,
+          admission,
+          receipt,
+        ),
+      ).rejects.toThrow();
+      await db`update allrice_knowledge_sources set status='archived' where id=${published.sourceId}`;
+      const dispatch = vi.fn(async () => {});
+      await expect(
+        prepared?.withCurrent(signal, undefined, dispatch),
+      ).rejects.toThrow();
+      expect(dispatch).not.toHaveBeenCalled();
+      await expect(
+        f.business.enterpriseReference(b, published.revisionId, signal),
+      ).rejects.toThrow();
+    },
+  );
+});

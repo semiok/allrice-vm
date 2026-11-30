@@ -58,7 +58,7 @@ function user(context: RequestContext) {
  * expected identity, never a reusable permit or a writer transaction fence. */
 export function createProductionPersonVmAuthority(lifetime?: AbortSignal) {
   const operations = new AsyncLocalStorage<Operation>();
-  const scheduledReads = new Map<
+  const modelReads = new Map<
     string,
     {
       context: RequestContext;
@@ -132,16 +132,16 @@ export function createProductionPersonVmAuthority(lifetime?: AbortSignal) {
         stop.throwIfAborted();
         if (operation) guard(operation, stop);
         const scope = user(context);
-        const scheduled = scheduledReads.get(scope.requestId);
-        if (scheduled) {
+        const modelRead = modelReads.get(scope.requestId);
+        if (modelRead) {
           if (
             action !== 'read' ||
-            JSON.stringify(scope) !== JSON.stringify(scheduled.context)
+            JSON.stringify(scope) !== JSON.stringify(modelRead.context)
           )
             denied();
-          const caller = AbortSignal.any([stop, scheduled.signal]);
+          const caller = AbortSignal.any([stop, modelRead.signal]);
           caller.throwIfAborted();
-          await scheduled.verify(caller);
+          await modelRead.verify(caller);
           caller.throwIfAborted();
           return {
             personId: scope.actor.id,
@@ -183,21 +183,17 @@ export function createProductionPersonVmAuthority(lifetime?: AbortSignal) {
     authority,
     /** A private model call can admit its exact VM read without a browser
      * login. No write, start, stop, or other request inherits this authority. */
-    registerScheduledRead(
+    registerModelRead(
       context: RequestContext,
       signal: AbortSignal,
       verify: (active: AbortSignal) => Promise<unknown>,
     ) {
       const scope = user(context);
       active(signal).throwIfAborted();
-      if (
-        scope.requestId !== scope.sessionId ||
-        scheduledReads.has(scope.requestId)
-      )
-        denied();
-      scheduledReads.set(scope.requestId, { context: scope, signal, verify });
+      if (modelReads.has(scope.requestId)) denied();
+      modelReads.set(scope.requestId, { context: scope, signal, verify });
       return () => {
-        scheduledReads.delete(scope.requestId);
+        modelReads.delete(scope.requestId);
       };
     },
     withCurrentSelection<T>(

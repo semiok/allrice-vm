@@ -956,6 +956,7 @@ export async function readArtifact(
   context: WorkbenchPrincipal,
   sessionId: string,
   id: string,
+  lockRead = false,
 ) {
   UuidSchema.parse(id);
   const [row] = await artifactRows(
@@ -968,10 +969,19 @@ export async function readArtifact(
     sessionId,
     id,
     1,
+    undefined,
+    null,
+    true,
+    { lockObjects: lockRead },
   );
   if (!row) fail('artifact_not_found');
   const artifact = mapArtifact(row);
-  const fileAccess = await workbenchFileAccess(context, artifact.object.id, db);
+  const fileAccess = await workbenchFileAccess(
+    context,
+    artifact.object.id,
+    db,
+    lockRead,
+  );
   if (fileAccess && !fileAccess.canRead) fail('artifact_not_found');
   return artifact;
 }

@@ -28,6 +28,9 @@ import {
 const suite =
   process.env.ALLRICE_RUN_DB_INTEGRATION === '1' ? describe : describe.skip;
 const signal = new AbortController().signal;
+type TransactionSql = Parameters<
+  Parameters<DEntryTaskHostAuthority['withEvidenceWriter']>[1]
+>[0];
 
 function witness(task: DEntryTaskClaim) {
   return {
@@ -425,6 +428,56 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     );
     const reloaded = createDEntryTaskQueue(isolated.db, f.fence);
     expect((await reloaded.reserve(f.initial))?.id).not.toBe(second.id);
+  }, 30_000);
+
+  it('rechecks the complete account page when an employee is withdrawn after its rows were read', async () => {
+    const f = await setup();
+    const task = await f.prompt(f.b);
+    const db = isolated.db;
+    let withdrew = false;
+    const exposed = new Proxy(db, {
+      get(target, property, receiver) {
+        if (property !== 'begin')
+          return Reflect.get(target, property, receiver);
+        return (read: (tx: TransactionSql) => Promise<unknown>) =>
+          db.begin((tx) =>
+            read(
+              new Proxy(tx, {
+                apply(query, receiver, args) {
+                  const result = Reflect.apply(query, receiver, args);
+                  const [parts] = args;
+                  if (
+                    !Array.isArray(parts) ||
+                    !parts.some(
+                      (part) =>
+                        typeof part === 'string' &&
+                        part.includes('order by q.position limit 101'),
+                    )
+                  )
+                    return result;
+                  return Promise.resolve(result).then(async (rows) => {
+                    expect(rows).toContainEqual(
+                      expect.objectContaining({ id: task.id }),
+                    );
+                    await db`update allrice_employee_instances set archived_at=clock_timestamp()
+                  where id=${f.b.employeeInstanceId}`;
+                    withdrew = true;
+                    return rows;
+                  });
+                },
+              }),
+            ),
+          );
+      },
+    });
+    const context = { ...f.context, workspaceId: null };
+    await expect(
+      createDEntryTaskQueue(exposed).read(context),
+    ).rejects.toMatchObject({
+      code: 'authorization_denied',
+    });
+    expect(withdrew).toBe(true);
+    await expect(f.queue.read(context)).resolves.toMatchObject({ tasks: [] });
   }, 30_000);
 
   it('scopes state and mutations to the current account and deduplicates exact submissions', async () => {
