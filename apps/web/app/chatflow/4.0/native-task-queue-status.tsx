@@ -11,7 +11,9 @@ export function NativeTaskQueueStatus({
   threadId: string;
 }) {
   const tasks = queue.view?.tasks.filter(
-    (task) => task.threadId === threadId && task.state === 'queued',
+    (task) =>
+      task.threadId === threadId &&
+      (task.state === 'queued' || task.state === 'uncertain'),
   );
   if (!tasks?.length && !queue.error) return null;
   return (
@@ -21,18 +23,24 @@ export function NativeTaskQueueStatus({
         <ul>
           {tasks.map((task) => (
             <li key={task.id}>
-              <span>
-                {task.source === 'schedule' ? '自动化任务排队中' : '排队中'}
-              </span>{' '}
-              <Button
-                size="sm"
-                variant="outline"
-                type="button"
-                disabled={queue.cancelling !== null}
-                onClick={() => void queue.cancel(task.id)}
-              >
-                {queue.cancelling === task.id ? '正在取消…' : '取消'}
-              </Button>
+              {task.state === 'uncertain' ? (
+                <span role="status">等待核对执行结果</span>
+              ) : (
+                <>
+                  <span role="status">
+                    {task.source === 'schedule' ? '自动化任务排队中' : '排队中'}
+                  </span>{' '}
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    type="button"
+                    disabled={queue.cancelling !== null}
+                    onClick={() => void queue.cancel(task.id)}
+                  >
+                    {queue.cancelling === task.id ? '正在取消…' : '取消'}
+                  </Button>
+                </>
+              )}
             </li>
           ))}
         </ul>

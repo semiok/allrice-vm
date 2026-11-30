@@ -77,9 +77,6 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       leaseEpoch: 1,
     };
     let host = initial;
-    await db`insert into person_virtual_machines
-      (person_id,vm_id,organization_id,phase,disk_tier,native_created,instance_id,lease_epoch,egress_receipt)
-      values (${host.personId},${host.vmId},${host.organizationId},'running','warm',true,${host.instanceId},1,'{}')`;
     const paths = new Map<string, string>();
     const sessions = new Map<
       string,
@@ -155,6 +152,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     }
     const employeeA = await makeEmployee('Queue A');
     const employeeB = await makeEmployee('Queue B');
+    await db`insert into person_virtual_machines
+      (person_id,vm_id,organization_id,phase,disk_tier,native_created,instance_id,lease_epoch,egress_receipt)
+      values (${host.personId},${host.vmId},${host.organizationId},'running','warm',true,${host.instanceId},1,'{}')`;
     const a = await employeeA();
     const b = await employeeB();
     const queue = createDEntryTaskQueue(db);

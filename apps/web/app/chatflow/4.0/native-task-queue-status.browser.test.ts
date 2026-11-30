@@ -1,0 +1,178 @@
+import { randomUUID } from 'node:crypto';
+import { createServer, type Server } from 'node:http';
+import { createRequire } from 'node:module';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import type { Browser } from '../../../../worker/node_modules/playwright-core/index.js';
+
+const suite =
+  process.env.ALLRICE_RUN_BROWSER_INTEGRATION === '1'
+    ? describe
+    : describe.skip;
+
+suite('A4 queue display with the real hook and native button', () => {
+  let server: Server;
+  let browser: Browser;
+  let origin: string;
+
+  beforeAll(async () => {
+    const require = createRequire(import.meta.url);
+    const { build } = createRequire(require.resolve('tsx'))('esbuild');
+    const result = await build({
+      entryPoints: ['apps/web/test/native-task-queue-page.tsx'],
+      bundle: true,
+      format: 'esm',
+      platform: 'browser',
+      write: false,
+      outdir: '/fixture',
+      jsx: 'automatic',
+      loader: { '.woff2': 'dataurl', '.woff': 'dataurl', '.ttf': 'dataurl' },
+      define: { 'process.env.NODE_ENV': '"development"' },
+    });
+    const assets = new Map<string, Uint8Array>(
+      result.outputFiles.map((file: { path: string; contents: Uint8Array }) => [
+        file.path.slice(file.path.lastIndexOf('/')),
+        file.contents,
+      ]),
+    );
+    server = createServer((request, response) => {
+      const path = new URL(request.url!, origin).pathname;
+      const asset = assets.get(path);
+      if (asset) {
+        response.setHeader(
+          'Content-Type',
+          path.endsWith('.css') ? 'text/css' : 'text/javascript',
+        );
+        response.end(asset);
+        return;
+      }
+      response.setHeader('Content-Type', 'text/html');
+      response.end(
+        '<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="/native-task-queue-page.css"><div id="root"></div><script type="module" src="/native-task-queue-page.js"></script>',
+      );
+    });
+    await new Promise<void>((resolve) =>
+      server.listen(0, '127.0.0.1', resolve),
+    );
+    origin = 'http://127.0.0.1:' + (server.address() as { port: number }).port;
+    const { chromium } = createRequire(
+      new URL('../../../../worker/package.json', import.meta.url),
+    )('playwright-core');
+    browser = await chromium.launch({
+      headless: true,
+      executablePath:
+        process.env.ALLRICE_TEST_CHROME_EXECUTABLE ??
+        (process.platform === 'darwin'
+          ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
+          : chromium.executablePath()),
+    });
+  }, 30_000);
+
+  afterAll(async () => {
+    await browser?.close();
+    if (server)
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+
+  for (const width of [1440, 390])
+    for (const theme of ['light', 'dark']) {
+      it(`cancels the queued task at ${width}px in ${theme}`, async () => {
+        const page = await browser.newPage({
+          viewport: { width, height: 800 },
+        });
+        const ids = {
+          thread: randomUUID(),
+          login: randomUUID(),
+          viewer: randomUUID(),
+          other: randomUUID(),
+          organization: randomUUID(),
+        };
+        const id = randomUUID();
+        let queued = true;
+        let cancellations = 0;
+        let respond!: () => void;
+        const joined = new Promise<void>((resolve) => {
+          respond = resolve;
+        });
+        try {
+          await page.route('**/api/v1/me/native-task-queue*', async (route) => {
+            const request = route.request();
+            const url = new URL(request.url());
+            if (
+              request.headers()['x-allrice-expected-viewer-id'] !== ids.viewer
+            ) {
+              await route.fulfill({
+                status: 409,
+                json: { error: { code: 'identity_changed' } },
+              });
+              return;
+            }
+            expect(request.headers()['x-allrice-expected-session-id']).toBe(
+              ids.login,
+            );
+            if (request.method() === 'DELETE') {
+              expect(url.searchParams.get('id')).toBe(id);
+              cancellations++;
+              await joined;
+              queued = false;
+              await route.fulfill({ json: { outcome: 'cancelled' } });
+              return;
+            }
+            expect(url.searchParams.get('threadId')).toBe(ids.thread);
+            await route.fulfill({
+              json: {
+                activeLimit: 4,
+                nextCursor: null,
+                tasks: queued
+                  ? [
+                      {
+                        id,
+                        workspaceId: randomUUID(),
+                        employeeInstanceId: randomUUID(),
+                        threadId: ids.thread,
+                        source: 'prompt',
+                        state: 'queued',
+                        enqueuedAt: '2026-11-30T00:00:00.000Z',
+                      },
+                    ]
+                  : [],
+              },
+            });
+          });
+          await page.goto(
+            origin + '/?' + new URLSearchParams({ ...ids, theme }),
+          );
+          const queue = page.locator('[aria-label="任务队列"]');
+          await queue.getByText('排队中', { exact: true }).waitFor();
+          const cancel = queue.getByRole('button', {
+            name: '取消',
+            exact: true,
+          });
+          await cancel.focus();
+          await page.keyboard.press('Enter');
+          const cancelling = queue.getByRole('button', {
+            name: '正在取消…',
+            exact: true,
+          });
+          await cancelling.waitFor();
+          expect(await cancelling.isDisabled()).toBe(true);
+          respond();
+          await queue.waitFor({ state: 'detached' });
+          expect(cancellations).toBe(1);
+
+          // Change scope while the component is mounted. A response for the
+          // new cookie/scope must never expose the previous viewer's tasks.
+          await page.getByRole('button', { name: '切换测试账号' }).click();
+          await queue
+            .getByRole('alert')
+            .getByText('登录或权限已变化，请刷新工作台。')
+            .waitFor();
+          expect(await queue.getByText('排队中', { exact: true }).count()).toBe(
+            0,
+          );
+        } finally {
+          respond();
+          await page.close();
+        }
+      });
+    }
+});
