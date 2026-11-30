@@ -11,11 +11,21 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { expect, it } from 'vitest';
-import {
-  readNativeScheduleSnapshot,
-  NativeScheduleSnapshotTooLarge,
-} from '../../dsh/allrice-native-schedule-snapshot.mjs';
 import { projectNativeScheduleSnapshot } from './schedule-snapshot.js';
+
+const guestSnapshot = new URL(
+  '../../dsh/allrice-native-schedule-snapshot.mjs',
+  import.meta.url,
+);
+const { readNativeScheduleSnapshot, NativeScheduleSnapshotTooLarge } =
+  (await import(guestSnapshot.href)) as {
+    readNativeScheduleSnapshot(
+      root: string,
+      employee: string,
+      signal: AbortSignal,
+    ): Promise<unknown>;
+    NativeScheduleSnapshotTooLarge: new () => Error;
+  };
 
 it('reads only the expected committed schedule domain and projects its native records', async () => {
   const root = await mkdtemp(join(tmpdir(), 'allrice-schedule-snapshot-'));
