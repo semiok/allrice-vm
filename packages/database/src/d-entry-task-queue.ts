@@ -84,6 +84,7 @@ export type DEntryTaskExecutionTransition = Readonly<{
   previousState: DEntryTaskQueueState;
   previousAttempt: DEntryQueuedNativeAttempt | null;
   notAcceptedReceiptId: string | null;
+  acceptance: DEntryTaskNativeAcceptance | null;
   state: DEntryTaskQueueState;
   attempt: DEntryQueuedNativeAttempt | null;
   checkpoint: DEntryTaskCheckpoint | null;
@@ -149,6 +150,7 @@ function advance(
   previous: Row,
   row: Row,
   notAcceptedReceiptId: string | null = null,
+  acceptance: DEntryTaskNativeAcceptance | null = null,
 ) {
   return writer.advance({
     executionId: row.id,
@@ -157,6 +159,7 @@ function advance(
     previousState: previous.state,
     previousAttempt: nativeAttempt(previous),
     notAcceptedReceiptId,
+    acceptance,
     state: row.state,
     attempt: nativeAttempt(row),
     checkpoint: row.checkpoint,
@@ -418,7 +421,13 @@ export function createDEntryTaskQueue(
         where id=${previous.id}
         returning *`;
       if (!row) throw Error('D_ENTRY_TASK_QUEUE_LOST_TRANSITION');
-      await advance(writer, previous, row, options.notAcceptedReceiptId);
+      await advance(
+        writer,
+        previous,
+        row,
+        options.notAcceptedReceiptId,
+        options.acceptance,
+      );
       return row;
     });
   }

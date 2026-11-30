@@ -660,6 +660,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       }),
     ).toBe(true);
     expect(await f.state(job.id)).toBe('succeeded');
+    expect(f.journal.mock.lastCall?.[0]).toMatchObject({
+      state: 'succeeded',
+      previousAttempt: { messageId: armed.attempt?.attemptId, cursor: 7 },
+    });
     expect(f.send).toHaveBeenCalledTimes(1);
   }, 30_000);
 
@@ -667,7 +671,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     const f = await setup();
     await f.queue.configureAccount(f.initial.personId, 1);
     const job = await f.prompt(f.a);
-    await f.worker().dispatchOne(signal);
+    f.send.mockRejectedValueOnce(Error('lost initial native ACK'));
+    await expect(f.worker().dispatchOne(signal)).rejects.toThrow(
+      'lost initial native ACK',
+    );
     const original = f.send.mock.lastCall![0];
     f.observe.mockImplementationOnce(async (task) => ({
       ...witness(task),
@@ -689,11 +696,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     expect(resumed.id).toBe(original.id);
     expect(resumed.attempt?.attemptId).not.toBe(original.attempt?.attemptId);
     expect(checkpoint).toBe('native-checkpoint-1');
-    f.observe.mockImplementationOnce(async (task) => ({
-      ...witness(task),
-      kind: 'not-accepted',
+    const rejected = {
+      ...witness(resumed),
+      kind: 'not-accepted' as const,
       retryable: true,
-    }));
+    };
+    f.observe.mockResolvedValueOnce(rejected);
     f.resume.mockImplementationOnce(async (task) => {
       expect(task.checkpoint?.source.attemptId).toBe(
         original.attempt?.attemptId,
@@ -703,6 +711,14 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     await expect(worker.recheckUncertain(job.id, signal)).rejects.toThrow(
       'lost resume reply',
     );
+    expect(
+      f.journal.mock.calls.some(
+        ([transition]) =>
+          transition.state === 'dispatching' &&
+          transition.notAcceptedReceiptId === rejected.receiptId &&
+          transition.previousAttempt?.attemptId === resumed.attempt?.attemptId,
+      ),
+    ).toBe(true);
     expect(await f.state(job.id)).toBe('uncertain');
     await f.submitScheduled(f.b);
     expect(await worker.dispatchOne(signal)).toBe(false);
