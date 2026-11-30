@@ -319,6 +319,7 @@ export class PersonVmService
    * providers and physical store; the callbacks below never reacquire a lock. */
   createAdmissionHost(input: {
     openSql: PersonVmSqlFactory;
+    watchEntry?: PostgresPersonVmAdmissionStore['listen'];
     idleMs?: number;
     nativeActivity?: PersonVmNativeActivityPort;
     prepareIdleStop?: PersonVmPrepareIdleStop;

@@ -352,14 +352,8 @@ export function installProductionDEntrySource(input: {
           const { binding } = current.view.receipt;
           const employee = identity.employeeInstanceId;
           const threadId = routeThread(binding, identity);
-          // Gate on the existing proof for this exact local owner/employee.
-          // The refresh uses its actual authenticated graph and current route.
-          if (!threadId)
-            input.startup.assertVerifiedEditor(
-              binding,
-              current.signal,
-              employee,
-            );
+          // A stale cache entry must not prevent the exact running owner
+          // from proving its authenticated graph and model route again.
           const proof = await input.startup.ensureVerifiedEditor(
             context,
             binding,
