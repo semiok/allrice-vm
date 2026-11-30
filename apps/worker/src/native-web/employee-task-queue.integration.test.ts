@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import type { TransactionSql } from 'postgres';
 import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
 import {
   authenticateSession,
@@ -29,6 +28,9 @@ import {
 const suite =
   process.env.ALLRICE_RUN_DB_INTEGRATION === '1' ? describe : describe.skip;
 const signal = new AbortController().signal;
+type TransactionSql = Parameters<
+  Parameters<DEntryTaskHostAuthority['withEvidenceWriter']>[1]
+>[0];
 
 function witness(task: DEntryTaskClaim) {
   return {
