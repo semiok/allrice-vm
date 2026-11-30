@@ -3,7 +3,10 @@ import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client';
 import type { Context } from '@deepseek-ai/cordis';
 import type {} from '@deepseek-ai/dsh-client-ui-workspace/client';
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar-right/client';
-import type { DEntrySelectionInput } from '@allrice/contracts';
+import {
+  DEntrySelectionInputSchema,
+  type DEntrySelectionInput,
+} from '@allrice/contracts';
 import {
   employeeChoice,
   sessionEmployeeKey,
@@ -23,6 +26,8 @@ import { bindEmployeeBrandMedia } from './employee-brand-media';
 import { bindEmployeePluginCarrier } from './employee-plugin-carrier';
 import { trackEmployeePluginSelection } from './employee-plugin-carrier-selection';
 import { readEmployeePluginGrant } from './employee-plugin-carrier-http';
+import { bindEmployeeAccountPanels } from './employee-account-panels';
+import { bindEmployeeAutomations } from './employee-automations';
 
 export interface EmployeeAccountActiveRoot {
   readonly root: AccountWorkbenchRoot;
@@ -57,7 +62,8 @@ export interface EmployeeAccountQueuePort {
 export interface EmployeeAccountWorkbenchPort {
   readonly principal: AccountWorkbenchPrincipal;
   readonly signal: AbortSignal;
-  readonly initial: DEntrySelectionInput & { threadId: string };
+  readonly initial: DEntrySelectionInput;
+  readonly loginSessionId?: string;
   readonly sidebar: Pick<
     EmployeeSidebarPort,
     'createEmployee' | 'management' | 'openArchive' | 'openEmployeeSettings'
@@ -75,7 +81,14 @@ export interface EmployeeAccountWorkbenchPort {
     ctx: Context,
     selection: EmployeeAccountSelection,
   ): void;
+  onSelectionCommitted?(selection: DEntrySelectionInput): void;
   readonly queue?: EmployeeAccountQueuePort;
+}
+
+declare global {
+  interface Window {
+    __ALLRICE_ACCOUNT_WORKBENCH__?: EmployeeAccountWorkbenchPort;
+  }
 }
 
 declare module '@deepseek-ai/cordis' {
@@ -276,6 +289,11 @@ export function bindEmployeeAccountWorkbench(
         }
         previous.clearSelected?.();
         publish();
+        port.onSelectionCommitted?.({
+          workspaceId: root.target.workspaceId,
+          employeeInstanceId: root.target.employeeInstanceId,
+          threadId: root.target.threadId,
+        });
         return true;
       }
 
@@ -401,6 +419,38 @@ export function bindEmployeeAccountWorkbench(
       bindEmployeeBrandMedia(native);
       const selection = { getSnapshot: getSelected, subscribe };
       native.provide('allriceEmployeeAccountSelection', selection);
+      if (port.loginSessionId) {
+        bindEmployeeAccountPanels(native, port, selection);
+        bindEmployeeAutomations(native, {
+          create: (employee) =>
+            select(
+              {
+                workspaceId: employee.workspaceId,
+                employeeInstanceId: employee.id,
+              },
+              true,
+            ),
+          open: (employee, threadId) =>
+            select(
+              {
+                workspaceId: employee.workspaceId,
+                employeeInstanceId: employee.id,
+                threadId,
+              },
+              false,
+            ),
+        });
+        window.addEventListener(
+          'allrice-account-navigate',
+          (event) => {
+            const result = DEntrySelectionInputSchema.safeParse(
+              (event as CustomEvent).detail,
+            );
+            if (result.success) select(result.data, false);
+          },
+          { signal: active },
+        );
+      }
       port.bindWorkspaceContributions?.(native, selection);
       publish();
       // The first catalog may already be loaded. Keep it ahead of the native

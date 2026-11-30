@@ -102,6 +102,32 @@ function workerBase() {
   return base;
 }
 
+/** Account controls share the configured Worker and the original login
+ * credential. The Worker checks the account admission on every request. */
+export function requestAccountWorkbench(
+  input: Pick<WorkerRequest, 'token' | 'context' | 'signal'>,
+  operation: 'bootstrap' | 'select' | 'rpc' | 'bundle',
+  fields: Record<string, unknown>,
+) {
+  input.signal.throwIfAborted();
+  return requestWorker(
+    input.signal,
+    new URL('/internal/d-entry/account/' + operation, workerBase()),
+    {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer ' + input.token,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        ...fields,
+        organizationId: input.context.organizationId,
+      }),
+    },
+    { allowExpired: operation === 'rpc' },
+  );
+}
+
 export function requestDEntryProfile(
   input: {
     token: string;

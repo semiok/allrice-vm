@@ -10,7 +10,7 @@ import {
   useSyncExternalStore,
   type ReactNode,
 } from 'react';
-import { Button, Modal } from '@deepseek-ai/dsh-client-ui-primitives';
+import { Button } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
   defaultUserPreferences,
   type DEntryIdentity,
@@ -43,6 +43,7 @@ import {
   type DirectoryPrincipal,
 } from './employee-outer-sidebar';
 import styles from './employee-native-page.module.css';
+import { EmployeeEntryTransition } from './employee-entry-transition';
 
 type Controller = {
   retire(): Promise<boolean>;
@@ -897,33 +898,6 @@ export function EmployeeNativeFrameShell({
         </div>
       )}
     </EmployeeOuterSidebar>
-  );
-}
-
-const subscribeToPortal = () => () => {};
-const browserHasPortal = () =>
-  typeof document !== 'undefined' && !!document.body;
-const serverHasPortal = () => false;
-
-export function EmployeeEntryTransition({ children }: { children: ReactNode }) {
-  const canPortal = useSyncExternalStore(
-    subscribeToPortal,
-    browserHasPortal,
-    serverHasPortal,
-  );
-  // rc.2 Modal portals to document.body. Keep the waiting copy visible through
-  // SSR and hydration, then give browser focus and keyboard ownership to Modal.
-  if (!canPortal) return children;
-  return (
-    <Modal
-      open
-      headless
-      title="打开员工工作台"
-      className={styles.transition}
-      onClose={() => {}}
-    >
-      {children}
-    </Modal>
   );
 }
 

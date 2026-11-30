@@ -566,7 +566,11 @@ export function createEmployeePanelsHttpResolver<T>(
   resolve: (
     nativeSessionId: string,
     snapshot: T,
-  ) => { selection: DEntrySelectionInput; viewerId: string } | null,
+  ) => {
+    selection: DEntrySelectionInput;
+    viewerId: string;
+    signal?: AbortSignal;
+  } | null,
   lifetimeSignal: AbortSignal,
   options: Pick<
     EmployeePanelsHttpOptions,
@@ -580,7 +584,9 @@ export function createEmployeePanelsHttpResolver<T>(
       ? createEmployeePanelsHttpClient(value.selection, {
           ...options,
           expectedViewerId: UuidSchema.parse(value.viewerId),
-          lifetimeSignal,
+          lifetimeSignal: value.signal
+            ? AbortSignal.any([lifetimeSignal, value.signal])
+            : lifetimeSignal,
         })
       : null;
   };
