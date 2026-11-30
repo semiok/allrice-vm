@@ -18,6 +18,7 @@ suite('4.1 single-document workbench entry', () => {
     } = await build({
       stdin: {
         contents: `
+          import '../../styles/base.css';
           import { createRoot, hydrateRoot } from 'react-dom/client';
           import { renderToString } from 'react-dom/server.browser';
           import { EmployeeAccountOpening, EmployeeEntryTransition } from './employee-entry-transition';
@@ -87,11 +88,18 @@ suite('4.1 single-document workbench entry', () => {
             return route.fulfill({
               contentType: 'text/html; charset=utf-8',
               body: `<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">
-                <style>html { scrollbar-gutter: stable; overflow-y: scroll }</style>
+                <style>::-webkit-scrollbar { width: 15px }</style>
                 <link rel="stylesheet" href="/entry.css"><div id="root"></div>
-                <script type="module" src="/entry.js"></script>`,
+                ${path === '/scrollbar-baseline' ? '' : '<script type="module" src="/entry.js"></script>'}`,
             });
           });
+          phase = 'checking the classic scrollbar baseline';
+          await page.goto('http://entry.test/scrollbar-baseline');
+          expect(
+            await page.evaluate(
+              () => window.innerWidth - document.documentElement.clientWidth,
+            ),
+          ).toBe(15);
           for (const stage of ['portal', 'before-hydration']) {
             phase = 'measuring ' + stage;
             await page.goto('http://entry.test/' + stage);

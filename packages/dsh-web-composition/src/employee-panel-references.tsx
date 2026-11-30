@@ -80,7 +80,10 @@ export function employeePanelReferences() {
 }
 
 export function apply(ctx: Context) {
-  const account = window.__ALLRICE_ACCOUNT_WORKBENCH__;
+  const account =
+    typeof window === 'undefined'
+      ? undefined
+      : window.__ALLRICE_ACCOUNT_WORKBENCH__;
   const legacyLifetime = (
     globalThis as typeof globalThis & {
       __ALLRICE_D_ENTRY_LIFETIME__?: AbortSignal;

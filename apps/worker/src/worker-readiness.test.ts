@@ -74,6 +74,7 @@ async function host(options: { detail?: string; arrivals?: number } = {}) {
     personVmDeleteHttp: { handle: async () => false },
     dEntryProfile: { handle: async () => false },
     dEntryPageRpc: { handle: async () => false },
+    dEntryAccount: { handle: async () => false },
     dEntryHttp: async () => false,
     nativeRunDiagnosticsHttp: async () => false,
     stopping: false,

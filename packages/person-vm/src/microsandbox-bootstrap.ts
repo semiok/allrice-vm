@@ -221,6 +221,16 @@ function operationScopedProbe(
   });
 }
 
+function retainedJob(job: PersonVmManagedJob): PersonVmManagedJob {
+  return Object.freeze({
+    binding: job.binding,
+    jobId: job.jobId,
+    wait: job.wait,
+    observeExit: job.observeExit,
+    cancelAndWait: job.cancelAndWait,
+  });
+}
+
 /** One exact native exec/wait/logs/cleanup kernel. Only the probe view binds
  * ordinary reads to an operation scope; bootstrap transfers the retained job
  * to its runtime owner, whose caller signal controls the long-lived wait. */
@@ -539,13 +549,7 @@ export async function bootstrapMicrosandbox(input: {
       employee ? 'hot-retained' : 'bootstrap-retained',
       dispatch,
     );
-    return Object.freeze({
-      binding: job.binding,
-      jobId: job.jobId,
-      wait: job.wait,
-      observeExit: job.observeExit,
-      cancelAndWait: job.cancelAndWait,
-    });
+    return retainedJob(job);
   }
   async function run(commandSpec: PersonVmGuestCommand) {
     const job = await spawn(commandSpec);
@@ -884,7 +888,7 @@ export function microsandboxPreparedLauncher(
         'allrice-public-proxy',
         ...argv,
       ];
-    return spawnMicrosandboxJob(
+    const job = await spawnMicrosandboxJob(
       input,
       {
         executable: plan.launcher,
@@ -895,5 +899,6 @@ export function microsandboxPreparedLauncher(
       input.retained,
       dispatch,
     );
+    return retainedJob(job);
   };
 }

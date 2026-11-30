@@ -87,12 +87,12 @@ it('copies the sealed template into the exact account mount and reuses an unchan
   const initial = await lstat(f.target);
   expect(initial.mode & 0o777).toBe(0o600);
   expect(initial.nlink).toBe(1);
-  expect(await readFile(f.target)).toEqual(f.contents);
+  expect(f.contents.equals(await readFile(f.target))).toBe(true);
   expect(f.disk.inspect).toHaveBeenCalledWith(f.binding.vmId, signal);
   await f.provision();
   expect((await lstat(f.target)).ino).toBe(initial.ino);
   expect((await lstat(f.path)).ino).not.toBe(initial.ino);
-  expect(await readFile(f.path)).toEqual(f.contents);
+  expect(f.contents.equals(await readFile(f.path))).toBe(true);
 });
 
 it('settles the exact staging hardlink after a crash between link and unlink', async () => {
@@ -143,7 +143,7 @@ it('refuses template digest drift and an existing account path that is a symlink
   await symlink(f.path, f.target);
   await expect(f.provision()).rejects.toBeInstanceOf(Error);
   expect((await lstat(f.target)).isSymbolicLink()).toBe(true);
-  expect(await readFile(f.path)).toEqual(f.contents);
+  expect(f.contents.equals(await readFile(f.path))).toBe(true);
 });
 
 it('never replaces an existing changed work filesystem on a fresh create path', async () => {
