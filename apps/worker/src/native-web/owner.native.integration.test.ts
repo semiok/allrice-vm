@@ -2020,12 +2020,14 @@ it.skipIf(!cli)(
     expect(f.kills()).toBe(0);
   },
 );
-it.skipIf(!cli).each(['crash', 'close'] as const)(
+it.skipIf(!cli).each(['crash', 'close', 'invalid observation'] as const)(
   'joins the startup waiter before switching a ready real native owner to observation: %s',
   { tags: [tag], timeout: 30000 },
   async (reason) => {
     const watching = deferred<AbortSignal>();
-    const startupSignals: AbortSignal[] = [];
+    const resumeExactWait = deferred<AbortSignal>();
+    const invalidObservation = deferred<void>();
+    const waitSignals: AbortSignal[] = [];
     const f = await setup((scope) => {
       const launch = scope.launch.bind(scope);
       scope.launch = async (...args) => {
@@ -2033,17 +2035,25 @@ it.skipIf(!cli).each(['crash', 'close'] as const)(
         return {
           ...job,
           async wait(active) {
-            startupSignals.push(active);
+            const starting = waitSignals.length === 0;
+            waitSignals.push(active);
+            if (!starting) resumeExactWait.resolve(active);
             try {
               return await job.wait(active);
             } finally {
-              expect(active.aborted).toBe(true);
+              if (starting) expect(active.aborted).toBe(true);
             }
           },
-          observeExit(active) {
-            expect(startupSignals).toHaveLength(1);
-            expect(startupSignals[0]?.aborted).toBe(true);
+          async observeExit(active, connectionLost) {
+            expect(waitSignals).toHaveLength(1);
+            expect(waitSignals[0]?.aborted).toBe(true);
             watching.resolve(active);
+            if (reason === 'invalid observation') {
+              await invalidObservation.promise;
+              throw new Error('invalid job state from the observer');
+            }
+            if (!connectionLost.aborted)
+              await once(connectionLost, 'abort', { signal: active });
             return job.wait(active);
           },
         };
@@ -2053,8 +2063,15 @@ it.skipIf(!cli).each(['crash', 'close'] as const)(
     expect(f.owner.controlReady()).toBe(true);
     expect(observing.aborted).toBe(false);
     expect(f.owner.jobExited.aborted).toBe(false);
-    if (reason === 'crash') {
+    if (reason !== 'close') {
       const delivered = once(f.owner.jobExited, 'abort');
+      if (reason === 'invalid observation') {
+        invalidObservation.resolve();
+        expect(await resumeExactWait.promise).toBe(observing);
+        expect(f.owner.revoked.aborted).toBe(true);
+        expect(f.owner.controlReady()).toBe(false);
+        expect(f.owner.jobExited.aborted).toBe(false);
+      }
       f.child.kill('SIGKILL');
       await delivered;
       const retired = f.owner.retireAfterJobExit(f.owner.binding);

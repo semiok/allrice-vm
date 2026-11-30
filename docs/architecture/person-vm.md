@@ -75,7 +75,7 @@ postgres.js 3.4.9的`release()`无条件把reserved连接标回可用，FATAL关
 
 `scope.launch({executable,args,env?,workdir?})` 只能在 person init 成功后调用，执行固定 `plan.launcher <native executable> ...argv`，env 合并固定 plan.env，冲突拒绝。返回 `PersonVmManagedJob{binding,jobId,wait(signal),cancelAndWait(signal)}`；wait 返回 `{exitCode,timedOut}`。handle 精确绑定 sandbox/job，可由 native owner 持有以完成读取/取消，不能启动新命令；其 cleanup 不依赖已撤销本人的普通权限。公开 native wait 先输出 JobExit JSON 再以 guest code 退出，所以仅该内部调用允许读取正常非零 CLI 退出的 stdout，严格核 code/success/timed_out；spawn、abort、signal、超限或无合法 JSON 都不算 join。cancelAndWait 即 exact kill + wait，kill 失败仍试 wait，CLI 被杀或 wait 超时本身不证明 guest 完成。host 应给 start/prewarm 传入覆盖启动预算的 AbortSignal；原生 wait 的超时不杀 job，本适配以该信号取消等待再执行 kill+wait，不声称已设置原生 job deadline。`jobCleanupTimeoutMs` 为 host 可信配置（默认10000ms），独立于已取消 startup signal；未知 job ID/通信/完成状态走现有 revoke→native stop/status，仅确认停止才 detach，不能扫描猜 id、重放 initializer 或报告 ready。
 
-原生 Web owner 在控制通道就绪前保留原生精确等待。就绪后先回收启动时的宿主等待进程，再用公开 `msb inspect NAME --job ID --format json` 检查原 job。控制通道正常时每 60 秒短时检查，单次检查失败不会撤销正常的控制通道。控制通道断开时，回收在途检查并立即恢复对原 job 的精确等待，直到退出或宿主回收。只有对原 job 的精确 `wait` 给出退出回执才证明 guest 已退出，传输丢失或检查结果未知仍走原有隔离和清理路径。
+原生 Web owner 在控制通道就绪前保留原生精确等待。就绪后先回收启动时的宿主等待进程，再用公开 `msb inspect NAME --job ID --format json` 检查原 job。控制通道正常时每 60 秒短时检查，单次检查超时或命令失败后仍保留控制通道。断开控制通道会回收在途检查，并立即恢复对原 job 的精确等待，直到退出或宿主回收。检查结果无效时撤销业务访问，同时恢复精确等待以便回收员工槽位。只有对原 job 的精确 `wait` 给出退出回执才证明 guest 已退出。
 
 同一 running start 入口只重核 readiness，**不重跑 person init**。MET273 运行中新员工须由真实 running owner 继续用已安装 launcher/env，不可复用过期 starting scope 或重配活跃 cgroup。本 kernel 不建立 DSH 控制通道/guest header 身份；273 必须实际装配 native owner、认证 editor/send ready、独立员工 homes/配置/会话与所有 launcher。未装配时不得返回 ready。此片不证明 MET26702 镜像内没有抢跑 producer、04 exact-child/OOM、实际2G运行读回、n2-B全 producer/20min 或组织撤权；真实联验另排，协议 fixture 不作产品启动验收。
 

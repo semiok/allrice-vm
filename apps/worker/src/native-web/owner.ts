@@ -926,7 +926,7 @@ export async function openNativeWebOwner(input: {
       : waitAbort.signal;
     nativeWait = Promise.resolve()
       .then(() => started.wait(startingWait))
-      .catch((error: unknown) => {
+      .catch(async (error: unknown) => {
         if (
           !observeExit ||
           !serviceReady.signal.aborted ||
@@ -935,7 +935,15 @@ export async function openNativeWebOwner(input: {
           throw error;
         // The CLI runner has joined the cancelled startup waiter. The ready
         // service now needs only sparse checks and a check on carrier loss.
-        return observeExit(waitAbort.signal, carrier.signal);
+        try {
+          return await observeExit(waitAbort.signal, carrier.signal);
+        } catch (observationError) {
+          if (waitAbort.signal.aborted) throw observationError;
+          // An invalid observation revokes access, but the exact original job
+          // can still exit later and release the employee slot.
+          lost(observationError);
+          return started.wait(waitAbort.signal);
+        }
       });
     void nativeWait.then(
       () => {
