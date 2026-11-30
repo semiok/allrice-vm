@@ -283,8 +283,7 @@ export function createStageAAccountWorkbenchOwner(input: {
                   signal,
                   async (id, active, beforeNativeWrite) => {
                     if ('title' in change) {
-                      const existing = await history.readTitle(id, active);
-                      if (existing === change.title) return { title: existing };
+                      // An explicit rename pins even an identical automatic title.
                       await beforeNativeWrite();
                       await history.rename(id, change.title, active);
                       const title = await history.readTitle(id, active);
