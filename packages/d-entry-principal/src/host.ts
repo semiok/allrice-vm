@@ -271,6 +271,7 @@ class Scope implements Projection {
     chain: ReadonlyMap<SessionId, SessionSummary>;
     followId?: string;
     stop: AbortController;
+    signal: AbortSignal;
     checkingDelivery: boolean;
   }>();
   private followTimer?: ReturnType<typeof setTimeout>;
@@ -491,8 +492,28 @@ class Scope implements Projection {
       }
     }
   }
+  private deliveryFollow(followId: string) {
+    for (const follow of this.follows) {
+      if (follow.followId === followId) return follow;
+    }
+  }
+  canDeliverFollowConfirmation(followId: string) {
+    const follow = this.deliveryFollow(followId);
+    if (!follow || follow.signal.aborted) return false;
+    if (this.pendingFollowRead()) {
+      // A hint or another catalog read can start after the reply is queued.
+      // Recheck off the control pump before handing the reply to the wire.
+      this.confirmFollowDelivery(followId);
+      return false;
+    }
+    if (this.archivedFollow(follow.chain)) {
+      this.withdrawFollow(follow.stop, followId);
+      return false;
+    }
+    return true;
+  }
   confirmFollowDelivery(followId: string) {
-    const follow = [...this.follows].find((row) => row.followId === followId);
+    const follow = this.deliveryFollow(followId);
     if (!follow) {
       this.notice({
         type: 'follow-revoked',
@@ -501,9 +522,9 @@ class Scope implements Projection {
       });
       return;
     }
-    if (follow.checkingDelivery || follow.stop.signal.aborted) return;
+    const { signal } = follow;
+    if (follow.checkingDelivery || signal.aborted) return;
     follow.checkingDelivery = true;
-    const signal = AbortSignal.any([this.abort.signal, follow.stop.signal]);
     // Keep the control uplink responsive to close while the catalog is read.
     void this.own(async () => {
       try {
@@ -524,7 +545,9 @@ class Scope implements Projection {
       } finally {
         follow.checkingDelivery = false;
       }
-    }).catch(() => this.withdrawFollow(follow.stop, followId));
+    }).catch(() => {
+      if (!signal.aborted) this.withdrawFollow(follow.stop, followId);
+    });
   }
   private fenceFollowSession(id: SessionId, current: SessionSummary) {
     for (const { chain, stop, followId } of this.follows) {
@@ -589,7 +612,12 @@ class Scope implements Projection {
   pendingFollowRead() {
     return this.pendingPageRefresh ?? this.followRead ?? this.catalogReading;
   }
-  watchFollow(args: unknown, stop: AbortController, followId?: string) {
+  watchFollow(
+    args: unknown,
+    stop: AbortController,
+    signal: AbortSignal,
+    followId?: string,
+  ) {
     const address = followAddress(args);
     if (!address) return;
     const chain = new Map<SessionId, SessionSummary>();
@@ -608,7 +636,13 @@ class Scope implements Projection {
     while (item && !chain.has(item.sessionId)) {
       chain.set(item.sessionId, { ...item });
       if (item.origin !== 'subagent') {
-        const follow = { chain, stop, followId, checkingDelivery: false };
+        const follow = {
+          chain,
+          stop,
+          signal,
+          followId,
+          checkingDelivery: false,
+        };
         this.follows.add(follow);
         this.scheduleFollowRead();
         return {
@@ -1069,7 +1103,13 @@ class PrincipalService extends TypertRemoteService {
           if (!gate.abort.signal.aborted) throw error;
           break;
         }
-        if (!gate.abort.signal.aborted) yield notice;
+        if (gate.abort.signal.aborted) break;
+        if (
+          notice.type === 'follow-delivery-confirmed' &&
+          !scope.canDeliverFollowConfirmation(notice.followId)
+        )
+          continue;
+        yield notice;
       }
       if (opened && withdrawn && !signal.aborted)
         yield { type: 'revoked', scopeId: issue.scopeId };
@@ -1518,7 +1558,7 @@ class PrincipalService extends TypertRemoteService {
             );
           if (endpoint === 'session/follow') {
             const followId = UuidSchema.optional().parse(raw.followId);
-            followWatch = scope.watchFollow(args, follow, followId);
+            followWatch = scope.watchFollow(args, follow, active, followId);
             if (followWatch) {
               followDeliveryId = followId;
               followWatch.assertNotArchived();

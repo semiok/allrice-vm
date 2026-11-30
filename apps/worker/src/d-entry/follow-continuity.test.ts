@@ -381,7 +381,7 @@ it.each([true, false])(
   12_000,
 );
 
-it.each(['cold', 'deleted'] as const)(
+it.each(['cold', 'deleted', 'reply-queued-before-delete'] as const)(
   'holds a Worker-buffered child frame during a native catalog refresh (%s)',
   async (transition) => {
     const f = await fixture();
@@ -392,10 +392,13 @@ it.each(['cold', 'deleted'] as const)(
     const releaseMarker = deferred();
     const nativeReadStarted = deferred();
     const releaseNativeRead = deferred();
+    const replyQueued = deferred();
+    const releaseReply = deferred();
     closes.push(async () => {
       releaseChunk.resolve();
       releaseMarker.resolve();
       releaseNativeRead.resolve();
+      releaseReply.resolve();
     });
     const child = summary('child', 'root').sessionId;
     f.host.catalog.followFrames = async function* (id) {
@@ -403,8 +406,26 @@ it.each(['cold', 'deleted'] as const)(
       await releaseChunk.promise;
       yield chunk(0);
     };
+    let holdReply = false;
+    if (transition === 'reply-queued-before-delete') {
+      const scopes = f.host.host.allricePrincipal.scopes;
+      const set = scopes.set.bind(scopes);
+      vi.spyOn(scopes, 'set').mockImplementation((id, scope) => {
+        const nextNotice = scope.nextNotice.bind(scope);
+        vi.spyOn(scope, 'nextNotice').mockImplementation(async (signal) => {
+          const notice = await nextNotice(signal);
+          if (holdReply && notice.type === 'follow-delivery-confirmed') {
+            replyQueued.resolve();
+            await releaseReply.promise;
+          }
+          return notice;
+        });
+        return set(id, scope);
+      });
+    }
     const channel = await connect(f);
     await channel.follow('child', 'root');
+    holdReply = true;
     observation.marker.mockImplementationOnce(async () => {
       atMarker.resolve();
       await releaseMarker.promise;
@@ -413,6 +434,10 @@ it.each(['cold', 'deleted'] as const)(
     await atMarker.promise;
     releaseChunk.resolve();
     await watch.pulled.promise;
+    if (transition === 'reply-queued-before-delete') {
+      releaseMarker.resolve();
+      await replyQueued.promise;
+    }
     f.host.catalog.items = f.host.catalog.items.flatMap((row) =>
       row.sessionId !== child
         ? [row]
@@ -429,6 +454,7 @@ it.each(['cold', 'deleted'] as const)(
     f.host.host.emit('api-session/removed', child);
     await nativeReadStarted.promise;
     releaseMarker.resolve();
+    releaseReply.resolve();
     await watch.checking.promise;
     await nextTurn();
     expect(traffic).not.toHaveBeenCalled();
