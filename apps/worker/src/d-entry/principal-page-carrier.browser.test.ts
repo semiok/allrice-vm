@@ -267,6 +267,7 @@ it
     'cross-retain-reconnect-login',
     'outer-sidebar-retain',
     'outer-sidebar-background-prewarm',
+    'outer-sidebar-background-prewarm-close',
     'outer-sidebar-warm-threads',
     'outer-sidebar-automations',
     'outer-sidebar-startup-empty',
@@ -310,7 +311,11 @@ it
     const bench = coldAssets && process.env.ALLRICE_RUN_ASSET_BENCH;
     const stall = scenario === 'stall';
     const outerSidebar = scenario.startsWith('outer-sidebar');
-    const backgroundPrewarm = scenario === 'outer-sidebar-background-prewarm';
+    const backgroundPrewarm = scenario.startsWith(
+      'outer-sidebar-background-prewarm',
+    );
+    const closeDuringPrewarm =
+      scenario === 'outer-sidebar-background-prewarm-close';
     const startupSelection = scenario.startsWith('outer-sidebar-startup-');
     const unopenedAutomation = scenario === 'outer-sidebar-automations';
     const automation =
@@ -591,12 +596,20 @@ it
         await f.registerOtherEmployee(),
         await f.registerOtherEmployee(),
       );
-    if (backgroundPrewarm)
+    if (backgroundPrewarm) {
       for (let index = 0; index < 6; ++index)
         employees.push(await f.registerOtherEmployee());
+      const running = employees[0]!.host.catalog;
+      running.items = running.items.map((row) =>
+        row.sessionId === summary('root').sessionId
+          ? { ...row, running: true }
+          : row,
+      );
+    }
     const prewarmStarts: string[] = [];
     const firstPrewarm = deferred();
     const releasePrewarm = deferred();
+    const joinedPrewarm = deferred();
     if (backgroundPrewarm) {
       closes.push(async () => releasePrewarm.resolve());
       f.setFixtureBackgroundReadiness(
@@ -3150,10 +3163,32 @@ it
       expect(await editor.innerText()).toBe('首屏预热期间保留的草稿');
 
       const inFlight = employees[0]!.identity;
+      if (closeDuringPrewarm) {
+        await page.close({ runBeforeUnload: true });
+        await joinedPrewarm.promise;
+        await expect
+          .poll(() =>
+            [...f.pageSignals.values()].every((signal) => signal.aborted),
+          )
+          .toBe(true);
+        await expect
+          .poll(() =>
+            [...pageSockets.values()].every((socket) => socket.destroyed),
+          )
+          .toBe(true);
+        expect(prewarmStarts).toHaveLength(1);
+        expect(unary).not.toContain('session/create');
+        await context.close();
+        return;
+      }
       await open(inFlight);
       expect(page.url()).toBe(firstUrl);
       releasePrewarm.resolve();
       await selected(inFlight);
+      await workbench
+        .getByRole('button', { name: /停止生成|Stop generating/ })
+        .first()
+        .waitFor();
       expect(employeeOpens.get(inFlight.employeeInstanceId)).toBe(1);
       await expect
         .poll(() => prewarmStarts.length, { timeout: 15_000 })
@@ -3202,15 +3237,55 @@ it
         employeeOpens.has(employees.at(-1)!.identity.employeeInstanceId),
       ).toBe(false);
 
-      const output = process.env.ALLRICE_PREWARM_SCREENSHOTS;
-      if (output)
+      const output =
+        process.env.ALLRICE_RUN_PREWARM_SHOTS === '1'
+          ? await mkdtemp(join(tmpdir(), 'allrice-prewarm-shots-'))
+          : undefined;
+      if (output) {
         await page.screenshot({
-          path: join(output, 'prewarm-ready.png'),
+          path: join(output, 'prewarm-five-slots.png'),
           animations: 'disabled',
         });
+        console.info('EMPLOYEE_BACKGROUND_PREWARM_SHOTS', output);
+      }
+
+      const sixth = employees[4]!.identity;
+      const running = pageSockets.get(inFlight.employeeInstanceId)!;
+      const active = pageSockets.get(f.identity.employeeInstanceId)!;
+      // The oldest parked slot is still generating, so hover must retire
+      // the next idle one and only spend the replacement after close.
+      const oldestIdle = pageSockets.get(
+        employees[1]!.identity.employeeInstanceId,
+      )!;
+      const entry = page.locator(
+        `[data-row-key="workspace:${sixth.employeeInstanceId}"]`,
+      );
+      await entry.hover();
+      await expect
+        .poll(() => employeeOpens.get(sixth.employeeInstanceId), {
+          timeout: 12_000,
+        })
+        .toBe(1);
+      expect(running.destroyed).toBe(false);
+      expect(active.destroyed).toBe(false);
+      expect(oldestIdle.destroyed).toBe(true);
+      expect(prewarmStarts.at(-1)).toBe(sixth.employeeInstanceId);
+      await expect
+        .poll(() => documentLoads, { timeout: 15_000 })
+        .toBe(before.documentLoads + 1);
+      expect(await page.locator('iframe').count()).toBeLessThanOrEqual(5);
+      expect(page.url()).toBe(firstUrl);
+      expect(await page.locator('html').getAttribute('data-wait-count')).toBe(
+        '0',
+      );
       console.info(
         'EMPLOYEE_BACKGROUND_PREWARM',
-        JSON.stringify({ timings, ...before, creates: 0 }),
+        JSON.stringify({
+          timings,
+          ...before,
+          creates: 0,
+          retainedRunningSlot: true,
+        }),
       );
       f.loginRevoked.abort();
       await expect

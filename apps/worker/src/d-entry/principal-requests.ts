@@ -412,7 +412,9 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
         : undefined;
       if (
         backgroundSource &&
-        (!source ||
+        (!source?.root ||
+          source.identity.organizationId !== original.identity.organizationId ||
+          source.identity.personId !== original.identity.personId ||
           source.sessionId !== original.context.sessionId ||
           source.identity.workspaceId !== original.identity.workspaceId ||
           source.identity.employeeInstanceId ===

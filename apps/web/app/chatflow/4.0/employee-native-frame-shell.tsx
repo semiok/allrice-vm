@@ -204,8 +204,10 @@ export function EmployeeNativeFrameShell({
     documentVisible,
     serverVisible,
   );
-  const [hoveredEmployee, setHoveredEmployee] = useState<string>();
-  const [focusedEmployee, setFocusedEmployee] = useState<string>();
+  const [interest, setInterest] = useState<{
+    employeeId: string;
+    kind: 'pointer' | 'focus';
+  }>();
   const prewarmed = useRef(new Set<string>());
   const lastForegroundAction = useRef(0);
   const pageLeaving = useRef(false);
@@ -1081,11 +1083,11 @@ export function EmployeeNativeFrameShell({
         workspaceId === principal.workspaceId &&
         !occupied.has(employeeInstanceId),
     );
-    const interest = hoveredEmployee ?? focusedEmployee;
     const hovered =
       prewarmCatalog.employeeCount > employeeFrameLimit && interest
         ? catalog.find(
-            ({ employeeInstanceId }) => employeeInstanceId === interest,
+            ({ employeeInstanceId }) =>
+              employeeInstanceId === interest.employeeId,
           )
         : undefined;
     const target =
@@ -1107,11 +1109,16 @@ export function EmployeeNativeFrameShell({
         principalRef.current !== principal ||
         replacingLogin.current ||
         leavingWorkspace.current ||
-        interactionBlocked.current ||
-        retainedSelection.current ||
-        pendingSelectionProof.current !== undefined
+        interactionBlocked.current
       )
         return;
+      if (
+        retainedSelection.current ||
+        pendingSelectionProof.current !== undefined
+      ) {
+        timer = window.setTimeout(start, prewarmSpacing);
+        return;
+      }
       const quietFor = performance.now() - lastForegroundAction.current;
       const quietDelay = hovered ? prewarmDwell : prewarmIdleDelay;
       if (quietFor < quietDelay) {
@@ -1163,8 +1170,7 @@ export function EmployeeNativeFrameShell({
   }, [
     blockedByDialog,
     drawer,
-    focusedEmployee,
-    hoveredEmployee,
+    interest,
     outerSidebar,
     pageVisible,
     pool,
@@ -1379,8 +1385,12 @@ export function EmployeeNativeFrameShell({
       command={command}
       onPrewarmTargets={setPrewarmTargets}
       onEmployeeInterest={(employeeId, kind) => {
-        if (kind === 'pointer') setHoveredEmployee(employeeId);
-        else setFocusedEmployee(employeeId);
+        setInterest((current) => {
+          if (!employeeId) return current?.kind === kind ? undefined : current;
+          return current?.kind === kind && current.employeeId === employeeId
+            ? current
+            : { employeeId, kind };
+        });
       }}
       navigate={driver.navigate}
       refresh={invalidateDirectories}
