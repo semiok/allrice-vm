@@ -1158,8 +1158,14 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         f.initial,
       ),
     ).rejects.toMatchObject({ code: 'authorization_denied' });
-    const rename = vi.fn(async () => ({ title: 'Renamed in native' }));
-    await writeDEntryAccountSessionMetadata(
+    const entered = Promise.withResolvers<void>();
+    const complete = Promise.withResolvers<void>();
+    const rename = vi.fn(async () => {
+      entered.resolve();
+      await complete.promise;
+      return { title: 'Renamed in native' };
+    });
+    const renaming = writeDEntryAccountSessionMetadata(
       f.context,
       first,
       f.initial,
@@ -1167,6 +1173,17 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       signal,
       rename,
     );
+    try {
+      // Wait for native dispatch or propagate an unexpected pre-dispatch failure.
+      await Promise.race([entered.promise, renaming]);
+      await expect(
+        isolated.db`select person_id from allrice_d_entry_account_hosts
+          where person_id=${f.initial.personId} for update nowait`,
+      ).rejects.toMatchObject({ code: '55P03' });
+    } finally {
+      complete.resolve();
+      await renaming;
+    }
     expect(rename).toHaveBeenCalledExactlyOnceWith(
       binding.nativeSessionId,
       signal,
