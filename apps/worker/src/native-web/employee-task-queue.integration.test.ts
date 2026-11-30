@@ -763,20 +763,30 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       acceptance: acceptance(task),
     }));
     const refusal = randomUUID();
-    f.resume.mockImplementationOnce(async (task) => ({
-      ...witness(task),
-      kind: 'not-accepted',
-      retryable: true,
-      receiptId: refusal,
-    }));
+    const freezeOwner = randomUUID();
+    f.resume.mockImplementationOnce(async (task) => {
+      await isolated.db`update person_virtual_machines set lease_owner=${freezeOwner},
+        lease_expires_at=clock_timestamp()+interval '30 seconds' where person_id=${f.initial.personId}`;
+      return {
+        ...witness(task),
+        kind: 'not-accepted',
+        retryable: true,
+        receiptId: refusal,
+      };
+    });
     const worker = f.worker(await f.takeover(true));
     expect(await worker.recoverOne(signal)).toBe(true);
-    expect(await f.state(job.id)).toBe('uncertain');
-    expect(f.journal.mock.lastCall?.[0]).toMatchObject({
-      state: 'uncertain',
-      notAcceptedReceiptId: refusal,
-    });
+    expect(await f.state(job.id)).toBe('dispatching');
+    await isolated.db`update person_virtual_machines set lease_owner=null,lease_expires_at=null
+      where person_id=${f.initial.personId}`;
     expect(await worker.recheckUncertain(job.id, signal)).toBe(true);
+    expect(
+      f.journal.mock.calls.some(
+        ([transition]) =>
+          transition.state === 'dispatching' &&
+          transition.notAcceptedReceiptId === refusal,
+      ),
+    ).toBe(true);
     expect(await f.state(job.id)).toBe('running');
     expect(f.observe).toHaveBeenCalledTimes(1);
     expect(f.send).toHaveBeenCalledTimes(1);

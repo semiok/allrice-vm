@@ -642,7 +642,7 @@ export function createDEntryTaskQueue(
         const [row] = await tx<Row[]>`select * from allrice_d_entry_task_queue
           where person_id=${host.personId} and organization_id=${host.organizationId}
             and vm_id=${host.vmId} and claim_generation=${host.generation}
-            and state in ('dispatching','uncertain') and native_operation='dispatch'
+            and state in ('dispatching','recovering','uncertain') and native_operation='dispatch'
             and no_acceptance_retryable is not null order by dispatch_position limit 1`;
         return row ? claim(row) : null;
       });
@@ -798,12 +798,14 @@ export function createDEntryTaskQueue(
           where id=${taskId} and person_id=${host.personId} and organization_id=${host.organizationId}
             and vm_id=${host.vmId} and claim_instance_id=${host.instanceId} and claim_epoch=${host.leaseEpoch}
             and claim_generation=${host.generation}
-            and (state='uncertain' ${
-              joined
-                ? tx`or (state in ('dispatching','running','recovering') and claim_id=${joined.claimId}
+            and (state='uncertain'
+              or (state='dispatching' and no_acceptance_retryable is not null)
+              ${
+                joined
+                  ? tx`or (state in ('dispatching','running','recovering') and claim_id=${joined.claimId}
                 and native_attempt_id=${joined.attempt?.attemptId ?? null})`
-                : tx``
-            })
+                  : tx``
+              })
           for update`;
         if (!previous) return null;
         const [row] = await tx<Row[]>`update allrice_d_entry_task_queue
