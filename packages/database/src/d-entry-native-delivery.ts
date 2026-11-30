@@ -342,7 +342,13 @@ export async function findDEntryNativeDelivery(
     join allrice_storage_objects o on o.id=v.object_id
     where v.organization_id=${context.organizationId} and v.workspace_id=${selection.workspaceId}
       and v.owner_id=${context.actor.id} and s.id=${selection.threadId}
-      and s.execution_generation='4.0' and s.d_entry_native_root is not null and s.archived_at is null
+      and s.execution_generation='4.0' and s.archived_at is null
+      and (s.d_entry_native_root is not null or exists (
+        select 1 from allrice_d_entry_employee_sessions root
+        where root.thread_id=s.id and root.parent_native_session_id is null
+          and root.organization_id=s.organization_id and root.workspace_id=s.workspace_id
+          and root.person_id=s.owner_id and root.employee_instance_id=s.employee_instance_id
+      ))
       and coalesce(s.employee_instance_id,s.employee_assignment_id)=${selection.employeeInstanceId}
       and left(a.request_id, ${prefix.length})=${prefix}
       ${exact}

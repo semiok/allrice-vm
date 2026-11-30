@@ -1,69 +1,17 @@
-import { UuidSchema } from '@allrice/contracts';
+import { DEntrySelectionInputSchema, UuidSchema } from '@allrice/contracts';
 import { headers } from 'next/headers';
 import { redirect } from 'next/navigation';
-import { DEntrySelectionInputSchema } from '@allrice/contracts';
-import {
-  getDEntryNativeRootPin,
-  IdentityError,
-  preparePersonNativeWebRoster,
-} from '@allrice/database';
+import { IdentityError, preparePersonNativeWebRoster } from '@allrice/database';
 import {
   findDEntryCreationWorkspace,
   findDEntryEmployee,
 } from '../../../lib/d-entry/entry-threads';
-import { readStartupProfileAssetUrls } from '../../../lib/d-entry/released-profile-assets';
 import { getRequestContext } from '../../../lib/identity/session';
 import { EmployeeFirstStart } from './employee-first-start';
-import { EmployeeNativePage } from './employee-native-page';
+import { EmployeeAccountUnavailable } from './employee-entry-status';
+import { EmployeeAccountOpening } from './employee-entry-transition';
 
 export const dynamic = 'force-dynamic';
-
-async function readWarmEntry(query: URLSearchParams) {
-  const selection = DEntrySelectionInputSchema.safeParse(
-    Object.fromEntries(query),
-  );
-  if (
-    !selection.success ||
-    !selection.data.threadId ||
-    [...query.keys()].some((key) => query.getAll(key).length !== 1)
-  )
-    return;
-  const cancellation = new AbortController();
-  const { signal } = cancellation;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    const deadline = new Promise<undefined>((resolve) => {
-      timer = setTimeout(() => {
-        cancellation.abort();
-        resolve(undefined);
-      }, 1_500);
-    });
-    const discover = async () => {
-      const requestHeaders = await headers();
-      if (requestHeaders.get('sec-fetch-dest') !== 'document') return;
-      const request = new Request('http://localhost/chatflow/4.0', {
-        headers: requestHeaders,
-        signal,
-      });
-      const context = await getRequestContext(request);
-      signal.throwIfAborted();
-      if (!context) return;
-      const root = await getDEntryNativeRootPin(context, selection.data, {
-        runningSnapshot: true,
-      });
-      signal.throwIfAborted();
-      // This only identifies a known thread. The existing socket checks the
-      // current editor proof before admitting the warm attempt.
-      return root.identity;
-    };
-    return await Promise.race([discover(), deadline]);
-  } catch {
-    // Cold or unavailable: start through the regular browser prewarm path.
-  } finally {
-    clearTimeout(timer);
-    cancellation.abort();
-  }
-}
 
 export default async function EmployeeNativeEntryPage({
   searchParams,
@@ -79,6 +27,16 @@ export default async function EmployeeNativeEntryPage({
         ? []
         : [value])
       query.append(key, item);
+  }
+  const openError = query.get('openError');
+  if (openError === 'denied' || openError === 'failed') {
+    query.delete('openError');
+    const retryTo =
+      query.size === [...new Set(query.keys())].length &&
+      DEntrySelectionInputSchema.safeParse(Object.fromEntries(query)).success
+        ? '/chatflow/4.0?' + query.toString()
+        : '/chatflow/4.0';
+    return <EmployeeAccountUnavailable status={openError} retryTo={retryTo} />;
   }
   const requestedWorkspace =
     query.size === 1 && query.has('workspaceId')
@@ -104,10 +62,8 @@ export default async function EmployeeNativeEntryPage({
     );
     if (auth.state !== 'checked')
       return (
-        <EmployeeNativePage
-          query=""
-          initialUnavailable={auth.state === 'unavailable'}
-          prepare
+        <EmployeeAccountUnavailable
+          status={auth.state === 'unavailable' ? 'failed' : 'denied'}
         />
       );
     if (!auth.context) redirect('/login?next=%2Fchatflow%2F4.0');
@@ -118,7 +74,7 @@ export default async function EmployeeNativeEntryPage({
       auth.context.workspaceId &&
       auth.context.workspaceId !== context.workspaceId
     )
-      return <EmployeeNativePage query="" prepare />;
+      return <EmployeeAccountUnavailable status="denied" />;
     try {
       let selection = await findDEntryEmployee(context);
       if (!selection && context.actor.type === 'user') {
@@ -143,31 +99,19 @@ export default async function EmployeeNativeEntryPage({
           selection = await findDEntryEmployee(context);
         }
       }
-      return (
-        <EmployeeNativePage
-          query={selection ? new URLSearchParams(selection).toString() : ''}
-          startupAssetUrls={
-            selection ? await readStartupProfileAssetUrls() : []
-          }
-          outerSidebar
-          prepare
-        />
-      );
+      if (!selection)
+        return <EmployeeAccountUnavailable status="selection-unavailable" />;
+      query.delete('workspaceId');
+      for (const [key, value] of Object.entries(selection))
+        query.set(key, value);
     } catch {
-      return <EmployeeNativePage query="" initialUnavailable prepare />;
+      return <EmployeeAccountUnavailable status="failed" />;
     }
   }
-  const [startupAssetUrls, warmIdentity] = await Promise.all([
-    readStartupProfileAssetUrls(),
-    readWarmEntry(query),
-  ]);
-  return (
-    <EmployeeNativePage
-      query={query.toString()}
-      startupAssetUrls={startupAssetUrls}
-      warmIdentity={warmIdentity}
-      outerSidebar
-      prepare
-    />
-  );
+  if (
+    [...query.keys()].some((key) => query.getAll(key).length !== 1) ||
+    !DEntrySelectionInputSchema.safeParse(Object.fromEntries(query)).success
+  )
+    return <EmployeeAccountUnavailable status="selection-unavailable" />;
+  return <EmployeeAccountOpening href={'/chatflow/4.0/account?' + query} />;
 }

@@ -46,7 +46,9 @@ async function closeSources(
  * delivery of each call reference to its Guest stream, and installation proof
  * for the exact employee and VM epoch. It cannot come from a browser payload. */
 export interface ProductionNativeModelExecution {
-  authority: ModelGatewayAuthority;
+  authority: ModelGatewayAuthority & {
+    hasAccountAttribution?(binding: ModelCallBinding): boolean;
+  };
   attach(
     host: HostInput,
     input: {
@@ -119,6 +121,7 @@ export function createProductionPersonVmSources(
         const egress = createProductionEgressAuthority({
           startup,
           modelAuthority: authority,
+          accountHost: host.account !== undefined,
           modelRoute: routing.scoped
             ? (call) =>
                 sameModelRoute(call, routing.select(call.vm, call.native))
@@ -142,78 +145,147 @@ export function createProductionPersonVmSources(
         });
         const owned = native;
         lifetime.throwIfAborted();
-        entry = installProductionDEntrySource({
-          startup,
-          vm: host.vm,
-          admission,
-          lifetime,
-          hasScopedRoutes: routing.applies,
-          confirmPhysical: (context, identity, binding, active) =>
-            host.current.withCurrentSelection(context, identity, active, () =>
-              host.vm.assertRunningReadiness(
+        const service = host.account?.controlService;
+        const accountControl: ManagedHostService | undefined = service && {
+          id: service.id,
+          path: service.path,
+          method: service.method,
+          timeoutMs: service.timeoutMs,
+          admissionOwner: 'service',
+          async resolve(request, binding, signal, assertNoCapability) {
+            const resolved = await service.resolve(
+              request,
+              binding,
+              signal,
+              assertNoCapability,
+            );
+            const { context, assertCurrent } = resolved;
+            let releaseRead: (() => void) | undefined;
+            try {
+              const releaseSelector = host.current.registerModelRead(
+                context,
+                signal,
+                assertCurrent,
+              );
+              releaseRead = releaseSelector;
+              const releaseEgress = egress.bindAccountControl(
                 context,
                 binding,
-                active,
-                startup.slottedEntryReceipt(binding, identity, active),
-              ),
-            ),
-          async resolveSendRoute(input, signal) {
-            const active = AbortSignal.any([lifetime, modelLifetime, signal]);
-            const startupRoute = routing.rootRoute(
-              input.binding,
-              input.rootNativeSessionId,
-            );
-            const generation = await routing.assertRootCurrent(
-              input.binding,
-              active,
-              input.rootNativeSessionId,
-            );
-            const guest = await owned.resolveSendRoute(input, active);
-            await routing.assertRootCurrent(
-              input.binding,
-              active,
-              input.rootNativeSessionId,
-            );
-            active.throwIfAborted();
-            generation.throwIfAborted();
-            guest.revoked.throwIfAborted();
-            if (!sameModelRoute(guest, modelRuntime.route))
-              throw new ModelGatewayError('BINDING_INVALID');
-            return {
-              provider: startupRoute.provider,
-              model: startupRoute.model,
-              ...(sameModelRoute(startupRoute, modelRuntime.route)
-                ? {}
-                : {
-                    catalogDefault: {
-                      provider: modelRuntime.route.provider,
-                      model: modelRuntime.route.model,
-                    },
-                  }),
-              revoked: AbortSignal.any([guest.revoked, generation, lifetime]),
-            };
+                signal,
+                assertCurrent,
+              );
+              return {
+                context,
+                async dispatch(response, active) {
+                  await assertCurrent(active);
+                  active.throwIfAborted();
+                  await resolved.dispatch(response, active);
+                },
+                async close() {
+                  releaseEgress();
+                  releaseSelector();
+                  await resolved.close?.();
+                },
+              };
+            } catch (error) {
+              releaseRead?.();
+              await resolved.close?.();
+              throw error;
+            }
           },
-        });
+        };
+        entry = host.account
+          ? undefined
+          : installProductionDEntrySource({
+              startup,
+              vm: host.vm,
+              admission,
+              lifetime,
+              hasScopedRoutes: routing.applies,
+              confirmPhysical: (context, identity, binding, active) =>
+                host.current.withCurrentSelection(
+                  context,
+                  identity,
+                  active,
+                  () =>
+                    host.vm.assertRunningReadiness(
+                      context,
+                      binding,
+                      active,
+                      startup.slottedEntryReceipt(binding, identity, active),
+                    ),
+                ),
+              async resolveSendRoute(input, signal) {
+                const active = AbortSignal.any([
+                  lifetime,
+                  modelLifetime,
+                  signal,
+                ]);
+                const startupRoute = routing.rootRoute(
+                  input.binding,
+                  input.rootNativeSessionId,
+                );
+                const generation = await routing.assertRootCurrent(
+                  input.binding,
+                  active,
+                  input.rootNativeSessionId,
+                );
+                const guest = await owned.resolveSendRoute(input, active);
+                await routing.assertRootCurrent(
+                  input.binding,
+                  active,
+                  input.rootNativeSessionId,
+                );
+                active.throwIfAborted();
+                generation.throwIfAborted();
+                guest.revoked.throwIfAborted();
+                if (!sameModelRoute(guest, modelRuntime.route))
+                  throw new ModelGatewayError('BINDING_INVALID');
+                return {
+                  provider: startupRoute.provider,
+                  model: startupRoute.model,
+                  ...(sameModelRoute(startupRoute, modelRuntime.route)
+                    ? {}
+                    : {
+                        catalogDefault: {
+                          provider: modelRuntime.route.provider,
+                          model: modelRuntime.route.model,
+                        },
+                      }),
+                  revoked: AbortSignal.any([
+                    guest.revoked,
+                    generation,
+                    lifetime,
+                  ]),
+                };
+              },
+            });
         const installed = entry;
         lifetime.throwIfAborted();
         return {
-          scheduledWake: createProductionScheduledWakeSource(
-            host.vm,
-            host.providers.employeeRuntimeSettings.employeeMaxRunning,
-          ),
-          nativeActivity: createProductionNativeActivity(startup, lifetime, {
-            openedActivityOwnerForStop: startup.openedActivityOwnerForStop,
-            assertCompleteCensus: (binding, signal) =>
-              assertCompleteNativeActivityCensus(startup, binding, signal),
-            sampleIntervalMs:
-              host.providers.configuration.lifecycle.idleSampleIntervalMs ??
-              DEFAULT_IDLE_SAMPLE_INTERVAL_MS,
-            scheduleGuardMs: getIdleScheduleGuardMs(
-              host.providers.configuration.lifecycle,
-            ),
-          }),
+          scheduledWake: host.account
+            ? undefined
+            : createProductionScheduledWakeSource(
+                host.vm,
+                host.providers.employeeRuntimeSettings.employeeMaxRunning,
+              ),
+          nativeActivity: host.account
+            ? undefined
+            : createProductionNativeActivity(startup, lifetime, {
+                openedActivityOwnerForStop: startup.openedActivityOwnerForStop,
+                assertCompleteCensus: (binding, signal) =>
+                  assertCompleteNativeActivityCensus(startup, binding, signal),
+                sampleIntervalMs:
+                  host.providers.configuration.lifecycle.idleSampleIntervalMs ??
+                  DEFAULT_IDLE_SAMPLE_INTERVAL_MS,
+                scheduleGuardMs: getIdleScheduleGuardMs(
+                  host.providers.configuration.lifecycle,
+                ),
+              }),
           runtime: {
             async readiness(binding, signal, context, editor) {
+              if (!installed)
+                throw new ModelGatewayError('AUTHORIZATION_DENIED');
               if (context && editor) {
                 if (routing.applies(binding)) {
                   const proof = editor.starting
@@ -249,7 +321,7 @@ export function createProductionPersonVmSources(
             activity: owned.activity.bind(owned),
             async close() {
               const failures = await closeSources([
-                () => installed.close(),
+                () => installed?.close(),
                 () => owned.close(),
               ]);
               if (failures.length)
@@ -263,7 +335,10 @@ export function createProductionPersonVmSources(
             authority: egress.authority,
             bindModelCall: egress.bindModelCall,
             policy: { routes: [] },
-            services: owned.references ?? [],
+            services: [
+              ...(owned.references ?? []),
+              ...(accountControl ? [accountControl] : []),
+            ],
             close: routing.close,
           },
           model: {

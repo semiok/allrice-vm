@@ -37,7 +37,10 @@ import {
   readArtifactBytes,
 } from './artifact-review.ts';
 import { businessDeliverablePredicate } from './organization-dashboard.ts';
-import { isDEntryNativeDeliveryAttempt } from './d-entry-native-execution.ts';
+import {
+  accountRunRootScope,
+  isDEntryNativeDeliveryAttempt,
+} from './d-entry-native-execution.ts';
 import { personalWorkbenchOrigins } from './workbench-file-personal.ts';
 import { availableWorkbenchFileName } from './workbench-file-name.ts';
 import { createAuthorizedFileResource } from './authorized-file-resource.ts';
@@ -1082,42 +1085,55 @@ async function requireReferenceArtifact(
   // The root's birth release and the Run's release can differ after an
   // employee upgrade. Match the persistent root and employee instance.
   const [valid] = await tx<
-    { generation: string; native_prompt: unknown; native_attempt: unknown }[]
-  >`select s.execution_generation as generation,r.execution_spec as native_prompt,e.payload as native_attempt
+    {
+      generation: string;
+      account_attributed: boolean;
+      native_prompt: unknown;
+      native_attempt: unknown;
+    }[]
+  >`select t.execution_generation as generation,b.run_id is not null as account_attributed,r.execution_spec as native_prompt,e.payload as native_attempt
     from allrice_deliverable_versions dv
     join allrice_storage_objects o on o.id=dv.object_id and o.organization_id=dv.organization_id and o.workspace_id=dv.workspace_id and o.owner_id=dv.owner_id
-    join allrice_chat_sessions s on s.id=dv.session_id and s.organization_id=dv.organization_id and s.workspace_id=dv.workspace_id and s.owner_id=dv.owner_id
+    join allrice_chat_sessions t on t.id=dv.session_id and t.organization_id=dv.organization_id and t.workspace_id=dv.workspace_id and t.owner_id=dv.owner_id
     left join allrice_workbench_artifacts a on a.version_id=dv.id and a.organization_id=dv.organization_id and a.workspace_id=dv.workspace_id and a.owner_id=dv.owner_id
-    left join allrice_runs r on s.execution_generation='4.0' and r.id=a.run_id
+    left join allrice_runs r on t.execution_generation='4.0' and r.id=a.run_id
       and r.organization_id=dv.organization_id and r.workspace_id=dv.workspace_id
       and r.owner_id=dv.owner_id and r.visibility='private'
     left join allrice_run_events e on e.run_id=r.id and e.organization_id=r.organization_id
       and e.workspace_id=r.workspace_id and e.id::text=a.provenance->>'stepId' and e.event_type='step.started'
+    left join allrice_d_entry_business_run_origins b on b.run_id=r.id
     where dv.id=${versionId} and dv.organization_id=${context.organizationId} and dv.workspace_id=${context.workspaceId} and dv.owner_id=${context.actor.id}
       and dv.platform_test_run_id is null and o.state='ready' and o.deleted_at is null and (o.retention_until is null or o.retention_until>clock_timestamp())
       and ${businessDeliverablePredicate(tx)}
       and (
-        (s.execution_generation='3.x' and exists(
+        (t.execution_generation='3.x' and exists(
           select 1 from allrice_employee_runs er where er.organization_id=dv.organization_id
             and er.workspace_id=dv.workspace_id and er.owner_id=dv.owner_id
             and er.session_id=dv.session_id and (a.run_id is null or a.run_id=er.run_id)
         ))
-        or (s.execution_generation='4.0' and s.d_entry_native_root is not null and e.id is not null
+        or (t.execution_generation='4.0' and e.id is not null
           and a.kind='file' and a.request_id like 'dsh-delivery:%'
           and a.provenance->>'kind'='tool_result' and a.provenance->>'runId'=r.id::text
-          and r.execution_spec->>'threadId'=s.id::text
-          and r.execution_spec->>'personId'=s.owner_id::text
-          and r.execution_spec->>'employeeInstanceId'=coalesce(s.employee_instance_id,s.employee_assignment_id)::text
-          and r.execution_spec->>'vmId'=s.d_entry_native_root#>>'{host,binding,vmId}'
-          and r.execution_spec->>'rootSessionId'=s.d_entry_native_root->>'nativeSessionId'
-          and (r.execution_spec->>'forkedFromNativeSessionId') is not distinct from (s.d_entry_native_root->>'forkedFromNativeSessionId')
+          and r.execution_spec->>'threadId'=t.id::text
+          and r.execution_spec->>'personId'=t.owner_id::text
+          and r.execution_spec->>'employeeInstanceId'=coalesce(t.employee_instance_id,t.employee_assignment_id)::text
+          and ((b.run_id is null and t.d_entry_native_root is not null
+            and r.execution_spec->>'vmId'=t.d_entry_native_root#>>'{host,binding,vmId}'
+            and r.execution_spec->>'rootSessionId'=t.d_entry_native_root->>'nativeSessionId'
+            and (r.execution_spec->>'forkedFromNativeSessionId') is not distinct from (t.d_entry_native_root->>'forkedFromNativeSessionId'))
+            or ${accountRunRootScope(tx, true)}
+          )
         )
       )
     ${lock ? tx`for share of dv,o` : tx``}`;
   if (
     !valid ||
     (valid.generation === '4.0' &&
-      !isDEntryNativeDeliveryAttempt(valid.native_prompt, valid.native_attempt))
+      !isDEntryNativeDeliveryAttempt(
+        valid.native_prompt,
+        valid.native_attempt,
+        valid.account_attributed,
+      ))
   )
     throw new ReferenceLibraryError('source_unavailable');
   return readArtifact(tx, context, candidate.session_id, versionId);

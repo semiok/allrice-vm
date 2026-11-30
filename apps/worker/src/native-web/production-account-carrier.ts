@@ -1,0 +1,845 @@
+import { randomUUID } from 'node:crypto';
+import {
+  DEntryPageRpcRequestSchema,
+  type DEntryAccountDirectory,
+  type RequestContext,
+} from '@allrice/contracts';
+import type {
+  DEntryPrincipalControlScope,
+  DEntryScopeIssue,
+} from '@allrice/d-entry-principal/types';
+import {
+  DataAccessError,
+  readDEntryAccountDirectory,
+  readDEntryEmployeeSessionOrigin,
+  requireDEntryAccountSessionChangeRoot,
+  writeDEntryAccountSessionMetadata,
+} from '@allrice/database';
+import { REMOTE_EVENT_STREAM_PAYLOAD } from '@deepseek-ai/dsh-api-gateway/stream-protocol';
+import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
+import { clientRequestSchema } from '@deepseek-ai/dsh-client-connection';
+import { isRemoteJsonValue } from '@deepseek-ai/dsh-typert-protocol';
+import type { JsonValue } from '@deepseek-ai/dsh-util-values';
+import { z } from 'zod';
+import type { OpenAccountNativeCarrier } from '../d-entry/account-workbench-owner.js';
+import {
+  controlTitleTargets,
+  snapshotTitleTarget,
+} from '../d-entry/native-title.js';
+import { authorizeDEntryNativeInvocation } from '../d-entry/native-invocation.js';
+import {
+  encodeResult,
+  encodeScopedResult,
+} from '../d-entry/principal-page-rpc.js';
+import { pageRemoteFailure } from '../d-entry/principal-profile-mux.js';
+import {
+  holdReleasedProfile,
+  readWorkerEmployeeWebSeal,
+} from '../d-entry/released-profile.js';
+import { scheduleEndpoints } from '../d-entry/schedules.js';
+import { readProductionAccountSchedule } from './production-account-schedules.js';
+import type { createProductionStageAAccountControl } from './production-account-control.js';
+
+const denied = () => new DataAccessError('authorization_denied');
+const jsonObject = z.record(z.string(), z.json());
+const jsonRows = z.array(jsonObject);
+const ids = z.array(z.string());
+const noArgs = z.strictObject({ args: z.strictObject({}) });
+const streamEndpoints = new Set([
+  '$events',
+  'session/control',
+  'session/follow',
+  'workspace/follow',
+  'remoteAccess/follow',
+]);
+const readSession = new Set([
+  'session/attachment',
+  'session/page',
+  'session/projections',
+  'skills/list',
+]);
+const metadata = new Set([
+  'session/list',
+  'settings/describe',
+  'settings/read',
+]);
+const sessionEvents = new Set([
+  'api-session/removed',
+  'api-session/status',
+  'api-session/activity',
+  'api-session/error',
+]);
+
+/** A native Workspace directory is Host-wide. Project it against active A1
+ * origins and the current browser's AllRice workspace on every disclosure. */
+export function projectAccountCatalog(
+  endpoint: string,
+  value: JsonValue | undefined,
+  directory: Pick<DEntryAccountDirectory, 'roots'>,
+): JsonValue | undefined {
+  const allowedSessions = new Set(
+    directory.roots.map((root) => root.nativeSessionId),
+  );
+  const allowedWorkspaces = new Set(
+    directory.roots.map((root) => root.nativeWorkspaceId),
+  );
+  const filterSessions = (value: unknown) =>
+    ids.parse(value).filter((id) => allowedSessions.has(id));
+  const workspace = (row: Record<string, JsonValue>) =>
+    typeof row.workspaceId === 'string' &&
+    allowedWorkspaces.has(row.workspaceId)
+      ? { ...row, sessionIds: filterSessions(row.sessionIds) }
+      : undefined;
+  const hasSession = (id: unknown) =>
+    typeof id === 'string' && allowedSessions.has(id);
+  const frame = jsonObject.parse(value);
+  if (endpoint === 'session/list') {
+    return {
+      items: jsonRows
+        .parse(frame.items)
+        .filter((item) => hasSession(item.sessionId)),
+    };
+  }
+  if (endpoint === 'session/control') {
+    if (frame.type === 'projection')
+      return hasSession(frame.sessionId) ? frame : undefined;
+    if (frame.type !== 'baseline') throw denied();
+    const { projections } = jsonObject.parse(frame.value);
+    return {
+      type: 'baseline',
+      value: {
+        projections: Object.fromEntries(
+          Object.entries(jsonObject.parse(projections)).filter(([id]) =>
+            hasSession(id),
+          ),
+        ),
+      },
+    };
+  }
+  if (endpoint === 'workspace/follow') {
+    switch (frame.type) {
+      case 'baseline':
+      case 'replace': {
+        const state = jsonObject.parse(frame.value);
+        return {
+          type: frame.type,
+          value: {
+            items: jsonRows
+              .parse(state.items)
+              .flatMap((row) => workspace(row) ?? []),
+            archivedSessionIds: filterSessions(state.archivedSessionIds),
+            pinnedSessionIds: filterSessions(state.pinnedSessionIds),
+          },
+        };
+      }
+      case 'upsert': {
+        const row = workspace(jsonObject.parse(frame.workspace));
+        return row ? { type: 'upsert', workspace: row } : undefined;
+      }
+      case 'remove':
+        return typeof frame.workspaceId === 'string' &&
+          allowedWorkspaces.has(frame.workspaceId)
+          ? frame
+          : undefined;
+      case 'order':
+        return {
+          type: 'order',
+          workspaceIds: ids
+            .parse(frame.workspaceIds)
+            .filter((id) => allowedWorkspaces.has(id)),
+        };
+      case 'archived':
+        return {
+          type: 'archived',
+          archivedSessionIds: filterSessions(frame.archivedSessionIds),
+        };
+      case 'pinned':
+        return {
+          type: 'pinned',
+          pinnedSessionIds: filterSessions(frame.pinnedSessionIds),
+        };
+      default:
+        throw denied();
+    }
+  }
+  if (endpoint === 'remoteAccess/follow') {
+    const allowed = (raw: unknown) => {
+      const resource = jsonObject.parse(raw);
+      return (
+        resource.kind === 'global' ||
+        (resource.kind === 'session' && hasSession(resource.id))
+      );
+    };
+    if (frame.type === 'baseline' && frame.owner === false)
+      return {
+        type: 'baseline',
+        owner: false,
+        grants: jsonRows
+          .parse(frame.grants)
+          .filter((grant) => allowed(grant.resource)),
+      };
+    if (frame.type === 'upsert')
+      return allowed(jsonObject.parse(frame.grant).resource)
+        ? frame
+        : undefined;
+    if (frame.type === 'remove')
+      return allowed(frame.resource) ? frame : undefined;
+    throw denied();
+  }
+  if (endpoint === '$events') {
+    if (frame.type === 'ready') return { type: 'ready' };
+    if (
+      frame.type !== 'emit' ||
+      typeof frame.event !== 'string' ||
+      !Array.isArray(frame.args)
+    )
+      throw denied();
+    if (frame.event === 'api-session/added')
+      return hasSession(jsonObject.parse(frame.args[0]).sessionId)
+        ? frame
+        : undefined;
+    if (sessionEvents.has(frame.event))
+      return hasSession(frame.args[0]) ? frame : undefined;
+    return undefined;
+  }
+  throw denied();
+}
+
+export function createProductionAccountCarrier(
+  openNativeDocument: ReturnType<
+    typeof createProductionStageAAccountControl
+  >['openNativeDocument'],
+): OpenAccountNativeCarrier {
+  return async (input) => {
+    const native = await openNativeDocument(input);
+    const closing = new AbortController();
+    const revoked = AbortSignal.any([native.revoked, closing.signal]);
+    const operations = new Set<Promise<unknown>>();
+    let selection = input.initial;
+    const selectionObservers = new Set<() => void>();
+    const stop = () => closing.abort(input.signal.reason);
+    input.signal.addEventListener('abort', stop, { once: true });
+    const verify = AbortSignal.any([input.signal, revoked]);
+    let held: Awaited<ReturnType<typeof holdReleasedProfile>>;
+    try {
+      const seal = await readWorkerEmployeeWebSeal(verify);
+      held = await holdReleasedProfile(
+        seal.directory,
+        {
+          revoked,
+          verificationOwner: native.owner,
+          readImmutableGraph: (signal) =>
+            native.owner.readImmutableGraphFor(input.context, signal),
+          readImmutableBundle: (reference, expectedBytes, signal) =>
+            native.owner.readImmutableBundleFor(
+              input.context,
+              reference,
+              expectedBytes,
+              signal,
+            ),
+        },
+        revoked,
+        seal.manifestSha256,
+      );
+      verify.throwIfAborted();
+    } catch (error) {
+      closing.abort(error);
+      throw error;
+    } finally {
+      input.signal.removeEventListener('abort', stop);
+    }
+
+    function own<T>(operation: Promise<T>) {
+      operations.add(operation);
+      const done = () => operations.delete(operation);
+      void operation.then(done, done);
+      return operation;
+    }
+
+    async function directory(context: RequestContext, signal: AbortSignal) {
+      await native.assertCurrent(context, signal);
+      const current = await readDEntryAccountDirectory(
+        context,
+        selection,
+        native.host.vmId,
+        signal,
+        { allowArchivedAnchor: true },
+      );
+      await native.assertCurrent(context, signal);
+      return current;
+    }
+
+    async function pin(
+      context: RequestContext,
+      target: typeof selection,
+      signal: AbortSignal,
+    ) {
+      const facts = await requireDEntryAccountSessionChangeRoot(
+        context,
+        target,
+        native.host,
+      );
+      signal.throwIfAborted();
+      if (!facts || facts.rootNativeSessionId !== target.nativeSessionId)
+        throw denied();
+      return facts;
+    }
+
+    async function authorize(
+      context: RequestContext,
+      resourceId: string,
+      signal: AbortSignal,
+    ) {
+      const permitted = await directory(context, signal);
+      const found = (
+        await readDEntryEmployeeSessionOrigin({
+          organizationId: native.host.organizationId,
+          personId: native.host.personId,
+          vmId: native.host.vmId,
+          nativeSessionId: resourceId,
+        })
+      )?.binding;
+      if (!found || found.workspaceId !== input.workspaceId) throw denied();
+      const root = permitted.roots.find(
+        (root) =>
+          root.employeeInstanceId === found.employeeInstanceId &&
+          root.threadId === found.threadId,
+      );
+      if (!root) throw denied();
+      // Follow the immutable ancestry recorded by the Host. The current page
+      // cannot name a native child as its own authority.
+      const seen = new Set<string>();
+      let ancestor = found;
+      while (ancestor.parentNativeSessionId) {
+        signal.throwIfAborted();
+        if (seen.size >= 64 || seen.has(ancestor.nativeSessionId))
+          throw denied();
+        seen.add(ancestor.nativeSessionId);
+        const parent = (
+          await readDEntryEmployeeSessionOrigin({
+            organizationId: native.host.organizationId,
+            personId: native.host.personId,
+            vmId: native.host.vmId,
+            nativeSessionId: ancestor.parentNativeSessionId,
+          })
+        )?.binding;
+        if (
+          !parent ||
+          parent.threadId !== found.threadId ||
+          parent.employeeInstanceId !== found.employeeInstanceId ||
+          parent.workspaceId !== found.workspaceId ||
+          parent.preset.agentPreset !== found.preset.agentPreset
+        )
+          throw denied();
+        ancestor = parent;
+      }
+      if (ancestor.nativeSessionId !== root.nativeSessionId) throw denied();
+      const proof = await pin(context, root, signal);
+      return {
+        proof,
+        nativeSessionId: found.nativeSessionId,
+        rootNativeSessionId: root.nativeSessionId,
+        parentNativeSessionId: found.parentNativeSessionId,
+        bindingRef: proof.rootOriginDigest,
+      };
+    }
+
+    async function synchronizeTitle(
+      context: RequestContext,
+      current: Awaited<ReturnType<typeof directory>>,
+      scope: DEntryPrincipalControlScope,
+      scopeId: string,
+      nativeSessionId: string,
+      signal: AbortSignal,
+    ) {
+      const root = current.roots.find(
+        (candidate) => candidate.nativeSessionId === nativeSessionId,
+      );
+      const thread =
+        root &&
+        current.workspace.sessions.find(({ id }) => id === root.threadId);
+      if (!root || !thread) return;
+      const readTitle = async (active: AbortSignal) => {
+        const native = await scope.invokePage(
+          {
+            kind: 'page',
+            endpoint: 'session/projections',
+            scopeId,
+            args: { request: { sessionId: root.nativeSessionId } },
+          },
+          active,
+        );
+        const value = TYPERT_REMOTE.methods['session/projections'].result
+          .create()
+          .parse(native.value);
+        const title = value?.values.title;
+        return typeof title === 'string' && title.trim() ? title : undefined;
+      };
+      const observed = await readTitle(signal);
+      if (!observed || observed === thread.title) return;
+      await writeDEntryAccountSessionMetadata(
+        context,
+        root,
+        native.host,
+        { title: observed },
+        signal,
+        async (actual, active) => {
+          if (actual !== root.nativeSessionId) throw denied();
+          // The first read is only a hint to avoid no-op writes. Source
+          // truth is read again under the same row lock as explicit rename.
+          const title = await readTitle(active);
+          if (!title) throw denied();
+          return { title };
+        },
+      );
+    }
+
+    const invocation = (
+      context: RequestContext,
+      endpoint: string,
+      payload: unknown,
+      carrier: 'http' | 'mux',
+      signal: AbortSignal,
+    ) =>
+      authorizeDEntryNativeInvocation(
+        (id, _effect, active) => authorize(context, id, active),
+        endpoint,
+        payload,
+        carrier,
+        signal,
+      );
+    async function use<T>(
+      context: RequestContext,
+      facts: Awaited<ReturnType<typeof pin>>,
+      signal: AbortSignal,
+      run: (
+        scope: DEntryPrincipalControlScope,
+        scopeId: string,
+        signal: AbortSignal,
+      ) => Promise<T>,
+    ) {
+      await native.assertCurrent(context, signal);
+      const issue: DEntryScopeIssue = {
+        scopeId: randomUUID(),
+        access: 'page',
+        identity: facts.identity,
+        root: {
+          nativeSessionId: facts.rootNativeSessionId,
+          rootOriginDigest: facts.rootOriginDigest,
+          rootBindingRef: facts.rootBindingRef,
+        },
+      };
+      signal.throwIfAborted();
+      const activity = native.owner.acquirePrincipal(issue, signal, context);
+      try {
+        const scope = await activity.run(signal);
+        return await run(
+          scope,
+          issue.scopeId,
+          AbortSignal.any([scope.revoked, signal]),
+        );
+      } finally {
+        await activity.close();
+      }
+    }
+
+    return {
+      host: native.host,
+      jobId: native.jobId,
+      revoked,
+      profile: {
+        manifestSha256: held.manifestSha256,
+        graph: held.graph,
+        injections: held.injections,
+      },
+      task: native.task,
+      assertCurrent: native.assertCurrent,
+      setSelection(next) {
+        selection = next;
+        for (const notify of selectionObservers) notify();
+      },
+      async close() {
+        closing.abort();
+        await Promise.allSettled([...operations]);
+      },
+      bundle: ({ reference, revision }, signal) =>
+        own(
+          held
+            .readReference(
+              reference,
+              revision,
+              AbortSignal.any([signal, revoked]),
+            )
+            .then(({ data }) => data),
+        ),
+      rpc: (context, request, caller) =>
+        own(
+          (async () => {
+            const signal = AbortSignal.any([caller, revoked]);
+            const message = clientRequestSchema.parse(
+              JSON.parse(request.envelope),
+            );
+            const { method, payload, rpcId } = message;
+            if (method !== request.endpoint) throw denied();
+            const schedule = scheduleEndpoints.find(
+              (endpoint) => endpoint === method,
+            );
+            if (schedule) {
+              const { args } =
+                DEntryPageRpcRequestSchema.shape.payload.parse(payload);
+              const result = await readProductionAccountSchedule(
+                {
+                  context,
+                  host: native.host,
+                  owner: native.owner,
+                  directory: (active) => directory(context, active),
+                  assertCurrent: (active) =>
+                    native.assertCurrent(context, active),
+                },
+                schedule,
+                args,
+                signal,
+              );
+              return Response.json({
+                type: 'server-response',
+                rpcId,
+                ...result,
+              });
+            }
+            if (!readSession.has(method) && !metadata.has(method))
+              throw denied();
+            const checked = readSession.has(method)
+              ? await invocation(context, method, payload, 'http', signal)
+              : undefined;
+            const args = jsonObject.parse(
+              DEntryPageRpcRequestSchema.shape.payload.parse(payload).args,
+            );
+            const facts = checked
+              ? (await authorize(context, checked.nativeSessionId, signal))
+                  .proof
+              : await pin(context, selection, signal);
+            return use(
+              context,
+              facts,
+              signal,
+              async (scope, scopeId, active) => {
+                try {
+                  if (method === 'session/attachment') {
+                    const result = await scope.invoke(
+                      {
+                        scopeId,
+                        endpoint: method,
+                        args: TYPERT_REMOTE.methods[method]
+                          .input({ strict: true })
+                          .create()
+                          .parse(args),
+                      },
+                      active,
+                    );
+                    await invocation(context, method, payload, 'http', active);
+                    return encodeScopedResult(rpcId, result);
+                  }
+                  const result = await scope.invokePage(
+                    { kind: 'page', scopeId, endpoint: method, args },
+                    active,
+                  );
+                  if (checked)
+                    await invocation(context, method, payload, 'http', active);
+                  const value =
+                    method === 'session/list'
+                      ? projectAccountCatalog(
+                          method,
+                          result.value,
+                          await directory(context, active),
+                        )
+                      : result.value;
+                  await native.assertCurrent(context, active);
+                  active.throwIfAborted();
+                  return encodeResult(rpcId, value, result.attachments);
+                } catch (error) {
+                  active.throwIfAborted();
+                  return Response.json({
+                    type: 'server-response',
+                    rpcId,
+                    result: { ok: false, error: pageRemoteFailure(error) },
+                  });
+                }
+              },
+            );
+          })(),
+        ),
+      mux: (socket) =>
+        own(
+          (async () => {
+            const stop = new AbortController();
+            const signal = AbortSignal.any([
+              socket.signal,
+              revoked,
+              stop.signal,
+            ]);
+            const streams = new Map<
+              string,
+              { stop: AbortController; joined: Promise<void> }
+            >();
+            const send = (value: unknown) => socket.send(JSON.stringify(value));
+            try {
+              for await (const frame of socket.incoming) {
+                signal.throwIfAborted();
+                if (frame.type !== 'open') {
+                  if (frame.type === 'item') throw denied();
+                  if (frame.type === 'cancel')
+                    streams.get(frame.streamId)?.stop.abort();
+                  continue;
+                }
+                const { streamId, endpoint, payload } = frame;
+                if (streams.has(streamId) || streams.size >= 64) throw denied();
+                const streamStop = new AbortController();
+                const child = AbortSignal.any([signal, streamStop.signal]);
+                const joined = (async () => {
+                  if (!streamEndpoints.has(endpoint)) throw denied();
+                  const context = await socket.current(child);
+                  const follow = endpoint === 'session/follow';
+                  const checked = follow
+                    ? await invocation(context, endpoint, payload, 'mux', child)
+                    : undefined;
+                  if (!follow) noArgs.parse(payload);
+                  const args = jsonObject.parse(
+                    DEntryPageRpcRequestSchema.shape.payload.parse(payload)
+                      .args,
+                  );
+                  const facts = checked
+                    ? (await authorize(context, checked.nativeSessionId, child))
+                        .proof
+                    : await pin(context, selection, child);
+                  await use(
+                    context,
+                    facts,
+                    child,
+                    async (scope, scopeId, active) => {
+                      const stream =
+                        endpoint === '$events'
+                          ? scope.stream(
+                              {
+                                kind: 'events',
+                                scopeId,
+                                payload: REMOTE_EVENT_STREAM_PAYLOAD,
+                              },
+                              active,
+                            )
+                          : scope.streamPage(
+                              {
+                                kind: 'page',
+                                scopeId,
+                                endpoint,
+                                args,
+                                ...(follow && { followId: randomUUID() }),
+                              },
+                              active,
+                            );
+                      let refresh = Promise.resolve();
+                      const notify = () => {
+                        const expected = selection;
+                        const run = async () => {
+                          if (selection !== expected || active.aborted) return;
+                          const context = await socket.current(active);
+                          const current = await directory(context, active);
+                          const publish = async (value: JsonValue) => {
+                            if (selection !== expected || active.aborted)
+                              return;
+                            // Recheck the selected root after the native read.
+                            await pin(context, expected, active);
+                            if (selection === expected)
+                              await send({ type: 'item', streamId, value });
+                          };
+                          if (endpoint === '$events') {
+                            const { value } = await scope.invokePage(
+                              {
+                                kind: 'page',
+                                scopeId,
+                                endpoint: 'session/list',
+                                args: { request: {} },
+                              },
+                              active,
+                            );
+                            const list = jsonObject.parse(
+                              projectAccountCatalog(
+                                'session/list',
+                                value,
+                                current,
+                              ),
+                            );
+                            const row = jsonRows
+                              .parse(list.items)
+                              .find(
+                                (row) =>
+                                  row.sessionId === expected.nativeSessionId,
+                              );
+                            if (!row) throw denied();
+                            await publish({
+                              type: 'emit',
+                              event: 'api-session/added',
+                              args: [row],
+                            });
+                          } else {
+                            const view = scope.streamPage(
+                              {
+                                kind: 'page',
+                                scopeId,
+                                endpoint: 'workspace/follow',
+                                args: {},
+                              },
+                              active,
+                            );
+                            for await (const item of view) {
+                              const value = jsonObject.parse(
+                                projectAccountCatalog(
+                                  'workspace/follow',
+                                  item.value,
+                                  current,
+                                ),
+                              );
+                              if (
+                                item.scopeId !== scopeId ||
+                                value.type !== 'baseline'
+                              )
+                                throw denied();
+                              // Merge only admitted Workspaces; a read that was
+                              // queued behind a newer stream update cannot reset it.
+                              const baseline = jsonObject.parse(value.value);
+                              const workspace = jsonRows
+                                .parse(baseline.items)
+                                .find(
+                                  (row) =>
+                                    row.workspaceId ===
+                                    expected.nativeWorkspaceId,
+                                );
+                              if (!workspace) throw denied();
+                              await publish({ type: 'upsert', workspace });
+                              break;
+                            }
+                          }
+                        };
+                        refresh = refresh
+                          .then(run)
+                          .catch(async (error: unknown) => {
+                            if (active.aborted) return;
+                            try {
+                              await send({
+                                type: 'error',
+                                streamId,
+                                error: pageRemoteFailure(error),
+                              });
+                            } finally {
+                              streamStop.abort(error);
+                            }
+                          });
+                      };
+                      try {
+                        for await (const item of stream) {
+                          if (
+                            item.scopeId !== scopeId ||
+                            !isRemoteJsonValue(item.value)
+                          )
+                            throw denied();
+                          const current = await socket.current(active);
+                          let value: JsonValue | undefined = z
+                            .json()
+                            .parse(item.value);
+                          if (follow) {
+                            await invocation(
+                              current,
+                              endpoint,
+                              payload,
+                              'mux',
+                              active,
+                            );
+                            if (
+                              !('confirmDelivery' in stream) ||
+                              !stream.confirmDelivery
+                            )
+                              throw denied();
+                            await stream.confirmDelivery(true);
+                            stream.revoked?.throwIfAborted();
+                          } else
+                            value = projectAccountCatalog(
+                              endpoint,
+                              value,
+                              await directory(current, active),
+                            );
+                          active.throwIfAborted();
+                          if (value !== undefined) {
+                            await send({ type: 'item', streamId, value });
+                            if (
+                              endpoint === '$events' ||
+                              endpoint === 'workspace/follow'
+                            )
+                              selectionObservers.add(notify);
+                            if (endpoint === 'session/control' || follow) {
+                              const titles = follow
+                                ? [snapshotTitleTarget(value)].filter(
+                                    (id) => id !== undefined,
+                                  )
+                                : controlTitleTargets(value);
+                              if (titles.length) {
+                                const facts = await directory(current, active);
+                                for (const id of titles) {
+                                  try {
+                                    await synchronizeTitle(
+                                      current,
+                                      facts,
+                                      scope,
+                                      scopeId,
+                                      id,
+                                      active,
+                                    );
+                                  } catch (error) {
+                                    active.throwIfAborted();
+                                    if (
+                                      !(error instanceof DataAccessError) ||
+                                      error.code !== 'authorization_denied'
+                                    )
+                                      console.warn(
+                                        '[d-entry] account title projection unavailable',
+                                      );
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      } finally {
+                        selectionObservers.delete(notify);
+                        await refresh;
+                      }
+                      await socket.current(active);
+                      active.throwIfAborted();
+                      await send({ type: 'end', streamId });
+                    },
+                  );
+                })().catch(async (error: unknown) => {
+                  if (!child.aborted)
+                    await send({
+                      type: 'error',
+                      streamId,
+                      error: pageRemoteFailure(error),
+                    });
+                });
+                streams.set(streamId, { stop: streamStop, joined });
+                const done = () => streams.delete(streamId);
+                void joined.then(done, (error: unknown) => {
+                  done();
+                  stop.abort(error);
+                });
+              }
+            } finally {
+              stop.abort();
+              await Promise.allSettled(
+                [...streams.values()].map(({ joined }) => joined),
+              );
+            }
+            signal.throwIfAborted();
+          })(),
+        ),
+    };
+  };
+}

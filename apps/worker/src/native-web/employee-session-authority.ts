@@ -1,0 +1,266 @@
+import {
+  dEntryEmployeeAgentPresetId,
+  sameDEntryAccountVm,
+  type DEntryAccountHostKey,
+  type DEntryEmployeePresetRevision,
+  type DEntryEmployeePresetSnapshot,
+  type DEntryEmployeeSessionBinding,
+  type DEntryEmployeeSessionTarget,
+  type DEntryIdentity,
+  type RequestContext,
+} from '@allrice/contracts';
+import {
+  assertDEntryAccountHostWriter,
+  claimDEntryEmployeeSessionRoot,
+  pinDEntryEmployeeSession,
+  readDEntryEmployeeSessionOrigin,
+  readDEntryEmployeeSessionRoot,
+  readLockedPersonVmEmployeeInstructions,
+  releaseUnsentDEntryEmployeeSessionRoot,
+  withDEntryEmployeeSessionAuthority,
+} from '@allrice/database';
+import {
+  createDEntryEmployeeSessionGate,
+  requireDEntryEmployeeSessionTarget,
+  type DEntryEmployeeSessionNativePort,
+} from '@allrice/d-entry-principal/policy';
+import type { PersonVmBinding } from '@allrice/person-vm';
+import { renderEmployeeInstructions } from './employee-instructions.js';
+
+function deny(): never {
+  throw Error('PRINCIPAL_EMPLOYEE_SESSION_DENIED');
+}
+
+function assertRevision(
+  preset: DEntryEmployeePresetRevision,
+  current: Pick<DEntryIdentity, 'employeeRevision' | 'employeeVersionId'>,
+) {
+  if (
+    preset.employeeRevision !== current.employeeRevision ||
+    preset.employeeVersionId !== current.employeeVersionId
+  )
+    return deny();
+}
+
+/** A8 composes this per running account Host, with an authenticated native
+ * port and a server-selected Workspace. UI values cannot supply either. */
+export function createEmployeeSessionAuthority(
+  native: DEntryEmployeeSessionNativePort,
+  accountHost?: DEntryAccountHostKey,
+  requireCutover = false,
+) {
+  const gate = createDEntryEmployeeSessionGate(native);
+
+  function withAuthority<T>(
+    context: RequestContext,
+    host: PersonVmBinding,
+    target: DEntryEmployeeSessionTarget,
+    signal: AbortSignal,
+    operation: Parameters<typeof withDEntryEmployeeSessionAuthority<T>>[4],
+  ) {
+    if (accountHost && !sameDEntryAccountVm(accountHost, host)) return deny();
+    return withDEntryEmployeeSessionAuthority(
+      context,
+      host,
+      target,
+      signal,
+      async (tx, current, active) => {
+        if (accountHost)
+          await assertDEntryAccountHostWriter(tx, accountHost, requireCutover);
+        active.throwIfAborted();
+        return operation(tx, current, active);
+      },
+    );
+  }
+
+  function read(
+    context: RequestContext,
+    host: PersonVmBinding,
+    target: DEntryEmployeeSessionTarget,
+    nativeSessionId: string,
+    signal: AbortSignal,
+  ) {
+    return withAuthority(context, host, target, signal, async (tx) => {
+      const stored = await readDEntryEmployeeSessionOrigin(
+        { ...target, nativeSessionId },
+        tx,
+      );
+      if (!stored) return deny();
+      requireDEntryEmployeeSessionTarget(target, stored.binding);
+      return stored;
+    });
+  }
+
+  function prepare(
+    context: RequestContext,
+    host: PersonVmBinding,
+    target: DEntryEmployeeSessionTarget,
+    binding: DEntryEmployeeSessionBinding,
+    preset: DEntryEmployeePresetSnapshot,
+    signal: AbortSignal,
+  ) {
+    return gate.beforeDispatch(binding, preset, signal, () =>
+      withAuthority(context, host, target, signal, async () => {}),
+    );
+  }
+
+  return {
+    async open(
+      context: RequestContext,
+      host: PersonVmBinding,
+      target: DEntryEmployeeSessionTarget,
+      signal: AbortSignal,
+      reuseNativeSessionId?: string,
+    ) {
+      if (target.cwd !== '/work/employees/' + target.employeeInstanceId)
+        return deny();
+      const plan = await withAuthority(
+        context,
+        host,
+        target,
+        signal,
+        async (tx, current) => {
+          const existing = await readDEntryEmployeeSessionRoot(tx, target);
+          if (existing) {
+            requireDEntryEmployeeSessionTarget(target, existing.binding);
+            if (
+              reuseNativeSessionId !== undefined &&
+              existing.binding.nativeSessionId !== reuseNativeSessionId
+            )
+              return deny();
+            return { kind: 'existing', existing } as const;
+          }
+          if (reuseNativeSessionId !== undefined) return deny();
+          const profile = await readLockedPersonVmEmployeeInstructions(tx, {
+            ...target,
+            ...current,
+          });
+          const snapshot = {
+            ...current,
+            agentPreset: dEntryEmployeeAgentPresetId(
+              target.employeeInstanceId,
+              current.employeeRevision,
+              current.employeeVersionId,
+            ),
+            instructions: renderEmployeeInstructions(profile),
+          };
+          const operationId = await claimDEntryEmployeeSessionRoot(
+            tx,
+            target,
+            snapshot,
+          );
+          if (!operationId) return deny();
+          return { kind: 'create', snapshot, operationId } as const;
+        },
+      );
+
+      if (plan.kind === 'existing') {
+        const { binding, preset } = plan.existing;
+        await prepare(context, host, target, binding, preset, signal);
+        return withAuthority(
+          context,
+          host,
+          target,
+          signal,
+          async (_tx, _current, active) => {
+            await gate.assertPreset(binding, active);
+            return binding;
+          },
+        );
+      }
+      const { snapshot, operationId } = plan;
+      let dispatched = false;
+      const binding = await gate
+        .create(
+          target,
+          snapshot,
+          signal,
+          () =>
+            withAuthority(context, host, target, signal, async (_tx, current) =>
+              assertRevision(snapshot, current),
+            ),
+          () => {
+            dispatched = true;
+          },
+        )
+        .catch(async (error: unknown) => {
+          if (!dispatched)
+            await releaseUnsentDEntryEmployeeSessionRoot(target, operationId);
+          throw error;
+        });
+      return withAuthority(
+        context,
+        host,
+        target,
+        signal,
+        async (tx, current, active) => {
+          assertRevision(snapshot, current);
+          await gate.assertPreset(binding, active);
+          return pinDEntryEmployeeSession(tx, binding);
+        },
+      );
+    },
+
+    async inherit(
+      context: RequestContext,
+      host: PersonVmBinding,
+      target: DEntryEmployeeSessionTarget,
+      parentNativeSessionId: string,
+      childNativeSessionId: string,
+      signal: AbortSignal,
+    ) {
+      const parent = await read(
+        context,
+        host,
+        target,
+        parentNativeSessionId,
+        signal,
+      );
+      return withAuthority(
+        context,
+        host,
+        target,
+        signal,
+        async (tx, _current, active) => {
+          const child = await gate.inherit(
+            parent.binding,
+            childNativeSessionId,
+            active,
+          );
+          return pinDEntryEmployeeSession(tx, child);
+        },
+      );
+    },
+
+    /** Only cancellation-aware native reads and the exact inbox ACK are
+     * held inside the current-authority fence. The callback must join. */
+    async dispatch<T>(
+      context: RequestContext,
+      host: PersonVmBinding,
+      target: DEntryEmployeeSessionTarget,
+      nativeSessionId: string,
+      signal: AbortSignal,
+      send: (nativeSessionId: string, signal: AbortSignal) => Promise<T>,
+    ) {
+      const { binding, preset } = await read(
+        context,
+        host,
+        target,
+        nativeSessionId,
+        signal,
+      );
+      await prepare(context, host, target, binding, preset, signal);
+      return withAuthority(
+        context,
+        host,
+        target,
+        signal,
+        async (_tx, _current, active) => {
+          await gate.assertPreset(binding, active);
+          active.throwIfAborted();
+          return send(binding.nativeSessionId, active);
+        },
+      );
+    },
+  };
+}

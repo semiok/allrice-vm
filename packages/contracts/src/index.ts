@@ -216,6 +216,9 @@ export * from './brand-media-tools.ts';
 
 export * from './employee-business-runtime.ts';
 export * from './d-entry.ts';
+export * from './d-entry-employee-session.ts';
+export * from './d-entry-account-workbench.ts';
+export * from './d-entry-task-queue.ts';
 export * from './host-history.ts';
 export {
   PlatformPersonVmPolicySchema,
@@ -225,3 +228,5 @@ export {
 } from './platform-person-vm-configuration.ts';
 export * from './employee-memory-port.ts';
 export * from './employee-file-mention.ts';
+
+export * from './d-entry-account-host.ts';

@@ -423,10 +423,14 @@ function run(plan, args, group) {
 function main() {
   const [action, ...args] = process.argv.slice(2);
   const plan = inventory();
+  if (action === 'check')
+    return console.log(
+      `Integration collection verified (${plan.entries.length} resource candidates).`,
+    );
   if (action === 'inventory') return console.log(JSON.stringify(plan, null, 2));
   if (action !== 'run')
     throw Error(
-      'Use inventory or run [native|db|browser|browser+db] -- [Vitest arguments]',
+      'Use check, inventory, or run [native|db|browser|browser+db] -- [Vitest arguments]',
     );
   const group = args[0] === '--' ? null : args.shift();
   if (args.shift() !== '--') throw Error('Vitest arguments must follow --');

@@ -14,17 +14,31 @@ import {
   listDEntryNativeRunCandidates,
   publishDEntryNativeRunTerminal,
 } from '@allrice/database';
-import { PersonVmError } from '@allrice/person-vm';
-import type { createAssignedNativeWebStartup } from '../native-web/composition.js';
+import { PersonVmError, type PersonVmBinding } from '@allrice/person-vm';
 import type { NativeWebOwner } from '../native-web/owner.js';
 import { dEntryNativeRunJournalSelection } from './retained-native-run-reader.js';
 
-type NativeOwners = Pick<
-  ReturnType<typeof createAssignedNativeWebStartup>,
-  'runJournalOwners'
+type JournalOwner = Pick<
+  NativeWebOwner,
+  | 'modelAdapterId'
+  | 'nativeInstanceId'
+  | 'readPersistedRunTerminalFor'
+  | 'exchangeNativeDeliveryFor'
 >;
+export type NativeRunJournalOwners = {
+  runJournalOwners(): readonly {
+    owner: JournalOwner;
+    receipt: { binding: PersonVmBinding };
+    endpoint: {
+      workspaceId: string;
+      employeeInstanceId: string;
+      employeeVersionId: string;
+    };
+    revoked: AbortSignal;
+  }[];
+};
 function ownerScope(
-  location: ReturnType<NativeOwners['runJournalOwners']>[number],
+  location: ReturnType<NativeRunJournalOwners['runJournalOwners']>[number],
 ) {
   const { binding } = location.receipt;
   return {
@@ -41,7 +55,7 @@ function ownerScope(
 
 const pendingDeliveries = z.array(DEntryNativeDeliveryClaimSchema).max(4);
 async function reconcileDeliveries(
-  owner: NativeWebOwner,
+  owner: JournalOwner,
   scope: DEntryNativeRunJournalOwner,
   storage: StoragePort,
   signal: AbortSignal,
@@ -67,10 +81,10 @@ async function reconcileDeliveries(
       const candidate = candidates
         .reverse()
         .find(
-          ({ attempt, prompt }) =>
+          ({ attempt, prompt, accountAttributed }) =>
             attempt.nativeInstanceId === owner.nativeInstanceId &&
             attempt.profile === owner.modelAdapterId &&
-            prompt.adapterId === owner.modelAdapterId &&
+            (accountAttributed || prompt.adapterId === owner.modelAdapterId) &&
             attempt.sessionId === offer.sessionId &&
             attempt.turn === offer.turn &&
             attempt.cursor === offer.cursor &&
@@ -129,7 +143,7 @@ async function reconcileDeliveries(
 /** Delivery traffic has its own short poll and one in-flight request per
  * owner. A slow terminal scan or a busy peer cannot hold another owner. */
 export async function reconcileNativeDeliveries(
-  startup: NativeOwners,
+  startup: NativeRunJournalOwners,
   storage: StoragePort,
   signal: AbortSignal,
 ) {
@@ -145,27 +159,28 @@ export async function reconcileNativeDeliveries(
     void closed.catch(() => {});
   };
   signal.addEventListener('abort', close, { once: true });
-  const active = new Map<NativeWebOwner, Promise<void>>();
+  const active = new Map<JournalOwner, Map<string, Promise<void>>>();
   let sweeping: Promise<void> | undefined;
   let nextSweep = 0;
   try {
     while (!signal.aborted) {
       for (const location of startup.runJournalOwners()) {
         const { owner, revoked } = location;
-        if (!owner.modelAdapterId || revoked.aborted || active.has(owner))
-          continue;
+        if (!owner.modelAdapterId || revoked.aborted) continue;
+        const scope = ownerScope(location);
+        const activeScopes =
+          active.get(owner) ?? new Map<string, Promise<void>>();
+        if (activeScopes.has(scope.employeeInstanceId)) continue;
+        active.set(owner, activeScopes);
         const current = AbortSignal.any([signal, revoked]);
-        active.set(
-          owner,
-          reconcileDeliveries(
-            owner,
-            ownerScope(location),
-            storage,
-            current,
-            sql,
-          )
+        activeScopes.set(
+          scope.employeeInstanceId,
+          reconcileDeliveries(owner, scope, storage, current, sql)
             .catch(() => {})
-            .finally(() => active.delete(owner)),
+            .finally(() => {
+              activeScopes.delete(scope.employeeInstanceId);
+              if (!activeScopes.size) active.delete(owner);
+            }),
         );
       }
       if (!sweeping && Date.now() >= nextSweep) {
@@ -183,19 +198,23 @@ export async function reconcileNativeDeliveries(
   } finally {
     signal.removeEventListener('abort', close);
     close();
-    await Promise.allSettled([...active.values(), sweeping, closed]);
+    await Promise.allSettled([
+      ...Array.from(active.values()).flatMap((scopes) => [...scopes.values()]),
+      sweeping,
+      closed,
+    ]);
   }
 }
 
 /** Retry the durable ledger while the original native owner can attest the
  * terminal event from its process memory. */
 export async function reconcileNativeRunTerminals(
-  startup: NativeOwners,
+  startup: NativeRunJournalOwners,
   signal: AbortSignal,
 ) {
   const positions = new WeakMap<
-    NativeWebOwner,
-    Parameters<typeof listDEntryNativeRunCandidates>[1]
+    JournalOwner,
+    Map<string, Parameters<typeof listDEntryNativeRunCandidates>[1]>
   >();
   while (!signal.aborted) {
     const local = startup.runJournalOwners();
@@ -205,16 +224,19 @@ export async function reconcileNativeRunTerminals(
         continue;
       const active = AbortSignal.any([signal, location.revoked]);
       const scope = ownerScope(location);
+      const employeePositions = positions.get(owner) ?? new Map();
+      positions.set(owner, employeePositions);
       const page = await listDEntryNativeRunCandidates(
         scope,
-        positions.get(owner),
+        employeePositions.get(scope.employeeInstanceId),
       ).catch(() => null);
       if (!page) continue;
       for (const candidate of page.candidates) {
         if (active.aborted) break;
         const { attempt, prompt } = candidate;
         if (
-          prompt.adapterId !== owner.modelAdapterId ||
+          (!candidate.accountAttributed &&
+            prompt.adapterId !== owner.modelAdapterId) ||
           attempt.profile !== owner.modelAdapterId ||
           attempt.nativeInstanceId !== owner.nativeInstanceId ||
           attempt.vmInstanceId !== scope.vmInstanceId ||
@@ -246,7 +268,7 @@ export async function reconcileNativeRunTerminals(
           // the existing row discoverable on the next pass through this page.
         }
       }
-      positions.set(owner, page.next);
+      employeePositions.set(scope.employeeInstanceId, page.next);
     }
     await wait(10_000, undefined, { signal, ref: false }).catch(
       (error: unknown) => {

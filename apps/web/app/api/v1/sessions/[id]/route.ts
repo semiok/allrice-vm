@@ -18,7 +18,10 @@ import {
   authenticateNativeRequest,
   currentNativeRequest,
 } from '../../../../../lib/d-entry/native-request';
-import { requestDEntryWorker } from '../../../../../lib/d-entry/native-worker';
+import {
+  requestAccountWorkbench,
+  requestDEntryWorker,
+} from '../../../../../lib/d-entry/native-worker';
 import { dEntryErrorResponse } from '../../../../../lib/d-entry/responses';
 
 export const runtime = 'nodejs';
@@ -88,9 +91,15 @@ export async function PATCH(
         context,
         'history',
       );
-      const response = await requestDEntryWorker(current, 'session-change', {
-        change,
-      });
+      const account = request.headers.get('x-allrice-account-id');
+      const response =
+        account === null
+          ? await requestDEntryWorker(current, 'session-change', { change })
+          : await requestAccountWorkbench(current, 'session-change', {
+              accountId: UuidSchema.parse(account),
+              selection,
+              change,
+            });
       const result = DEntrySessionChangeResultSchema.parse(
         await response.json(),
       );

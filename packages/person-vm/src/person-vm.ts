@@ -279,7 +279,7 @@ export class PersonVmService
       ) => void;
       /** A retained epoch may acquire a mount without owning its native job. */
       observeOwnedMount?: (binding: PersonVmBinding) => void;
-      observeOwnedStop?: (binding: PersonVmBinding) => void;
+      observeOwnedStop?: (binding: PersonVmBinding) => void | Promise<void>;
       ownsEgressReceipt?: (receipt: PersonVmEgressReceipt) => boolean;
       /** Prove that no previous host can still accept traffic on this epoch.
        * The proof is held through the joined native stop and durable write. */
@@ -1156,7 +1156,7 @@ export class PersonVmService
   ) {
     return this.startForSelection(context, signal, target, observer);
   }
-  private startForSelection(
+  private async startForSelection(
     context: RequestContext,
     signal: AbortSignal,
     target?: PersonVmPrewarmFence,
@@ -1165,7 +1165,8 @@ export class PersonVmService
     foregroundOpen = false,
   ) {
     const startup = target?.orphanedStart;
-    return this.leased(
+    let started: PersonVmBinding | undefined;
+    const view = await this.leased(
       context,
       'start',
       signal,
@@ -1173,7 +1174,7 @@ export class PersonVmService
         this.assertPrewarmTarget(lease.row, target);
         if (target) await target.assertAuthority(current);
         try {
-          return await this.startOwned(
+          const result = await this.startOwned(
             context,
             lease,
             current,
@@ -1182,6 +1183,9 @@ export class PersonVmService
             selectedStartup,
             foregroundOpen ? target?.dispatchUpgradeStop : undefined,
           );
+          if (this.options.runtime?.afterAccountPhysicalStart)
+            started = bindingOf(this.required(lease.row));
+          return result;
         } catch (error) {
           const row = lease.row;
           if (
@@ -1237,7 +1241,56 @@ export class PersonVmService
         }),
       },
     );
+    if (started) {
+      const binding = started;
+      await this.ensurePostStartAccount(
+        binding,
+        async (active) => {
+          await target?.assertAuthority(active);
+          await this.assertCurrentBinding(context, binding, active);
+        },
+        signal,
+        context,
+      );
+      if (selectedStartup?.editor) {
+        const row = this.required(
+          await this.options.store.read(binding.personId),
+        );
+        if (!sameVmBinding(bindingOf(row), binding))
+          throw new PersonVmError('LEASE_LOST');
+        await this.ready(row, signal, context, false, selectedStartup.editor);
+      }
+    }
+    return view;
   }
+
+  private async ensurePostStartAccount(
+    binding: PersonVmBinding,
+    assertAccess: (signal: AbortSignal) => Promise<void>,
+    signal: AbortSignal,
+    context?: RequestContext,
+  ) {
+    const afterStart = this.options.runtime?.afterAccountPhysicalStart;
+    if (!afterStart) return;
+    const check = async (active: AbortSignal) => {
+      await assertAccess(active);
+      const current = this.required(
+        await this.options.store.read(binding.personId),
+      );
+      if (
+        current.phase !== 'running' ||
+        current.leaseOwner ||
+        !current.instanceId ||
+        !sameVmBinding(bindingOf(current), binding)
+      )
+        throw new PersonVmError('LEASE_LOST');
+      await this.pingRunning(current, active);
+    };
+    await check(signal);
+    await afterStart(binding, check, signal, context);
+    await check(signal);
+  }
+
   /** Host-only retained resume. The claim and the sessionless authority read
    * are rechecked by readRoster while this exact physical lease is owned. */
   async startRetainedForSchedule(
@@ -1253,7 +1306,9 @@ export class PersonVmService
       readStartup: authority.readStartup,
       withCurrentAuthority: authority.withCurrentAuthority,
     };
-    return this.options.store.withLease(
+    let started: PersonVmBinding | undefined;
+    let scheduleDigest: string | undefined;
+    const result = await this.options.store.withLease(
       previous.personId,
       { now: this.now, ttlMs: this.options.leaseTtlMs },
       async (lease) => {
@@ -1270,15 +1325,34 @@ export class PersonVmService
         )
           throw new PersonVmError('LEASE_LOST');
         await lease.assertAdmissionOpen(true);
+        if (this.options.runtime?.afterAccountPhysicalStart)
+          scheduleDigest = (await authority.readStartup(active))?.digest;
         const work = (current: AbortSignal) =>
-          this.inLeaseFrame(intent, row.personId, lease, () =>
-            this.startOwned(intent, lease, current),
-          );
+          this.inLeaseFrame(intent, row.personId, lease, async () => {
+            const result = await this.startOwned(intent, lease, current);
+            if (this.options.runtime?.afterAccountPhysicalStart)
+              started = bindingOf(row);
+            return result;
+          });
         return this.admissionHost
           ? this.admissionHost.trackOwner(row.personId, active, work)
           : work(active);
       },
     );
+    if (started) {
+      const binding = started;
+      await this.ensurePostStartAccount(
+        binding,
+        async (active) => {
+          const current = await authority.readStartup(active);
+          if (!current || current.digest !== scheduleDigest)
+            throw new PersonVmError('AUTHORIZATION_DENIED');
+        },
+        signal,
+      );
+      await this.options.runtime?.assertScheduledReady?.(binding, signal);
+    }
+    return result;
   }
   private async webRoster(context: RequestContext, signal: AbortSignal) {
     if (!this.options.nativeWeb) return undefined;
@@ -1403,7 +1477,10 @@ export class PersonVmService
         );
         await lease.guard();
       }
-      await this.ready(row, signal, context, false, selectedStartup?.editor);
+      if (this.options.runtime.afterAccountPhysicalStart)
+        await this.pingRunning(row, signal);
+      else
+        await this.ready(row, signal, context, false, selectedStartup?.editor);
       if (
         roster &&
         (await this.webRoster(context, signal))?.digest !== roster.digest
@@ -1803,13 +1880,16 @@ export class PersonVmService
         web,
       });
       await assertStarting();
-      await this.ready(
-        row,
-        startingSignal,
-        context,
-        !!scheduled,
-        selectedStartup?.editor,
-      );
+      if (this.options.runtime.afterAccountPhysicalStart)
+        await this.pingRunning(row, startingSignal);
+      else
+        await this.ready(
+          row,
+          startingSignal,
+          context,
+          !!scheduled,
+          selectedStartup?.editor,
+        );
       await assertStarting();
       const publish = async (active: AbortSignal) => {
         await assertStartupAuthority(active);
@@ -1949,13 +2029,27 @@ export class PersonVmService
       )
         throw new PersonVmError('LEASE_LOST');
     }
-    await this.ready(
-      row,
-      signal,
-      prepareEditor ? context : undefined,
-      false,
-      editor,
-    );
+    if (this.options.runtime?.afterAccountPhysicalStart)
+      await this.ensurePostStartAccount(
+        binding,
+        async (active) => {
+          await target?.assertAuthority(active);
+          await this.assertCurrentBinding(context, binding, active);
+        },
+        signal,
+        context,
+      );
+    if (
+      !this.options.runtime?.afterAccountPhysicalStart ||
+      (prepareEditor && editor)
+    )
+      await this.ready(
+        row,
+        signal,
+        prepareEditor ? context : undefined,
+        false,
+        editor,
+      );
     if (
       roster &&
       (await this.webRoster(context, signal))?.digest !== roster.digest
@@ -2472,7 +2566,7 @@ export class PersonVmService
       const binding = bindingOf(row);
       this.admissionHost?.forgetStoppedEntryRecovery(binding);
       if (!idle && !completion?.nativeAlreadyJoined)
-        this.options.observeOwnedStop?.(binding);
+        await this.options.observeOwnedStop?.(binding);
     }
     return stopped;
   }
@@ -3054,7 +3148,7 @@ export class PersonVmService
             }
           : undefined,
       );
-      if (state === 'running') this.options.observeOwnedStop?.(binding);
+      if (state === 'running') await this.options.observeOwnedStop?.(binding);
       return stopped;
     };
     if (previousWorker) {
@@ -3148,7 +3242,7 @@ export class PersonVmService
           return stop(fenced);
         }),
     });
-    this.options.observeOwnedStop?.(binding);
+    await this.options.observeOwnedStop?.(binding);
     return stopped;
   }
   private previousGatewayReceipt(row: VmRecord, binding: PersonVmBinding) {
@@ -3220,7 +3314,7 @@ export class PersonVmService
       );
       if (released) {
         this.admissionHost?.forgetStoppedEntryRecovery(binding);
-        this.options.observeOwnedStop?.(binding);
+        await this.options.observeOwnedStop?.(binding);
         return;
       }
     }
@@ -3294,6 +3388,48 @@ export class PersonVmService
     }
     return drain();
   }
+  /** The account supervisor already owns the physical lease and the matching
+   * stopping A3 generation. Reuse the regular native stop and cleanup receipt. */
+  async stopIdleAccount(
+    binding: PersonVmBinding,
+    lease: VmLease,
+    requestId: string,
+    signal: AbortSignal,
+    assertCurrent: (signal: AbortSignal) => Promise<void>,
+  ): Promise<'stopped' | 'undispatched'> {
+    const row = this.required(lease.row);
+    if (
+      !lease.ownerToken ||
+      !row.instanceId ||
+      row.phase !== 'running' ||
+      !sameVmBinding(binding, bindingOf(row)) ||
+      row.holds.length
+    )
+      throw new PersonVmError('ACTIVITY_UNKNOWN');
+    let approved = false;
+    try {
+      await lease.guard();
+      await lease.assertAdmissionOpen(true);
+      signal.throwIfAborted();
+      await this.commitStop(requestId, lease, row, {
+        requestId,
+        signal: lease.signal,
+        assertCurrent,
+        async dispatch(active, stop) {
+          active.throwIfAborted();
+          approved = true;
+          await stop(active);
+        },
+      });
+      await this.options.observeOwnedStop?.(binding);
+      return 'stopped';
+    } catch (error) {
+      if (approved) throw error;
+      await lease.guard();
+      return 'undispatched';
+    }
+  }
+
   private async commitStop(
     requestId: string,
     lease: VmLease,
@@ -3936,7 +4072,7 @@ export class PersonVmService
       (persisted.phase === 'stopped' || persisted.phase === 'cold') &&
       !persisted.egressReceipt
     ) {
-      this.options.observeOwnedStop?.(binding);
+      await this.options.observeOwnedStop?.(binding);
       return true;
     }
     const options = { now: this.now, ttlMs: this.options.leaseTtlMs, signal };
@@ -3963,14 +4099,14 @@ export class PersonVmService
           signal,
         )
       ) {
-        this.options.observeOwnedStop?.(binding);
+        await this.options.observeOwnedStop?.(binding);
         return true;
       }
     }
     const completed = persisted.leaseOwner
       ? await store.recover(binding.personId, options, recover)
       : await store.withLease(binding.personId, options, recover);
-    if (completed) this.options.observeOwnedStop?.(binding);
+    if (completed) await this.options.observeOwnedStop?.(binding);
     return completed;
   }
 
@@ -4059,7 +4195,7 @@ export class PersonVmService
         );
       },
     );
-    if (idleStopped) this.options.observeOwnedStop?.(idleStopped);
+    if (idleStopped) await this.options.observeOwnedStop?.(idleStopped);
     return recovered;
   }
   async acquireHold(

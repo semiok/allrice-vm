@@ -32,6 +32,7 @@ import {
 import { useEffect } from 'react';
 import { z } from 'zod';
 import { createEmployeePanelsHttpClient } from '../../../apps/web/lib/chatflow/employee-panel-data-http';
+import { findAccountWorkbenchRoot } from '../../../apps/web/lib/d-entry/account-workbench';
 import { readEmployeeDocument } from '../../../apps/web/lib/d-entry/profile-browser';
 import type {
   EmployeePanelsPort,
@@ -79,19 +80,28 @@ export function employeePanelReferences() {
 }
 
 export function apply(ctx: Context) {
-  const lifetime = (
+  const account =
+    typeof window === 'undefined'
+      ? undefined
+      : window.__ALLRICE_ACCOUNT_WORKBENCH__;
+  const legacyLifetime = (
     globalThis as typeof globalThis & {
       __ALLRICE_D_ENTRY_LIFETIME__?: AbortSignal;
     }
   ).__ALLRICE_D_ENTRY_LIFETIME__;
-  if (!lifetime || lifetime.aborted) return;
-  const page = document.querySelector<HTMLElement>('#app');
-  if (!page || documents.has(document)) return;
-  const { organizationId, viewerId, nativeSessionId, selection } =
-    readEmployeeDocument(page.dataset);
-  const { threadId, workspaceId, employeeInstanceId } = selection;
-  if (!threadId || !nativeSessionId) return;
+  const lifetime = account?.signal ?? legacyLifetime;
+  if (!lifetime || lifetime.aborted || documents.has(document)) return;
+  const page = account ? null : document.querySelector<HTMLElement>('#app');
+  const fixed = page && readEmployeeDocument(page.dataset);
+  if (
+    !account &&
+    (!fixed || !fixed.selection.threadId || !fixed.nativeSessionId)
+  )
+    return;
   const documentId = crypto.randomUUID();
+  const sessionReferenceSource = account
+    ? 'allrice-account-session-reference'
+    : nativeReferenceSource;
 
   // Publish the document slot before the panels owner starts. Cordis may
   // activate the input services later than the existing business binder.
@@ -144,12 +154,11 @@ export function apply(ctx: Context) {
     notify();
   };
   const clear = () => publish(undefined);
-  documents.set(page.ownerDocument, referenceSource);
+  documents.set(document, referenceSource);
   lifetime.addEventListener('abort', clear, { once: true });
   ctx.effect(() => () => {
     lifetime.removeEventListener('abort', clear);
-    if (documents.get(page.ownerDocument) === referenceSource)
-      documents.delete(page.ownerDocument);
+    if (documents.get(document) === referenceSource) documents.delete(document);
     panelOwner?.replace.abort();
     clear();
     listeners.clear();
@@ -226,9 +235,61 @@ export function apply(ctx: Context) {
         }, [sessionId, inputActions]);
         return null;
       }
+      const resolveOwner = (id: string) => {
+        if (!account)
+          return (
+            fixed && {
+              organizationId: fixed.organizationId,
+              viewerId: fixed.viewerId,
+              selection: fixed.selection,
+              signal: lifetime,
+            }
+          );
+        const view = native
+          .get('allriceEmployeeAccountSelection')
+          ?.getSnapshot();
+        if (
+          !view ||
+          view.signal.aborted ||
+          view.root.target.nativeSessionId !== id
+        )
+          return null;
+        const target = view.root.target;
+        return {
+          organizationId: target.organizationId,
+          viewerId: target.personId,
+          selection: {
+            workspaceId: target.workspaceId,
+            employeeInstanceId: target.employeeInstanceId,
+            threadId: target.threadId,
+          },
+          signal: view.signal,
+        };
+      };
+      const mayReference = (from: string, candidateId?: string) => {
+        if (!account) return true;
+        const owner = resolveOwner(from);
+        if (!owner || !candidateId) return false;
+        const directory = account.getDirectory();
+        const target = directory?.roots.find(
+          (root) => root.target.nativeSessionId === candidateId,
+        )?.target;
+        return (
+          !!target &&
+          target.workspaceId === owner.selection.workspaceId &&
+          target.employeeInstanceId === owner.selection.employeeInstanceId &&
+          !!findAccountWorkbenchRoot(account.principal, directory, target)
+        );
+      };
       const current = (id: string) => {
         const mounted = native.sidebarRight.mounted.getSnapshot();
-        if (active.aborted || mounted === undefined || mounted !== id) return;
+        if (
+          active.aborted ||
+          mounted === undefined ||
+          mounted !== id ||
+          !resolveOwner(id)
+        )
+          return;
         const binding = native.sessions.binding(mounted);
         return binding?.session.getSnapshot().openState === 'open'
           ? binding
@@ -254,10 +315,13 @@ export function apply(ctx: Context) {
           : undefined;
       };
 
-      const dataClient = (threadId: string) =>
+      const dataClient = (
+        owner: NonNullable<ReturnType<typeof resolveOwner>>,
+        threadId: string,
+      ) =>
         createEmployeePanelsHttpClient(
-          { ...selection, threadId },
-          { expectedViewerId: viewerId, lifetimeSignal: lifetime },
+          { ...owner.selection, threadId },
+          { expectedViewerId: owner.viewerId, lifetimeSignal: owner.signal },
         );
       const sameOwner = (
         id: SessionIdOf,
@@ -294,17 +358,24 @@ export function apply(ctx: Context) {
           async candidates(session, { query, quoted, signal }) {
             const id = session.sessionId;
             const binding = current(id);
-            if (!binding) return [];
+            const owner = resolveOwner(id);
+            if (!binding || !owner) return [];
+            const {
+              viewerId,
+              selection: { workspaceId },
+            } = owner;
             const target = currentPanelOwner(id);
             const threadId = target?.snapshot.publicationManagement?.threadId;
             // r1-exempt(format): The explicit @ breadcrumb path selects the catalog to search. Both paths still recheck authority.
             const inFolder = query.startsWith(materialPath);
             const candidates: InputTriggerCandidate[] = [];
             const attempt = AbortSignal.any(
-              target ? [signal, active, target.bound.signal] : [signal, active],
+              target
+                ? [signal, active, owner.signal, target.bound.signal]
+                : [signal, active, owner.signal],
             );
             const catalog =
-              target && threadId ? dataClient(threadId) : undefined;
+              target && threadId ? dataClient(owner, threadId) : undefined;
             const encode = (value: MentionTarget) =>
               JSON.stringify({
                 version: 2,
@@ -432,9 +503,11 @@ export function apply(ctx: Context) {
             if (sessions.status === 'fulfilled' && sessions.value?.ok) {
               const listed = native.sessions.list.getSnapshot().byId;
               candidates.push(
-                ...sessions.value.value.map((row) =>
-                  conversationCandidate(row, listed[row.sessionId]?.title),
-                ),
+                ...sessions.value.value
+                  .filter((row) => mayReference(id, row.sessionId))
+                  .map((row) =>
+                    conversationCandidate(row, listed[row.sessionId]?.title),
+                  ),
               );
             }
             return candidates;
@@ -464,16 +537,26 @@ export function apply(ctx: Context) {
             }
             const value: unknown = JSON.parse(candidate.value);
             const conversation = conversationPick.safeParse(value);
-            if (conversation.success)
+            if (conversation.success) {
+              if (
+                !mayReference(
+                  session.sessionId,
+                  conversation.data.nativeSessionId,
+                )
+              )
+                return;
               return {
                 insert: {
-                  source: nativeReferenceSource,
-                  ref: conversation.data.mention,
+                  source: sessionReferenceSource,
+                  ref: account
+                    ? JSON.stringify(conversation.data)
+                    : conversation.data.mention,
                   appearance: 'session',
                   label: candidate.name,
                   clipboardText: conversation.data.mention,
                 },
               };
+            }
             const menu = mentionOccurrence.safeParse(value);
             const target = currentPanelOwner(session.sessionId);
             if (
@@ -510,6 +593,12 @@ export function apply(ctx: Context) {
               if (id === undefined || id !== selected.sessionId)
                 throw unavailable();
               const binding = current(id);
+              const owner = resolveOwner(id);
+              if (!owner) throw unavailable();
+              const {
+                viewerId,
+                selection: { workspaceId },
+              } = owner;
               const target = currentPanelOwner(id);
               const threadId = target?.snapshot.publicationManagement?.threadId;
               // A restored draft belongs to the initial owner of this
@@ -524,9 +613,14 @@ export function apply(ctx: Context) {
               )
                 throw unavailable();
               const { bound, snapshot } = target;
-              const attempt = AbortSignal.any([signal, active, bound.signal]);
+              const attempt = AbortSignal.any([
+                signal,
+                active,
+                owner.signal,
+                bound.signal,
+              ]);
               attempt.throwIfAborted();
-              const data = dataClient(threadId);
+              const data = dataClient(owner, threadId);
               if (selected.version === 2) {
                 // The native journal and drafts retain a stable locator only.
                 return `\n${encodeEmployeeFileMention({ threadId, label: selected.target.fileName.slice(0, 160), pin: selected.target.pin })}\n`;
@@ -585,13 +679,42 @@ export function apply(ctx: Context) {
       native.effect(() =>
         native.inputTriggers.registerSource({
           trigger: '@',
-          name: nativeReferenceSource,
+          name: sessionReferenceSource,
           showGroupTitle: false,
           candidates: async () => [],
           onPick: () => undefined,
           codec: {
-            clipboardText: (ref) => ref,
-            serialize: async (ref) => ref,
+            clipboardText: (ref) =>
+              account ? conversationPick.parse(JSON.parse(ref)).mention : ref,
+            async serialize(ref, signal) {
+              if (!account) return ref;
+              const { nativeSessionId } = conversationPick.parse(
+                JSON.parse(ref),
+              );
+              const id = native.sidebarRight.mounted.getSnapshot();
+              if (!id || !nativeSessionId || !mayReference(id, nativeSessionId))
+                throw unavailable();
+              const owner = resolveOwner(id);
+              const binding = current(id);
+              if (!owner || !binding || !lookupConversations)
+                throw unavailable();
+              const attempt = AbortSignal.any([active, signal, owner.signal]);
+              const resolved = await lookupConversations(
+                id,
+                nativeSessionId,
+                attempt,
+              );
+              attempt.throwIfAborted();
+              if (current(id) !== binding || !mayReference(id, nativeSessionId))
+                throw unavailable();
+              const match =
+                resolved.ok &&
+                resolved.value.find(
+                  ({ sessionId }) => sessionId === nativeSessionId,
+                );
+              if (!match) throw unavailable();
+              return match.mention;
+            },
           },
         }),
       );
@@ -607,6 +730,17 @@ export function apply(ctx: Context) {
       const bridge: DocumentReferences = {
         matches(id, snapshot) {
           const scope = snapshot.publicationManagement;
+          const owner = resolveOwner(id);
+          if (
+            !owner ||
+            (account && scope?.threadId !== owner.selection.threadId)
+          )
+            return false;
+          const {
+            organizationId,
+            viewerId,
+            selection: { workspaceId, employeeInstanceId },
+          } = owner;
           return (
             !active.aborted &&
             native.sidebarRight.mounted.getSnapshot() === id &&

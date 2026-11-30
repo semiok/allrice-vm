@@ -55,6 +55,73 @@ describe('public DSH activity sightings', () => {
     expect(jobs).not.toHaveBeenCalled();
   });
 
+  it('can confirm one completed root while an independent employee is running', async () => {
+    const other = {
+      ...root,
+      sessionId: 'other' as SessionSummary['sessionId'],
+      running: true,
+    };
+    const child = {
+      ...root,
+      sessionId: 'child' as SessionSummary['sessionId'],
+      parentSessionId: root.sessionId,
+      origin: 'subagent' as const,
+    };
+    const jobs = vi.fn(reads().jobs);
+    const holdsTerminal = vi.fn(
+      (sessions?: ReadonlySet<SessionSummary['sessionId']>) =>
+        sessions === undefined || sessions.has(other.sessionId),
+    );
+    const sample = reads({
+      sessions: async () => [root, other, child],
+      jobs,
+      holdsTerminal,
+    });
+    await expect(
+      readNativeProfileActivity(sample, signal, root.sessionId),
+    ).resolves.toEqual({ work: new Set(), complete: true });
+    expect(holdsTerminal).toHaveBeenCalledWith(
+      new Set([root.sessionId, child.sessionId]),
+    );
+    expect(jobs.mock.calls.map(([id]) => id)).toEqual([
+      root.sessionId,
+      child.sessionId,
+    ]);
+    await expect(readNativeProfileActivity(sample, signal)).resolves.toEqual({
+      work: new Set(['job']),
+      complete: false,
+    });
+  });
+
+  it('keeps a root slot for new or unclassifiable descendants', async () => {
+    const child: SessionSummary = {
+      ...root,
+      sessionId: 'new-child' as SessionSummary['sessionId'],
+      parentSessionId: root.sessionId,
+      origin: 'subagent',
+      running: true,
+    };
+    const sessions = vi
+      .fn()
+      .mockResolvedValueOnce([root])
+      .mockResolvedValueOnce([root, child]);
+    await expect(
+      readNativeProfileActivity(reads({ sessions }), signal, root.sessionId),
+    ).resolves.toEqual({ work: new Set(['subagent']), complete: false });
+    await expect(
+      readNativeProfileActivity(
+        reads({
+          sessions: async () => [
+            root,
+            { ...child, parentSessionId: child.sessionId },
+          ],
+        }),
+        signal,
+        root.sessionId,
+      ),
+    ).resolves.toEqual({ work: new Set(), complete: false });
+  });
+
   it.each(['running', 'stopping', 'completed'] as const)(
     'only counts an active background job: %s',
     async (status) => {
@@ -192,35 +259,42 @@ describe('public DSH activity sightings', () => {
       ),
     ).toEqual({ work: new Set(), complete: false });
   });
-  it('checks unowned Jobs even when a profile has no sessions', async () => {
-    const jobs = vi.fn(async (): ReturnType<Reader['jobs']> => ({
-      type: 'rows',
-      jobs: [],
-    }));
-    const options = reads({ sessions: async () => [], jobs });
-    await expect(readNativeProfileActivity(options, signal)).resolves.toEqual({
-      work: new Set(),
-      complete: true,
-    });
-    expect(jobs).toHaveBeenCalledWith(undefined, signal);
-    jobs.mockResolvedValueOnce({
-      type: 'rows',
-      jobs: [
+  it.each([{ sessions: [] }, { sessions: [root] }])(
+    'checks unowned Jobs for an account with Sessions $sessions',
+    async ({ sessions }) => {
+      const jobs = vi.fn(async (): ReturnType<Reader['jobs']> => ({
+        type: 'rows',
+        jobs: [],
+      }));
+      const options = reads({ sessions: async () => sessions, jobs });
+      await expect(readNativeProfileActivity(options, signal)).resolves.toEqual(
         {
-          id: 'unowned' as JobView['id'],
-          kind: 'bash',
-          label: 'fixture',
-          startedAt: 1,
-          status: 'running',
-          output: { earliest: 0, total: 0 },
+          work: new Set(),
+          complete: true,
         },
-      ],
-    });
-    await expect(readNativeProfileActivity(options, signal)).resolves.toEqual({
-      work: new Set(['job']),
-      complete: false,
-    });
-  });
+      );
+      expect(jobs).toHaveBeenCalledWith(undefined, signal);
+      jobs.mockResolvedValueOnce({
+        type: 'rows',
+        jobs: [
+          {
+            id: 'unowned' as JobView['id'],
+            kind: 'bash',
+            label: 'fixture',
+            startedAt: 1,
+            status: 'running',
+            output: { earliest: 0, total: 0 },
+          },
+        ],
+      });
+      await expect(readNativeProfileActivity(options, signal)).resolves.toEqual(
+        {
+          work: new Set(['job']),
+          complete: false,
+        },
+      );
+    },
+  );
 
   it('rejects roster changes during a negative sample', async () => {
     const sessions = vi

@@ -12,6 +12,10 @@ import {
   lockTenantEmployeeWorkspaces,
 } from './tenant-employee-access.ts';
 import { captureNativeWebRosterChange } from './employees/native-web-capacity.ts';
+import {
+  requireDEntryA2RevocationDrain,
+  withDEntryA2RevocationDrain,
+} from './d-entry-a2-write-revocation.ts';
 import { DataAccessError } from './data.ts';
 import { isPlatformAdmin } from './providers/model-pool.ts';
 
@@ -142,7 +146,7 @@ export async function updateAdminTenantMember(
   const organizationId = UuidSchema.parse(organizationInput),
     membershipId = UuidSchema.parse(memberInput);
   const change = TenantMemberChangeSchema.parse(input);
-  return database.begin(async (tx) => {
+  const mutate = async (tx: postgres.TransactionSql) => {
     await requireAdministrator(context, tx);
     // Serialize account changes with tenant employee access synchronization.
     const [organization] =
@@ -167,6 +171,18 @@ export async function updateAdminTenantMember(
     const role = requestedRole === 'viewer' ? 'viewer' : 'member';
     if (row.active === change.active && row.role === role)
       return { member: member(row), changed: false };
+    if (
+      row.active &&
+      row.role !== 'viewer' &&
+      (!change.active || role === 'viewer')
+    ) {
+      await requireDEntryA2RevocationDrain(tx, {
+        kind: 'member',
+        organizationId,
+        workspaceId: row.workspace_id,
+        personId: row.user_id,
+      });
+    }
     const grantsWrite =
       change.active &&
       role === 'member' &&
@@ -208,5 +224,6 @@ export async function updateAdminTenantMember(
           deviceAuthorizationChanged: false,
         })})`;
     return { member: member({ ...row, ...updated }), changed: true };
-  });
+  };
+  return withDEntryA2RevocationDrain((run) => database.begin(run), mutate);
 }

@@ -283,7 +283,7 @@ export async function subscribeDEntryEmployeeArchive(
   scope: Pick<DEntryIdentity, 'organizationId' | 'personId'>,
   changed: (employeeInstanceId: string | null) => Promise<void>,
   signal: AbortSignal,
-  rosterChanged?: () => void,
+  rosterChanged?: () => void | Promise<void>,
 ) {
   const pending = new Set<Promise<void>>();
   let unsubscribe: (() => void) | undefined;
@@ -309,7 +309,7 @@ export async function subscribeDEntryEmployeeArchive(
         tracked(async () => {
           await attach();
           if (!stopped()) {
-            rosterChanged?.();
+            await rosterChanged?.();
             await changed(null); // Reconcile commits missed on the old feed.
           }
         });
@@ -327,7 +327,8 @@ export async function subscribeDEntryEmployeeArchive(
               change.organizationId === scope.organizationId &&
               change.personId === scope.personId)
           ) {
-            rosterChanged?.();
+            const notified = rosterChanged?.();
+            if (notified) tracked(() => notified);
           }
           if (
             change.table === 'allrice_employee_instances' &&

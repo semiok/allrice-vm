@@ -1,0 +1,434 @@
+import {
+  DEntryPageUnarySchema,
+  type EmployeeInstance,
+} from '@allrice/contracts';
+import type { EmployeeAccountWorkbenchPort } from '../../../../packages/dsh-web-composition/src/employee-account-workbench';
+import type { AccountDocumentTransport } from './account-workbench-transport';
+import { createAccountDirectory } from './account-workbench-directory';
+import {
+  accountFramePrefix,
+  accountFrameSchema,
+  accountDirectorySchema,
+  accountSelectReceiptSchema,
+  type AccountBootstrap,
+} from './account-workbench-wire';
+import {
+  dEntryNativeRequestEnvelope,
+  profileBundleReference,
+} from './profile-browser';
+import {
+  findPublicProfileBundle,
+  type publicProfileBundles,
+} from './public-profile-bundles';
+import {
+  downloadProfileResource,
+  profileDownloadLimits,
+  sealedProfileBundleFetch,
+} from './profile-download';
+import type { z } from 'zod';
+import {
+  publishScheduleDirectory,
+  scheduleManagerSignal,
+} from './schedule-directory';
+import './account-workbench-status.css';
+
+const controls = '/api/v1/d-entry/account/';
+type ReleasedAssets = {
+  root: string;
+  bundles: z.infer<typeof publicProfileBundles>;
+};
+
+export function createAccountWorkbenchBrowser(
+  bootstrap: AccountBootstrap,
+  loginSessionId: string,
+  assets: ReleasedAssets,
+) {
+  const owner = new AbortController();
+  const { signal } = owner;
+  const directory = createAccountDirectory(bootstrap, signal);
+  const { accountId, profile } = bootstrap;
+  const { organizationId, viewerId, workspaceId } =
+    bootstrap.directory.workspace;
+  const headers = {
+    'content-type': 'application/json',
+    'x-allrice-organization-id': organizationId,
+    'x-allrice-workspace-id': workspaceId,
+    'x-allrice-expected-viewer-id': viewerId,
+  };
+  let socket: WebSocket | undefined;
+  let closed: Promise<void> | undefined;
+  let scheduleRead = 0;
+  let restoreVisibility: (() => void) | undefined;
+  let reconnectCheck: AbortController | undefined;
+
+  function cancel(reason?: 'sign-in' | 'denied' | 'renew') {
+    if (signal.aborted) return;
+    owner.abort(reason);
+    publishScheduleDirectory(null);
+    socket?.close();
+  }
+
+  async function request(
+    path: 'select' | 'rpc' | 'bundle' | 'status',
+    fields: Record<string, unknown>,
+    caller?: AbortSignal | null,
+  ) {
+    const active = caller ? AbortSignal.any([signal, caller]) : signal;
+    active.throwIfAborted();
+    const reply = await fetch(controls + path, {
+      method: 'POST',
+      credentials: 'same-origin',
+      cache: 'no-store',
+      redirect: 'error',
+      headers,
+      signal: active,
+      body: JSON.stringify({ accountId, ...fields }),
+    });
+    active.throwIfAborted();
+    // A forbidden operation is distinct from a withdrawn account. The Host
+    // sends the withdrawn account receipt on the account socket.
+    if (reply.status === 401) cancel('sign-in');
+    if (reply.status === 410) cancel('denied');
+    active.throwIfAborted();
+    return reply;
+  }
+
+  async function revalidate() {
+    if (signal.aborted) return;
+    reconnectCheck?.abort();
+    const check = new AbortController();
+    reconnectCheck = check;
+    if (!restoreVisibility) {
+      const status = document.createElement('p');
+      status.setAttribute('data-allrice-account-reconnect-status', '');
+      status.setAttribute('role', 'status');
+      status.textContent = '正在重新连接';
+      const hidden = new Map<
+        HTMLElement,
+        { display: string; priority: string; inert: boolean }
+      >();
+      const hidePrivateContent = () => {
+        for (const child of document.body.children) {
+          if (!(child instanceof HTMLElement) || child === status) continue;
+          if (!hidden.has(child))
+            hidden.set(child, {
+              display: child.style.getPropertyValue('display'),
+              priority: child.style.getPropertyPriority('display'),
+              inert: child.inert,
+            });
+          if (
+            child.style.display !== 'none' ||
+            child.style.getPropertyPriority('display') !== 'important'
+          )
+            child.style.setProperty('display', 'none', 'important');
+          if (!child.inert) child.inert = true;
+        }
+      };
+      const observer = new MutationObserver(hidePrivateContent);
+      const stop = () => observer.disconnect();
+      signal.addEventListener('abort', stop, { once: true });
+      document.body.append(status);
+      hidePrivateContent();
+      observer.observe(document.body, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['style', 'inert'],
+      });
+      restoreVisibility = () => {
+        stop();
+        signal.removeEventListener('abort', stop);
+        status.remove();
+        for (const [child, state] of hidden) {
+          child.style.setProperty('display', state.display, state.priority);
+          child.inert = state.inert;
+        }
+        restoreVisibility = undefined;
+      };
+    }
+    try {
+      const reply = await request('status', { workspaceId }, check.signal);
+      check.signal.throwIfAborted();
+      if (reply.status === 403) return cancel('denied');
+      if (reply.status === 404) return cancel('renew');
+      if (!reply.ok) return;
+      const current = accountDirectorySchema.parse(await reply.json());
+      signal.throwIfAborted();
+      check.signal.throwIfAborted();
+      if (directory.publish(current)) restoreVisibility?.();
+    } catch {
+      // A new admitted mux projection can restore visibility after a network loss.
+    }
+  }
+
+  const openThread: EmployeeAccountWorkbenchPort['openThread'] = async (
+    selection,
+    options,
+  ) => {
+    if (!directory.isWorkspace(selection)) throw Error('Workspace unavailable');
+    const reply = await request(
+      'select',
+      {
+        selection,
+        ...(options.create && { operationId: crypto.randomUUID() }),
+      },
+      options.signal,
+    );
+    if (!reply.ok) throw Error('Session unavailable');
+    const receipt = accountSelectReceiptSchema.parse(await reply.json());
+    signal.throwIfAborted();
+    directory.publish(receipt.directory);
+    options.signal.throwIfAborted();
+    return receipt.threadId;
+  };
+  const workbench: EmployeeAccountWorkbenchPort = {
+    ...directory,
+    signal,
+    initial: bootstrap.initial,
+    loginSessionId,
+    sidebar: {
+      createEmployee: {
+        workspace: { organizationId, workspaceId, viewerId },
+        headers,
+        onCreated(instance: EmployeeInstance) {
+          if (
+            signal.aborted ||
+            instance.organizationId !== organizationId ||
+            instance.workspaceId !== workspaceId ||
+            instance.ownerId !== viewerId
+          )
+            return;
+          // Re-entering the accepted employee is a business selection.
+          // The document's Cordis owner resolves it using the existing socket.
+          window.dispatchEvent(
+            new CustomEvent('allrice-account-navigate', {
+              detail: { workspaceId, employeeInstanceId: instance.id },
+            }),
+          );
+        },
+      },
+      management: {
+        scopeId: accountId,
+        headers: { ...headers, 'x-allrice-account-id': accountId },
+        lifetime: signal,
+        onSessionChanged: refreshDirectory,
+        onEmployeeChanged: refreshDirectory,
+      },
+      openEmployeeSettings() {},
+    },
+    openThread,
+    onSelectionCommitted(selection, replace) {
+      const url = new URL(location.href);
+      url.search = new URLSearchParams(
+        Object.entries(selection).filter(
+          (entry): entry is [string, string] => entry[1] !== undefined,
+        ),
+      ).toString();
+      if (location.href === url.href) return;
+      if (replace) history.replaceState(history.state, '', url);
+      else history.pushState(history.state, '', url);
+    },
+  };
+
+  function refreshDirectory() {
+    void request('status', { workspaceId })
+      .then(async (reply) => {
+        if (reply.ok && !signal.aborted)
+          directory.publish(accountDirectorySchema.parse(await reply.json()));
+      })
+      .catch(() => {
+        // The normal mux projection or its reconnect restores current data.
+      });
+  }
+
+  async function readScheduleCatalog(
+    envelope: string,
+    caller?: AbortSignal | null,
+  ) {
+    const message = dEntryNativeRequestEnvelope.parse(JSON.parse(envelope));
+    const manager = scheduleManagerSignal();
+    const active = AbortSignal.any([
+      signal,
+      ...(caller ? [caller] : []),
+      ...(manager ? [manager] : []),
+    ]);
+    const revision = ++scheduleRead;
+    const response = await request(
+      'rpc',
+      {
+        endpoint: 'schedule/catalog',
+        envelope: manager
+          ? JSON.stringify({
+              ...message,
+              payload: {
+                args: { ...message.payload.args, includeUnopened: true },
+              },
+            })
+          : envelope,
+      },
+      active,
+    );
+    if (!response.ok) {
+      if (revision === scheduleRead) publishScheduleDirectory(null);
+      return response;
+    }
+    try {
+      const result = await response.json();
+      active.throwIfAborted();
+      const { scheduleDirectory, ...native } = result;
+      if (revision === scheduleRead)
+        publishScheduleDirectory(
+          native.type === 'server-response' &&
+            native.rpcId === message.rpcId &&
+            native.result?.ok === true
+            ? scheduleDirectory
+            : null,
+        );
+      return Response.json(native, { status: response.status });
+    } catch (error) {
+      if (!active.aborted && revision === scheduleRead)
+        publishScheduleDirectory(null);
+      throw error;
+    }
+  }
+
+  const profileTransport: AccountDocumentTransport = {
+    transport: {
+      fetch(input, init) {
+        const endpoint =
+          typeof input === 'string' && input.startsWith('api/')
+            ? DEntryPageUnarySchema.safeParse(input.slice(4))
+            : undefined;
+        if (
+          !endpoint?.success ||
+          init.method !== 'POST' ||
+          typeof init.body !== 'string'
+        )
+          return Promise.resolve(new Response(null, { status: 403 }));
+        if (endpoint.data === 'schedule/catalog')
+          return readScheduleCatalog(init.body, init.signal);
+        return request(
+          'rpc',
+          { endpoint: endpoint.data, envelope: init.body },
+          init.signal,
+        );
+      },
+      createWebSocket(input) {
+        signal.throwIfAborted();
+        const expected = new URL('api/remote.mux', document.baseURI);
+        expected.protocol = expected.protocol === 'https:' ? 'wss:' : 'ws:';
+        if (
+          new URL(input).href !== expected.href ||
+          (socket && socket.readyState !== WebSocket.CLOSED)
+        )
+          throw Error('Account connection unavailable');
+        const url = new URL('/api/v1/d-entry/account-mux', location.origin);
+        url.protocol = expected.protocol;
+        url.search = new URLSearchParams({
+          accountId,
+          organizationId,
+          workspaceId,
+        }).toString();
+        const connecting = new WebSocket(url);
+        socket = connecting;
+        connecting.addEventListener('message', (event) => {
+          if (
+            typeof event.data !== 'string' ||
+            !event.data.startsWith(accountFramePrefix)
+          )
+            return;
+          event.stopImmediatePropagation();
+          if (signal.aborted || socket !== connecting) return;
+          try {
+            const frame = accountFrameSchema.parse(
+              JSON.parse(event.data.slice(accountFramePrefix.length)),
+            );
+            if (frame.type === 'revoked') cancel('denied');
+            else if (directory.publish(frame.directory)) {
+              reconnectCheck?.abort();
+              restoreVisibility?.();
+            }
+          } catch {
+            cancel('denied');
+          }
+        });
+        closed = new Promise<void>((resolve) => {
+          connecting.addEventListener(
+            'close',
+            (event) => {
+              if (event.code === 4401) cancel('sign-in');
+              else if (event.code === 4403) cancel('denied');
+              else if (socket === connecting) void revalidate();
+              resolve();
+            },
+            { once: true },
+          );
+        });
+        return connecting;
+      },
+      async loadBundle(reference) {
+        signal.throwIfAborted();
+        const entry = profileBundleReference(profile.graph, reference);
+        if (!entry) throw Error('Native bundle was not published');
+        const sealed = findPublicProfileBundle(assets, entry);
+        const bytes = sealed
+          ? await downloadProfileResource(
+              sealed.url,
+              signal,
+              sealedProfileBundleFetch,
+              profileDownloadLimits,
+              (body) => new Response(body).arrayBuffer(),
+            ).then((bytes) =>
+              sealed.assemble ? sealed.assemble(bytes) : bytes,
+            )
+          : await request('bundle', { reference, revision: entry.rev }).then(
+              (reply) => {
+                if (!reply.ok) throw Error('Native bundle unavailable');
+                return reply.arrayBuffer();
+              },
+            );
+        signal.throwIfAborted();
+        const script = document.createElement('script');
+        script.textContent = new TextDecoder('utf-8', { fatal: true }).decode(
+          bytes,
+        );
+        let failed = false;
+        const check = (event: ErrorEvent) => {
+          if (event.isTrusted && document.currentScript === script)
+            failed = true;
+        };
+        window.addEventListener('error', check);
+        try {
+          document.head.append(script);
+          if (failed) throw Error('Native bundle execution failed');
+        } finally {
+          script.remove();
+          window.removeEventListener('error', check);
+        }
+      },
+    },
+    bootstrap(active) {
+      active.throwIfAborted();
+      return Promise.resolve(profile.injections);
+    },
+    cancel,
+    async close() {
+      cancel();
+      await closed;
+    },
+  };
+  function retire() {
+    void fetch(controls + 'retire', {
+      method: 'POST',
+      credentials: 'same-origin',
+      cache: 'no-store',
+      redirect: 'error',
+      keepalive: true,
+      headers,
+      body: JSON.stringify({ accountId, workspaceId }),
+    }).catch(() => {
+      // The worker also expires disconnected documents without an explicit receipt.
+    });
+  }
+  return { workbench, profileTransport, retire };
+}

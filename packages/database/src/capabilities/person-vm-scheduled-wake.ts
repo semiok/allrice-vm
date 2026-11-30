@@ -1,3 +1,4 @@
+import { assertDEntryCutoverAdmission } from '../d-entry-account-cutover.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { addAbortListener } from 'node:events';
 import {
@@ -117,7 +118,7 @@ function hasInvalidation(sql: ISql, receiptIds: readonly string[]) {
 
 async function readWakeRosterEntries(
   tx: TransactionSql,
-  binding: PersonVmBinding,
+  binding: Pick<PersonVmBinding, 'organizationId' | 'personId'>,
   ids: readonly string[],
   lock: boolean | 'dispatch',
 ): Promise<PersonVmWebRoster | null> {
@@ -247,6 +248,22 @@ export async function readCurrentPersonVmWakeRoster(
   return readWakeRosterEntries(tx, binding, [...census.keys()], false);
 }
 
+/** Existing employees retain their own current authority while another
+ * assignment is still being materialized for this running account. */
+export async function readCurrentPersonVmWakeEmployee(
+  tx: TransactionSql,
+  binding: Pick<PersonVmBinding, 'organizationId' | 'personId'>,
+  employeeInstanceId: string,
+) {
+  const roster = await readWakeRosterEntries(
+    tx,
+    binding,
+    [employeeInstanceId],
+    false,
+  );
+  return roster?.entries[0] ?? null;
+}
+
 /** Stop needs a current census, including employees with no local owner. */
 export async function readCompletePersonVmWakeRoster(
   tx: TransactionSql,
@@ -279,34 +296,45 @@ export async function readPersonVmEmployeeInstructions(
     await tx`set local statement_timeout = '2s'`;
     if (!(await readPersonVmWakeRoster(tx, binding, [employee])))
       throw new PersonVmError('AUTHORIZATION_DENIED');
-    const [row] = await tx<
-      {
-        profile: unknown;
-        name: string;
-        description: string;
-        manifest: unknown;
-      }[]
-    >`select i.profile,v.name,v.description,v.manifest
-      from allrice_employee_instances i
-      join allrice_employee_versions v on v.id=${employee.employeeVersionId}
-        and v.organization_id=i.organization_id and v.workspace_id=i.workspace_id
-      where i.id=${employee.employeeInstanceId}`;
-    if (!row) throw new PersonVmError('AUTHORIZATION_DENIED');
-    const { name, description, role, mission, workStyle, expressionStyle } =
-      EmployeeInstanceProfileSchema.parse(row.profile);
-    const version = EmployeeManifestSchema.safeParse(row.manifest).data;
-    const identity =
-      version?.schemaVersion === 2 ? version.identity : undefined;
-    const partner = version?.partnerProfile ?? DefaultPartnerProfile;
-    return {
-      name: name ?? row.name,
-      description: description ?? row.description,
-      role: role ?? identity?.role ?? partner.role,
-      mission: mission ?? identity?.mission ?? partner.mission,
-      workStyle: workStyle ?? identity?.workStyle,
-      expressionStyle: expressionStyle ?? partner.communicationStyle,
-    };
+    return readLockedPersonVmEmployeeInstructions(tx, employee);
   });
+}
+
+/** Read persona material for the same employee revision already fenced by
+ * the caller. Keep the current-authority checks at the owning transaction. */
+export async function readLockedPersonVmEmployeeInstructions(
+  tx: TransactionSql,
+  employee: Pick<
+    PersonVmWebRoster['entries'][number],
+    'employeeInstanceId' | 'employeeVersionId'
+  >,
+) {
+  const [row] = await tx<
+    {
+      profile: unknown;
+      name: string;
+      description: string;
+      manifest: unknown;
+    }[]
+  >`select i.profile,v.name,v.description,v.manifest
+    from allrice_employee_instances i
+    join allrice_employee_versions v on v.id=${employee.employeeVersionId}
+      and v.organization_id=i.organization_id and v.workspace_id=i.workspace_id
+    where i.id=${employee.employeeInstanceId}`;
+  if (!row) throw new PersonVmError('AUTHORIZATION_DENIED');
+  const { name, description, role, mission, workStyle, expressionStyle } =
+    EmployeeInstanceProfileSchema.parse(row.profile);
+  const version = EmployeeManifestSchema.safeParse(row.manifest).data;
+  const identity = version?.schemaVersion === 2 ? version.identity : undefined;
+  const partner = version?.partnerProfile ?? DefaultPartnerProfile;
+  return {
+    name: name ?? row.name,
+    description: description ?? row.description,
+    role: role ?? identity?.role ?? partner.role,
+    mission: mission ?? identity?.mission ?? partner.mission,
+    workStyle: workStyle ?? identity?.workStyle,
+    expressionStyle: expressionStyle ?? partner.communicationStyle,
+  };
 }
 
 async function readWakeStartup(
@@ -816,6 +844,7 @@ export function createPostgresPersonVmScheduledWakeStore(sql: Sql) {
         'isolation level repeatable read',
         signal,
         async (tx, active) => {
+          await assertDEntryCutoverAdmission(tx, 'legacy');
           const startup = await readClaimStartup(tx, claim, true);
           active.throwIfAborted();
           return startup ? work(startup, active) : null;

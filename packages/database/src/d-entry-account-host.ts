@@ -1,0 +1,868 @@
+import { randomUUID } from 'node:crypto';
+import {
+  sameDEntryAccountHost,
+  readPlatformPersonVmConfiguration,
+  type DEntryAccountExecutionFence,
+  type DEntryAccountExecutionKey,
+  type DEntryAccountExecutionStage,
+  type DEntryAccountHostKey,
+  type DEntryAccountHostStop,
+  type DEntryAccountRecoveryState,
+  type DEntryAccountRecoveryDecision,
+  type DEntryAccountVm,
+  type DEntryEmployeeSessionBinding,
+} from '@allrice/contracts';
+import type { TransactionSql } from 'postgres';
+import { getDatabase } from './core/client.ts';
+import { settleDEntryA2WritesAfterVmStop } from './d-entry-a2-write-revocation.ts';
+import { assertDEntryCutoverAdmission } from './d-entry-account-cutover.ts';
+import type { DEntryTaskExecutionTransition } from './d-entry-task-queue.ts';
+
+type HostPhase = 'starting' | 'running' | 'stopping' | 'stopped';
+type StopReason = 'idle' | 'crash';
+type HostRow = {
+  organization_id: string;
+  person_id: string;
+  vm_id: string;
+  instance_id: string;
+  lease_epoch: string;
+  generation: string;
+  phase: HostPhase;
+  job_id: string | null;
+  stop_reason: StopReason | null;
+  stop_id: string | null;
+  stop_freeze_owner: string | null;
+  stop_dispatched: boolean;
+  last_activity_at: Date;
+};
+
+function hostRecord(row: HostRow) {
+  return {
+    key: {
+      organizationId: row.organization_id,
+      personId: row.person_id,
+      vmId: row.vm_id,
+      instanceId: row.instance_id,
+      leaseEpoch: Number(row.lease_epoch),
+      generation: row.generation,
+    },
+    phase: row.phase,
+    jobId: row.job_id,
+    stopReason: row.stop_reason,
+    stopId: row.stop_id,
+    stopFreezeOwner: row.stop_freeze_owner,
+    stopDispatched: row.stop_dispatched,
+    lastActivityAt: row.last_activity_at,
+  };
+}
+
+export type DEntryAccountHostRecord = ReturnType<typeof hostRecord>;
+
+type ExecutionRow = {
+  execution_id: string;
+  native_session_id: string;
+  vm_id: string;
+  generation: string;
+  stage: DEntryAccountExecutionStage;
+  message_id: string | null;
+  cursor: string | null;
+  recovery: DEntryAccountRecoveryState | null;
+  recovery_cursor: string | null;
+  recovery_generation: string | null;
+  superseded_by: string | null;
+};
+
+function execution(row: ExecutionRow): DEntryAccountExecutionFence {
+  return {
+    executionId: row.execution_id,
+    nativeSessionId: row.native_session_id,
+    vmId: row.vm_id,
+    generation: row.generation,
+    stage: row.stage,
+    messageId: row.message_id,
+    cursor: row.cursor === null ? null : Number(row.cursor),
+  };
+}
+
+type ExecutionProgress =
+  | { stage: 'dispatching' | 'effect-unknown' | 'finished' }
+  | { stage: 'accepted'; messageId: string; cursor: number }
+  | { stage: 'streaming'; cursor: number };
+
+const allowedPrevious: Record<
+  ExecutionProgress['stage'],
+  readonly DEntryAccountExecutionStage[]
+> = {
+  dispatching: ['claimed'],
+  accepted: ['dispatching'],
+  streaming: ['accepted', 'streaming'],
+  'effect-unknown': ['dispatching', 'accepted', 'streaming'],
+  // A5 must supply terminal evidence before recording a finish, including
+  // resolution of any external-unknown charge or write.
+  finished: ['accepted', 'streaming', 'effect-unknown'],
+};
+
+export class DEntryAccountHostFenceError extends Error {
+  constructor() {
+    super('D_ENTRY_ACCOUNT_HOST_FENCE');
+  }
+}
+
+function denied(): never {
+  throw new DEntryAccountHostFenceError();
+}
+
+async function lockCurrentVm(
+  tx: TransactionSql,
+  vm: DEntryAccountVm,
+  freezeOwner: string | null = null,
+  evidenceOnly = false,
+) {
+  const [row] = await tx`select person_id from person_virtual_machines
+    where person_id=${vm.personId} and organization_id=${vm.organizationId}
+      and vm_id=${vm.vmId} and instance_id=${vm.instanceId}
+      and lease_epoch=${vm.leaseEpoch} and phase='running' and disk_retained
+      and (${evidenceOnly} or (
+        lease_owner is not distinct from ${freezeOwner}::uuid
+        and (lease_owner is null or lease_expires_at > clock_timestamp())
+      ))
+    for share`;
+  if (!row) denied();
+}
+
+async function lockHost(tx: TransactionSql, personId: string) {
+  const [row] = await tx<HostRow[]>`select * from allrice_d_entry_account_hosts
+    where person_id=${personId} for update`;
+  return row && hostRecord(row);
+}
+
+async function exact(
+  tx: TransactionSql,
+  key: DEntryAccountHostKey,
+  phases: readonly HostPhase[],
+) {
+  const row = await lockHost(tx, key.personId);
+  if (
+    !row ||
+    !sameDEntryAccountHost(key, row.key) ||
+    !phases.includes(row.phase)
+  )
+    return denied();
+  return row;
+}
+
+/** Join A1's existing transaction so a change of Host generation cannot
+ * overtake a bounded native admission. Keep the lock order physical VM then
+ * account Host, as in reserve, stop, and execution attribution. */
+export async function assertDEntryAccountHostWriter(
+  tx: TransactionSql,
+  key: DEntryAccountHostKey,
+  requireCutover = false,
+) {
+  if (requireCutover) await assertDEntryCutoverAdmission(tx, 'account');
+  await lockCurrentVm(tx, key);
+  const [row] = await tx`select generation from allrice_d_entry_account_hosts
+    where person_id=${key.personId} and organization_id=${key.organizationId}
+      and vm_id=${key.vmId} and instance_id=${key.instanceId}
+      and lease_epoch=${key.leaseEpoch} and generation=${key.generation}
+      and phase='running' and job_id is not null for share`;
+  if (!row) denied();
+}
+
+async function canReclaimIdleDispatch(
+  tx: TransactionSql,
+  key: DEntryAccountHostKey,
+  stopId: string,
+) {
+  const entries = await tx<{ action: string; result: string }[]>`
+    select action, result from person_vm_audit
+    where person_id=${key.personId} and organization_id=${key.organizationId}
+      and vm_id=${key.vmId} and lease_epoch=${key.leaseEpoch}
+      and request_id=${stopId} order by id`;
+  // These are the complete no-dispatch prefixes of PersonVmService.commitStop.
+  // The inner denied record is only written before the native stop was approved.
+  // A staged wake remains inert until this same stop is physically joined.
+  // The existing scheduler can write this prefix once, even for an empty plan.
+  const first = entries[0];
+  const stopEntries =
+    first?.action === 'scheduled-wake.prepare' && first.result === 'succeeded'
+      ? entries.slice(1)
+      : entries;
+  const sequence = stopEntries
+    .map(({ action, result }) => action + '/' + result)
+    .join(',');
+  return [
+    '',
+    'stop/started',
+    'stop/started,stop/failed',
+    'stop/started,stop.idle-dispatch/started,stop.idle-dispatch/denied',
+    'stop/started,stop.idle-dispatch/started,stop.idle-dispatch/denied,stop/failed',
+  ].includes(sequence);
+}
+
+async function lockOrphanedIdleStop(
+  tx: TransactionSql,
+  key: DEntryAccountHostKey,
+  stopId: string,
+  freezeOwner: string,
+) {
+  // Join the same session advisory fence used by the physical owner before
+  // trusting its audit. A lease timestamp does not prove that owner exited.
+  await tx`set local lock_timeout='500ms'`;
+  await tx`set local statement_timeout='1500ms'`;
+  const [lock] = await tx<{ held: boolean }[]>`select
+    pg_try_advisory_xact_lock(hashtextextended(${'person-vm:' + key.personId},0)) as held`;
+  if (!lock?.held) return denied();
+  const [vm] = await tx<{ lease_owner: string | null }[]>`select lease_owner
+    from person_virtual_machines
+    where person_id=${key.personId} and organization_id=${key.organizationId}
+      and vm_id=${key.vmId} and instance_id=${key.instanceId}
+      and lease_epoch=${key.leaseEpoch} and phase='running' and disk_retained
+      and (lease_owner=${freezeOwner} or (lease_owner is null and lease_expires_at is null))
+    for update`;
+  if (!vm) return denied();
+  const row = await exact(tx, key, ['stopping']);
+  if (
+    !row.jobId ||
+    row.stopReason !== 'idle' ||
+    row.stopId !== stopId ||
+    row.stopFreezeOwner !== freezeOwner ||
+    !(await canReclaimIdleDispatch(tx, key, stopId))
+  )
+    return denied();
+  return { row, vm };
+}
+
+function executionWriter(
+  tx: TransactionSql,
+  key: DEntryAccountHostKey,
+  touch: () => void,
+) {
+  async function insert(
+    ref: DEntryAccountExecutionKey,
+    stage: DEntryAccountExecutionStage,
+    messageId: string | null,
+    cursor: number | null,
+  ) {
+    const [row] = await tx`insert into allrice_d_entry_account_execution_fences
+      (person_id,organization_id,execution_id,generation,vm_id,native_session_id,stage,message_id,cursor)
+      select s.person_id,s.organization_id,${ref.executionId},${key.generation},
+        s.vm_id,s.native_session_id,${stage},${messageId},${cursor}
+      from allrice_d_entry_employee_sessions s
+      where s.vm_id=${key.vmId} and s.native_session_id=${ref.nativeSessionId}
+        and s.person_id=${key.personId} and s.organization_id=${key.organizationId}
+        and s.parent_native_session_id is null
+      on conflict do nothing returning execution_id`;
+    if (!row) denied();
+  }
+
+  async function readFence(ref: DEntryAccountExecutionKey, generation: string) {
+    const [row] = await tx<ExecutionRow[]>`
+      select * from allrice_d_entry_account_execution_fences
+      where person_id=${key.personId} and organization_id=${key.organizationId}
+        and execution_id=${ref.executionId} and vm_id=${key.vmId}
+        and native_session_id=${ref.nativeSessionId} and generation=${generation}
+      for update`;
+    return row;
+  }
+
+  async function writeFence(
+    ref: DEntryAccountExecutionKey,
+    stage: DEntryAccountExecutionStage,
+    messageId: string | null,
+    cursor: number | null,
+  ) {
+    const [row] = await tx`update allrice_d_entry_account_execution_fences
+      set stage=${stage},message_id=${messageId},cursor=${cursor}
+      where person_id=${key.personId} and organization_id=${key.organizationId}
+        and execution_id=${ref.executionId} and vm_id=${key.vmId}
+        and native_session_id=${ref.nativeSessionId} and generation=${key.generation}
+        and superseded_by is null returning execution_id`;
+    if (!row) denied();
+  }
+
+  return {
+    tx,
+    touch,
+    /** A4's queue and this A3 execution row commit or roll back together.
+     * A reservation by itself needs no inbox fence. Armed attempts do. */
+    async advance(change: DEntryTaskExecutionTransition) {
+      const ref = {
+        executionId: change.executionId,
+        nativeSessionId: change.nativeSessionId,
+      };
+      const prior = await readFence(ref, change.previousGeneration);
+      if (change.previousGeneration !== key.generation) {
+        if (
+          change.state !== 'recovering' ||
+          !prior ||
+          prior.recovery_generation !== key.generation ||
+          !prior.recovery ||
+          prior.superseded_by !== null
+        )
+          return denied();
+        const [moved] = await tx`update allrice_d_entry_account_execution_fences
+          set superseded_by=${key.generation}
+          where person_id=${key.personId} and execution_id=${ref.executionId}
+            and generation=${change.previousGeneration} and superseded_by is null
+          returning execution_id`;
+        if (!moved) return denied();
+        const resume = prior.recovery === 'resume-native';
+        await insert(
+          ref,
+          resume ? 'accepted' : 'effect-unknown',
+          prior.message_id,
+          resume
+            ? Number(prior.recovery_cursor)
+            : prior.cursor === null
+              ? null
+              : Number(prior.cursor),
+        );
+        touch();
+        return;
+      }
+
+      if (change.state === 'dispatching') {
+        const attempt = change.attempt;
+        if (
+          !attempt ||
+          attempt.generation !== key.generation ||
+          attempt.instanceId !== key.instanceId ||
+          attempt.leaseEpoch !== key.leaseEpoch
+        )
+          return denied();
+        if (attempt.operation === 'dispatch') {
+          if (
+            change.previousState !== 'reserved' ||
+            (prior && (prior.stage !== 'finished' || prior.message_id !== null))
+          )
+            return denied();
+          if (prior) await writeFence(ref, 'dispatching', null, null);
+          else await insert(ref, 'dispatching', null, null);
+        } else {
+          const source = change.checkpoint?.source;
+          if (
+            !source ||
+            !prior ||
+            !prior.message_id ||
+            prior.cursor === null ||
+            source.messageId !== prior.message_id ||
+            source.cursor === null ||
+            source.cursor < Number(prior.cursor)
+          )
+            return denied();
+          if (
+            prior.stage !== 'accepted' &&
+            !change.priorNoAcceptance &&
+            !change.notAcceptedReceiptId
+          )
+            return denied();
+          // A continuation keeps the original accepted message. This receipt
+          // never authorizes replay of the original side-effecting prompt.
+          await writeFence(ref, 'dispatching', source.messageId, source.cursor);
+        }
+      } else if (change.state === 'recovering') {
+        if (!prior || prior.stage === 'finished') return denied();
+        // Same-generation observer takeover keeps the existing execution fact.
+      } else if (
+        change.state === 'running' ||
+        change.state === 'uncertain' ||
+        change.state === 'failed' ||
+        change.state === 'succeeded' ||
+        change.state === 'queued'
+      ) {
+        if (
+          !prior &&
+          change.previousState === 'reserved' &&
+          (change.state === 'queued' || change.state === 'failed')
+        )
+          return;
+        if (!prior || prior.stage === 'finished') return denied();
+        const acceptance = change.acceptance;
+        if (
+          acceptance &&
+          ((prior.message_id && prior.message_id !== acceptance.messageId) ||
+            (prior.cursor !== null && acceptance.cursor < Number(prior.cursor)))
+        )
+          return denied();
+        const messageId = acceptance?.messageId ?? prior.message_id;
+        const cursor =
+          acceptance?.cursor ??
+          (prior.cursor === null ? null : Number(prior.cursor));
+        if (change.state === 'running') {
+          if (!acceptance) return denied();
+          await writeFence(ref, 'accepted', messageId, cursor);
+        } else if (change.state === 'uncertain') {
+          await writeFence(ref, 'effect-unknown', messageId, cursor);
+        } else {
+          const unsent =
+            change.priorNoAcceptance || Boolean(change.notAcceptedReceiptId);
+          const terminal =
+            change.state !== 'queued' &&
+            Boolean(change.attempt?.receiptId) &&
+            Boolean(
+              acceptance || (messageId && change.previousState === 'running'),
+            );
+          if (!(terminal || (unsent && messageId === null))) return denied();
+          await writeFence(ref, 'finished', messageId, cursor);
+        }
+      } else return denied();
+      touch();
+    },
+    async claim(ref: DEntryAccountExecutionKey) {
+      const [previous] =
+        await tx`select execution_id from allrice_d_entry_account_execution_fences
+        where person_id=${key.personId} and execution_id=${ref.executionId} limit 1`;
+      if (previous) denied();
+      await insert(ref, 'claimed', null, null);
+      touch();
+    },
+    async progress(
+      ref: DEntryAccountExecutionKey,
+      progress: ExecutionProgress,
+    ) {
+      const message = progress.stage === 'accepted' ? progress.messageId : null;
+      const cursor = 'cursor' in progress ? progress.cursor : null;
+      if (cursor !== null && (!Number.isSafeInteger(cursor) || cursor < 0))
+        denied();
+      const [row] = await tx`update allrice_d_entry_account_execution_fences
+        set stage=${progress.stage},message_id=coalesce(${message},message_id),
+          cursor=coalesce(${cursor}::bigint,cursor)
+        where person_id=${key.personId} and generation=${key.generation}
+          and execution_id=${ref.executionId} and native_session_id=${ref.nativeSessionId}
+          and stage in ${tx(allowedPrevious[progress.stage])}
+          and (${cursor}::bigint is null or cursor is null or cursor <= ${cursor}::bigint)
+        returning execution_id`;
+      if (!row) denied();
+      touch();
+    },
+    async recoverable() {
+      const rows = await tx<
+        ExecutionRow[]
+      >`select * from allrice_d_entry_account_execution_fences
+        where person_id=${key.personId} and organization_id=${key.organizationId}
+          and vm_id=${key.vmId} and recovery_generation=${key.generation}
+          and superseded_by is null and recovery in ('requeue','resume-native')`;
+      return rows.map((row) => ({ ...execution(row), recovery: row.recovery }));
+    },
+    /** A4 calls this in the same transaction as adopting the original queue row.
+     * A native continuation keeps its same inbox id and is never a fresh prompt. */
+    async adopt(ref: DEntryAccountExecutionKey, predecessor: string) {
+      const [prior] = await tx<
+        ExecutionRow[]
+      >`update allrice_d_entry_account_execution_fences
+        set superseded_by=${key.generation}
+        where person_id=${key.personId} and organization_id=${key.organizationId}
+          and vm_id=${key.vmId} and execution_id=${ref.executionId}
+          and native_session_id=${ref.nativeSessionId} and generation=${predecessor}
+          and recovery_generation=${key.generation} and superseded_by is null
+          and recovery in ('requeue','resume-native')
+        returning *`;
+      if (!prior) return denied();
+      touch();
+      const evidence = execution(prior);
+      if (prior.recovery === 'requeue') {
+        await insert(ref, 'claimed', null, null);
+        return { kind: 'requeue' } as const;
+      }
+      if (evidence.messageId === null || prior.recovery_cursor === null)
+        return denied();
+      const cursor = Number(prior.recovery_cursor);
+      await insert(ref, 'accepted', evidence.messageId, cursor);
+      return {
+        kind: 'resume-native',
+        messageId: evidence.messageId,
+        cursor,
+      } as const;
+    },
+  };
+}
+
+export type DEntryAccountHostWriter = ReturnType<typeof executionWriter>;
+
+export function createDEntryAccountHostStore(
+  sql = getDatabase(),
+  clock?: () => Date,
+  options: { requireCutover?: boolean } = {},
+) {
+  async function now(tx: TransactionSql) {
+    if (clock) return clock();
+    const [row] = await tx<{ now: Date }[]>`select clock_timestamp() as now`;
+    return row!.now;
+  }
+
+  return {
+    async read(personId: string) {
+      const [row] = await sql<
+        HostRow[]
+      >`select * from allrice_d_entry_account_hosts
+        where person_id=${personId}`;
+      return row ? hostRecord(row) : null;
+    },
+    async reserve(vm: DEntryAccountVm) {
+      const key = { ...vm, generation: randomUUID() };
+      return sql.begin(async (tx) => {
+        if (options.requireCutover)
+          await assertDEntryCutoverAdmission(tx, 'account');
+        await lockCurrentVm(tx, vm);
+        const [row] = await tx<
+          HostRow[]
+        >`insert into allrice_d_entry_account_hosts
+          (person_id,organization_id,vm_id,instance_id,lease_epoch,generation,phase,last_activity_at)
+          values (${vm.personId},${vm.organizationId},${vm.vmId},${vm.instanceId},${vm.leaseEpoch},
+            ${key.generation},'starting',${await now(tx)})
+          on conflict (person_id) do update set
+            organization_id=excluded.organization_id,vm_id=excluded.vm_id,
+            instance_id=excluded.instance_id,lease_epoch=excluded.lease_epoch,
+            generation=excluded.generation,phase='starting',job_id=null,
+            last_activity_at=excluded.last_activity_at,stop_reason=null,stop_id=null,stop_freeze_owner=null,stop_dispatched=false,stop_receipt=null
+          where allrice_d_entry_account_hosts.phase='stopped'
+          returning *`;
+        if (row) return { kind: 'launch', record: hostRecord(row) } as const;
+        const current = await lockHost(tx, vm.personId);
+        return { kind: 'existing', record: current! } as const;
+      });
+    },
+
+    /** The physical lease cannot change between exec dispatch and receipt
+     * ownership. A lost COMMIT or missing result leaves the generation
+     * reserved; only real stop evidence can make it replaceable. */
+    async dispatchManagedJob(
+      key: DEntryAccountHostKey,
+      signal: AbortSignal,
+      dispatch: (active: AbortSignal) => Promise<string>,
+    ) {
+      signal.throwIfAborted();
+      return sql.begin(async (tx) => {
+        const active = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
+        await tx`set local lock_timeout='500ms'`;
+        await tx`set local statement_timeout='1500ms'`;
+        if (options.requireCutover)
+          await assertDEntryCutoverAdmission(tx, 'account');
+        await lockCurrentVm(tx, key);
+        const row = await exact(tx, key, ['starting']);
+        if (row.jobId !== null) denied();
+        active.throwIfAborted();
+        const jobId = await dispatch(active);
+        if (!jobId || jobId.length > 256 || /[\s\0]/.test(jobId)) denied();
+        // Persist a returned ID even if cancellation arrived with it.
+        await tx`update allrice_d_entry_account_hosts set job_id=${jobId}
+          where person_id=${key.personId} and generation=${key.generation}`;
+        return jobId;
+      });
+    },
+
+    async registerJob(key: DEntryAccountHostKey, jobId: string) {
+      return sql.begin(async (tx) => {
+        await lockCurrentVm(tx, key);
+        const row = await exact(tx, key, ['starting', 'running']);
+        if (row.jobId !== null && row.jobId !== jobId) denied();
+        await tx`update allrice_d_entry_account_hosts set job_id=${jobId}
+          where person_id=${key.personId} and generation=${key.generation}`;
+      });
+    },
+
+    async publishReady(key: DEntryAccountHostKey) {
+      return sql.begin(async (tx) => {
+        if (options.requireCutover)
+          await assertDEntryCutoverAdmission(tx, 'account');
+        await lockCurrentVm(tx, key);
+        const row = await exact(tx, key, ['starting', 'running']);
+        if (!row.jobId) denied();
+        if (row.phase === 'running') return;
+        const [unfinished] = await tx`select execution_id
+          from allrice_d_entry_account_execution_fences
+          where person_id=${key.personId} and organization_id=${key.organizationId}
+            and generation<>${key.generation} and stage<>'finished'
+            and superseded_by is null and recovery_generation is distinct from ${key.generation}
+          limit 1`;
+        if (unfinished) denied();
+        await tx`update allrice_d_entry_account_hosts set phase='running',
+          last_activity_at=${await now(tx)}
+          where person_id=${key.personId} and generation=${key.generation}`;
+      });
+    },
+
+    /** Keep the transaction through the exact A4/A5 writer commit. Native I/O
+     * occurs outside this callback, after its write-ahead marker is committed. */
+    async withWriter<T>(
+      key: DEntryAccountHostKey,
+      operation: (writer: DEntryAccountHostWriter) => Promise<T>,
+    ): Promise<T> {
+      const result = await sql.begin(async (tx) => {
+        if (options.requireCutover)
+          await assertDEntryCutoverAdmission(tx, 'account');
+        await lockCurrentVm(tx, key);
+        await exact(tx, key, ['running']);
+        let active = false;
+        const value = await operation(
+          executionWriter(tx, key, () => {
+            active = true;
+          }),
+        );
+        if (active)
+          await tx`update allrice_d_entry_account_hosts set last_activity_at=${await now(tx)}
+          where person_id=${key.personId} and generation=${key.generation}`;
+        return value;
+      });
+      return result as T;
+    },
+
+    /** Accept evidence from the exact current Host even while the physical
+     * owner has yet to clear a freeze. The evidence cannot change capacity
+     * or authorize dispatch. Both of those require the normal writer. */
+    async withEvidenceWriter<T>(
+      key: DEntryAccountHostKey,
+      operation: (tx: TransactionSql) => Promise<T>,
+    ): Promise<T> {
+      const { value } = await sql.begin(async (tx) => {
+        await lockCurrentVm(tx, key, null, true);
+        await exact(tx, key, ['running']);
+        return { value: await operation(tx) };
+      });
+      return value;
+    },
+
+    async beginIdleStop(
+      key: DEntryAccountHostKey,
+      evidence: {
+        freezeOwner: string;
+        continuousSince: Date;
+        nextWakeAt: Date | null;
+        continuousMs: number;
+      },
+    ) {
+      return sql.begin(async (tx) => {
+        await lockCurrentVm(tx, key, evidence.freezeOwner);
+        const row = await exact(tx, key, ['running']);
+        const cut = (await now(tx)).getTime();
+        const since = Math.max(
+          row.lastActivityAt.getTime(),
+          evidence.continuousSince.getTime(),
+        );
+        const idleMs = readPlatformPersonVmConfiguration().idleMs;
+        if (
+          !(
+            evidence.continuousMs >= idleMs &&
+            Number.isFinite(evidence.continuousMs)
+          ) ||
+          !(cut - since >= idleMs) ||
+          (evidence.nextWakeAt && !(evidence.nextWakeAt.getTime() > cut))
+        )
+          return null;
+        const [inFlight] = await tx`select execution_id
+          from allrice_d_entry_account_execution_fences
+          where person_id=${key.personId} and generation=${key.generation}
+            and stage<>'finished' and superseded_by is null limit 1`;
+        if (inFlight) return null;
+        const stopId = randomUUID();
+        await tx`update allrice_d_entry_account_hosts
+          set phase='stopping',stop_reason='idle',stop_id=${stopId},stop_freeze_owner=${evidence.freezeOwner}
+          where person_id=${key.personId} and generation=${key.generation}`;
+        return stopId;
+      });
+    },
+
+    async markIdleStopDispatch(
+      key: DEntryAccountHostKey,
+      stopId: string,
+      freezeOwner: string,
+    ) {
+      return sql.begin(async (tx) => {
+        await lockCurrentVm(tx, key, freezeOwner);
+        await exact(tx, key, ['stopping']);
+        const [row] = await tx`update allrice_d_entry_account_hosts
+          set stop_dispatched=true
+          where person_id=${key.personId} and generation=${key.generation}
+            and stop_id=${stopId} and stop_freeze_owner=${freezeOwner}
+            and not stop_dispatched returning person_id`;
+        if (!row) denied();
+      });
+    },
+
+    /** Read-only preflight for the exact acknowledged Guest job. Withdrawal
+     * repeats the physical lock, identity and audit checks after that read. */
+    async canReclaimIdleStop(
+      key: DEntryAccountHostKey,
+      stopId: string,
+      freezeOwner: string,
+      jobId: string,
+    ) {
+      try {
+        return await sql.begin('isolation level read committed', async (tx) => {
+          const { row } = await lockOrphanedIdleStop(
+            tx,
+            key,
+            stopId,
+            freezeOwner,
+          );
+          return row.jobId === jobId;
+        });
+      } catch (error) {
+        if (!(error instanceof DEntryAccountHostFenceError)) throw error;
+        return false;
+      }
+    },
+
+    /** The current provider fence proves this exact stop never dispatched. */
+    async withdrawIdleStop(
+      key: DEntryAccountHostKey,
+      stopId: string,
+      freezeOwner: string,
+      orphaned = false,
+      joined?: DEntryAccountHostStop & { kind: 'job-joined' },
+    ) {
+      return sql.begin('isolation level read committed', async (tx) => {
+        let existing: DEntryAccountHostRecord;
+        if (orphaned) {
+          const { row, vm } = await lockOrphanedIdleStop(
+            tx,
+            key,
+            stopId,
+            freezeOwner,
+          );
+          existing = row;
+          // The physical owner may already have cleared its row. The original
+          // A3 stop token and no-dispatch audit still fence this withdrawal.
+          if (vm.lease_owner !== null)
+            await tx`update person_virtual_machines set lease_owner=null,lease_expires_at=null
+            where person_id=${key.personId} and organization_id=${key.organizationId}
+              and vm_id=${key.vmId} and instance_id=${key.instanceId}
+              and lease_epoch=${key.leaseEpoch} and phase='running' and disk_retained
+              and lease_owner=${freezeOwner}`;
+        } else {
+          await lockCurrentVm(tx, key, freezeOwner);
+          existing = await exact(tx, key, ['stopping']);
+        }
+        if (
+          joined &&
+          (!sameDEntryAccountHost(key, joined.host) ||
+            existing.jobId !== joined.jobId)
+        )
+          denied();
+        const [row] = await tx`update allrice_d_entry_account_hosts
+          set phase=${joined ? 'stopped' : 'running'},stop_reason=${joined ? 'crash' : null},
+            stop_receipt=${joined?.receiptId ?? null},stop_id=null,stop_freeze_owner=null,
+            stop_dispatched=false,last_activity_at=${await now(tx)}
+          where person_id=${key.personId} and generation=${key.generation}
+            and stop_id=${stopId} and stop_reason='idle'
+            and stop_freeze_owner=${freezeOwner}
+          returning person_id`;
+        if (!row) denied();
+      });
+    },
+
+    /** Stop proof can outlive its physical lease. It never advances another Host. */
+    async confirmStopped(proof: DEntryAccountHostStop) {
+      return sql.begin(async (tx) => {
+        const key = proof.host;
+        let writeNamespacesStopped = false;
+        if (proof.kind === 'vm-stopped') {
+          const [physical] = await tx<
+            { phase: string; write_namespaces_stopped: boolean }[]
+          >`select vm.phase, (
+              vm.phase in ('stopped','cold') and vm.stopped_at is not null
+              and vm.egress_receipt is null and exists (
+                select 1 from person_vm_audit a where a.vm_id=vm.vm_id
+                  and a.person_id=vm.person_id and a.organization_id=vm.organization_id
+                  and a.lease_epoch=vm.lease_epoch and a.result='succeeded'
+                  and a.action in ('stop','stop.upgrade','capacity.release')
+              )
+            ) as write_namespaces_stopped
+            from person_virtual_machines vm
+            where vm.person_id=${key.personId} and vm.organization_id=${key.organizationId}
+              and vm.vm_id=${key.vmId} and vm.instance_id=${key.instanceId}
+              and vm.lease_epoch=${key.leaseEpoch} for share of vm`;
+          if (physical?.phase === 'running' || physical?.phase === 'starting')
+            return false;
+          writeNamespacesStopped = physical?.write_namespaces_stopped === true;
+        }
+        const row = await lockHost(tx, proof.host.personId);
+        if (!row || !sameDEntryAccountHost(row.key, proof.host)) return false;
+        if (
+          (proof.kind === 'job-joined' &&
+            row.jobId !== null &&
+            row.jobId !== proof.jobId) ||
+          (proof.kind === 'launch-fenced' && row.jobId !== null) ||
+          (row.stopReason === 'idle' && proof.kind !== 'vm-stopped')
+        )
+          return false;
+        if (writeNamespacesStopped)
+          await settleDEntryA2WritesAfterVmStop(tx, key, proof.receiptId);
+        if (row.phase === 'stopped') return true;
+        await tx`update allrice_d_entry_account_hosts set phase='stopped',
+          stop_reason=${row.stopReason ?? 'crash'},stop_receipt=${proof.receiptId}
+          where person_id=${proof.host.personId} and generation=${proof.host.generation}`;
+        return true;
+      });
+    },
+
+    async readRecoveryCandidates(key: DEntryAccountHostKey) {
+      return sql.begin(async (tx) => {
+        await lockCurrentVm(tx, key);
+        await exact(tx, key, ['starting', 'running']);
+        const rows = await tx<ExecutionRow[]>`select *
+          from allrice_d_entry_account_execution_fences
+          where person_id=${key.personId} and organization_id=${key.organizationId}
+            and generation<>${key.generation} and stage<>'finished'
+            and superseded_by is null and recovery_generation is distinct from ${key.generation}`;
+        return rows.map(execution);
+      });
+    },
+
+    async recordRecovery(
+      key: DEntryAccountHostKey,
+      prior: DEntryAccountExecutionFence,
+      decision: DEntryAccountRecoveryDecision,
+    ) {
+      const cursor =
+        decision.state === 'resume-native' ? decision.cursor : null;
+      if (
+        (prior.vmId !== key.vmId &&
+          decision.state !== 'needs-reconciliation') ||
+        (decision.state === 'requeue' && prior.stage !== 'claimed') ||
+        ((decision.state === 'resume-native' ||
+          decision.state === 'finished') &&
+          prior.stage !== 'accepted' &&
+          prior.stage !== 'streaming') ||
+        (cursor !== null &&
+          (!Number.isSafeInteger(cursor) ||
+            prior.cursor === null ||
+            cursor < prior.cursor))
+      )
+        denied();
+      return sql.begin(async (tx) => {
+        await lockCurrentVm(tx, key);
+        await exact(tx, key, ['starting', 'running']);
+        await tx`update allrice_d_entry_account_execution_fences
+          set recovery=${decision.state},recovery_generation=${key.generation},recovery_cursor=${cursor}
+          where person_id=${key.personId} and organization_id=${key.organizationId}
+            and execution_id=${prior.executionId} and native_session_id=${prior.nativeSessionId}
+            and message_id is not distinct from ${prior.messageId}
+            and cursor is not distinct from ${prior.cursor}::bigint
+            and vm_id=${prior.vmId} and stage=${prior.stage} and generation=${prior.generation}
+            and generation<>${key.generation} and superseded_by is null
+            and recovery_generation is distinct from ${key.generation}`;
+      });
+    },
+
+    /** Caller first establishes A1 current session authority and supplies that
+     * trusted projection. This status is safe to expose to the session owner. */
+    async readRecoveryFor(
+      binding: DEntryEmployeeSessionBinding,
+      executionId: string,
+    ) {
+      const [row] = await sql<ExecutionRow[]>`select *
+        from allrice_d_entry_account_execution_fences
+        where person_id=${binding.personId} and organization_id=${binding.organizationId}
+          and vm_id=${binding.vmId} and native_session_id=${binding.nativeSessionId}
+          and execution_id=${executionId} and superseded_by is null`;
+      if (row?.stage === 'effect-unknown') return 'needs-reconciliation';
+      return row?.recovery ?? null;
+    },
+  };
+}
+
+export type DEntryAccountHostStore = ReturnType<
+  typeof createDEntryAccountHostStore
+>;

@@ -289,19 +289,7 @@ export async function fixture(
     otherEmployees.set(identity.threadId, { identity, owner });
     const revoked = new AbortController();
     threadRevocations.set(identity.threadId, revoked);
-    return {
-      identity,
-      bindingRef: owner.bindingRef,
-      revoked,
-      host: other,
-      registerThread(threadId: string, nativeId: string, blank: boolean) {
-        const thread = { ...identity, threadId };
-        otherEmployees.set(threadId, { identity: thread, owner });
-        roots.set(threadId, nativeId);
-        other.catalog.items.push({ ...summary(nativeId), cwd: '/work', blank });
-        return thread;
-      },
-    };
+    return { identity, bindingRef: owner.bindingRef, revoked };
   }
   const otherSession = { ...f.context, sessionId: randomUUID() };
   const authenticate = vi.fn(async (token: string) =>
@@ -323,12 +311,6 @@ export async function fixture(
   ) => {
     roots.set(root.thread.id, root.rootNativeSessionId);
     registeredRoots.set(root.thread.id, root);
-    const other = [...otherEmployees.values()].find(
-      ({ identity }) =>
-        identity.employeeInstanceId === root.identity.employeeInstanceId,
-    );
-    if (other)
-      otherEmployees.set(root.thread.id, { ...other, identity: root.identity });
   };
   const selectedRoot = vi.fn(async (_context: unknown, selection: unknown) => {
     const root = await f.root();
@@ -390,7 +372,6 @@ export async function fixture(
   let readScheduleSnapshot: ResolvedDEntryNativeOwner['readScheduleSnapshot'];
   let prepareScheduleOwner: DEntryNativeDataPort['prepareScheduleOwner'];
   const coldScheduleOwners = new Set<string>();
-  let assertEditorReady: DEntryNativeDataPort['assertEditorReady'];
   const watchTerminal = vi.fn<
     NonNullable<Parameters<typeof createDEntryPageRequests>[0]['watchTerminal']>
   >(async (...args) => {
@@ -451,7 +432,6 @@ export async function fixture(
     data: () => ({
       ...f.data,
       confirmVerifiedEditor,
-      assertEditorReady,
       prepareScheduleOwner,
       ...(newRoot && { prepareEditorRoot }),
     }),
@@ -489,8 +469,6 @@ export async function fixture(
         borrowable,
         reconnect,
         onRetired,
-        backgroundSource,
-        durableRetirement,
       ) {
         return pages.own(
           token,
@@ -507,8 +485,6 @@ export async function fixture(
           borrowable,
           reconnect,
           onRetired,
-          backgroundSource,
-          durableRetirement,
         );
       },
     },
@@ -776,9 +752,6 @@ export async function fixture(
       readScheduleSnapshot = read;
     },
     coldScheduleOwners,
-    setFixtureBackgroundReadiness(prove: typeof assertEditorReady) {
-      assertEditorReady = prove;
-    },
     setFixtureSchedulePreparation(
       start: NonNullable<typeof prepareScheduleOwner>,
     ) {

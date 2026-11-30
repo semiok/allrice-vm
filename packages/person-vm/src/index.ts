@@ -79,10 +79,21 @@ export type {
   PersonVmNativeCommandExecution,
   PersonVmCommandMemoryCompletion,
 } from './native-command-observer.ts';
+export type { PublicImageCache } from './image-cache.ts';
+
 export {
   COMMAND_MEMORY_CONTROL_FILES,
   COMMAND_MEMORY_STATE_ROOT,
   checkedReadonlyCommandMemoryDirectory,
+  checkedPersonVmLaunchProfile,
+  INDUSTRY_VM_MEMORY_MIB,
+  ACCOUNT_WORK_DISK_NAME,
+  createReadonlyVolumeResolver,
+  issuePersonVmWorkDisk,
+  type PersonVmLaunchProfile,
+  type PersonVmWorkDiskReceipt,
+  type PersonVmWorkDiskOwner,
+  type ReadOnlyVolume,
   hashCommandMemoryControlFiles,
   verifyReadonlyCommandMemoryDirectory,
   type ReadonlyCommandMemoryDirectory,
@@ -98,3 +109,21 @@ export type {
   PersonVmGuestControlReadback,
   PersonVmGuestMemoryReadback,
 } from './native-resource.ts';
+
+export {
+  LINUX_EMPLOYEE_GUEST,
+  provisionLinuxEmployeeLayout,
+  type LinuxEmployeeLayout,
+} from './linux-employee-layout.ts';
+export {
+  createLinuxEmployeeIsolation,
+  type LinuxEmployeeAuthority,
+  type LinuxEmployeeExecution,
+  type LinuxEmployeeRequest,
+  type LinuxEmployeeViewFile,
+} from './linux-employee-isolation.ts';
+
+export {
+  createAccountWorkDiskProvisioner,
+  type AccountWorkDiskTemplate,
+} from './account-work-disk.ts';

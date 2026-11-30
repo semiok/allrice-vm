@@ -4,184 +4,131 @@ import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const packageName = '@deepseek-ai/dsh-client-ui-layout';
+const layout = '@deepseek-ai/dsh-client-ui-layout';
 const directory = 'patches/dsh-custom';
-const patchPath = directory + '/layout-no-sidebar.patch';
-const ledgerName = 'manifest.json';
 const files = ['package.json', 'lib/index.js', 'lib/client.js'];
-/** @param {Uint8Array} bytes */
-const hash = (bytes) => createHash('sha256').update(bytes).digest('hex');
-const sha256 = /^[a-f0-9]{64}$/;
+const dsh = /^@deepseek-ai\/dsh(?:[-@]|$)/;
 
-/** @param {unknown} valid @param {string} message @returns {asserts valid} */
-function assert(valid, message) {
-  if (!valid) throw Error('DSH controlled patch: ' + message);
+/** @param {unknown} condition @param {string} message @returns {asserts condition} */
+function assert(condition, message) {
+  if (!condition) throw Error('DSH controlled patch: ' + message);
 }
 
 /** @param {string} path */
-async function regularFile(path) {
+async function readRegular(path) {
   assert((await lstat(path)).isFile(), 'expected a regular file: ' + path);
   return readFile(path);
 }
 
-/**
- * @typedef {{schemaVersion: number, target: string, path: string, sha256: string, files: Record<string, string>}} PatchLedger
- * @typedef {Record<string, Record<string, Record<string, string | {version: string}>>>} DependencyRows
- */
-
-/**
- * Also used by postinstall, independent of dev dependencies and node_modules.
- * @param {string} root
- * @param {string} version
- * @returns {Promise<PatchLedger | null>}
- */
-export async function readDshControlledPatch(root, version) {
-  const folder = join(root, directory);
-  const stat = await lstat(folder).catch((error) => {
+/** @param {string} root */
+async function readLedger(root) {
+  const path = join(root, directory);
+  const inventory = await readdir(path).catch((error) => {
     if (error.code !== 'ENOENT') throw error;
     return null;
   });
-  if (!stat) return null;
-  assert(stat.isDirectory(), 'invalid patch directory');
-  const inventory = (await readdir(folder)).sort();
+  if (!inventory) return null;
+  assert((await lstat(path)).isDirectory(), 'invalid patch directory');
   assert(
-    JSON.stringify(inventory) ===
-      JSON.stringify(['README.md', 'layout-no-sidebar.patch', ledgerName]),
+    inventory.sort().join(',') === 'README.md,manifest.json',
     'unexpected patch directory contents',
   );
   const ledger = JSON.parse(
-    (await regularFile(join(folder, ledgerName))).toString('utf8'),
+    (await readRegular(join(path, 'manifest.json'))).toString('utf8'),
   );
   assert(
-    ledger.schemaVersion === 1 &&
-      ledger.target === packageName + '@0.2.1-rc.2' &&
-      ledger.target === packageName + '@' + version &&
-      ledger.path === patchPath,
-    'review or retire the patch before changing the DSH generation',
-  );
-  const patch = await regularFile(join(root, patchPath));
-  assert(
-    sha256.test(ledger.sha256) && hash(patch) === ledger.sha256,
-    'patch SHA-256 does not match its review manifest',
-  );
-  assert(
-    JSON.stringify(Object.keys(ledger.files ?? {}).sort()) ===
-      JSON.stringify([...files].sort()) &&
-      files.every((path) => sha256.test(ledger.files[path])),
-    'invalid installed-file inventory',
+    ledger.schemaVersion === 2 &&
+      Array.isArray(ledger.patches) &&
+      ledger.patches.length === 0,
+    'DSH patch ledger must be empty',
   );
   return ledger;
 }
 
 /**
- * Validate the exact reviewed patch through the pnpm settings and lock graph.
+ * Check the workspace and lock snapshots even if a patch declaration was
+ * removed without regenerating the references.
+ * @typedef {Record<string, Record<string, Record<string, string | {version: string}>>>} DependencyRows
  * @param {{
  *   root: string,
- *   version: string,
  *   workspace: {patchedDependencies?: Record<string, string>},
  *   lock: {
- *     patchedDependencies?: Record<string, {path: string, hash: string}>,
- *     packages?: Record<string, unknown>,
+ *     patchedDependencies?: Record<string, unknown>,
  *     importers?: DependencyRows,
- *     snapshots?: DependencyRows,
- *   },
+ *     snapshots?: DependencyRows
+ *   }
  * }} input
  */
-export async function verifyDshControlledPatch({
-  root,
-  version,
-  workspace,
-  lock,
-}) {
-  const ledger = await readDshControlledPatch(root, version);
+export async function verifyDshControlledPatch({ root, workspace, lock }) {
+  const ledger = await readLedger(root);
   for (const [label, entries] of [
     ['workspace', workspace.patchedDependencies],
     ['lockfile', lock.patchedDependencies],
   ]) {
     for (const target of Object.keys(entries ?? {}))
-      if (/^@deepseek-ai\/dsh(?:[-@]|$)/.test(target))
-        assert(
-          target === ledger?.target,
-          label + ' patches ' + target + ' without approval',
-        );
+      assert(
+        !dsh.test(target),
+        label + ' patches ' + target + ' without approval',
+      );
   }
-  if (!ledger) return null;
-  const prefix = ledger.target + '(patch_hash=' + ledger.sha256 + ')';
-  const snapshots = Object.keys(lock.snapshots ?? {}).filter(
-    (key) => key === ledger.target || key.startsWith(ledger.target + '('),
-  );
-  assert(
-    workspace.patchedDependencies?.[ledger.target] === ledger.path &&
-      lock.patchedDependencies?.[ledger.target]?.path === ledger.path &&
-      lock.patchedDependencies?.[ledger.target]?.hash === ledger.sha256 &&
-      lock.packages?.[ledger.target] &&
-      snapshots.length > 0 &&
-      snapshots.every((key) => key.startsWith(prefix)),
-    'manifest, pnpm registration, lock hash or layout snapshots disagree',
-  );
-  for (const group of [lock.importers, lock.snapshots])
-    for (const row of Object.values(group ?? {}))
+  const patched = (/** @type {string} */ version) =>
+    typeof version === 'string' && version.includes('(patch_hash=');
+  for (const key of Object.keys(lock.snapshots ?? {}))
+    assert(
+      !dsh.test(key) || !patched(key),
+      'patched DSH lock snapshot: ' + key,
+    );
+  for (const [label, rows] of [
+    ['importer', lock.importers],
+    ['snapshot', lock.snapshots],
+  ])
+    for (const row of Object.values(rows ?? {}))
       for (const section of [
         'dependencies',
         'devDependencies',
         'optionalDependencies',
         'peerDependencies',
-      ]) {
-        const entry = row[section]?.[packageName];
-        if (entry !== undefined)
+      ])
+        for (const [name, value] of Object.entries(row[section] ?? {}))
           assert(
-            String(
-              typeof entry === 'object' ? entry.version : entry,
-            ).startsWith(prefix.slice(packageName.length + 1)),
-            'an importer or transitive dependency bypasses the reviewed layout snapshot',
+            !dsh.test(name) ||
+              !patched(typeof value === 'object' ? value.version : value),
+            'patched DSH ' + label + ' reference: ' + name,
           );
-      }
   return ledger;
 }
 
-/**
- * The release consumes exactly the authorized pnpm-patched bytes, once.
- * @param {string} root
- * @param {PatchLedger | null} ledger
- */
-export async function readPatchedDshLayout(root, ledger) {
-  assert(ledger, 'layout override requires the reviewed patch manifest');
-  const composition = join(root, 'packages/dsh-web-composition/package.json');
-  const require = createRequire(composition);
-  const base = dirname(require.resolve(packageName + '/package.json'));
-  /** @type {Record<string, Buffer>} */
-  const content = {};
-  for (const path of files) {
-    const bytes = await regularFile(join(base, path));
-    assert(
-      hash(bytes) === ledger.files[path],
-      'installed layout bytes changed: ' + path,
-    );
-    content[path] = bytes;
-  }
-  const metadata = content['package.json'];
+/** @param {string} root @param {string} version */
+export async function verifyStockDshLayout(root, version) {
+  const ledger = await readLedger(root);
   assert(
-    metadata &&
-      JSON.parse(metadata.toString('utf8')).version ===
-        ledger.target.split('@').at(-1),
-    'installed layout version changed',
+    ledger?.target === layout + '@' + version,
+    'review stock layout bytes before changing the DSH generation',
   );
-  return content;
+  const require = createRequire(
+    join(root, 'packages/dsh-web-composition/package.json'),
+  );
+  const base = dirname(require.resolve(layout + '/package.json'));
+  for (const path of files) {
+    const sha = createHash('sha256')
+      .update(await readRegular(join(base, path)))
+      .digest('hex');
+    assert(
+      sha === ledger.files?.[path],
+      'installed stock layout bytes changed: ' + path,
+    );
+  }
 }
 
 const entry =
   process.argv[1] && (await realpath(process.argv[1]).catch(() => null));
 if (fileURLToPath(import.meta.url) === entry) {
   const root = resolve(import.meta.dirname, '..');
-  const { version } = JSON.parse(
-    await readFile(join(root, 'apps/worker/dsh/upstream.json'), 'utf8'),
-  );
   const { parse } = await import('yaml');
   const ledger = await verifyDshControlledPatch({
     root,
-    version,
     workspace: parse(await readFile(join(root, 'pnpm-workspace.yaml'), 'utf8')),
     lock: parse(await readFile(join(root, 'pnpm-lock.yaml'), 'utf8')),
   });
-  assert(ledger, 'approved layout patch manifest is missing');
+  assert(ledger, 'retired layout patch manifest is missing');
 }

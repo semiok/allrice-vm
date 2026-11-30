@@ -1,31 +1,3 @@
-.startingFrame {
-  position: absolute;
-  visibility: hidden;
-}
-
-.reconnecting {
-  position: fixed;
-  inset-block-start: var(--ar-space-3, 12px);
-  inset-inline-start: 50%;
-  transform: translateX(-50%);
-  z-index: 2;
-  display: flex;
-  align-items: center;
-  gap: var(--ar-space-2, 8px);
-  max-inline-size: calc(100% - 24px);
-  padding: var(--ar-space-2, 8px) var(--ar-space-3, 12px);
-  border: 1px solid var(--ar-border);
-  border-radius: var(--ar-radius-md);
-  color: var(--ar-text);
-  background: var(--ar-surface);
-}
-
-/* An open workbench keeps scrolling inside the native frame. */
-:global(html):has(main[data-employee-selection] > iframe:not(.startingFrame)) {
-  overflow-y: auto;
-  scrollbar-gutter: auto;
-}
-
 .status {
   display: grid;
   min-height: 100dvh;
@@ -76,50 +48,12 @@
   background: var(--ar-surface-hover);
 }
 
-.framePool {
-  position: relative;
-  min-height: 100dvh;
-}
-
-.outerFramePool {
-  position: relative;
-  height: 100%;
-}
-
-.outerPane {
-  height: 100%;
-}
-
-.paneTransition .status {
-  box-sizing: border-box;
-  min-height: 100%;
-}
-
-.paneTransition {
-  position: absolute;
-  inset: 0;
-  overflow: auto;
-}
-
-.foregroundFrame,
-.backgroundFrame {
-  position: absolute;
-  inset: 0;
-}
-
-.backgroundFrame {
-  visibility: hidden;
-  pointer-events: none;
-}
-
 /* Do not inherit the document's classic scrollbar gutter during entry. */
 :global(html):has(.transition) {
   overflow-y: hidden;
   scrollbar-gutter: auto;
 }
 
-/* The pending surface owns the viewport. The kept frames retain their geometry
-   and connections, and regain visibility only after the same pool commit. */
 .transition.transition {
   position: fixed;
   inset: 0;

@@ -28,7 +28,7 @@ const signal = () => new AbortController().signal;
 
 beforeEach(() => vi.resetAllMocks());
 
-function fixture() {
+function fixture(accountHost = false) {
   const binding: PersonVmBinding = {
     vmId: id(1),
     personId: id(2),
@@ -102,13 +102,17 @@ function fixture() {
   };
   const catalog = vi.fn(() => published);
   const assertCall = vi.fn<ModelGatewayAuthority['assertCall']>();
+  const hasAccountAttribution = vi
+    .fn<(call: ModelCallBinding) => boolean>()
+    .mockReturnValue(false);
   assertCall.mockResolvedValue(undefined);
   db.pin.mockResolvedValue(pin);
   db.session.mockResolvedValue(undefined);
   const owner = createProductionEgressAuthority({
     startup: { catalog },
-    modelAuthority: { assertCall },
+    modelAuthority: { assertCall, hasAccountAttribution },
     modelRoute: route,
+    accountHost,
     lifetime: lifetime.signal,
   });
   return {
@@ -120,6 +124,7 @@ function fixture() {
     published,
     catalog,
     assertCall,
+    hasAccountAttribution,
     revoked,
     lifetime,
   };
@@ -217,6 +222,56 @@ it('rejects changed person, organization, generation and route at registration',
       EgressError,
     );
   expect(db.pin).not.toHaveBeenCalled();
+});
+
+it('uses the exact live account proof without requiring an old employee profile root', async () => {
+  const f = fixture();
+  const admitted = issued(f);
+  f.hasAccountAttribution.mockImplementation((call) => call === admitted.call);
+  db.pin.mockRejectedValue(new Database.DataAccessError('not_found'));
+  await expect(admitted.allow()).resolves.toBeUndefined();
+  expect(f.assertCall).toHaveBeenCalledWith(
+    admitted.call,
+    expect.any(AbortSignal),
+  );
+  expect(db.pin).not.toHaveBeenCalled();
+  expect(db.session).not.toHaveBeenCalled();
+  await expect(issued(f).allow()).rejects.toMatchObject({ code: 'DENIED' });
+  expect(db.pin).toHaveBeenCalledTimes(1);
+});
+
+it('admits the account model and Guest control only under their exact independent registrations', async () => {
+  const f = fixture(true);
+  const model = issued(f);
+  f.hasAccountAttribution.mockImplementation((call) => call === model.call);
+  f.catalog.mockImplementation(() => {
+    throw Error('Unused legacy catalog');
+  });
+  await expect(model.allow()).resolves.toBeUndefined();
+  expect(f.assertCall).toHaveBeenCalledExactlyOnceWith(
+    model.call,
+    model.active,
+  );
+  await expect(issued(f).allow()).rejects.toMatchObject({ code: 'DENIED' });
+  expect(f.catalog).not.toHaveBeenCalled();
+  const context = structuredClone(f.call.context);
+  const active = signal();
+  const assertCurrent = vi.fn(async () => {});
+  const release = f.owner.bindAccountControl(
+    context,
+    f.binding,
+    active,
+    assertCurrent,
+  );
+  const allowControl = () =>
+    f.owner.authority.allow(context, f.binding, 'account-control', active);
+  await expect(
+    f.owner.authority.allow(context, f.binding, 'model', active),
+  ).rejects.toMatchObject({ code: 'DENIED' });
+  await expect(allowControl()).resolves.toBeUndefined();
+  expect(assertCurrent).toHaveBeenCalledExactlyOnceWith(active);
+  await expect(allowControl()).rejects.toMatchObject({ code: 'DENIED' });
+  release();
 });
 
 it('rejects the wrong workspace, root, VM or current employee configuration', async () => {

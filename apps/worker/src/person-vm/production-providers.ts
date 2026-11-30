@@ -1,14 +1,23 @@
+import { withDEntryAccountWorkDisk, type getDatabase } from '@allrice/database';
 import {
   ApfsPersonVmDisk,
   FilePersonVmKeyStore,
   MacosPersonVmDiskPool,
   MicrosandboxPersonVm,
   PersonVmError,
+  checkedPersonVmLaunchProfile,
+  createAccountWorkDiskProvisioner,
+  createReadonlyVolumeResolver,
+  type PersonVmWorkDiskOwner,
   type PersonVmDiskPoolOptions,
 } from '@allrice/person-vm';
 import { readVerifiedProductionPersonVmInputs } from './production-artifacts.js';
 import { createProductionEgressInstallation } from './production-egress.js';
 import { ProductionHostConfigurationUnavailable } from './production-config.js';
+import {
+  createLaunchProfileResolver,
+  selectLaunchImageCache,
+} from './production-launch-profile.js';
 
 /** Real inert provider construction only, not an installed Host or runtime.
  * Nothing boots or allocates a disk here. The final single-service composition
@@ -18,6 +27,10 @@ export async function createProductionPersonVmProviders(
   reserve?: NonNullable<
     ConstructorParameters<typeof MicrosandboxPersonVm>[0]['restartMemory']
   >['reserve'],
+  account?: {
+    lane: 'account';
+    database: ReturnType<typeof getDatabase>;
+  },
 ) {
   const loaded = await readVerifiedProductionPersonVmInputs(signal);
   signal.throwIfAborted();
@@ -29,6 +42,25 @@ export async function createProductionPersonVmProviders(
     native: nativeConfiguration,
     lifecycle,
   } = loaded.configuration;
+  const platformLaunch = checkedPersonVmLaunchProfile({
+    imageRef: nativeConfiguration.image,
+    imageDigest: nativeConfiguration.image.slice(
+      nativeConfiguration.image.lastIndexOf('@') + 1,
+    ),
+    platform: 'linux/arm64',
+    memoryMiB: loaded.platform.memoryMiB,
+    readOnlyVolumes: [],
+  });
+  const resolveLaunchProfile = createLaunchProfileResolver({
+    platform: platformLaunch,
+  });
+  const imageCache = selectLaunchImageCache(
+    platformLaunch,
+    nativeConfiguration.publicImageCache && {
+      ...platformLaunch,
+      cache: nativeConfiguration.publicImageCache,
+    },
+  );
   const { root, keyRoot, capacityGiB, preprovision } = configuration;
   const keys = new FilePersonVmKeyStore(keyRoot);
   const disk = new ApfsPersonVmDisk({ root, keys, capacityGiB });
@@ -36,15 +68,15 @@ export async function createProductionPersonVmProviders(
   // The ordinary production disk provider already selects APFS. Bound cache
   // proof stays available on that platform even after disabling refill/claim.
   const poolPlatform =
-    process.platform === 'darwin' && nativeConfiguration.publicImageCache
+    process.platform === 'darwin' && imageCache
       ? new MacosPersonVmDiskPool({
           root,
           keyRoot,
           capacityGiB,
           disk,
           keys,
-          image: nativeConfiguration.image,
-          imageCache: nativeConfiguration.publicImageCache,
+          image: platformLaunch.imageRef,
+          imageCache,
         })
       : undefined;
   if (preprovision?.enabled) {
@@ -58,11 +90,59 @@ export async function createProductionPersonVmProviders(
       cleanupTimeoutMs: lifecycle.cleanupTimeoutMs,
     });
   }
+  let launch: ConstructorParameters<typeof MicrosandboxPersonVm>[0]['launch'];
+  if (account) {
+    const { accountLaunch } = nativeConfiguration;
+    if (!accountLaunch || (!imageCache && !accountLaunch.imageProof))
+      throw new ProductionHostConfigurationUnavailable();
+    const { artifactRoot, probeSha256, imageProof, workTemplate } =
+      accountLaunch;
+    const provisioner = createAccountWorkDiskProvisioner(
+      disk,
+      workTemplate,
+      capacityGiB * 1024 ** 3,
+    );
+    await provisioner.verifyTemplate(signal);
+    await createReadonlyVolumeResolver(artifactRoot, probeSha256)(
+      platformLaunch,
+      signal,
+    );
+    const workDisk: PersonVmWorkDiskOwner = {
+      disk,
+      withCurrent: (binding, active, operation) =>
+        withDEntryAccountWorkDisk(
+          account.database,
+          binding,
+          false,
+          active,
+          operation,
+        ),
+      provisionFresh: (binding, mount, signal) =>
+        withDEntryAccountWorkDisk(
+          account.database,
+          binding,
+          true,
+          signal,
+          (active, assertCurrent) =>
+            provisioner.provision(binding, mount, active, assertCurrent),
+        ),
+    };
+    launch = {
+      artifactRoot,
+      probeSha256,
+      imageProof,
+      profile: platformLaunch,
+      workDisk,
+    };
+  }
   const native = new MicrosandboxPersonVm({
     ...nativeConfiguration,
-    memoryMiB: loaded.platform.memoryMiB,
+    ...(launch && { launch }),
+    image: platformLaunch.imageRef,
+    publicImageCache: imageCache,
+    memoryMiB: platformLaunch.memoryMiB,
     ...(capacityEnabled && {
-      restartMemory: { memoryMiB: loaded.platform.memoryMiB, reserve },
+      restartMemory: { memoryMiB: platformLaunch.memoryMiB, reserve },
     }),
     employeePortSlots: loaded.platform.employeePortSlots,
     seededPublicCache: poolPlatform?.hasSeededPublicCache.bind(poolPlatform),
@@ -73,6 +153,7 @@ export async function createProductionPersonVmProviders(
   const egressInstallation = createProductionEgressInstallation(loaded, signal);
   return Object.freeze({
     ...loaded,
+    resolveLaunchProfile,
     native,
     disk,
     diskPool,

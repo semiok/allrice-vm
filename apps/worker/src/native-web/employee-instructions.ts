@@ -82,3 +82,5 @@ export function renderEmployeeInstructions(
     '',
   ].join('\n');
 }
+
+export { employeePresetDefinition } from './employee-preset.js';

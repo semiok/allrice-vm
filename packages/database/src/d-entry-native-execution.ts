@@ -1,3 +1,4 @@
+import { unsettledDEntryModelAttempts } from './d-entry-business-authority.ts';
 import { z } from 'zod';
 import type { TransactionSql } from 'postgres';
 import type { DEntryNativeDeliveryClaim } from './d-entry-native-delivery.ts';
@@ -16,6 +17,7 @@ import {
   getDEntryNativeRootPin,
   type DEntryHistoryRootPin,
 } from './d-entry-native-root.ts';
+import { requireDEntryNativeIdentity } from './d-entry.ts';
 import { readDEntryReleasePolicy } from './d-entry-release-policy.ts';
 import { mapEvent, type EventRow, type RunRow } from './queue/row-mappers.ts';
 
@@ -67,9 +69,43 @@ const attempt = z
       .min(1)
       .max(64)
       .optional(),
+    accountScheduleTurn: z.number().int().positive().optional(),
+    accountScheduleContributors: z
+      .array(
+        z
+          .object({
+            receiptId: z.string().regex(/^[a-f0-9]{64}$/),
+            messageId: z.string().min(1).max(256),
+            cursor: z.number().int().nonnegative(),
+            scheduleIds: z.array(z.string().min(1).max(256)).min(1),
+          })
+          .strict(),
+      )
+      .min(1)
+      .max(64)
+      .optional(),
     directRequestIds: z.array(z.string().min(1)).optional(),
+    recoveredAccount: z.literal(true).optional(),
+    accountDelegated: z.literal(true).optional(),
   })
-  .strict();
+  .strict()
+  .refine(
+    ({
+      accountScheduleContributors,
+      accountScheduleTurn,
+      cursor,
+      scheduledMessageIds,
+    }) =>
+      accountScheduleContributors
+        ? accountScheduleTurn !== undefined &&
+          scheduledMessageIds?.length === accountScheduleContributors.length &&
+          accountScheduleContributors.every(
+            (entry, index) =>
+              entry.messageId === scheduledMessageIds[index] &&
+              entry.cursor <= cursor,
+          )
+        : accountScheduleTurn === undefined,
+  );
 
 /** The two IDs stored by the model ledger refer to an actual DSH prompt
  * projection and its observed execution event. The 3.x Run/Job reader is
@@ -79,6 +115,9 @@ export async function readDEntryNativeExecution(
   input: z.infer<typeof ids>,
   signal: AbortSignal,
   readScheduledPin?: (signal: AbortSignal) => Promise<DEntryHistoryRootPin>,
+  /** The account Host has already bound the persisted Run and A1 root in its
+   * own authority. A caller cannot supply both kinds of root authority. */
+  assertAccountOrigin?: (signal: AbortSignal) => Promise<void>,
 ) {
   const { runId, executionId } = ids.parse(input);
   if (context.actor.type !== 'user' || !context.workspaceId)
@@ -102,28 +141,33 @@ export async function readDEntryNativeExecution(
     };
   };
   const before = await query();
-  if (
-    (before.prompt.source === 'dsh-native-schedule') !==
-    Boolean(readScheduledPin)
-  )
-    throw new DataAccessError('authorization_denied');
-  const root = readScheduledPin
-    ? await readScheduledPin(signal)
-    : await getDEntryNativeRootPin(context, {
-        workspaceId: scope.workspaceId,
-        employeeInstanceId: before.prompt.employeeInstanceId,
-        threadId: before.prompt.threadId,
-      });
-  if (
-    root.identity.threadId !== before.prompt.threadId ||
-    root.identity.employeeInstanceId !== before.prompt.employeeInstanceId ||
-    root.vmId !== before.prompt.vmId ||
-    root.rootNativeSessionId !== before.prompt.rootSessionId ||
-    root.forkedFromNativeSessionId !==
-      before.prompt.forkedFromNativeSessionId ||
-    root.identity.employeeVersionId !== before.prompt.employeeRelease
-  )
-    throw new DataAccessError('authorization_denied');
+  if (assertAccountOrigin) {
+    if (readScheduledPin) throw new DataAccessError('authorization_denied');
+    await assertAccountOrigin(signal);
+  } else {
+    if (
+      (before.prompt.source === 'dsh-native-schedule') !==
+      Boolean(readScheduledPin)
+    )
+      throw new DataAccessError('authorization_denied');
+    const root = readScheduledPin
+      ? await readScheduledPin(signal)
+      : await getDEntryNativeRootPin(context, {
+          workspaceId: scope.workspaceId,
+          employeeInstanceId: before.prompt.employeeInstanceId,
+          threadId: before.prompt.threadId,
+        });
+    if (
+      root.identity.threadId !== before.prompt.threadId ||
+      root.identity.employeeInstanceId !== before.prompt.employeeInstanceId ||
+      root.vmId !== before.prompt.vmId ||
+      root.rootNativeSessionId !== before.prompt.rootSessionId ||
+      root.forkedFromNativeSessionId !==
+        before.prompt.forkedFromNativeSessionId ||
+      root.identity.employeeVersionId !== before.prompt.employeeRelease
+    )
+      throw new DataAccessError('authorization_denied');
+  }
   signal.throwIfAborted();
   const current = await query();
   signal.throwIfAborted();
@@ -143,8 +187,17 @@ export async function readDEntryNativeRunSnapshot(
   runId: string,
 ) {
   if (context.actor.type !== 'user') return undefined;
-  const [row] = await getDatabase()<RunRow[]>`
-    select r.* from allrice_runs r
+  const sql = getDatabase();
+  const [row] = await sql<
+    (RunRow & { account_attributed: boolean; account_matches: boolean })[]
+  >`
+    select r.*, b.run_id is not null as account_attributed,
+      ${accountRunRootScope(sql)} as account_matches
+    from allrice_runs r
+    join allrice_chat_sessions t on t.id::text=r.execution_spec->>'threadId'
+      and t.organization_id=r.organization_id and t.workspace_id=r.workspace_id
+      and t.owner_id=r.owner_id
+    left join allrice_d_entry_business_run_origins b on b.run_id=r.id
     where r.id=${runId} and r.organization_id=${context.organizationId}
       and r.workspace_id=${workspaceId} and r.owner_id=${context.actor.id}
       and r.visibility='private'
@@ -154,11 +207,13 @@ export async function readDEntryNativeRunSnapshot(
   if (!row) return undefined;
   const source = prompt.parse(row.execution_spec);
   const { threadId, employeeInstanceId, employeeRelease } = source;
-  const root = await getDEntryNativeRootPin(context, {
-    workspaceId,
-    threadId,
-    employeeInstanceId,
-  }).catch((error: unknown) => {
+  if (row.account_attributed && !row.account_matches) return undefined;
+  const selection = { workspaceId, threadId, employeeInstanceId };
+  const current = await (
+    row.account_attributed
+      ? requireDEntryNativeIdentity(context, selection)
+      : getDEntryNativeRootPin(context, selection)
+  ).catch((error: unknown) => {
     if (
       (error instanceof DataAccessError &&
         ['not_found', 'authorization_denied'].includes(error.code)) ||
@@ -177,10 +232,12 @@ export async function readDEntryNativeRunSnapshot(
     throw error;
   });
   if (
-    !root ||
-    root.vmId !== source.vmId ||
-    root.rootNativeSessionId !== source.rootSessionId ||
-    root.identity.employeeVersionId !== employeeRelease
+    !current ||
+    (!row.account_attributed &&
+      (!('identity' in current) ||
+        current.vmId !== source.vmId ||
+        current.rootNativeSessionId !== source.rootSessionId ||
+        current.identity.employeeVersionId !== employeeRelease))
   )
     return undefined;
   return {
@@ -234,6 +291,7 @@ export type DEntryNativeRunCandidate = Readonly<{
   organizationId: string;
   workspaceId: string;
   ownerId: string;
+  accountAttributed?: boolean;
   prompt: z.infer<typeof prompt>;
   attempt: z.infer<typeof attempt>;
 }>;
@@ -270,9 +328,10 @@ export type DEntryNativeRunJournalOwner = Readonly<{
 function matchesRunScope(
   run: DEntryNativeRunCandidate['prompt'],
   execution: DEntryNativeRunCandidate['attempt'],
+  accountAttributed = false,
 ) {
   if (
-    run.adapterId !== execution.profile ||
+    (!accountAttributed && run.adapterId !== execution.profile) ||
     !execution.contributingRequestIds.includes(run.nativeRequestId)
   )
     return false;
@@ -292,13 +351,20 @@ function matchesRunScope(
 function isDeliveryAttempt(
   run: DEntryNativeRunCandidate['prompt'],
   execution: DEntryNativeRunCandidate['attempt'],
+  accountAttributed = false,
 ) {
   return (
-    run.source !== 'dsh-native-schedule' &&
+    (run.source !== 'dsh-native-schedule' ||
+      (accountAttributed &&
+        (execution.accountScheduleContributors
+          ? run.scheduledMessageIds?.length === 1 &&
+            run.scheduledMessageIds[0] === execution.scheduledMessageIds?.[0]
+          : JSON.stringify(run.scheduledMessageIds) ===
+            JSON.stringify(execution.scheduledMessageIds)))) &&
     execution.kind === 'assistant' &&
     execution.turn !== null &&
     execution.turn > 0 &&
-    matchesRunScope(run, execution)
+    matchesRunScope(run, execution, accountAttributed)
   );
 }
 
@@ -306,11 +372,14 @@ function isDeliveryAttempt(
 export function isDEntryNativeDeliveryAttempt(
   run: unknown,
   execution: unknown,
+  accountAttributed = false,
 ) {
   const source = prompt.safeParse(run);
   const step = attempt.safeParse(execution);
   return (
-    source.success && step.success && isDeliveryAttempt(source.data, step.data)
+    source.success &&
+    step.success &&
+    isDeliveryAttempt(source.data, step.data, accountAttributed)
   );
 }
 
@@ -341,16 +410,93 @@ function currentJournalScope(
     and t.workspace_id=${owner.workspaceId} and t.execution_generation='4.0'
     and t.archived_at is null
     and coalesce(t.employee_instance_id,t.employee_assignment_id)=${owner.employeeInstanceId}
-    and t.d_entry_native_root is not null
-    and t.d_entry_native_root#>>'{host,binding,vmId}'=${owner.vmId}
-    and t.d_entry_native_root#>>'{host,binding,organizationId}'=${owner.organizationId}
-    and t.d_entry_native_root#>>'{host,binding,personId}'=${owner.personId}
-    and t.d_entry_native_root#>>'{identity,organizationId}'=${owner.organizationId}
-    and t.d_entry_native_root#>>'{identity,workspaceId}'=${owner.workspaceId}
-    and t.d_entry_native_root#>>'{identity,personId}'=${owner.personId}
-    and t.d_entry_native_root#>>'{identity,employeeInstanceId}'=${owner.employeeInstanceId}
-    and t.d_entry_native_root#>>'{identity,threadId}'=t.id::text
   `;
+}
+
+/** Persistent A1/A5 proof for the Run and its owned thread. For a delivery,
+ * also require the original capture step to name the same native Session. */
+export function accountRunRootScope(sql: JournalSql, capture = false) {
+  return sql`(
+    b.run_id is not null
+    and t.execution_generation='4.0' and t.visibility='private'
+    and r.execution_spec->>'personId'=t.owner_id::text
+    and r.execution_spec->>'employeeInstanceId'=t.employee_instance_id::text
+    and r.execution_spec->>'threadId'=t.id::text
+    and r.execution_spec->>'forkedFromNativeSessionId' is null
+    and exists (
+      select 1 from allrice_d_entry_employee_sessions a
+      join allrice_d_entry_employee_sessions root on root.vm_id=a.vm_id
+        and root.thread_id=a.thread_id and root.parent_native_session_id is null
+      where a.native_session_id=b.origin#>>'{employee,session,nativeSessionId}'
+        and a.vm_id::text=r.execution_spec->>'vmId'
+        and a.thread_id=t.id and a.organization_id=t.organization_id
+        and a.workspace_id=t.workspace_id and a.person_id=t.owner_id
+        and a.employee_instance_id=t.employee_instance_id
+        and b.origin#>>'{employee,subject,employeeInstanceId}'=a.employee_instance_id::text
+        and b.origin#>>'{employee,rootNativeSessionId}'=root.native_session_id
+        and root.native_session_id=r.execution_spec->>'rootSessionId'
+        ${
+          capture
+            ? sql`
+          and a.native_session_id=e.payload->>'sessionId'
+          and a.parent_native_session_id is not distinct from (e.payload->>'parentSessionId')
+        `
+            : sql``
+        }
+    )
+  )`;
+}
+
+function journalRootScope(
+  sql: JournalSql,
+  owner: DEntryNativeRunJournalOwner,
+  candidate?: DEntryNativeRunCandidate,
+) {
+  const runId = candidate ? sql`${candidate.runId}::uuid` : sql`r.id`;
+  const root = candidate
+    ? sql`${candidate.prompt.rootSessionId}`
+    : sql`r.execution_spec->>'rootSessionId'`;
+  const fork = candidate
+    ? sql`${candidate.prompt.forkedFromNativeSessionId ?? null}::text`
+    : sql`r.execution_spec->>'forkedFromNativeSessionId'`;
+  const nativeSession = candidate
+    ? sql`${candidate.attempt.sessionId}`
+    : sql`e.payload->>'sessionId'`;
+  const parentSession = candidate
+    ? sql`${candidate.attempt.parentSessionId}::text`
+    : sql`e.payload->>'parentSessionId'`;
+  return sql`(
+    (
+      ${candidate ? candidate.accountAttributed !== true : sql`b.run_id is null`}
+      and ${candidate ? sql`${candidate.prompt.employeeRelease}=${owner.employeeRelease}` : sql`r.execution_spec->>'employeeRelease'=${owner.employeeRelease}`}
+      and t.d_entry_native_root->>'nativeSessionId'=(${root})
+      and (t.d_entry_native_root->>'forkedFromNativeSessionId') is not distinct from (${fork})
+      and t.d_entry_native_root#>>'{host,binding,vmId}'=${owner.vmId}
+      and t.d_entry_native_root#>>'{host,binding,organizationId}'=${owner.organizationId}
+      and t.d_entry_native_root#>>'{host,binding,personId}'=${owner.personId}
+      and t.d_entry_native_root#>>'{identity,organizationId}'=${owner.organizationId}
+      and t.d_entry_native_root#>>'{identity,workspaceId}'=${owner.workspaceId}
+      and t.d_entry_native_root#>>'{identity,personId}'=${owner.personId}
+      and t.d_entry_native_root#>>'{identity,employeeInstanceId}'=${owner.employeeInstanceId}
+      and t.d_entry_native_root#>>'{identity,threadId}'=t.id::text
+    ) or (
+      (${fork}) is null and exists (
+        select 1 from allrice_d_entry_business_run_origins b
+        join allrice_d_entry_employee_sessions a on a.vm_id=v.vm_id
+          and a.native_session_id=b.origin#>>'{employee,session,nativeSessionId}'
+        join allrice_d_entry_employee_sessions root on root.vm_id=a.vm_id
+          and root.thread_id=a.thread_id and root.parent_native_session_id is null
+        where b.run_id=(${runId}) and a.thread_id=t.id
+          and a.organization_id=${owner.organizationId} and a.workspace_id=${owner.workspaceId}
+          and a.person_id=${owner.personId} and a.employee_instance_id=${owner.employeeInstanceId}
+          and b.origin#>>'{employee,subject,employeeInstanceId}'=a.employee_instance_id::text
+          and b.origin#>>'{employee,rootNativeSessionId}'=root.native_session_id
+          and root.native_session_id=(${root})
+          and a.native_session_id=(${nativeSession})
+          and a.parent_native_session_id is not distinct from (${parentSession})
+      )
+    )
+  )`;
 }
 
 // The fixed on-disk employee namespace must still match a current assignment.
@@ -465,21 +611,24 @@ export async function listDEntryNativeRunCandidates(
       organization_id: string;
       workspace_id: string;
       owner_id: string;
+      account_attributed: boolean;
       prompt: unknown;
       attempt: unknown;
     }[]
   >`
     select r.id as run_id, r.organization_id, r.workspace_id, r.owner_id,
+      b.run_id is not null as account_attributed,
       e.id as execution_id, e.sequence, r.execution_spec as prompt, e.payload as attempt
     from allrice_runs r
     join allrice_run_events e on e.run_id=r.id and e.event_type='step.started'
+    left join allrice_d_entry_business_run_origins b on b.run_id=r.id
     join person_virtual_machines v on v.person_id=r.owner_id
       and v.organization_id=r.organization_id
     join allrice_chat_sessions t on t.organization_id=r.organization_id
       and t.workspace_id=r.workspace_id and t.owner_id=r.owner_id
       and t.id::text=r.execution_spec->>'threadId'
-      and t.d_entry_native_root->>'nativeSessionId'=r.execution_spec->>'rootSessionId'
     where ${currentJournalScope(sql, owner)}
+      and ${journalRootScope(sql, owner)}
       and r.organization_id=${owner.organizationId}
       and r.workspace_id=${owner.workspaceId} and r.owner_id=${owner.personId}
       and r.state='running' and r.visibility='private'
@@ -488,13 +637,12 @@ export async function listDEntryNativeRunCandidates(
         personId: owner.personId,
         vmId: owner.vmId,
         employeeInstanceId: owner.employeeInstanceId,
-        employeeRelease: owner.employeeRelease,
       })}
       and r.execution_spec->>'source' in ('dsh-native-prompt','dsh-native-delegation','dsh-native-schedule')
       and e.payload->>'source'='dsh-native-attempt'
       ${
         delivery
-          ? sql`and r.execution_spec->>'source'<>'dsh-native-schedule'
+          ? sql`and (r.execution_spec->>'source'<>'dsh-native-schedule' or b.run_id is not null)
             and e.payload @> ${sql.json({
               kind: 'assistant',
               sessionId: delivery.sessionId,
@@ -517,7 +665,9 @@ export async function listDEntryNativeRunCandidates(
       !source.success ||
       !step.success ||
       source.data.personId !== row.owner_id ||
-      !matchesRunScope(source.data, step.data) ||
+      !(delivery
+        ? isDeliveryAttempt(source.data, step.data, row.account_attributed)
+        : matchesRunScope(source.data, step.data, row.account_attributed)) ||
       !belongsToRetainedDisk(step.data, owner)
     )
       return [];
@@ -528,6 +678,7 @@ export async function listDEntryNativeRunCandidates(
         organizationId: row.organization_id,
         workspaceId: row.workspace_id,
         ownerId: row.owner_id,
+        accountAttributed: row.account_attributed,
         prompt: source.data,
         attempt: step.data,
       },
@@ -561,7 +712,8 @@ async function checkCurrentRunJournal(
     prompt.personId !== owner.personId ||
     prompt.vmId !== owner.vmId ||
     prompt.employeeInstanceId !== owner.employeeInstanceId ||
-    prompt.employeeRelease !== owner.employeeRelease ||
+    (!candidate.accountAttributed &&
+      prompt.employeeRelease !== owner.employeeRelease) ||
     !belongsToRetainedDisk(candidate.attempt, owner)
   )
     return false;
@@ -588,8 +740,7 @@ async function checkCurrentRunJournal(
     join allrice_chat_sessions t on t.id=${prompt.threadId}
       and t.organization_id=v.organization_id and t.owner_id=v.person_id
     where ${currentJournalScope(sql, owner, leaseOwner)}
-      and t.d_entry_native_root->>'nativeSessionId'=${prompt.rootSessionId}
-      and (t.d_entry_native_root->>'forkedFromNativeSessionId') is not distinct from ${prompt.forkedFromNativeSessionId ?? null}::text
+      and ${journalRootScope(sql, owner, candidate)}
       ${lock ? sql`for share of v,t` : sql``}
   `;
   signal.throwIfAborted();
@@ -611,9 +762,8 @@ export function isDEntryNativeRunJournalCurrent(
   );
 }
 
-/** Live present reads and publishes under the original login, current release
- * policy and exact running VM. The retained-disk ledger may account a terminal
- * event after that login expires. */
+/** Live present uses the original login or an authorized schedule occurrence.
+ * Both require the current roster, release policy and exact running VM. */
 export async function assertDEntryNativeDeliveryRun(
   tx: TransactionSql,
   candidate: DEntryNativeRunCandidate,
@@ -630,25 +780,43 @@ export async function assertDEntryNativeDeliveryRun(
     attempt,
   } = candidate;
   if (
-    !isDeliveryAttempt(prompt, attempt) ||
+    !isDeliveryAttempt(prompt, attempt, candidate.accountAttributed) ||
     attempt.leaseEpoch !== owner.leaseEpoch ||
     attempt.vmInstanceId !== owner.vmInstanceId
   )
     throw new DataAccessError('not_found');
 
   signal.throwIfAborted();
-  const principal = await readContentPrincipal(
-    {
-      actor: { type: 'user', id: ownerId },
-      organizationId,
-      workspaceId,
-      sessionId: prompt.loginSessionId,
-    },
-    tx,
-    true,
-  );
+  const system =
+    prompt.source === 'dsh-native-schedule' ||
+    attempt.recoveredAccount ||
+    attempt.accountDelegated;
+  const authorized = system
+    ? candidate.accountAttributed &&
+      !!(
+        await tx`select 1 from allrice_d_entry_business_run_origins b
+      where b.run_id=${runId}
+        and (${!attempt.accountDelegated} or b.origin#>>'{source,kind}'='child')
+        and (${prompt.source !== 'dsh-native-schedule'} or (
+          b.origin#>>'{source,kind}'='schedule'
+          and b.origin#>>'{source,messageId}'=${prompt.nativeRequestId}
+        ))
+      for share`
+      )[0]
+    : !!(
+        await readContentPrincipal(
+          {
+            actor: { type: 'user', id: ownerId },
+            organizationId,
+            workspaceId,
+            sessionId: prompt.loginSessionId,
+          },
+          tx,
+          true,
+        )
+      )?.writable;
   if (
-    !principal?.writable ||
+    !authorized ||
     !hasDEntryPersonRelease(await readDEntryReleasePolicy(tx, true), {
       organizationId,
       personId: ownerId,
@@ -698,7 +866,11 @@ export async function publishDEntryNativeRunTerminal(
     candidate;
   if (
     candidate.prompt.personId !== ownerId ||
-    !matchesRunScope(candidate.prompt, candidate.attempt) ||
+    !matchesRunScope(
+      candidate.prompt,
+      candidate.attempt,
+      candidate.accountAttributed,
+    ) ||
     candidate.attempt.sessionId !== end.sessionId ||
     (candidate.attempt.turn !== null && candidate.attempt.turn !== end.turn) ||
     (candidate.attempt.kind !== 'session-title' &&
@@ -728,6 +900,9 @@ export async function publishDEntryNativeRunTerminal(
         and r.workspace_id=${workspaceId} and r.owner_id=${ownerId}
         and r.visibility='private' and r.state='running'
         and r.execution_spec=${tx.json(candidate.prompt)}
+        and (not exists (
+          select 1 from allrice_d_entry_business_run_origins b where b.run_id=r.id
+        ) or not ${unsettledDEntryModelAttempts(tx, { organizationId, personId: ownerId, runId })})
         and exists (
           select 1 from allrice_run_events e
           where e.id=${executionId} and e.run_id=r.id and e.event_type='step.started'

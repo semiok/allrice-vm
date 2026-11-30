@@ -1,5 +1,12 @@
+import type {
+  BusinessTransaction,
+  NativeModelBusinessAdmission,
+} from './production-dentry-business.js';
+import { createProductionAccountModel } from './production-account-model.js';
+import type { NativeWebModelAdapter } from '../native-web/launch.js';
 import { createProductionFileMentionContext } from './production-file-mentions.js';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import type { IncomingMessage } from 'node:http';
 import { setTimeout as wait } from 'node:timers/promises';
@@ -14,6 +21,7 @@ import {
 import {
   DataAccessError,
   IdentityError,
+  type DEntryTaskScheduleTurn,
   getDEntryNativeRootPin,
   getDEntryScheduledRootPin,
   withDEntryScheduledRootAuthority,
@@ -50,6 +58,7 @@ import {
 import type {
   NativeModelAttemptKind,
   NativeScheduledMessage,
+  openNativeWebOwner,
 } from '../native-web/owner.js';
 import type { AssignedNativeWebCatalog } from '../native-web/composition.js';
 import {
@@ -89,6 +98,10 @@ import {
   type NativeExecutionBuild,
 } from './production-native-execution-evidence.js';
 
+type AccountAdmission = Awaited<
+  ReturnType<ReturnType<typeof createProductionAccountModel>>
+>;
+
 type NativeModelSelection = Readonly<{
   context: RequestContext;
   identity: DEntryIdentity;
@@ -102,7 +115,7 @@ type NativeModelSelection = Readonly<{
   }>;
 }>;
 
-type PromptOwner = NativeModelSelection &
+export type PromptOwner = NativeModelSelection &
   Readonly<{
     runId: string;
     requestId: string;
@@ -180,27 +193,42 @@ async function persistExecution(
     prompts: readonly NativePromptOccurrence[];
     moduleConfigRevisionRef?: string;
     recoveredOriginalRequestId?: string;
+    accountDelegated?: true;
+    accountSchedule?: DEntryTaskScheduleTurn;
   },
   signal: AbortSignal,
+  business?: NativeModelBusinessAdmission,
 ) {
   const { context, vm, native, execution } = call;
   const identity = prompt.identity;
-  const pin = prompt.scheduled
-    ? await prompt.scheduled.readPin(signal)
-    : await getDEntryNativeRootPin(context, {
-        workspaceId: identity.workspaceId,
-        employeeInstanceId: identity.employeeInstanceId,
-        threadId: call.allriceThreadRef,
-      });
+  const pin =
+    business?.root ??
+    (prompt.scheduled
+      ? await prompt.scheduled.readPin(signal)
+      : await getDEntryNativeRootPin(context, {
+          workspaceId: identity.workspaceId,
+          employeeInstanceId: identity.employeeInstanceId,
+          threadId: call.allriceThreadRef,
+        }));
   if (
     pin.vmId !== vm.vmId ||
     pin.rootNativeSessionId !== native.rootSessionId ||
     pin.forkedFromNativeSessionId !== prompt.forkedFromNativeSessionId
   )
     return reject();
+  const scheduled = prompt.scheduled || native.scheduledOnly;
+  const accountSchedule = provenance.accountSchedule;
+  if (
+    accountSchedule &&
+    !isDeepStrictEqual(
+      native.scheduledMessageIds,
+      accountSchedule.messages.map(({ messageId }) => messageId),
+    )
+  )
+    return reject();
   const runSource = {
     generation: '4.0',
-    source: prompt.scheduled
+    source: scheduled
       ? 'dsh-native-schedule'
       : delegated
         ? 'dsh-native-delegation'
@@ -212,8 +240,14 @@ async function persistExecution(
     vmId: vm.vmId,
     rootSessionId: native.rootSessionId,
     adapterId: prompt.adapterId,
-    ...(prompt.scheduled
-      ? { scheduledMessageIds: call.native.scheduledMessageIds }
+    ...(scheduled
+      ? {
+          // Later steps may adopt more native messages in the same turn.
+          // The Run's original scheduling anchor remains stable.
+          scheduledMessageIds: accountSchedule
+            ? [accountSchedule.messages[0]!.messageId]
+            : native.scheduledMessageIds,
+        }
       : { loginSessionId: context.sessionId }),
     nativeRequestId: provenance.recoveredOriginalRequestId ?? prompt.requestId,
     ...(pin.forkedFromNativeSessionId && {
@@ -233,24 +267,38 @@ async function persistExecution(
     cursor: native.attemptCursor!,
     turn: native.attemptTurn ?? null,
     contributingRequestIds,
+    ...(business?.recovering && { recoveredAccount: true }),
+    ...(provenance.accountDelegated && { accountDelegated: true }),
     ...(native.scheduledMessageIds && {
       scheduledMessageIds: native.scheduledMessageIds,
+    }),
+    ...(accountSchedule && {
+      accountScheduleTurn: accountSchedule.turn,
+      accountScheduleContributors: accountSchedule.messages,
     }),
     ...(delegated && directRequestIds.length ? { directRequestIds } : {}),
   };
   signal.throwIfAborted();
-  const receipt = await getDatabase().begin(async (tx) => {
-    signal.throwIfAborted();
-    if (!provenance.recoveredOriginalRequestId)
+  const write = async (tx: BusinessTransaction, active: AbortSignal) => {
+    active.throwIfAborted();
+    if (!provenance.recoveredOriginalRequestId && !business?.recovering)
       await tx`insert into allrice_runs(id,organization_id,workspace_id,owner_id,state,execution_spec,started_at)
       values (${execution.runId},${vm.organizationId},${identity.workspaceId},${vm.personId},'running',${tx.json(runSource)},clock_timestamp())
       on conflict (id) do nothing`;
     const [run] =
       await tx`select id from allrice_runs where id=${execution.runId}
       and organization_id=${vm.organizationId} and workspace_id=${identity.workspaceId} and owner_id=${vm.personId}
-      and execution_spec=${tx.json(runSource)}
-      and (${!provenance.recoveredOriginalRequestId} or state='running') for update`;
+      and (${business?.recovering === true} or execution_spec=${tx.json(runSource)})
+      and (${!business?.recovering && !provenance.recoveredOriginalRequestId} or state='running') for update`;
     if (!run) return reject();
+    if (business?.recovering) {
+      const [seen] = await tx`select id from allrice_run_events
+        where run_id=${execution.runId} and event_type='step.started' and id<>${execution.executionId}
+          and payload->>'sessionId'=${native.sessionId}
+          and payload->>'attemptId'=${native.attemptId ?? ''}
+          and payload->>'kind'=${native.attemptKind ?? ''} limit 1`;
+      if (seen) return reject();
+    }
     const [event] =
       await tx`select id from allrice_run_events where id=${execution.executionId}
       and run_id=${execution.runId} and event_type='step.started' and payload=${tx.json(invocation)}`;
@@ -290,7 +338,7 @@ async function persistExecution(
         ? config
         : null;
     const evidence =
-      !prompt.scheduled &&
+      !scheduled &&
       !delegated &&
       native.attemptKind === 'assistant' &&
       native.sessionId === native.rootSessionId &&
@@ -330,9 +378,12 @@ async function persistExecution(
             observed?.originalHuman,
           )
         : null;
-    signal.throwIfAborted();
+    active.throwIfAborted();
     return evidence;
-  });
+  };
+  const receipt = business
+    ? await business.persist(signal, write)
+    : await getDatabase().begin((tx) => write(tx, signal));
   signal.throwIfAborted();
   return receipt;
 }
@@ -341,20 +392,35 @@ async function assertPersistedExecution(
   call: ModelCallBinding,
   signal: AbortSignal,
   scheduled?: NativeModelSelection['scheduled'],
+  business?: NativeModelBusinessAdmission,
+  accountSchedule?: DEntryTaskScheduleTurn,
 ) {
   const { state, prompt, attempt } = await readDEntryNativeExecution(
     call.context,
     call.execution,
     signal,
-    scheduled?.readPin,
+    business ? undefined : scheduled?.readPin,
+    business?.assertCurrent,
   );
   if (
-    (scheduled
-      ? JSON.stringify(prompt.scheduledMessageIds) !==
-        JSON.stringify(call.native.scheduledMessageIds)
-      : prompt.loginSessionId !== call.context.sessionId) ||
+    (scheduled || call.native.scheduledOnly
+      ? !isDeepStrictEqual(
+          prompt.scheduledMessageIds,
+          accountSchedule
+            ? [accountSchedule.messages[0]!.messageId]
+            : call.native.scheduledMessageIds,
+        )
+      : !business?.recovering &&
+        prompt.loginSessionId !== call.context.sessionId) ||
+    (accountSchedule &&
+      (attempt.accountScheduleTurn !== accountSchedule.turn ||
+        !isDeepStrictEqual(
+          attempt.accountScheduleContributors,
+          accountSchedule.messages,
+        ))) ||
     prompt.threadId !== call.allriceThreadRef ||
-    prompt.employeeRelease !== call.employeeRelease ||
+    (!business?.recovering &&
+      prompt.employeeRelease !== call.employeeRelease) ||
     prompt.vmId !== call.vm.vmId ||
     attempt.vmInstanceId !== call.vm.instanceId ||
     attempt.leaseEpoch !== call.vm.leaseEpoch ||
@@ -421,6 +487,7 @@ type Installed = Awaited<
   ReturnType<ProductionNativeModelExecution['attach']>
 > & {
   assertCall: ModelGatewayAuthority['assertCall'];
+  hasAccountAttribution(call: ModelCallBinding): boolean;
   withScheduledDispatch: NonNullable<
     ModelGatewayAuthority['withScheduledDispatch']
   >;
@@ -445,13 +512,80 @@ const rejectScheduleEgress = (error: unknown): never => {
   throw error;
 };
 
+export type AccountChildWitness = Readonly<{
+  scope: PromptOwner;
+  execution: ModelCallBinding['execution'];
+  parentRunId: string;
+  inheritedRequestIds: readonly string[];
+  /** Read the exact attempt using the authenticated native child and parent
+   * evidence. This port is owned by the account Host, not the request body. */
+  readAttempt(
+    owner: Awaited<ReturnType<typeof openNativeWebOwner>>,
+    kind: NativeModelAttemptKind,
+    signal: AbortSignal,
+  ): ReturnType<
+    Awaited<ReturnType<typeof openNativeWebOwner>>['readNativeAttemptFor']
+  >;
+}>;
+
+export type NativeModelAccountAttribution = Readonly<{
+  interactiveRoot: typeof getDEntryNativeRootPin;
+  scheduledRoot: typeof getDEntryScheduledRootPin;
+  scheduledEmployee(
+    host: PersonVmBinding,
+    nativeSessionId: string,
+    signal: AbortSignal,
+  ): Promise<string | null>;
+  /** A3's accepted checkpoint and A4's durable occurrence. Missing or
+   * uncertain effects produce no claim and are never replayed here. */
+  recover(input: {
+    host: PersonVmBinding;
+    nativeSessionId: string;
+    signal: AbortSignal;
+  }): Promise<{
+    scope: PromptOwner;
+    execution: ModelCallBinding['execution'];
+  } | null>;
+  child(input: {
+    host: PersonVmBinding;
+    nativeSessionId: string;
+    signal: AbortSignal;
+  }): Promise<AccountChildWitness | null>;
+  bind(
+    proposed: ModelCallBinding,
+    signal: AbortSignal,
+    child?: Pick<AccountChildWitness, 'parentRunId' | 'inheritedRequestIds'>,
+  ): Promise<NativeModelBusinessAdmission>;
+}>;
+
 export function createProductionNativeModelExecution(
   deliveryStorage?: StoragePort,
-): ProductionNativeModelExecution {
+  account?: NativeModelAccountAttribution,
+): ProductionNativeModelExecution & {
+  prepareGuestModelAdapter(
+    binding: PersonVmBinding,
+    signal: AbortSignal,
+  ): Promise<NativeWebModelAdapter>;
+} {
+  let guestModelAdapter:
+    | ((
+        binding: PersonVmBinding,
+        signal: AbortSignal,
+      ) => Promise<NativeWebModelAdapter>)
+    | undefined;
   let installed: Installed | undefined;
+  const interactiveRoot = account?.interactiveRoot ?? getDEntryNativeRootPin;
+  const scheduledRoot = account?.scheduledRoot ?? getDEntryScheduledRootPin;
 
   return {
+    prepareGuestModelAdapter(binding, signal) {
+      if (!installed || !guestModelAdapter) return reject();
+      return guestModelAdapter(binding, signal);
+    },
     authority: {
+      hasAccountAttribution(call) {
+        return installed?.hasAccountAttribution(call) ?? false;
+      },
       async assertCall(call, signal) {
         if (!installed) return reject();
         await installed.assertCall(call, signal);
@@ -497,6 +631,8 @@ export function createProductionNativeModelExecution(
     },
     async attach(host, input) {
       if (installed) return reject();
+      const authorizeAccount =
+        host.account && createProductionAccountModel(host.account);
       const stopped = new AbortController();
       const live = AbortSignal.any([
         host.lifetime,
@@ -525,7 +661,11 @@ export function createProductionNativeModelExecution(
           route: AbortSignal;
           delivery?: AbortSignal;
           persisted?: boolean;
+          business?: NativeModelBusinessAdmission;
+          account?: AccountAdmission;
+          accountChild?: AccountChildWitness;
           memoryEvidence?: EvidenceReceipt;
+          confirmedMemoryDocument?: string;
           memoryAuthor?: PromptOwner;
           delegated: boolean;
           prompts: readonly NativePromptOccurrence[];
@@ -540,7 +680,13 @@ export function createProductionNativeModelExecution(
       >;
       const toolRequests = new WeakMap<
         PromptOwner,
-        Map<string, EvidenceReceipt & { memoryExecutionRef?: string }>
+        Map<
+          string,
+          EvidenceReceipt & {
+            memoryExecutionRef?: string;
+            business?: NativeModelBusinessAdmission;
+          }
+        >
       >();
       const memory = host.nativeMemory;
       function matchesMemoryTools(
@@ -686,6 +832,7 @@ export function createProductionNativeModelExecution(
               !matchNativeToolObservation(receipt.request, fact)
             )
               return null;
+            await receipt.business?.assertCurrent(active);
             const { occurrence, kind, digest } = fact.human;
             await prompt.assertObserved(active);
             active.throwIfAborted();
@@ -834,31 +981,33 @@ export function createProductionNativeModelExecution(
           trackedTurns.delete(prompt);
         });
       }
-      const uninstall = host.startup.installModelAdapter(
-        async (binding, signal) => {
-          const active = AbortSignal.any([live, signal]);
-          const scoped = await input.scoped?.guestCatalog(binding, active);
-          const modelMetadata = scoped
-            ? {
-                modelInfo: scoped.defaultModelInfo,
-                historicalModels: scoped.historicalModels,
-              }
-            : await input.readModelMetadata(active);
-          const access = await host.providers.egressInstallation.readAccess(
-            binding,
-            active,
-          );
-          active.throwIfAborted();
-          return {
-            ...access,
-            ...(scoped ? { scoped } : {}),
-            provider: input.route.provider,
-            model: input.route.model,
-            ...modelMetadata,
-            webSearchEnabled: !scoped && input.webSearch !== undefined,
-          };
-        },
-      );
+      guestModelAdapter = async (binding, signal) => {
+        const active = AbortSignal.any([live, signal]);
+        const scoped = await input.scoped?.guestCatalog(binding, active);
+        const modelMetadata = scoped
+          ? {
+              modelInfo: scoped.defaultModelInfo,
+              historicalModels: scoped.historicalModels,
+            }
+          : await input.readModelMetadata(active);
+        const access = await host.providers.egressInstallation.readAccess(
+          binding,
+          active,
+        );
+        active.throwIfAborted();
+        return {
+          ...access,
+          ...(scoped ? { scoped } : {}),
+          provider: input.route.provider,
+          model: input.route.model,
+          ...modelMetadata,
+          webSearchEnabled:
+            !authorizeAccount && !scoped && input.webSearch !== undefined,
+        };
+      };
+      const uninstall = authorizeAccount
+        ? () => {}
+        : host.startup.installModelAdapter(guestModelAdapter);
       async function forgetPrompt(key: string) {
         const prompt = selected.get(key);
         if (!prompt) return;
@@ -976,313 +1125,317 @@ export function createProductionNativeModelExecution(
           active.throwIfAborted();
         }
       }
-      const uninstallPrompt = host.startup.installModelPromptObserver(
-        (request, signal) =>
-          run(signal, async (active) => {
-            active.throwIfAborted();
-            const { binding, adapterId, context, issue } = request;
-            const { identity } = issue;
-            if (issue.access !== 'execute' || !identity.threadId)
-              return reject();
-            const profile = host.startup.catalog(
-              binding,
-              identity.employeeInstanceId,
-            );
-            if (profile.owner.modelAdapterId !== adapterId) return reject();
-            const root = await getDEntryNativeRootPin(context, {
-              workspaceId: identity.workspaceId,
-              employeeInstanceId: identity.employeeInstanceId,
-              threadId: identity.threadId,
-            });
-            if (
-              root.vmId !== binding.vmId ||
-              root.rootNativeSessionId !== issue.root.nativeSessionId ||
-              root.rootBindingRef !== issue.root.rootBindingRef ||
-              root.rootOriginDigest !== issue.root.rootOriginDigest ||
-              root.forkedFromNativeSessionId !==
-                issue.root.forkedFromNativeSessionId
-            )
-              return reject();
-            const authorityKey = JSON.stringify([
-              adapterId,
-              profile.owner.nativeInstanceId,
-              profile.bindingRef,
-              profile.receipt.rosterDigest,
-              binding.vmId,
-              binding.instanceId,
-              binding.leaseEpoch,
-              binding.organizationId,
-              binding.personId,
-              identity.organizationId,
-              identity.workspaceId,
-              identity.personId,
-              identity.employeeInstanceId,
-              identity.employeeRevision,
-              identity.employeeVersionId,
-              identity.threadId,
-              root.rootNativeSessionId,
-              root.rootBindingRef,
-              root.rootOriginDigest,
-              context.sessionId,
-            ]);
-            async function assertWakeOwner(current: AbortSignal) {
-              const wake = await profile.owner.readNativeRootWakeFor(
-                context,
-                root.rootNativeSessionId,
-                current,
-              );
-              if (wake.kind === 'clear') return;
-              if (wake.kind !== 'delegated')
-                throw new PersonVmError('VM_ACTIVE');
-              const claimed = await findPromptContributors(
-                adapterId,
-                root.rootNativeSessionId,
+      const uninstallPrompt = authorizeAccount
+        ? () => {}
+        : host.startup.installModelPromptObserver((request, signal) =>
+            run(signal, async (active) => {
+              active.throwIfAborted();
+              const { binding, adapterId, context, issue } = request;
+              const { identity } = issue;
+              if (issue.access !== 'execute' || !identity.threadId)
+                return reject();
+              const profile = host.startup.catalog(
                 binding,
-                wake.prompts,
-                current,
+                identity.employeeInstanceId,
               );
-              if (!claimed || claimed.first.authorityKey !== authorityKey)
-                throw new PersonVmError('VM_ACTIVE');
-              await Promise.all(
-                claimed.contributors.map((member, index) =>
-                  member.assertClaimed(current, wake.prompts[index]!),
-                ),
-              );
-            }
-            if (request.endpoint === 'session/updateQueue') {
-              const current = AbortSignal.any([active, profile.revoked]);
-              current.throwIfAborted();
+              if (profile.owner.modelAdapterId !== adapterId) return reject();
+              const root = await interactiveRoot(context, {
+                workspaceId: identity.workspaceId,
+                employeeInstanceId: identity.employeeInstanceId,
+                threadId: identity.threadId,
+              });
               if (
-                conflictingLogin(adapterId, root.rootNativeSessionId, context)
+                root.vmId !== binding.vmId ||
+                root.rootNativeSessionId !== issue.root.nativeSessionId ||
+                root.rootBindingRef !== issue.root.rootBindingRef ||
+                root.rootOriginDigest !== issue.root.rootOriginDigest ||
+                root.forkedFromNativeSessionId !==
+                  issue.root.forkedFromNativeSessionId
               )
-                throw new PersonVmError('VM_ACTIVE');
-              if (request.child && request.action === 'steer') {
-                const { sessionId, parentSessionId } = request.child;
-                const insertions = await readPromptInsertions(
+                return reject();
+              const authorityKey = JSON.stringify([
+                adapterId,
+                profile.owner.nativeInstanceId,
+                profile.bindingRef,
+                profile.receipt.rosterDigest,
+                binding.vmId,
+                binding.instanceId,
+                binding.leaseEpoch,
+                binding.organizationId,
+                binding.personId,
+                identity.organizationId,
+                identity.workspaceId,
+                identity.personId,
+                identity.employeeInstanceId,
+                identity.employeeRevision,
+                identity.employeeVersionId,
+                identity.threadId,
+                root.rootNativeSessionId,
+                root.rootBindingRef,
+                root.rootOriginDigest,
+                context.sessionId,
+              ]);
+              async function assertWakeOwner(current: AbortSignal) {
+                const wake = await profile.owner.readNativeRootWakeFor(
+                  context,
+                  root.rootNativeSessionId,
+                  current,
+                );
+                if (wake.kind === 'clear') return;
+                if (wake.kind !== 'delegated')
+                  throw new PersonVmError('VM_ACTIVE');
+                const claimed = await findPromptContributors(
                   adapterId,
                   root.rootNativeSessionId,
                   binding,
-                  (scope) =>
-                    scope.authorityKey === authorityKey &&
-                    scope.sessionId === sessionId &&
-                    scope.parentSessionId === parentSessionId,
+                  wake.prompts,
                   current,
                 );
+                if (!claimed || claimed.first.authorityKey !== authorityKey)
+                  throw new PersonVmError('VM_ACTIVE');
+                await Promise.all(
+                  claimed.contributors.map((member, index) =>
+                    member.assertClaimed(current, wake.prompts[index]!),
+                  ),
+                );
+              }
+              if (request.endpoint === 'session/updateQueue') {
+                const current = AbortSignal.any([active, profile.revoked]);
+                current.throwIfAborted();
                 if (
-                  insertions.filter(
-                    ({ messageId }) => messageId === request.itemId,
-                  ).length !== 1
+                  conflictingLogin(adapterId, root.rootNativeSessionId, context)
                 )
                   throw new PersonVmError('VM_ACTIVE');
-              }
-              await assertWakeOwner(current);
-              current.throwIfAborted();
-              if (
-                conflictingLogin(adapterId, root.rootNativeSessionId, context)
-              )
-                throw new PersonVmError('VM_ACTIVE');
-              return;
-            }
-            const { requestId, mode, observe, child } = request;
-            const sessionId = child?.sessionId ?? root.rootNativeSessionId;
-            const requestKey = promptKey(adapterId, sessionId, requestId);
-            for (
-              let previous = promptDispatches.get(requestKey);
-              previous;
-              previous = promptDispatches.get(requestKey)
-            ) {
-              await waitForPromptFact(previous, active);
-            }
-            const dispatch = deferredPromptFact<void>();
-            promptDispatches.set(requestKey, dispatch.promise);
-            const dispatched = () => {
-              if (promptDispatches.get(requestKey) === dispatch.promise) {
-                promptDispatches.delete(requestKey);
-                dispatch.resolve();
-              }
-            };
-            const close = new AbortController();
-            let retireUndispatched = async () => {
-              close.abort();
-            };
-            try {
-              if (
-                [...selected.values()].some(
-                  ({ scope, observation, unknown }) =>
-                    unknown &&
-                    !observation.inserted() &&
-                    !scope.revoked.aborted &&
-                    promptKey(
-                      scope.adapterId,
-                      scope.sessionId,
-                      scope.requestId,
-                    ) === requestKey,
+                if (request.child && request.action === 'steer') {
+                  const { sessionId, parentSessionId } = request.child;
+                  const insertions = await readPromptInsertions(
+                    adapterId,
+                    root.rootNativeSessionId,
+                    binding,
+                    (scope) =>
+                      scope.authorityKey === authorityKey &&
+                      scope.sessionId === sessionId &&
+                      scope.parentSessionId === parentSessionId,
+                    current,
+                  );
+                  if (
+                    insertions.filter(
+                      ({ messageId }) => messageId === request.itemId,
+                    ).length !== 1
+                  )
+                    throw new PersonVmError('VM_ACTIVE');
+                }
+                await assertWakeOwner(current);
+                current.throwIfAborted();
+                if (
+                  conflictingLogin(adapterId, root.rootNativeSessionId, context)
                 )
-              )
-                return reject();
-              await waitForLoginOwner(
-                adapterId,
-                root.rootNativeSessionId,
-                context,
-                mode,
-                active,
-              );
-              const route = input.scoped?.applies(binding)
-                ? live
-                : await input.assertRouteCurrent(active);
-              const authority = acquirePromptWatch(authorityKey, (watching) =>
-                watchDEntryNativeRosterAuthority(
-                  context,
-                  {
-                    workspaceId: identity.workspaceId,
-                    employeeInstanceId: identity.employeeInstanceId,
-                    threadId: identity.threadId,
-                  },
-                  identity,
-                  AbortSignal.any([live, route, profile.revoked, watching]),
-                  {
-                    verifyBinding: (current) =>
-                      host.vm.assertCurrentBinding(context, binding, current),
-                    async verifyRoster(current) {
-                      const observed = await currentDEntryNativeOwner(
-                        dEntryNativeOwnerPort,
-                        context,
-                        identity,
-                        current,
-                      );
-                      if (
-                        !sameVmBinding(
-                          observed.view.receipt.binding,
-                          binding,
-                        ) ||
-                        observed.view.bindingRef !== profile.bindingRef ||
-                        observed.view.receipt.rosterDigest !==
-                          profile.receipt.rosterDigest
-                      )
-                        return reject();
-                    },
-                  },
-                ),
-              );
-              retireUndispatched = async () => {
-                close.abort();
-                await authority.release();
+                  throw new PersonVmError('VM_ACTIVE');
+                return;
+              }
+              const { requestId, mode, observe, child } = request;
+              const sessionId = child?.sessionId ?? root.rootNativeSessionId;
+              const requestKey = promptKey(adapterId, sessionId, requestId);
+              for (
+                let previous = promptDispatches.get(requestKey);
+                previous;
+                previous = promptDispatches.get(requestKey)
+              ) {
+                await waitForPromptFact(previous, active);
+              }
+              const dispatch = deferredPromptFact<void>();
+              promptDispatches.set(requestKey, dispatch.promise);
+              const dispatched = () => {
+                if (promptDispatches.get(requestKey) === dispatch.promise) {
+                  promptDispatches.delete(requestKey);
+                  dispatch.resolve();
+                }
               };
-              const watch = await authority.ready;
-              const revoked = AbortSignal.any([
-                watch.revoked,
-                route,
-                profile.revoked,
-                close.signal,
-              ]);
-              const admission = AbortSignal.any([active, revoked]);
-              while (
-                conflictingLogin(adapterId, root.rootNativeSessionId, context)
-              )
+              const close = new AbortController();
+              let retireUndispatched = async () => {
+                close.abort();
+              };
+              try {
+                if (
+                  [...selected.values()].some(
+                    ({ scope, observation, unknown }) =>
+                      unknown &&
+                      !observation.inserted() &&
+                      !scope.revoked.aborted &&
+                      promptKey(
+                        scope.adapterId,
+                        scope.sessionId,
+                        scope.requestId,
+                      ) === requestKey,
+                  )
+                )
+                  return reject();
                 await waitForLoginOwner(
                   adapterId,
                   root.rootNativeSessionId,
                   context,
                   mode,
-                  admission,
+                  active,
                 );
-              admission.throwIfAborted();
-              const observation = observe(
-                revoked,
-                (fact) => collectNativeTool(scope, fact),
-                memory &&
-                  ((fact, active, args) =>
-                    publishMemoryCall(scope, fact, active, args)),
-              );
-              const scope: PromptOwner = Object.freeze({
-                context: structuredClone(context),
-                identity,
-                binding,
-                adapterId,
-                root: root.rootNativeSessionId,
-                sessionId,
-                ...(child && { parentSessionId: child.parentSessionId }),
-                ...(root.forkedFromNativeSessionId && {
-                  forkedFromNativeSessionId: root.forkedFromNativeSessionId,
-                }),
-                authorityKey,
-                revoked,
-                requestId,
-                scopeId: issue.scopeId,
-                assertObserved: watch.assertObserved,
-                assertObservedNow: watch.assertObservedNow,
-                assertCurrent: watch.assertCurrent,
-                assertClaimed: observation.assertClaimed,
-                runId: randomUUID(),
-              });
-              const key = scope.runId;
-              const retire = () => {
-                void forgetPrompt(key).catch(() => {});
-              };
-              const entry = {
-                scope,
-                stop: close,
-                observation,
-                unknown: false,
-                async join() {
-                  revoked.removeEventListener('abort', retire);
-                  await Promise.all([observation.close(), authority.release()]);
-                },
-              };
-              selected.set(key, entry);
-              toolRequests.set(scope, new Map());
-              retireUndispatched = () => forgetPrompt(key);
-              revoked.addEventListener('abort', retire, { once: true });
-              void observation.settled
-                .then(async (outcome) => {
-                  toolRequests.delete(scope);
-                  if (selected.get(key) !== entry) return;
-                  if (outcome === 'discarded') return forgetPrompt(key);
-                  // An ended prompt loses its queue occupancy. Keep its exact
-                  // claimed source under the shared authority for native descendants.
-                  endedPrompts.add(scope);
-                  notifyPromptChange();
-                })
-                .catch(() => {
-                  toolRequests.delete(scope);
-                  // Loss of the carrier proves neither discard nor turn end.
+                const route = input.scoped?.applies(binding)
+                  ? live
+                  : await input.assertRouteCurrent(active);
+                const authority = acquirePromptWatch(authorityKey, (watching) =>
+                  watchDEntryNativeRosterAuthority(
+                    context,
+                    {
+                      workspaceId: identity.workspaceId,
+                      employeeInstanceId: identity.employeeInstanceId,
+                      threadId: identity.threadId,
+                    },
+                    identity,
+                    AbortSignal.any([live, route, profile.revoked, watching]),
+                    {
+                      verifyBinding: (current) =>
+                        host.vm.assertCurrentBinding(context, binding, current),
+                      async verifyRoster(current) {
+                        const observed = await currentDEntryNativeOwner(
+                          dEntryNativeOwnerPort,
+                          context,
+                          identity,
+                          current,
+                        );
+                        if (
+                          !sameVmBinding(
+                            observed.view.receipt.binding,
+                            binding,
+                          ) ||
+                          observed.view.bindingRef !== profile.bindingRef ||
+                          observed.view.receipt.rosterDigest !==
+                            profile.receipt.rosterDigest
+                        )
+                          return reject();
+                      },
+                    },
+                  ),
+                );
+                retireUndispatched = async () => {
+                  close.abort();
+                  await authority.release();
+                };
+                const watch = await authority.ready;
+                const revoked = AbortSignal.any([
+                  watch.revoked,
+                  route,
+                  profile.revoked,
+                  close.signal,
+                ]);
+                const admission = AbortSignal.any([active, revoked]);
+                while (
+                  conflictingLogin(adapterId, root.rootNativeSessionId, context)
+                )
+                  await waitForLoginOwner(
+                    adapterId,
+                    root.rootNativeSessionId,
+                    context,
+                    mode,
+                    admission,
+                  );
+                admission.throwIfAborted();
+                const observation = observe(
+                  revoked,
+                  (fact) => collectNativeTool(scope, fact),
+                  memory &&
+                    ((fact, active, args) =>
+                      publishMemoryCall(scope, fact, active, args)),
+                );
+                const scope: PromptOwner = Object.freeze({
+                  context: structuredClone(context),
+                  identity,
+                  binding,
+                  adapterId,
+                  root: root.rootNativeSessionId,
+                  sessionId,
+                  ...(child && { parentSessionId: child.parentSessionId }),
+                  ...(root.forkedFromNativeSessionId && {
+                    forkedFromNativeSessionId: root.forkedFromNativeSessionId,
+                  }),
+                  authorityKey,
+                  revoked,
+                  requestId,
+                  scopeId: issue.scopeId,
+                  assertObserved: watch.assertObserved,
+                  assertObservedNow: watch.assertObservedNow,
+                  assertCurrent: watch.assertCurrent,
+                  assertClaimed: observation.assertClaimed,
+                  runId: randomUUID(),
                 });
-              await waitForPromptFact(observation.ready, admission);
-              if (mode === 'steer') await assertWakeOwner(admission);
-              admission.throwIfAborted();
-              return {
-                async undispatched() {
-                  try {
-                    await forgetPrompt(key);
-                  } finally {
-                    dispatched();
-                  }
-                },
-                accepted() {
-                  dispatched();
-                  if (revoked.aborted || observation.inserted()) return;
-                  void run(revoked, async () => {
-                    if (await observation.confirmedReplay())
-                      await forgetPrompt(key);
-                  }).catch(() => {
-                    // A missing exact replay proof cannot release this scope.
+                const key = scope.runId;
+                const retire = () => {
+                  void forgetPrompt(key).catch(() => {});
+                };
+                const entry = {
+                  scope,
+                  stop: close,
+                  observation,
+                  unknown: false,
+                  async join() {
+                    revoked.removeEventListener('abort', retire);
+                    await Promise.all([
+                      observation.close(),
+                      authority.release(),
+                    ]);
+                  },
+                };
+                selected.set(key, entry);
+                toolRequests.set(scope, new Map());
+                retireUndispatched = () => forgetPrompt(key);
+                revoked.addEventListener('abort', retire, { once: true });
+                void observation.settled
+                  .then(async (outcome) => {
+                    toolRequests.delete(scope);
+                    if (selected.get(key) !== entry) return;
+                    if (outcome === 'discarded') return forgetPrompt(key);
+                    // An ended prompt loses its queue occupancy. Keep its exact
+                    // claimed source under the shared authority for native descendants.
+                    endedPrompts.add(scope);
+                    notifyPromptChange();
+                  })
+                  .catch(() => {
+                    toolRequests.delete(scope);
+                    // Loss of the carrier proves neither discard nor turn end.
                   });
-                },
-                unknown() {
-                  entry.unknown = true;
+                await waitForPromptFact(observation.ready, admission);
+                if (mode === 'steer') await assertWakeOwner(admission);
+                admission.throwIfAborted();
+                return {
+                  async undispatched() {
+                    try {
+                      await forgetPrompt(key);
+                    } finally {
+                      dispatched();
+                    }
+                  },
+                  accepted() {
+                    dispatched();
+                    if (revoked.aborted || observation.inserted()) return;
+                    void run(revoked, async () => {
+                      if (await observation.confirmedReplay())
+                        await forgetPrompt(key);
+                    }).catch(() => {
+                      // A missing exact replay proof cannot release this scope.
+                    });
+                  },
+                  unknown() {
+                    entry.unknown = true;
+                    dispatched();
+                  },
+                };
+              } catch (error) {
+                try {
+                  await retireUndispatched();
+                } finally {
                   dispatched();
-                },
-              };
-            } catch (error) {
-              try {
-                await retireUndispatched();
-              } finally {
-                dispatched();
+                }
+                throw error;
               }
-              throw error;
-            }
-          }),
-      );
+            }),
+          );
       function run<T>(
         signal: AbortSignal,
         work: (active: AbortSignal) => Promise<T>,
@@ -1327,6 +1480,7 @@ export function createProductionNativeModelExecution(
           context,
           identity,
           owner: current.owner,
+          root: interactiveRoot,
           nativeSessionId: sessionId,
           requireLiveAgent: true,
           requireRunning,
@@ -1410,13 +1564,20 @@ export function createProductionNativeModelExecution(
           active,
           AbortSignal.timeout(20_000),
         ]);
+        const employee = await account?.scheduledEmployee(
+          binding,
+          wanted.sessionId,
+          publication,
+        );
+        if (account && !employee) return reject();
         const findProfile = () =>
           host.startup
             .runJournalOwners()
             .filter(
               (profile) =>
                 sameVmBinding(profile.receipt.binding, binding) &&
-                profile.owner.modelAdapterId === wanted.adapterId,
+                profile.owner.modelAdapterId === wanted.adapterId &&
+                (!employee || profile.endpoint.employeeInstanceId === employee),
             );
         let profiles = findProfile();
         while (!profiles.length && host.startup.hasLocalOwner(binding)) {
@@ -1438,7 +1599,7 @@ export function createProductionNativeModelExecution(
             !sameVmBinding(catalog.receipt.binding, binding)
           )
             return reject();
-          const pin = await getDEntryScheduledRootPin(
+          const pin = await scheduledRoot(
             binding,
             profile.endpoint,
             wanted.sessionId,
@@ -1610,6 +1771,205 @@ export function createProductionNativeModelExecution(
         };
       }
 
+      async function readAccountRecoveryAttempt(
+        scope: PromptOwner,
+        sessionId: string,
+        kind: NativeModelAttemptKind,
+        signal: AbortSignal,
+        child?: AccountChildWitness,
+      ) {
+        if (sessionId !== scope.sessionId) return reject();
+        const { binding, identity } = scope;
+        const profile = host.startup.catalog(
+          binding,
+          identity.employeeInstanceId,
+        );
+        const active = AbortSignal.any([
+          signal,
+          scope.revoked,
+          profile.revoked,
+        ]);
+        const verify = async (current: AbortSignal) => {
+          await scope.assertCurrent(current);
+          const selected = host.startup.catalog(
+            binding,
+            identity.employeeInstanceId,
+          );
+          if (
+            selected.owner !== profile.owner ||
+            selected.owner.modelAdapterId !== scope.adapterId ||
+            selected.bindingRef !== profile.bindingRef ||
+            !sameVmBinding(selected.receipt.binding, binding) ||
+            selected.endpoint.workspaceId !== identity.workspaceId ||
+            selected.endpoint.employeeVersionId !==
+              identity.employeeVersionId ||
+            selected.endpoint.employeeRevision !== identity.employeeRevision
+          )
+            return reject();
+          current.throwIfAborted();
+        };
+        const nativeAddress: SessionAddress = scope.parentSessionId
+          ? {
+              kind: 'subagent',
+              parentSessionId: SessionId(scope.parentSessionId),
+              childSessionId: SessionId(sessionId),
+              mode: 'unknown',
+            }
+          : { kind: 'session', sessionId: SessionId(sessionId) };
+        await verify(active);
+        const attempt = child
+          ? await child.readAttempt(profile.owner, kind, active)
+          : await profile.owner.readNativeAttemptFor(
+              scope.context,
+              nativeAddress,
+              active,
+              kind,
+              verify,
+            );
+        if (
+          !attempt ||
+          attempt.kind !== kind ||
+          attempt.rootSessionId !== scope.root ||
+          (child && (!attempt.delegated || attempt.scheduled))
+        )
+          return reject();
+        await verify(active);
+        return {
+          resource: {
+            rootNativeSessionId: scope.root,
+            parentNativeSessionId: scope.parentSessionId ?? null,
+            threadId: identity.threadId,
+            bindingRef: profile.bindingRef,
+            nativeAddress,
+          },
+          profile,
+          attempt,
+        };
+      }
+
+      async function resolveAccountContinuation(
+        wanted: Awaited<ReturnType<typeof readSelection>>,
+        binding: PersonVmBinding,
+        kind: NativeModelAttemptKind,
+        active: AbortSignal,
+        continuation: Pick<AccountChildWitness, 'scope' | 'execution'>,
+        accountChild?: AccountChildWitness,
+      ) {
+        const { scope, execution } = continuation;
+        if (
+          accountChild &&
+          (!scope.parentSessionId ||
+            scope.parentSessionId === scope.sessionId ||
+            scope.scheduled ||
+            accountChild.parentRunId === execution.runId ||
+            accountChild.inheritedRequestIds.length > 64 ||
+            new Set(accountChild.inheritedRequestIds).size !==
+              accountChild.inheritedRequestIds.length ||
+            !accountChild.inheritedRequestIds.includes(scope.requestId))
+        )
+          return reject();
+        if (
+          !sameVmBinding(scope.binding, binding) ||
+          scope.sessionId !== wanted.sessionId ||
+          scope.adapterId !== wanted.adapterId ||
+          execution.runId !== scope.runId
+        )
+          return reject();
+        const { resource, profile, attempt } = scope.scheduled
+          ? await readScheduledAttempt(
+              scope.context,
+              scope.scheduled,
+              wanted.sessionId,
+              kind,
+              active,
+            )
+          : await readAccountRecoveryAttempt(
+              scope,
+              wanted.sessionId,
+              kind,
+              active,
+              accountChild ?? undefined,
+            );
+        if (
+          resource.rootNativeSessionId !== scope.root ||
+          attempt.rootSessionId !== scope.root ||
+          attempt.sourceTurn === null ||
+          !attempt.recipient ||
+          !timingSafeEqual(
+            Buffer.from(attempt.recipient),
+            Buffer.from(wanted.recipient),
+          )
+        )
+          return reject();
+        if (!resource.threadId) return reject();
+        await scope.assertCurrent(active);
+        for (const prompt of attempt.prompts)
+          await scope.assertClaimed(active, prompt);
+        if (attempt.scheduled)
+          await assertOwnerSchedule(
+            profile.owner,
+            scope.assertCurrent,
+            wanted.sessionId,
+            attempt.scheduled,
+            active,
+          );
+        const native = {
+          instanceId: profile.owner.nativeInstanceId,
+          profile: wanted.adapterId,
+          sessionId: wanted.sessionId,
+          rootSessionId: resource.rootNativeSessionId,
+          parentSessionId: resource.parentNativeSessionId,
+          callId: randomUUID(),
+          attemptKind: attempt.kind,
+          attemptId: attempt.id,
+          attemptTurn: attempt.turn,
+          attemptCursor: attempt.cursor,
+          ...(attempt.scheduled && {
+            scheduledMessageIds: attempt.scheduled.map(
+              ({ messageId }) => messageId,
+            ),
+            ...(scope.scheduled && { scheduledOnly: true as const }),
+          }),
+        };
+        const route = input.scoped?.select(binding, native) ?? input.route;
+        if (!sameModelRoute(wanted, route)) return reject();
+        return {
+          scope,
+          fromCheckpoint: accountChild ? undefined : (true as const),
+          accountChild: accountChild ?? undefined,
+          call: {
+            ...route,
+            context: {
+              ...structuredClone(scope.context),
+              requestId: randomUUID(),
+            },
+            vm: binding,
+            execution,
+            employeeInstanceId: scope.identity.employeeInstanceId,
+            employeeRelease: scope.identity.employeeVersionId,
+            allriceThreadRef: resource.threadId,
+            native,
+            executionGeneration: '4.0',
+            gatewayRelease: host.providers.applicationBuild.manifestDigest,
+          } satisfies ModelCallBinding,
+          owner: profile.owner,
+          address:
+            'nativeAddress' in resource
+              ? resource.nativeAddress
+              : {
+                  kind: 'session' as const,
+                  sessionId: SessionId(wanted.sessionId),
+                },
+          sourceTurn: attempt.sourceTurn,
+          observation: attempt.observation ?? null,
+          coalesced: [],
+          delegated: attempt.delegated,
+          prompts: attempt.prompts,
+          scheduled: attempt.scheduled,
+          inheritedPromptIndexes: attempt.inheritedPromptIndexes,
+        };
+      }
+
       async function assertDelegatedOrigins(
         scope: PromptOwner,
         contributing: readonly PromptOwner[],
@@ -1677,24 +2037,55 @@ export function createProductionNativeModelExecution(
             return reject();
           await assertCallRoute(call, active);
           if (owned.persisted)
-            await assertPersistedExecution(call, active, owned.scope.scheduled);
-          const { resource, profile, attempt } = owned.scope.scheduled
-            ? await readScheduledAttempt(
-                owned.scope.context,
-                owned.scope.scheduled,
-                call.native.sessionId,
-                call.native.attemptKind ?? 'assistant',
-                active,
-              )
-            : await resolveSession(
-                owned.scope,
-                call.native.sessionId,
-                call.native.attemptKind ?? 'assistant',
-                active,
-              );
+            await assertPersistedExecution(
+              call,
+              active,
+              owned.scope.scheduled,
+              owned.business,
+              owned.account?.scheduleTurn,
+            );
+          const { resource, profile, attempt } = owned.account
+            ? {
+                resource: {
+                  rootNativeSessionId: owned.account.rootNativeSessionId,
+                  parentNativeSessionId:
+                    owned.account.session.parentNativeSessionId,
+                  threadId: owned.account.session.threadId,
+                  bindingRef: owned.account.guest.nativeInstanceId,
+                },
+                profile: {
+                  owner: owned.account.guest,
+                  bindingRef: owned.account.guest.nativeInstanceId,
+                  revoked: owned.account.guest.revoked,
+                  endpoint: undefined,
+                },
+                attempt: await owned.account.readAttempt(call.context, active),
+              }
+            : owned.scope.scheduled
+              ? await readScheduledAttempt(
+                  owned.scope.context,
+                  owned.scope.scheduled,
+                  call.native.sessionId,
+                  call.native.attemptKind ?? 'assistant',
+                  active,
+                )
+              : await (
+                  owned.business?.recovering || owned.accountChild
+                    ? readAccountRecoveryAttempt
+                    : resolveSession
+                )(
+                  owned.scope,
+                  call.native.sessionId,
+                  call.native.attemptKind ?? 'assistant',
+                  active,
+                  owned.accountChild,
+                );
           if (
+            !attempt ||
             attempt.kind !== call.native.attemptKind ||
             attempt.id !== call.native.attemptId ||
+            (owned.account &&
+              attempt.recipient !== owned.account.attempt.recipient) ||
             attempt.turn !== call.native.attemptTurn ||
             attempt.cursor !== call.native.attemptCursor ||
             attempt.rootSessionId !== call.native.rootSessionId ||
@@ -1754,6 +2145,10 @@ export function createProductionNativeModelExecution(
           const verify = async (current: AbortSignal) => {
             current.throwIfAborted();
             owned.scope.assertObservedNow();
+            if (owned.account) {
+              if (calls.get(call.native.callId) !== owned) return reject();
+              return owned.account.assertHostCurrent(current);
+            }
             const now = host.startup.catalog(call.vm, call.employeeInstanceId);
             now.revoked.throwIfAborted();
             if (
@@ -1763,6 +2158,27 @@ export function createProductionNativeModelExecution(
             )
               return reject();
           };
+          const verifyAndDispatch = async (current: AbortSignal) => {
+            await assertOwnerSchedule(
+              profile.owner,
+              verify,
+              call.native.sessionId,
+              owned.scheduled!,
+              current,
+            );
+            await verify(current);
+            await dispatch(current);
+          };
+          if (owned.business) {
+            if (transaction && !('savepoint' in transaction)) return reject();
+            await owned.business.withDispatch(
+              locked,
+              (_tx, current) => verifyAndDispatch(current),
+              transaction as BusinessTransaction | undefined,
+            );
+            return;
+          }
+          if (!profile.endpoint) return reject();
           await withDEntryScheduledRootAuthority(
             call.vm,
             profile.endpoint,
@@ -1776,15 +2192,7 @@ export function createProductionNativeModelExecution(
                     owned.scope.scheduled.rootOriginDigest)
               )
                 return reject();
-              await assertOwnerSchedule(
-                profile.owner,
-                verify,
-                call.native.sessionId,
-                owned.scheduled!,
-                current,
-              );
-              await verify(current);
-              await dispatch(current);
+              await verifyAndDispatch(current);
             },
             {
               transaction,
@@ -1797,7 +2205,7 @@ export function createProductionNativeModelExecution(
 
       const webSearch = input.webSearch;
       function searchService(): ManagedHostService[] {
-        if (!webSearch) return [];
+        if (!webSearch || authorizeAccount) return [];
         const { provider, bind } = webSearch;
         const dispatchSearch = createHostSearch({
           provider,
@@ -1947,11 +2355,28 @@ export function createProductionNativeModelExecution(
               !sameModelRoute(wanted, input.route)
             )
               return reject();
+            const selector = {
+              host: binding,
+              nativeSessionId: wanted.sessionId,
+              signal: active,
+            };
+            // An authenticated new child has its own first execution. An
+            // unrelated retained human observer cannot decide its authority.
+            const accountAdmission = await authorizeAccount?.(
+              binding,
+              wanted,
+              kind,
+              active,
+            );
+            const childWitness =
+              authorizeAccount || kind === 'session-title'
+                ? null
+                : await account?.child(selector);
             let matched:
               | {
                   scope: PromptOwner;
                   call: ModelCallBinding;
-                  owner: ReturnType<typeof host.startup.catalog>['owner'];
+                  owner?: ReturnType<typeof host.startup.catalog>['owner'];
                   address: SessionAddress;
                   sourceTurn: number;
                   observation: NativeRequestObservation | null;
@@ -1961,10 +2386,103 @@ export function createProductionNativeModelExecution(
                   scheduled?: readonly NativeScheduledMessage[];
                   inheritedPromptIndexes: readonly number[];
                   recoveredOriginalRequestId?: string;
+                  fromCheckpoint?: true;
+                  accountChild?: AccountChildWitness;
                 }
-              | undefined;
+              | undefined = childWitness
+              ? await resolveAccountContinuation(
+                  wanted,
+                  binding,
+                  kind,
+                  active,
+                  childWitness,
+                  childWitness,
+                )
+              : undefined;
+            if (accountAdmission) {
+              const {
+                context,
+                session,
+                rootNativeSessionId,
+                requestId,
+                guest,
+                attempt,
+                messages,
+                scheduledOnly,
+                identity,
+                execution,
+                address,
+                assertAdmission,
+              } = accountAdmission;
+              const native = {
+                instanceId: guest.nativeInstanceId,
+                profile: wanted.adapterId,
+                sessionId: session.nativeSessionId,
+                rootSessionId: rootNativeSessionId,
+                parentSessionId: session.parentNativeSessionId,
+                callId: randomUUID(),
+                attemptKind: attempt.kind,
+                attemptId: attempt.id,
+                attemptTurn: attempt.turn,
+                attemptCursor: attempt.cursor,
+                ...(messages && {
+                  scheduledMessageIds: messages.map(
+                    ({ messageId }) => messageId,
+                  ),
+                  ...(scheduledOnly && { scheduledOnly: true as const }),
+                }),
+              };
+              const route =
+                input.scoped?.select(binding, native) ?? input.route;
+              if (!sameModelRoute(wanted, route)) return reject();
+              matched = {
+                scope: {
+                  context,
+                  identity,
+                  binding,
+                  revoked: guest.revoked,
+                  runId: execution.runId,
+                  requestId,
+                  scopeId: context.requestId,
+                  adapterId: wanted.adapterId,
+                  root: rootNativeSessionId,
+                  sessionId: session.nativeSessionId,
+                  parentSessionId: session.parentNativeSessionId ?? undefined,
+                  authorityKey: context.requestId,
+                  assertObserved: assertAdmission,
+                  assertObservedNow: () => guest.revoked.throwIfAborted(),
+                  assertCurrent: assertAdmission,
+                  async assertClaimed() {
+                    return reject();
+                  },
+                },
+                call: {
+                  context: structuredClone(context),
+                  vm: binding,
+                  execution,
+                  native,
+                  employeeInstanceId: identity.employeeInstanceId,
+                  employeeRelease: identity.employeeVersionId,
+                  allriceThreadRef: session.threadId,
+                  executionGeneration: '4.0',
+                  gatewayRelease:
+                    host.providers.applicationBuild.manifestDigest,
+                  provider: route.provider,
+                  model: route.model,
+                },
+                address,
+                sourceTurn: attempt.sourceTurn!,
+                observation: attempt.observation,
+                coalesced: [],
+                delegated: attempt.delegated,
+                prompts: attempt.prompts,
+                scheduled: messages,
+                inheritedPromptIndexes: attempt.inheritedPromptIndexes,
+              };
+            }
             const checked = new Set<string>();
             for (const [key, { scope: probe }] of selected) {
+              if (matched) break;
               if (
                 probe.adapterId !== wanted.adapterId ||
                 !sameVmBinding(probe.binding, binding)
@@ -2049,6 +2567,7 @@ export function createProductionNativeModelExecution(
               const adopted = attempt.observation?.human;
               const first = attempt.prompts[0];
               if (
+                !account &&
                 !proven &&
                 memory &&
                 matchesMemoryTools(attempt.observation) &&
@@ -2201,7 +2720,18 @@ export function createProductionNativeModelExecution(
               };
               break;
             }
-            if (!matched && kind !== 'session-title')
+            if (!matched && account && !authorizeAccount) {
+              const recovery = await account.recover(selector);
+              if (recovery)
+                matched = await resolveAccountContinuation(
+                  wanted,
+                  binding,
+                  kind,
+                  active,
+                  recovery,
+                );
+            }
+            if (!matched && !authorizeAccount && kind !== 'session-title')
               matched = await resolveScheduledCall(
                 wanted,
                 binding,
@@ -2211,7 +2741,7 @@ export function createProductionNativeModelExecution(
             if (!matched) return reject();
             const {
               scope,
-              call,
+              call: proposedCall,
               owner: profileOwner,
               address,
               sourceTurn,
@@ -2222,7 +2752,30 @@ export function createProductionNativeModelExecution(
               delegated,
               inheritedPromptIndexes,
               recoveredOriginalRequestId,
+              accountChild,
             } = matched;
+            const attributed = accountAdmission
+              ? await accountAdmission.bind(proposedCall, active)
+              : await account?.bind(
+                  proposedCall,
+                  active,
+                  accountChild && {
+                    parentRunId: accountChild.parentRunId,
+                    inheritedRequestIds: accountChild.inheritedRequestIds,
+                  },
+                );
+            if (
+              accountChild &&
+              (!attributed ||
+                attributed.recovering ||
+                attributed.childParentRunId !== accountChild.parentRunId ||
+                JSON.stringify(attributed.call) !==
+                  JSON.stringify(proposedCall))
+            )
+              return reject();
+            if (matched.fromCheckpoint && !attributed?.recovering)
+              return reject();
+            const call = attributed?.call ?? proposedCall;
             const route = await assertCallRoute(call, active);
             const callId = call.native.callId;
             const deadline = AbortSignal.timeout(30_000);
@@ -2233,16 +2786,25 @@ export function createProductionNativeModelExecution(
               route,
               deadline,
             ]);
-            const releaseScheduledRead =
-              scope.scheduled &&
-              host.current.registerScheduledRead(
-                scope.context,
-                scope.revoked,
-                scope.scheduled.readPin,
-              );
+            const readAuthority =
+              (accountChild || accountAdmission) && attributed
+                ? (current: AbortSignal) =>
+                    entry.persisted
+                      ? attributed.assertCurrent(current)
+                      : attributed.assertCanIssue(current)
+                : matched.fromCheckpoint
+                  ? attributed?.assertCurrent
+                  : scope.scheduled?.readPin;
+            const releaseModelRead = readAuthority
+              ? host.current.registerModelRead(
+                  call.context,
+                  effective,
+                  readAuthority,
+                )
+              : undefined;
             const revoke = () => {
               calls.delete(callId);
-              releaseScheduledRead?.();
+              releaseModelRead?.();
             };
             const entry: NonNullable<ReturnType<typeof calls.get>> = {
               scope,
@@ -2251,6 +2813,9 @@ export function createProductionNativeModelExecution(
               revoke,
               redeemed: false,
               route,
+              business: attributed,
+              account: accountAdmission,
+              accountChild,
               delegated,
               prompts,
               scheduled,
@@ -2285,22 +2850,34 @@ export function createProductionNativeModelExecution(
                           (_, index) =>
                             !inherited.has(index + firstObservedIndex),
                         );
-                        await assertDelegatedOrigins(
-                          scope,
-                          coalesced.filter((_, index) =>
-                            inherited.has(index + firstObservedIndex),
-                          ),
-                          call,
-                          admitted,
-                        );
+                        if (entry.business)
+                          entry.business.assertInherited(
+                            accountChild?.inheritedRequestIds ??
+                              prompts
+                                .filter((_member, index) =>
+                                  inherited.has(index),
+                                )
+                                .map(({ requestId }) => requestId),
+                          );
+                        else
+                          await assertDelegatedOrigins(
+                            scope,
+                            coalesced.filter((_, index) =>
+                              inherited.has(index + firstObservedIndex),
+                            ),
+                            call,
+                            admitted,
+                          );
                         const evidence = await persistExecution(
                           call,
                           scope,
-                          scope.scheduled
-                            ? scope.scheduled.messages.map(
-                                ({ messageId }) => messageId,
-                              )
-                            : prompts.map((member) => member.requestId).sort(),
+                          scope.scheduled || call.native.scheduledOnly
+                            ? scheduled!.map(({ messageId }) => messageId)
+                            : accountChild
+                              ? [...accountChild.inheritedRequestIds].sort()
+                              : prompts
+                                  .map((member) => member.requestId)
+                                  .sort(),
                           direct.map((member) => member.requestId).sort(),
                           delegated,
                           {
@@ -2313,14 +2890,22 @@ export function createProductionNativeModelExecution(
                               ? memory?.moduleConfigRevisionRef
                               : undefined,
                             recoveredOriginalRequestId,
+                            accountSchedule: accountAdmission?.scheduleTurn,
+                            ...((accountChild ||
+                              (accountAdmission && delegated)) && {
+                              accountDelegated: true,
+                            }),
                           },
                           admitted,
+                          entry.business,
                         );
                         entry.persisted = true;
                         await assertPersistedExecution(
                           call,
                           admitted,
                           scope.scheduled,
+                          entry.business,
+                          accountAdmission?.scheduleTurn,
                         );
                         if (
                           recoveredOriginalRequestId &&
@@ -2346,7 +2931,12 @@ export function createProductionNativeModelExecution(
                         if (kind === 'assistant')
                           for (const member of direct)
                             sourceExecutions.set(member, call.execution);
-                        if (!delegated && !scope.scheduled)
+                        if (
+                          profileOwner &&
+                          !delegated &&
+                          !scope.scheduled &&
+                          coalesced.length
+                        )
                           trackTurn(
                             scope,
                             profileOwner,
@@ -2364,6 +2954,7 @@ export function createProductionNativeModelExecution(
                             .get(author)
                             ?.set(evidence.request.nativeAttemptId, {
                               ...evidence,
+                              business: entry.business,
                             });
                         }
                         return input.issueCall(
@@ -2409,6 +3000,34 @@ export function createProductionNativeModelExecution(
         },
       ) {
         const entry = calls.get(call.native.callId);
+        if (memory && entry?.business && !entry.memoryEvidence) {
+          if (!entry.delivery) return reject();
+          const active = AbortSignal.any([signal, entry.delivery, entry.route]);
+          if (dispatch) {
+            const { codex } = dispatch.authority;
+            if ((call.provider === 'openai-codex') !== !!codex) return reject();
+            await entry.business.withConfirmedMemory(
+              active,
+              async (document, tx) => {
+                if (document !== entry.confirmedMemoryDocument) return reject();
+                await dispatch.start(
+                  document,
+                  tx as unknown as ReturnType<typeof getDatabase>,
+                );
+              },
+              codex,
+            );
+            return;
+          }
+          if (phase !== 'seal') return reject();
+          return entry.business.withConfirmedMemory(
+            active,
+            async (document) => {
+              entry.confirmedMemoryDocument = document;
+              return document || undefined;
+            },
+          );
+        }
         if (!memory || !entry?.memoryEvidence || !entry.memoryAuthor) {
           if (dispatch) return reject();
           return undefined;
@@ -2471,12 +3090,21 @@ export function createProductionNativeModelExecution(
         if (phase === 'seal' && issued)
           receipts?.set(attemptId, {
             ...memoryEvidence,
+            business: entry.business,
             memoryExecutionRef: issued.executionRef,
           });
         return issued?.memoryIndexDocument;
       }
       let closing: Promise<void> | undefined;
       const owner: Installed = {
+        hasAccountAttribution(call) {
+          const entry = calls.get(call.native.callId);
+          return (
+            !!entry?.business &&
+            !entry.revokedAt.aborted &&
+            JSON.stringify(entry.call) === JSON.stringify(call)
+          );
+        },
         assertCall,
         withScheduledDispatch,
         confirmStopped: input.confirmTransportStopped,
@@ -2499,7 +3127,8 @@ export function createProductionNativeModelExecution(
           entry.delivery.throwIfAborted();
           await entry.scope.assertObserved(signal);
           // A human watcher does not observe removal of a coalesced reminder.
-          if (entry.scheduled && !entry.scope.scheduled) {
+          if (entry.account) await readAuthorizedCall(call, signal);
+          else if (entry.scheduled && !entry.scope.scheduled) {
             const profile = host.startup.catalog(
               call.vm,
               call.employeeInstanceId,
@@ -2559,6 +3188,8 @@ export function createProductionNativeModelExecution(
             messages,
             new Set(entry.prompts.map(({ messageId }) => messageId)),
             active,
+            entry.business,
+            entry.business ? entry.scheduled : undefined,
           );
         },
         async withMemoryIndex(call, signal, authority, start) {
@@ -2627,12 +3258,13 @@ export function createProductionNativeModelExecution(
         },
       };
       installed = owner;
+      const journal = host.account ?? host.startup;
       void run(live, (active) =>
-        reconcileNativeRunTerminals(host.startup, active),
+        reconcileNativeRunTerminals(journal, active),
       ).catch(() => {});
       if (deliveryStorage)
         void run(live, (active) =>
-          reconcileNativeDeliveries(host.startup, deliveryStorage, active),
+          reconcileNativeDeliveries(journal, deliveryStorage, active),
         ).catch(() => {});
       return owner;
     },

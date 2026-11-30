@@ -129,8 +129,6 @@ export async function runDEntryAdmittedActivity<T>(
     /** Reports joined local activity, including when exact PG release is queued.
      * The returned outcome still requires a successful durable release. */
     onRetired?: () => void;
-    /** Confirms local join and durable permit release, or no permit acquired. */
-    onReleased?: () => void;
   },
   acquire: Acquire<T>,
 ): Promise<T> {
@@ -164,9 +162,8 @@ export async function runDEntryAdmittedActivity<T>(
   let cleanupFailure: unknown;
   let cleanupFailed = false;
   let activityRetired = true;
-  let admitUnconfirmed = false;
   function track<Q>(open: Acquire<Q>): Acquire<Q> {
-    if (!input.onRetired && !input.onReleased) return open;
+    if (!input.onRetired) return open;
     return (signal) => {
       activityRetired = false;
       const activity = open(signal);
@@ -184,17 +181,13 @@ export async function runDEntryAdmittedActivity<T>(
     await checkBeforeAdmission(() => owner.assertCurrent(root));
     // Admission alone dispatches no activity. The producer owns exact
     // retirement of any insert for which it never returned a handle.
-    const admit = async () => {
-      admitUnconfirmed = true;
-      const admitted = await boundary.admit(
+    const admit = () =>
+      boundary.admit(
         context,
         binding,
         { participant: 'entry', operationId: owner.operationId },
         root,
       );
-      admitUnconfirmed = false;
-      return admitted;
-    };
     permit = await admit();
     while (permit.disposition === 'deferred') {
       const ready = await boundary.waitUntilReady(context, permit, root);
@@ -239,8 +232,6 @@ export async function runDEntryAdmittedActivity<T>(
     activityRetired
   )
     input.onRetired?.();
-  if (!admitUnconfirmed && !cleanupFailed && activityRetired)
-    input.onReleased?.();
   if (cleanupFailed) {
     if (failed || outcome?.ok === false) {
       const original = failed

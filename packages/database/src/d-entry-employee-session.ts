@@ -1,0 +1,264 @@
+import { randomUUID } from 'node:crypto';
+import type { TransactionSql } from 'postgres';
+import {
+  DEntryEmployeeSessionBindingSchema,
+  dEntryEmployeeAgentPresetId,
+  sameDEntryEmployeeSessionTarget,
+  type DEntryEmployeePresetSnapshot,
+  type DEntryEmployeeSessionAddress,
+  type DEntryEmployeeSessionBinding,
+  type DEntryEmployeeSessionTarget,
+  type DEntryIdentity,
+  type RequestContext,
+} from '@allrice/contracts';
+import type { PersonVmBinding } from '@allrice/person-vm';
+import { getDatabase } from './core/client.ts';
+import { DataAccessError } from './data.ts';
+import { readContentPrincipal } from './content-maintenance.ts';
+import { readPersonVmWakeRoster } from './capabilities/person-vm-scheduled-wake.ts';
+import { getEmployeeInstance } from './employees/employee-instances.ts';
+import { joinCallerSave } from './business-runtime/caller-transaction.ts';
+
+function deny(): never {
+  throw new DataAccessError('authorization_denied');
+}
+
+type OriginRow = {
+  organization_id: string;
+  person_id: string;
+  vm_id: string;
+  workspace_id: string;
+  employee_instance_id: string;
+  thread_id: string;
+  native_workspace_id: string;
+  cwd: string;
+  native_session_id: string;
+  parent_native_session_id: string | null;
+  preset_id: string;
+  employee_revision: number;
+  employee_version_id: string;
+  instructions: string;
+};
+
+/** Trusted Host lookup. The record identifies the resource; it is not a grant. */
+export async function readDEntryEmployeeSessionOrigin(
+  address: DEntryEmployeeSessionAddress,
+  sql: ReturnType<typeof getDatabase> | TransactionSql = getDatabase(),
+) {
+  const [row] = await sql<OriginRow[]>`
+    select s.*,p.employee_revision,p.employee_version_id,p.instructions
+    from allrice_d_entry_employee_sessions s
+    join allrice_d_entry_employee_presets p on p.id=s.preset_id
+    where s.vm_id=${address.vmId} and s.native_session_id=${address.nativeSessionId}
+      and s.organization_id=${address.organizationId} and s.person_id=${address.personId}`;
+  if (!row) return null;
+  const binding = DEntryEmployeeSessionBindingSchema.parse({
+    organizationId: row.organization_id,
+    personId: row.person_id,
+    vmId: row.vm_id,
+    workspaceId: row.workspace_id,
+    employeeInstanceId: row.employee_instance_id,
+    threadId: row.thread_id,
+    nativeWorkspaceId: row.native_workspace_id,
+    cwd: row.cwd,
+    nativeSessionId: row.native_session_id,
+    parentNativeSessionId: row.parent_native_session_id,
+    preset: {
+      agentPreset: row.preset_id,
+      employeeRevision: row.employee_revision,
+      employeeVersionId: row.employee_version_id,
+    },
+  });
+  return {
+    binding,
+    preset: { ...binding.preset, instructions: row.instructions },
+  };
+}
+
+/** Run only a bounded Host admission or native inbox ACK in this callback.
+ * The existing account/employee/lease writer fences are held until it joins. */
+// Keep the existing public authorization denial while allowing a trusted
+// scheduler to distinguish a temporary VM fence from missing user authority.
+export class DEntryEmployeeVmUnavailableError extends DataAccessError {
+  constructor() {
+    super('authorization_denied');
+  }
+}
+
+export async function withDEntryEmployeeSessionAuthority<T>(
+  context: RequestContext,
+  host: PersonVmBinding,
+  target: DEntryEmployeeSessionTarget,
+  signal: AbortSignal,
+  operation: (
+    tx: TransactionSql,
+    current: Pick<DEntryIdentity, 'employeeRevision' | 'employeeVersionId'>,
+    active: AbortSignal,
+  ) => Promise<T>,
+  sql = getDatabase(),
+): Promise<T> {
+  if (
+    !context.sessionId ||
+    context.actor.type !== 'user' ||
+    context.actor.id !== target.personId ||
+    context.organizationId !== target.organizationId ||
+    (context.workspaceId !== null &&
+      context.workspaceId !== target.workspaceId) ||
+    host.vmId !== target.vmId ||
+    host.personId !== target.personId ||
+    host.organizationId !== target.organizationId
+  )
+    return deny();
+
+  signal.throwIfAborted();
+  const connectionEnded = new AbortController();
+  const active = AbortSignal.any([
+    signal,
+    connectionEnded.signal,
+    AbortSignal.timeout(3_000),
+  ]);
+  async function admit(tx: TransactionSql) {
+    active.throwIfAborted();
+    await tx`set local lock_timeout = '500ms'`;
+    await tx`set local statement_timeout = '1500ms'`;
+    const scope = { ...context, workspaceId: target.workspaceId };
+    if (!(await readContentPrincipal(scope, tx, true))?.writable) return deny();
+    const employee = await getEmployeeInstance(
+      scope,
+      target.employeeInstanceId,
+      tx,
+    );
+    const current = {
+      employeeRevision: employee.revision,
+      employeeVersionId: employee.source.employeeVersionId,
+    };
+    if (
+      !(await readPersonVmWakeRoster(
+        tx,
+        host,
+        [{ ...target, ...current }],
+        'dispatch',
+      ))
+    )
+      return deny();
+    const [vm] = await tx`select vm_id from person_virtual_machines
+      where vm_id=${target.vmId} and organization_id=${target.organizationId}
+        and person_id=${target.personId} and instance_id=${host.instanceId}
+        and lease_epoch=${host.leaseEpoch} and phase='running'
+        and disk_retained and lease_owner is null for share`;
+    const [thread] = await tx`select id from allrice_chat_sessions
+      where id=${target.threadId} and organization_id=${target.organizationId}
+        and workspace_id=${target.workspaceId} and owner_id=${target.personId}
+        and employee_instance_id=${target.employeeInstanceId}
+        and archived_at is null and visibility='private' and execution_generation='4.0'
+      for share`;
+    if (!thread) return deny();
+    if (!vm) throw new DEntryEmployeeVmUnavailableError();
+    active.throwIfAborted();
+    return operation(tx, current, active);
+  }
+  let joined: Promise<T> | undefined;
+  const result = sql
+    .begin(async (tx) => ({ value: await (joined = admit(tx)) }))
+    .then(({ value }) => value)
+    .catch((error: unknown) => {
+      connectionEnded.abort(error);
+      throw error;
+    });
+  return joinCallerSave(result, () => joined);
+}
+
+/** A page retry learns the committed root from the business thread. */
+export async function readDEntryEmployeeSessionRoot(
+  tx: TransactionSql,
+  target: DEntryEmployeeSessionTarget,
+) {
+  const [row] = await tx<{ native_session_id: string }[]>`
+    select native_session_id from allrice_d_entry_employee_sessions
+    where thread_id=${target.threadId} and vm_id=${target.vmId}
+      and organization_id=${target.organizationId} and person_id=${target.personId}
+      and parent_native_session_id is null`;
+  return row
+    ? readDEntryEmployeeSessionOrigin(
+        { ...target, nativeSessionId: row.native_session_id },
+        tx,
+      )
+    : null;
+}
+
+/** The caller receives its exclusive dispatch right only after commit ACK. */
+export async function claimDEntryEmployeeSessionRoot(
+  tx: TransactionSql,
+  target: DEntryEmployeeSessionTarget,
+  snapshot: DEntryEmployeePresetSnapshot,
+) {
+  const { agentPreset, employeeRevision, employeeVersionId, instructions } =
+    snapshot;
+  if (
+    agentPreset !==
+    dEntryEmployeeAgentPresetId(
+      target.employeeInstanceId,
+      employeeRevision,
+      employeeVersionId,
+    )
+  )
+    return deny();
+  await tx`insert into allrice_d_entry_employee_presets
+    (id,organization_id,workspace_id,person_id,employee_instance_id,employee_revision,employee_version_id,instructions)
+    values (${agentPreset},${target.organizationId},${target.workspaceId},${target.personId},${target.employeeInstanceId},
+      ${employeeRevision},${employeeVersionId},${instructions})
+    on conflict (id) do nothing`;
+  const [material] = await tx`select id from allrice_d_entry_employee_presets
+    where id=${agentPreset} and organization_id=${target.organizationId}
+      and workspace_id=${target.workspaceId} and person_id=${target.personId}
+      and employee_instance_id=${target.employeeInstanceId} and instructions=${instructions}`;
+  if (!material) return deny();
+  const operationId = randomUUID();
+  const [claim] = await tx`insert into allrice_d_entry_employee_root_claims
+    (thread_id,operation_id,vm_id,native_workspace_id,preset_id)
+    values (${target.threadId},${operationId},${target.vmId},${target.nativeWorkspaceId},${agentPreset})
+    on conflict (thread_id) do nothing returning thread_id`;
+  return claim ? operationId : null;
+}
+
+/** The dispatch owner calls this only if its actual native create was never
+ * invoked. An aborted signal after dispatch is not an unsent receipt. */
+export async function releaseUnsentDEntryEmployeeSessionRoot(
+  target: DEntryEmployeeSessionTarget,
+  operationId: string,
+) {
+  const sql = getDatabase();
+  await sql`delete from allrice_d_entry_employee_root_claims c
+    where c.thread_id=${target.threadId} and c.vm_id=${target.vmId}
+      and c.native_workspace_id=${target.nativeWorkspaceId} and c.operation_id=${operationId}
+      and not exists (select 1 from allrice_d_entry_employee_sessions s where s.thread_id=c.thread_id)`;
+}
+
+/** Persist only a verified native receipt while the trusted owner is current.
+ * An idempotent repeat must describe the exact original birth. */
+export async function pinDEntryEmployeeSession(
+  tx: TransactionSql,
+  proposed: DEntryEmployeeSessionBinding,
+) {
+  const pin = DEntryEmployeeSessionBindingSchema.parse(proposed);
+  const { preset } = pin;
+  await tx`insert into allrice_d_entry_employee_sessions
+    (vm_id,native_session_id,organization_id,workspace_id,person_id,employee_instance_id,thread_id,
+      native_workspace_id,cwd,preset_id,parent_native_session_id)
+    values (${pin.vmId},${pin.nativeSessionId},${pin.organizationId},${pin.workspaceId},${pin.personId},
+      ${pin.employeeInstanceId},${pin.threadId},${pin.nativeWorkspaceId},${pin.cwd},${preset.agentPreset},
+      ${pin.parentNativeSessionId})
+    on conflict (vm_id,native_session_id) do nothing`;
+
+  const stored = await readDEntryEmployeeSessionOrigin(pin, tx);
+  if (
+    !stored ||
+    !sameDEntryEmployeeSessionTarget(pin, stored.binding) ||
+    stored.binding.parentNativeSessionId !== pin.parentNativeSessionId ||
+    stored.preset.agentPreset !== preset.agentPreset ||
+    stored.preset.employeeRevision !== preset.employeeRevision ||
+    stored.preset.employeeVersionId !== preset.employeeVersionId
+  )
+    return deny();
+  return stored.binding;
+}

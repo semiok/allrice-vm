@@ -84,8 +84,8 @@ files:
   browser:
     - apps/worker/src/d-entry/principal-page-carrier.browser.test.ts
     - scripts/acceptance/public-greenfield/greenfield.browser.test.mjs
+    - packages/dsh-web-composition/tests/stage-a-contract.browser.test.ts
     - packages/dsh-web-composition/tests/installed-profile.browser.test.ts
-    - packages/dsh-web-composition/tests/embed-layout.browser.test.ts
     - packages/dsh-web-composition/tests/employee-plugin-carrier.browser.test.ts
     - packages/dsh-web-composition/tests/employee-sidebar.browser.test.ts
     - packages/dsh-web-composition/tests/settings-integration.browser.test.ts
@@ -101,6 +101,7 @@ files:
     - apps/web/server/project-preview.test.mjs
     - scripts/m1/smoke-reply.browser.test.mjs
   browser+db:
+    - packages/dsh-web-composition/tests/employee-account-workbench.browser.test.ts
     - apps/web/lib/d-entry/employee-panels-http.integration.test.ts
     - apps/web/app/chatflow/candidate-memory.browser.test.ts
     - apps/web/app/chatflow/reference-library.browser.test.ts
@@ -114,7 +115,12 @@ files:
   publicHost:
     - apps/worker/src/native-schedule-once.test.ts
   db:
+    - apps/worker/src/native-web/account-host-supervisor.integration.test.ts
+    - apps/worker/src/native-web/employee-session-authority.integration.test.ts
+    - apps/worker/src/native-web/employee-task-queue.integration.test.ts
     - apps/worker/src/d-entry/entry-retirement.integration.test.ts
+    - apps/worker/src/d-entry/business-attribution.integration.test.ts
+    - apps/worker/src/person-vm/production-account-idle.integration.test.ts
     - apps/worker/src/person-vm/scheduled-wake.integration.test.ts
     - apps/worker/src/person-vm/production-disk-preprovision.integration.test.ts
     - apps/web/lib/d-entry/history-authority.integration.test.ts

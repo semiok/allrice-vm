@@ -168,7 +168,11 @@ it('stage实际native Host插件/patch，独立员工HOME并保原生no-open CLI
   const profile = [
     { path: 'package.json', contents: '{"name":"fixture-profile"}' },
   ] as const;
-  const staged = await prepareNativeWebLaunch(config, binding, profile);
+  const accountHost = { ...binding, generation: '17' };
+  const staged = await prepareNativeWebLaunch(config, accountHost, profile);
+  // The launch and the native Principal each carry only the physical key.
+  // The authenticated account-control configuration owns the A3 generation.
+  expect(staged.binding).toStrictEqual(binding);
   expect(staged.commandWithoutHost.args).not.toContain('--host');
   const a = nativeWebLaunchOnGuest(
     staged,

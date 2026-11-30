@@ -6,9 +6,12 @@ import {
   ChatSessionSchema,
   DEntryIdentitySchema,
   DEntrySelectionInputSchema,
+  type DEntrySessionChangeSchema,
+  type DEntrySessionActivitySchema,
   UuidSchema,
   sameDEntryIdentity,
   selectDEntryGeneration,
+  type DEntryAccountHostKey,
   type DEntryIdentity,
   type RequestContext,
 } from '@allrice/contracts';
@@ -25,12 +28,16 @@ import {
 } from './employees/employee-instances.ts';
 import { readContentPrincipal } from './content-maintenance.ts';
 import { readPersonVmWakeRoster } from './capabilities/person-vm-scheduled-wake.ts';
-import { withDedicatedCallerTransaction } from './business-runtime/caller-transaction.ts';
+import {
+  joinCallerSave,
+  withDedicatedCallerTransaction,
+} from './business-runtime/caller-transaction.ts';
 import {
   EmployeeAccessBusyError,
   employeeAccessTransaction,
 } from './employees/employee-access-cancellation.ts';
 import { createAssignedChatSession } from './workspace/service.ts';
+import { assertDEntryAccountHostWriter } from './d-entry-account-host.ts';
 
 const hostSchema = z
   .object({
@@ -317,6 +324,155 @@ export async function requireDEntrySessionChangeRoot(
       and vm_id=${pin.vmId}`;
   if (!vm) return deny();
   return pin;
+}
+
+async function readAccountSessionChangePin(
+  sql: Sql | TransactionSql,
+  identity: DEntryIdentity,
+  host: DEntryAccountHostKey,
+): Promise<DEntryHistoryRootPin> {
+  if (
+    identity.organizationId !== host.organizationId ||
+    identity.personId !== host.personId
+  )
+    return deny();
+  const [origin] = await sql<
+    {
+      native_session_id: string;
+      native_workspace_id: string;
+      preset_id: string;
+    }[]
+  >`
+    select o.native_session_id,o.native_workspace_id,o.preset_id
+    from allrice_d_entry_employee_sessions o
+    join allrice_chat_sessions s on s.id=o.thread_id and s.organization_id=o.organization_id
+      and s.workspace_id=o.workspace_id and s.owner_id=o.person_id
+      and s.employee_instance_id=o.employee_instance_id
+    where o.thread_id=${identity.threadId} and o.vm_id=${host.vmId}
+      and o.organization_id=${identity.organizationId} and o.workspace_id=${identity.workspaceId}
+      and o.person_id=${identity.personId} and o.employee_instance_id=${identity.employeeInstanceId}
+      and o.parent_native_session_id is null and s.visibility='private' and s.execution_generation='4.0'`;
+  if (!origin || !identity.threadId) return deny();
+  return {
+    identity,
+    rootNativeSessionId: origin.native_session_id,
+    rootOriginDigest:
+      'sha256:' +
+      createHash('sha256').update(JSON.stringify(origin)).digest('hex'),
+    rootBindingRef: identity.threadId,
+    vmId: host.vmId,
+  };
+}
+
+export async function requireDEntryAccountSessionChangeRoot(
+  context: RequestContext,
+  selection: z.infer<typeof DEntrySelectionInputSchema> & { threadId: string },
+  host: DEntryAccountHostKey,
+) {
+  const current = await requireDEntryNativeIdentity(context, {
+    workspaceId: selection.workspaceId,
+    employeeInstanceId: selection.employeeInstanceId,
+  });
+  return getDatabase().begin(async (tx) => {
+    await assertDEntryAccountHostWriter(tx, host, true);
+    return readAccountSessionChangePin(
+      tx,
+      { ...current, threadId: selection.threadId },
+      host,
+    );
+  });
+}
+
+/** The account generation, current employee authority and session row stay
+ * locked through the native metadata acknowledgement and its projection. */
+export async function writeDEntryAccountSessionMetadata(
+  context: RequestContext,
+  selection: z.infer<typeof DEntrySelectionInputSchema> & { threadId: string },
+  host: DEntryAccountHostKey,
+  change: z.infer<typeof DEntrySessionChangeSchema>,
+  signal: AbortSignal,
+  invoke: (
+    nativeSessionId: string,
+    signal: AbortSignal,
+    beforeNativeWrite: () => Promise<void>,
+  ) => Promise<
+    | { title: string }
+    | { archived: boolean }
+    | { activity: z.infer<typeof DEntrySessionActivitySchema>[] }
+  >,
+) {
+  const identity = await requireDEntryNativeIdentity(context, {
+    workspaceId: selection.workspaceId,
+    employeeInstanceId: selection.employeeInstanceId,
+  });
+  const scope = { ...context, workspaceId: identity.workspaceId };
+  // Own and join the Guest call even if the SQL connection closes before it
+  // returns. A lost commit or projection must fail this request without replay.
+  const transactionEnded = new AbortController();
+  const active = AbortSignal.any([signal, transactionEnded.signal]);
+  async function mutate(tx: TransactionSql) {
+    active.throwIfAborted();
+    await tx`set local lock_timeout = '500ms'`;
+    await tx`set local statement_timeout = '1500ms'`;
+    await assertDEntryAccountHostWriter(tx, host, true);
+    const employee = await getEmployeeInstance(
+      scope,
+      selection.employeeInstanceId,
+      tx,
+    );
+    const locked = await resolveEmployeeSessionInstance(
+      scope,
+      employee.assignmentId,
+      employee.id,
+      tx,
+    );
+    if (
+      locked.revision !== identity.employeeRevision ||
+      locked.source.employeeVersionId !== identity.employeeVersionId
+    )
+      return deny();
+    const policy = await readDEntryReleasePolicy(tx, true);
+    if (selectDEntryGeneration(policy, identity) !== '4.0') return deny();
+    const [session] = await tx<{ archived_at: Date | null }[]>`
+    select archived_at from allrice_chat_sessions
+    where id=${selection.threadId} and organization_id=${identity.organizationId}
+      and workspace_id=${identity.workspaceId} and owner_id=${identity.personId}
+      and employee_instance_id=${identity.employeeInstanceId} and execution_generation='4.0' and visibility='private'
+    for no key update`;
+    if (!session || ('title' in change && session.archived_at !== null))
+      return deny();
+    const root = await readAccountSessionChangePin(
+      tx,
+      { ...identity, threadId: selection.threadId },
+      host,
+    );
+    active.throwIfAborted();
+    const result = await invoke(root.rootNativeSessionId, active, async () => {
+      active.throwIfAborted();
+      // Recheck the connection that owns the locks after any native read.
+      await tx`select 1`;
+      active.throwIfAborted();
+    });
+    active.throwIfAborted();
+    if ('activity' in result) return result;
+    const update =
+      'title' in change && 'title' in result
+        ? tx`title=${ChatSessionSchema.shape.title.parse(result.title)}`
+        : 'archived' in change && 'archived' in result
+          ? tx`archived_at=case when ${result.archived} then coalesce(archived_at, clock_timestamp()) else null end,
+           pinned_at=case when ${result.archived} then null else pinned_at end`
+          : deny();
+    await tx`update allrice_chat_sessions set ${update} where id=${selection.threadId}`;
+    return null;
+  }
+  let joined: ReturnType<typeof mutate> | undefined;
+  const transaction = getDatabase()
+    .begin((tx) => (joined = mutate(tx)))
+    .catch((error: unknown) => {
+      transactionEnded.abort(error);
+      throw error;
+    });
+  return joinCallerSave(transaction, () => joined);
 }
 
 async function lockRunningVm(

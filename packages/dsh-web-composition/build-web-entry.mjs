@@ -34,9 +34,6 @@ const guestInputs = [
   'host/settings-models.mjs',
   'host/settings-account.mjs',
   'host/plugin-manager.mjs',
-  'dist/native-layout/package.json',
-  'dist/native-layout/lib/index.js',
-  'dist/native-layout/lib/client.js',
 ];
 const diagnostics = [
   'kernel-inputs.json',
@@ -160,9 +157,12 @@ export async function buildEmployeeWebArtifact(
   const kernel = await build({
     ...employeeWebKernelOptions,
     absWorkingDir: packageRoot,
-    entryPoints: { 'employee-web-entry': 'src/employee-product-entry.ts' },
+    entryPoints: {
+      'employee-web-entry': 'src/employee-product-entry.ts',
+      'employee-account-entry': 'src/employee-account-entry.ts',
+    },
     outdir: managedDirectory,
-    entryNames: 'employee-web-entry',
+    entryNames: '[name]',
     assetNames: 'assets/[name]-[hash]',
     write: false,
     splitting: true,
@@ -384,6 +384,8 @@ async function verifyEmployeeWebArtifact(directory, artifact) {
     'allrice/client.js',
     'managed/employee-web-entry.js',
     'managed/employee-web-entry.css',
+    'managed/employee-account-entry.js',
+    'managed/employee-account-entry.css',
     ...profile.files.map(({ path, bytes, sha256: digest }) => {
       if (
         !isDeepStrictEqual(fingerprints.get(path), {

@@ -1,0 +1,695 @@
+import { setTimeout as delay } from 'node:timers/promises';
+import {
+  DEntryAccountWorkbenchRootSchema,
+  sameDEntryAccountHost,
+  sameDEntryAccountVm,
+  type DEntryAccountHostKey,
+  type DEntryAccountHostStop,
+  type DEntryEmployeeSessionTarget,
+  type DEntryIdentity,
+  type RequestContext,
+} from '@allrice/contracts';
+import {
+  assertDEntryCutoverOpen,
+  createDEntryAccountHostStore,
+} from '@allrice/database';
+import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
+import {
+  PersonVmError,
+  PersonVmService,
+  type MicrosandboxPersonVm,
+  type PersonVmActivity,
+  type PersonVmBinding,
+  type PersonVmDiskPort,
+  type PersonVmEditorSelection,
+  type PersonVmGuestCommand,
+  type PersonVmLaunchProfile,
+  type PersonVmManagedJob,
+  type PersonVmRuntimePort,
+  type PersonVmStartingScope,
+  type PersonVmStore,
+} from '@allrice/person-vm';
+import {
+  provisionStageAAccountGuest,
+  readStageAAccountGuestFiles,
+} from './account-guest-artifacts.js';
+import {
+  createAccountHostSupervisor,
+  type DEntryAccountHostProcessPort,
+} from './account-host-supervisor.js';
+import { createEmployeeSessionAuthority } from './employee-session-authority.js';
+import type { accountGuestHistory } from './account-guest-runtime.js';
+
+export type StageAAccountGuestControl = Readonly<{
+  host: DEntryAccountHostKey;
+  jobId: string;
+  revoked?: AbortSignal;
+  startTaskObserver?(signal: AbortSignal): Promise<void>;
+  scheduleRetirement?: Readonly<{
+    active(
+      signal: AbortSignal,
+    ): Promise<readonly Readonly<{ id: string; sessionId: string }>[]>;
+    delete(
+      address: Readonly<{ id: string; sessionId: string }>,
+      signal: AbortSignal,
+    ): Promise<void>;
+  }>;
+  sessions: DEntryEmployeeSessionNativePort;
+  history?: ReturnType<typeof accountGuestHistory>;
+  employeeWorkspace(
+    employeeId: string,
+    signal: AbortSignal,
+  ): Promise<string | null>;
+  enrollEmployee?(
+    context: RequestContext,
+    identity: DEntryIdentity,
+    signal: AbortSignal,
+  ): Promise<string>;
+  editor(
+    context: RequestContext,
+    editor: PersonVmEditorSelection,
+    signal: AbortSignal,
+  ): Promise<{
+    authenticated: boolean;
+    editorReady: boolean;
+    canSend: boolean;
+  }>;
+  activity(signal: AbortSignal): Promise<PersonVmActivity>;
+  assertScheduledReady(signal: AbortSignal): Promise<void>;
+}>;
+
+type Native = Pick<
+  MicrosandboxPersonVm,
+  'attestAccountGuest' | 'launchPreparedAccountGuest' | 'inspectAccountGuestJob'
+>;
+
+/** Private account control, owned by final A8 startup. A socket Upgrade,
+ * browser input, or a response from an employee tool cannot implement this. */
+export interface StageAAccountControlPort {
+  command(
+    host: DEntryAccountHostKey,
+    signal: AbortSignal,
+    guest?: Readonly<{
+      scope: PersonVmStartingScope;
+      attachedMount: string;
+      seal: Awaited<ReturnType<Native['attestAccountGuest']>>;
+    }>,
+  ): Promise<PersonVmGuestCommand>;
+  readIdleSample?(
+    host: DEntryAccountHostKey,
+    signal: AbortSignal,
+    frozen?: { owner: string; stopId?: string },
+  ): Promise<{ revision: number; quiet: boolean }>;
+  idleSampleCurrent?(host: DEntryAccountHostKey, revision: number): boolean;
+  adopt?(
+    host: DEntryAccountHostKey,
+    job: PersonVmManagedJob,
+    signal: AbortSignal,
+  ): void;
+  get(
+    host: DEntryAccountHostKey,
+    jobId: string,
+    signal: AbortSignal,
+  ): Promise<StageAAccountGuestControl | null>;
+  retireAfterJobJoin?(
+    host: DEntryAccountHostKey,
+    jobId: string,
+    signal: AbortSignal,
+  ): Promise<void>;
+  retireAfterPhysicalStop(
+    binding: PersonVmBinding,
+    signal: AbortSignal,
+  ): Promise<void>;
+}
+
+const accountHome = '/var/lib/allrice/host-private/dsh';
+
+function unavailable(): never {
+  throw new PersonVmError('RUNTIME_NOT_READY');
+}
+
+export function createStageAAccountRuntime(input: {
+  native: Native;
+  vmStore: Pick<PersonVmStore, 'read'>;
+  disk: Pick<PersonVmDiskPort, 'inspect' | 'inspectMount'>;
+  resolveLaunchProfile(organizationId: string): PersonVmLaunchProfile;
+  memoryGuestPlan: PersonVmRuntimePort['memoryGuestPlan'];
+  control: StageAAccountControlPort;
+  lifetime: AbortSignal;
+  accountStore?: ReturnType<typeof createDEntryAccountHostStore>;
+  requireCutover?: boolean;
+  onSupervisorError?: (error: unknown) => void;
+  /** Runs once the exact Guest is authenticated and its A3 writer is published. */
+  onReady?(
+    control: StageAAccountGuestControl,
+    signal: AbortSignal,
+  ): Promise<void>;
+  /** Final A8 supplies the exact physical stop custody receipt. */
+  readPhysicalStop?: (
+    host: DEntryAccountHostKey,
+    signal: AbortSignal,
+  ) => Promise<(DEntryAccountHostStop & { kind: 'vm-stopped' }) | null>;
+  /** A4/A5 supply the joined native and business admission facts. */
+  recover?: DEntryAccountHostProcessPort['recover'];
+  withIdleFence?: DEntryAccountHostProcessPort['withIdleFence'];
+}) {
+  const requireCutover = input.requireCutover ?? !input.accountStore;
+  const store =
+    input.accountStore ??
+    createDEntryAccountHostStore(undefined, undefined, { requireCutover });
+
+  async function assertPhysical(
+    binding: PersonVmBinding,
+    signal: AbortSignal,
+    freezeOwner?: string,
+  ) {
+    signal.throwIfAborted();
+    const row = await input.vmStore.read(binding.personId);
+    if (
+      !row ||
+      !row.instanceId ||
+      !sameDEntryAccountVm(binding, {
+        ...row,
+        instanceId: row.instanceId,
+      }) ||
+      row.phase !== 'running' ||
+      (row.leaseOwner !== null && row.leaseOwner !== freezeOwner) ||
+      !row.diskRetained ||
+      !row.nativeCreated
+    )
+      throw new PersonVmError('LEASE_LOST');
+    signal.throwIfAborted();
+  }
+
+  const closing = new AbortController();
+  const lifetime = AbortSignal.any([input.lifetime, closing.signal]);
+
+  function physicalScope(
+    binding: PersonVmBinding,
+    signal: AbortSignal,
+    freezeOwner?: string,
+  ): PersonVmStartingScope {
+    return {
+      binding,
+      signal,
+      assertCurrent: () => assertPhysical(binding, signal, freezeOwner),
+    };
+  }
+
+  async function attachedMount(scope: PersonVmStartingScope) {
+    await scope.assertCurrent();
+    const known = await input.disk.inspect(scope.binding.vmId, scope.signal);
+    if (known.state !== 'ready' || !input.disk.inspectMount)
+      return unavailable();
+    const actual = await input.disk.inspectMount(known.disk, scope.signal);
+    await scope.assertCurrent();
+    if (actual.state !== 'attached') return unavailable();
+    return actual.mount;
+  }
+
+  async function exactControl(
+    host: DEntryAccountHostKey,
+    jobId: string,
+    signal: AbortSignal,
+  ) {
+    const port = await input.control.get(host, jobId, signal);
+    signal.throwIfAborted();
+    return port &&
+      sameDEntryAccountHost(port.host, host) &&
+      port.jobId === jobId
+      ? port
+      : null;
+  }
+
+  const process: DEntryAccountHostProcessPort = {
+    async launch(host, signal) {
+      const scope = physicalScope(host, signal);
+      let acknowledged: string | null = null;
+      const checkLaunch = async () => {
+        await scope.assertCurrent();
+        const row = await store.read(host.personId);
+        if (
+          !row ||
+          (row.phase !== 'starting' &&
+            !(row.phase === 'running' && acknowledged !== null)) ||
+          row.jobId !== acknowledged ||
+          !sameDEntryAccountHost(host, row.key)
+        )
+          return unavailable();
+        signal.throwIfAborted();
+      };
+      const setup = await (async () => {
+        const mount = await attachedMount(scope);
+        const profile = input.resolveLaunchProfile(host.organizationId);
+        const seal = await input.native.attestAccountGuest(scope, profile, {
+          attachedMount: mount,
+          stage: 'host-start',
+        });
+        const plan = await input.memoryGuestPlan(host, signal);
+        const command = await input.control.command(host, signal, {
+          scope: { ...scope, assertCurrent: checkLaunch },
+          attachedMount: mount,
+          seal,
+        });
+        if (
+          command.executable !== 'node' ||
+          command.args[0] !==
+            '/opt/allrice/dsh/' +
+              seal.runtimeDigest +
+              '/node_modules/@deepseek-ai/dsh/lib/bin.js' ||
+          command.env?.DSH_HOME !== accountHome ||
+          command.workdir !== accountHome
+        )
+          return unavailable();
+        await checkLaunch();
+        return { mount, profile, plan, command };
+      })().catch(async (cause: unknown) => {
+        // We have never invoked msb exec for this generation. Once invoked,
+        // only the managed job or exact VM receipt can release the reservation.
+        await store.confirmStopped({
+          kind: 'launch-fenced',
+          host,
+          receiptId: host.generation,
+        });
+        throw cause;
+      });
+      const job = await input.native.launchPreparedAccountGuest(
+        { ...scope, assertCurrent: checkLaunch },
+        setup.plan,
+        setup.command,
+        setup.profile,
+        setup.mount,
+        async (active, dispatch) => {
+          const id = await store.dispatchManagedJob(host, active, dispatch);
+          acknowledged = id;
+          return id;
+        },
+      );
+      if (!sameDEntryAccountVm(host, job.binding) || job.jobId !== acknowledged)
+        return unavailable();
+      input.control.adopt?.(host, job, signal);
+      return (await exactControl(host, job.jobId, signal))
+        ? { kind: 'ready', host, jobId: job.jobId }
+        : { kind: 'waiting' };
+    },
+
+    async observe(record, signal) {
+      const { key, jobId } = record;
+      const stopped = await input.readPhysicalStop?.(key, signal);
+      if (stopped && sameDEntryAccountHost(stopped.host, key)) {
+        await input.control.retireAfterPhysicalStop(key, signal);
+        return { kind: 'stopped', proof: stopped };
+      }
+      if (!jobId) return { kind: 'waiting' };
+      let idle: { stopId: string; freezeOwner: string } | undefined;
+      if (record.phase === 'stopping') {
+        const { stopId, stopFreezeOwner } = record;
+        if (
+          record.stopReason !== 'idle' ||
+          !stopId ||
+          !stopFreezeOwner ||
+          !(await store.canReclaimIdleStop(key, stopId, stopFreezeOwner, jobId))
+        )
+          return { kind: 'waiting' };
+        idle = { stopId, freezeOwner: stopFreezeOwner };
+      }
+      const originalStop = idle;
+      const physical = physicalScope(key, signal, originalStop?.freezeOwner);
+      const scope = originalStop
+        ? {
+            ...physical,
+            async assertCurrent() {
+              await physical.assertCurrent();
+              const current = await store.read(key.personId);
+              if (
+                !current ||
+                !sameDEntryAccountHost(current.key, key) ||
+                current.phase !== 'stopping' ||
+                current.stopReason !== 'idle' ||
+                current.stopId !== originalStop.stopId ||
+                current.stopFreezeOwner !== originalStop.freezeOwner ||
+                current.jobId !== jobId
+              )
+                return unavailable();
+              signal.throwIfAborted();
+            },
+          }
+        : physical;
+      const mount = await attachedMount(scope);
+      const result = await input.native.inspectAccountGuestJob(
+        scope,
+        jobId,
+        mount,
+      );
+      if (originalStop) await scope.assertCurrent();
+      const proof = result.joined
+        ? { kind: 'job-joined' as const, host: key, jobId, receiptId: jobId }
+        : undefined;
+      if (proof) await input.control.retireAfterJobJoin?.(key, jobId, signal);
+      if (idle) {
+        if (!proof && result.job.state !== 'running')
+          return { kind: 'waiting' };
+        return {
+          kind: 'idle-undispatched',
+          ...idle,
+          host: key,
+          jobId,
+          orphanedFreeze: true,
+          ...(proof && { joined: proof }),
+        };
+      }
+      if (proof) return { kind: 'stopped', proof };
+      if (result.job.state !== 'running') return { kind: 'waiting' };
+      return (await exactControl(key, jobId, signal))
+        ? { kind: 'ready', host: key, jobId }
+        : { kind: 'waiting' };
+    },
+
+    recover: input.recover ?? (async () => null),
+    withIdleFence:
+      input.withIdleFence ?? ((_host, _signal, operation) => operation(null)),
+  };
+  const supervisor = createAccountHostSupervisor({
+    store,
+    process,
+    lifetime,
+    ...(input.onReady && {
+      async onReady(host, jobId, signal) {
+        const port = await exactControl(host, jobId, signal);
+        if (!port) return unavailable();
+        await input.onReady!(port, signal);
+      },
+    }),
+  });
+
+  const watches = new Map<string, Promise<void>>();
+  const starting = new Set<Promise<unknown>>();
+  function watchAccount(personId: string, onError: (error: unknown) => void) {
+    lifetime.throwIfAborted();
+    const existing = watches.get(personId);
+    if (existing) return existing;
+    const joined = supervisor
+      .supervise({
+        async currentVm() {
+          const row = await input.vmStore.read(personId);
+          if (
+            !row ||
+            !row.instanceId ||
+            row.phase !== 'running' ||
+            !row.nativeCreated ||
+            !row.diskRetained
+          )
+            return null;
+          const binding = {
+            personId,
+            vmId: row.vmId,
+            organizationId: row.organizationId,
+            instanceId: row.instanceId,
+            leaseEpoch: row.leaseEpoch,
+          };
+          if (row.leaseOwner) {
+            const stopped = await store.read(personId);
+            if (
+              !stopped?.jobId ||
+              !stopped.stopId ||
+              stopped.phase !== 'stopping' ||
+              stopped.stopReason !== 'idle' ||
+              stopped.stopFreezeOwner !== row.leaseOwner ||
+              !sameDEntryAccountVm(stopped.key, binding)
+            )
+              return null;
+          }
+          return binding;
+        },
+        intervalMs: 1_000,
+        onError,
+      })
+      .finally(() => watches.delete(personId));
+    watches.set(personId, joined);
+    return joined;
+  }
+
+  async function runningControl(binding: PersonVmBinding, signal: AbortSignal) {
+    if (requireCutover) await assertDEntryCutoverOpen('account');
+    await assertPhysical(binding, signal);
+    const row = await store.read(binding.personId);
+    if (
+      !row?.jobId ||
+      row.phase !== 'running' ||
+      !sameDEntryAccountVm(row.key, binding)
+    )
+      return unavailable();
+    const port = await exactControl(row.key, row.jobId, signal);
+    return port ?? unavailable();
+  }
+
+  const runtime: PersonVmRuntimePort = {
+    async memoryGuestPlan(binding, signal, web) {
+      const plan = await input.memoryGuestPlan(binding, signal, web);
+      return {
+        ...plan,
+        files: [...plan.files, ...(await readStageAAccountGuestFiles())],
+      };
+    },
+    async start(binding, signal, scope, web) {
+      if (!web || !sameDEntryAccountVm(binding, web.receipt.binding))
+        return unavailable();
+      const profile = input.resolveLaunchProfile(binding.organizationId);
+      await input.native.attestAccountGuest(scope, profile, {
+        attachedMount: await attachedMount(scope),
+        stage: 'before-layout',
+      });
+      const employeeIds = web.receipt.endpoints.map(
+        ({ employeeInstanceId }) => employeeInstanceId,
+      );
+      if (!employeeIds.length) return unavailable();
+      const job = await scope.launch({
+        executable: '/usr/local/bin/node',
+        args: [
+          '--input-type=module',
+          '-e',
+          provisionStageAAccountGuest,
+          JSON.stringify(employeeIds),
+        ],
+        workdir: '/',
+      });
+      const exit = await job.wait(signal).catch(async (cause: unknown) => {
+        try {
+          await job.cancelAndWait(AbortSignal.timeout(10_000));
+        } catch (cleanup) {
+          throw new PersonVmError('CLEANUP_INCOMPLETE', {
+            cause: new AggregateError([cause, cleanup]),
+          });
+        }
+        throw cause;
+      });
+      if (exit.exitCode !== 0 || exit.timedOut) return unavailable();
+      await scope.assertCurrent();
+    },
+    async afterAccountPhysicalStart(binding, check, signal) {
+      await check(signal);
+      lifetime.throwIfAborted();
+      const active = AbortSignal.any([
+        signal,
+        lifetime,
+        AbortSignal.timeout(60_000),
+      ]);
+      const operation = (async () => {
+        for (;;) {
+          const result = await supervisor.acquire(binding, active);
+          active.throwIfAborted();
+          if (result.kind === 'ready') return;
+          if (result.kind !== 'waiting') return unavailable();
+          await delay(200, undefined, { signal: active, ref: false });
+        }
+      })();
+      starting.add(operation);
+      try {
+        await operation;
+      } finally {
+        starting.delete(operation);
+        // A disconnected first page must not detach the account supervisor
+        // from a job already acknowledged by the provider.
+        if (input.onSupervisorError && !lifetime.aborted)
+          void watchAccount(binding.personId, input.onSupervisorError).catch(
+            (error: unknown) => {
+              input.onSupervisorError?.(error);
+            },
+          );
+      }
+    },
+    retireAfterNativeStop: (binding, signal) =>
+      input.control.retireAfterPhysicalStop(binding, signal),
+    async assertScheduledReady(binding, signal) {
+      const port = await runningControl(binding, signal);
+      await port.assertScheduledReady(signal);
+      signal.throwIfAborted();
+    },
+    async activity(binding, signal) {
+      const port = await runningControl(binding, signal);
+      const sample = await port.activity(signal);
+      signal.throwIfAborted();
+      if (!sameDEntryAccountVm(binding, sample.binding)) return unavailable();
+      return sample;
+    },
+    async readiness(binding, signal, context, editor) {
+      const port = await runningControl(binding, signal);
+      if (!context || !editor) return unavailable();
+      return { binding, ...(await port.editor(context, editor, signal)) };
+    },
+  };
+
+  return {
+    runtime,
+    supervisor,
+    store,
+    runningControl,
+    watchAccount,
+    async close() {
+      closing.abort();
+      await Promise.allSettled([...watches.values(), ...starting]);
+    },
+    /** Build the A6 address from a Worker-authenticated business selection.
+     * The account control supplies its Workspace. A1 checks the same writer
+     * generation while looking up or pinning the root and its preset. */
+    async openWorkbenchRoot(
+      context: RequestContext,
+      binding: PersonVmBinding,
+      identity: DEntryIdentity,
+      signal: AbortSignal,
+    ) {
+      const {
+        organizationId,
+        personId,
+        workspaceId,
+        employeeInstanceId,
+        threadId,
+      } = identity;
+      if (
+        context.actor.type !== 'user' ||
+        context.actor.id !== personId ||
+        context.organizationId !== organizationId ||
+        !threadId ||
+        binding.personId !== personId ||
+        binding.organizationId !== organizationId
+      )
+        return unavailable();
+      const port = await runningControl(binding, signal);
+      const nativeWorkspaceId = port.enrollEmployee
+        ? await port.enrollEmployee(context, identity, signal)
+        : await port.employeeWorkspace(employeeInstanceId, signal);
+      if (!nativeWorkspaceId) return unavailable();
+      const root = await createEmployeeSessionAuthority(
+        port.sessions,
+        port.host,
+        requireCutover,
+      ).open(
+        context,
+        binding,
+        {
+          organizationId,
+          personId,
+          vmId: binding.vmId,
+          workspaceId,
+          employeeInstanceId,
+          threadId,
+          nativeWorkspaceId,
+          cwd: '/work/employees/' + employeeInstanceId,
+        },
+        signal,
+      );
+      const current = await runningControl(binding, signal);
+      if (
+        !sameDEntryAccountHost(port.host, current.host) ||
+        current.jobId !== port.jobId
+      )
+        return unavailable();
+      return DEntryAccountWorkbenchRootSchema.parse({
+        organizationId,
+        personId,
+        vmId: root.vmId,
+        workspaceId,
+        employeeInstanceId,
+        threadId: root.threadId,
+        nativeWorkspaceId: root.nativeWorkspaceId,
+        nativeSessionId: root.nativeSessionId,
+      });
+    },
+    async sessionAuthority(
+      context: RequestContext,
+      binding: PersonVmBinding,
+      target: DEntryEmployeeSessionTarget,
+      signal: AbortSignal,
+    ) {
+      const port = await runningControl(binding, signal);
+      const workspace = await port.employeeWorkspace(
+        target.employeeInstanceId,
+        signal,
+      );
+      if (!workspace || workspace !== target.nativeWorkspaceId)
+        return unavailable();
+      const authority = createEmployeeSessionAuthority(
+        port.sessions,
+        port.host,
+        requireCutover,
+      );
+      return {
+        open: (reuseNativeSessionId?: string) =>
+          authority.open(
+            context,
+            binding,
+            target,
+            signal,
+            reuseNativeSessionId,
+          ),
+        inherit: (parentId: string, childId: string) =>
+          authority.inherit(
+            context,
+            binding,
+            target,
+            parentId,
+            childId,
+            signal,
+          ),
+        dispatch: <T>(
+          nativeSessionId: string,
+          send: (id: string, active: AbortSignal) => Promise<T>,
+        ) =>
+          authority.dispatch(
+            context,
+            binding,
+            target,
+            nativeSessionId,
+            signal,
+            send,
+          ),
+      };
+    },
+  };
+}
+
+/** Single assembly entry for the release installer and isolated Person VM
+ * tests. Keep the four generations on the same real VM store and providers. */
+export function createStageAAccountPersonVm(
+  vm: Omit<
+    ConstructorParameters<typeof PersonVmService>[0],
+    'runtime' | 'native'
+  > & {
+    native: Native & ConstructorParameters<typeof PersonVmService>[0]['native'];
+  },
+  account: Omit<
+    Parameters<typeof createStageAAccountRuntime>[0],
+    'native' | 'vmStore' | 'disk'
+  >,
+) {
+  const assembly = createStageAAccountRuntime({
+    ...account,
+    native: vm.native,
+    vmStore: vm.store,
+    disk: vm.disk,
+  });
+  return {
+    ...assembly,
+    service: new PersonVmService({ ...vm, runtime: assembly.runtime }),
+  };
+}

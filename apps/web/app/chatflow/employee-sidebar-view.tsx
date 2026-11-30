@@ -45,7 +45,6 @@ export function EmployeeSidebarView({
   collapsed,
   onSelectSession,
   onEmployeeNavigate,
-  onEmployeeInterest,
   onPrepareSession,
   onDetails,
   archive,
@@ -66,10 +65,6 @@ export function EmployeeSidebarView({
   collapsed: boolean;
   onSelectSession: (id: string) => void;
   onEmployeeNavigate?: (instanceId: string) => void;
-  onEmployeeInterest?: (
-    id: string | undefined,
-    kind: 'pointer' | 'focus',
-  ) => void;
   onPrepareSession?: (id: string) => void;
   onDetails?: (assignmentId: string) => void;
   excludedEmployeeInstanceIds?: ReadonlySet<string>;
@@ -217,26 +212,10 @@ export function EmployeeSidebarView({
           (!pagination || pagination.loading || !!pagination.error);
         const hasMore = archive?.hasMore(group.key);
         const remaining = Math.max(0, group.sessionCount - rows.length);
-        const interest = {
-          onPointerEnter: (event: React.PointerEvent) => {
-            if (event.pointerType === 'mouse')
-              onEmployeeInterest?.(group.key, 'pointer');
-          },
-          onPointerLeave: (event: React.PointerEvent) => {
-            if (event.pointerType === 'mouse')
-              onEmployeeInterest?.(undefined, 'pointer');
-          },
-          onFocusCapture: () => onEmployeeInterest?.(group.key, 'focus'),
-          onBlurCapture: (event: React.FocusEvent) => {
-            if (!event.currentTarget.contains(event.relatedTarget))
-              onEmployeeInterest?.(undefined, 'focus');
-          },
-        };
         if (collapsed)
           return (
             <div
               className={css.railItem}
-              {...interest}
               key={group.key}
               onMouseEnter={() => setRail(group.key)}
               onMouseLeave={() => setRail(null)}
@@ -312,7 +291,6 @@ export function EmployeeSidebarView({
           <section
             key={group.key}
             className={css.group}
-            {...interest}
             aria-label={group.label}
           >
             <div

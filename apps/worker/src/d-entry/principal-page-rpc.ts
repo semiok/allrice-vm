@@ -39,7 +39,7 @@ const reply = (rpcId: string, result: object) => ({
   result,
 });
 
-function encodeResult(
+export function encodeResult(
   rpcId: string,
   value: JsonValue | undefined,
   bytes: DEntryPageNativeResult['attachments'],
@@ -56,7 +56,7 @@ function encodeResult(
   return new Response(parts);
 }
 
-function encodeScopedResult(
+export function encodeScopedResult(
   rpcId: string,
   result: Awaited<ReturnType<DEntryPrincipalControlScope['invoke']>>,
 ) {

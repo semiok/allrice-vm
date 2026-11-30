@@ -207,6 +207,24 @@ function observeSinglePrompt(signal: AbortSignal) {
 }
 
 it.skipIf(!cli)(
+  'keeps the real rc.2 session controller at Ready under account profile restrictions',
+  { tags: [tag], timeout: 30000 },
+  async () => {
+    const f = await setupNativeWebFixture(cli, roots, cleanup, undefined, {
+      accountRestrictions: true,
+    });
+    const signal = AbortSignal.timeout(15000);
+    expect(f.owner.controlReady()).toBe(true);
+    const root = await f.owner.createRootFor(f.context, {}, signal);
+    const sessions = await f.owner.readSessions(signal);
+    if (!sessions.ok) throw Error('Account profile did not expose sessions');
+    expect(sessions.value.items).toEqual([
+      expect.objectContaining({ sessionId: root.value.sessionId }),
+    ]);
+  },
+);
+
+it.skipIf(!cli)(
   'links outer and native blank sessions to the same real rc.2 workspace before workspace/follow',
   { tags: [tag], timeout: 30000 },
   async () => {

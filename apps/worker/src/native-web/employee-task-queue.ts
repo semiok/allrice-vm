@@ -1,0 +1,476 @@
+import type {
+  DEntryEmployeeSessionBinding,
+  RequestContext,
+} from '@allrice/contracts';
+import {
+  assertDEntryTaskNativeAcceptance,
+  DataAccessError,
+  DEntryEmployeeVmUnavailableError,
+  EmployeeInstanceError,
+  readDEntryEmployeeSessionOrigin,
+  type DEntryTaskCheckpoint,
+  type DEntryTaskClaim,
+  type DEntryTaskHost,
+  type DEntryTaskNativeAcceptance,
+  type DEntryTaskNoAcceptance,
+  type DEntryTaskQueue,
+} from '@allrice/database';
+import {
+  createDEntryEmployeeSessionGate,
+  type DEntryEmployeeSessionNativePort,
+} from '@allrice/d-entry-principal/policy';
+import { ApiSessionNotFound } from '@deepseek-ai/dsh-api-session-controller';
+import type { createEmployeeSessionAuthority } from './employee-session-authority.js';
+
+type Witness = Readonly<{
+  executionId: string;
+  attemptId: string;
+  receiptId: string;
+}>;
+export type DEntryTaskInboxReceipt = Witness &
+  (
+    | (Readonly<{ kind: 'accepted' }> & DEntryTaskNativeAcceptance)
+    | Readonly<{ kind: 'not-accepted'; retryable: boolean }>
+  );
+export type DEntryTaskTerminalReceipt = Witness &
+  Readonly<{
+    kind: 'succeeded' | 'failed';
+    acceptance: DEntryTaskNativeAcceptance;
+  }>;
+export type DEntryTaskRecoveryObservation =
+  | DEntryTaskInboxReceipt
+  | DEntryTaskTerminalReceipt
+  | (Witness &
+      Readonly<{
+        kind: 'checkpoint';
+        checkpointId: string;
+        acceptance: DEntryTaskNativeAcceptance;
+      }>)
+  | Readonly<{ kind: 'unknown' }>;
+
+/** A8 binds this to the actual native inbox and A3 supervisor. Use task.id as
+ * execution identity and task.attempt.attemptId for the exact attempted write.
+ * A failed transport, timeout or lost caller is never a not-accepted receipt.
+ * observe is read-only; not-accepted requires positive no-effect proof. A
+ * recovery accepted means hosted by the current generation. A
+ * checkpoint must prove the durable native position and resolved side effects.
+ * resume continues that checkpoint without replaying the original input. */
+export interface DEntryTaskNativeInbox {
+  send(
+    task: DEntryTaskClaim,
+    signal: AbortSignal,
+  ): Promise<DEntryTaskInboxReceipt>;
+  observe(
+    task: DEntryTaskClaim,
+    signal: AbortSignal,
+  ): Promise<DEntryTaskRecoveryObservation>;
+  resume(
+    task: DEntryTaskClaim,
+    checkpointId: string,
+    signal: AbortSignal,
+  ): Promise<DEntryTaskInboxReceipt>;
+}
+
+/** A5 supplies its noninteractive occurrence and current business authority
+ * while A3 supplies the Host lifetime. withCurrent retains that fence through
+ * the joined inbox call. Never synthesize a login session for a schedule. */
+export interface DEntryTaskScheduleAuthority {
+  withCurrent<T>(
+    host: DEntryTaskHost,
+    binding: DEntryEmployeeSessionBinding,
+    occurrenceId: string,
+    signal: AbortSignal,
+    operation: (active: AbortSignal) => Promise<T>,
+  ): Promise<T>;
+}
+
+/** A5 revalidates an already accepted execution and its checkpoint against
+ * current business authority. Recovery does not borrow a browser login. */
+export interface DEntryTaskRecoveryAuthority {
+  withCurrent<T>(
+    host: DEntryTaskHost,
+    binding: DEntryEmployeeSessionBinding,
+    task: DEntryTaskClaim,
+    checkpoint: DEntryTaskCheckpoint,
+    signal: AbortSignal,
+    operation: (active: AbortSignal) => Promise<T>,
+  ): Promise<T>;
+}
+
+function assertWitness(task: DEntryTaskClaim, witness: Witness) {
+  if (
+    witness.executionId !== task.id ||
+    witness.attemptId !== task.attempt?.attemptId ||
+    typeof witness.receiptId !== 'string' ||
+    !witness.receiptId ||
+    witness.receiptId.length > 256
+  )
+    throw Error('D_ENTRY_TASK_RECEIPT_MISMATCH');
+}
+
+function isDenied(error: unknown) {
+  if (error instanceof DEntryEmployeeVmUnavailableError) return false;
+  return (
+    error instanceof ApiSessionNotFound ||
+    (error instanceof DataAccessError &&
+      (error.code === 'authorization_denied' || error.code === 'not_found')) ||
+    (error instanceof EmployeeInstanceError &&
+      error.code === 'instance_archived') ||
+    (error instanceof Error &&
+      error.message === 'PRINCIPAL_EMPLOYEE_SESSION_DENIED')
+  );
+}
+
+/** A per-account Host seam. A8 routes every new root input here, uses the same
+ * original execution ID for resume and connects terminal and idle observers. */
+export function createEmployeeTaskDispatcher(input: {
+  host: DEntryTaskHost;
+  lifetime: AbortSignal;
+  queue: DEntryTaskQueue;
+  sessionAuthority: Pick<
+    ReturnType<typeof createEmployeeSessionAuthority>,
+    'dispatch'
+  >;
+  sessionNative: DEntryEmployeeSessionNativePort;
+  scheduleAuthority: DEntryTaskScheduleAuthority;
+  recoveryAuthority: DEntryTaskRecoveryAuthority;
+  nativeInbox: DEntryTaskNativeInbox;
+  readOrigin?: typeof readDEntryEmployeeSessionOrigin;
+}) {
+  const {
+    host,
+    lifetime,
+    queue,
+    sessionAuthority,
+    scheduleAuthority,
+    recoveryAuthority,
+    nativeInbox,
+  } = input;
+  const readOrigin = input.readOrigin ?? readDEntryEmployeeSessionOrigin;
+  const gate = createDEntryEmployeeSessionGate(input.sessionNative);
+
+  async function guardedSend(
+    task: DEntryTaskClaim,
+    signal: AbortSignal,
+    send: (active: AbortSignal) => Promise<DEntryTaskInboxReceipt>,
+    checkpoint?: DEntryTaskCheckpoint,
+  ) {
+    const origin = await readOrigin(task);
+    if (
+      !origin ||
+      origin.binding.parentNativeSessionId !== null ||
+      origin.binding.threadId !== task.threadId ||
+      origin.binding.employeeInstanceId !== task.employeeInstanceId ||
+      origin.binding.workspaceId !== task.workspaceId
+    )
+      throw new DataAccessError('authorization_denied');
+    const { binding, preset } = origin;
+    if (!checkpoint && task.source === 'prompt') {
+      if (!task.loginSessionId)
+        throw new DataAccessError('authorization_denied');
+      // All authority comes from the original live login row and A1's current
+      // checks. No stored claims or copied cookie authorizes a later dispatch.
+      const context: RequestContext = {
+        requestId: task.id,
+        sessionId: task.loginSessionId,
+        actor: { type: 'user', id: task.personId },
+        organizationId: task.organizationId,
+        workspaceId: task.workspaceId,
+        memberships: [],
+        authenticatedAt: new Date().toISOString(),
+      };
+      return sessionAuthority.dispatch(
+        context,
+        host,
+        binding,
+        task.nativeSessionId,
+        signal,
+        (_id, active) => send(active),
+      );
+    }
+    const withCurrent = <T>(operation: (active: AbortSignal) => Promise<T>) =>
+      checkpoint
+        ? recoveryAuthority.withCurrent(
+            host,
+            binding,
+            task,
+            checkpoint,
+            signal,
+            operation,
+          )
+        : scheduleAuthority.withCurrent(
+            host,
+            binding,
+            task.requestId,
+            signal,
+            operation,
+          );
+    await withCurrent(async (active) => active.throwIfAborted());
+    await gate.beforeDispatch(binding, preset, signal, () =>
+      withCurrent(async (active) => active.throwIfAborted()),
+    );
+    return withCurrent(async (active) => {
+      await gate.assertPreset(binding, active);
+      active.throwIfAborted();
+      return send(active);
+    });
+  }
+
+  function settleUnacceptedDispatch(
+    task: DEntryTaskClaim,
+    proof: DEntryTaskNoAcceptance,
+  ) {
+    return proof.receiptId && !proof.retryable
+      ? queue.terminal(host, task, 'failed', proof.receiptId)
+      : queue.unsent(host, task, proof.retryable, proof.receiptId ?? undefined);
+  }
+
+  async function disposeRejection(
+    task: DEntryTaskClaim,
+    receipt: Extract<DEntryTaskInboxReceipt, { kind: 'not-accepted' }>,
+  ) {
+    const proof = {
+      retryable: receipt.retryable,
+      receiptId: receipt.receiptId,
+    };
+    await queue.noteNoAcceptance(host, task, proof);
+    if (task.attempt?.operation === 'resume')
+      await queue.uncertain(host, task, receipt.receiptId);
+    else await settleUnacceptedDispatch(task, proof);
+  }
+
+  async function dispatch(
+    task: DEntryTaskClaim,
+    signal: AbortSignal,
+    checkpoint?: DEntryTaskCheckpoint,
+    notAcceptedReceiptId?: string,
+  ): Promise<boolean> {
+    const armed = await queue.arm(
+      host,
+      task,
+      checkpoint ? 'resume' : 'dispatch',
+      checkpoint,
+      notAcceptedReceiptId,
+    );
+    if (!armed) return false;
+    let invoked = false;
+    try {
+      const receipt = await guardedSend(
+        armed,
+        signal,
+        (active) => {
+          active.throwIfAborted();
+          invoked = true;
+          return checkpoint
+            ? nativeInbox.resume(armed, checkpoint.checkpointId, active)
+            : nativeInbox.send(armed, active);
+        },
+        checkpoint,
+      );
+      assertWitness(armed, receipt);
+      switch (receipt.kind) {
+        case 'accepted':
+          await queue.accepted(host, armed, receipt);
+          break;
+        case 'not-accepted':
+          await disposeRejection(armed, receipt);
+          break;
+        default:
+          throw Error('D_ENTRY_TASK_RECEIPT_MISMATCH');
+      }
+      return true;
+    } catch (error) {
+      // Keep a durable dispatching marker if the database is unreachable.
+      // Preserve the original error even if recording uncertainty also fails.
+      try {
+        if (invoked || checkpoint) await queue.uncertain(host, armed);
+        else {
+          const proof = { retryable: !isDenied(error), receiptId: null };
+          // The frozen VM may reject the A3 writer until idle stop unwinds.
+          // Persist the local no-call proof first, without releasing quota.
+          await queue.noteNoAcceptance(host, armed, proof);
+          await settleUnacceptedDispatch(armed, proof);
+        }
+      } catch (settlementError) {
+        throw new AggregateError(
+          [error, settlementError],
+          'D_ENTRY_TASK_SETTLEMENT_FAILED',
+        );
+      }
+      throw error;
+    }
+  }
+
+  async function reconcile(task: DEntryTaskClaim, signal: AbortSignal) {
+    try {
+      const proof = task.noAcceptance;
+      if (proof && task.attempt?.operation === 'dispatch') {
+        await settleUnacceptedDispatch(task, proof);
+        return;
+      }
+      if (proof?.retryable && proof.receiptId && task.checkpoint) {
+        await dispatch(task, signal, task.checkpoint, proof.receiptId);
+        return;
+      }
+      const observed = await nativeInbox.observe(task, signal);
+      if (observed.kind === 'unknown') {
+        await queue.uncertain(host, task);
+        return;
+      }
+      assertWitness(task, observed);
+      switch (observed.kind) {
+        case 'not-accepted':
+          if (
+            observed.retryable === true &&
+            task.attempt?.operation === 'resume' &&
+            task.checkpoint
+          )
+            await dispatch(task, signal, task.checkpoint, observed.receiptId);
+          else await disposeRejection(task, observed);
+          break;
+        case 'accepted':
+          await queue.accepted(host, task, observed);
+          break;
+        case 'checkpoint':
+          if (
+            !task.attempt ||
+            typeof observed.checkpointId !== 'string' ||
+            !observed.checkpointId ||
+            observed.checkpointId.length > 256
+          )
+            throw Error('D_ENTRY_TASK_INVALID_CHECKPOINT');
+          assertDEntryTaskNativeAcceptance(observed.acceptance);
+          if (
+            task.attempt.messageId !== null &&
+            (task.attempt.messageId !== observed.acceptance.messageId ||
+              (task.attempt.cursor ?? 0) > observed.acceptance.cursor)
+          )
+            throw Error('D_ENTRY_TASK_RECEIPT_MISMATCH');
+          await dispatch(task, signal, {
+            checkpointId: observed.checkpointId,
+            source: {
+              ...task.attempt,
+              receiptId: observed.acceptance.receiptId,
+              messageId: observed.acceptance.messageId,
+              cursor: observed.acceptance.cursor,
+            },
+            evidenceId: observed.receiptId,
+          });
+          break;
+        case 'succeeded':
+        case 'failed':
+          assertDEntryTaskNativeAcceptance(observed.acceptance);
+          await queue.terminal(
+            host,
+            task,
+            observed.kind,
+            observed.receiptId,
+            observed.acceptance,
+          );
+          break;
+        default:
+          throw Error('D_ENTRY_TASK_RECEIPT_MISMATCH');
+      }
+    } catch (error) {
+      try {
+        await queue.uncertain(host, task);
+      } catch (settlementError) {
+        throw new AggregateError(
+          [error, settlementError],
+          'D_ENTRY_TASK_SETTLEMENT_FAILED',
+        );
+      }
+      throw error;
+    }
+  }
+
+  return {
+    async dispatchOne(signal: AbortSignal) {
+      const active = AbortSignal.any([lifetime, signal]);
+      active.throwIfAborted();
+      const unaccepted = await queue.readUnacceptedDispatch(host);
+      if (unaccepted?.noAcceptance)
+        return settleUnacceptedDispatch(unaccepted, unaccepted.noAcceptance);
+      const next = await queue.reserve(host);
+      if (!next) return false;
+      return dispatch(next, active);
+    },
+    async recoverOne(signal: AbortSignal) {
+      const active = AbortSignal.any([lifetime, signal]);
+      active.throwIfAborted();
+      const recovered = await queue.recoverNext(host);
+      if (!recovered) return false;
+      if (recovered.kind === 'reconcile')
+        await reconcile(recovered.task, active);
+      return true;
+    },
+    /** The native log owns terminal status, including an already delivered
+     * schedule admitted at model ingress. A missing read does not release
+     * the account or Session slot. A native terminal may precede the A5
+     * disposition, including after recovery; observe until both settle. */
+    async observeRunning(signal: AbortSignal) {
+      const active = AbortSignal.any([lifetime, signal]);
+      active.throwIfAborted();
+      const observedAttempts = (await queue.readActiveAttempts(host)).filter(
+        (task) =>
+          task.state === 'running' ||
+          task.state === 'recovering' ||
+          task.state === 'uncertain',
+      );
+      await Promise.all(
+        observedAttempts.map(async (task) => {
+          const observed = await nativeInbox
+            .observe(task, active)
+            .catch((error: unknown) => {
+              if (active.aborted) throw error;
+              // The next observation can retry this read on the same generation.
+              return null;
+            });
+          if (observed?.kind !== 'succeeded' && observed?.kind !== 'failed')
+            return;
+          assertWitness(task, observed);
+          assertDEntryTaskNativeAcceptance(observed.acceptance);
+          await queue.terminal(
+            host,
+            task,
+            observed.kind,
+            observed.receiptId,
+            observed.acceptance,
+          );
+        }),
+      );
+    },
+    async recheckUncertain(executionId: string, signal: AbortSignal) {
+      const active = AbortSignal.any([lifetime, signal]);
+      active.throwIfAborted();
+      const task = await queue.reconcileUncertain(host, executionId);
+      if (!task) return false;
+      await reconcile(task, active);
+      return true;
+    },
+    /** Only the supervisor that has joined the previous sender/observer can
+     * call this. A caller timeout or transport closure is not a join. */
+    async recheckJoinedAttempt(joined: DEntryTaskClaim, signal: AbortSignal) {
+      const active = AbortSignal.any([lifetime, signal]);
+      active.throwIfAborted();
+      if (!joined.attempt) return false;
+      const task = await queue.reconcileUncertain(host, joined.id, joined);
+      if (!task) return false;
+      await reconcile(task, active);
+      return true;
+    },
+    finish(task: DEntryTaskClaim, receipt: DEntryTaskTerminalReceipt) {
+      assertWitness(task, receipt);
+      if (receipt.kind !== 'succeeded' && receipt.kind !== 'failed')
+        throw Error('D_ENTRY_TASK_RECEIPT_MISMATCH');
+      assertDEntryTaskNativeAcceptance(receipt.acceptance);
+      return queue.terminal(
+        host,
+        task,
+        receipt.kind,
+        receipt.receiptId,
+        receipt.acceptance,
+      );
+    },
+  };
+}

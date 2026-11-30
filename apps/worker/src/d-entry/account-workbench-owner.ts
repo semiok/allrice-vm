@@ -1,0 +1,411 @@
+import { randomUUID } from 'node:crypto';
+import {
+  sameDEntryAccountHost,
+  type DEntryAccountBootstrap,
+  type DEntryAccountWorkbenchRoot,
+  type DEntryAccountHostKey,
+  type DEntryIdentity,
+  type DEntrySelectionInput,
+  type RequestContext,
+} from '@allrice/contracts';
+import {
+  authorizeSessionHistoryOwner,
+  DataAccessError,
+  EmployeeInstanceError,
+  openDEntryAccountThread,
+  readDEntryAccountDirectory,
+  requireDEntryNativeIdentity,
+  subscribeDEntryEmployeeArchive,
+  writeDEntryAccountSessionMetadata,
+} from '@allrice/database';
+import type { createStageAAccountPersonVm } from '../native-web/account-runtime.js';
+import type { createAccountTaskRuntime } from '../native-web/account-task-runtime.js';
+import type {
+  DEntryAccountDocument,
+  DEntryAccountWorkbenchOwner,
+} from './account-workbench-http.js';
+import { DEntryNativeUnavailable } from './native-owner.js';
+import { nativeSessionActiveFailure } from './session-change.js';
+
+type NativeCarrier = Pick<DEntryAccountDocument, 'bundle' | 'mux' | 'rpc'> &
+  Readonly<{
+    host: DEntryAccountHostKey;
+    jobId: string;
+    profile: DEntryAccountBootstrap['profile'];
+    revoked: AbortSignal;
+    assertCurrent(context: RequestContext, signal: AbortSignal): Promise<void>;
+    setSelection?(selection: DEntryAccountWorkbenchRoot): void;
+    task: Pick<ReturnType<typeof createAccountTaskRuntime>, 'prompt'>;
+    close(): Promise<void>;
+  }>;
+
+/** Supplies a sealed profile and scoped native operations for a resolved Host.
+ * The physical job ID and exact A3 key originate in account-runtime. */
+export type OpenAccountNativeCarrier = (input: {
+  host: DEntryAccountHostKey;
+  jobId: string;
+  context: RequestContext;
+  workspaceId: string;
+  signal: AbortSignal;
+  initial: DEntryAccountWorkbenchRoot;
+}) => Promise<NativeCarrier>;
+
+export function routeDEntryAccountWorkbenchRpc(
+  carrier: Pick<NativeCarrier, 'rpc'> & {
+    task: Pick<NativeCarrier['task'], 'prompt'>;
+  },
+): DEntryAccountDocument['rpc'] {
+  return (context, request, signal) =>
+    request.endpoint === 'session/prompt'
+      ? carrier.task.prompt(context, request.envelope, signal)
+      : carrier.rpc(context, request, signal);
+}
+
+const denied = () => new DataAccessError('authorization_denied');
+const reconnectGraceMs = 60_000;
+
+/** Real business-side producer of the A6 documents. The injected carrier must
+ * come from the joined authenticated Guest and A4/A5, never the old page mux. */
+export function createStageAAccountWorkbenchOwner(input: {
+  runtime: ReturnType<typeof createStageAAccountPersonVm>;
+  openCarrier: OpenAccountNativeCarrier;
+  startVm?: (
+    context: RequestContext,
+    identity: DEntryIdentity,
+    signal: AbortSignal,
+  ) => Promise<unknown>;
+  lifetime: AbortSignal;
+}) {
+  const closing = new AbortController();
+  const lifetime = AbortSignal.any([input.lifetime, closing.signal]);
+  const documents = new Map<string, DEntryAccountDocument>();
+  const joined = new Set<Promise<void>>();
+  const { runtime } = input;
+
+  const owner: DEntryAccountWorkbenchOwner = {
+    async bootstrap(context, selection, signal) {
+      const caller = AbortSignal.any([signal, lifetime]);
+      caller.throwIfAborted();
+      const initial = await openDEntryAccountThread(
+        context,
+        selection,
+        undefined,
+        caller,
+      );
+      const identity = await requireDEntryNativeIdentity(context, initial);
+      // No employee-selected DSH launch. The existing VM authority starts
+      // physical compute and the A3 runtime establishes one account job.
+      if (input.startVm) await input.startVm(context, identity, caller);
+      else await runtime.service.start(context, caller);
+      const binding = await runtime.service.resolve(context, caller);
+      const control = await runtime.runningControl(binding, caller);
+      const root = await runtime.openWorkbenchRoot(
+        context,
+        binding,
+        identity,
+        caller,
+      );
+      const carrier = await input.openCarrier({
+        initial: root,
+        host: control.host,
+        jobId: control.jobId,
+        context,
+        workspaceId: selection.workspaceId,
+        signal: caller,
+      });
+      const documentStop = new AbortController();
+      const revoked = AbortSignal.any([
+        lifetime,
+        documentStop.signal,
+        carrier.revoked,
+      ]);
+      const accountId = randomUUID();
+      const scope = {
+        accountId,
+        organizationId: identity.organizationId,
+        workspaceId: identity.workspaceId,
+      };
+      let pendingClose: Promise<void> | undefined;
+      let pendingRetirement: Promise<void> | undefined;
+      let detachTimer: ReturnType<typeof setTimeout> | undefined;
+      let retiring = false;
+      const writes = new Set<Promise<unknown>>();
+      function dispose() {
+        clearTimeout(detachTimer);
+        detachTimer = undefined;
+        documents.delete(accountId);
+        if (!pendingClose) {
+          pendingClose = Promise.allSettled([...writes]).then(() =>
+            carrier.close(),
+          );
+          joined.add(pendingClose);
+          const closed = pendingClose;
+          // Preserve a failed close as evidence for the owner shutdown.
+          void closed.then(
+            () => joined.delete(closed),
+            () => {},
+          );
+        }
+        return pendingClose;
+      }
+      const revoke = () => {
+        void dispose().catch(() => {});
+      };
+      revoked.addEventListener('abort', revoke, { once: true });
+
+      function retire() {
+        if (pendingRetirement) return pendingRetirement;
+        retiring = true;
+        clearTimeout(detachTimer);
+        detachTimer = undefined;
+        documents.delete(accountId);
+        pendingRetirement = Promise.allSettled([...writes]).then(async () => {
+          documentStop.abort();
+          await dispose();
+        });
+        return pendingRetirement;
+      }
+
+      function setConnected(connected: boolean) {
+        clearTimeout(detachTimer);
+        detachTimer = undefined;
+        // Keep the same authorized document during an ordinary native reconnect.
+        // A failed bootstrap or a permanently disconnected tab cannot pin it.
+        if (!connected && !revoked.aborted && !retiring)
+          detachTimer = setTimeout(() => {
+            // dispose tracks a failed close for the owner shutdown.
+            void retire().catch(() => {});
+          }, reconnectGraceMs).unref();
+      }
+
+      async function assertCurrent(next: RequestContext, signal: AbortSignal) {
+        const active = AbortSignal.any([signal, revoked]);
+        active.throwIfAborted();
+        if (
+          retiring ||
+          next.actor.type !== 'user' ||
+          next.actor.id !== identity.personId ||
+          next.sessionId !== context.sessionId ||
+          next.organizationId !== scope.organizationId ||
+          next.workspaceId !== scope.workspaceId
+        )
+          throw denied();
+        await runtime.service.assertCurrentBinding(next, binding, active);
+        const current = await runtime.runningControl(binding, active);
+        if (
+          !sameDEntryAccountHost(current.host, control.host) ||
+          current.jobId !== control.jobId
+        )
+          throw denied();
+        await carrier.assertCurrent(next, active);
+        active.throwIfAborted();
+      }
+
+      let revision = 0;
+      let selectionOrder = 0;
+      let activeSelection: DEntrySelectionInput = initial;
+      async function directory(next: RequestContext, signal: AbortSignal) {
+        const mark = ++revision;
+        await assertCurrent(next, signal);
+        const result = await readDEntryAccountDirectory(
+          next,
+          activeSelection,
+          binding.vmId,
+          signal,
+          { allowArchivedAnchor: true },
+        );
+        await assertCurrent(next, signal);
+        return { revision: mark, ...result };
+      }
+
+      try {
+        if (
+          !sameDEntryAccountHost(carrier.host, control.host) ||
+          carrier.jobId !== control.jobId
+        )
+          throw denied();
+        await assertCurrent(context, caller);
+        const snapshot = await directory(context, caller);
+        const document: DEntryAccountDocument = {
+          scope,
+          personId: identity.personId,
+          loginSessionId: context.sessionId,
+          vmId: binding.vmId,
+          revoked,
+          setConnected,
+          retire,
+          assertCurrent,
+          directory,
+          async select(next, { selection, operationId }, signal) {
+            const order = ++selectionOrder;
+            await assertCurrent(next, signal);
+            const chosen = await openDEntryAccountThread(
+              next,
+              selection,
+              operationId,
+              signal,
+            );
+            const identity = await requireDEntryNativeIdentity(next, chosen);
+            const root = await runtime.openWorkbenchRoot(
+              next,
+              binding,
+              identity,
+              signal,
+            );
+            await assertCurrent(next, signal);
+            // Read by the newly authorized selection. Avoid returning a root
+            // for a later, concurrent change of focus.
+            const snapshot = await readDEntryAccountDirectory(
+              next,
+              chosen,
+              binding.vmId,
+              signal,
+            );
+            await assertCurrent(next, signal);
+            if (order !== selectionOrder) throw denied();
+            activeSelection = chosen;
+            carrier.setSelection?.(root);
+            return {
+              threadId: chosen.threadId,
+              directory: { revision: ++revision, ...snapshot },
+            };
+          },
+          changeSession(next, { selection, change }, signal) {
+            if (retiring) throw denied();
+            const operation = (async (): ReturnType<
+              NonNullable<DEntryAccountDocument['changeSession']>
+            > => {
+              await assertCurrent(next, signal);
+              const current = await runtime.runningControl(binding, signal);
+              if (
+                !current.history ||
+                !sameDEntryAccountHost(control.host, current.host) ||
+                control.jobId !== current.jobId
+              )
+                throw new DEntryNativeUnavailable();
+              const history = current.history;
+              const session = () =>
+                authorizeSessionHistoryOwner(
+                  next,
+                  selection.workspaceId,
+                  selection.threadId,
+                );
+              const before = await session();
+              if (
+                before.employeeInstanceId !== selection.employeeInstanceId ||
+                before.visibility !== 'private'
+              )
+                throw denied();
+              let result;
+              try {
+                result = await writeDEntryAccountSessionMetadata(
+                  next,
+                  selection,
+                  control.host,
+                  change,
+                  signal,
+                  async (id, active, beforeNativeWrite) => {
+                    if ('title' in change) {
+                      // An explicit rename pins even an identical automatic title.
+                      await beforeNativeWrite();
+                      await history.rename(id, change.title, active);
+                      const title = await history.readTitle(id, active);
+                      if (title === undefined)
+                        throw new DEntryNativeUnavailable();
+                      return { title };
+                    }
+                    const archived = await history.readArchived(id, active);
+                    if (archived === change.archived) return { archived };
+                    await beforeNativeWrite();
+                    try {
+                      await history.archive(
+                        id,
+                        change.archived,
+                        'stopActivity' in change && !!change.stopActivity,
+                        active,
+                      );
+                    } catch (error) {
+                      const fault = nativeSessionActiveFailure.safeParse(error);
+                      if (
+                        change.archived &&
+                        !change.stopActivity &&
+                        fault.success
+                      )
+                        return { activity: fault.data.details.activity };
+                      throw error;
+                    }
+                    return { archived: await history.readArchived(id, active) };
+                  },
+                );
+              } catch (error) {
+                if (
+                  'archived' in change &&
+                  error instanceof EmployeeInstanceError &&
+                  error.code === 'instance_archived'
+                )
+                  return { state: 'employee_archived' };
+                throw error;
+              }
+              await assertCurrent(next, signal);
+              return result
+                ? { state: 'active', activity: result.activity }
+                : { state: 'changed', session: await session() };
+            })();
+            writes.add(operation);
+            const joined = () => writes.delete(operation);
+            void operation.then(joined, joined);
+            return operation;
+          },
+          rpc: routeDEntryAccountWorkbenchRpc(carrier),
+          bundle: (request, active) => carrier.bundle(request, active),
+          async mux(request) {
+            const unsubscribe = await subscribeDEntryEmployeeArchive(
+              identity,
+              async () => {},
+              request.signal,
+              async () => {
+                const current = await request.current(request.signal);
+                await request.publish(await directory(current, request.signal));
+              },
+            );
+            try {
+              // A change between the upgrade snapshot and LISTEN is covered
+              // by the first read after the subscription is live.
+              const current = await request.current(request.signal);
+              await request.publish(await directory(current, request.signal));
+              await carrier.mux(request);
+            } finally {
+              await unsubscribe();
+            }
+          },
+        };
+        caller.throwIfAborted();
+        revoked.throwIfAborted();
+        documents.set(accountId, document);
+        setConnected(false);
+        return {
+          accountId,
+          vmId: binding.vmId,
+          initial,
+          profile: carrier.profile,
+          directory: snapshot,
+        };
+      } catch (error) {
+        documentStop.abort();
+        await dispose();
+        throw error;
+      }
+    },
+    lookup(id) {
+      if (lifetime.aborted) throw new DEntryNativeUnavailable();
+      return documents.get(id);
+    },
+  };
+
+  return Object.assign(owner, {
+    async close() {
+      closing.abort();
+      await Promise.all([...joined]);
+    },
+  });
+}

@@ -39,7 +39,6 @@ export interface DEntryNativeDataPort {
     signal: AbortSignal,
     expectedBinding?: PersonVmBinding,
     reportCapacity?: ReportPrewarmCapacity,
-    onReleased?: () => void,
   ): Promise<AbortSignal>;
   /** Hot-start only this authorized employee on the page's running binding.
    * Does not open an editor or provision a VM. */

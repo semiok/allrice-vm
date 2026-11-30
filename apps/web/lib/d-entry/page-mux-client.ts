@@ -37,7 +37,7 @@ export type NativePageSocket = Pick<
 // rc.2 expects WebSocket readyState values. The borrowed socket has no
 // dependency on the iframe's potentially wrapped WebSocket constructor.
 const connecting = 0;
-export const nativePageSocketOpen = 1;
+const open = 1;
 const closed = 3;
 const attachRetryMs = 250;
 
@@ -88,16 +88,16 @@ export function borrowPageMux(
       port1.close();
     } else if (data?.type === 'close') {
       finish();
-    } else if (data?.type === 'scope' && readyState === nativePageSocketOpen) {
+    } else if (data?.type === 'scope' && readyState === open) {
       applyScope?.(data.issued);
     } else if (data?.type === 'open' && readyState === connecting) {
-      readyState = nativePageSocketOpen;
+      readyState = open;
       stopOffering();
       events.dispatchEvent(new Event('open'));
     } else if (
       data?.type === 'frame' &&
       typeof data.data === 'string' &&
-      readyState === nativePageSocketOpen
+      readyState === open
     ) {
       const frame = parseRemoteStreamServerMessage(data.data);
       if (frame.type === 'end' || frame.type === 'error')
@@ -149,7 +149,7 @@ export function borrowPageMux(
     send(data) {
       if (
         typeof data !== 'string' ||
-        readyState !== nativePageSocketOpen ||
+        readyState !== open ||
         suspended ||
         (!canSendInput() &&
           parseRemoteStreamClientMessage(data).type === 'item')

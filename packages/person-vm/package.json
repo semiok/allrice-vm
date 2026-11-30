@@ -8,6 +8,10 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
+    "./linux-account-guest": {
+      "types": "./dist/linux-account-guest.d.ts",
+      "default": "./dist/linux-account-guest.js"
+    },
     "./admission": {
       "types": "./dist/admission.d.ts",
       "default": "./dist/admission.js"

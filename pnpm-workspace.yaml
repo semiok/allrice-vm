@@ -133,6 +133,5 @@ overrides:
   '@deepseek-ai/dsh-office-to-pdf@0.2.1-rc.2>@deepseek-ai/libreoffice-kit': 0.1.5
   'zustand@4.4.7>use-sync-external-store': 1.6.0
 patchedDependencies:
-  '@deepseek-ai/dsh-client-ui-layout@0.2.1-rc.2': patches/dsh-custom/layout-no-sidebar.patch
   'next@16.2.1': patches/next@16.2.1.patch
   'postgres@3.4.9': patches/postgres@3.4.9.patch

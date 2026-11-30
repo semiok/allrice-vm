@@ -159,7 +159,7 @@ export class PersonVmAdmissionHost
         assertAuthority: (signal: AbortSignal) => Promise<void>,
         signal: AbortSignal,
       ): Promise<boolean>;
-      idleStopped(binding: PersonVmBinding): void;
+      idleStopped(binding: PersonVmBinding): void | Promise<void>;
       startOwned(
         context: RequestContext,
         lease: VmLease,
@@ -2020,6 +2020,6 @@ export class PersonVmAdmissionHost
         this.idle.delete(binding.personId);
         throw error;
       });
-    if (stopped) this.options.idleStopped(binding);
+    if (stopped) await this.options.idleStopped(binding);
   }
 }

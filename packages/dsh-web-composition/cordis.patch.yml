@@ -1,10 +1,4 @@
-# Use the verified pnpm-patched browser contribution from the sealed profile.
-# The upstream Host half is a no-op; the readonly DSH installation stays intact.
-- id: ui-layout
-  disabled: true
 - insert:
-    - id: allrice-controlled-ui-layout
-      name: ./dist/native-layout/lib/index.js
     - id: allrice-web-composition
       name: '@allrice/dsh-web-composition'
     - id: allrice-settings-models-host

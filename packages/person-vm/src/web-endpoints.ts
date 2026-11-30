@@ -246,6 +246,15 @@ function receipt(
     }),
   });
 }
+export async function readPreparedWebEndpoints(
+  directory: string,
+  binding: PersonVmBinding,
+) {
+  const manifest = await read(directory, binding);
+  if (!manifest) return invalid();
+  return receipt(binding, manifest);
+}
+
 export async function assertPreparedWebEndpoints(
   directory: string,
   binding: PersonVmBinding,

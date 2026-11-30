@@ -69,7 +69,6 @@ export function openNativePageCarrier(
   options: {
     warm?: boolean;
     reconnect?: DEntryPageReconnect;
-    backgroundSource?: string;
     onDisconnected?: () => boolean;
     onSkillsRefreshed?: (scopeId: string, muxGeneration: number) => void;
     onDirectoryChanged?: (scopeId: string) => void;
@@ -128,7 +127,6 @@ export function openNativePageCarrier(
     send({ type: 'end' });
   }
   function stopProbing() {
-    document.removeEventListener('visibilitychange', dispatchOpen);
     window.clearTimeout(probeTimer);
     probeTimer = undefined;
     document.removeEventListener('visibilitychange', probe);
@@ -204,35 +202,33 @@ export function openNativePageCarrier(
     return reason;
   }
   let failure: unknown;
-  function dispatchOpen() {
-    if (requested || socket.readyState !== WebSocket.OPEN) return;
-    if (options.backgroundSource && document.visibilityState !== 'visible') {
-      document.addEventListener('visibilitychange', dispatchOpen);
-      return;
-    }
-    document.removeEventListener('visibilitychange', dispatchOpen);
-    try {
-      if (options.reconnect && socket.protocol !== dEntryPageReconnectProtocol)
-        throw new EmployeeEntryError(503);
-      send({
-        type: 'open',
-        endpoint: '$d-entry/page',
-        payload: {
-          args: {
-            reuseEmployee: true,
-            ...(options.reconnect && { reconnect: options.reconnect }),
-            ...(options.backgroundSource && {
-              backgroundSource: options.backgroundSource,
-            }),
+  socket.addEventListener(
+    'open',
+    () => {
+      if (requested) return;
+      try {
+        if (
+          options.reconnect &&
+          socket.protocol !== dEntryPageReconnectProtocol
+        )
+          throw new EmployeeEntryError(503);
+        send({
+          type: 'open',
+          endpoint: '$d-entry/page',
+          payload: {
+            args: {
+              reuseEmployee: true,
+              ...(options.reconnect && { reconnect: options.reconnect }),
+            },
           },
-        },
-      });
-      dispatched = true;
-    } catch (error) {
-      failure = fail(error);
-    }
-  }
-  socket.addEventListener('open', dispatchOpen, { once: true });
+        });
+        dispatched = true;
+      } catch (error) {
+        failure = fail(error);
+      }
+    },
+    { once: true },
+  );
   socket.addEventListener('message', (event) => {
     if (complete) return;
     try {
@@ -249,17 +245,6 @@ export function openNativePageCarrier(
         return;
       }
       if (setupCancelled) throw Error('Unexpected native page terminal');
-      if (
-        frame.type === 'error' &&
-        options.backgroundSource &&
-        !scopeId &&
-        frame.error.code === 'gateway/cancelled' &&
-        frame.error.message === 'Background page not opened'
-      ) {
-        requested = setupCancelled = true;
-        ready.reject(new EmployeeEntryError(503));
-        return;
-      }
       if (
         frame.type === 'error' &&
         requested &&
@@ -413,8 +398,8 @@ export function openNativePageCarrier(
       switching?.result.reject(reason);
       closeMux();
       ready.reject(new DOMException('Page closed', 'AbortError'));
-      if (socket.readyState === WebSocket.OPEN && dispatched) end();
-      else if (socket.readyState <= WebSocket.OPEN) socket.close();
+      if (socket.readyState === WebSocket.OPEN) end();
+      if (socket.readyState === WebSocket.CONNECTING) socket.close();
     }
     return joined.promise;
   }
