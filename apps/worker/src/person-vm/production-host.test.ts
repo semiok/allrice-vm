@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { setImmediate as turn } from 'node:timers/promises';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type * as Database from '@allrice/database';
+import { watchPersonVmEntryAdmission } from '@allrice/database';
 import type * as Egress from '@allrice/egress-gateway';
 import { EgressPrepareRollbackError } from '@allrice/egress-gateway';
 import type * as Model from '@allrice/model-gateway';
@@ -757,6 +758,7 @@ it('constructs the real store/service/admission/startup with one SQL factory and
   );
   expect(admission).toHaveBeenCalledExactlyOnceWith({
     openSql: expect.any(Function),
+    watchEntry: watchPersonVmEntryAdmission,
     idleMs: platform.idleMs,
     nativeActivity: expect.any(Object),
   });
