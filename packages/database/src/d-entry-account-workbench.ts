@@ -91,9 +91,12 @@ export async function readDEntryAccountDirectory(
 ) {
   const workspace = await readDEntryEmployeeDirectory(
     context,
-    selection,
+    {
+      workspaceId: selection.workspaceId,
+      employeeInstanceId: selection.employeeInstanceId,
+    },
     signal,
-    { accountVmId: vmId },
+    { accountVmId: vmId, allowEmployeeOnly: true },
   );
   const threads = new Map(
     workspace.sessions.map((session) => [session.id, session]),

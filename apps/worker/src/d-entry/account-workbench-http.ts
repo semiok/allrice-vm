@@ -3,6 +3,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Duplex } from 'node:stream';
 import {
   DEntrySelectionInputSchema,
+  DEntrySessionChangeResultSchema,
   accountBootstrapSchema,
   accountBundleSchema,
   accountDirectorySchema,
@@ -10,6 +11,7 @@ import {
   accountRpcSchema,
   accountSelectReceiptSchema,
   accountSelectSchema,
+  accountSessionChangeSchema,
   accountSocketQuerySchema,
   accountStatusSchema,
   type DEntryAccountBootstrap,
@@ -44,6 +46,7 @@ const inputs = {
   status: accountStatusSchema.extend({ organizationId }),
   select: accountSelectSchema.extend({ organizationId }),
   rpc: accountRpcSchema.extend({ organizationId }),
+  'session-change': accountSessionChangeSchema,
   bundle: accountBundleSchema.extend({ organizationId }),
 };
 type Frame = ReturnType<typeof parseRemoteStreamClientMessage>;
@@ -61,6 +64,7 @@ export interface DEntryAccountDocument {
   readonly loginSessionId: string;
   readonly vmId: string;
   readonly revoked: AbortSignal;
+  setConnected?(connected: boolean): void;
   assertCurrent(context: RequestContext, signal: AbortSignal): Promise<void>;
   directory(
     context: RequestContext,
@@ -71,6 +75,11 @@ export interface DEntryAccountDocument {
     input: z.infer<typeof accountSelectSchema>,
     signal: AbortSignal,
   ): Promise<z.infer<typeof accountSelectReceiptSchema>>;
+  changeSession?(
+    context: RequestContext,
+    input: z.infer<typeof accountSessionChangeSchema>,
+    signal: AbortSignal,
+  ): Promise<z.infer<typeof DEntrySessionChangeResultSchema>>;
   /** Decodes the native envelope against the actual method descriptor before
    * accepting ingress. Prompt ingress must only enqueue in A4. */
   rpc(
@@ -331,12 +340,19 @@ export function createDEntryAccountWorkbenchHandlers(
       }
 
       const { organizationId, accountId } = inputs[operation].parse(body);
+      // Once a session mutation is admitted, join its original native write
+      // and projection even if the browser goes away.
+      const operationSignal =
+        operation === 'session-change'
+          ? AbortSignal.any([service, AbortSignal.timeout(60_000)])
+          : signal;
+      signal.throwIfAborted();
       const { document, current, active } = await enter(
         owner,
         token,
         organizationId,
         accountId,
-        signal,
+        operationSignal,
       );
       const login = await current(active);
       const directory = (value: unknown) => {
@@ -371,6 +387,16 @@ export function createDEntryAccountWorkbenchHandlers(
         const selected = directory(result.directory);
         await current(active);
         json(response, { threadId: result.threadId, directory: selected });
+      } else if (operation === 'session-change') {
+        const input = inputs['session-change'].parse(body);
+        if (input.selection.workspaceId !== document.scope.workspaceId)
+          throw denied();
+        if (!document.changeSession) throw unavailable();
+        const result = DEntrySessionChangeResultSchema.parse(
+          await document.changeSession(login, input, active),
+        );
+        await current(active);
+        if (!response.destroyed) json(response, result);
       } else if (operation === 'rpc') {
         const { accountId, endpoint, envelope } = inputs.rpc.parse(body);
         const input = { accountId, endpoint, envelope };
@@ -473,6 +499,7 @@ export function createDEntryAccountWorkbenchHandlers(
               reject(active.reason);
               return;
             }
+            admitted.setConnected?.(true);
             peers.set(scope.accountId, opened);
             resolve(opened);
           });
@@ -555,6 +582,7 @@ export function createDEntryAccountWorkbenchHandlers(
       if (document && peer && peers.get(document.scope.accountId) === peer) {
         if (peer.readyState === WebSocket.OPEN) peer.close();
         peers.delete(document.scope.accountId);
+        document.setConnected?.(false);
       }
       socket.off('close', joined).off('error', joined);
     }

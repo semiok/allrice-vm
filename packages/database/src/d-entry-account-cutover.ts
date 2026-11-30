@@ -1,7 +1,8 @@
-import type { TransactionSql } from 'postgres';
+import type { Sql, TransactionSql } from 'postgres';
 import { z } from 'zod';
 import { UuidSchema } from '@allrice/contracts';
 import { getDatabase } from './core/client.ts';
+import { withDedicatedCallerTransaction } from './business-runtime/caller-transaction.ts';
 import { DataAccessError } from './data.ts';
 
 const key = 'd_entry_account_cutover';
@@ -29,10 +30,14 @@ function deny(): never {
   throw new DataAccessError('authorization_denied');
 }
 
-async function read(tx: TransactionSql) {
+async function read(tx: Sql | TransactionSql) {
   const [row] = await tx<{ value: unknown }[]>`
     select value from allrice_settings where scope_type='system' and key=${key}`;
   return row ? durable.parse(row.value) : null;
+}
+
+export async function readDEntryCutoverState(tx: TransactionSql) {
+  return (await read(tx))?.state ?? 'legacy';
 }
 
 function matches(
@@ -50,7 +55,7 @@ function matches(
 /** Shared lock is held to write/dispatch commit. Refuse immediately while the
  * operator holds the exclusive lock so nested admission cannot deadlock it. */
 export async function assertDEntryCutoverAdmission(
-  tx: TransactionSql,
+  tx: Sql | TransactionSql,
   lane: 'legacy' | 'account',
 ) {
   const [lease] = await tx<{ locked: boolean }[]>`
@@ -66,6 +71,25 @@ export async function assertDEntryCutoverOpen(lane: 'legacy' | 'account') {
   await getDatabase().begin(async (tx) => {
     await assertDEntryCutoverAdmission(tx, lane);
   });
+}
+
+/** Keep the release fence held across one native write and its PG projection. */
+export function runDEntryCutoverWrite<T>(
+  lane: 'legacy' | 'account',
+  signal: AbortSignal,
+  operation: () => Promise<T>,
+) {
+  // This transaction calls business operations which still need the main pool.
+  // Give its advisory lock a separate connection to avoid pool starvation.
+  return withDedicatedCallerTransaction(
+    getDatabase(),
+    async (tx) => {
+      await assertDEntryCutoverAdmission(tx, lane);
+      signal.throwIfAborted();
+      return operation();
+    },
+    signal,
+  );
 }
 
 /** Private release-control port used by the A8 cutover coordinator. It has

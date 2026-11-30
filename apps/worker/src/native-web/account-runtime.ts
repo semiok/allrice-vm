@@ -37,11 +37,13 @@ import {
   type DEntryAccountProcessObservation,
 } from './account-host-supervisor.js';
 import { createEmployeeSessionAuthority } from './employee-session-authority.js';
+import type { accountGuestHistory } from './account-guest-runtime.js';
 
 type GuestControl = Readonly<{
   host: DEntryAccountHostKey;
   jobId: string;
   sessions: DEntryEmployeeSessionNativePort;
+  history?: ReturnType<typeof accountGuestHistory>;
   employeeWorkspace(
     employeeId: string,
     signal: AbortSignal,

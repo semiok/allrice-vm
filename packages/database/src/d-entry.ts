@@ -24,6 +24,7 @@ import { requireCurrentWorkspaceWriteAuthority } from './identity.ts';
 import { readDEntryReleasePolicy } from './d-entry-release-policy.ts';
 import { getDatabase } from './core/client.ts';
 import { readContentPrincipal } from './content-maintenance.ts';
+import { readDEntryCutoverState } from './d-entry-account-cutover.ts';
 
 const identityServices = {
   authorizeSessionHistoryOwner,
@@ -144,6 +145,16 @@ export function readDEntrySessionArchivePage(
         })
       )
         throw new DataAccessError('authorization_denied');
+      const lane = await readDEntryCutoverState(sql);
+      if (lane === 'frozen') throw new DataAccessError('authorization_denied');
+      let accountVmId: string | null | undefined;
+      if (lane === 'new-open') {
+        const [vm] = await sql<{ vm_id: string }[]>`
+          select vm_id from person_virtual_machines
+          where organization_id=${scope.organizationId} and person_id=${personId}`;
+        // An unprovisioned account has no A1 origins.
+        accountVmId = vm?.vm_id ?? null;
+      }
       return readDEntrySidebarSessionPage(
         scope,
         workspaceId,
@@ -155,6 +166,7 @@ export function readDEntrySessionArchivePage(
           includeArchived: options.includeArchived,
           archivedOnly: options.archivedOnly,
           includeEmployeeGroups: !options.employeeInstanceId,
+          accountVmId,
         },
       );
     },

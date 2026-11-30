@@ -205,7 +205,7 @@ export function createAccountWorkbenchBrowser(
       },
       management: {
         scopeId: accountId,
-        headers,
+        headers: { ...headers, 'x-allrice-account-id': accountId },
         lifetime: signal,
         onSessionChanged: refreshDirectory,
         onEmployeeChanged: refreshDirectory,
@@ -227,8 +227,14 @@ export function createAccountWorkbenchBrowser(
   };
 
   function refreshDirectory() {
-    // The account Host publishes side effects on its live projection.
-    // Sidebar writes retain their existing HTTP owner and write receipts.
+    void request('status', { workspaceId })
+      .then(async (reply) => {
+        if (reply.ok && !signal.aborted)
+          directory.publish(accountDirectorySchema.parse(await reply.json()));
+      })
+      .catch(() => {
+        // The normal mux projection or its reconnect restores current data.
+      });
   }
 
   async function readScheduleCatalog(

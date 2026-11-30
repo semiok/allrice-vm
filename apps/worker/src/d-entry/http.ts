@@ -26,6 +26,7 @@ import {
   runDEntryAdmittedActivity,
   watchDEntryNativeAuthority,
   ensureDEntryNativeRoot,
+  runDEntryCutoverWrite,
   type DEntryOwnedActivity,
   type DEntryNativeRootCreation,
 } from '@allrice/database';
@@ -68,6 +69,10 @@ export type DEntryHttpDependencies = {
   ensureRoot: typeof ensureDEntryNativeRoot;
   prewarm: DEntryNativePrewarmPort;
   assertLegacyCutover?: () => Promise<void>;
+  writeLegacySessionChange?: <T>(
+    signal: AbortSignal,
+    operation: () => Promise<T>,
+  ) => Promise<T>;
 };
 export const dEntryHttpDefaults: DEntryHttpDependencies = {
   authenticate: authenticateSession,
@@ -78,6 +83,8 @@ export const dEntryHttpDefaults: DEntryHttpDependencies = {
   watch: watchDEntryNativeAuthority,
   ensureRoot: ensureDEntryNativeRoot,
   prewarm: dEntryNativePrewarmPort,
+  writeLegacySessionChange: (signal, operation) =>
+    runDEntryCutoverWrite('legacy', signal, operation),
 };
 export function dEntryBearer(request: IncomingMessage) {
   const value = request.headers.authorization;
@@ -319,6 +326,7 @@ export function createDEntryHttpHandler(
       if (path === '/internal/d-entry/session-change') {
         const input = DEntrySessionChangeRequestSchema.parse(decoded);
         parsedInput = true;
+        await deps.assertLegacyCutover?.();
         signal.throwIfAborted();
         const result = await changeDEntrySession(
           deps,

@@ -17,6 +17,7 @@ import {
   createSession,
   dEntryReleasePolicyKey,
   readDEntryEmployeeSessionOrigin,
+  runDEntryCutoverWrite,
 } from '@allrice/database';
 import {
   dEntryEmployeeAgentPresetId,
@@ -1257,8 +1258,7 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
     await constructorEntered.pending;
     const entered = barrier(),
       release = barrier();
-    const legacy = db.begin(async (tx) => {
-      await assertDEntryCutoverAdmission(tx, 'legacy');
+    const legacy = runDEntryCutoverWrite('legacy', signal(), async () => {
       entered.done();
       await release.pending;
     });
@@ -1286,6 +1286,11 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
     await expect(check('legacy')).rejects.toMatchObject({
       code: 'authorization_denied',
     });
+    const legacyWrite = vi.fn(async () => {});
+    await expect(
+      runDEntryCutoverWrite('legacy', signal(), legacyWrite),
+    ).rejects.toMatchObject({ code: 'authorization_denied' });
+    expect(legacyWrite).not.toHaveBeenCalled();
     await expect(check('account')).rejects.toMatchObject({
       code: 'authorization_denied',
     });

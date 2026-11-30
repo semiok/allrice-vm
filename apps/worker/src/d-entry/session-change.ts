@@ -32,7 +32,7 @@ const archiveBaseline = z.object({
   type: z.literal('baseline'),
   value: archiveValue,
 });
-const activeFailure = z.object({
+export const nativeSessionActiveFailure = z.object({
   code: z.literal('workspace/session-active'),
   details: z.object({ activity: z.array(DEntrySessionActivitySchema).min(1) }),
 });
@@ -175,147 +175,152 @@ export async function changeDEntrySession(
           { access: 'page', scopeId, identity },
           signal,
         );
-        return {
-          async run(
-            active,
-          ): Promise<z.infer<typeof DEntrySessionChangeResultSchema>> {
-            const native = await activity.run(active);
-            if (
-              native.opened.scopeId !== scopeId ||
-              native.opened.principal.scopeId !== scopeId ||
-              native.opened.baseline.owner !== false ||
-              !sameDEntryIdentity(native.opened.principal.identity, identity)
-            )
+        async function mutate(
+          active: AbortSignal,
+        ): Promise<z.infer<typeof DEntrySessionChangeResultSchema>> {
+          const native = await activity.run(active);
+          if (
+            native.opened.scopeId !== scopeId ||
+            native.opened.principal.scopeId !== scopeId ||
+            native.opened.baseline.owner !== false ||
+            !sameDEntryIdentity(native.opened.principal.identity, identity)
+          )
+            throw denied();
+          const sessionId = expected.rootNativeSessionId;
+          const call = async (
+            endpoint: string,
+            request: Record<string, string | boolean>,
+            signal: AbortSignal,
+          ) => {
+            await assertRoot(signal);
+            await owner.assertCurrent(signal);
+            if (endpoint === 'session/rename' && (await session()).archivedAt)
               throw denied();
-            const sessionId = expected.rootNativeSessionId;
-            const call = async (
-              endpoint: string,
-              request: Record<string, string | boolean>,
-              signal: AbortSignal,
-            ) => {
-              await assertRoot(signal);
-              await owner.assertCurrent(signal);
-              if (endpoint === 'session/rename' && (await session()).archivedAt)
-                throw denied();
-              signal.throwIfAborted();
-              const result = await native.invokePage(
-                { kind: 'page', scopeId, endpoint, args: { request } },
+            signal.throwIfAborted();
+            const result = await native.invokePage(
+              { kind: 'page', scopeId, endpoint, args: { request } },
+              signal,
+            );
+            if (result.endpoint !== endpoint || result.attachments.length)
+              throw new DEntryNativeUnavailable();
+            return result.value;
+          };
+          if ('title' in change) {
+            TYPERT_REMOTE.methods['session/rename'].result
+              .create()
+              .parse(
+                await call(
+                  'session/rename',
+                  { sessionId, title: change.title },
+                  active,
+                ),
+              );
+            await syncDEntryNativeRootTitle(
+              scope,
+              expected,
+              binding,
+              async (signal) => {
+                const result = TYPERT_REMOTE.methods[
+                  'session/projections'
+                ].result
+                  .create()
+                  .parse(
+                    await call('session/projections', { sessionId }, signal),
+                  );
+                const title =
+                  result?.kind === 'sequenced' && result.values.title;
+                if (typeof title !== 'string')
+                  throw new DEntryNativeUnavailable();
+                return title;
+              },
+              active,
+              // A concurrent archive can commit after the native rename.
+              // Its title projection still belongs to the exact history row.
+              true,
+            );
+          } else {
+            const assertNativeRoot = (signal: AbortSignal) =>
+              resolveDEntryNativeResource({
+                context: scope,
+                identity: expected.identity,
+                owner: catalog.owner,
+                nativeSessionId: sessionId,
                 signal,
-              );
-              if (result.endpoint !== endpoint || result.attachments.length)
-                throw new DEntryNativeUnavailable();
-              return result.value;
-            };
-            if ('title' in change) {
-              TYPERT_REMOTE.methods['session/rename'].result
-                .create()
-                .parse(
-                  await call(
-                    'session/rename',
-                    { sessionId, title: change.title },
-                    active,
-                  ),
-                );
-              await syncDEntryNativeRootTitle(
-                scope,
-                expected,
-                binding,
-                async (signal) => {
-                  const result = TYPERT_REMOTE.methods[
-                    'session/projections'
-                  ].result
-                    .create()
-                    .parse(
-                      await call('session/projections', { sessionId }, signal),
-                    );
-                  const title =
-                    result?.kind === 'sequenced' && result.values.title;
-                  if (typeof title !== 'string')
-                    throw new DEntryNativeUnavailable();
-                  return title;
+                root: async (context, selection) => {
+                  const root = await requireDEntrySessionChangeRoot(
+                    context,
+                    DEntrySessionChangeRequestSchema.shape.selection.parse(
+                      selection,
+                    ),
+                  );
+                  if (root.rootOriginDigest !== expected.rootOriginDigest)
+                    throw denied();
+                  return root;
                 },
-                active,
-                // A concurrent archive can commit after the native rename.
-                // Its title projection still belongs to the exact history row.
-                true,
-              );
-            } else {
-              const assertNativeRoot = (signal: AbortSignal) =>
-                resolveDEntryNativeResource({
-                  context: scope,
-                  identity: expected.identity,
-                  owner: catalog.owner,
-                  nativeSessionId: sessionId,
-                  signal,
-                  root: async (context, selection) => {
-                    const root = await requireDEntrySessionChangeRoot(
-                      context,
-                      DEntrySessionChangeRequestSchema.shape.selection.parse(
-                        selection,
-                      ),
-                    );
-                    if (root.rootOriginDigest !== expected.rootOriginDigest)
-                      throw denied();
-                    return root;
-                  },
-                });
-              await assertNativeRoot(active);
-              try {
-                const answer = archiveValue.parse(
-                  await call(
-                    change.archived
-                      ? 'workspace/archiveSession'
-                      : 'workspace/unarchiveSession',
-                    {
-                      sessionId,
-                      ...(change.archived &&
-                        change.stopActivity && { stopActivity: true }),
-                    },
-                    active,
-                  ),
-                );
-                if (
-                  answer.archivedSessionIds.includes(sessionId) !==
+              });
+            await assertNativeRoot(active);
+            try {
+              const answer = archiveValue.parse(
+                await call(
                   change.archived
-                )
-                  throw new DEntryNativeUnavailable();
-              } catch (error) {
-                const failure = activeFailure.safeParse(error);
-                if (change.archived && !change.stopActivity && failure.success)
-                  return {
-                    state: 'active',
-                    activity: failure.data.details.activity,
-                  };
-                throw error;
-              }
-              await syncDEntryNativeRootArchive(
-                scope,
-                expected,
-                binding,
-                async (signal) => {
-                  await assertNativeRoot(signal);
-                  await owner.assertCurrent(signal);
-                  // Read the current native archive state for each PG CAS attempt.
-                  // An earlier RPC receipt alone can predate a concurrent reversal.
-                  for await (const frame of native.streamPage(
-                    {
-                      kind: 'page',
-                      scopeId,
-                      endpoint: 'workspace/follow',
-                      args: {},
-                    },
-                    signal,
-                  ))
-                    return archiveBaseline
-                      .parse(frame.value)
-                      .value.archivedSessionIds.includes(sessionId);
-                  throw new DEntryNativeUnavailable();
-                },
-                active,
+                    ? 'workspace/archiveSession'
+                    : 'workspace/unarchiveSession',
+                  {
+                    sessionId,
+                    ...(change.archived &&
+                      change.stopActivity && { stopActivity: true }),
+                  },
+                  active,
+                ),
               );
+              if (
+                answer.archivedSessionIds.includes(sessionId) !==
+                change.archived
+              )
+                throw new DEntryNativeUnavailable();
+            } catch (error) {
+              const failure = nativeSessionActiveFailure.safeParse(error);
+              if (change.archived && !change.stopActivity && failure.success)
+                return {
+                  state: 'active',
+                  activity: failure.data.details.activity,
+                };
+              throw error;
             }
-            await assertRoot(active);
-            return { state: 'changed', session: await session() };
+            await syncDEntryNativeRootArchive(
+              scope,
+              expected,
+              binding,
+              async (signal) => {
+                await assertNativeRoot(signal);
+                await owner.assertCurrent(signal);
+                // Read the current native archive state for each PG CAS attempt.
+                // An earlier RPC receipt alone can predate a concurrent reversal.
+                for await (const frame of native.streamPage(
+                  {
+                    kind: 'page',
+                    scopeId,
+                    endpoint: 'workspace/follow',
+                    args: {},
+                  },
+                  signal,
+                ))
+                  return archiveBaseline
+                    .parse(frame.value)
+                    .value.archivedSessionIds.includes(sessionId);
+                throw new DEntryNativeUnavailable();
+              },
+              active,
+            );
+          }
+          await assertRoot(active);
+          return { state: 'changed', session: await session() };
+        }
+        return {
+          async run(active) {
+            return deps.writeLegacySessionChange
+              ? deps.writeLegacySessionChange(active, () => mutate(active))
+              : mutate(active);
           },
           async close() {
             try {

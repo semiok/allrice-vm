@@ -9,6 +9,7 @@ import {
   UuidSchema,
   sameDEntryIdentity,
   selectDEntryGeneration,
+  type DEntryAccountHostKey,
   type DEntryIdentity,
   type RequestContext,
 } from '@allrice/contracts';
@@ -31,6 +32,7 @@ import {
   employeeAccessTransaction,
 } from './employees/employee-access-cancellation.ts';
 import { createAssignedChatSession } from './workspace/service.ts';
+import { assertDEntryAccountHostWriter } from './d-entry-account-host.ts';
 
 const hostSchema = z
   .object({
@@ -72,6 +74,7 @@ export type DEntryHistoryRootPin = Readonly<{
   rootOriginDigest: string;
   rootBindingRef: string;
   vmId: string;
+  accountHost?: DEntryAccountHostKey;
   forkedFromNativeSessionId?: string;
 }>;
 export type DEntryPageForkSource = Readonly<{
@@ -319,6 +322,64 @@ export async function requireDEntrySessionChangeRoot(
   return pin;
 }
 
+async function readAccountSessionChangePin(
+  sql: Sql | TransactionSql,
+  identity: DEntryIdentity,
+  host: DEntryAccountHostKey,
+): Promise<DEntryHistoryRootPin> {
+  if (
+    identity.organizationId !== host.organizationId ||
+    identity.personId !== host.personId
+  )
+    return deny();
+  const [origin] = await sql<
+    {
+      native_session_id: string;
+      native_workspace_id: string;
+      preset_id: string;
+    }[]
+  >`
+    select o.native_session_id,o.native_workspace_id,o.preset_id
+    from allrice_d_entry_employee_sessions o
+    join allrice_chat_sessions s on s.id=o.thread_id and s.organization_id=o.organization_id
+      and s.workspace_id=o.workspace_id and s.owner_id=o.person_id
+      and s.employee_instance_id=o.employee_instance_id
+    where o.thread_id=${identity.threadId} and o.vm_id=${host.vmId}
+      and o.organization_id=${identity.organizationId} and o.workspace_id=${identity.workspaceId}
+      and o.person_id=${identity.personId} and o.employee_instance_id=${identity.employeeInstanceId}
+      and o.parent_native_session_id is null and s.visibility='private' and s.execution_generation='4.0'`;
+  if (!origin || !identity.threadId) return deny();
+  return {
+    identity,
+    rootNativeSessionId: origin.native_session_id,
+    rootOriginDigest:
+      'sha256:' +
+      createHash('sha256').update(JSON.stringify(origin)).digest('hex'),
+    rootBindingRef: identity.threadId,
+    vmId: host.vmId,
+    accountHost: host,
+  };
+}
+
+export async function requireDEntryAccountSessionChangeRoot(
+  context: RequestContext,
+  selection: z.infer<typeof DEntrySelectionInputSchema> & { threadId: string },
+  host: DEntryAccountHostKey,
+) {
+  const current = await requireDEntryNativeIdentity(context, {
+    workspaceId: selection.workspaceId,
+    employeeInstanceId: selection.employeeInstanceId,
+  });
+  return getDatabase().begin(async (tx) => {
+    await assertDEntryAccountHostWriter(tx, host, true);
+    return readAccountSessionChangePin(
+      tx,
+      { ...current, threadId: selection.threadId },
+      host,
+    );
+  });
+}
+
 async function lockRunningVm(
   tx: TransactionSql,
   binding: Omit<
@@ -436,8 +497,10 @@ async function syncDEntryNativeRootMetadata(
       and execution_generation='4.0' and visibility='private'
       and (${includeArchived} or archived_at is null)
     ${lock ? db`for no key update` : db``}`;
-  const ensureRoot = (value: unknown) => {
-    const pin = projectPin(value, identity);
+  const ensureRoot = async (db: Sql | TransactionSql, value: unknown) => {
+    const pin = root.accountHost
+      ? await readAccountSessionChangePin(db, identity, root.accountHost)
+      : projectPin(value, identity);
     if (
       pin.rootOriginDigest !== root.rootOriginDigest ||
       pin.rootNativeSessionId !== root.rootNativeSessionId ||
@@ -457,7 +520,7 @@ async function syncDEntryNativeRootMetadata(
     });
     signal.throwIfAborted();
     if (!before) return deny();
-    ensureRoot(before.d_entry_native_root);
+    await ensureRoot(sql, before.d_entry_native_root);
     const metadata = await readMetadata(signal);
     signal.throwIfAborted();
     if (!metadata) return false;
@@ -469,6 +532,8 @@ async function syncDEntryNativeRootMetadata(
         // A title is a projection. Its locks must not hold page handoff open.
         await tx`set local lock_timeout = '500ms'`;
         await tx`set local statement_timeout = '1500ms'`;
+        if (root.accountHost)
+          await assertDEntryAccountHostWriter(tx, root.accountHost, true);
         const employee = await resolveEmployeeSessionInstance(
           scope,
           before.employee_assignment_id,
@@ -482,7 +547,7 @@ async function syncDEntryNativeRootMetadata(
           return deny();
         const [locked] = await row(tx, true);
         if (!locked) return deny();
-        ensureRoot(locked.d_entry_native_root);
+        await ensureRoot(tx, locked.d_entry_native_root);
         if (locked.version !== before.version) return false;
         const policy = await readDEntryReleasePolicy(tx, true);
         if (selectDEntryGeneration(policy, identity) !== '4.0') return deny();

@@ -1,7 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DataAccessError } from '@allrice/database';
 import * as admission from '../../../../packages/database/src/d-entry-admission.ts';
-import { nativeEntryServer, deferred } from './native-entry.fixture.js';
+import {
+  nativeEntryFixture,
+  nativeEntryServer,
+  deferred,
+} from './native-entry.fixture.js';
 
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => {
@@ -37,6 +41,32 @@ const prompt = (sessionId = 'dsh-root') => ({
 });
 
 describe('same-listener original-session native HTTP adapters', () => {
+  it('rejects legacy session changes at the cutover gate before obtaining a native owner', async () => {
+    const fixture = nativeEntryFixture();
+    const assertLegacyCutover = vi.fn(async () => {
+      throw new DataAccessError('authorization_denied');
+    });
+    const server = await nativeEntryServer(fixture, {
+      ...fixture.deps,
+      assertLegacyCutover,
+    });
+    cleanups.push(server.close);
+    expect(
+      (
+        await server.request('session-change', {
+          ...fixture.body,
+          change: { archived: true },
+        })
+      ).status,
+    ).toBe(404);
+    expect(assertLegacyCutover).toHaveBeenCalledOnce();
+    // Only the listener's original-token check may run before the gate.
+    expect(fixture.deps.authenticate).toHaveBeenCalledExactlyOnceWith(
+      'original_session_opaque_token',
+    );
+    expect(fixture.deps.watch).not.toHaveBeenCalled();
+    expect(fixture.deps.owners.resolve).not.toHaveBeenCalled();
+  });
   it('keeps direct internal root/RPC/resource entry closed without the real data provider or control readiness', async () => {
     const f = await fixture(),
       control = vi.spyOn(f.owner, 'controlReady');

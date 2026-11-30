@@ -1,14 +1,58 @@
 import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
+import type { SessionId } from '@deepseek-ai/dsh-session/types';
 import {
   createLinuxAccountGuest,
   linuxAccountEmployeeLayout,
 } from '@allrice/person-vm/linux-account-guest';
 import type { Context } from '@deepseek-ai/cordis';
 import type { PresetDefinition } from '@deepseek-ai/dsh-agent-preset-registry';
+import type { WorkspaceController } from '@deepseek-ai/dsh-api-workspace-controller';
 import {
   createNativeEmployeeSessionPort,
   installNativeEmployeeExecutionAuthority,
 } from './employee-session-native.js';
+
+/** Private Host control. Browser traffic never receives this handle. */
+export function accountGuestHistory(ctx: Context) {
+  const workspace: WorkspaceController = ctx.workspaceController;
+  return {
+    async rename(id: string, title: string, signal: AbortSignal) {
+      signal.throwIfAborted();
+      await ctx.sessionController.rename({ sessionId: id as SessionId, title });
+      signal.throwIfAborted();
+    },
+    async readTitle(id: string, signal: AbortSignal) {
+      const result = await ctx.sessionController.projections(
+        { sessionId: id as SessionId },
+        signal,
+      );
+      return result?.kind === 'sequenced' &&
+        typeof result.values.title === 'string'
+        ? result.values.title
+        : undefined;
+    },
+    async archive(
+      id: string,
+      archived: boolean,
+      stopActivity: boolean,
+      signal: AbortSignal,
+    ) {
+      signal.throwIfAborted();
+      const sessionId = id as SessionId;
+      if (archived)
+        await workspace.archiveSession({
+          sessionId,
+          ...(stopActivity && { stopActivity: true }),
+        });
+      else await workspace.unarchiveSession({ sessionId });
+      signal.throwIfAborted();
+    },
+    async readArchived(id: string, signal: AbortSignal) {
+      signal.throwIfAborted();
+      return ctx.workspaceRegistry.archivedSessionIds.includes(id as SessionId);
+    },
+  };
+}
 
 /** Install on the account Cordis scope before exposing any native traffic.
  * The private authority supplies committed A1 facts, never UI workspace IDs. */
@@ -65,6 +109,7 @@ export async function createStageAAccountGuest(
   return {
     sessions,
     linux,
+    history: accountGuestHistory(ctx),
     async employeeWorkspace(employeeId: string, signal: AbortSignal) {
       lifetime.throwIfAborted();
       signal.throwIfAborted();

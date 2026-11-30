@@ -12,6 +12,20 @@ import { chromium, type Page, type APIResponse } from 'playwright-core';
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { bootInjections } from '@deepseek-ai/dsh-client-modules';
+import { clientRequestSchema } from '@deepseek-ai/dsh-client-connection';
+import { dEntryEmployeeAgentPresetId } from '@allrice/contracts';
+import {
+  authenticateSession,
+  createChatSession,
+  createDEntryTaskQueue,
+  createEmployeeInstance,
+  createSession,
+  dEntryReleasePolicyKey,
+} from '../../database/src/index';
+import * as database from '../../database/src/core/client';
+import { createRunAuthorityFixture } from '../../database/src/run-authority.fixture';
+import { createRuntimeFixtureDatabase } from '../../database/src/runtime.fixture';
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   accountBootstrapSchema,
   type AccountDirectory,
@@ -736,653 +750,787 @@ async function routeManagedAccountEntry(page: Page, origin: string) {
   );
 }
 
-suite('A8 managed account transport with genuine rc.2', () => {
-  it(
-    'joins the Web gateway and Worker account owner to one rc.2 socket and withdraws on authority loss',
-    { timeout: 120_000 },
-    async () => {
-      const host = await startInstalledProfile(
-        new URL('./fixtures/account-workbench-client.js', import.meta.url),
-        {
-          stockLayout: true,
-          hostFixture: {
-            source: new URL(
-              './fixtures/account-workbench-host.js',
-              import.meta.url,
-            ),
-            patch: [
-              {
-                id: 'agent-default-model',
-                config: {
-                  provider: 'account-workbench-fixture',
-                  model: 'workbench-model',
+suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
+  'A8 managed account transport with genuine rc.2 and PostgreSQL',
+  () => {
+    it(
+      'joins the Web gateway and Worker account owner to one rc.2 socket and withdraws on authority loss',
+      { timeout: 120_000 },
+      async () => {
+        const host = await startInstalledProfile(
+          new URL('./fixtures/account-workbench-client.js', import.meta.url),
+          {
+            stockLayout: true,
+            hostFixture: {
+              source: new URL(
+                './fixtures/account-workbench-host.js',
+                import.meta.url,
+              ),
+              patch: [
+                {
+                  id: 'agent-default-model',
+                  config: {
+                    provider: 'account-workbench-fixture',
+                    model: 'workbench-model',
+                  },
                 },
-              },
-            ],
+              ],
+            },
           },
-        },
-      );
-      let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
-      const listener = createServer();
-      const workerListener = createServer();
-      const serverSockets = new Set<Socket>();
-      listener.on('connection', (socket) => {
-        serverSockets.add(socket);
-        socket.once('close', () => serverSockets.delete(socket));
-      });
-      let gateway: ReturnType<typeof createDEntryNativeGateway> | undefined;
-      let worker:
-        ReturnType<typeof createDEntryAccountWorkbenchHandlers> | undefined;
-      const allowReconnect = Promise.withResolvers<void>();
-      try {
-        const { roots } = await vi.waitFor(
-          async () =>
-            receipt.parse(
-              JSON.parse(
-                await readFile(
-                  join(host.root, 'fixture-plugin', 'account-workbench.json'),
-                  'utf8',
+        );
+        let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
+        const listener = createServer();
+        const workerListener = createServer();
+        const serverSockets = new Set<Socket>();
+        listener.on('connection', (socket) => {
+          serverSockets.add(socket);
+          socket.once('close', () => serverSockets.delete(socket));
+        });
+        let gateway: ReturnType<typeof createDEntryNativeGateway> | undefined;
+        let worker:
+          ReturnType<typeof createDEntryAccountWorkbenchHandlers> | undefined;
+        let isolated:
+          Awaited<ReturnType<typeof createRuntimeFixtureDatabase>> | undefined;
+        let databaseMock: { mockRestore(): void } | undefined;
+        const allowReconnect = Promise.withResolvers<void>();
+        try {
+          const { roots } = await vi.waitFor(
+            async () =>
+              receipt.parse(
+                JSON.parse(
+                  await readFile(
+                    join(host.root, 'fixture-plugin', 'account-workbench.json'),
+                    'utf8',
+                  ),
                 ),
               ),
-            ),
-          { timeout: 15000 },
-        );
-        browser = await chromium.launch({
-          headless: true,
-          executablePath: process.env.ALLRICE_BROWSER_EXECUTABLE,
-        });
-        const page = await browser.newPage({
-          viewport: { width: 1440, height: 900 },
-          reducedMotion: 'reduce',
-        });
-        page.setDefaultTimeout(7000);
-        await page.goto(host.authUrl);
-        const proceed = page.getByRole('button', { name: /^(Continue|继续)$/ });
-        if (await proceed.isVisible()) await proceed.click();
-        const index = await (await page.request.get(host.origin)).text();
-        const graph = JSON.parse(
-          index.match(
-            /<script>globalThis\["__DSH_BOOT__"\] = ([^<]+)<\/script>/,
-          )![1]!,
-        );
-        const remote = index.match(
-          /<script>globalThis\["__DSH_REMOTE_ACCESS__"\] = ([^<]+)<\/script>/,
-        );
-        const injections = [...bootInjections(graph)];
-        if (remote)
-          injections.push({
-            kind: 'global',
-            name: '__DSH_REMOTE_ACCESS__',
-            value: JSON.parse(remote[1]!),
-          });
-        const cookies = (await page.context().cookies(host.origin))
-          .map(({ name, value }) => name + '=' + value)
-          .join('; ');
-        const nativeConnect = createRequire(
-          new URL('../../../apps/web/package.json', import.meta.url),
-        )('ws');
-        let wire: InstanceType<typeof nativeConnect> | undefined;
-        let authorityStatus = 200;
-        let holdReconnect = false;
-        const exchanges: string[] = [];
-        await new Promise<void>((resolve) =>
-          listener.listen(0, '127.0.0.1', resolve),
-        );
-        const port = (listener.address() as AddressInfo).port;
-        const origin = 'http://localhost:' + port;
-        await new Promise<void>((resolve) =>
-          workerListener.listen(0, '127.0.0.1', resolve),
-        );
-        const workerAddress =
-          '127.0.0.1:' + (workerListener.address() as AddressInfo).port;
-        gateway = createDEntryNativeGateway({
-          port,
-          probe: async () => {
-            exchanges.push('web admission');
-            if (holdReconnect) await allowReconnect.promise;
-            return new Response(null, { status: 204 });
-          },
-          connect: (target, options) => {
-            const workerSocket = new nativeConnect(
-              'ws://' + workerAddress + target.pathname + target.search,
-              options,
-            );
-            workerSocket.on('open', () => exchanges.push('worker open'));
-            workerSocket.on('error', (error: Error) =>
-              exchanges.push(error.message),
-            );
-            workerSocket.on(
-              'unexpected-response',
-              (_request: unknown, response: { statusCode: number }) =>
-                exchanges.push('worker HTTP ' + response.statusCode),
-            );
-            return workerSocket;
-          },
-        });
-        const relay = gateway;
-        listener.on('upgrade', (request, socket, head) => {
-          exchanges.push(
-            'web upgrade · cookie ' + Boolean(request.headers.cookie),
+            { timeout: 15000 },
           );
-          void relay.upgrade(request, socket, head);
-        });
-        await page.context().addCookies([
-          {
-            name: 'allrice_session',
-            value: 'account_browser_fixture_session',
-            url: origin,
-          },
-        ]);
-        const organizationId = randomUUID(),
-          viewerId = randomUUID(),
-          workspaceId = randomUUID(),
-          vmId = randomUUID();
-        const directory = {
-          revision: 1,
-          workspace: {
+          browser = await chromium.launch({
+            headless: true,
+            executablePath: process.env.ALLRICE_BROWSER_EXECUTABLE,
+          });
+          const page = await browser.newPage({
+            viewport: { width: 1440, height: 900 },
+            reducedMotion: 'reduce',
+          });
+          page.setDefaultTimeout(7000);
+          await page.goto(host.authUrl);
+          const proceed = page.getByRole('button', {
+            name: /^(Continue|继续)$/,
+          });
+          if (await proceed.isVisible()) await proceed.click();
+          const index = await (await page.request.get(host.origin)).text();
+          const graph = JSON.parse(
+            index.match(
+              /<script>globalThis\["__DSH_BOOT__"\] = ([^<]+)<\/script>/,
+            )![1]!,
+          );
+          const remote = index.match(
+            /<script>globalThis\["__DSH_REMOTE_ACCESS__"\] = ([^<]+)<\/script>/,
+          );
+          const injections = [...bootInjections(graph)];
+          if (remote)
+            injections.push({
+              kind: 'global',
+              name: '__DSH_REMOTE_ACCESS__',
+              value: JSON.parse(remote[1]!),
+            });
+          const cookies = (await page.context().cookies(host.origin))
+            .map(({ name, value }) => name + '=' + value)
+            .join('; ');
+          const nativeConnect = createRequire(
+            new URL('../../../apps/web/package.json', import.meta.url),
+          )('ws');
+          let wire: InstanceType<typeof nativeConnect> | undefined;
+          let authorityStatus = 200;
+          let holdReconnect = false;
+          const exchanges: string[] = [];
+          await new Promise<void>((resolve) =>
+            listener.listen(0, '127.0.0.1', resolve),
+          );
+          const port = (listener.address() as AddressInfo).port;
+          const origin = 'http://localhost:' + port;
+          await new Promise<void>((resolve) =>
+            workerListener.listen(0, '127.0.0.1', resolve),
+          );
+          const workerAddress =
+            '127.0.0.1:' + (workerListener.address() as AddressInfo).port;
+          gateway = createDEntryNativeGateway({
+            port,
+            probe: async () => {
+              exchanges.push('web admission');
+              if (holdReconnect) await allowReconnect.promise;
+              return new Response(null, { status: 204 });
+            },
+            connect: (target, options) => {
+              const workerSocket = new nativeConnect(
+                'ws://' + workerAddress + target.pathname + target.search,
+                options,
+              );
+              workerSocket.on('open', () => exchanges.push('worker open'));
+              workerSocket.on('error', (error: Error) =>
+                exchanges.push(error.message),
+              );
+              workerSocket.on(
+                'unexpected-response',
+                (_request: unknown, response: { statusCode: number }) =>
+                  exchanges.push('worker HTTP ' + response.statusCode),
+              );
+              return workerSocket;
+            },
+          });
+          const relay = gateway;
+          listener.on('upgrade', (request, socket, head) => {
+            exchanges.push(
+              'web upgrade · cookie ' + Boolean(request.headers.cookie),
+            );
+            void relay.upgrade(request, socket, head);
+          });
+          await page.context().addCookies([
+            {
+              name: 'allrice_session',
+              value: 'account_browser_fixture_session',
+              url: origin,
+            },
+          ]);
+          isolated = await createRuntimeFixtureDatabase({
+            ownSchemaOnly: true,
+          });
+          const db = isolated.db;
+          databaseMock = vi.spyOn(database, 'getDatabase').mockReturnValue(db);
+          const tenant = await createRunAuthorityFixture(db, {
+            configure: false,
+          });
+          const {
+            org: organizationId,
+            user: viewerId,
+            workspace: workspaceId,
+          } = tenant;
+          const vmId = randomUUID();
+          const login = await createSession(viewerId);
+          const context = await authenticateSession(login.token, {
             organizationId,
-            viewerId,
             workspaceId,
-            employees: [],
-            sessions: [],
-          },
-          roots: [],
-        } as AccountDirectory;
-        for (const native of roots) {
-          const employeeInstanceId = randomUUID(),
-            version = {
-              id: randomUUID(),
-              manifest: {
-                name: native.employee === 'a' ? '产品策划' : '数据分析',
-              },
+          });
+          if (!context) throw Error('Missing queue fixture login');
+          await db`insert into allrice_settings(scope_type,key,value)
+          values ('system',${dEntryReleasePolicyKey},${db.json({
+            revision: randomUUID(),
+            defaultGeneration: '3.x',
+            selections: [{ organizationId, personId: viewerId }],
+          })})`;
+          await db`insert into person_virtual_machines
+          (person_id,vm_id,organization_id,phase,disk_tier,native_created,instance_id,lease_epoch,egress_receipt)
+          values (${viewerId},${vmId},${organizationId},'running','warm',true,${randomUUID()},1,'{}')`;
+          const taskQueue = createDEntryTaskQueue(db);
+          const directory = {
+            revision: 1,
+            workspace: {
+              organizationId,
+              viewerId,
+              workspaceId,
+              employees: [],
+              sessions: [],
+            },
+            roots: [],
+          } as AccountDirectory;
+          for (const native of roots) {
+            const name = native.employee === 'a' ? '产品策划' : '数据分析';
+            const employee = await createEmployeeInstance(context, {
+              expectedOwnerId: viewerId,
+              workspaceId,
+              requestId: randomUUID(),
+              profile: { name },
+            });
+            const employeeInstanceId = employee.id;
+            const version = {
+              id: employee.source.employeeVersionId,
+              manifest: { name },
             };
-          directory.workspace.employees.push({
-            id: employeeInstanceId,
-            instanceId: employeeInstanceId,
-            employeeId: employeeInstanceId,
-            isDefault: native.employee === 'a',
-            currentVersion: version,
-            versions: [version],
-          });
-          const threadId = randomUUID();
-          directory.workspace.sessions.push({
-            id: threadId,
-            ownerId: viewerId,
-            title: version.manifest.name,
-            employeeAssignmentId: employeeInstanceId,
-            employeeInstanceId,
-            employeeVersionId: version.id,
-            visibility: 'private',
-            archivedAt: null,
-            updatedAt: '2026-11-30T06:00:00Z',
-          });
-          directory.roots.push({
-            nativeSessionId: native.nativeSessionId,
-            nativeWorkspaceId: native.nativeWorkspaceId,
+            directory.workspace.employees.push({
+              id: employeeInstanceId,
+              instanceId: employeeInstanceId,
+              employeeId: employeeInstanceId,
+              isDefault: native.employee === 'a',
+              currentVersion: version,
+              versions: [version],
+            });
+            const { id: threadId } = await createChatSession(
+              context,
+              {
+                workspaceId,
+                employeeInstanceId,
+                title: name,
+              },
+              { executionGeneration: '4.0' },
+            );
+            const preset = dEntryEmployeeAgentPresetId(
+              employeeInstanceId,
+              employee.revision,
+              version.id,
+            );
+            // Seed the business origin for the native IDs from the rc.2 fixture.
+            // The A4 ticket, cancellation and receipt use the real database.
+            await db`insert into allrice_d_entry_employee_presets
+            (id,organization_id,workspace_id,person_id,employee_instance_id,employee_revision,employee_version_id,instructions)
+            values (${preset},${organizationId},${workspaceId},${viewerId},${employeeInstanceId},${employee.revision},${version.id},'Synthetic browser employee')`;
+            await db`insert into allrice_d_entry_employee_sessions
+            (vm_id,native_session_id,organization_id,workspace_id,person_id,employee_instance_id,thread_id,native_workspace_id,cwd,preset_id)
+            values (${vmId},${native.nativeSessionId},${organizationId},${workspaceId},${viewerId},${employeeInstanceId},${threadId},${native.nativeWorkspaceId},${'/work/employees/' + employeeInstanceId},${preset})`;
+            directory.workspace.sessions.push({
+              id: threadId,
+              ownerId: viewerId,
+              title: version.manifest.name,
+              employeeAssignmentId: employeeInstanceId,
+              employeeInstanceId,
+              employeeVersionId: version.id,
+              visibility: 'private',
+              archivedAt: null,
+              updatedAt: '2026-11-30T06:00:00Z',
+            });
+            directory.roots.push({
+              nativeSessionId: native.nativeSessionId,
+              nativeWorkspaceId: native.nativeWorkspaceId,
+              organizationId,
+              personId: viewerId,
+              vmId,
+              workspaceId,
+              employeeInstanceId,
+              threadId,
+            });
+          }
+          const { threadId, employeeInstanceId } = directory.roots[0]!;
+          const pendingB = directory.roots[1]!;
+          const address = (nativeSessionId: string) => ({
             organizationId,
             personId: viewerId,
             vmId,
-            workspaceId,
-            employeeInstanceId,
-            threadId,
+            nativeSessionId,
           });
-        }
-        const { threadId, employeeInstanceId } = directory.roots[0]!;
-        const queued = {
-          id: randomUUID(),
-          workspaceId,
-          employeeInstanceId: directory.roots[1]!.employeeInstanceId,
-          threadId: directory.roots[1]!.threadId,
-          source: 'prompt',
-          state: 'queued',
-          enqueuedAt: '2026-11-30T06:00:00Z',
-        };
-        let cancelled = false;
-        const stamp = 'a'.repeat(64);
-        const state = {
-          loginSessionId: randomUUID(),
-          assets: {
-            root: '/_next/static/dsh-profile/' + stamp + '/',
-            bundles: [],
-          },
-          bootstrap: accountBootstrapSchema.parse({
-            accountId: randomUUID(),
+          const queued = await taskQueue.enqueuePrompt(
+            context,
+            address(pendingB.nativeSessionId),
+            { requestId: randomUUID(), input: {} },
+            new AbortController().signal,
+          );
+          let submitted: string | undefined;
+          const stamp = 'a'.repeat(64);
+          const state = {
+            loginSessionId: context.sessionId,
+            assets: {
+              root: '/_next/static/dsh-profile/' + stamp + '/',
+              bundles: [],
+            },
+            bootstrap: accountBootstrapSchema.parse({
+              accountId: randomUUID(),
+              vmId,
+              initial: { threadId, employeeInstanceId, workspaceId },
+              directory,
+              profile: { manifestSha256: stamp, graph, injections },
+            }),
+          };
+          const token = 'account_browser_fixture_session';
+          const revoked = new AbortController();
+          const accountDocument: DEntryAccountDocument = {
+            scope: {
+              accountId: state.bootstrap.accountId,
+              organizationId,
+              workspaceId,
+            },
+            personId: viewerId,
+            loginSessionId: state.loginSessionId,
             vmId,
-            initial: { threadId, employeeInstanceId, workspaceId },
-            directory,
-            profile: { manifestSha256: stamp, graph, injections },
-          }),
-        };
-        const token = 'account_browser_fixture_session';
-        const revoked = new AbortController();
-        const accountDocument: DEntryAccountDocument = {
-          scope: {
-            accountId: state.bootstrap.accountId,
-            organizationId,
-            workspaceId,
-          },
-          personId: viewerId,
-          loginSessionId: state.loginSessionId,
-          vmId,
-          revoked: revoked.signal,
-          assertCurrent: async (_login, signal) => signal.throwIfAborted(),
-          directory: async () => directory,
-          async select(_login, { selection }) {
-            const target = directory.roots.find(
-              (root) =>
-                root.employeeInstanceId === selection.employeeInstanceId &&
-                (!selection.threadId || root.threadId === selection.threadId),
-            );
-            if (!target) throw Error('Missing fixture session');
-            return { threadId: target.threadId, directory };
-          },
-          async rpc(_login, { endpoint, envelope }) {
-            const result = await page.request.post(
-              host.origin + '/api/' + endpoint,
-              {
-                data: envelope,
-                headers: {
-                  'content-type': 'application/json',
-                  origin: host.origin,
-                },
-              },
-            );
-            return new Response(new Uint8Array(await result.body()), {
-              status: result.status(),
-            });
-          },
-          async bundle({ reference }) {
-            const result = await page.request.get(
-              host.origin + '/' + reference,
-            );
-            if (!result.ok()) throw Error('Native fixture bundle unavailable');
-            return new Uint8Array(await result.body());
-          },
-          async mux({ incoming, send, signal }) {
-            const native = new nativeConnect(
-              host.origin.replace('http:', 'ws:') + '/api/remote.mux',
-              {
-                headers: { cookie: cookies, origin: host.origin },
-              },
-            );
-            wire = native;
-            const stop = () => native.terminate();
-            signal.addEventListener('abort', stop, { once: true });
-            try {
-              const replies = on(native, 'message', {
-                signal,
-                close: ['close'],
-              });
-              await once(native, 'open', { signal });
-              const write = async () => {
-                for await (const frame of incoming)
-                  await new Promise<void>((resolve, reject) =>
-                    native.send(JSON.stringify(frame), (error?: Error) =>
-                      error ? reject(error) : resolve(),
-                    ),
+            revoked: revoked.signal,
+            assertCurrent: async (_login, signal) => signal.throwIfAborted(),
+            directory: async () => directory,
+            async select(_login, { selection }) {
+              const target = directory.roots.find(
+                (root) =>
+                  root.employeeInstanceId === selection.employeeInstanceId &&
+                  (!selection.threadId || root.threadId === selection.threadId),
+              );
+              if (!target) throw Error('Missing fixture session');
+              return { threadId: target.threadId, directory };
+            },
+            async rpc(login, { endpoint, envelope }, signal) {
+              if (endpoint === 'session/prompt') {
+                const wire = clientRequestSchema.parse(JSON.parse(envelope));
+                const args = z
+                  .object({
+                    request: z.looseObject({
+                      sessionId: z.string(),
+                      requestId: z.string(),
+                    }),
+                  })
+                  .parse(wire.payload.args);
+                const target = address(args.request.sessionId);
+                const ticket = await taskQueue.enqueuePrompt(
+                  login,
+                  target,
+                  {
+                    requestId: args.request.requestId,
+                    input: {
+                      request: z
+                        .record(z.string(), z.json())
+                        .parse(args.request),
+                    },
+                  },
+                  signal,
+                );
+                submitted = ticket.id;
+                for (;;) {
+                  signal.throwIfAborted();
+                  const receipt = await taskQueue.readPromptAcceptance(
+                    login,
+                    target,
+                    ticket.id,
                   );
-              };
-              const read = async () => {
-                for await (const [frame, binary] of replies) {
-                  if (binary || !Buffer.isBuffer(frame))
-                    throw Error('Unexpected native frame');
-                  await send(frame.toString('utf8'));
+                  if (receipt.state === 'cancelled')
+                    return Response.json({
+                      type: 'server-response',
+                      rpcId: wire.rpcId,
+                      result: {
+                        ok: false,
+                        error: {
+                          code: 'gateway/unavailable',
+                          message: 'ENTRY_ACTION_UNAVAILABLE',
+                          details: {},
+                        },
+                      },
+                    });
+                  await delay(50, undefined, { signal });
                 }
-              };
-              await Promise.race([write(), read()]);
-            } finally {
-              signal.removeEventListener('abort', stop);
-              await new Promise<void>((resolve) => {
-                if (native.readyState === nativeConnect.CLOSED)
-                  return resolve();
-                native.once('close', resolve);
-                native.terminate();
+              }
+              const result = await page.request.post(
+                host.origin + '/api/' + endpoint,
+                {
+                  data: envelope,
+                  headers: {
+                    'content-type': 'application/json',
+                    origin: host.origin,
+                  },
+                },
+              );
+              return new Response(new Uint8Array(await result.body()), {
+                status: result.status(),
               });
-            }
-          },
-        };
-        const owner = {
-          bootstrap: async () => state.bootstrap,
-          lookup: (id: string) =>
-            id === accountDocument.scope.accountId
-              ? accountDocument
-              : undefined,
-        };
-        worker = createDEntryAccountWorkbenchHandlers(
-          new AbortController().signal,
-          {
-            owner: () => owner,
-            assertOpen: async () => {},
-            authenticate: async (presented) =>
-              presented === token
-                ? {
-                    requestId: randomUUID(),
-                    sessionId: state.loginSessionId,
-                    organizationId,
-                    workspaceId,
-                    actor: { type: 'user', id: viewerId },
-                    memberships: [],
-                    authenticatedAt: new Date().toISOString(),
+            },
+            async bundle({ reference }) {
+              const result = await page.request.get(
+                host.origin + '/' + reference,
+              );
+              if (!result.ok())
+                throw Error('Native fixture bundle unavailable');
+              return new Uint8Array(await result.body());
+            },
+            async mux({ incoming, send, signal }) {
+              const native = new nativeConnect(
+                host.origin.replace('http:', 'ws:') + '/api/remote.mux',
+                {
+                  headers: { cookie: cookies, origin: host.origin },
+                },
+              );
+              wire = native;
+              const stop = () => native.terminate();
+              signal.addEventListener('abort', stop, { once: true });
+              try {
+                const replies = on(native, 'message', {
+                  signal,
+                  close: ['close'],
+                });
+                await once(native, 'open', { signal });
+                const write = async () => {
+                  for await (const frame of incoming)
+                    await new Promise<void>((resolve, reject) =>
+                      native.send(JSON.stringify(frame), (error?: Error) =>
+                        error ? reject(error) : resolve(),
+                      ),
+                    );
+                };
+                const read = async () => {
+                  for await (const [frame, binary] of replies) {
+                    if (binary || !Buffer.isBuffer(frame))
+                      throw Error('Unexpected native frame');
+                    await send(frame.toString('utf8'));
                   }
-                : null,
-          },
-        );
-        const workerHandlers = worker;
-        workerListener.on('request', (request, response) => {
-          void workerHandlers.handle(request, response).then((handled) => {
-            if (!handled) response.writeHead(404).end();
-          });
-        });
-        workerListener.on('upgrade', (request, socket, head) => {
-          void workerHandlers.upgrade(request, socket, head);
-        });
-        function workerPost(operation: string, input: object, session: string) {
-          return fetch(
-            'http://' +
-              workerAddress +
-              '/internal/d-entry/account/' +
-              operation,
+                };
+                await Promise.race([write(), read()]);
+              } finally {
+                signal.removeEventListener('abort', stop);
+                await new Promise<void>((resolve) => {
+                  if (native.readyState === nativeConnect.CLOSED)
+                    return resolve();
+                  native.once('close', resolve);
+                  native.terminate();
+                });
+              }
+            },
+          };
+          const owner = {
+            bootstrap: async () => state.bootstrap,
+            lookup: (id: string) =>
+              id === accountDocument.scope.accountId
+                ? accountDocument
+                : undefined,
+          };
+          worker = createDEntryAccountWorkbenchHandlers(
+            new AbortController().signal,
             {
-              method: 'POST',
-              headers: {
-                authorization: 'Bearer ' + session,
-                'content-type': 'application/json',
-              },
-              body: JSON.stringify({ organizationId, ...input }),
+              owner: () => owner,
+              assertOpen: async () => {},
+              authenticate: async (presented) =>
+                presented === token
+                  ? {
+                      requestId: randomUUID(),
+                      sessionId: state.loginSessionId,
+                      organizationId,
+                      workspaceId,
+                      actor: { type: 'user', id: viewerId },
+                      memberships: [],
+                      authenticatedAt: new Date().toISOString(),
+                    }
+                  : null,
             },
           );
-        }
-        const statusInput = {
-          accountId: state.bootstrap.accountId,
-          workspaceId,
-        };
-        expect(
-          (await workerPost('status', statusInput, 'other_browser_session'))
-            .status,
-        ).toBe(401);
-        expect(
-          (
-            await workerPost(
-              'status',
-              { ...statusInput, workspaceId: randomUUID() },
-              token,
-            )
-          ).status,
-        ).toBe(404);
-        const managed = await buildManagedAccountAssets();
-        const styles = [...index.matchAll(/href="([^"]+\.css)"/g)]
-          .map(([, path]) => new URL(path!, host.origin).pathname)
-          .filter((path) => path.startsWith('/assets/'));
-        listener.on('request', (request, response) => {
-          const send = (body: string | Buffer, type: string, status = 200) => {
-            response.writeHead(status, { 'content-type': type }).end(body);
-          };
-          const serve = async () => {
-            const url = new URL(request.url!, origin);
-            const session =
-              request.headers.cookie
-                ?.split(';')
-                .map((value) => value.trim())
-                .find((value) => value.startsWith('allrice_session='))
-                ?.slice('allrice_session='.length) ?? '';
-            if (url.pathname === '/chatflow/4.0/account') {
-              const opened = await workerPost(
-                'bootstrap',
-                {
-                  selection: state.bootstrap.initial,
+          const workerHandlers = worker;
+          workerListener.on('request', (request, response) => {
+            void workerHandlers.handle(request, response).then((handled) => {
+              if (!handled) response.writeHead(404).end();
+            });
+          });
+          workerListener.on('upgrade', (request, socket, head) => {
+            void workerHandlers.upgrade(request, socket, head);
+          });
+          function workerPost(
+            operation: string,
+            input: object,
+            session: string,
+          ) {
+            return fetch(
+              'http://' +
+                workerAddress +
+                '/internal/d-entry/account/' +
+                operation,
+              {
+                method: 'POST',
+                headers: {
+                  authorization: 'Bearer ' + session,
+                  'content-type': 'application/json',
                 },
-                session,
-              );
-              if (!opened.ok)
-                return send('{}', 'application/json', opened.status);
-              const bootstrap = accountBootstrapSchema.parse(
-                await opened.json(),
-              );
-              return send(
-                `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">${styles.map((src) => `<link rel="stylesheet" href="${src}">`).join('')}<link rel="stylesheet" href="/managed/employee-account-entry.css"></head><body><div id="app" style="height:100%"></div><script id="allrice-account-bootstrap" type="application/json">${JSON.stringify({ ...state, bootstrap }).replaceAll('<', '\\u003c')}</script><script type="module" src="/managed/employee-account-entry.js"></script></body></html>`,
-                'text/html; charset=utf-8',
-              );
-            }
-            if (url.pathname.startsWith('/managed/')) {
-              const data = managed.get(basename(url.pathname));
-              return data
-                ? send(
-                    Buffer.from(data),
-                    url.pathname.endsWith('.css')
-                      ? 'text/css'
-                      : 'text/javascript',
-                  )
-                : send('', 'text/plain', 404);
-            }
-            const forward = async (reply: APIResponse) =>
-              send(
-                await reply.body(),
-                reply.headers()['content-type'] ?? 'application/octet-stream',
-                reply.status(),
-              );
-            if (url.pathname.startsWith('/assets/'))
-              return forward(
-                await page.request.get(host.origin + url.pathname),
-              );
-            if (url.pathname === '/api/v1/me/native-task-queue') {
-              if (
-                request.headers['x-allrice-expected-viewer-id'] !== viewerId ||
-                request.headers['x-allrice-expected-session-id'] !==
-                  state.loginSessionId ||
-                request.headers['x-allrice-expected-workspace-id'] !==
-                  workspaceId
+                body: JSON.stringify({ organizationId, ...input }),
+              },
+            );
+          }
+          const statusInput = {
+            accountId: state.bootstrap.accountId,
+            workspaceId,
+          };
+          expect(
+            (await workerPost('status', statusInput, 'other_browser_session'))
+              .status,
+          ).toBe(401);
+          expect(
+            (
+              await workerPost(
+                'status',
+                { ...statusInput, workspaceId: randomUUID() },
+                token,
               )
-                return send('{}', 'application/json', 409);
-              if (
-                request.method === 'DELETE' &&
-                url.searchParams.get('id') === queued.id
-              ) {
-                cancelled = true;
+            ).status,
+          ).toBe(404);
+          const managed = await buildManagedAccountAssets();
+          const styles = [...index.matchAll(/href="([^"]+\.css)"/g)]
+            .map(([, path]) => new URL(path!, host.origin).pathname)
+            .filter((path) => path.startsWith('/assets/'));
+          listener.on('request', (request, response) => {
+            const send = (
+              body: string | Buffer,
+              type: string,
+              status = 200,
+            ) => {
+              response.writeHead(status, { 'content-type': type }).end(body);
+            };
+            const serve = async () => {
+              const url = new URL(request.url!, origin);
+              const session =
+                request.headers.cookie
+                  ?.split(';')
+                  .map((value) => value.trim())
+                  .find((value) => value.startsWith('allrice_session='))
+                  ?.slice('allrice_session='.length) ?? '';
+              if (url.pathname === '/chatflow/4.0/account') {
+                const opened = await workerPost(
+                  'bootstrap',
+                  {
+                    selection: state.bootstrap.initial,
+                  },
+                  session,
+                );
+                if (!opened.ok)
+                  return send('{}', 'application/json', opened.status);
+                const bootstrap = accountBootstrapSchema.parse(
+                  await opened.json(),
+                );
                 return send(
-                  JSON.stringify({ outcome: 'cancelled' }),
+                  `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">${styles.map((src) => `<link rel="stylesheet" href="${src}">`).join('')}<link rel="stylesheet" href="/managed/employee-account-entry.css"></head><body><div id="app" style="height:100%"></div><script id="allrice-account-bootstrap" type="application/json">${JSON.stringify({ ...state, bootstrap }).replaceAll('<', '\\u003c')}</script><script type="module" src="/managed/employee-account-entry.js"></script></body></html>`,
+                  'text/html; charset=utf-8',
+                );
+              }
+              if (url.pathname.startsWith('/managed/')) {
+                const data = managed.get(basename(url.pathname));
+                return data
+                  ? send(
+                      Buffer.from(data),
+                      url.pathname.endsWith('.css')
+                        ? 'text/css'
+                        : 'text/javascript',
+                    )
+                  : send('', 'text/plain', 404);
+              }
+              const forward = async (reply: APIResponse) =>
+                send(
+                  await reply.body(),
+                  reply.headers()['content-type'] ?? 'application/octet-stream',
+                  reply.status(),
+                );
+              if (url.pathname.startsWith('/assets/'))
+                return forward(
+                  await page.request.get(host.origin + url.pathname),
+                );
+              if (url.pathname === '/api/v1/me/native-task-queue') {
+                if (
+                  request.headers['x-allrice-expected-viewer-id'] !==
+                    viewerId ||
+                  request.headers['x-allrice-expected-session-id'] !==
+                    state.loginSessionId ||
+                  request.headers['x-allrice-expected-workspace-id'] !==
+                    workspaceId
+                )
+                  return send('{}', 'application/json', 409);
+                if (request.method === 'DELETE') {
+                  const id = z.uuid().parse(url.searchParams.get('id'));
+                  return send(
+                    JSON.stringify({
+                      outcome: await taskQueue.cancel(context, id),
+                    }),
+                    'application/json',
+                  );
+                }
+                return send(
+                  JSON.stringify(
+                    await taskQueue.read(
+                      context,
+                      url.searchParams.get('after') ?? undefined,
+                      url.searchParams.get('threadId') ?? undefined,
+                    ),
+                  ),
                   'application/json',
                 );
               }
-              const tasks =
-                !cancelled &&
-                url.searchParams.get('threadId') === queued.threadId
-                  ? [queued]
-                  : [];
-              return send(
-                JSON.stringify({ activeLimit: 4, tasks, nextCursor: null }),
-                'application/json',
-              );
-            }
-            if (url.pathname.startsWith('/api/v1/d-entry/account/')) {
-              const operation = url.pathname.slice(
-                '/api/v1/d-entry/account/'.length,
-              );
-              if (operation === 'status' && authorityStatus !== 200)
-                return send('{}', 'application/json', authorityStatus);
-              const input: Buffer[] = [];
-              for await (const chunk of request) input.push(chunk);
-              const result = await workerPost(
-                operation,
-                JSON.parse(Buffer.concat(input).toString('utf8')),
-                session,
-              );
-              return send(
-                Buffer.from(await result.arrayBuffer()),
-                result.headers.get('content-type') ??
-                  'application/octet-stream',
-                result.status,
-              );
-            }
-            return send('{}', 'application/json', 403);
-          };
-          void serve().catch((error: Error) => {
-            exchanges.push(error.message);
-            if (!response.headersSent) send('', 'text/plain', 500);
-            else response.destroy(error);
+              if (url.pathname.startsWith('/api/v1/d-entry/account/')) {
+                const operation = url.pathname.slice(
+                  '/api/v1/d-entry/account/'.length,
+                );
+                if (operation === 'status' && authorityStatus !== 200)
+                  return send('{}', 'application/json', authorityStatus);
+                const input: Buffer[] = [];
+                for await (const chunk of request) input.push(chunk);
+                const result = await workerPost(
+                  operation,
+                  JSON.parse(Buffer.concat(input).toString('utf8')),
+                  session,
+                );
+                return send(
+                  Buffer.from(await result.arrayBuffer()),
+                  result.headers.get('content-type') ??
+                    'application/octet-stream',
+                  result.status,
+                );
+              }
+              return send('{}', 'application/json', 403);
+            };
+            void serve().catch((error: Error) => {
+              exchanges.push(error.message);
+              if (!response.headersSent) send('', 'text/plain', 500);
+              else response.destroy(error);
+            });
           });
-        });
-        const sockets: string[] = [];
-        page.on('websocket', (socket) =>
-          sockets.push(new URL(socket.url()).pathname),
-        );
-        const errors: string[] = [];
-        const consoleErrors: string[] = [];
-        page.on('pageerror', (error) => errors.push(error.message));
-        page.on('console', (message) => {
-          if (message.type() === 'error') consoleErrors.push(message.text());
-        });
-        await page.goto(origin + '/chatflow/4.0/account');
-        const editor = (native: (typeof roots)[number]) =>
-          page.locator(
-            `[data-conversation-session="${native.nativeSessionId}"] [data-composer-input][contenteditable="true"]`,
+          const sockets: string[] = [];
+          page.on('websocket', (socket) =>
+            sockets.push(new URL(socket.url()).pathname),
           );
-        await editor(roots[0]!)
-          .waitFor()
-          .catch(async (cause: unknown) => {
-            throw Error(
-              JSON.stringify({
-                errors,
-                ui: await page.locator('body').ariaSnapshot(),
-                sockets,
-                exchanges,
-              }),
-              { cause },
-            );
+          const errors: string[] = [];
+          const consoleErrors: string[] = [];
+          page.on('pageerror', (error) => errors.push(error.message));
+          page.on('console', (message) => {
+            if (message.type() === 'error') consoleErrors.push(message.text());
           });
-        await page.getByRole('treeitem', { name: /数据分析.*个工作/ }).click();
-        await editor(roots[1]!).waitFor();
-        const queue = page.getByLabel('任务队列', { exact: true });
-        await queue.getByText('排队中', { exact: true }).waitFor();
-        await queue.getByRole('button', { name: '取消', exact: true }).click();
-        await queue.waitFor({ state: 'hidden' });
-        expect(cancelled).toBe(true);
-        await page.evaluate(() => history.back());
-        await editor(roots[0]!).waitFor();
-        await page.evaluate(() => history.forward());
-        await editor(roots[1]!).waitFor();
-        queued.id = randomUUID();
-        cancelled = false;
-        await writeFile(join(host.root, 'fixture-plugin', 'release-b'), '');
-        await editor(roots[1]!).fill('请整理这周的数据。');
-        await page
-          .getByRole('button', { name: '发送消息', exact: true })
-          .click();
-        await page.getByText(/A6-b-complete/).waitFor();
-        const dockQueue = page
-          .locator('[data-composer-dock]')
-          .getByLabel('任务队列', { exact: true });
-        await dockQueue.getByText('排队中', { exact: true }).waitFor();
-        expect(await queue.count()).toBe(1);
-        await dockQueue
-          .getByRole('button', { name: '取消', exact: true })
-          .click();
-        await dockQueue.waitFor({ state: 'hidden' });
-        expect(cancelled).toBe(true);
-        expect(sockets).toEqual(['/api/v1/d-entry/account-mux']);
-        expect(await page.locator('iframe').count()).toBe(0);
-        for (const name of ['企业资料', '交付成果', '记忆', '能力']) {
-          await page
-            .getByRole('button', { name: new RegExp(name) })
+          await page.goto(origin + '/chatflow/4.0/account');
+          const editor = (native: (typeof roots)[number]) =>
+            page.locator(
+              `[data-conversation-session="${native.nativeSessionId}"] [data-composer-input][contenteditable="true"]`,
+            );
+          await editor(roots[0]!)
             .waitFor()
             .catch(async (cause: unknown) => {
               throw Error(
                 JSON.stringify({
-                  name,
-                  consoleErrors,
+                  errors,
                   ui: await page.locator('body').ariaSnapshot(),
-                  native: await page.evaluate(() =>
-                    window.__a6Observed?.inspect(),
-                  ),
+                  sockets,
+                  exchanges,
                 }),
                 { cause },
               );
             });
-        }
-        const artifacts = process.env.ALLRICE_COMPOSITION_TEST_ARTIFACT_DIR;
-        if (artifacts) {
-          for (const width of [1440, 390]) {
-            await page.setViewportSize({
-              width,
-              height: width === 1440 ? 900 : 844,
-            });
-            for (const theme of ['light', 'dark'] as const) {
-              await page.evaluate(
-                (theme) => window.__a6Observed!.setTheme(theme),
-                theme,
-              );
-              await page.waitForFunction(
-                (theme) =>
-                  document.body.hasAttribute('data-ds-dark-theme') ===
-                  (theme === 'dark'),
-                theme,
-              );
-              await page.evaluate(() => document.fonts.ready);
-              expect(
-                await page.evaluate(() => document.documentElement.scrollWidth),
-              ).toBe(width);
-              await page.screenshot({
-                animations: 'disabled',
-                path: join(artifacts, 'a8-' + width + '-' + theme + '.png'),
+          await page
+            .getByRole('treeitem', { name: /数据分析.*个工作/ })
+            .click();
+          await editor(roots[1]!).waitFor();
+          const queue = page.getByLabel('任务队列', { exact: true });
+          await queue.getByText('排队中', { exact: true }).waitFor();
+          await queue
+            .getByRole('button', { name: '取消', exact: true })
+            .click();
+          await queue.waitFor({ state: 'hidden' });
+          const states = (id: string) =>
+            db`select state from allrice_d_entry_task_queue where id=${id}`;
+          expect(await states(queued.id)).toEqual([{ state: 'cancelled' }]);
+          await page.evaluate(() => history.back());
+          await editor(roots[0]!).waitFor();
+          await page.evaluate(() => history.forward());
+          await editor(roots[1]!).waitFor();
+          await editor(roots[1]!).fill('请整理这周的数据。');
+          await page
+            .getByRole('button', { name: '发送消息', exact: true })
+            .click();
+          await queue.getByText('排队中', { exact: true }).waitFor();
+          expect(submitted).toBeDefined();
+          expect(await states(submitted!)).toEqual([{ state: 'queued' }]);
+          await queue
+            .getByRole('button', { name: '取消', exact: true })
+            .click();
+          await queue.waitFor({ state: 'hidden' });
+          expect(await states(submitted!)).toEqual([{ state: 'cancelled' }]);
+          await expect(
+            readFile(join(host.root, 'fixture-plugin', 'model-requests.json')),
+          ).rejects.toMatchObject({ code: 'ENOENT' });
+          expect(sockets).toEqual(['/api/v1/d-entry/account-mux']);
+          expect(await page.locator('iframe').count()).toBe(0);
+          for (const name of ['企业资料', '交付成果', '记忆', '能力']) {
+            await page
+              .getByRole('button', { name: new RegExp(name) })
+              .waitFor()
+              .catch(async (cause: unknown) => {
+                throw Error(
+                  JSON.stringify({
+                    name,
+                    consoleErrors,
+                    ui: await page.locator('body').ariaSnapshot(),
+                    native: await page.evaluate(() =>
+                      window.__a6Observed?.inspect(),
+                    ),
+                  }),
+                  { cause },
+                );
               });
+          }
+          const artifacts = process.env.ALLRICE_COMPOSITION_TEST_ARTIFACT_DIR;
+          if (artifacts) {
+            for (const width of [1440, 390]) {
+              await page.setViewportSize({
+                width,
+                height: width === 1440 ? 900 : 844,
+              });
+              for (const theme of ['light', 'dark'] as const) {
+                await page.evaluate(
+                  (theme) => window.__a6Observed!.setTheme(theme),
+                  theme,
+                );
+                await page.waitForFunction(
+                  (theme) =>
+                    document.body.hasAttribute('data-ds-dark-theme') ===
+                    (theme === 'dark'),
+                  theme,
+                );
+                await page.evaluate(() => document.fonts.ready);
+                expect(
+                  await page.evaluate(
+                    () => document.documentElement.scrollWidth,
+                  ),
+                ).toBe(width);
+                await page.screenshot({
+                  animations: 'disabled',
+                  path: join(artifacts, 'a8-' + width + '-' + theme + '.png'),
+                });
+              }
             }
           }
+          expect(wire).toBeDefined();
+          await page.evaluate(() => {
+            const stylesheet = document.querySelector<HTMLLinkElement>(
+              'link[href="/managed/employee-account-entry.css"]',
+            );
+            if (!stylesheet) throw Error('Managed stylesheet is missing');
+            stylesheet.disabled = true;
+          });
+          authorityStatus = 503;
+          holdReconnect = true;
+          directory.revision++;
+          const firstWire = wire;
+          firstWire?.close(1011);
+          await page
+            .getByRole('status')
+            .filter({ hasText: '正在重新连接' })
+            .waitFor();
+          await editor(roots[1]!).waitFor({ state: 'hidden' });
+          await page.evaluate(() => {
+            const portal = document.createElement('div');
+            portal.id = 'late-private-fixture';
+            portal.textContent = 'Private portal during revalidation';
+            document.body.append(portal);
+          });
+          await page.waitForFunction(() => {
+            const portal = document.getElementById('late-private-fixture');
+            return portal?.inert && !portal.getClientRects().length;
+          });
+          allowReconnect.resolve();
+          await vi.waitFor(() => {
+            expect(wire).not.toBe(firstWire);
+            expect(wire?.readyState).toBe(1);
+          });
+          await editor(roots[1]!).waitFor();
+          expect(sockets).toHaveLength(2);
+          revoked.abort();
+          await page.waitForURL(
+            (url) => url.searchParams.get('openError') === 'denied',
+          );
+          await editor(roots[1]!).waitFor({ state: 'hidden' });
+          expect(errors).toEqual([]);
+        } finally {
+          allowReconnect.resolve();
+          await browser?.close();
+          await gateway?.close();
+          await worker?.close();
+          workerListener.closeAllConnections();
+          if (workerListener.listening)
+            await new Promise<void>((resolve) =>
+              workerListener.close(() => resolve()),
+            );
+          for (const socket of serverSockets) socket.destroy();
+          if (listener.listening)
+            await new Promise<void>((resolve) =>
+              listener.close(() => resolve()),
+            );
+          try {
+            await host.close();
+          } finally {
+            databaseMock?.mockRestore();
+            await isolated?.close();
+          }
         }
-        expect(wire).toBeDefined();
-        await page.evaluate(() => {
-          const stylesheet = document.querySelector<HTMLLinkElement>(
-            'link[href="/managed/employee-account-entry.css"]',
-          );
-          if (!stylesheet) throw Error('Managed stylesheet is missing');
-          stylesheet.disabled = true;
-        });
-        authorityStatus = 503;
-        holdReconnect = true;
-        directory.revision++;
-        const firstWire = wire;
-        firstWire?.close(1011);
-        await page
-          .getByRole('status')
-          .filter({ hasText: '正在重新连接' })
-          .waitFor();
-        await editor(roots[1]!).waitFor({ state: 'hidden' });
-        await page.evaluate(() => {
-          const portal = document.createElement('div');
-          portal.id = 'late-private-fixture';
-          portal.textContent = 'Private portal during revalidation';
-          document.body.append(portal);
-        });
-        await page.waitForFunction(() => {
-          const portal = document.getElementById('late-private-fixture');
-          return portal?.inert && !portal.getClientRects().length;
-        });
-        allowReconnect.resolve();
-        await vi.waitFor(() => {
-          expect(wire).not.toBe(firstWire);
-          expect(wire?.readyState).toBe(1);
-        });
-        await editor(roots[1]!).waitFor();
-        expect(sockets).toHaveLength(2);
-        revoked.abort();
-        await page.waitForURL(
-          (url) => url.searchParams.get('openError') === 'denied',
-        );
-        await editor(roots[1]!).waitFor({ state: 'hidden' });
-        expect(errors).toEqual([]);
-      } finally {
-        allowReconnect.resolve();
-        await browser?.close();
-        await gateway?.close();
-        await worker?.close();
-        workerListener.closeAllConnections();
-        if (workerListener.listening)
-          await new Promise<void>((resolve) =>
-            workerListener.close(() => resolve()),
-          );
-        for (const socket of serverSockets) socket.destroy();
-        if (listener.listening)
-          await new Promise<void>((resolve) => listener.close(() => resolve()));
-        await host.close();
-      }
-    },
-  );
-});
+      },
+    );
+  },
+);

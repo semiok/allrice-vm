@@ -4,6 +4,7 @@ import {
   DEntryProfileInjectionSchema,
   DEntryPageUnarySchema,
   DEntrySelectionInputSchema,
+  DEntrySessionChangeRequestSchema,
 } from './d-entry.ts';
 import { EmployeeAccentColorSchema } from './employee-colors.ts';
 import { UuidSchema } from './common.ts';
@@ -95,6 +96,11 @@ export const accountRpcSchema = z.strictObject({
 export const accountStatusSchema = accountSocketQuerySchema.omit({
   organizationId: true,
 });
+
+export const accountSessionChangeSchema =
+  DEntrySessionChangeRequestSchema.extend({
+    accountId: UuidSchema,
+  });
 
 export const accountBundleSchema = z.strictObject({
   accountId: UuidSchema,

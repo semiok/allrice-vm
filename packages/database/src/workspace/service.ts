@@ -813,7 +813,7 @@ export function readDEntrySidebarSessionPage(
     | 'archivedOnly'
     | 'includeEmployeeGroups'
     | 'employeeInstanceId'
-  > & { threadId?: string; accountVmId?: string } = {},
+  > & { threadId?: string; accountVmId?: string | null } = {},
 ) {
   const { threadId, accountVmId, ...page } = options;
   return readChatSessionPage(
@@ -833,7 +833,7 @@ async function readChatSessionPage(
   dEntry?: {
     employeeIds: readonly string[] | undefined;
     threadId?: string;
-    accountVmId?: string;
+    accountVmId?: string | null;
   },
 ) {
   const workspaceId = await resolveWorkspaceId(context, workspaceIdInput, sql);
@@ -849,7 +849,7 @@ async function readChatSessionPage(
     ? sql`and s.owner_id=${requireUser(context)}
       and s.execution_generation='4.0'
       ${
-        dEntry.accountVmId
+        dEntry.accountVmId !== undefined
           ? sql`and s.visibility='private' and exists (
               select 1 from allrice_d_entry_employee_sessions origin
               where origin.vm_id=${dEntry.accountVmId} and origin.thread_id=s.id

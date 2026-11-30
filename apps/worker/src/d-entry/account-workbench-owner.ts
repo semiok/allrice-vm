@@ -7,10 +7,16 @@ import {
   type RequestContext,
 } from '@allrice/contracts';
 import {
+  authorizeSessionHistoryOwner,
   DataAccessError,
+  EmployeeInstanceError,
   openDEntryAccountThread,
   readDEntryAccountDirectory,
   requireDEntryNativeIdentity,
+  requireDEntryAccountSessionChangeRoot,
+  runDEntryCutoverWrite,
+  syncDEntryNativeRootArchive,
+  syncDEntryNativeRootTitle,
 } from '@allrice/database';
 import type { createStageAAccountPersonVm } from '../native-web/account-runtime.js';
 import type { createAccountTaskRuntime } from '../native-web/account-task-runtime.js';
@@ -19,6 +25,7 @@ import type {
   DEntryAccountWorkbenchOwner,
 } from './account-workbench-http.js';
 import { DEntryNativeUnavailable } from './native-owner.js';
+import { nativeSessionActiveFailure } from './session-change.js';
 
 type NativeCarrier = Pick<DEntryAccountDocument, 'bundle' | 'mux' | 'rpc'> &
   Readonly<{
@@ -42,6 +49,7 @@ export type OpenAccountNativeCarrier = (input: {
 }) => Promise<NativeCarrier>;
 
 const denied = () => new DataAccessError('authorization_denied');
+const reconnectGraceMs = 60_000;
 
 /** Real business-side producer of the A6 documents. The injected carrier must
  * come from the joined authenticated Guest and A4/A5, never the old page mux. */
@@ -92,7 +100,10 @@ export function createStageAAccountWorkbenchOwner(input: {
         workspaceId: identity.workspaceId,
       };
       let pendingClose: Promise<void> | undefined;
+      let detachTimer: ReturnType<typeof setTimeout> | undefined;
       function dispose() {
+        clearTimeout(detachTimer);
+        detachTimer = undefined;
         documents.delete(accountId);
         if (!pendingClose) {
           pendingClose = Promise.resolve().then(() => carrier.close());
@@ -110,6 +121,18 @@ export function createStageAAccountWorkbenchOwner(input: {
         void dispose().catch(() => {});
       };
       revoked.addEventListener('abort', revoke, { once: true });
+
+      function setConnected(connected: boolean) {
+        clearTimeout(detachTimer);
+        detachTimer = undefined;
+        // Keep the same authorized document during an ordinary native reconnect.
+        // A failed bootstrap or a permanently disconnected tab cannot pin it.
+        if (!connected && !revoked.aborted)
+          detachTimer = setTimeout(
+            () => documentStop.abort(),
+            reconnectGraceMs,
+          ).unref();
+      }
 
       async function assertCurrent(next: RequestContext, signal: AbortSignal) {
         const active = AbortSignal.any([signal, revoked]);
@@ -164,6 +187,7 @@ export function createStageAAccountWorkbenchOwner(input: {
           loginSessionId: context.sessionId,
           vmId: binding.vmId,
           revoked,
+          setConnected,
           assertCurrent,
           directory,
           async select(next, { selection, operationId }, signal) {
@@ -194,6 +218,106 @@ export function createStageAAccountWorkbenchOwner(input: {
               directory: { revision: ++revision, ...snapshot },
             };
           },
+          changeSession(next, { selection, change }, signal) {
+            return runDEntryCutoverWrite('account', signal, async () => {
+              await assertCurrent(next, signal);
+              const current = await runtime.runningControl(binding, signal);
+              if (
+                !current.history ||
+                !sameDEntryAccountHost(control.host, current.host) ||
+                control.jobId !== current.jobId
+              )
+                throw new DEntryNativeUnavailable();
+              const history = current.history;
+              const session = () =>
+                authorizeSessionHistoryOwner(
+                  next,
+                  selection.workspaceId,
+                  selection.threadId,
+                );
+              const pin = () =>
+                requireDEntryAccountSessionChangeRoot(
+                  next,
+                  selection,
+                  control.host,
+                );
+              const before = await session();
+              if (
+                before.employeeInstanceId !== selection.employeeInstanceId ||
+                before.visibility !== 'private'
+              )
+                throw denied();
+              const root = await pin().catch((error: unknown) => {
+                if (
+                  'archived' in change &&
+                  error instanceof EmployeeInstanceError &&
+                  error.code === 'instance_archived'
+                )
+                  return null;
+                throw error;
+              });
+              if (!root) return { state: 'employee_archived' };
+              const id = root.rootNativeSessionId;
+              const currentRoot = async (active: AbortSignal) => {
+                await assertCurrent(next, active);
+                const fresh = await pin();
+                if (
+                  fresh.rootOriginDigest !== root.rootOriginDigest ||
+                  fresh.identity.employeeRevision !==
+                    root.identity.employeeRevision ||
+                  fresh.identity.employeeVersionId !==
+                    root.identity.employeeVersionId
+                )
+                  throw denied();
+                active.throwIfAborted();
+              };
+              await currentRoot(signal);
+              if ('title' in change) {
+                if ((await session()).archivedAt) throw denied();
+                await history.rename(id, change.title, signal);
+                await syncDEntryNativeRootTitle(
+                  next,
+                  root,
+                  binding,
+                  async (active) => {
+                    await currentRoot(active);
+                    return history.readTitle(id, active);
+                  },
+                  signal,
+                  true,
+                );
+              } else {
+                try {
+                  await history.archive(
+                    id,
+                    change.archived,
+                    'stopActivity' in change && !!change.stopActivity,
+                    signal,
+                  );
+                } catch (error) {
+                  const fault = nativeSessionActiveFailure.safeParse(error);
+                  if (change.archived && !change.stopActivity && fault.success)
+                    return {
+                      state: 'active',
+                      activity: fault.data.details.activity,
+                    };
+                  throw error;
+                }
+                await syncDEntryNativeRootArchive(
+                  next,
+                  root,
+                  binding,
+                  async (active) => {
+                    await currentRoot(active);
+                    return history.readArchived(id, active);
+                  },
+                  signal,
+                );
+              }
+              await currentRoot(signal);
+              return { state: 'changed', session: await session() };
+            });
+          },
           rpc(next, request, active) {
             if (request.endpoint === 'session/prompt')
               return carrier.task.prompt(next, request.envelope, active);
@@ -205,6 +329,7 @@ export function createStageAAccountWorkbenchOwner(input: {
         caller.throwIfAborted();
         revoked.throwIfAborted();
         documents.set(accountId, document);
+        setConnected(false);
         return {
           accountId,
           vmId: binding.vmId,

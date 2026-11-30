@@ -46,12 +46,14 @@ async function fixture(t: {
   const rpc = vi.fn<DEntryAccountDocument['rpc']>(async () =>
     Response.json({ native: true }),
   );
+  const setConnected = vi.fn<(connected: boolean) => void>();
   const document: DEntryAccountDocument = {
     scope,
     personId: original.actor.id,
     loginSessionId: original.sessionId,
     vmId: randomUUID(),
     revoked: revoke.signal,
+    setConnected,
     assertCurrent: async () => {},
     directory: async () => directory,
     select: async () => {
@@ -126,6 +128,7 @@ async function fixture(t: {
     rpc,
     post,
     connect,
+    setConnected,
     freeze: () => {
       cutover = false;
     },
@@ -176,8 +179,12 @@ it('publishes one directory on the account socket, rejects the second physical p
   expect(data.toString()).toContain('allrice-account-v1 {"type":"directory"');
   const second = f.connect();
   await expect(once(second, 'open')).rejects.toThrow('404');
+  expect(f.setConnected.mock.calls).toEqual([[true]]);
   const closed = once(first, 'close');
   f.revoke.abort();
   const [code] = await closed;
   expect(code).toBe(4403);
+  await vi.waitFor(() =>
+    expect(f.setConnected.mock.calls).toEqual([[true], [false]]),
+  );
 });
