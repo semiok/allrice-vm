@@ -56,15 +56,16 @@ suite('4.1 single-document workbench entry', () => {
           viewport: { width, height: 800 },
         });
         let requests = 0;
-        const arrived = Promise.withResolvers<void>();
-        const accountReady = Promise.withResolvers<void>();
+        let releaseAccount!: () => void;
+        const accountReady = new Promise<void>((resolve) => {
+          releaseAccount = resolve;
+        });
         try {
           await page.route('http://entry.test/**', async (route) => {
             const path = new URL(route.request().url()).pathname;
             if (path === '/chatflow/4.0/account') {
               requests++;
-              arrived.resolve();
-              await accountReady.promise;
+              await accountReady;
               return route.fulfill({
                 contentType: 'text/html',
                 body: '<!doctype html><h1>员工工作台</h1>',
@@ -94,10 +95,14 @@ suite('4.1 single-document workbench entry', () => {
               .locator('html')
               .evaluate((root) => getComputedStyle(root).scrollbarGutter),
           ).toBe('stable');
+          const sent = page.waitForRequest(
+            (request) =>
+              new URL(request.url()).pathname === '/chatflow/4.0/account',
+          );
           await page
             .getByRole('button', { name: '打开工作台' })
             .evaluate((button) => (button as HTMLButtonElement).click());
-          await arrived.promise;
+          await sent;
           const dialog = page.getByRole('dialog');
           await dialog.getByText('正在打开对话', { exact: true }).waitFor();
           const viewport = await dialog.evaluate((element) => {
@@ -111,11 +116,11 @@ suite('4.1 single-document workbench entry', () => {
           });
           expect(viewport).toEqual({ gutter: 'auto', left: 0, width });
           expect(page.frames()).toHaveLength(1);
-          accountReady.resolve();
+          releaseAccount();
           await page.getByRole('heading', { name: '员工工作台' }).waitFor();
           expect(requests).toBe(1);
         } finally {
-          accountReady.resolve();
+          releaseAccount();
           await page.close();
         }
       }
