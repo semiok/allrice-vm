@@ -567,7 +567,12 @@ export async function createChatSession(
       ...parsed,
       employeeAssignmentId: assignmentId,
     },
-    options,
+    {
+      ...options,
+      legacyBrowserSessionId: options.requireLegacyBrowserWriter
+        ? context.sessionId
+        : undefined,
+    },
   );
 }
 /** Explicit-assignment core for server-authorized platform work. Membership,
@@ -578,7 +583,7 @@ export async function createAssignedChatSession(
   options: {
     sessionId?: string;
     freezeAccountCapabilities?: true;
-    requireLegacyBrowserWriter?: true;
+    legacyBrowserSessionId?: string;
     executionGeneration?: ExecutionGeneration;
   } = {},
   transaction?: TransactionSql,
@@ -620,12 +625,13 @@ export async function createAssignedChatSession(
       actor: context.actor,
       organizationId: context.organizationId,
       workspaceId,
+      sessionId: options.legacyBrowserSessionId,
     },
     parsed.employeeAssignmentId,
     parsed.employeeInstanceId,
     transaction,
   );
-  if (options.requireLegacyBrowserWriter)
+  if (options.legacyBrowserSessionId)
     await assertLegacyBrowserWriter(context, transaction);
   let assignment: EmployeeAssignment | null = null;
   if (parsed.employeeAssignmentId) {
@@ -1470,10 +1476,10 @@ type ChatMessagePersistenceInput = {
   session: SessionRow;
   message: z.infer<typeof SendChatMessageInputSchema>;
   requestDigest: string;
+  legacyBrowserSessionId?: string;
   options: {
     folderEventId?: string;
     moduleInvocation?: BrandMediaInvocation;
-    requireLegacyBrowserWriter?: true;
   };
 };
 
@@ -1548,6 +1554,7 @@ async function persistChatMessageInTransaction(
         actor: context.actor,
         organizationId: context.organizationId,
         workspaceId,
+        sessionId: input.legacyBrowserSessionId,
       },
       session.employee_assignment_id,
       session.employee_instance_id ?? undefined,
@@ -1580,7 +1587,7 @@ async function persistChatMessageInTransaction(
     session.id,
     true,
   );
-  if (options.requireLegacyBrowserWriter)
+  if (input.legacyBrowserSessionId)
     await assertLegacyBrowserWriter(context, transaction);
   const employeeRows = await transaction<
     { employee_id: string; employee_version_id: string }[]
@@ -2263,6 +2270,9 @@ export async function sendChatMessage(
       session,
       message,
       requestDigest,
+      legacyBrowserSessionId: options.requireLegacyBrowserWriter
+        ? context.sessionId
+        : undefined,
       options,
     }),
   );

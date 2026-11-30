@@ -76,12 +76,13 @@ export async function readDEntryReleasePolicy(
 export async function assertLegacyBrowserWriter(
   context: Pick<RequestContext, 'actor' | 'organizationId'>,
   tx?: postgres.TransactionSql,
+  lock = !!tx,
 ) {
   if (context.actor.type !== 'user')
     throw new DataAccessError('authentication_required');
   if (
     (await isPlatformAdmin(context, tx)) ||
-    hasDEntryPersonRelease(await readDEntryReleasePolicy(tx, !!tx), {
+    hasDEntryPersonRelease(await readDEntryReleasePolicy(tx, lock), {
       organizationId: context.organizationId,
       personId: context.actor.id,
     })

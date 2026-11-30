@@ -104,7 +104,9 @@ export async function startBrandMediaBrowserApi() {
   const calls = { writes: 0, uploads: 0, denied: 0, previews: 0, downloads: 0 };
   const uploadRequests: string[] = [];
   const uploadReceipts = new Map<string, string>();
+  const expiredUploads = new Set<string>();
   let interruptUpload = false;
+  let expireUpload = false;
   let enabled = true;
   const server = createServer(async (request, response) => {
     function json(body: unknown, status = 200) {
@@ -289,6 +291,22 @@ export async function startBrandMediaBrowserApi() {
             workspaceId: true,
           }).parse(raw);
           uploadRequests.push(input.requestId);
+          if (expireUpload) {
+            expireUpload = false;
+            expiredUploads.add(input.requestId);
+          }
+          if (expiredUploads.has(input.requestId))
+            return json(
+              {
+                error: {
+                  code: 'RESOURCE_NOT_FOUND',
+                  message: '该上传已不可继续，请重新发起。',
+                  requestId: randomUUID(),
+                  retryable: false,
+                },
+              },
+              410,
+            );
           let id = uploadReceipts.get(input.requestId);
           if (!id) {
             id = randomUUID();
@@ -374,6 +392,9 @@ export async function startBrandMediaBrowserApi() {
     uploadRequests,
     interruptNextUpload() {
       interruptUpload = true;
+    },
+    expireNextUpload() {
+      expireUpload = true;
     },
     interrupt,
     revoke,

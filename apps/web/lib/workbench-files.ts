@@ -28,6 +28,12 @@ export function workbenchFileError(
   error: unknown,
   options?: StorageErrorOptions,
 ) {
+  if (error instanceof WorkbenchFileError && error.code === 'upload_expired')
+    return apiProblem({
+      status: 410,
+      code: 'RESOURCE_NOT_FOUND',
+      message: error.message,
+    });
   if (error instanceof WorkbenchFileError)
     return apiProblem({
       status: error.code === 'invalid_file' ? 400 : 409,

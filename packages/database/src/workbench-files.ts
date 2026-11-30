@@ -54,7 +54,11 @@ import {
 
 export class WorkbenchFileError extends Error {
   constructor(
-    readonly code: 'version_conflict' | 'request_conflict' | 'invalid_file',
+    readonly code:
+      | 'version_conflict'
+      | 'request_conflict'
+      | 'invalid_file'
+      | 'upload_expired',
     message: string,
   ) {
     super(message);
@@ -390,7 +394,7 @@ export async function uploadWorkbenchFile(
   if (qualification?.discardInterrupted && file?.state === 'ready')
     return { objectId: prepared.objectId };
   const unavailable = new WorkbenchFileError(
-    'invalid_file',
+    qualification?.discardInterrupted ? 'upload_expired' : 'invalid_file',
     '该上传已不可继续，请重新发起。',
   );
   if (file?.state !== 'pending') {

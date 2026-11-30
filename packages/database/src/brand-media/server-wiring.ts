@@ -934,6 +934,26 @@ export async function generateBrandMedia(
     },
     { moduleInvocation: invocation, requireLegacyBrowserWriter: true },
   );
+  // A repeated request can return an existing Run without entering the queue.
+  // Qualify every receipt at the same current read boundary.
+  await getDatabase().begin('isolation level repeatable read', async (tx) => {
+    const scope = await requireBrandContentScope(
+      tx,
+      context,
+      intent,
+      false,
+      'user',
+      false,
+    );
+    await assertLegacyBrowserWriter(context, tx, false);
+    await requireEmployeeModuleBinding(
+      tx,
+      scope,
+      brandMediaRelease,
+      module.revision,
+      false,
+    );
+  });
   return { ...receipt, invocation };
 }
 async function resolveImageRetry(

@@ -675,8 +675,13 @@ return module.exports.createCarrierProbe(require);
       };
       await panel.getByRole('button', { name: '上传参考资料' }).click();
       await uploadDialog.locator('input[type="file"]').setInputFiles(pdf);
+      api.expireNextUpload();
+      await uploadDialog.getByRole('button', { name: '添加' }).click();
+      await uploadDialog.getByText('该上传已不可继续，请重新发起。').waitFor();
       await uploadDialog.getByRole('button', { name: '添加' }).click();
       await panel.getByRole('button', { name: '预览 ' + pdf.name }).click();
+      expect(api.uploadRequests).toHaveLength(4);
+      expect(api.uploadRequests[3]).not.toBe(api.uploadRequests[2]);
       const pdfFrame = workbench
         .getByRole('dialog', { name: '稿件预览' })
         .locator(`iframe[title="${pdf.name}"]`);

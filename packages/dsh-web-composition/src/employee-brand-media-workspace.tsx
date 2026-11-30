@@ -94,7 +94,7 @@ type Operation =
     };
 
 export type BrandMediaUploadRetry = {
-  pending?: { fingerprint: string; requestId: string; objectId?: string };
+  pending?: { fingerprint: string; requestId: string };
 };
 
 function message(error: unknown) {
@@ -500,18 +500,25 @@ export function EmployeeBrandMediaWorkspace({
             : { fingerprint, requestId: crypto.randomUUID() };
         uploadRetry.pending = upload;
         submittedUpload = upload;
-        if (!upload.objectId) {
-          const contentBase64 = await fileToBase64(file);
-          target.signal.throwIfAborted();
-          const receipt = await active.upload({
+        const contentBase64 = await fileToBase64(file);
+        target.signal.throwIfAborted();
+        const { objectId } = await active
+          .upload({
             requestId: upload.requestId,
             fileName: file.name,
             mediaType,
             contentBase64,
+          })
+          .catch((error: unknown) => {
+            if (
+              error instanceof EmployeeBrandMediaRequestError &&
+              error.status === 410 &&
+              uploadRetry.pending === upload
+            )
+              delete uploadRetry.pending;
+            throw error;
           });
-          upload.objectId = receipt.objectId;
-        }
-        const pin = { objectId: upload.objectId, checksum };
+        const pin = { objectId, checksum };
         const attached =
           media === 'image'
             ? article.images.some(({ file }) => file.objectId === pin.objectId)

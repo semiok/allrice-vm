@@ -767,6 +767,38 @@ suite(
       } finally {
         transient.mockRestore();
       }
+      const expiredUpload = { ...uploadInput, requestId: randomUUID() };
+      const failedCopy = vi
+        .spyOn(storage, 'put')
+        .mockRejectedValueOnce(new Error('Synthetic storage rejection'));
+      try {
+        expect(
+          (
+            await nativeUpload.POST(
+              nativeRequest('/files', expiredUpload),
+              route,
+            )
+          ).status,
+        ).toBe(500);
+      } finally {
+        failedCopy.mockRestore();
+      }
+      await f.db`update allrice_storage_objects set created_at=clock_timestamp()-interval '2 hours',
+        updated_at=clock_timestamp()-interval '2 hours' where id=(
+          select object_id from allrice_workbench_file_policies where upload_request_id=${expiredUpload.requestId})`;
+      await sweepDEntryNativeDeliveryReservations(
+        storage,
+        AbortSignal.timeout(4_000),
+        f.db,
+      );
+      const expired = await nativeUpload.POST(
+        nativeRequest('/files', expiredUpload),
+        route,
+      );
+      expect(expired.status).toBe(410);
+      expect(await expired.json()).toMatchObject({
+        error: { code: 'RESOURCE_NOT_FOUND' },
+      });
       const cancelled = new AbortController();
       const uploadBytes = storage.put.bind(storage);
       const disconnect = vi
@@ -925,6 +957,10 @@ suite(
           remove.mockImplementation(erase);
           expect(deleting).toBe(2);
           expect(await storage.exists(object)).toBe(false);
+          const sweepAudit =
+            () => f.db`select action from allrice_audit_events where resource_id=${object.id}
+            and action='workbench.file.upload.swept'`;
+          expect(await sweepAudit()).toHaveLength(1);
           await put(object, new Blob([bytes]).stream());
           expect(await storage.exists(object)).toBe(true);
           await f.db`update allrice_storage_objects set updated_at=clock_timestamp()-interval '6 minutes' where id=${object.id}`;
@@ -933,10 +969,7 @@ suite(
             sweepDEntryNativeDeliveryReservations(storage, stop.signal, f.db),
           ]);
           expect(await storage.exists(object)).toBe(false);
-          expect(
-            await f.db`select action from allrice_audit_events where resource_id=${object.id}
-            and action='workbench.file.upload.swept'`,
-          ).toHaveLength(1);
+          expect(await sweepAudit()).toHaveLength(1);
         } finally {
           remove.mockRestore();
           copy.mockRestore();
@@ -2221,39 +2254,78 @@ suite(
         error?: { code: string; message: string };
       };
     }
-    it('refuses the first legacy BrandMedia Run when the 4.0 release commits between message persistence and enqueue', async () => {
+    it.each(['release', 'login'] as const)(
+      'refuses the first legacy BrandMedia Run on a %s change between message persistence and enqueue',
+      async (change) => {
+        const a = await generationActor();
+        const intent = candidateIntent(a);
+        const before =
+          await f.db`select id from allrice_runs where owner_id=${a.context.actor.id} order by id`;
+        const enqueue = runtimeQueue.enqueueRun;
+        const authorityChange = vi
+          .spyOn(runtimeQueue, 'enqueueRun')
+          .mockImplementationOnce(async (context, input, options) => {
+            if (change === 'login') {
+              expect(context.sessionId).toBe(a.context.sessionId);
+              await f.db`update allrice_sessions set revoked_at=clock_timestamp() where id=${context.sessionId}`;
+            } else {
+              const policy = {
+                revision: randomUUID(),
+                defaultGeneration: '3.x',
+                selections: [
+                  {
+                    organizationId: a.context.organizationId,
+                    personId: a.context.actor.id,
+                  },
+                ],
+              };
+              await f.db`insert into allrice_settings(scope_type,key,value) values('system','d_entry_rollout_policy',${f.db.json(policy)})
+              on conflict(scope_type,scope_id,key) do update set value=excluded.value`;
+            }
+            return enqueue(context, input, options);
+          });
+        try {
+          expect((await generate(a, intent, 403)).error?.code).toBe(
+            'AUTHORIZATION_DENIED',
+          );
+          expect(authorityChange).toHaveBeenCalledOnce();
+          expect(
+            await f.db`select id from allrice_runs where owner_id=${a.context.actor.id} order by id`,
+          ).toEqual(before);
+        } finally {
+          authorityChange.mockRestore();
+        }
+      },
+    );
+    it('does not return a replayed legacy receipt after the account becomes a platform administrator', async () => {
       const a = await generationActor();
       const intent = candidateIntent(a);
-      const before =
-        await f.db`select id from allrice_runs where owner_id=${a.context.actor.id} order by id`;
-      const enqueue = runtimeQueue.enqueueRun;
-      const lateRelease = vi
-        .spyOn(runtimeQueue, 'enqueueRun')
-        .mockImplementationOnce(async (context, input, options) => {
-          const policy = {
-            revision: randomUUID(),
-            defaultGeneration: '3.x',
-            selections: [
-              {
-                organizationId: a.context.organizationId,
-                personId: a.context.actor.id,
-              },
-            ],
-          };
-          await f.db`insert into allrice_settings(scope_type,key,value) values('system','d_entry_rollout_policy',${f.db.json(policy)})
-            on conflict(scope_type,scope_id,key) do update set value=excluded.value`;
-          return enqueue(context, input, options);
+      const original = await generate(a, intent);
+      const [user] =
+        await f.db`select email from allrice_users where id=${a.context.actor.id}`;
+      const setting = process.env.ALLRICE_PLATFORM_ADMIN_EMAILS;
+      const platformEmail = `platform-${randomUUID()}@example.test`;
+      const getRun = runtimeQueue.getRun;
+      const replay = vi
+        .spyOn(runtimeQueue, 'getRun')
+        .mockImplementationOnce(async (...args) => {
+          const run = await getRun(...args);
+          expect(run.id).toBe(original.run.id);
+          await f.db`update allrice_users set email=${platformEmail} where id=${a.context.actor.id}`;
+          return run;
         });
+      process.env.ALLRICE_PLATFORM_ADMIN_EMAILS = platformEmail;
       try {
         expect((await generate(a, intent, 403)).error?.code).toBe(
           'AUTHORIZATION_DENIED',
         );
-        expect(lateRelease).toHaveBeenCalledOnce();
-        expect(
-          await f.db`select id from allrice_runs where owner_id=${a.context.actor.id} order by id`,
-        ).toEqual(before);
+        expect(replay).toHaveBeenCalledOnce();
       } finally {
-        lateRelease.mockRestore();
+        replay.mockRestore();
+        await f.db`update allrice_users set email=${user!.email} where id=${a.context.actor.id}`;
+        if (setting === undefined)
+          delete process.env.ALLRICE_PLATFORM_ADMIN_EMAILS;
+        else process.env.ALLRICE_PLATFORM_ADMIN_EMAILS = setting;
       }
     });
     async function execution(
