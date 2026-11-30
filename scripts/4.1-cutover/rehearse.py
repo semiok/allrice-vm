@@ -9,12 +9,13 @@ import json
 import os
 from pathlib import Path
 import secrets
+import stat
 import tempfile
 import time
 import uuid
 
-from engine import JOURNAL, Plan, drained, frozen, old_open, opened, run_cutover
-from storage import Blocked, CONTAINERS, LocalStorage, PRIVATE_BACKING, PRIVATE_TARGET, canonical, equal
+from engine import JOURNAL, Plan, drained, exclusive_storage, frozen, old_open, opened, run_cutover
+from storage import Blocked, CONTAINERS, GUEST_LAYOUT, LocalStorage, PRIVATE_BACKING, PRIVATE_TARGET, canonical, digest, equal
 
 FAULTS = (
     "after-freeze",
@@ -42,7 +43,9 @@ class FixtureControl:
         self.old_schedule_unknown = False
         self.extra_roots = {}
         self.catalog_override = {}
+        self.guest_override = {}
         self.audit_unavailable = False
+        self.storage_exclusive = True
 
     @contextlib.contextmanager
     def exclusive(self, plan):
@@ -55,6 +58,11 @@ class FixtureControl:
         if observed is None:
             raise Blocked("durable fixture admission state is missing")
         return observed
+
+    def storage_namespace(self, plan, locations):
+        if self.storage_exclusive:
+            return exclusive_storage(plan, self.store.locations())
+        return None
 
     def freeze(self, plan):
         if not equal(self.read(), old_open(plan)):
@@ -87,18 +95,47 @@ class FixtureControl:
             raise Blocked("fixture disposition signature is invalid")
         return record
 
-    def audit_new(self, plan, fence, _expected):
+    def audit_new(self, plan, fence, inventory):
+        root = Path(self.store.base) / plan.new_path
+        if not equal(self.store.locations(), inventory["locations"]):
+            raise Blocked("a signed cutover location changed identity")
+        if not equal(
+            self.storage_namespace(plan, inventory["locations"]),
+            exclusive_storage(plan, inventory["locations"]),
+        ):
+            raise Blocked("exclusive cutover storage namespace is not proven")
+        marker = {"plan": plan.key, "generation": plan.new_generation, "fence": fence}
+        layout = self.store.verify_new(plan, marker)
+        disposition = self.store.verify_disposition(plan, inventory)
+
         def observation(relative):
             filename = f"{plan.new_path}/{relative}"
             actual = (Path(self.store.base) / filename).lstat()
             return {"path": filename, "device": actual.st_dev, "inode": actual.st_ino}
 
-        metadata = json.loads((Path(self.store.base) / plan.new_path / "generation.json").read_text())
+        def guest_directory(backing):
+            # Exercise explicit ID mapping on both macOS and Linux. Only the
+            # isolated fixture operator maps to the synthetic Guest root.
+            info = (root / backing).lstat()
+            return {
+                "uid": 0 if info.st_uid == os.geteuid() else -1,
+                "gid": 0 if info.st_gid == os.getegid() else -1,
+                "mode": stat.S_IMODE(info.st_mode),
+            }
+
+        metadata = json.loads((root / "generation.json").read_text())
         catalogs = {name: metadata["generation"] for name in ("tasks", "sessions", "plans")}
         verdict = {
             "catalogGenerations": {**catalogs, **self.catalog_override},
             "plan": plan.key, "fence": fence, "generation": plan.new_generation,
-            "writerReady": not self.audit_unavailable, "oldWriterRetired": True, "oldScheduleRetired": True,
+            "writerReady": not self.audit_unavailable,
+            "legacyRetirement": self.drain(plan, fence),
+            "newInventory": digest(layout),
+            "disposition": disposition,
+            "guestLayout": {
+                **{guest: guest_directory(backing) for guest, backing in GUEST_LAYOUT.items()},
+                **self.guest_override,
+            },
             "mountRoots": [
                 {**observation("work"), "guestTarget": "/work"},
                 {**observation(PRIVATE_BACKING), "guestTarget": "/" + PRIVATE_TARGET},
@@ -110,11 +147,10 @@ class FixtureControl:
             verdict[lane].append(extra)
         return verdict
 
-    def open_once(self, plan, fence, activation):
+    def open_once(self, plan, fence, inventory, activation):
         if not equal(self.read(), frozen(plan, fence)):
             raise Blocked("activation fence rejected")
-        observed = self.audit_new(plan, fence, None)
-        if hashlib.sha256(canonical(observed)).hexdigest() != activation:
+        if digest(self.audit_new(plan, fence, inventory)) != activation:
             raise Blocked("activation proof no longer matches readiness")
         self.store.write("fixture-gate.json", opened(plan, fence, activation))
 

@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import dataclasses
+import functools
 import re
 import time
 import uuid
 
-from storage import Blocked, PRIVATE_BACKING, PRIVATE_TARGET, digest, equal
+from storage import Blocked, GUEST_LAYOUT, LAYOUT, PRIVATE_BACKING, PRIVATE_TARGET, digest, equal
 
 
 @dataclasses.dataclass(frozen=True)
@@ -91,7 +92,7 @@ def drained(plan, fence, writers_proof, schedules_proof):
     }
 
 
-def verified(plan, fence, layout):
+def verified(plan, fence, layout, retirement, disposition):
     def root(relative):
         item = layout["entries"][relative]
         return {
@@ -101,7 +102,12 @@ def verified(plan, fence, layout):
 
     return {
         "plan": plan.key, "fence": fence, "generation": plan.new_generation,
-        "writerReady": True, "oldWriterRetired": True, "oldScheduleRetired": True,
+        "writerReady": True, "legacyRetirement": retirement,
+        "newInventory": digest(layout), "disposition": disposition,
+        "guestLayout": {
+            guest: {"uid": 0, "gid": 0, "mode": LAYOUT[backing]}
+            for guest, backing in GUEST_LAYOUT.items()
+        },
         "catalogGenerations": {name: plan.new_generation for name in ("tasks", "sessions", "plans")},
         "mountRoots": [
             {**root("work"), "guestTarget": "/work"},
@@ -124,10 +130,13 @@ def fence_name(value):
     return isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9_.-]{1,128}", value)
 
 
+def exclusive_storage(plan, locations):
+    return {"plan": plan.key, "locations": locations, "exclusiveAcrossNamespaces": True}
+
+
 class Journal:
-    def __init__(self, store, plan):
+    def __init__(self, store, plan, recorded):
         self.store = store
-        recorded = store.read(JOURNAL)
         if recorded is None:
             self.state = {"plan": plan.spec, "next": "freeze", "receipts": {}, "events": []}
             self.save()
@@ -164,18 +173,28 @@ def run_cutover(plan, store, control, approval=None, *, inject=lambda _: None, c
 
     Trusted control port:
       exclusive(plan) owns release and storage authority for this invocation.
+      storage_namespace(plan, locations) proves all aliases and namespaces are
+        covered by that ownership. Local mount inspection cannot provide this proof.
       read() observes the durable admission gate; errors never imply open.
       freeze(plan) idempotently closes both admissions for the original generation.
       drain(plan, fence) proves the exact legacy writer and schedules retired.
       verify_approval(token) authenticates a separate release decision.
-      audit_new(plan, fence, expected) reads actual prepared owner and root sets.
-      open_once(plan, fence, activation) atomically commits the verified generation.
+      audit_new(plan, fence, inventory) independently reads retired storage and
+        prepared owner, Guest and root evidence against the approved inventory.
+      open_once(plan, fence, inventory, activation) atomically rechecks the fence,
+        retirement and actual readiness against the digest, then opens the new generation.
 
     The external fence must survive failed calls, lost processes and lock release.
     No production port is installed by this module.
     """
     with store.locked(), control.exclusive(plan):
-        journal = Journal(store, plan)
+        locations = store.locations()
+        if not equal(control.storage_namespace(plan, locations), exclusive_storage(plan, locations)):
+            raise Blocked("exclusive cutover storage namespace is not proven")
+        recorded = store.read(JOURNAL)
+        if recorded is None and plan.mode == "archive" and plan.retain_until <= clock():
+            raise Blocked("archive retention must end after the new freeze")
+        journal = Journal(store, plan, recorded)
         try:
             return _resume(plan, store, control, journal, approval, inject, clock)
         except Exception as error:
@@ -195,10 +214,12 @@ def _resume(plan, store, control, journal, approval, inject, clock):
             raise Blocked("the exact cutover admission fence is not closed")
         return fence
 
+    @functools.cache
     def scope():
         return {
-            "plan": plan.key, "fence": receipts["freeze"]["fence"], "mode": plan.mode,
+            "plan": plan.key, "release": plan.spec, "fence": receipts["freeze"]["fence"], "mode": plan.mode,
             "inventory": digest(receipts["survey"]), "root": receipts["survey"]["root"],
+            "locations": receipts["survey"]["locations"],
             "destination": plan.disposition_path, "retainUntil": plan.retain_until,
         }
 
@@ -215,23 +236,22 @@ def _resume(plan, store, control, journal, approval, inject, clock):
         if approval is None:
             return None
         grant = control.verify_approval(approval)
+        check_frozen()
         if not isinstance(grant, dict) or set(grant) != {"id", "scope", "expiresAt"} or (
             not fence_name(grant["id"]) or not equal(grant["scope"], scope())
             or type(grant["expiresAt"]) is not int or grant["expiresAt"] <= clock()
         ):
             raise Blocked("approval does not match the frozen inventory and disposition")
-        if plan.mode == "archive" and plan.retain_until <= clock():
-            raise Blocked("approved archive retention deadline has elapsed")
         return grant
 
     def audit(fence):
         check_drained()
-        store.verify_disposition(plan, receipts["survey"])
+        disposition = store.verify_disposition(plan, receipts["survey"])
         layout = store.verify_new(plan, marker())
         if not equal(receipts["initialize"], layout):
             raise Blocked("prepared generation changed after initialization")
-        expected = verified(plan, fence, layout)
-        if not equal(control.audit_new(plan, fence, expected), expected):
+        expected = verified(plan, fence, layout, receipts["drain"], disposition)
+        if not equal(control.audit_new(plan, fence, receipts["survey"]), expected):
             raise Blocked("new writer or storage roots could not be sealed")
         check_frozen()
         return expected
@@ -253,8 +273,12 @@ def _resume(plan, store, control, journal, approval, inject, clock):
                 raise Blocked("completed journal disagrees with the authoritative admission gate")
 
         journal.note("intent")
+        if "survey" in receipts and not equal(store.locations(), receipts["survey"]["locations"]):
+            raise Blocked("a signed cutover location changed identity")
         if step == "freeze":
             if equal(observed, old_open(plan)):
+                if plan.mode == "archive" and plan.retain_until <= clock():
+                    raise Blocked("archive retention must end after the new freeze")
                 control.freeze(plan)
             candidate = control.read()
             fence = candidate.get("fence") if isinstance(candidate, dict) else None
@@ -285,19 +309,44 @@ def _resume(plan, store, control, journal, approval, inject, clock):
             if result is None:
                 journal.note("awaiting-approval")
                 return {"status": "awaiting-approval", "scope": scope()}
+        elif step == "retire-source" and store.is_retired(plan):
+            check_drained()
+            recorded = next((
+                event["detail"] for event in reversed(journal.state["events"])
+                if event["step"] == step and event["event"] == "authorized"
+            ), None)
+            if not fence_name(recorded):
+                raise Blocked("retired legacy root has no authorized move intent")
+            result = {**store.stage(plan, receipts["survey"], None, inject), "approval": recorded}
+        elif step == "dispose" and plan.mode == "archive":
+            check_drained()
+            result = {
+                **store.verify_disposition(plan, receipts["survey"]),
+                "approval": receipts["retire-source"]["approval"],
+            }
         elif step in ("retire-source", "dispose"):
             check_drained()
+            store.require_unallocated_generation(plan)
             grant = authorized()
             if grant is None:
                 journal.note("awaiting-approval")
                 return {"status": "awaiting-approval", "scope": scope()}
-            journal.note("authorized", detail=grant["id"])
             def check_disposition():
+                check_drained()
+                store.require_unallocated_generation(plan)
                 if not equal(authorized(), grant):
                     raise Blocked("disposition approval changed during the operation")
 
-            storage_step = store.stage if step == "retire-source" else store.dispose
-            result = storage_step(plan, receipts["survey"], check_disposition, inject)
+            if step == "retire-source":
+                def commit_retirement():
+                    check_disposition()
+                    journal.note("authorized", detail=grant["id"])
+                    check_disposition()
+
+                result = store.stage(plan, receipts["survey"], commit_retirement, inject)
+            else:
+                journal.note("authorized", detail=grant["id"])
+                result = store.dispose(plan, receipts["survey"], check_disposition, inject)
             result = {**result, "approval": grant["id"]}
         elif step == "initialize":
             check_frozen()
@@ -312,7 +361,7 @@ def _resume(plan, store, control, journal, approval, inject, clock):
             if not equal(verification, receipts["verify"]):
                 raise Blocked("prepared readiness changed before activation")
             inject("before-open")
-            control.open_once(plan, fence, activation)
+            control.open_once(plan, fence, receipts["survey"], activation)
             inject("after-open")
             if not equal(control.read(), terminal):
                 raise Blocked("new admission commit is not confirmed")

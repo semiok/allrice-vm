@@ -5,7 +5,9 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
+from unittest import mock
 
+import storage
 from engine import JOURNAL, old_open, run_cutover
 from rehearse import FAULTS, Fixture, exercise
 from storage import Blocked, LAYOUT, LocalStorage, PRIVATE_BACKING, PRIVATE_TARGET
@@ -69,6 +71,7 @@ class Cutover(unittest.TestCase):
             {"mode": "archive"},
             {"inventory": "a" * 64},
             {"plan": "b" * 64},
+            {"release": {**scope["release"], "environment": "other-environment"}},
             {"root": {**scope["root"], "inode": 0}},
             {"fence": "different-fence"},
             {"destination": "clearing/other"},
@@ -144,6 +147,40 @@ class Cutover(unittest.TestCase):
             "complete",
         )
 
+    def test_clear_rechecks_authorization_after_reading_bytes(self):
+        f = self.fixture()
+        scope = f.run()["scope"]
+        token = f.control.sign(scope, expires=110)
+        now = 100
+        scanning = False
+        original_inventory = storage.inventory
+        original_fingerprint = storage.fingerprint
+
+        def inventory(*args, **kwargs):
+            nonlocal scanning
+            scanning = True
+            try:
+                return original_inventory(*args, **kwargs)
+            finally:
+                scanning = False
+
+        def fingerprint(*args, **kwargs):
+            nonlocal now
+            result = original_fingerprint(*args, **kwargs)
+            if not scanning and result["kind"] == "file":
+                now = 120
+            return result
+
+        with mock.patch.object(storage, "inventory", inventory), mock.patch.object(
+            storage, "fingerprint", fingerprint,
+        ):
+            with self.assertRaisesRegex(Blocked, "approval does not match"):
+                run_cutover(f.plan, f.store, f.control, token, clock=lambda: now)
+        self.closed(f)
+        self.assertEqual(f.read(JOURNAL)["next"], "dispose")
+        retained = f.root / f.plan.disposition_path
+        self.assertEqual(len([entry for entry in retained.rglob("*") if entry.is_file()]), 3)
+
     def test_symlink_and_hardlink_in_legacy_tree_block_survey(self):
         for kind in ("symlink", "hardlink"):
             with self.subTest(kind=kind), tempfile.TemporaryDirectory(dir=self.parent) as root:
@@ -186,17 +223,90 @@ class Cutover(unittest.TestCase):
         self.assertEqual(gate, old_open(f.plan))
         self.assertFalse((f.root / "control" / JOURNAL).exists())
 
-    def test_new_storage_requires_ownership_marker(self):
-        f = self.fixture("archive")
+    def test_occupied_new_storage_blocks_clear_before_retiring_legacy(self):
+        f = self.fixture()
         token = self.approve(f)
         new = f.root / f.plan.new_path
         new.mkdir(mode=0o700)
         sentinel = new / "foreign"
         sentinel.write_bytes(b"untouched")
-        with self.assertRaisesRegex(Blocked, "belongs to another cutover"):
+        with self.assertRaisesRegex(Blocked, "destination is already occupied"):
             f.run(token)
         self.closed(f)
         self.assertEqual(sentinel.read_bytes(), b"untouched")
+        self.assertTrue((f.old / "schedules/old-plan").is_file())
+
+    def test_approve_does_not_follow_replaced_disposition_parent(self):
+        f = self.fixture()
+        token = self.approve(f)
+        clearing = f.root / "clearing"
+        clearing.rename(f.root / "previous")
+        clearing.mkdir(mode=0o700)
+        with self.assertRaisesRegex(Blocked, "signed cutover location changed"):
+            f.run(token)
+        self.closed(f)
+        self.assertTrue((f.old / "schedules/old-plan").is_file())
+
+    def test_destination_created_after_authorization_is_not_overwritten(self):
+        f = self.fixture()
+        token = self.approve(f)
+        original = f.control.verify_approval
+        destination = f.root / f.plan.disposition_path
+        checks = 0
+
+        def verify(token):
+            nonlocal checks
+            if checks == 2:
+                destination.mkdir()
+            checks += 1
+            return original(token)
+
+        with mock.patch.object(f.control, "verify_approval", verify):
+            with self.assertRaisesRegex(Blocked, "exclusive directory destination"):
+                f.run(token)
+        self.closed(f)
+        self.assertTrue(destination.is_dir())
+        self.assertTrue((f.old / "schedules/old-plan").is_file())
+
+    def test_completed_archive_move_can_be_reconciled_after_ticket_and_retention_expire(self):
+        f = self.fixture("archive")
+        token = self.approve(f)
+        f.crash("after-retire-rename", token)
+        self.closed(f)
+        self.assertEqual(f.read(JOURNAL)["next"], "retire-source")
+        self.assertEqual(
+            run_cutover(f.plan, f.store, f.control, clock=lambda: f.plan.retain_until + 1)["status"],
+            "complete",
+        )
+        archived = f.root / f.plan.disposition_path / "schedules/old-plan"
+        self.assertEqual(archived.read_bytes(), b"synthetic-schedule")
+        self.assertEqual(f.read(JOURNAL)["receipts"]["retire-source"]["approval"], token[0]["id"])
+
+    def test_archive_with_elapsed_retention_does_not_freeze(self):
+        f = self.fixture("archive")
+        with self.assertRaisesRegex(Blocked, "retention must end after the new freeze"):
+            run_cutover(f.plan, f.store, f.control, clock=lambda: f.plan.retain_until)
+        self.assertEqual(f.gate(), old_open(f.plan))
+        self.assertIsNone(f.read(JOURNAL))
+
+    def test_exclusive_storage_namespace_requires_independent_proof(self):
+        f = self.fixture()
+        f.control.storage_exclusive = False
+        with self.assertRaisesRegex(Blocked, "namespace is not proven"):
+            f.run()
+        self.assertEqual(f.gate(), old_open(f.plan))
+        self.assertIsNone(f.read(JOURNAL))
+
+    def test_linux_mountinfo_rejects_same_device_aliases(self):
+        normal = "33 1 8:1 / / rw - ext4 /dev/sda rw\n"
+        for extra in (
+            "34 33 8:1 /test/archive /alias rw - ext4 /dev/sda rw\n",
+            "34 33 8:2 / /test/archive rw - ext4 /dev/sdb rw\n",
+        ):
+            with self.subTest(extra=extra), mock.patch.object(storage.sys, "platform", "linux"):
+                with mock.patch("builtins.open", mock.mock_open(read_data=normal + extra)):
+                    with self.assertRaisesRegex(Blocked, "mount alias overlaps"):
+                        storage.reject_linux_mount_aliases("/test")
 
     def test_archive_is_excluded_from_every_observed_root_set(self):
         for lane in ("mountRoots", "discoveryRoots", "schedulerRoots"):
@@ -214,6 +324,50 @@ class Cutover(unittest.TestCase):
                 self.assertEqual(check["mountRoots"][1]["path"], f"{f.plan.new_path}/{PRIVATE_BACKING}")
                 mode = (f.root / f.plan.new_path / "work/employees").stat().st_mode & 0o777
                 self.assertEqual(mode, LAYOUT["work/employees"])
+
+    def test_guest_ownership_is_authoritative(self):
+        f = self.fixture()
+        token = self.approve(f)
+        f.control.guest_override = {"/work/employees": {"gid": 500, "uid": 0, "mode": 0o755}}
+        with self.assertRaisesRegex(Blocked, "roots could not be sealed"):
+            f.run(token)
+        self.closed(f)
+        f.control.guest_override = {}
+        self.assertEqual(f.run(token)["status"], "complete")
+
+    def test_activation_rechecks_the_retirement_receipt_within_the_commit(self):
+        for lane in ("old_writer_busy", "old_schedule_unknown"):
+            with self.subTest(lane=lane), tempfile.TemporaryDirectory(dir=self.parent) as root:
+                f = Fixture(root, "archive")
+                token = self.approve(f)
+
+                def drift(point):
+                    if point == "before-open":
+                        setattr(f.control, lane, True)
+
+                with self.assertRaisesRegex(Blocked, "activation proof no longer matches"):
+                    f.run(token, drift)
+                self.closed(f)
+                self.assertEqual(f.read(JOURNAL)["next"], "activate")
+                setattr(f.control, lane, False)
+                self.assertEqual(f.run(token)["status"], "complete")
+
+    def test_activation_does_not_open_if_the_prepared_generation_changes(self):
+        f = self.fixture("archive")
+        token = self.approve(f)
+        intruder = f.root / f.plan.new_path / "runtime/tasks/unexpected-task"
+
+        def drift(point):
+            if point == "before-open":
+                intruder.write_bytes(b"unexpected pre-open write")
+
+        with self.assertRaisesRegex(Blocked, "generation contains unexpected storage"):
+            f.run(token, drift)
+        self.closed(f)
+        self.assertEqual(intruder.read_bytes(), b"unexpected pre-open write")
+        self.assertEqual(f.read(JOURNAL)["next"], "activate")
+        intruder.unlink()
+        self.assertEqual(f.run(token)["status"], "complete")
 
     def test_copied_generation_marker_cannot_adopt_another_inode(self):
         f = self.fixture()

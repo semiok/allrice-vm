@@ -1,6 +1,8 @@
 """Durable directory operations for a single, exclusively owned cutover volume."""
 
 import contextlib
+import ctypes
+import errno
 import fcntl
 import hashlib
 import json
@@ -54,6 +56,14 @@ LAYOUT = {
     "runtime/sessions": 0o700,
     "runtime/plans": 0o700,
 }
+GUEST_LAYOUT = {
+    f"/{path}": path
+    for path in ("work", "work/employees", "work/shared", "work/capabilities", "var/lib/allrice", "run/allrice")
+}
+GUEST_LAYOUT.update({
+    f"/{PRIVATE_TARGET}{path[len(PRIVATE_BACKING):]}": path
+    for path in LAYOUT if path == PRIVATE_BACKING or path.startswith(PRIVATE_BACKING + "/")
+})
 
 
 def identity(info):
@@ -86,6 +96,26 @@ def maybe_stat(parent, name):
         return os.stat(name, dir_fd=parent, follow_symlinks=False)
     except FileNotFoundError:
         return None
+
+
+def rename_exclusive(source, name, destination, target):
+    # Never replace an existing directory, even if it is empty.
+    libc = ctypes.CDLL(None, use_errno=True)
+    if sys.platform == "linux":
+        rename, flags = getattr(libc, "renameat2", None), 1  # RENAME_NOREPLACE
+    elif sys.platform == "darwin":
+        rename, flags = getattr(libc, "renameatx_np", None), 4  # RENAME_EXCL
+    else:
+        rename = None
+    if rename is None:
+        raise Blocked("storage does not support exclusive directory rename")
+    rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    rename.restype = ctypes.c_int
+    if rename(source, os.fsencode(name), destination, os.fsencode(target), flags) != 0:
+        error = ctypes.get_errno()
+        if error == errno.EEXIST:
+            raise Blocked("exclusive directory destination already exists")
+        raise OSError(error, os.strerror(error))
 
 
 def under(root, path):
@@ -264,10 +294,28 @@ class LocalStorage:
         if os.listdir(legacy) != [plan.old_name]:
             raise Blocked("legacy inventory does not identify exactly one original release root")
         with directory(plan.old_name, legacy) as source:
-            return inventory(source, durable=True)
+            return {**inventory(source, durable=True), "locations": self.locations()}
+
+    def locations(self):
+        self.assert_topology()
+        return {name: identity(os.fstat(fd)) for name, fd in self.fds.items()}
+
+    def require_unallocated_generation(self, plan):
+        if (
+            maybe_stat(self.fds["generations"], plan.new_name) is not None
+            or maybe_stat(self.fds["control"], "pending-" + plan.new_name) is not None
+        ):
+            raise Blocked("new generation destination is already occupied")
 
     def _locations(self, plan):
         return self.fds["legacy"], self.fds["archive" if plan.mode == "archive" else "clearing"]
+
+    def is_retired(self, plan):
+        source, destination = self._locations(plan)
+        return (
+            maybe_stat(source, plan.old_name) is None
+            and maybe_stat(destination, plan.new_name) is not None
+        )
 
     def _check_remaining(self, target, approved, subset):
         actual = inventory(target)
@@ -289,10 +337,12 @@ class LocalStorage:
         if (old is None) == (retired is None):
             raise Blocked("legacy source and disposition destination are ambiguous")
         if old is not None:
+            if check is None:
+                raise Blocked("recorded retirement is no longer present")
             with directory(plan.old_name, source) as owned:
                 self._check_remaining(owned, approved, subset=False)
                 check()
-                os.rename(plan.old_name, plan.new_name, src_dir_fd=source, dst_dir_fd=destination)
+                rename_exclusive(source, plan.old_name, destination, plan.new_name)
                 inject("after-retire-rename")
         os.fsync(source)
         os.fsync(destination)
@@ -321,9 +371,9 @@ class LocalStorage:
                             if actual != {key: expected[key] for key in actual}:
                                 raise Blocked("clear parent moved outside the approved inventory")
                         name = directory_names[-1]
-                        check()
                         if fingerprint(parent, name, approved["root"]["device"]) != remaining[relative]:
                             raise Blocked("clear target changed before removal")
+                        check()
                         if remaining[relative]["kind"] == "directory":
                             os.rmdir(name, dir_fd=parent)
                         else:
@@ -343,6 +393,11 @@ class LocalStorage:
             entries = self._check_remaining(target, approved, subset=plan.mode == "clear")
             if plan.mode == "clear" and entries:
                 raise Blocked("clear receipt still has legacy files")
+            return {
+                "location": plan.disposition_path,
+                "mode": plan.mode,
+                "retired": digest({"root": identity(os.fstat(target)), "entries": entries}),
+            }
 
     def initialize(self, plan, marker, check, inject):
         self.assert_topology()
@@ -365,7 +420,7 @@ class LocalStorage:
                 elif not equal(current, expected_marker) or os.listdir(staging) != ["generation.json"]:
                     raise Blocked("staged generation is not owned by this cutover")
             check()
-            os.rename(pending, plan.new_name, src_dir_fd=control, dst_dir_fd=generations)
+            rename_exclusive(control, pending, generations, plan.new_name)
             inject("after-generation-rename")
         elif maybe_stat(control, pending) is not None:
             raise Blocked("new generation and its preparation directory both exist")
