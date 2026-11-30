@@ -98,3 +98,16 @@ export type {
   PersonVmGuestControlReadback,
   PersonVmGuestMemoryReadback,
 } from './native-resource.ts';
+
+export {
+  LINUX_EMPLOYEE_GUEST,
+  provisionLinuxEmployeeLayout,
+  type LinuxEmployeeLayout,
+} from './linux-employee-layout.ts';
+export {
+  createLinuxEmployeeIsolation,
+  type LinuxEmployeeAuthority,
+  type LinuxEmployeeExecution,
+  type LinuxEmployeeRequest,
+  type LinuxEmployeeViewFile,
+} from './linux-employee-isolation.ts';
