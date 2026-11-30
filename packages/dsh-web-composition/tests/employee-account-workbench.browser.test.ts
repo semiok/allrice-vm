@@ -20,6 +20,7 @@ declare global {
     __a6RevokeReference(employee: 'a' | 'b'): void;
     __a6Runtime: ReturnType<typeof startEmployeeAccountWebEntry>;
     __a6Applied: boolean;
+    __a6DelayClose?: Promise<void>;
     __a6PeakSockets: number;
     __a6Observed?: {
       selections: { threadId: string; at: number }[];
@@ -583,7 +584,22 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
           await editor(a.nativeSessionId).waitFor({ state: 'hidden' });
           expect(await page.locator('iframe').count()).toBe(0);
           const closed = await page.evaluate(async () => {
+            const portal = document.createElement('div');
+            portal.textContent = 'A6 fixture body portal';
+            document.body.append(portal);
+            if (!portal.getClientRects().length)
+              throw Error('Expected a visible portal outside AppFrame');
+            const delay = Promise.withResolvers<void>();
+            window.__a6DelayClose = delay.promise;
             window.__a6Revoke();
+            if (
+              portal.getClientRects().length ||
+              !document.documentElement.inert
+            )
+              throw Error(
+                'Account revocation left a portal visible during cleanup',
+              );
+            delay.resolve();
             return (await window.__a6Runtime.close()).state;
           });
           expect(closed).toBe('closed');
@@ -688,9 +704,12 @@ async function routeManagedAccountEntry(page: Page, origin: string) {
             return [{ kind: 'global', name: '__a6Applied', value: true }];
           },
           cancel: () => window.__a6Sockets.forEach((socket) => socket.close()),
-          close: () => Promise.all(window.__a6Sockets.map((socket) =>
-            socket.readyState === WebSocket.CLOSED ? undefined : new Promise((resolve) => socket.addEventListener('close', resolve, { once: true }))
-          )),
+          close: async () => {
+            await window.__a6DelayClose;
+            await Promise.all(window.__a6Sockets.map((socket) =>
+              socket.readyState === WebSocket.CLOSED ? undefined : new Promise((resolve) => socket.addEventListener('close', resolve, { once: true }))
+            ));
+          },
         },
       );
     `,

@@ -2,7 +2,11 @@ import { applyIndexInjections } from '@deepseek-ai/dsh-client-web';
 import type { nativeProfileDocument } from '../../../apps/web/lib/d-entry/profile-browser';
 import type { EmployeeAccountWorkbenchPort } from './employee-account-workbench';
 import { installAccountWorkbenchDraftStorage } from './employee-draft-storage';
-import { startEmployeeWebEntry } from './employee-web-entry';
+import {
+  startEmployeeWebEntry,
+  type EmployeeWebEntryClose,
+  type EmployeeWebEntryStart,
+} from './employee-web-entry';
 
 interface AccountDocumentTransport {
   /** Already-account-admitted carrier. The Host fences creation and preset
@@ -55,6 +59,11 @@ export function startEmployeeAccountWebEntry(
     if (scope.__DSH_TRANSPORT__ === profile.transport)
       delete scope.__DSH_TRANSPORT__;
   }
+  function hideDocument() {
+    // Native modal portals render into body, outside the AppFrame mount.
+    document.documentElement.inert = true;
+    document.documentElement.style.display = 'none';
+  }
   let entry: ReturnType<typeof startEmployeeWebEntry>;
   try {
     entry = startEmployeeWebEntry(container, {
@@ -76,18 +85,39 @@ export function startEmployeeAccountWebEntry(
     });
   } catch (reason) {
     release();
-    container.inert = true;
-    container.hidden = true;
+    hideDocument();
+    const errors: unknown[] = [];
     try {
       profile.cancel();
-    } finally {
-      void profile.close().catch(() => {});
+    } catch (error) {
+      errors.push(error);
     }
-    throw reason;
+    const retirement = Promise.resolve()
+      .then(() => profile.close())
+      .catch((error: unknown) => {
+        errors.push(error);
+      })
+      .then((): EmployeeWebEntryClose =>
+        errors.length
+          ? {
+              state: 'unknown',
+              reason: new AggregateError(
+                errors,
+                'Account document cleanup failed',
+              ),
+            }
+          : { state: 'closed' },
+      );
+    return Object.freeze({
+      started: Promise.resolve<EmployeeWebEntryStart>({
+        state: 'failed',
+        reason,
+      }),
+      close: () => retirement,
+    });
   }
   function close() {
-    container.inert = true;
-    container.hidden = true;
+    hideDocument();
     return entry.close();
   }
   function revoke() {
