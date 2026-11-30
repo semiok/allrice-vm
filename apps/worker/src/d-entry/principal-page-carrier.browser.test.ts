@@ -1163,8 +1163,8 @@ it
     let holdCreatedResponse = false;
     let holdSwitchAuth:
       | {
-          started: ReturnType<typeof deferred>;
-          release: ReturnType<typeof deferred>;
+          started: ReturnType<typeof deferred<void>>;
+          release: ReturnType<typeof deferred<void>>;
         }
       | undefined;
     let holdSwitchProof: typeof holdSwitchAuth;
