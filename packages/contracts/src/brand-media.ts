@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { TimestampSchema, UuidSchema } from './common.ts';
 import {
+  BrandContentBrandSchema,
   BrandContentVersionRefSchema,
   BrandContentFileRefSchema,
 } from './brand-content.ts';
@@ -93,6 +94,15 @@ export const BrandMediaPublishedLinksSchema = z
   .object({
     wechat: publishedUrl.nullable(),
     xiaohongshu: publishedUrl.nullable(),
+  })
+  .strict();
+export const BrandMediaPublicationPlatformSchema =
+  BrandMediaPublishedLinksSchema.keyof();
+export const BrandMediaWorkspaceContextSchema = z
+  .object({
+    brands: z.array(BrandContentBrandSchema.pick({ id: true, name: true })),
+    truncated: z.boolean(),
+    publicationPlatforms: z.array(BrandMediaPublicationPlatformSchema),
   })
   .strict();
 export const BrandMediaStateSchema = z.enum([

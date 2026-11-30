@@ -7,16 +7,63 @@ import {
   type RequestContext,
 } from '@allrice/contracts';
 import { DataAccessError } from './data.ts';
+import { readContentPrincipal } from './content-maintenance.ts';
 import {
   getEmployeeInstance,
   resolveEmployeeSessionInstance,
 } from './employees/employee-instances.ts';
 import { readDEntryReleasePolicy } from './d-entry-release-policy.ts';
+import { isPlatformAdmin } from './platform-authority.ts';
 import {
   authorizeSessionHistoryOwner,
   authorizeSessionOwner,
   getSessionExecutionGeneration,
 } from './workspace/service.ts';
+
+/** Resolve live panel authority from the same snapshot as the business read.
+ * This path takes no row locks and never lends authority from a prior read. */
+export async function readLiveEmployeePanelIdentity(
+  tx: TransactionSql,
+  context: Omit<RequestContext, 'sessionId'> & { sessionId?: string },
+  input: unknown,
+) {
+  const selection = DEntrySelectionInputSchema.parse(input);
+  if (
+    context.actor.type !== 'user' ||
+    !context.sessionId ||
+    context.workspaceId !== selection.workspaceId ||
+    !selection.threadId ||
+    !(await readContentPrincipal(context, tx))?.writable ||
+    (await isPlatformAdmin(context, tx))
+  )
+    throw new DataAccessError('authorization_denied');
+  const employee = await getEmployeeInstance(
+    context,
+    selection.employeeInstanceId,
+    tx,
+  );
+  const [thread] = await tx`select id from allrice_chat_sessions
+    where id=${selection.threadId} and organization_id=${context.organizationId}
+      and workspace_id=${selection.workspaceId} and owner_id=${context.actor.id}
+      and coalesce(employee_instance_id,employee_assignment_id)=${employee.id}
+      and execution_generation='4.0' and archived_at is null`;
+  const identity = DEntryIdentitySchema.parse({
+    organizationId: employee.organizationId,
+    workspaceId: employee.workspaceId,
+    personId: employee.ownerId,
+    employeeInstanceId: employee.id,
+    employeeRevision: employee.revision,
+    employeeVersionId: employee.source.employeeVersionId,
+    threadId: selection.threadId,
+  });
+  if (
+    !thread ||
+    selectDEntryGeneration(await readDEntryReleasePolicy(tx), identity) !==
+      '4.0'
+  )
+    throw new DataAccessError('authorization_denied');
+  return identity;
+}
 
 /** Browser management authority, independent of a VM, B, MCP call or native
  * receipt. Owner ACLs remain responsible for each resource and writable action.

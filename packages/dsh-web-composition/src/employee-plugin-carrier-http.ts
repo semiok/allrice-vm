@@ -1,4 +1,4 @@
-import { EmployeeModuleReleaseSchema } from '@allrice/contracts';
+import { EmployeeModuleReleaseSchema, UuidSchema } from '@allrice/contracts';
 import { z } from 'zod';
 import type {
   EmployeePluginGrant,
@@ -11,6 +11,12 @@ const directory = z.object({
     z.object({
       release: EmployeeModuleReleaseSchema,
       revision: z.number().int().positive(),
+      employee: z
+        .object({
+          revision: z.number().int().positive(),
+          versionId: UuidSchema,
+        })
+        .optional(),
     }),
   ),
 });
@@ -31,7 +37,11 @@ export async function readEmployeePluginGrant(
       signal,
       credentials: 'same-origin',
       cache: 'no-store',
-      headers: { 'x-allrice-expected-viewer-id': scope.personId },
+      headers: {
+        'x-allrice-expected-viewer-id': scope.personId,
+        'x-allrice-organization-id': scope.organizationId,
+        'x-allrice-workspace-id': scope.workspaceId,
+      },
     },
   );
   if ([401, 403, 404, 409].includes(response.status)) return null;

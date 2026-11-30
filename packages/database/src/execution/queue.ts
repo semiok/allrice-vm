@@ -1070,6 +1070,25 @@ async function enqueueRunInTransaction(
       hashtextextended(${`${context.organizationId}:${submission.idempotencyKey}`}, 0)
     )
   `;
+  const execution = options.employeeBinding?.executionSnapshot;
+  const legacyBrowserModule =
+    admission.kind === 'browser' &&
+    execution?.schemaVersion === 2 &&
+    !!execution.moduleInvocation;
+  if (legacyBrowserModule) {
+    const { lockEmployeeInstanceAdmissionIdentity } =
+      await import('../employees/employee-instances.ts');
+    const { assertLegacyBrandMediaWriter } =
+      await import('../d-entry-release-policy.ts');
+    const browser = browserContext();
+    // Bind the login before looking up an existing job or creating a Run.
+    // Order the user lock before the rollout lock, as in release publication.
+    await lockEmployeeInstanceAdmissionIdentity(transaction, {
+      ...instanceIdentity,
+      sessionId: browser.sessionId,
+    });
+    await assertLegacyBrandMediaWriter(browser, transaction);
+  }
   const existing = await transaction<
     {
       id: string;
@@ -1150,7 +1169,11 @@ async function enqueueRunInTransaction(
   if (options.employeeBinding?.executionSnapshot.instance) {
     const { lockEmployeeInstanceAdmissionIdentity } =
       await import('../employees/employee-instances.ts');
-    await lockEmployeeInstanceAdmissionIdentity(transaction, instanceIdentity);
+    if (!legacyBrowserModule)
+      await lockEmployeeInstanceAdmissionIdentity(
+        transaction,
+        instanceIdentity,
+      );
     if (options.employeeBinding.executionSnapshot.content) {
       const { assertEmployeeContentAdmission } =
         await import('../employees/employee-runtime-content.ts');

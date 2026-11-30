@@ -21,14 +21,22 @@ import {
   EmployeeModuleScopeSchema,
   brandMediaModule,
   brandMediaRelease,
+  sameDEntryIdentity,
   type BrandMediaArticle,
   type BrandMediaMutationResult,
   type BrandMediaTopic,
+  type DEntryIdentity,
   type RequestContext,
 } from '@allrice/contracts';
 import { getDatabase } from '../core/client.ts';
+import { assertLegacyBrandMediaWriter } from '../d-entry-release-policy.ts';
 import { readContentPrincipal } from '../content-maintenance.ts';
 import { DataAccessError } from '../data.ts';
+import { isPlatformAdmin } from '../platform-authority.ts';
+import {
+  readLiveEmployeePanelIdentity,
+  requireEmployeePanelsAccess,
+} from '../employee-panels-access.ts';
 import { workbenchOriginFileAccess } from '../workbench-file-access.ts';
 import { employeeAccessTransaction } from '../employees/employee-access-cancellation.ts';
 import {
@@ -55,6 +63,7 @@ import {
 import {
   applyBrandMediaUserCommand,
   readBrandMediaRecords,
+  readTopic,
   readBrandMediaWritingSource,
   submitBrandMediaArticleRecord,
   type BrandMediaScope,
@@ -92,6 +101,71 @@ import type { StoragePort } from '@allrice/contracts';
 export { BrandMediaError } from './errors.ts';
 type Tx = postgres.TransactionSql;
 type Db = ReturnType<typeof getDatabase>;
+
+/** Built by the 4.0 HTTP adapter from the authenticated employee panel. */
+export type DEntryBrandMediaAccess = Readonly<{
+  identity: DEntryIdentity;
+  bindingRevision: number;
+  signal: AbortSignal;
+}>;
+
+async function holdDEntryBrandMediaThread(
+  tx: Tx,
+  context: BrandContentIdentity,
+  scope: BrandMediaScope,
+  access: DEntryBrandMediaAccess,
+) {
+  access.signal.throwIfAborted();
+  const { threadId } = access.identity;
+  if (!threadId || !context.sessionId || (await isPlatformAdmin(context, tx)))
+    throw new DataAccessError('authorization_denied');
+  const current = await requireEmployeePanelsAccess(
+    {
+      ...context,
+      sessionId: context.sessionId,
+      workspaceId: scope.workspaceId,
+    },
+    {
+      workspaceId: scope.workspaceId,
+      employeeInstanceId: scope.instanceId,
+      threadId,
+    },
+    tx,
+  );
+  if (!sameDEntryIdentity(current, access.identity))
+    throw new DataAccessError('authorization_denied');
+  // The panel authority holds this exact chat row and permits cold history.
+  // A live plugin command additionally requires an unarchived thread.
+  const [thread] = await tx`select id from allrice_chat_sessions
+    where id=${threadId} and archived_at is null`;
+  if (!thread) throw new DataAccessError('authorization_denied');
+  access.signal.throwIfAborted();
+}
+
+/** Uploads hold the current plugin grant through reservation and finalization. */
+export async function requireDEntryBrandMediaWriteAccess(
+  context: RequestContext,
+  access: DEntryBrandMediaAccess,
+  tx: Tx,
+) {
+  const scope = await requireBrandContentScope(
+    tx,
+    context,
+    {
+      workspaceId: access.identity.workspaceId,
+      instanceId: access.identity.employeeInstanceId,
+    },
+    true,
+  );
+  await holdDEntryBrandMediaThread(tx, context, scope, access);
+  await requireEmployeeModuleBinding(
+    tx,
+    scope,
+    brandMediaRelease,
+    access.bindingRevision,
+  );
+  access.signal.throwIfAborted();
+}
 
 // This is the only brand module adapter to the current core. MET-252/253 can
 // replace named port imports here without moving business rules or duplicating
@@ -386,18 +460,32 @@ export async function commandBrandMediaUser(
   context: BrandContentIdentity,
   raw: unknown,
   db: Db = getDatabase(),
+  access?: DEntryBrandMediaAccess,
 ) {
   const input = BrandMediaUserCommandSchema.parse(raw);
   return transaction(db, async (tx) => {
     const scope = await requireBrandContentScope(tx, context, input, true);
-    await requireEmployeeModuleBinding(tx, scope, brandMediaRelease);
+    if (access) await holdDEntryBrandMediaThread(tx, context, scope, access);
+    else await assertLegacyBrandMediaWriter(context, tx);
+    await requireEmployeeModuleBinding(
+      tx,
+      scope,
+      brandMediaRelease,
+      access?.bindingRevision,
+    );
     if ('references' in input)
       await assertReferences(tx, context, scope, input.references);
     if (input.operation === 'topic.add')
       await assertSourceRun(tx, context, scope, input.sourceRunId);
     if (input.operation === 'article.image.add')
       await assertImages(tx, context, scope, [input.image]);
-    return requestOnce(
+    const assertStartingTopic = async () => {
+      if (input.operation === 'article.start') {
+        const topic = await readTopic(tx, scope, input.topicId);
+        await assertResult(tx, context, scope, { kind: 'topic', topic });
+      }
+    };
+    const result = await requestOnce(
       tx,
       context,
       scope,
@@ -405,22 +493,33 @@ export async function commandBrandMediaUser(
       { command: input, module: brandMediaRelease },
       input.operation,
       async (rawResult) => {
+        await assertStartingTopic();
         const result = BrandMediaMutationResultSchema.parse(rawResult);
         await assertResult(tx, context, scope, result);
         return result;
       },
       async () => {
+        await assertStartingTopic();
         const result = await applyBrandMediaUserCommand(tx, scope, input);
         await assertResult(tx, context, scope, result);
         return result;
       },
     );
+    if (access) {
+      // Time can pass while a command waits on a record lock. The locked
+      // login row does not stop its actual deadline from expiring.
+      if (!(await readContentPrincipal(context, tx))?.writable)
+        throw new DataAccessError('authorization_denied');
+      access.signal.throwIfAborted();
+    }
+    return result;
   });
 }
 export async function readBrandMedia(
   context: BrandContentIdentity,
   raw: unknown,
   db: Db = getDatabase(),
+  access?: DEntryBrandMediaAccess,
 ) {
   const input = BrandMediaReadInputSchema.parse(raw);
   return transaction(
@@ -434,13 +533,16 @@ export async function readBrandMedia(
         'user',
         false,
       );
-      await requireEmployeeModuleBinding(
-        tx,
-        scope,
-        brandMediaRelease,
-        undefined,
-        false,
-      );
+      if (access)
+        await requireDEntryBrandMediaReadAccess(context, scope, access, tx);
+      else
+        await requireEmployeeModuleBinding(
+          tx,
+          scope,
+          brandMediaRelease,
+          undefined,
+          false,
+        );
       const result = BrandMediaReadResultSchema.parse(
         await readBrandMediaRecords(tx, scope, input),
       );
@@ -458,10 +560,44 @@ export async function readBrandMedia(
       } else
         for (const article of result.items)
           await assertArticle(tx, context, scope, article, false);
+      access?.signal.throwIfAborted();
       return result;
     },
     true,
   );
+}
+
+/** Call from a snapshot read that returns the protected business data. */
+export async function requireDEntryBrandMediaReadAccess(
+  context: BrandContentIdentity,
+  {
+    workspaceId,
+    instanceId,
+  }: Pick<BrandMediaScope, 'workspaceId' | 'instanceId'>,
+  { identity, bindingRevision, signal }: DEntryBrandMediaAccess,
+  tx: Tx,
+) {
+  signal.throwIfAborted();
+  const active = await readLiveEmployeePanelIdentity(tx, context, {
+    workspaceId,
+    employeeInstanceId: instanceId,
+    threadId: identity.threadId,
+  });
+  if (!sameDEntryIdentity(identity, active))
+    throw new DataAccessError('authorization_denied');
+  await requireEmployeeModuleBinding(
+    tx,
+    {
+      organizationId: identity.organizationId,
+      ownerId: identity.personId,
+      workspaceId,
+      instanceId,
+    },
+    brandMediaRelease,
+    bindingRevision,
+    false,
+  );
+  signal.throwIfAborted();
 }
 
 /** Existing grants are computed before calling this adapter. Module Skill
@@ -691,6 +827,7 @@ export async function generateBrandMedia(
   raw: unknown,
 ) {
   let intent = BrandMediaGenerateInputSchema.parse(raw);
+  await assertLegacyBrandMediaWriter(context);
   const module = await transaction(getDatabase(), async (tx) => {
     const scope = await requireBrandContentScope(tx, context, intent, true);
     if (intent.operation === 'image' && intent.retryOfRunId)
@@ -729,12 +866,17 @@ export async function generateBrandMedia(
         employeeInstanceId: intent.instanceId,
         title: '品牌自媒体',
       },
-      { sessionId, freezeAccountCapabilities: true },
+      {
+        sessionId,
+        freezeAccountCapabilities: true,
+        requireLegacyBrowserWriter: 'brand-media',
+      },
     );
   const { uploadIds, writingSource } = await transaction(
     getDatabase(),
     async (tx) => {
       const scope = await requireBrandContentScope(tx, context, intent, true);
+      await assertLegacyBrandMediaWriter(context, tx);
       await requireEmployeeModuleBinding(
         tx,
         scope,
@@ -790,8 +932,28 @@ export async function generateBrandMedia(
         pin.origin === 'reference' ? [pin.revisionId] : [],
       ),
     },
-    { moduleInvocation: invocation },
+    { moduleInvocation: invocation, requireLegacyBrandMediaWriter: true },
   );
+  // A repeated request can return an existing Run without entering the queue.
+  // Qualify every receipt at the same current read boundary.
+  await getDatabase().begin('isolation level repeatable read', async (tx) => {
+    const scope = await requireBrandContentScope(
+      tx,
+      context,
+      intent,
+      false,
+      'user',
+      false,
+    );
+    await assertLegacyBrandMediaWriter(context, tx, false);
+    await requireEmployeeModuleBinding(
+      tx,
+      scope,
+      brandMediaRelease,
+      module.revision,
+      false,
+    );
+  });
   return { ...receipt, invocation };
 }
 async function resolveImageRetry(

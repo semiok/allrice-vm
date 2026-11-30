@@ -98,7 +98,7 @@ const createdAt = (tx: Tx) => tx`
   to_char(created_at at time zone 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as created_at_iso`;
 const articleTimes = (tx: Tx) => tx`${createdAt(tx)},
   to_char(planned_at at time zone 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as planned_at_iso`;
-async function readTopic(
+export async function readTopic(
   tx: Tx,
   scope: BrandMediaScope,
   id: string,

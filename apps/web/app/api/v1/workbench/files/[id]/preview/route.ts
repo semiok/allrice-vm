@@ -3,6 +3,7 @@ import {
   workbenchFileContext,
   workbenchFileError,
   workbenchFileHeaders,
+  readWorkbenchFileForRequest,
 } from '../../../../../../../lib/workbench-files';
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -46,7 +47,7 @@ export async function GET(
       },
     );
     await previewPhase(diagnostic, 'authorize-after', () =>
-      readWorkbenchFile(context, id),
+      readWorkbenchFileForRequest(request, context, id),
     );
     response = Response.json(preview, { headers: workbenchFileHeaders });
   } catch (error) {

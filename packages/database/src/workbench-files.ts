@@ -20,12 +20,14 @@ import {
 import { getDatabase } from './core/client.ts';
 import { lockWorkspaceStorageQuota } from './core/storage-quota.ts';
 import {
+  abandonStorageMetadata,
   createStorageMetadata,
   DataAccessError,
   getStoredFile,
   markStorageReady,
 } from './data.ts';
 import { readContentPrincipal } from './content-maintenance.ts';
+import { isPlatformAdmin } from './platform-authority.ts';
 import {
   completeReferenceUpload,
   canPublishReferenceFile,
@@ -52,7 +54,11 @@ import {
 
 export class WorkbenchFileError extends Error {
   constructor(
-    readonly code: 'version_conflict' | 'request_conflict' | 'invalid_file',
+    readonly code:
+      | 'version_conflict'
+      | 'request_conflict'
+      | 'invalid_file'
+      | 'upload_expired',
     message: string,
   ) {
     super(message);
@@ -208,6 +214,22 @@ export async function readWorkbenchFile(
   };
 }
 
+/** Check the portal account and file ACL in the same current snapshot. */
+export function readWorkbenchFileForPortal(
+  context: RequestContext,
+  objectId: string,
+  accountKind: 'employee' | 'platform_admin',
+) {
+  return getDatabase().begin('isolation level repeatable read', async (tx) => {
+    if (
+      (await isPlatformAdmin(context, tx)) !==
+      (accountKind === 'platform_admin')
+    )
+      throw new DataAccessError('authorization_denied');
+    return readWorkbenchFile(context, objectId, tx);
+  });
+}
+
 async function auditFile(
   context: RequestContext,
   objectId: string,
@@ -228,6 +250,7 @@ export async function uploadWorkbenchFile(
   qualification?: {
     signal: AbortSignal;
     current(transaction?: TransactionSql): Promise<void>;
+    discardInterrupted?(error: unknown): boolean | Promise<boolean>;
   },
 ) {
   const value = WorkbenchFileUploadSchema.parse(input),
@@ -243,9 +266,15 @@ export async function uploadWorkbenchFile(
   const bytes = Buffer.from(value.contentBase64, 'base64'),
     checksum = digest(bytes);
   const requestDigest = digest(
-    JSON.stringify({ ...value, contentBase64: checksum }),
+    JSON.stringify({
+      ...value,
+      contentBase64: checksum,
+      ...(qualification?.discardInterrupted ? { qualifiedUpload: true } : {}),
+    }),
   );
   const db = getDatabase();
+  const uploadKey =
+    context.organizationId + '/' + context.actor.id + '/' + value.requestId;
   const prepared = await db.begin(async (tx) => {
     await lockWorkspaceStorageQuota(
       tx,
@@ -255,7 +284,7 @@ export async function uploadWorkbenchFile(
     if (!(await readContentPrincipal(context, tx, true))?.writable)
       throw new DataAccessError('authorization_denied');
     await qualification?.current(tx);
-    await tx`select pg_advisory_xact_lock(hashtextextended(${context.organizationId + '/' + context.actor.id + '/' + value.requestId},0))`;
+    await tx`select pg_advisory_xact_lock(hashtextextended(${uploadKey},0))`;
     const [existing] = await tx<
       { object_id: string; upload_digest: string; state: string }[]
     >`
@@ -306,46 +335,100 @@ export async function uploadWorkbenchFile(
       context,
       id,
       value.workspaceId,
-      'workbench.file.upload',
+      qualification?.discardInterrupted
+        ? 'workbench.file.upload.scoped'
+        : 'workbench.file.upload',
       1,
       tx,
     );
     return { objectId: id, ready: false };
   });
-  if (!prepared.ready) {
-    const [pending] = await db<
-      Facts[]
-    >`select * from allrice_storage_objects where id=${prepared.objectId} and owner_id=${context.actor.id} and state='pending'`;
-    if (!pending)
-      throw new WorkbenchFileError(
-        'invalid_file',
-        '该上传已不可继续，请重新发起。',
-      );
+  if (prepared.ready) return { objectId: prepared.objectId };
+
+  const store = (file: Facts) =>
+    storage.put(object(file), new Blob([new Uint8Array(bytes)]).stream());
+  const finish = async (tx: TransactionSql) => {
+    await qualification?.current(tx);
+    const access = await workbenchFileAccess(
+      context,
+      prepared.objectId,
+      tx,
+      true,
+    );
+    if (!access?.canMaintain) throw new DataAccessError('authorization_denied');
+    const [current] =
+      await tx`select state from allrice_storage_objects where id=${prepared.objectId} for update`;
+    if (qualification?.discardInterrupted) await qualification.current(tx);
+    qualification?.signal.throwIfAborted();
+    if (current?.state === 'pending')
+      await markStorageReady(context, prepared.objectId, tx);
+    else if (current?.state !== 'ready') throw new DataAccessError('not_found');
+  };
+  const [file] = await db<
+    (Facts & { state: 'pending' | 'ready' | 'deleted' })[]
+  >`select * from allrice_storage_objects
+      where id=${prepared.objectId} and organization_id=${context.organizationId}
+        and workspace_id=${value.workspaceId} and owner_id=${context.actor.id}`;
+  const abandoned = async () => {
+    const file = await db.begin(async (tx) => {
+      const [row] = await tx<(Facts & { state: string })[]>`
+        select * from allrice_storage_objects where id=${prepared.objectId}
+          and organization_id=${context.organizationId}
+          and workspace_id=${value.workspaceId} and owner_id=${context.actor.id}
+        for update`;
+      if (!row || row.state === 'ready') return;
+      if (row.state === 'pending')
+        await abandonStorageMetadata(context, prepared.objectId, tx);
+      return object(row);
+    });
+    if (!file) return;
+    const tombstone = {
+      ...file,
+      immutable: false,
+      deletedAt: file.deletedAt ?? new Date().toISOString(),
+    };
+    // Retry transient deletion failures. The tombstone also lets a later
+    // replay of this upload clean up the same key after storage recovers.
+    await storage.delete(tombstone).catch(() => storage.delete(tombstone));
+  };
+  if (qualification?.discardInterrupted && file?.state === 'ready')
+    return { objectId: prepared.objectId };
+  const unavailable = new WorkbenchFileError(
+    qualification?.discardInterrupted ? 'upload_expired' : 'invalid_file',
+    '该上传已不可继续，请重新发起。',
+  );
+  if (file?.state !== 'pending') {
+    if (qualification?.discardInterrupted && file?.state === 'deleted')
+      await abandoned();
+    throw unavailable;
+  }
+
+  // Identical retries only copy the bytes for this request digest. A late
+  // writer encountering a tombstone repeats deletion after its copy settles.
+  // Storage I/O runs without occupying a PostgreSQL connection.
+  try {
     await qualification?.current();
     qualification?.signal.throwIfAborted();
-    await storage.put(
-      object(pending),
-      new Blob([new Uint8Array(bytes)]).stream(),
-    );
+    await store(file);
     qualification?.signal.throwIfAborted();
-    await db.begin(async (tx) => {
-      await qualification?.current(tx);
-      const access = await workbenchFileAccess(
-        context,
-        prepared.objectId,
-        tx,
-        true,
-      );
-      if (!access?.canMaintain)
-        throw new DataAccessError('authorization_denied');
-      const [current] =
-        await tx`select state from allrice_storage_objects where id=${prepared.objectId} for update`;
-      qualification?.signal.throwIfAborted();
-      if (current?.state === 'pending')
-        await markStorageReady(context, prepared.objectId, tx);
-      else if (current?.state !== 'ready')
-        throw new DataAccessError('not_found');
-    });
+    await db.begin(finish);
+  } catch (error) {
+    if (
+      qualification?.discardInterrupted &&
+      ((await qualification.discardInterrupted(error)) ||
+        (error instanceof DataAccessError && error.code === 'not_found'))
+    ) {
+      try {
+        await abandoned();
+      } catch (cleanup) {
+        throw new AggregateError(
+          [error, cleanup],
+          'Workbench upload cleanup failed',
+          { cause: error },
+        );
+      }
+    }
+    throw error;
   }
   return { objectId: prepared.objectId };
 }

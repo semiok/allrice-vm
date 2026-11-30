@@ -3,6 +3,7 @@ import {
   workbenchFileContext,
   workbenchFileError,
   workbenchFileHeaders,
+  readWorkbenchFileForRequest,
 } from '../../../../../../../lib/workbench-files';
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -18,7 +19,7 @@ export async function GET(
     const file = await readWorkbenchFile(context, UuidSchema.parse(id));
     const stream = await getStorageAdapter().get(file.object);
     try {
-      await readWorkbenchFile(context, id);
+      await readWorkbenchFileForRequest(request, context, id);
     } catch (error) {
       await stream.cancel();
       throw error;

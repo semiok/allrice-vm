@@ -5,6 +5,7 @@ import { expect, it, vi } from 'vitest';
 import {
   bindEmployeePluginCarrier,
   type EmployeePluginCarrier,
+  type EmployeePluginCarrierOwner,
   type EmployeePluginPanel,
 } from '../src/employee-plugin-carrier';
 import type {
@@ -102,7 +103,9 @@ function fixture() {
     plugin: ({ apply }: { apply(ctx: Context): void }) =>
       apply(native as unknown as Context),
   } as unknown as Context;
-  const authorize = vi.fn(async () => access.getSnapshot());
+  const authorize = vi.fn<EmployeePluginCarrierOwner['readGrant']>(async () =>
+    access.getSnapshot(),
+  );
   bindEmployeePluginCarrier(ctx, {
     signal: lifetime.signal,
     resolveScope(id) {
@@ -177,6 +180,20 @@ it('refuses a delayed open after the original grant is replaced', async () => {
   f.access.set({ ...f.grant, revision: f.grant.revision + 1 });
   checked.resolve(f.grant);
   await expect(opening).rejects.toThrow('unavailable');
+  expect(f.current()).toBeNull();
+});
+
+it('cancels pending authorization when the requesting dock tab closes', async () => {
+  const f = fixture();
+  const dock = new AbortController();
+  const checked = Promise.withResolvers<EmployeePluginGrant>();
+  f.authorize.mockReturnValueOnce(checked.promise);
+  const opening = f.carrier.open(f.moduleId, undefined, dock.signal);
+  const authorization = f.authorize.mock.calls[0]?.[2];
+  dock.abort();
+  checked.resolve(f.grant);
+  await expect(opening).rejects.toThrow('unavailable');
+  expect(authorization?.aborted).toBe(true);
   expect(f.current()).toBeNull();
 });
 
@@ -381,7 +398,11 @@ it('reads the exact grant from the authenticated directory using the business th
       {
         cache: 'no-store',
         credentials: 'same-origin',
-        headers: { 'x-allrice-expected-viewer-id': scope.personId },
+        headers: {
+          'x-allrice-expected-viewer-id': scope.personId,
+          'x-allrice-organization-id': scope.organizationId,
+          'x-allrice-workspace-id': scope.workspaceId,
+        },
         signal,
       },
     );

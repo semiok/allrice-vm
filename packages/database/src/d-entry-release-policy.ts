@@ -22,7 +22,10 @@ import {
   readEmployeeVersionPublication,
 } from './employees/employee-instances.ts';
 import { assertNativeWebRolloutCapacity } from './employees/native-web-capacity.ts';
-import { requireCurrentPlatformAdmin } from './platform-authority.ts';
+import {
+  isPlatformAdmin,
+  requireCurrentPlatformAdmin,
+} from './platform-authority.ts';
 
 // The existing platform release store is shared by Web and Worker. No process
 // env, browser input or cached allowlist may enable an employee's 4.0 entry.
@@ -68,6 +71,33 @@ export async function readDEntryReleasePolicy(
   const policy = parsePublishedPolicy(await readStoredReleasePolicy(sql, lock));
   if (!policy) throw new Error('D entry published policy is unavailable');
   return policy;
+}
+
+export async function assertLegacyBrowserWriter(
+  context: Pick<RequestContext, 'actor' | 'organizationId'>,
+  tx?: postgres.TransactionSql,
+  lock = !!tx,
+) {
+  if (context.actor.type !== 'user')
+    throw new DataAccessError('authentication_required');
+  if (
+    hasDEntryPersonRelease(await readDEntryReleasePolicy(tx, lock), {
+      organizationId: context.organizationId,
+      personId: context.actor.id,
+    })
+  )
+    throw new DataAccessError('authorization_denied');
+}
+
+/** BrandMedia is an employee surface even on hosts with unified login. */
+export async function assertLegacyBrandMediaWriter(
+  context: Pick<RequestContext, 'actor' | 'organizationId'>,
+  tx?: postgres.TransactionSql,
+  lock = !!tx,
+) {
+  if (await isPlatformAdmin(context, tx))
+    throw new DataAccessError('authorization_denied');
+  await assertLegacyBrowserWriter(context, tx, lock);
 }
 
 export async function getDEntryReleasePolicy(context: RequestContext) {

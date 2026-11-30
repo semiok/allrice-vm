@@ -1,6 +1,11 @@
 import { notifyNativeRosterInsert } from '../employees/native-roster-notification.ts';
 import { hasDEntryPersonRelease } from '@allrice/contracts';
-import { readDEntryReleasePolicy } from '../d-entry-release-policy.ts';
+import {
+  assertLegacyBrandMediaWriter,
+  assertLegacyBrowserWriter,
+  readDEntryReleasePolicy,
+} from '../d-entry-release-policy.ts';
+import { readContentPrincipal } from '../content-maintenance.ts';
 import {
   BrandMediaInvocationSchema,
   type BrandMediaInvocation,
@@ -530,14 +535,14 @@ export async function createChatSession(
   options: {
     sessionId?: string;
     freezeAccountCapabilities?: true;
-    requireLegacyBrowserWriter?: true;
+    requireLegacyBrowserWriter?: true | 'brand-media';
     /** Host-selected birth owner. Never copied from browser JSON. */
     executionGeneration?: ExecutionGeneration;
   } = {},
 ) {
   const parsed = CreateChatSessionInputSchema.parse(input);
-  if (options.requireLegacyBrowserWriter)
-    await assertLegacyBrowserWriter(context);
+  const legacyWriter = options.requireLegacyBrowserWriter;
+  if (legacyWriter) await legacySessionWriter(legacyWriter)(context);
   if (parsed.employeeInstanceId) {
     const { getEmployeeInstance } =
       await import('../employees/employee-instances.ts');
@@ -563,20 +568,19 @@ export async function createChatSession(
       ...parsed,
       employeeAssignmentId: assignmentId,
     },
-    options,
+    {
+      ...options,
+      legacyBrowser: legacyWriter
+        ? { sessionId: context.sessionId, writer: legacyWriter }
+        : undefined,
+    },
   );
 }
-async function assertLegacyBrowserWriter(
-  context: ResourcePrincipal,
-  tx?: TransactionSql,
-) {
-  if (
-    hasDEntryPersonRelease(await readDEntryReleasePolicy(tx, !!tx), {
-      organizationId: context.organizationId,
-      personId: requireUser(context),
-    })
-  )
-    throw new DataAccessError('authorization_denied');
+
+function legacySessionWriter(writer: true | 'brand-media') {
+  return writer === 'brand-media'
+    ? assertLegacyBrandMediaWriter
+    : assertLegacyBrowserWriter;
 }
 
 /** Explicit-assignment core for server-authorized platform work. Membership,
@@ -587,7 +591,7 @@ export async function createAssignedChatSession(
   options: {
     sessionId?: string;
     freezeAccountCapabilities?: true;
-    requireLegacyBrowserWriter?: true;
+    legacyBrowser?: { sessionId: string; writer: true | 'brand-media' };
     executionGeneration?: ExecutionGeneration;
   } = {},
   transaction?: TransactionSql,
@@ -629,13 +633,17 @@ export async function createAssignedChatSession(
       actor: context.actor,
       organizationId: context.organizationId,
       workspaceId,
+      sessionId: options.legacyBrowser?.sessionId,
     },
     parsed.employeeAssignmentId,
     parsed.employeeInstanceId,
     transaction,
   );
-  if (options.requireLegacyBrowserWriter)
-    await assertLegacyBrowserWriter(context, transaction);
+  if (options.legacyBrowser)
+    await legacySessionWriter(options.legacyBrowser.writer)(
+      context,
+      transaction,
+    );
   let assignment: EmployeeAssignment | null = null;
   if (parsed.employeeAssignmentId) {
     const assignments = await sql<AssignmentRow[]>`
@@ -1479,6 +1487,7 @@ type ChatMessagePersistenceInput = {
   session: SessionRow;
   message: z.infer<typeof SendChatMessageInputSchema>;
   requestDigest: string;
+  legacyBrowserSessionId?: string;
   options: {
     folderEventId?: string;
     moduleInvocation?: BrandMediaInvocation;
@@ -1556,6 +1565,7 @@ async function persistChatMessageInTransaction(
         actor: context.actor,
         organizationId: context.organizationId,
         workspaceId,
+        sessionId: input.legacyBrowserSessionId,
       },
       session.employee_assignment_id,
       session.employee_instance_id ?? undefined,
@@ -1588,6 +1598,8 @@ async function persistChatMessageInTransaction(
     session.id,
     true,
   );
+  if (input.legacyBrowserSessionId)
+    await assertLegacyBrandMediaWriter(context, transaction);
   const employeeRows = await transaction<
     { employee_id: string; employee_version_id: string }[]
   >`
@@ -2230,6 +2242,7 @@ export async function sendChatMessage(
   options: {
     folderEventId?: string;
     moduleInvocation?: BrandMediaInvocation;
+    requireLegacyBrandMediaWriter?: true;
   } = {},
 ) {
   const message = SendChatMessageInputSchema.parse(input);
@@ -2268,6 +2281,9 @@ export async function sendChatMessage(
       session,
       message,
       requestDigest,
+      legacyBrowserSessionId: options.requireLegacyBrandMediaWriter
+        ? context.sessionId
+        : undefined,
       options,
     }),
   );
@@ -2316,13 +2332,33 @@ export async function sendChatMessage(
     };
   }
   if (result.assistantMessage.status === 'failed') {
-    const retries = await sql<MessageRow[]>`
+    const resetReply = (
+      db: ReturnType<typeof getDatabase> | TransactionSql,
+    ) => db<MessageRow[]>`
       update allrice_messages
-      set content = ${sql.json({ text: 'Rice 正在重试…', citations: [] })},
+      set content = ${db.json({ text: 'Rice 正在重试…', citations: [] })},
           status = 'pending', error_code = null, completed_at = null
-      where id = ${result.assistantMessage.id}
+      where id = ${result.assistantMessage.id} and status='failed'
+        and not exists (select 1 from allrice_employee_runs e
+          where e.assistant_message_id=allrice_messages.id)
       returning *
     `;
+    const retries = options.requireLegacyBrandMediaWriter
+      ? await sql.begin(async (tx) => {
+          if (
+            !(
+              await readContentPrincipal(
+                { ...context, workspaceId },
+                tx,
+                'update_user',
+              )
+            )?.writable
+          )
+            throw new DataAccessError('authorization_denied');
+          await assertLegacyBrandMediaWriter(context, tx);
+          return resetReply(tx);
+        })
+      : await resetReply(sql);
     if (retries[0]) result.assistantMessage = retries[0];
   }
   const runContext = await loadChatRunContext(
@@ -2369,15 +2405,27 @@ export async function sendChatMessage(
       created: queued.created,
     };
   } catch (error) {
-    await sql`
+    const failUnqueuedReply = (
+      db: ReturnType<typeof getDatabase> | TransactionSql,
+    ) => db`
       update allrice_messages
-      set content = ${sql.json({
+      set content = ${db.json({
         text: 'Rice 暂时无法开始这次执行，请稍后重试。',
         citations: [],
       })}, status = 'failed', error_code = 'EMPLOYEE_ENQUEUE_FAILED',
         completed_at = now()
       where id = ${result.assistantMessage.id} and status = 'pending'
+        and not exists (select 1 from allrice_employee_runs e
+          where e.assistant_message_id=allrice_messages.id)
     `;
+    if (options.requireLegacyBrandMediaWriter) {
+      await sql.begin(async (tx) => {
+        // A parallel authorized retry can admit this reply even when this
+        // attempt is denied. Match the queue's lock before settling it.
+        await tx`select id from allrice_users where id=${context.actor.id} for no key update`;
+        await failUnqueuedReply(tx);
+      });
+    } else await failUnqueuedReply(sql);
     throw error;
   }
 }

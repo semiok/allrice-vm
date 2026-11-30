@@ -354,7 +354,8 @@ export async function findDEntryNativeDelivery(
 }
 
 /** Abandoned reservations are never served. Claim only expired pending rows
- * previously tagged by this publisher, then clean their tombstoned bytes.
+ * tagged by native delivery or a scoped workbench upload, then clean their
+ * tombstoned bytes.
  * An interrupted sweep can resume from the tombstone without re-opening it. */
 export async function sweepDEntryNativeDeliveryReservations(
   storage: StoragePort,
@@ -370,7 +371,8 @@ export async function sweepDEntryNativeDeliveryReservations(
           select 1 from allrice_audit_events a
           where a.resource_id=o.id and a.organization_id=o.organization_id
             and a.workspace_id=o.workspace_id and a.actor_id=o.owner_id
-            and a.action='artifact.native_delivery.reserve'
+            and ((o.category='exports' and a.action='artifact.native_delivery.reserve')
+              or (o.category='uploads' and a.action='workbench.file.upload.scoped'))
         )
       order by o.updated_at, o.id limit 32 for update of o skip locked
     )
@@ -386,26 +388,29 @@ export async function sweepDEntryNativeDeliveryReservations(
       owner_id: string;
       object_key: string;
       checksum: string;
+      category: 'exports' | 'uploads';
       media_type: string;
       size_bytes: string;
       deleted_at: Date;
     }[]
   >`
     select o.id, o.organization_id, o.workspace_id, o.owner_id, o.object_key,
-      o.checksum, o.media_type, o.size_bytes, o.deleted_at
+      o.checksum, o.category, o.media_type, o.size_bytes, o.deleted_at
     from allrice_storage_objects o
     where o.state='deleted' and o.deleted_at < clock_timestamp() - interval '5 minutes'
+      and (o.category<>'uploads' or o.updated_at < clock_timestamp() - interval '5 minutes')
       and exists (
         select 1 from allrice_audit_events a
         where a.resource_id=o.id and a.organization_id=o.organization_id
           and a.workspace_id=o.workspace_id and a.actor_id=o.owner_id
-          and a.action='artifact.native_delivery.reserve'
-      ) and not exists (
+          and ((o.category='exports' and a.action='artifact.native_delivery.reserve')
+            or (o.category='uploads' and a.action='workbench.file.upload.scoped'))
+      ) and (o.category='uploads' or not exists (
         select 1 from allrice_audit_events a
         where a.resource_id=o.id and a.organization_id=o.organization_id
           and a.workspace_id=o.workspace_id and a.actor_id=o.owner_id
           and a.action='artifact.native_delivery.swept'
-      )
+      ))
     order by o.updated_at, o.id limit 32
   `;
   for (const row of deleted) {
@@ -431,8 +436,29 @@ export async function sweepDEntryNativeDeliveryReservations(
         where id=${row.id} and state='deleted'`;
       continue;
     }
-    await db`insert into allrice_audit_events
+    const action =
+      row.category === 'uploads'
+        ? 'workbench.file.upload.swept'
+        : 'artifact.native_delivery.swept';
+    await db.begin(async (tx) => {
+      // Keep the network deletion outside the transaction. Once it succeeds,
+      // workers serialize just the acknowledgement and its audit event.
+      const [tombstone] = await tx`select id from allrice_storage_objects
+        where id=${row.id} and state='deleted' for update`;
+      if (!tombstone) return;
+      if (row.category === 'uploads') {
+        // A prior deletion cannot fence a late external put. Revisit these
+        // tombstones in bounded batches, oldest observation first.
+        await tx`update allrice_storage_objects set updated_at=clock_timestamp()
+          where id=${row.id}`;
+      }
+      await tx`insert into allrice_audit_events
       (organization_id, workspace_id, actor_id, action, resource_type, resource_id, decision, reason)
-      values (${row.organization_id}, ${row.workspace_id}, ${row.owner_id}, 'artifact.native_delivery.swept', 'storage_object', ${row.id}, 'allowed', 'expired_reservation')`;
+      select ${row.organization_id}, ${row.workspace_id}, ${row.owner_id},
+        ${action}, 'storage_object', ${row.id}, 'allowed', 'expired_reservation'
+      where not exists (select 1 from allrice_audit_events
+        where organization_id=${row.organization_id} and workspace_id=${row.workspace_id}
+          and actor_id=${row.owner_id} and resource_id=${row.id} and action=${action})`;
+    });
   }
 }

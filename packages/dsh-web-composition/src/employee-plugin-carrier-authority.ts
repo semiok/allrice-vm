@@ -11,6 +11,7 @@ export interface EmployeePluginScope {
 export interface EmployeePluginGrant {
   readonly release: EmployeeModuleRelease;
   readonly revision: number;
+  readonly employee?: { readonly revision: number; readonly versionId: string };
 }
 
 export interface EmployeePluginSelection {
@@ -53,6 +54,8 @@ export function sameEmployeePluginGrant(
   return (
     right !== null &&
     left.revision === right.revision &&
+    left.employee?.revision === right.employee?.revision &&
+    left.employee?.versionId === right.employee?.versionId &&
     left.release.moduleId === right.release.moduleId &&
     left.release.contractVersion === right.release.contractVersion &&
     left.release.contentVersion === right.release.contentVersion &&
