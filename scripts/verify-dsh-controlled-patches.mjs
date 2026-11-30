@@ -48,13 +48,14 @@ async function readLedger(root) {
 /**
  * Check the workspace and lock snapshots even if a patch declaration was
  * removed without regenerating the references.
+ * @typedef {Record<string, Record<string, Record<string, string | {version: string}>>>} DependencyRows
  * @param {{
  *   root: string,
  *   workspace: {patchedDependencies?: Record<string, string>},
  *   lock: {
  *     patchedDependencies?: Record<string, unknown>,
- *     importers?: Record<string, Record<string, Record<string, string | {version: string}>>>,
- *     snapshots?: Record<string, unknown>
+ *     importers?: DependencyRows,
+ *     snapshots?: DependencyRows
  *   }
  * }} input
  */
@@ -77,19 +78,23 @@ export async function verifyDshControlledPatch({ root, workspace, lock }) {
       !dsh.test(key) || !patched(key),
       'patched DSH lock snapshot: ' + key,
     );
-  for (const row of Object.values(lock.importers ?? {}))
-    for (const section of [
-      'dependencies',
-      'devDependencies',
-      'optionalDependencies',
-    ]) {
-      for (const [name, value] of Object.entries(row[section] ?? {}))
-        assert(
-          !dsh.test(name) ||
-            !patched(typeof value === 'object' ? value.version : value),
-          'patched DSH importer reference: ' + name,
-        );
-    }
+  for (const [label, rows] of [
+    ['importer', lock.importers],
+    ['snapshot', lock.snapshots],
+  ])
+    for (const row of Object.values(rows ?? {}))
+      for (const section of [
+        'dependencies',
+        'devDependencies',
+        'optionalDependencies',
+        'peerDependencies',
+      ])
+        for (const [name, value] of Object.entries(row[section] ?? {}))
+          assert(
+            !dsh.test(name) ||
+              !patched(typeof value === 'object' ? value.version : value),
+            'patched DSH ' + label + ' reference: ' + name,
+          );
   return ledger;
 }
 

@@ -62,6 +62,18 @@ it('rejects DSH patch declarations and stale patched graph references', async ()
       'patched DSH lock snapshot',
     );
     delete input.lock.snapshots[target + '(patch_hash=obsolete)'];
+    const web = Object.keys(input.lock.snapshots).find((key) =>
+      key.startsWith('@deepseek-ai/dsh-web-app@0.2.1-rc.2'),
+    );
+    const dependencies = input.lock.snapshots[web].dependencies;
+    dependencies[layout] += '(patch_hash=obsolete)';
+    await expect(verifyDshControlledPatch(input)).rejects.toThrow(
+      'patched DSH snapshot reference',
+    );
+    dependencies[layout] = dependencies[layout].replace(
+      '(patch_hash=obsolete)',
+      '',
+    );
     input.lock.importers['packages/dsh-web-composition'].devDependencies[
       layout
     ].version += '(patch_hash=obsolete)';
