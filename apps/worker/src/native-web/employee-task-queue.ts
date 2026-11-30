@@ -212,7 +212,7 @@ export function createEmployeeTaskDispatcher(input: {
     if (task.attempt?.operation === 'resume') {
       await queue.uncertain(host, task);
     } else if (receipt.retryable) {
-      await queue.unsent(host, task, true, false);
+      await queue.unsent(host, task, true, receipt.receiptId);
     } else {
       await queue.terminal(host, task, 'failed', receipt.receiptId);
     }

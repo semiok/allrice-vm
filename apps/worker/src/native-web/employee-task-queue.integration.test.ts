@@ -490,7 +490,19 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     }));
     await expect(next.recheckUncertain(job.id, signal)).resolves.toBe(true);
     expect(await f.state(job.id)).toBe('queued');
-    await expect(next.dispatchOne(signal)).resolves.toBe(true);
+    // A transient rejection goes back with a short delay so unrelated work
+    // can make progress while this Session is retrying.
+    const unrelated = await next.dispatchOne(signal);
+    expect(unrelated).toBe(true);
+    const sent = f.send.mock.lastCall![0];
+    expect(sent.id).not.toBe(job.id);
+    await next.finish(sent, { ...witness(sent), kind: 'succeeded' });
+    await vi.waitFor(
+      async () => {
+        expect(await next.dispatchOne(signal)).toBe(true);
+      },
+      { timeout: 4000 },
+    );
     expect(f.send.mock.lastCall![0].id).toBe(job.id);
     expect(f.send.mock.lastCall![0].attempt?.attemptId).not.toBe(
       dispatched.attempt?.attemptId,

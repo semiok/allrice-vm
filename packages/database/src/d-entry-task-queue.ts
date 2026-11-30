@@ -81,6 +81,8 @@ export type DEntryTaskExecutionTransition = Readonly<{
   executionId: string;
   nativeSessionId: string;
   previousGeneration: string;
+  previousAttempt: DEntryQueuedNativeAttempt | null;
+  notAcceptedReceiptId: string | null;
   state: DEntryTaskQueueState;
   attempt: DEntryQueuedNativeAttempt | null;
   checkpoint: DEntryTaskCheckpoint | null;
@@ -144,12 +146,16 @@ function nativeAttempt(row: Row): DEntryQueuedNativeAttempt | null {
 function advance(
   writer: DEntryTaskHostWriter,
   previousGeneration: string,
+  previousAttempt: DEntryQueuedNativeAttempt | null,
   row: Row,
+  notAcceptedReceiptId: string | null = null,
 ) {
   return writer.advance({
     executionId: row.id,
     nativeSessionId: row.native_session_id,
     previousGeneration,
+    previousAttempt,
+    notAcceptedReceiptId,
     state: row.state,
     attempt: nativeAttempt(row),
     checkpoint: row.checkpoint,
@@ -340,6 +346,7 @@ export function createDEntryTaskQueue(
       receiptId?: string;
       checkpoint?: DEntryTaskCheckpoint;
       acceptance?: DEntryTaskNativeAcceptance;
+      notAcceptedReceiptId?: string;
       clearCheckpoint?: true;
       matchAttemptOnly?: true;
       postpone?: true;
@@ -382,7 +389,14 @@ export function createDEntryTaskQueue(
           ${options.matchAttemptOnly ? tx`` : tx`and claim_id=${ticket.claimId}`}
           and native_attempt_id is not distinct from ${ticket.attempt?.attemptId ?? null}::uuid
         returning *`;
-      if (row) await advance(writer, ticket.generation, row);
+      if (row)
+        await advance(
+          writer,
+          ticket.generation,
+          ticket.attempt,
+          row,
+          options.notAcceptedReceiptId,
+        );
       return row ?? null;
     });
   }
@@ -560,8 +574,13 @@ export function createDEntryTaskQueue(
       host: DEntryTaskHost,
       ticket: DEntryTaskClaim,
       retry: boolean,
-      postpone = true,
+      notAcceptedReceiptId?: string,
     ) {
+      if (
+        notAcceptedReceiptId !== undefined &&
+        (!notAcceptedReceiptId || notAcceptedReceiptId.length > 256)
+      )
+        throw Error('D_ENTRY_TASK_INVALID_RECEIPT');
       return Boolean(
         await change(
           host,
@@ -570,7 +589,8 @@ export function createDEntryTaskQueue(
           retry ? 'queued' : 'failed',
           {
             resetAttempt: retry ? true : undefined,
-            postpone: retry && postpone ? true : undefined,
+            postpone: retry ? true : undefined,
+            notAcceptedReceiptId,
           },
         ),
       );
@@ -614,7 +634,12 @@ export function createDEntryTaskQueue(
           set state='recovering', claim_id=${randomUUID()}, claim_instance_id=${host.instanceId},
             claim_epoch=${host.leaseEpoch}, claim_generation=${host.generation}, updated_at=clock_timestamp() where id=${row.id} returning *`;
         if (!adopted) throw Error('D_ENTRY_TASK_QUEUE_LOST_RECOVERY');
-        await advance(writer, row.claim_generation!, adopted);
+        await advance(
+          writer,
+          row.claim_generation!,
+          nativeAttempt(row),
+          adopted,
+        );
         return { kind: 'reconcile', task: claim(adopted) } as const;
       });
     },
