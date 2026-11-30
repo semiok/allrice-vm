@@ -11,9 +11,11 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { realpath } from 'node:fs/promises';
 import { afterEach, expect, it } from 'vitest';
 import { MicrosandboxPersonVm } from './microsandbox.ts';
+import { PersonVmError } from './contract.ts';
 import { PersonVmService } from './person-vm.ts';
 import { context, harness } from './test-support.ts';
 import {
@@ -21,6 +23,7 @@ import {
   assertNoUnsealedNativeMounts,
   assertReadonlyArtifactInspection,
   assertReadonlyGuestMounts,
+  ACCOUNT_WORK_DISK_NAME,
   checkedPersonVmLaunchProfile,
   createReadonlyVolumeResolver,
   issuePersonVmWorkDisk,
@@ -28,6 +31,7 @@ import {
   readonlyArtifactReference,
   READONLY_GUEST_MOUNT_PROBE,
   type PersonVmLaunchProfile,
+  type PersonVmWorkDiskOwner,
   type ReadOnlyVolume,
 } from './readonly-artifact.ts';
 
@@ -256,204 +260,254 @@ function sealedConfig(
 
 it.each([false, true])(
   'checks exact saved and live mounts and kernel evidence with a managed work disk: %s',
-  async (withWork) => {
-    const f = await library();
-    const binding = accountVm();
-    const hostPath = join(f.dir, 'new-work.ext4');
-    await writeFile(hostPath, 'owned work fixture', { mode: 0o600 });
-    const receipt =
-      withWork && (await issuePersonVmWorkDisk(binding, hostPath, signal));
-    const launch = await f.resolve(
-      f.selected,
+  checkMountProofs,
+);
+
+async function checkMountProofs(withWork: boolean) {
+  const f = await library();
+  const binding = accountVm();
+  const hostPath = join(f.dir, ACCOUNT_WORK_DISK_NAME);
+  await writeFile(hostPath, 'owned work fixture', { mode: 0o600 });
+  const receipt =
+    withWork &&
+    (await issuePersonVmWorkDisk(
+      diskOwner(binding, f.dir),
+      binding,
+      f.dir,
       signal,
-      receipt ? { binding, receipt } : undefined,
-    );
-    const mounts = readonlyArtifactMounts(
+    ));
+  const launch = await f.resolve(
+    f.selected,
+    signal,
+    receipt ? { binding, receipt } : undefined,
+  );
+  const mounts = readonlyArtifactMounts(
+    undefined,
+    undefined,
+    undefined,
+    launch,
+  );
+  const config = sealedConfig(launch);
+  const snapshot = {
+    name: 'allrice-test',
+    status: 'Running',
+    pending_changes: [],
+    config,
+    active_config: structuredClone(config),
+  };
+  snapshot.active_config.mounts.reverse();
+  const check = (inspection: typeof snapshot) =>
+    assertReadonlyArtifactInspection(
+      inspection,
+      'allrice-test',
       undefined,
+      true,
       undefined,
       undefined,
       launch,
     );
-    const config = sealedConfig(launch);
-    const snapshot = {
-      name: 'allrice-test',
-      status: 'Running',
-      pending_changes: [],
-      config,
-      active_config: structuredClone(config),
-    };
-    snapshot.active_config.mounts.reverse();
-    const check = (inspection: typeof snapshot) =>
-      assertReadonlyArtifactInspection(
-        inspection,
-        'allrice-test',
-        undefined,
-        true,
-        undefined,
-        undefined,
-        launch,
+  expect(() => assertNoUnsealedNativeMounts(snapshot)).toThrow(
+    expect.objectContaining(failure),
+  );
+  expect(() =>
+    assertNoUnsealedNativeMounts({
+      config: { mounts: [] },
+      active_config: null,
+    }),
+  ).not.toThrow();
+  expect(() => check(snapshot)).not.toThrow();
+  for (const key of ['config', 'active_config'] as const) {
+    const arm = () => structuredClone(snapshot);
+    const missing = arm();
+    missing[key].mounts.pop();
+    const extra = arm();
+    extra[key].mounts.push({ ...config.mounts[0]!, guest: '/mnt/other' });
+    const source = arm();
+    source[key].mounts[0]!.host = '/untrusted/volume.ext4';
+    const writable = arm();
+    writable[key].mounts[0]!.options.readonly = false;
+    const mode = arm();
+    mode[key].mounts.find((mount) => mount.guest === '/mnt/a')!.options.noexec =
+      false;
+    const image = arm();
+    image[key].manifest_digest = 'sha256:' + 'b'.repeat(64);
+    const negatives = [missing, extra, source, writable, mode, image];
+    if (withWork) {
+      const oldDisk = arm();
+      oldDisk[key].mounts.find(({ guest }) => guest === '/work')!.host =
+        '/sealed/archive/old-work.ext4';
+      const readonlyWork = arm();
+      readonlyWork[key].mounts.find(
+        ({ guest }) => guest === '/work',
+      )!.options.readonly = true;
+      const duplicateWork = arm();
+      duplicateWork[key].mounts.push(
+        duplicateWork[key].mounts.find(({ guest }) => guest === '/work')!,
       );
-    expect(() => assertNoUnsealedNativeMounts(snapshot)).toThrow(
+      negatives.push(oldDisk, readonlyWork, duplicateWork);
+    }
+    for (const bad of negatives)
+      expect(() => check(bad)).toThrow(expect.objectContaining(failure));
+  }
+
+  const first =
+    '100 95 254:16 / /mnt/a ro,nosuid,nodev,noexec - ext4 /dev/vdb ro';
+  const second =
+    '101 95 254:32 / /mnt/b ro,nosuid,nodev,noexec - ext4 /dev/vdc ro';
+  const device = (name: string, minor: number, guest: string, readonly = 1) =>
+    `${name} 254:${minor} ${readonly} mnt_${guest}_${createHash('sha256')
+      .update('/mnt/' + guest)
+      .digest('hex')
+      .slice(0, 8)}`;
+  const devices = [device('vdb', 16, 'a'), device('vdc', 32, 'b')];
+  const probeTarget = '/opt/allrice/readonly-volume-probe';
+  const probeTag =
+    'opt_allrice_' +
+    createHash('sha256').update(probeTarget).digest('hex').slice(0, 8);
+  const probe = `99 95 254:48 / ${probeTarget} ro - ext4 /dev/vdd ro`;
+  const workTag =
+    'work_' + createHash('sha256').update('/work').digest('hex').slice(0, 8);
+  const work = '103 95 254:80 / /work rw,nosuid,nodev - ext4 /dev/vdf rw';
+  const privateBind =
+    '104 95 254:80 /.allrice-host-private /var/lib/allrice/host-private rw,nosuid,nodev - ext4 /dev/vdf rw';
+  const workDevice = `vdf 254:80 0 ${workTag}`;
+  const report = (
+    lines: string[],
+    records = devices,
+    visibleA = '100',
+    mountedWork = work,
+    reportedWork = workDevice,
+  ) =>
+    [
+      probe,
+      ...(withWork ? ['30 22 254:0 / / rw - ext4 /dev/vda rw'] : []),
+      ...(withWork ? [mountedWork] : []),
+      ...lines,
+      '---allrice-block-devices---',
+      'vdd 254:48 1 ' + probeTag,
+      ...records,
+      ...(withWork ? ['vda 254:0 0 vda'] : []),
+      ...(withWork ? [reportedWork] : []),
+      '---allrice-visible-mounts---',
+      '99 ' + probeTarget,
+      visibleA + ' /mnt/a',
+      '101 /mnt/b',
+      ...(withWork ? ['103 /work', '30 /'] : []),
+      ...(lines.includes(privateBind)
+        ? ['104 /var/lib/allrice/host-private']
+        : []),
+      '',
+    ].join('\n');
+  expect(() =>
+    assertReadonlyGuestMounts(report([first, second]), mounts),
+  ).not.toThrow();
+  for (const bad of [
+    report([first]),
+    report(
+      [first, second, '198 95 0:55 / /mnt rw - tmpfs tmpfs rw'],
+      devices,
+      '198',
+    ),
+    report([first.replace('ro,nosuid', 'rw,nosuid'), second]),
+    report([first.replace('nodev,', ''), second]),
+    report([first, second.replace('/dev/vdc', '/dev/vdb')]),
+    report([first, second.replace('/mnt/b', '/mnt/b/overmount')]),
+    report([first, second, second.replace('/mnt/b', '/mnt/alias')]),
+    report([
+      first.replace('254:16', '254:32').replace('/dev/vdb', '/dev/vdc'),
+      second.replace('254:32', '254:16').replace('/dev/vdc', '/dev/vdb'),
+    ]),
+    report([first, second], [device('vdb', 16, 'a', 0), devices[1]!]),
+    report([first, second], [...devices, device('vde', 64, 'unmounted')]),
+    report(
+      [
+        first,
+        second,
+        '102 95 254:64 / /mnt/extra ro,nosuid,nodev,noexec - ext4 /dev/vde ro',
+      ],
+      [...devices, device('vde', 64, 'extra')],
+    ),
+  ])
+    expect(() => assertReadonlyGuestMounts(bad, mounts)).toThrow(
       expect.objectContaining(failure),
     );
+  if (withWork) {
     expect(() =>
-      assertNoUnsealedNativeMounts({
-        config: { mounts: [] },
-        active_config: null,
-      }),
-    ).not.toThrow();
-    expect(() => check(snapshot)).not.toThrow();
-    for (const key of ['config', 'active_config'] as const) {
-      const arm = () => structuredClone(snapshot);
-      const missing = arm();
-      missing[key].mounts.pop();
-      const extra = arm();
-      extra[key].mounts.push({ ...config.mounts[0]!, guest: '/mnt/other' });
-      const source = arm();
-      source[key].mounts[0]!.host = '/untrusted/volume.ext4';
-      const writable = arm();
-      writable[key].mounts[0]!.options.readonly = false;
-      const mode = arm();
-      mode[key].mounts.find(
-        (mount) => mount.guest === '/mnt/a',
-      )!.options.noexec = false;
-      const image = arm();
-      image[key].manifest_digest = 'sha256:' + 'b'.repeat(64);
-      const negatives = [missing, extra, source, writable, mode, image];
-      if (withWork) {
-        const oldDisk = arm();
-        oldDisk[key].mounts.find(({ guest }) => guest === '/work')!.host =
-          '/sealed/archive/old-work.ext4';
-        const readonlyWork = arm();
-        readonlyWork[key].mounts.find(
-          ({ guest }) => guest === '/work',
-        )!.options.readonly = true;
-        const duplicateWork = arm();
-        duplicateWork[key].mounts.push(
-          duplicateWork[key].mounts.find(({ guest }) => guest === '/work')!,
-        );
-        negatives.push(oldDisk, readonlyWork, duplicateWork);
-      }
-      for (const bad of negatives)
-        expect(() => check(bad)).toThrow(expect.objectContaining(failure));
-    }
-
-    const first =
-      '100 95 254:16 / /mnt/a ro,nosuid,nodev,noexec - ext4 /dev/vdb ro';
-    const second =
-      '101 95 254:32 / /mnt/b ro,nosuid,nodev,noexec - ext4 /dev/vdc ro';
-    const device = (name: string, minor: number, guest: string, readonly = 1) =>
-      `${name} 254:${minor} ${readonly} mnt_${guest}_${createHash('sha256')
-        .update('/mnt/' + guest)
-        .digest('hex')
-        .slice(0, 8)}`;
-    const devices = [device('vdb', 16, 'a'), device('vdc', 32, 'b')];
-    const probeTarget = '/opt/allrice/readonly-volume-probe';
-    const probeTag =
-      'opt_allrice_' +
-      createHash('sha256').update(probeTarget).digest('hex').slice(0, 8);
-    const probe = `99 95 254:48 / ${probeTarget} ro - ext4 /dev/vdd ro`;
-    const workTag =
-      'work_' + createHash('sha256').update('/work').digest('hex').slice(0, 8);
-    const work = '103 95 254:80 / /work rw,nosuid,nodev - ext4 /dev/vdf rw';
-    const workDevice = `vdf 254:80 0 ${workTag}`;
-    const report = (
-      lines: string[],
-      records = devices,
-      visibleA = '100',
-      mountedWork = work,
-      reportedWork = workDevice,
-    ) =>
-      [
-        probe,
-        ...(withWork ? [mountedWork] : []),
-        ...lines,
-        '---allrice-block-devices---',
-        'vdd 254:48 1 ' + probeTag,
-        ...records,
-        ...(withWork ? [reportedWork] : []),
-        '---allrice-visible-mounts---',
-        '99 ' + probeTarget,
-        visibleA + ' /mnt/a',
-        '101 /mnt/b',
-        ...(withWork ? ['103 /work'] : []),
-        '',
-      ].join('\n');
-    expect(() =>
-      assertReadonlyGuestMounts(report([first, second]), mounts),
+      assertReadonlyGuestMounts(report([first, second, privateBind]), mounts),
     ).not.toThrow();
     for (const bad of [
-      report([first]),
-      report(
-        [first, second, '198 95 0:55 / /mnt rw - tmpfs tmpfs rw'],
-        devices,
-        '198',
-      ),
-      report([first.replace('ro,nosuid', 'rw,nosuid'), second]),
-      report([first.replace('nodev,', ''), second]),
-      report([first, second.replace('/dev/vdc', '/dev/vdb')]),
-      report([first, second.replace('/mnt/b', '/mnt/b/overmount')]),
-      report([first, second, second.replace('/mnt/b', '/mnt/alias')]),
+      report([first, second, work.replace('/work', '/mnt/alias')]),
+      report([first, second, work.replace('/work', '/work/nested')]),
       report([
-        first.replace('254:16', '254:32').replace('/dev/vdb', '/dev/vdc'),
-        second.replace('254:32', '254:16').replace('/dev/vdc', '/dev/vdb'),
+        first,
+        second,
+        privateBind.replace('/.allrice-host-private', '/employees/another'),
       ]),
-      report([first, second], [device('vdb', 16, 'a', 0), devices[1]!]),
-      report([first, second], [...devices, device('vde', 64, 'unmounted')]),
+      report([first, second, privateBind.replace('254:80', '254:32')]),
+      report([
+        first,
+        second,
+        privateBind,
+        privateBind.replace('104 95', '105 104'),
+      ]),
       report(
-        [
-          first,
-          second,
-          '102 95 254:64 / /mnt/extra ro,nosuid,nodev,noexec - ext4 /dev/vde ro',
-        ],
-        [...devices, device('vde', 64, 'extra')],
+        [first, second, '31 30 254:64 / / rw - ext4 /dev/vde rw'],
+        [...devices, 'vde 254:64 0 unexpected'],
+      ),
+      report([
+        first,
+        second,
+        privateBind,
+        '105 95 0:99 / /var/lib/allrice rw - tmpfs tmpfs rw',
+      ]),
+      report([
+        first,
+        second,
+        privateBind,
+        '105 104 0:99 / /var/lib/allrice/host-private/shadow rw - tmpfs tmpfs rw',
+      ]),
+      report(
+        [first, second],
+        devices,
+        '100',
+        work.replace('/dev/vdf', '/dev/vdx'),
+      ),
+      report(
+        [first, second],
+        devices,
+        '100',
+        work.replace('rw,nosuid', 'ro,nosuid'),
+      ),
+      report(
+        [first, second],
+        devices,
+        '100',
+        work.replace('nodev', 'relatime'),
+      ),
+      report(
+        [first, second],
+        devices,
+        '100',
+        work,
+        workDevice.replace(workTag, 'previous-disk'),
+      ),
+      report(
+        [first, second],
+        devices,
+        '100',
+        work,
+        workDevice.replace('80 0 ', '80 1 '),
       ),
     ])
       expect(() => assertReadonlyGuestMounts(bad, mounts)).toThrow(
         expect.objectContaining(failure),
       );
-    if (withWork)
-      for (const bad of [
-        report([first, second, work.replace('/work', '/mnt/alias')]),
-        report([first, second, work.replace('/work', '/work/nested')]),
-        report(
-          [first, second],
-          devices,
-          '100',
-          work.replace('/dev/vdf', '/dev/vdx'),
-        ),
-        report(
-          [first, second],
-          devices,
-          '100',
-          work.replace('rw,nosuid', 'ro,nosuid'),
-        ),
-        report(
-          [first, second],
-          devices,
-          '100',
-          work.replace('nodev', 'relatime'),
-        ),
-        report(
-          [first, second],
-          devices,
-          '100',
-          work,
-          workDevice.replace(workTag, 'previous-disk'),
-        ),
-        report(
-          [first, second],
-          devices,
-          '100',
-          work,
-          workDevice.replace('80 0 ', '80 1 '),
-        ),
-      ])
-        expect(() => assertReadonlyGuestMounts(bad, mounts)).toThrow(
-          expect.objectContaining(failure),
-        );
-  },
-);
+  } else {
+    expect(() =>
+      assertReadonlyGuestMounts(report([first, second, privateBind]), mounts),
+    ).toThrow(expect.objectContaining(failure));
+  }
+}
 
 function accountVm() {
   return {
@@ -465,12 +519,37 @@ function accountVm() {
   };
 }
 
+function diskOwner(
+  binding: ReturnType<typeof accountVm>,
+  mount: string,
+): PersonVmWorkDiskOwner {
+  return {
+    disk: {
+      inspect: async (vmId) => ({
+        state: 'ready',
+        disk: { vmId, tier: 'warm' },
+      }),
+      inspectMount: async (disk) =>
+        disk.vmId === binding.vmId
+          ? { state: 'attached', mount, image: { device: '1', inode: '2' } }
+          : { state: 'unknown' },
+    },
+    async withCurrent(claimed, active, operation) {
+      active.throwIfAborted();
+      if (!isDeepStrictEqual(claimed, binding))
+        throw new PersonVmError('LEASE_LOST');
+      return operation();
+    },
+  };
+}
+
 it('requires an issued receipt for the current account/instance/lease and the original backing inode', async () => {
   const f = await library();
   const binding = accountVm();
-  const path = join(f.dir, 'account-work.ext4');
+  const path = join(f.dir, ACCOUNT_WORK_DISK_NAME);
   await writeFile(path, 'new generation', { mode: 0o600 });
-  const receipt = await issuePersonVmWorkDisk(binding, path, signal);
+  const owner = diskOwner(binding, f.dir);
+  const receipt = await issuePersonVmWorkDisk(owner, binding, f.dir, signal);
   const resolve = (claimed = binding, proof = receipt) =>
     f.resolve(f.selected, signal, { receipt: proof, binding: claimed });
   await expect(resolve()).resolves.toMatchObject({
@@ -482,141 +561,190 @@ it('requires an issued receipt for the current account/instance/lease and the or
     { ...binding, vmId: randomUUID() },
     { ...binding, instanceId: randomUUID() },
     { ...binding, leaseEpoch: binding.leaseEpoch + 1 },
-  ])
+  ]) {
     await expect(resolve(other)).rejects.toMatchObject(failure);
+    await expect(
+      issuePersonVmWorkDisk(owner, other, f.dir, signal),
+    ).rejects.toMatchObject({ code: 'LEASE_LOST' });
+  }
   await expect(resolve(binding, { ...receipt })).rejects.toMatchObject(failure);
 
-  const alias = join(f.dir, 'aliased.ext4');
-  await symlink(path, alias);
+  const alias = join(f.dir, 'archived');
+  await mkdir(alias);
+  await writeFile(join(alias, ACCOUNT_WORK_DISK_NAME), 'archived work', {
+    mode: 0o600,
+  });
   await expect(
-    issuePersonVmWorkDisk(binding, alias, signal),
+    issuePersonVmWorkDisk(owner, binding, alias, signal),
   ).rejects.toMatchObject(failure);
-  await rm(alias);
-  await link(path, alias);
+  const linkPath = join(f.dir, 'alias.ext4');
+  await link(path, linkPath);
   await expect(resolve()).rejects.toMatchObject(failure);
-  await rm(alias);
+  await rm(linkPath);
   await rename(path, join(f.dir, 'archive.ext4'));
   await writeFile(path, 'new generation', { mode: 0o600 });
   await expect(resolve()).rejects.toMatchObject(failure);
 });
 
-it.each([false, true])(
-  'rejects real startup before readiness and cleans up the failed VM including when using a work disk: %s',
-  async (withWork) => {
-    const f = await library();
-    const launch = await f.resolve(f.selected, signal);
-    const home = join(f.dir, 'owned-vm');
-    await mkdir(home);
-    const socket = await mkdtemp('/tmp/v');
-    dirs.push(socket);
-    const rc = context();
-    const h = harness();
-    const attach = h.disk.attach;
-    const inspectMount = h.disk.inspectMount!;
-    h.disk.attach = async (...args) => {
-      await attach(...args);
-      return home;
-    };
-    h.disk.inspectMount = async (...args) => {
-      const view = await inspectMount(...args);
-      return view.state === 'attached' ? { ...view, mount: home } : view;
-    };
-    let name: string | undefined;
-    let state = 'Absent';
-    const seen: string[] = [];
-    let config = sealedConfig(launch);
-    const work = join(home, 'work.ext4');
-    if (withWork) await writeFile(work, 'account backing', { mode: 0o600 });
-    const native = new MicrosandboxPersonVm({
-      binary: '/fixture/msb',
-      libkrunfw: '/fixture/libkrunfw',
-      agentd: '/fixture/agentd',
-      image: profile.imageRef,
-      memoryMiB: 4096,
-      socketRoot: socket,
-      rootDiskGiB: 8,
-      launch: {
-        artifactRoot: f.dir,
-        probeSha256: f.probeSha256,
-        organizationId: rc.organizationId,
-        profile: f.selected,
-        imageProof: { manifestJson, configJson },
-        ...(withWork && {
-          async resolveWorkDisk(binding, active) {
-            const receipt = await issuePersonVmWorkDisk(binding, work, active);
-            config = sealedConfig(
-              await f.resolve(f.selected, active, { binding, receipt }),
-            );
-            return receipt;
+it.each([
+  'legacy',
+  'with work disk',
+  'work disk replaced during pull',
+] as const)(
+  'guards native startup and cleans up failed readiness: %s',
+  checkFailedStartupCleanup,
+);
+
+async function checkFailedStartupCleanup(
+  scenario: 'legacy' | 'with work disk' | 'work disk replaced during pull',
+) {
+  const withWork = scenario !== 'legacy';
+  const replaceWork = scenario === 'work disk replaced during pull';
+  const f = await library();
+  const launch = await f.resolve(f.selected, signal);
+  const home = join(f.dir, 'owned-vm');
+  await mkdir(home);
+  const socket = await mkdtemp('/tmp/v');
+  dirs.push(socket);
+  const rc = context();
+  const h = harness();
+  const attach = h.disk.attach;
+  const inspectMount = h.disk.inspectMount!;
+  h.disk.attach = async (...args) => {
+    await attach(...args);
+    return home;
+  };
+  h.disk.inspectMount = async (...args) => {
+    const view = await inspectMount(...args);
+    return view.state === 'attached' ? { ...view, mount: home } : view;
+  };
+  let name: string | undefined;
+  let state = 'Absent';
+  const seen: string[] = [];
+  const config = sealedConfig(launch);
+  const work = join(home, ACCOUNT_WORK_DISK_NAME);
+  let diskHeld = false;
+  if (withWork) await writeFile(work, 'account backing', { mode: 0o600 });
+  const native = new MicrosandboxPersonVm({
+    binary: '/fixture/msb',
+    libkrunfw: '/fixture/libkrunfw',
+    agentd: '/fixture/agentd',
+    image: profile.imageRef,
+    memoryMiB: 4096,
+    socketRoot: socket,
+    rootDiskGiB: 8,
+    launch: {
+      artifactRoot: f.dir,
+      probeSha256: f.probeSha256,
+      organizationId: rc.organizationId,
+      profile: f.selected,
+      imageProof: { manifestJson, configJson },
+      ...(withWork && {
+        workDisk: {
+          disk: {
+            inspect: (id, active) => h.disk.inspect(id, active),
+            inspectMount: (disk, active) => h.disk.inspectMount!(disk, active),
           },
-        }),
-      },
-      runner: async ({ args }) => {
-        seen.push(args[0]!);
-        switch (args[0]) {
-          case '--version':
-            return 'msb 0.7.16';
-          case 'pull':
-            return '';
-          case 'list':
-            return JSON.stringify(name ? [{ name, status: state }] : []);
-          case 'create':
-            if (withWork)
-              expect(args).toContain(
-                work + ':/work:format=raw,fstype=ext4,rw,nodev,nosuid',
-              );
-            name = args[args.indexOf('--name') + 1];
-            state = 'Running';
-            return '';
-          case 'inspect':
-            return JSON.stringify({
-              name,
-              config,
-              active_config: config,
-              status: state,
-              pending_changes: [],
-            });
-          case 'exec':
-            expect(args).toContain('--detach');
-            expect(args[args.indexOf('--workdir') + 1]).toBe(
-              '/opt/allrice/readonly-volume-probe',
+          async withCurrent(_binding, active, operation) {
+            active.throwIfAborted();
+            expect(diskHeld).toBe(false);
+            diskHeld = true;
+            try {
+              return await operation();
+            } finally {
+              diskHeld = false;
+            }
+          },
+        } satisfies PersonVmWorkDiskOwner,
+      }),
+    },
+    runner: async ({ args }) => {
+      seen.push(args[0]!);
+      switch (args[0]) {
+        case '--version':
+          return 'msb 0.7.16';
+        case 'pull':
+          if (replaceWork) {
+            await rename(work, join(home, 'original.ext4'));
+            await writeFile(work, 'foreign disk', { mode: 0o600 });
+          }
+          return '';
+        case 'list':
+          return JSON.stringify(name ? [{ name, status: state }] : []);
+        case 'create':
+          if (withWork) {
+            expect(diskHeld).toBe(true);
+            expect(args).toContain(
+              work + ':/work:format=raw,fstype=ext4,rw,nodev,nosuid',
             );
-            expect(args.slice(args.indexOf('--') + 1)).toEqual([
-              READONLY_GUEST_MOUNT_PROBE,
-              '/opt/allrice/readonly-volume-probe',
-              ...(withWork ? ['/work'] : []),
-              '/mnt/a',
-              '/mnt/b',
-            ]);
-            return 'job-owned-vm';
-          case 'wait':
-            return JSON.stringify({ code: 0, timed_out: false, success: true });
-          case 'logs':
-            return JSON.stringify({
-              id: 'job-owned-vm',
-              s: 'stdout',
-              e: null,
-              d: 'missing Guest proof',
+            config.mounts.push({
+              guest: '/work',
+              host: work,
+              type: 'DiskImage',
+              format: 'Raw',
+              fstype: 'ext4',
+              options: {
+                readonly: false,
+                noexec: false,
+                nodev: true,
+                nosuid: true,
+              },
             });
-          case 'stop':
-            expect(args[1]).toBe(name);
-            state = 'Stopped';
-            return '';
-          default:
-            throw Error('Unexpected fixture command ' + args[0]);
-        }
-      },
-    });
-    const service = new PersonVmService({ ...h.options, native });
-    await expect(
-      service.prewarm(rc, { trigger: 'page' }, signal),
-    ).rejects.toMatchObject(failure);
+          }
+          name = args[args.indexOf('--name') + 1];
+          state = 'Running';
+          return '';
+        case 'inspect':
+          return JSON.stringify({
+            name,
+            config,
+            active_config: config,
+            status: state,
+            pending_changes: [],
+          });
+        case 'exec':
+          expect(args).toContain('--detach');
+          expect(args[args.indexOf('--workdir') + 1]).toBe(
+            '/opt/allrice/readonly-volume-probe',
+          );
+          expect(args.slice(args.indexOf('--') + 1)).toEqual([
+            READONLY_GUEST_MOUNT_PROBE,
+            '/opt/allrice/readonly-volume-probe',
+            ...(withWork ? ['/work'] : []),
+            '/mnt/a',
+            '/mnt/b',
+            ...(withWork ? ['/'] : []),
+          ]);
+          return 'job-owned-vm';
+        case 'wait':
+          return JSON.stringify({ code: 0, timed_out: false, success: true });
+        case 'logs':
+          return JSON.stringify({
+            id: 'job-owned-vm',
+            s: 'stdout',
+            e: null,
+            d: 'missing Guest proof',
+          });
+        case 'stop':
+          expect(args[1]).toBe(name);
+          state = 'Stopped';
+          return '';
+        default:
+          throw Error('Unexpected fixture command ' + args[0]);
+      }
+    },
+  });
+  const service = new PersonVmService({ ...h.options, native });
+  await expect(
+    service.prewarm(rc, { trigger: 'page' }, signal),
+  ).rejects.toMatchObject(failure);
+  if (replaceWork) expect(seen).not.toContain('create');
+  else
     expect(seen).toEqual(
       expect.arrayContaining(['create', 'exec', 'wait', 'logs', 'stop']),
     );
-    expect(h.log).toContain('disk:detach');
-    expect(h.log).not.toContain('runtime:start');
-    expect(state).toBe('Stopped');
-    await expect(f.resolve(f.selected, signal)).resolves.toEqual(launch);
-  },
-);
+  expect(h.log).toContain('disk:detach');
+  expect(h.log).not.toContain('runtime:start');
+  expect(state).toBe(replaceWork ? 'Absent' : 'Stopped');
+  await expect(f.resolve(f.selected, signal)).resolves.toEqual(launch);
+}

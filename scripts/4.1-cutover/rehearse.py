@@ -155,8 +155,12 @@ class FixtureControl:
     def open_once(self, plan, fence, inventory, activation):
         if not equal(self.read(), frozen(plan, fence)):
             raise Blocked("activation fence rejected")
-        if digest(self.audit_new(plan, fence, inventory)) != activation:
+        observed = self.audit_new(plan, fence, inventory)
+        if digest(observed) != activation:
             raise Blocked("activation proof no longer matches readiness")
+        marker = {"plan": plan.key, "generation": plan.new_generation, "fence": fence}
+        if digest(self.store.verify_empty_generation(plan, marker)) != observed["newInventory"]:
+            raise Blocked("prepared generation changed at activation")
         self.store.write("fixture-gate.json", opened(plan, fence, activation))
 
 

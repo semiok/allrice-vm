@@ -467,6 +467,30 @@ class Cutover(unittest.TestCase):
                 entry.mkdir()
                 self.assertEqual(f.run()["status"], "complete")
 
+    def test_authoritative_open_rechecks_empty_root_after_its_own_audit(self):
+        f = self.fixture("archive")
+        ticket = self.approve(f)
+        f.crash("before-open", ticket)
+        entry = f.root / f.plan.new_path / "runtime/plans/from-4.0"
+        audits = 0
+        original = f.control.audit_new
+
+        def change_on_commit(*args):
+            nonlocal audits
+            proof = original(*args)
+            audits += 1
+            if audits == 2:
+                entry.mkdir()
+            return proof
+
+        with mock.patch.object(f.control, "audit_new", change_on_commit):
+            with self.assertRaisesRegex(Blocked, "new generation contains unexpected storage"):
+                f.run(ticket)
+        self.closed(f)
+        self.assertEqual(f.read(JOURNAL)["next"], "activate")
+        entry.rmdir()
+        self.assertEqual(f.run(ticket)["status"], "complete")
+
     def test_copied_generation_marker_cannot_adopt_another_inode(self):
         f = self.fixture()
         token = self.approve(f)
