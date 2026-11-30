@@ -38,7 +38,10 @@ import {
   sceneSourceErrorResponse,
   sceneSourceHeaders,
 } from '../skills/scene-source-response';
-import { requireEmployeePanelsContext } from './employee-panels-context';
+import {
+  employeePanelsDependencies,
+  requireEmployeePanelsContext,
+} from './employee-panels-context';
 import type { PanelRoute } from './employee-panels-http';
 
 function workflowError(error: unknown, operation: 'preview' | 'confirm') {
@@ -64,7 +67,15 @@ async function workflowScope(
   instanceId: string,
   write: boolean,
 ) {
-  const scope = await requireEmployeePanelsContext(request, instanceId, write);
+  const authorizeActiveThread: typeof requireEmployeePanelsAccess = (
+    context,
+    input,
+    tx,
+  ) => requireEmployeePanelsAccess(context, input, tx, { activeThread: true });
+  const scope = await requireEmployeePanelsContext(request, instanceId, write, {
+    ...employeePanelsDependencies,
+    authorize: authorizeActiveThread,
+  });
   if (
     !scope.selection.threadId ||
     !request.headers.has('x-allrice-expected-viewer-id')
@@ -79,7 +90,7 @@ async function workflowScope(
       candidate.sessionId !== context.sessionId ||
       !sameDEntryIdentity(
         identity,
-        await requireEmployeePanelsAccess(candidate, scope.selection, tx),
+        await authorizeActiveThread(candidate, scope.selection, tx),
       )
     )
       throw new DataAccessError('authorization_denied');

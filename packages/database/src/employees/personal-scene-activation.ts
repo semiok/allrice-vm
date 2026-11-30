@@ -17,7 +17,11 @@ import {
 } from './employee-content-model.ts';
 import { canUsePersonalEmployeeScenes } from './employee-instance-policy.ts';
 import { getEmployeeInstance } from './employee-instances.ts';
-import { parsePersonalSceneContentRef } from './personal-scene-skills.ts';
+import {
+  parsePersonalSceneContentRef,
+  readPersonalSceneSkillInTransaction,
+} from './personal-scene-skills.ts';
+import { assertPersonalSceneNamespace } from './personal-scene-names.ts';
 
 /** Suspend a 4.0 Workflow without deleting packages or changing authored bytes. */
 export async function setPersonalSceneActivation(
@@ -76,10 +80,28 @@ export async function setPersonalSceneActivation(
           input,
         }),
         publishOnSave: true,
-        // Withdrawing admission never republishes or widens access to bytes.
-        // Reuse the monotonic validation path used by removal.
-        ...(!input.enabled && {
-          validateCandidate: async ({ revision }) => ({
+        workflowActivation: { sceneId, enabled: input.enabled },
+        // This writer changes only the native activation bit. Re-enable checks
+        // the selected source and its namespace. Pause never introduces bytes.
+        validateCandidate: async ({ revision }) => {
+          if (input.enabled) {
+            const { skill } = await readPersonalSceneSkillInTransaction(
+              context,
+              instanceId,
+              { contentRef: input.expectedContentRef },
+              tx,
+              true,
+            );
+            if (!skill.frontmatter || skill.resources.length)
+              throw new EmployeeContentError('validation_failed');
+            await assertPersonalSceneNamespace(
+              tx,
+              context,
+              await getEmployeeInstance(context, instanceId, tx),
+              [{ sceneId, name: skill.nativeName }],
+            );
+          }
+          return {
             resolved: [],
             validation: {
               valid: true,
@@ -87,8 +109,8 @@ export async function setPersonalSceneActivation(
               dependencyDigest: runtimePolicyDigest(revision.manifest),
               semanticConsistency: 'not_proven' as const,
             },
-          }),
-        }),
+          };
+        },
         buildInput: async (row) => {
           if (!row || row.active_revision_id !== pin.revisionId)
             throw new EmployeeContentError('version_conflict');

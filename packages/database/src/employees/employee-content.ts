@@ -611,6 +611,7 @@ export async function mutateEmployeeContentInTransaction(
     publishOnSave?: boolean;
     signal?: AbortSignal;
     inputDigest?: string;
+    workflowActivation?: { sceneId: string; enabled: boolean };
     authorize?: () => Promise<void>;
     buildInput?: (
       row: ContentSetRow | undefined,
@@ -698,7 +699,32 @@ export async function mutateEmployeeContentInTransaction(
         await options.buildInput(row),
       );
     let active = await readRevision(tx, row?.active_revision_id ?? null);
-    if (input.operation === 'save_draft')
+    const toggle = options.workflowActivation;
+    if (toggle) {
+      if (
+        input.operation !== 'save_draft' ||
+        input.ownership.scope !== 'personal' ||
+        !options.publishOnSave ||
+        !options.validateCandidate ||
+        !active ||
+        input.textEdits.length
+      )
+        throw new EmployeeContentError('validation_failed');
+      const current = active.manifest;
+      const expected = {
+        ...current,
+        scenes: current.scenes.map((scene) => {
+          if (scene.id !== toggle.sceneId) return scene;
+          const definition = { ...scene };
+          delete definition.nativeDisabled;
+          return toggle.enabled
+            ? definition
+            : { ...definition, nativeDisabled: true };
+        }),
+      };
+      if (runtimePolicyDigest(expected) !== runtimePolicyDigest(input.manifest))
+        throw new EmployeeContentError('validation_failed');
+    } else if (input.operation === 'save_draft')
       await assertEmployeeContentRetirement(
         context.organizationId,
         active?.manifest ?? emptyManifest,
@@ -763,7 +789,7 @@ export async function mutateEmployeeContentInTransaction(
           tx,
         );
       }
-      await validateNames(manifest);
+      if (!toggle) await validateNames(manifest);
       const id = randomUUID(),
         digest = runtimePolicyDigest(manifest);
       // Unpublished edits continue the restored candidate's lineage. Otherwise a
