@@ -61,7 +61,8 @@ export function useNativeTaskQueue(
       : empty;
 
   useEffect(() => {
-    if (!headers) return;
+    const requestHeaders = headers;
+    if (!requestHeaders) return;
     const controller = new AbortController();
     const { signal } = controller;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -88,7 +89,7 @@ export function useNativeTaskQueue(
       pending = (async () => {
         try {
           const response = await fetch(resource, {
-            headers,
+            headers: requestHeaders,
             signal,
             cache: 'no-store',
           });
@@ -118,7 +119,7 @@ export function useNativeTaskQueue(
           endpoint + '?' + new URLSearchParams({ id }),
           {
             method: 'DELETE',
-            headers,
+            headers: requestHeaders,
             signal,
             cache: 'no-store',
           },
