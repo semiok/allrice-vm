@@ -95,6 +95,7 @@ function wrapSchedule(
     );
     const [choosing, setChoosing] = useState(false);
     const [failure, setFailure] = useState(false);
+    const [managerReadFinished, setManagerReadFinished] = useState(false);
     const container = useRef<HTMLDivElement>(null);
     const newTaskPending = useRef<AbortController | null>(null);
     const sessions = props.useSessions((value) => value);
@@ -143,9 +144,14 @@ function wrapSchedule(
       // once the manager is mounted even when its first response is pending.
       queueMicrotask(() => {
         if (mounted)
-          void props.onRetry().catch(() => {
-            if (mounted) setFailure(true);
-          });
+          void props.onRetry().then(
+            () => {
+              if (mounted) setManagerReadFinished(true);
+            },
+            () => {
+              if (mounted) setFailure(true);
+            },
+          );
       });
       return () => {
         mounted = false;
@@ -204,7 +210,9 @@ function wrapSchedule(
       <>
         {manager ? (
           <div className={styles.panel} ref={container}>
-            {((!!offline?.length && catalog.status !== 'loading') ||
+            {((managerReadFinished &&
+              !!offline?.length &&
+              catalog.status !== 'loading') ||
               failure) && (
               <div className={styles.noticeColumn}>
                 <div className={styles.notice} role="status">

@@ -3798,6 +3798,23 @@ it
           .toBe(initialThread);
         expect(documentLoads).toBe(originalDocument);
       }
+      if (unopenedAutomation)
+        await currentWorkbench()
+          .locator('#app')
+          .evaluate((root) => {
+            const observer = new MutationObserver(() => {
+              if (
+                Array.from(root.querySelectorAll('[role="status"]')).some(
+                  (node) => node.textContent?.startsWith('暂未取得任务清单'),
+                )
+              )
+                root.setAttribute('data-initial-automation-error', '');
+            });
+            observer.observe(root, { childList: true, subtree: true });
+            window.addEventListener('pagehide', () => observer.disconnect(), {
+              once: true,
+            });
+          });
       expect(scheduleStarts).toEqual([]);
       await openManager();
       await taskRow('小夯哥').waitFor();
@@ -3810,6 +3827,11 @@ it
             .getByText(/暂未取得任务清单/)
             .count(),
         ).toBe(0);
+        expect(
+          await currentWorkbench()
+            .locator('#app')
+            .getAttribute('data-initial-automation-error'),
+        ).toBeNull();
         const recovered = employees.at(-1)!.identity.employeeInstanceId;
         unavailableSnapshot = recovered;
         notifyScheduleChange(f.binding, recovered);
