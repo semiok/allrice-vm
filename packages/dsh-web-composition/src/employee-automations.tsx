@@ -1,5 +1,6 @@
 import {
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   useSyncExternalStore,
@@ -7,10 +8,11 @@ import {
 } from 'react';
 import type { Context } from '@deepseek-ai/cordis';
 import type { StoredEntry } from '@deepseek-ai/dsh-client-ui-slots';
-import { Button, Modal } from '@deepseek-ai/dsh-client-ui-primitives';
+import { Button, Modal, Tag } from '@deepseek-ai/dsh-client-ui-primitives';
 import type {} from '@deepseek-ai/dsh-client-ui-schedule/client';
 import {
   getScheduleDirectory,
+  registerScheduleManager,
   subscribeScheduleDirectory,
 } from '../../../apps/web/lib/d-entry/schedule-directory';
 import styles from './employee-automations.module.css';
@@ -24,7 +26,7 @@ type Sessions = {
   ids: readonly string[];
   byId: Record<string, { title?: string }>;
 };
-type Catalog = { records: readonly { id: string }[] };
+type Catalog = { records: readonly { id: string }[]; status: string };
 type NativeProps = {
   useSessions: <T>(select: (value: Sessions) => T) => T;
   useCatalog: <T>(select: (value: Catalog) => T) => T;
@@ -93,6 +95,7 @@ function wrapSchedule(
     );
     const [choosing, setChoosing] = useState(false);
     const [failure, setFailure] = useState(false);
+    const [managerReadFinished, setManagerReadFinished] = useState(false);
     const container = useRef<HTMLDivElement>(null);
     const newTaskPending = useRef<AbortController | null>(null);
     const sessions = props.useSessions((value) => value);
@@ -131,6 +134,30 @@ function wrapSchedule(
         return showEmployeeLabels(container.current, directory);
     }, [directory]);
 
+    useLayoutEffect(() => {
+      if (manager) return registerScheduleManager();
+    }, []);
+    useEffect(() => {
+      if (!manager) return;
+      let mounted = true;
+      // The native catalog may already have a passive subscriber. Refresh
+      // once the manager is mounted even when its first response is pending.
+      queueMicrotask(() => {
+        if (mounted)
+          void props.onRetry().then(
+            () => {
+              if (mounted) setManagerReadFinished(true);
+            },
+            () => {
+              if (mounted) setFailure(true);
+            },
+          );
+      });
+      return () => {
+        mounted = false;
+      };
+    }, [props.onRetry]);
+
     useEffect(() => () => newTaskPending.current?.abort(), []);
     function start() {
       newTaskPending.current?.abort();
@@ -151,7 +178,12 @@ function wrapSchedule(
       );
     }
 
-    const offline = directory?.employees.filter(({ available }) => !available);
+    const offline = directory?.employees.filter(
+      ({ available, snapshotTooLarge }) => !available && !snapshotTooLarge,
+    );
+    const oversized = directory?.employees.filter(
+      ({ snapshotTooLarge }) => snapshotTooLarge,
+    );
     const native = (
       <Native
         {...props}
@@ -183,20 +215,38 @@ function wrapSchedule(
       <>
         {manager ? (
           <div className={styles.panel} ref={container}>
-            {(!!offline?.length || failure) && (
-              <div className={styles.notice} role="status">
-                {failure
-                  ? '暂时无法打开，请重试。'
-                  : `暂未取得任务清单：${offline?.map(({ name }) => name).join('、')}`}
-                <Button
-                  size="sm"
-                  onClick={() => {
-                    setFailure(false);
-                    void props.onRetry().catch(() => setFailure(true));
-                  }}
-                >
-                  重试
-                </Button>
+            {((managerReadFinished &&
+              (!!offline?.length || !!oversized?.length) &&
+              catalog.status !== 'loading') ||
+              failure) && (
+              <div className={styles.noticeColumn}>
+                <div className={styles.notice} role="status">
+                  <Tag tone="warning" className={styles.warningTag}>
+                    <span className={styles.noticeText}>
+                      {failure
+                        ? '暂时无法打开，请重试。'
+                        : [
+                            offline?.length
+                              ? `暂未取得任务清单：${offline.map(({ name }) => name).join('、')}`
+                              : '',
+                            oversized?.length
+                              ? `任务记录较大，请先打开${oversized.map(({ name }) => name).join('、')}的工作台，再重试。`
+                              : '',
+                          ]
+                            .filter(Boolean)
+                            .join(' ')}
+                    </span>
+                  </Tag>
+                  <Button
+                    size="sm"
+                    onClick={() => {
+                      setFailure(false);
+                      void props.onRetry().catch(() => setFailure(true));
+                    }}
+                  >
+                    重试
+                  </Button>
+                </div>
               </div>
             )}
             {native}

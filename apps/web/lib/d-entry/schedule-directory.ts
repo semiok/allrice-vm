@@ -7,6 +7,7 @@ const schema = z.object({
       workspaceId: z.uuid(),
       name: z.string(),
       available: z.boolean(),
+      snapshotTooLarge: z.boolean().optional(),
     }),
   ),
   tasks: z.array(
@@ -40,4 +41,21 @@ export function getScheduleDirectory(): ScheduleDirectory | null {
 export function subscribeScheduleDirectory(notify: () => void) {
   document.addEventListener(changed, notify);
   return () => document.removeEventListener(changed, notify);
+}
+
+const managerKey = Symbol.for('allrice.d-entry.schedule-manager');
+
+export function registerScheduleManager() {
+  const manager = new AbortController();
+  Reflect.set(document, managerKey, manager);
+  return () => {
+    manager.abort();
+    if (Reflect.get(document, managerKey) === manager)
+      Reflect.deleteProperty(document, managerKey);
+  };
+}
+
+export function scheduleManagerSignal(): AbortSignal | undefined {
+  return (Reflect.get(document, managerKey) as AbortController | undefined)
+    ?.signal;
 }

@@ -4458,6 +4458,7 @@ suite(
                   nativeActivityRevision: unexpectedOwnerOperation,
                   readNativeActivity: unexpectedOwnerOperation,
                   readScheduleCatalog: unexpectedOwnerOperation,
+                  readScheduleSnapshot: unexpectedOwnerOperation,
                   readScheduleDelivery: unexpectedOwnerOperation,
                   watchScheduleChanges: unexpectedOwnerOperation,
                   runSchedule: unexpectedOwnerOperation,
