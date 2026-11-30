@@ -1,6 +1,8 @@
 import { ChatSessionSchema } from '@allrice/contracts';
 import type { PageNativeThreadRegistration } from '../../../apps/web/lib/d-entry/page-messages';
 import type { readEmployeeDocument } from '../../../apps/web/lib/d-entry/profile-browser';
+import { findAccountWorkbenchRoot } from '../../../apps/web/lib/d-entry/account-workbench';
+import type { EmployeeAccountWorkbenchPort } from './employee-account-workbench';
 
 const conversationPrefix = 'dsh.conversation.';
 const widthKey = conversationPrefix + 'contentWidth';
@@ -10,16 +12,27 @@ let installed = false;
 const conversationKey = (key: string) =>
   key.startsWith(conversationPrefix) && key !== widthKey;
 
-function volatileStorage(mapKey = (key: string) => key): Storage {
+function volatileStorage(
+  mapKey: (key: string) => string | undefined = (key) => key,
+): Storage {
   const values = new Map<string, string>();
   return {
     get length() {
       return values.size;
     },
     key: (index) => Array.from(values.keys())[index] ?? null,
-    getItem: (key) => values.get(mapKey(key)) ?? null,
-    setItem: (key, value) => void values.set(mapKey(key), String(value)),
-    removeItem: (key) => void values.delete(mapKey(key)),
+    getItem(key) {
+      const target = mapKey(key);
+      return target === undefined ? null : (values.get(target) ?? null);
+    },
+    setItem(key, value) {
+      const target = mapKey(key);
+      if (target !== undefined) values.set(target, String(value));
+    },
+    removeItem(key) {
+      const target = mapKey(key);
+      if (target !== undefined) values.delete(target);
+    },
     clear: () => values.clear(),
   };
 }
@@ -27,7 +40,7 @@ function volatileStorage(mapKey = (key: string) => key): Storage {
 function browserStorage(
   name: 'localStorage' | 'sessionStorage',
   probe: string,
-  mapKey?: (key: string) => string,
+  mapKey?: (key: string) => string | undefined,
 ) {
   try {
     const storage = window[name];
@@ -45,7 +58,7 @@ function browserStorage(
 function guardStorageMethods(
   local: Storage | undefined,
   session: Storage | undefined,
-  mapKey: (key: string) => string,
+  mapKey: (key: string) => string | undefined,
 ) {
   const prototype = window.Storage.prototype;
   const { getItem, setItem, removeItem, key, clear } = prototype;
@@ -97,6 +110,7 @@ function guardStorageMethods(
     const state = active.get(this);
     if (!state || typeof name !== 'string') return getItem.apply(this, args);
     const target = this === local ? mapKey(name) : name;
+    if (target === undefined) return null;
     if (state.changes.has(target) || state.cleared)
       return state.changes.get(target) ?? null;
     return nativeRead(() => getItem.call(this, target), null);
@@ -107,6 +121,7 @@ function guardStorageMethods(
     if (!state || typeof name !== 'string' || args.length < 2)
       return setItem.apply(this, args);
     const target = this === local ? mapKey(name) : name;
+    if (target === undefined) return;
     changesAfterWrite(state, target, String(value), () =>
       setItem.call(this, target, value),
     );
@@ -119,6 +134,7 @@ function guardStorageMethods(
     const state = active.get(this);
     if (!state || typeof name !== 'string') return removeItem.apply(this, args);
     const target = this === local ? mapKey(name) : name;
+    if (target === undefined) return;
     changesAfterWrite(state, target, null, () => removeItem.call(this, target));
   }
   Object.defineProperties(prototype, {
@@ -267,4 +283,67 @@ export function installEmployeeDraftStorage({
       allowedNamespaces.add(next);
     },
   };
+}
+
+/** In a single account document each native draft key resolves independently.
+ * Unregistered or revoked native IDs have no readable or writable storage. */
+export function installAccountWorkbenchDraftStorage(
+  port: Pick<
+    EmployeeAccountWorkbenchPort,
+    'signal' | 'principal' | 'getDirectory'
+  >,
+) {
+  if (installed || window !== window.top)
+    throw Error('Account draft storage is unavailable');
+  const mapKey = (key: string) => {
+    if (!conversationKey(key)) return key;
+    if (port.signal.aborted) return;
+    const directory = port.getDirectory();
+    const nativeId = key.slice(conversationPrefix.length);
+    const selection = directory?.roots.find(
+      ({ target }) => target.nativeSessionId === nativeId,
+    )?.target;
+    const root =
+      selection &&
+      findAccountWorkbenchRoot(port.principal, directory, selection);
+    if (!root || root.target.nativeSessionId !== nativeId) return;
+    const {
+      organizationId,
+      personId,
+      workspaceId,
+      employeeInstanceId,
+      threadId,
+    } = root.target;
+    return (
+      managedPrefix +
+      [organizationId, personId, workspaceId, employeeInstanceId, threadId]
+        .map((id) => id.toLowerCase())
+        .join('/') +
+      '/' +
+      key
+    );
+  };
+  const local = browserStorage('localStorage', managedPrefix, mapKey);
+  const session = browserStorage('sessionStorage', managedPrefix);
+  if (local || session) guardStorageMethods(local, session, mapKey);
+  window.addEventListener(
+    'storage',
+    (event) => {
+      const key = event.key;
+      if (
+        !key ||
+        event.storageArea === session ||
+        (local && event.storageArea !== local)
+      )
+        return;
+      if (
+        conversationKey(key) ||
+        (key.startsWith(managedPrefix) &&
+          mapKey(key.slice(key.lastIndexOf('/') + 1)) !== key)
+      )
+        event.stopImmediatePropagation();
+    },
+    { capture: true },
+  );
+  installed = true;
 }
