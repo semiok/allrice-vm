@@ -129,6 +129,7 @@ else if(a[0]==='inspect'){
  if(a.includes('--job')){
   const id=a[a.indexOf('--job')+1],job=v.jobs[id];
   if(job.inspectFails)process.exit(45);
+  if(job.inspectIncomplete){console.log(JSON.stringify({id,state:'running'}));return;}
   if(job.inspectHangs){fs.writeFileSync(p.join(home,'inspecting'),String(process.pid));setInterval(()=>{},1000);}
   else console.log(JSON.stringify({version:1,id:job.inspectId??id,pid:4242,runtime_boot_id:'fixture-native-boot',state:job.state??'running',exit_code:job.code,timed_out:false}));
   return;
@@ -583,6 +584,7 @@ describe('Microsandbox public CLI protocol through real child processes (no actu
     'hanging inspection',
     'inspection times out',
     'inspection remains unavailable',
+    'incomplete matching inspection',
     'still running',
     'lost',
     'mismatch',
@@ -623,6 +625,7 @@ describe('Microsandbox public CLI protocol through real child processes (no actu
         inspectId?: string;
         inspectHangs?: boolean;
         inspectFails?: boolean;
+        inspectIncomplete?: boolean;
         liveWait?: boolean;
       }) {
         const snapshot = JSON.parse(await readFile(stateFile, 'utf8'));
@@ -647,6 +650,8 @@ describe('Microsandbox public CLI protocol through real child processes (no actu
       if (hangs) await setJob({ inspectHangs: true });
       if (result === 'inspection remains unavailable')
         await setJob({ inspectFails: true });
+      if (result === 'incomplete matching inspection')
+        await setJob({ inspectIncomplete: true });
       if (result === 'late exit after loss') await setJob({ liveWait: true });
       const observed = launch.observeExit!(owner.signal, carrier.signal);
       void observed.catch(() => {});
@@ -654,6 +659,7 @@ describe('Microsandbox public CLI protocol through real child processes (no actu
         if (
           result === 'lost' ||
           result === 'mismatch' ||
+          result === 'incomplete matching inspection' ||
           result === 'inspection remains unavailable'
         ) {
           await expect(observed).rejects.toMatchObject({

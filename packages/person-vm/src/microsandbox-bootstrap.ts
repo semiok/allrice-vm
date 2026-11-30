@@ -115,6 +115,30 @@ type NativeCommand = (
   signal: AbortSignal,
   readNonzeroExit?: boolean,
 ) => Promise<string>;
+
+/** The pinned CLI's versioned metadata for an acknowledged native job. */
+export function readMicrosandboxJobInspection(text: string, jobId: string) {
+  const info = JSON.parse(text);
+  if (
+    info?.version !== 1 ||
+    info?.id !== jobId ||
+    typeof info?.runtime_boot_id !== 'string' ||
+    !info.runtime_boot_id.trim() ||
+    !Number.isSafeInteger(info?.pid) ||
+    info.pid <= 0 ||
+    typeof info?.timed_out !== 'boolean' ||
+    (info.state !== 'running' && info.state !== 'exited')
+  )
+    throw new Error('native-job-identity-unavailable');
+  return Object.freeze({
+    pid: info.pid as number,
+    runtimeBootId: info.runtime_boot_id as string,
+    state: info.state as 'running' | 'exited',
+    exitCode: info.exit_code as unknown,
+    timedOut: info.timed_out as boolean,
+  });
+}
+
 function guestPath(path: string) {
   if (
     !isAbsolute(path) ||
@@ -288,18 +312,16 @@ async function spawnMicrosandboxJob(
         retry = true;
       } else {
         retry = false;
-        const result: unknown = JSON.parse(output);
-        if (
-          !result ||
-          typeof result !== 'object' ||
-          !('id' in result) ||
-          result.id !== jobId ||
-          !('state' in result)
-        )
-          throw new PersonVmError('PROVIDER_FAILED');
-        if (result.state === 'exited') break;
-        if (result.state !== 'running' && result.state !== 'starting')
-          throw new PersonVmError('PROVIDER_FAILED');
+        try {
+          const status = readMicrosandboxJobInspection(output, jobId);
+          if (status.state === 'exited') {
+            if (!Number.isInteger(status.exitCode))
+              throw new Error('native-job-exit-unavailable');
+            break;
+          }
+        } catch (cause) {
+          throw new PersonVmError('PROVIDER_FAILED', { cause });
+        }
       }
       try {
         await sleep(retry ? 1_000 : 60_000, undefined, {

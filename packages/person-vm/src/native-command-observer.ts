@@ -5,7 +5,10 @@ import type {
   PersonVmGuestCommand,
   PersonVmManagedJob,
 } from './guest-bootstrap.ts';
-import type { bootstrapMicrosandbox } from './microsandbox-bootstrap.ts';
+import {
+  readMicrosandboxJobInspection,
+  type bootstrapMicrosandbox,
+} from './microsandbox-bootstrap.ts';
 
 /** Add stdout to the existing managed job, not a second guest executor.
  * Launch settlement must hand back a retained job or report owner cleanup
@@ -566,31 +569,12 @@ export function createPersonVmCommandMemoryObserver(input: {
   }
 
   async function inspect(jobId: string, signal: AbortSignal) {
-    const info = JSON.parse(
-      await native.command(
-        ['inspect', native.name, '--job', jobId, '--format', 'json'],
-        signal,
-      ),
+    const output = await native.command(
+      ['inspect', native.name, '--job', jobId, '--format', 'json'],
+      signal,
     );
     signal.throwIfAborted();
-    if (
-      info?.version !== 1 ||
-      info?.id !== jobId ||
-      typeof info?.runtime_boot_id !== 'string' ||
-      !info.runtime_boot_id.trim() ||
-      !Number.isSafeInteger(info?.pid) ||
-      info.pid <= 0 ||
-      typeof info?.timed_out !== 'boolean' ||
-      !['running', 'exited'].includes(info.state)
-    )
-      throw new Error('native-job-identity-unavailable');
-    return Object.freeze({
-      pid: info.pid as number,
-      runtimeBootId: info.runtime_boot_id as string,
-      state: info.state as string,
-      exitCode: info.exit_code as unknown,
-      timedOut: info.timed_out as boolean,
-    });
+    return readMicrosandboxJobInspection(output, jobId);
   }
 
   return {
