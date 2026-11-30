@@ -43,6 +43,7 @@ import {
 } from './account-host-supervisor.js';
 
 import { createStageAAccountRuntime } from './account-runtime.js';
+import { startDEntryPersonVmHost } from '../person-vm/start-dentry-person-vm-host.js';
 
 const suite =
   process.env.ALLRICE_RUN_DB_INTEGRATION === '1' ? describe : describe.skip;
@@ -1191,6 +1192,19 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
     await expect(check('account')).rejects.toMatchObject({
       code: 'authorization_denied',
     });
+    const constructorEntered = barrier();
+    const finishConstruction = barrier();
+    const host = { close: vi.fn(async () => {}) };
+    const construct = vi.fn(async () => {
+      constructorEntered.done();
+      await finishConstruction.pending;
+      return host;
+    });
+    const starting = startDEntryPersonVmHost('legacy', signal(), construct);
+    const revokedStart = expect(starting).rejects.toMatchObject({
+      code: 'authorization_denied',
+    });
+    await constructorEntered.pending;
     const entered = barrier(),
       release = barrier();
     const legacy = db.begin(async (tx) => {
@@ -1201,14 +1215,24 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
     await entered.pending;
     const freeze = gate.freeze(plan);
     try {
-      await expect(Promise.race([freeze, delay(100, 'waiting')])).resolves.toBe(
-        'waiting',
-      );
+      try {
+        await expect(
+          Promise.race([freeze, delay(100, 'waiting')]),
+        ).resolves.toBe('waiting');
+      } finally {
+        release.done();
+        await legacy;
+      }
+      await expect(freeze).resolves.toMatchObject({ state: 'frozen' });
     } finally {
-      release.done();
-      await legacy;
+      finishConstruction.done();
+      await revokedStart;
     }
-    await expect(freeze).resolves.toMatchObject({ state: 'frozen' });
+    expect(host.close).toHaveBeenCalledOnce();
+    await expect(
+      startDEntryPersonVmHost('legacy', signal(), construct),
+    ).rejects.toMatchObject({ code: 'authorization_denied' });
+    expect(construct).toHaveBeenCalledOnce();
     await expect(check('legacy')).rejects.toMatchObject({
       code: 'authorization_denied',
     });
@@ -1225,6 +1249,11 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
       gate.openOnce(plan, receipt, async () => receipt),
     ).resolves.toMatchObject({ state: 'new-open' });
     await expect(check('account')).resolves.toBeUndefined();
+    const fresh = { close: vi.fn(async () => {}) };
+    await expect(
+      startDEntryPersonVmHost('account', signal(), async () => fresh),
+    ).resolves.toBe(fresh);
+    expect(fresh.close).not.toHaveBeenCalled();
     await expect(check('legacy')).rejects.toMatchObject({
       code: 'authorization_denied',
     });

@@ -5,6 +5,7 @@ import {
 } from '../d-entry/account-workbench-owner.js';
 import { createStageAAccountPersonVm } from '../native-web/account-runtime.js';
 import type { createProductionPersonVmProviders } from './production-providers.js';
+import { startDEntryPersonVmHost } from './start-dentry-person-vm-host.js';
 
 type Providers = Awaited<ReturnType<typeof createProductionPersonVmProviders>>;
 type VmOptions = Parameters<typeof createStageAAccountPersonVm>[0];
@@ -28,38 +29,44 @@ export function installProductionAccountWorkbench(input: {
     },
   ): ReturnType<OpenAccountNativeCarrier>;
 }) {
-  const { native, disk, resolveLaunchProfile, memoryGuestPlan } =
-    input.providers;
-  const runtime = createStageAAccountPersonVm(
-    { ...input.vm, native, disk },
-    {
-      ...input.runtime,
-      resolveLaunchProfile,
-      memoryGuestPlan,
+  return startDEntryPersonVmHost(
+    'account',
+    input.runtime.lifetime,
+    async () => {
+      const { native, disk, resolveLaunchProfile, memoryGuestPlan } =
+        input.providers;
+      const runtime = createStageAAccountPersonVm(
+        { ...input.vm, native, disk },
+        {
+          ...input.runtime,
+          resolveLaunchProfile,
+          memoryGuestPlan,
+        },
+      );
+      const workbench = createStageAAccountWorkbenchOwner({
+        runtime,
+        openCarrier: (scope) => input.openCarrier({ ...scope, runtime }),
+        lifetime: input.runtime.lifetime,
+      });
+      const uninstall = installDEntryAccountWorkbench(workbench);
+      return {
+        runtime,
+        async close() {
+          uninstall();
+          const joined = await Promise.allSettled([
+            workbench.close(),
+            runtime.close(),
+          ]);
+          const errors = joined.flatMap((result) =>
+            result.status === 'rejected' ? [result.reason] : [],
+          );
+          if (errors.length)
+            throw new AggregateError(
+              errors,
+              'D_ENTRY_ACCOUNT_WORKBENCH_NOT_JOINED',
+            );
+        },
+      };
     },
   );
-  const workbench = createStageAAccountWorkbenchOwner({
-    runtime,
-    openCarrier: (scope) => input.openCarrier({ ...scope, runtime }),
-    lifetime: input.runtime.lifetime,
-  });
-  const uninstall = installDEntryAccountWorkbench(workbench);
-  return {
-    runtime,
-    async close() {
-      uninstall();
-      const joined = await Promise.allSettled([
-        workbench.close(),
-        runtime.close(),
-      ]);
-      const errors = joined.flatMap((result) =>
-        result.status === 'rejected' ? [result.reason] : [],
-      );
-      if (errors.length)
-        throw new AggregateError(
-          errors,
-          'D_ENTRY_ACCOUNT_WORKBENCH_NOT_JOINED',
-        );
-    },
-  };
 }

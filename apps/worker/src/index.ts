@@ -45,6 +45,7 @@ import {
   ProductionPersonVmHostUnavailable,
   type ProductionPersonVmHost,
 } from './person-vm/production-host.js';
+import { startDEntryPersonVmHost } from './person-vm/start-dentry-person-vm-host.js';
 import { createWorkerReadinessResponder } from './worker-readiness.js';
 
 import {
@@ -457,12 +458,16 @@ function refreshDshRuntimeInventory() {
 const httpAborter = new AbortController();
 const storageRoot = process.env.ALLRICE_STORAGE_ROOT ?? '.local/storage';
 let personVmRecovery: () => string = () => 'pending';
-const personVmHost = createProductionPersonVmHost({
-  lifetime: httpAborter.signal,
-  sources: createProductionPersonVmSources(
-    createProductionNativeModelExecution(new LocalStorageAdapter(storageRoot)),
-  ),
-}).then(
+const personVmHost = startDEntryPersonVmHost('legacy', httpAborter.signal, () =>
+  createProductionPersonVmHost({
+    lifetime: httpAborter.signal,
+    sources: createProductionPersonVmSources(
+      createProductionNativeModelExecution(
+        new LocalStorageAdapter(storageRoot),
+      ),
+    ),
+  }),
+).then(
   (host) => {
     personVmRecovery = () => host.recoveryState();
     return { state: 'installed' as const, host };

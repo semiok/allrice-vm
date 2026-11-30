@@ -49,14 +49,21 @@ it.skipIf(!cli).each([
   { fixtureMemory: true, realDelivery: false, coldDelivery: false },
   { fixtureMemory: false, realDelivery: true, coldDelivery: false },
   { fixtureMemory: false, realDelivery: true, coldDelivery: true },
+  {
+    fixtureMemory: false,
+    realDelivery: true,
+    coldDelivery: false,
+    denyScheduledModel: true,
+  },
 ])(
-  'shares a native reminder with the Host wake reader (memory=$fixtureMemory, delivery=$realDelivery, cold=$coldDelivery)',
+  'shares a native reminder with the Host wake reader (memory=$fixtureMemory, delivery=$realDelivery, cold=$coldDelivery, denyModel=$denyScheduledModel)',
   { tags: ['manual:ALLRICE_NATIVE_WEB_TEST_CLI'], timeout: 30000 },
-  async ({ fixtureMemory, realDelivery, coldDelivery }) => {
+  async ({ fixtureMemory, realDelivery, coldDelivery, denyScheduledModel }) => {
     const references = new Map<string, boolean>();
     const capability = 'a'.repeat(43);
     let assistantRequests = 0;
     let scheduledArmed = false;
+    let refusedScheduledReference = false;
     const delivered = deferredPromptFact<readonly NativeScheduledMessage[]>();
     const restarted = deferredPromptFact<NativeWebOwner>();
     const readScheduleOwner = () =>
@@ -141,6 +148,13 @@ it.skipIf(!cli).each([
                 true,
               );
               delivered.resolve(attempt.scheduled);
+              if (denyScheduledModel) {
+                // A reference refusal occurs after native inbox adoption and
+                // the delivery receipt. It cannot serve as an A4 ingress gate.
+                refusedScheduledReference = true;
+                response.writeHead(403).end();
+                return;
+              }
             } catch (error) {
               delivered.reject(error);
               throw error;
@@ -622,6 +636,7 @@ it.skipIf(!cli).each([
       const messages = await waitForPromptFact(delivered.promise, signal);
       expect(messages).toHaveLength(1);
       expect(messages[0]?.scheduleIds).toEqual([task.id]);
+      expect(refusedScheduledReference).toBe(denyScheduledModel === true);
       expect(await hostCatalog()).toMatchObject([
         {
           sessionId,
