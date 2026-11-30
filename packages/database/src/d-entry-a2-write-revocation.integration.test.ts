@@ -367,7 +367,7 @@ suite('A2 durable write admission and revocation on PostgreSQL', () => {
       await Promise.race([finalAcquired, revocation]);
       await expect(
         store.withWriter(host, async ({ tx }) => {
-          await tx`set local lock_timeout='250ms'`;
+          await tx`set local statement_timeout='500ms'`;
           await recordDEntryA2Write(
             tx,
             host,
@@ -376,13 +376,56 @@ suite('A2 durable write admission and revocation on PostgreSQL', () => {
             operationId,
           );
         }),
-      ).rejects.toMatchObject({ code: '55P03' });
+      ).rejects.toMatchObject(denied);
       expect(await hasUnfinishedDEntryA2Writes(host, db)).toBe(false);
     } finally {
       release();
       await revocation;
     }
     await expect(employee.start(operationId)).rejects.toMatchObject(denied);
+  }, 30_000);
+
+  it('releases the A3 writer after contended admission so a sibling on the same Host can register', async () => {
+    const { db, f, host, jobId, store, employeeSession } = await setup();
+    const target = await employeeSession('A2 targeted employee');
+    const sibling = await employeeSession('A2 sibling employee');
+    let holding!: () => void;
+    const finalAcquired = new Promise<void>((resolve) => (holding = resolve));
+    let release!: () => void;
+    const allowCommit = new Promise<void>((resolve) => (release = resolve));
+    const revocation = withDEntryA2RevocationDrain(
+      (run) => db.begin(run),
+      async (tx) => {
+        await requireDEntryA2RevocationDrain(tx, {
+          kind: 'instance',
+          organizationId: f.org,
+          workspaceId: f.workspace,
+          employeeInstanceId: target.binding.employeeInstanceId,
+        });
+        holding();
+        await allowCommit;
+        await tx`update allrice_employee_instances set archived_at=clock_timestamp()
+          where id=${target.binding.employeeInstanceId}`;
+      },
+    );
+    const blocked = randomUUID();
+    const allowed = randomUUID();
+    try {
+      await Promise.race([finalAcquired, revocation]);
+      const blockedAttempt = store.withWriter(host, async ({ tx }) => {
+        await tx`set local statement_timeout='500ms'`;
+        await recordDEntryA2Write(tx, host, jobId, target.binding, blocked);
+      });
+      await expect(blockedAttempt).rejects.toMatchObject(denied);
+      await expect(sibling.start(allowed)).resolves.toBeUndefined();
+      expect(await hasUnfinishedDEntryA2Writes(host, db)).toBe(true);
+      await sibling.finish(allowed);
+      expect(await hasUnfinishedDEntryA2Writes(host, db)).toBe(false);
+    } finally {
+      release();
+      await revocation;
+    }
+    await expect(target.start(blocked)).rejects.toMatchObject(denied);
   }, 30_000);
 
   it('releases an assignment freeze after a joined write and a confirmed competing revision', async () => {

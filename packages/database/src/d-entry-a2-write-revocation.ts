@@ -179,8 +179,13 @@ export async function recordDEntryA2Write(
     return denied();
   const observedEmployeeId = await readEmployeeAssignment(tx, binding);
   const keys = writeScopes(binding, observedEmployeeId).map(orderingKey).sort();
-  for (const key of keys)
-    await tx`select pg_advisory_xact_lock_shared(hashtextextended(${key}, 0))`;
+  for (const key of keys) {
+    // The A3 writer already holds the account Host row. A blocked admission
+    // must release it so a sibling employee can register on the same Host.
+    const [scope] = await tx<{ locked: boolean }[]>`
+      select pg_try_advisory_xact_lock_shared(hashtextextended(${key}, 0)) as locked`;
+    if (!scope?.locked) return denied();
+  }
   const employeeId = await currentWriteTarget(tx, binding, observedEmployeeId);
   const [accepted] = await tx`insert into allrice_d_entry_a2_write_operations
       (operation_id,organization_id,workspace_id,person_id,employee_instance_id,employee_id,
