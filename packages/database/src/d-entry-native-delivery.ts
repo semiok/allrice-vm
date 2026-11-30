@@ -398,19 +398,19 @@ export async function sweepDEntryNativeDeliveryReservations(
       o.checksum, o.category, o.media_type, o.size_bytes, o.deleted_at
     from allrice_storage_objects o
     where o.state='deleted' and o.deleted_at < clock_timestamp() - interval '5 minutes'
+      and (o.category<>'uploads' or o.updated_at < clock_timestamp() - interval '5 minutes')
       and exists (
         select 1 from allrice_audit_events a
         where a.resource_id=o.id and a.organization_id=o.organization_id
           and a.workspace_id=o.workspace_id and a.actor_id=o.owner_id
           and ((o.category='exports' and a.action='artifact.native_delivery.reserve')
             or (o.category='uploads' and a.action='workbench.file.upload.scoped'))
-      ) and not exists (
+      ) and (o.category='uploads' or not exists (
         select 1 from allrice_audit_events a
         where a.resource_id=o.id and a.organization_id=o.organization_id
           and a.workspace_id=o.workspace_id and a.actor_id=o.owner_id
-          and a.action=case o.category when 'uploads' then 'workbench.file.upload.swept'
-            else 'artifact.native_delivery.swept' end
-      )
+          and a.action='artifact.native_delivery.swept'
+      ))
     order by o.updated_at, o.id limit 32
   `;
   for (const row of deleted) {
@@ -436,10 +436,22 @@ export async function sweepDEntryNativeDeliveryReservations(
         where id=${row.id} and state='deleted'`;
       continue;
     }
+    if (row.category === 'uploads') {
+      // A prior deletion cannot fence a late external put. Revisit these
+      // tombstones in bounded batches, oldest observation first.
+      await db`update allrice_storage_objects set updated_at=clock_timestamp()
+        where id=${row.id} and state='deleted'`;
+    }
+    const action =
+      row.category === 'uploads'
+        ? 'workbench.file.upload.swept'
+        : 'artifact.native_delivery.swept';
     await db`insert into allrice_audit_events
       (organization_id, workspace_id, actor_id, action, resource_type, resource_id, decision, reason)
-      values (${row.organization_id}, ${row.workspace_id}, ${row.owner_id},
-        ${row.category === 'uploads' ? 'workbench.file.upload.swept' : 'artifact.native_delivery.swept'},
-        'storage_object', ${row.id}, 'allowed', 'expired_reservation')`;
+      select ${row.organization_id}, ${row.workspace_id}, ${row.owner_id},
+        ${action}, 'storage_object', ${row.id}, 'allowed', 'expired_reservation'
+      where not exists (select 1 from allrice_audit_events
+        where organization_id=${row.organization_id} and workspace_id=${row.workspace_id}
+          and actor_id=${row.owner_id} and resource_id=${row.id} and action=${action})`;
   }
 }

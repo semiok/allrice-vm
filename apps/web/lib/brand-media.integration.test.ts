@@ -601,6 +601,21 @@ suite(
         publicationPlatforms: ['wechat', 'xiaohongshu'],
         truncated: false,
       });
+      const staleGeneration = await business.POST(
+        request(a, 'brand-media', {
+          ...a.scope,
+          operation: 'candidates',
+          requestId: randomUUID(),
+          direction: '合成品牌测试',
+          references: [],
+        }),
+        params(a.scope.instanceId),
+      );
+      expect(staleGeneration.status).toBe(403);
+      expect(
+        await f.db`select id from allrice_chat_sessions
+        where owner_id=${a.context.actor.id} and title='品牌自媒体'`,
+      ).toHaveLength(0);
       const withdrawn = await reference(a);
       const savedTopic = await command(a, {
         ...topicInput(a),
@@ -617,18 +632,29 @@ suite(
         action: 'delete',
         expectedRevision: policyRow!.revision,
       });
+      const start = {
+        operation: 'article.start',
+        topicId: topic.id,
+        expectedRevision: topic.revision,
+        requestId: randomUUID(),
+        requirements: '检查原选题的固定资料权限',
+        references: [],
+      };
+      const nativeRead = nativeRequest();
+      const readUrl = new URL(nativeRead.url);
+      readUrl.searchParams.set('view', 'topics');
+      const rejectedRead = await nativeBusiness.GET(
+        new Request(readUrl, { headers: nativeRead.headers }),
+        route,
+      );
+      expect(rejectedRead.status).toBe(409);
+      expect(await rejectedRead.json()).not.toHaveProperty('items');
       const blockedDraft = await nativeBusiness.POST(
-        nativeRequest('', {
-          operation: 'article.start',
-          topicId: topic.id,
-          expectedRevision: topic.revision,
-          requestId: randomUUID(),
-          requirements: '检查原选题的固定资料权限',
-          references: [],
-        }),
+        nativeRequest('', start),
         route,
       );
       expect(blockedDraft.status).toBe(409);
+      await command(a, start, 409);
       expect(
         await f.db`select id from allrice_brand_media_articles where topic_id=${topic.id}`,
       ).toHaveLength(0);
@@ -767,7 +793,17 @@ suite(
               join allrice_workbench_file_policies p on p.object_id=o.id
               where p.owner_id=${a.context.actor.id} and p.upload_request_id=${interrupted.requestId}`,
           ).toEqual([{ state: 'deleted' }]);
-          await f.db`update allrice_storage_objects set deleted_at=clock_timestamp()-interval '6 minutes' where id=${object.id}`;
+          await f.db`update allrice_storage_objects set deleted_at=clock_timestamp()-interval '6 minutes',
+            updated_at=clock_timestamp()-interval '6 minutes' where id=${object.id}`;
+          await sweepDEntryNativeDeliveryReservations(
+            storage,
+            stop.signal,
+            f.db,
+          );
+          expect(await storage.exists(object)).toBe(false);
+          await put(object, new Blob([bytes]).stream());
+          expect(await storage.exists(object)).toBe(true);
+          await f.db`update allrice_storage_objects set updated_at=clock_timestamp()-interval '6 minutes' where id=${object.id}`;
           await sweepDEntryNativeDeliveryReservations(
             storage,
             stop.signal,

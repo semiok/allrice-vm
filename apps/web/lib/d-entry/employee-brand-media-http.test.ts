@@ -208,33 +208,29 @@ it('rejects a panel from a previous employee publication on every workspace endp
 });
 
 it('withholds a snapshot when one of its fixed sources loses access during the read', async () => {
-  ports.read
-    .mockResolvedValueOnce({
-      view: 'topics',
-      items: [{ title: '私有资料' }],
-      nextCursor: null,
-    })
-    .mockRejectedValueOnce(new BrandMediaError('source_unavailable'));
+  ports.read.mockRejectedValueOnce(new BrandMediaError('source_unavailable'));
   const response = await GET(request(), route);
   expect(response.status).toBe(409);
   expect(await response.text()).not.toContain('私有资料');
-  expect(ports.read).toHaveBeenCalledTimes(2);
+  expect(ports.read).toHaveBeenCalledTimes(1);
 });
 
-it('rechecks native authority after the final business read', async () => {
+it('withholds the response if the caller has been cancelled during the PG read', async () => {
+  const stop = new AbortController();
   const data = {
     view: 'topics',
     items: [{ title: '仅限当前对话' }],
     nextCursor: null,
   };
-  ports.read.mockResolvedValueOnce(data).mockImplementationOnce(async () => {
-    ports.liveAccess.mockRejectedValue(
-      new DataAccessError('authorization_denied'),
-    );
+  ports.read.mockImplementationOnce(async () => {
+    stop.abort();
     return data;
   });
-  const response = await GET(request(), route);
-  expect(response.status).toBe(403);
+  const response = await GET(
+    new Request(request(), { signal: stop.signal }),
+    route,
+  );
+  expect(response.ok).toBe(false);
   expect(await response.text()).not.toContain('仅限当前对话');
 });
 

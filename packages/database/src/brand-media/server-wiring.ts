@@ -31,7 +31,10 @@ import {
 import { getDatabase } from '../core/client.ts';
 import { readContentPrincipal } from '../content-maintenance.ts';
 import { DataAccessError } from '../data.ts';
-import { requireEmployeePanelsAccess } from '../employee-panels-access.ts';
+import {
+  readLiveEmployeePanelIdentity,
+  requireEmployeePanelsAccess,
+} from '../employee-panels-access.ts';
 import { workbenchOriginFileAccess } from '../workbench-file-access.ts';
 import { employeeAccessTransaction } from '../employees/employee-access-cancellation.ts';
 import {
@@ -82,6 +85,7 @@ import {
 } from '../skill-bundles.ts';
 import {
   createChatSession,
+  assertLegacyBrowserWriter,
   sendChatMessage,
   linkFileToSession,
 } from '../workspace/service.ts';
@@ -474,7 +478,7 @@ export async function commandBrandMediaUser(
     if (input.operation === 'article.image.add')
       await assertImages(tx, context, scope, [input.image]);
     const assertStartingTopic = async () => {
-      if (access && input.operation === 'article.start') {
+      if (input.operation === 'article.start') {
         const topic = await readTopic(tx, scope, input.topicId);
         await assertResult(tx, context, scope, { kind: 'topic', topic });
       }
@@ -513,7 +517,7 @@ export async function readBrandMedia(
   context: BrandContentIdentity,
   raw: unknown,
   db: Db = getDatabase(),
-  access?: Pick<DEntryBrandMediaAccess, 'bindingRevision' | 'signal'>,
+  access?: DEntryBrandMediaAccess,
 ) {
   const input = BrandMediaReadInputSchema.parse(raw);
   return transaction(
@@ -527,6 +531,16 @@ export async function readBrandMedia(
         'user',
         false,
       );
+      if (access) {
+        const { identity } = access;
+        const active = await readLiveEmployeePanelIdentity(tx, context, {
+          workspaceId: scope.workspaceId,
+          employeeInstanceId: scope.instanceId,
+          threadId: identity.threadId,
+        });
+        if (!sameDEntryIdentity(identity, active))
+          throw new DataAccessError('authorization_denied');
+      }
       await requireEmployeeModuleBinding(
         tx,
         scope,
@@ -785,6 +799,7 @@ export async function generateBrandMedia(
   raw: unknown,
 ) {
   let intent = BrandMediaGenerateInputSchema.parse(raw);
+  await assertLegacyBrowserWriter(context);
   const module = await transaction(getDatabase(), async (tx) => {
     const scope = await requireBrandContentScope(tx, context, intent, true);
     if (intent.operation === 'image' && intent.retryOfRunId)
@@ -823,12 +838,17 @@ export async function generateBrandMedia(
         employeeInstanceId: intent.instanceId,
         title: '品牌自媒体',
       },
-      { sessionId, freezeAccountCapabilities: true },
+      {
+        sessionId,
+        freezeAccountCapabilities: true,
+        requireLegacyBrowserWriter: true,
+      },
     );
   const { uploadIds, writingSource } = await transaction(
     getDatabase(),
     async (tx) => {
       const scope = await requireBrandContentScope(tx, context, intent, true);
+      await assertLegacyBrowserWriter(context, tx);
       await requireEmployeeModuleBinding(
         tx,
         scope,
@@ -884,7 +904,7 @@ export async function generateBrandMedia(
         pin.origin === 'reference' ? [pin.revisionId] : [],
       ),
     },
-    { moduleInvocation: invocation },
+    { moduleInvocation: invocation, requireLegacyBrowserWriter: true },
   );
   return { ...receipt, invocation };
 }

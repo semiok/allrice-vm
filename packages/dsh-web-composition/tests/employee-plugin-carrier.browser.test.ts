@@ -777,6 +777,12 @@ return module.exports.createCarrierProbe(require);
     try {
       await view.openCapability();
       expect(await view.launcher.isVisible()).toBe(true);
+      api.interrupt();
+      await view.launcher.waitFor({ state: 'detached', timeout: 2_000 });
+      await view.workbench
+        .getByRole('button', { name: '重试', exact: true })
+        .click();
+      await view.launcher.waitFor();
       api.revoke();
       await view.launcher.waitFor({ state: 'detached', timeout: 2_000 });
       expect(await view.panel.isVisible()).toBe(false);

@@ -566,7 +566,7 @@ export async function createChatSession(
     options,
   );
 }
-async function assertLegacyBrowserWriter(
+export async function assertLegacyBrowserWriter(
   context: ResourcePrincipal,
   tx?: TransactionSql,
 ) {
@@ -2230,6 +2230,7 @@ export async function sendChatMessage(
   options: {
     folderEventId?: string;
     moduleInvocation?: BrandMediaInvocation;
+    requireLegacyBrowserWriter?: true;
   } = {},
 ) {
   const message = SendChatMessageInputSchema.parse(input);
@@ -2261,16 +2262,18 @@ export async function sendChatMessage(
     throw new DataAccessError('authorization_denied');
   }
   const sql = getDatabase();
-  const result = await sql.begin((transaction) =>
-    persistChatMessageInTransaction(transaction, {
+  const result = await sql.begin(async (transaction) => {
+    if (options.requireLegacyBrowserWriter)
+      await assertLegacyBrowserWriter(context, transaction);
+    return persistChatMessageInTransaction(transaction, {
       context,
       workspaceId,
       session,
       message,
       requestDigest,
       options,
-    }),
-  );
+    });
+  });
   const effectiveEmployeeVersionId =
     result.currentAssignment.employee_version_id;
   await audit({

@@ -227,13 +227,16 @@ function BrandMediaFileRow({
     setError('');
     setPending(true);
     try {
+      const fileName = await readName();
+      if (!fileName) throw Error('无法读取这份文件。');
       if (action === 'preview') {
-        setPreview(await readFile());
+        const extension = fileName.split('.').at(-1)?.toLowerCase();
+        if (extension && ['xlsx', 'xls', 'csv', 'tsv'].includes(extension))
+          setPreview({ kind: 'download_only', reason: '请下载查看表格原件。' });
+        else setPreview(await readFile());
         setOpen(true);
         return;
       }
-      const fileName = await readName();
-      if (!fileName) throw Error('无法读取这份文件。');
       let blob: Blob;
       if ('objectId' in file) {
         blob = await client.downloadFile(file.objectId);
@@ -297,9 +300,20 @@ function BrandMediaFileRow({
           closeLabel="关闭稿件预览"
           onClose={() => setOpen(false)}
           footer={
-            <Button data-modal-autofocus onClick={() => setOpen(false)}>
-              关闭
-            </Button>
+            <>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={pending}
+                icon={<IconDownloadOutlineRegular size={16} />}
+                onClick={() => void perform('download')}
+              >
+                下载原件
+              </Button>
+              <Button data-modal-autofocus onClick={() => setOpen(false)}>
+                关闭
+              </Button>
+            </>
           }
         >
           <div className={css.preview}>

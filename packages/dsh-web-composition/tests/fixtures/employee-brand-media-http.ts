@@ -335,13 +335,17 @@ export async function startBrandMediaBrowserApi() {
   const address = server.address();
   if (!address || typeof address === 'string')
     throw Error('Browser fixture has no address');
+  function interrupt() {
+    for (const response of streams) response.end();
+  }
   function revoke() {
     enabled = false;
-    for (const response of streams) response.end();
+    interrupt();
   }
   return {
     origin: `http://127.0.0.1:${address.port}`,
     calls,
+    interrupt,
     revoke,
     async close() {
       revoke();

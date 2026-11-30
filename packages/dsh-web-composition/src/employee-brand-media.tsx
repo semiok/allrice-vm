@@ -165,13 +165,23 @@ export function EmployeeBrandMediaLauncher({
           return;
         }
         let valid = true;
+        const reconnect = () => {
+          valid = false;
+          if (current.aborted) return;
+          setGrant(null);
+          void readEmployeePluginGrant(scope, moduleId, current)
+            .then((available) => {
+              if (!current.aborted && available?.employee)
+                setError('品牌自媒体连接已中断。');
+            })
+            .catch(() => {
+              if (!current.aborted) setError('品牌自媒体连接已中断。');
+            });
+        };
         await observeBrandMediaGrant(
           { scope, grant: found, signal: current },
           current,
-          () => {
-            valid = false;
-            if (!current.aborted) setGrant(null);
-          },
+          reconnect,
         );
         if (valid && !current.aborted) setGrant(found);
       })

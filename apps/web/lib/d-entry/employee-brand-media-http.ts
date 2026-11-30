@@ -1,4 +1,3 @@
-import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import {
   BrandMediaPublicationPlatformSchema,
@@ -11,7 +10,7 @@ import {
   WorkbenchFileUploadSchema,
 } from '@allrice/contracts';
 import {
-  BrandMediaError,
+  BrandContentError,
   commandBrandMediaUser,
   DataAccessError,
   EmployeeModuleError,
@@ -128,11 +127,7 @@ export async function readEmployeeBrandMedia(
   route: PanelRoute,
 ) {
   try {
-    const { target, current, assertBinding } = await brandMediaRequest(
-      request,
-      route,
-      false,
-    );
+    const { target, current } = await brandMediaRequest(request, route, false);
     const query = new URL(request.url).searchParams;
     query.delete('workspaceId');
     query.delete('threadId');
@@ -147,18 +142,10 @@ export async function readEmployeeBrandMedia(
       ),
     );
     const { context, access } = await current();
+    // This final PG read checks the binding, live thread and every source
+    // from one snapshot. Deliver that snapshot immediately.
     const data = await readBrandMedia(context, input, undefined, access);
-    const fresh = await current();
-    const checked = await readBrandMedia(
-      fresh.context,
-      input,
-      undefined,
-      fresh.access,
-    );
-    if (!isDeepStrictEqual(data, checked))
-      throw new BrandMediaError('version_conflict');
-    await assertBinding(request.signal);
-    await current();
+    request.signal.throwIfAborted();
     return Response.json(data, { headers: workbenchFileHeaders });
   } catch (error) {
     return errorResponse(error);
@@ -239,7 +226,10 @@ export async function uploadEmployeeBrandMediaFile(
       {
         signal: request.signal,
         discardInterrupted: (error) =>
+          request.signal.aborted ||
           error instanceof EmployeeModuleError ||
+          (error instanceof BrandContentError &&
+            error.code === 'authority_denied') ||
           (error instanceof DataAccessError &&
             (error.code === 'authorization_denied' ||
               error.code === 'authentication_required')),
