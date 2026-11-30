@@ -128,6 +128,7 @@ export function openNativePageCarrier(
     send({ type: 'end' });
   }
   function stopProbing() {
+    document.removeEventListener('visibilitychange', dispatchOpen);
     window.clearTimeout(probeTimer);
     probeTimer = undefined;
     document.removeEventListener('visibilitychange', probe);
@@ -203,36 +204,35 @@ export function openNativePageCarrier(
     return reason;
   }
   let failure: unknown;
-  socket.addEventListener(
-    'open',
-    () => {
-      if (requested) return;
-      try {
-        if (
-          options.reconnect &&
-          socket.protocol !== dEntryPageReconnectProtocol
-        )
-          throw new EmployeeEntryError(503);
-        send({
-          type: 'open',
-          endpoint: '$d-entry/page',
-          payload: {
-            args: {
-              reuseEmployee: true,
-              ...(options.reconnect && { reconnect: options.reconnect }),
-              ...(options.backgroundSource && {
-                backgroundSource: options.backgroundSource,
-              }),
-            },
+  function dispatchOpen() {
+    if (requested || socket.readyState !== WebSocket.OPEN) return;
+    if (options.backgroundSource && document.visibilityState !== 'visible') {
+      document.addEventListener('visibilitychange', dispatchOpen);
+      return;
+    }
+    document.removeEventListener('visibilitychange', dispatchOpen);
+    try {
+      if (options.reconnect && socket.protocol !== dEntryPageReconnectProtocol)
+        throw new EmployeeEntryError(503);
+      send({
+        type: 'open',
+        endpoint: '$d-entry/page',
+        payload: {
+          args: {
+            reuseEmployee: true,
+            ...(options.reconnect && { reconnect: options.reconnect }),
+            ...(options.backgroundSource && {
+              backgroundSource: options.backgroundSource,
+            }),
           },
-        });
-        dispatched = true;
-      } catch (error) {
-        failure = fail(error);
-      }
-    },
-    { once: true },
-  );
+        },
+      });
+      dispatched = true;
+    } catch (error) {
+      failure = fail(error);
+    }
+  }
+  socket.addEventListener('open', dispatchOpen, { once: true });
   socket.addEventListener('message', (event) => {
     if (complete) return;
     try {
@@ -413,8 +413,8 @@ export function openNativePageCarrier(
       switching?.result.reject(reason);
       closeMux();
       ready.reject(new DOMException('Page closed', 'AbortError'));
-      if (socket.readyState === WebSocket.OPEN) end();
-      if (socket.readyState === WebSocket.CONNECTING) socket.close();
+      if (socket.readyState === WebSocket.OPEN && dispatched) end();
+      else if (socket.readyState <= WebSocket.OPEN) socket.close();
     }
     return joined.promise;
   }

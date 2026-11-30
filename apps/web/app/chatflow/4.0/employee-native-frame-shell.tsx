@@ -1056,10 +1056,17 @@ export function EmployeeNativeFrameShell({
   )?.id;
   useEffect(() => {
     if (backgroundOpening === undefined) return;
-    const timeout = window.setTimeout(
-      () => update({ type: 'invalidate', id: backgroundOpening }),
-      prewarmTimeout,
-    );
+    const timeout = window.setTimeout(() => {
+      if (
+        current.current.frames.some(
+          (frame) =>
+            frame.id === backgroundOpening &&
+            frame.phase === 'opening' &&
+            frame.backgroundSource,
+        )
+      )
+        update({ type: 'invalidate', id: backgroundOpening });
+    }, prewarmTimeout);
     return () => window.clearTimeout(timeout);
   }, [backgroundOpening, update]);
 

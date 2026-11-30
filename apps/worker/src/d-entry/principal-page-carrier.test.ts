@@ -25,6 +25,7 @@ import {
   EmployeeInstanceError,
 } from '@allrice/database';
 import { PersonVmError } from '@allrice/person-vm';
+import { EntryPermitReleasePending } from '@allrice/person-vm/admission';
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol';
 import Llm from '@deepseek-ai/dsh-llm';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
@@ -62,15 +63,26 @@ it.each([
   'different-login',
   'readiness-rejected',
   'readiness-join-unknown',
+  'readiness-release-pending',
+  'page-release-pending',
 ] as const)(
   'retires rejected speculative admission before closing (%s)',
   async (reason) => {
     const f = await fixture();
     const source = await open(f, true);
     const employee = await f.registerOtherEmployee();
-    const readiness = vi.fn(async () => {
+    const readiness = vi.fn<
+      NonNullable<Parameters<typeof f.setFixtureBackgroundReadiness>[0]>
+    >(async (_context, _identity, _signal, _binding, _capacity, released) => {
       if (reason === 'readiness-join-unknown')
         throw new PersonVmError('CLEANUP_INCOMPLETE');
+      if (reason === 'readiness-release-pending')
+        throw new AggregateError([
+          Error('readiness failed'),
+          new EntryPermitReleasePending(Error('fixture PG release failed')),
+        ]);
+      released?.();
+      if (reason === 'page-release-pending') return f.owner.revoked;
       throw Error('fixture readiness rejected');
     });
     f.setFixtureBackgroundReadiness(readiness);
@@ -109,9 +121,20 @@ it.each([
         },
       },
     });
+    if (reason === 'page-release-pending') {
+      const opened = await receive();
+      expect(opened.value.type).toBe('opened');
+      vi.mocked(f.admission.boundary.finish).mockRejectedValueOnce(
+        new EntryPermitReleasePending(Error('fixture PG release failed')),
+      );
+      closePage(peer);
+    }
     const failure = await receive();
     expect(failure.type).toBe('error');
-    if (reason === 'readiness-join-unknown') {
+    if (
+      reason === 'readiness-join-unknown' ||
+      reason.endsWith('release-pending')
+    ) {
       expect(failure.error).not.toMatchObject({
         code: 'gateway/cancelled',
         message: 'Background page not opened',
@@ -124,9 +147,11 @@ it.each([
     }
     expect((await retired)[0]).toBe(1000);
     expect(readiness).toHaveBeenCalledTimes(
-      reason.startsWith('readiness-') ? 1 : 0,
+      reason.startsWith('readiness-') || reason === 'page-release-pending'
+        ? 1
+        : 0,
     );
-    expect(f.pageSignals.size).toBe(2); // Original root and employee streams only.
+    expect(f.pageSignals.size).toBe(reason === 'page-release-pending' ? 4 : 2);
     expect(source.revoked.aborted).toBe(false);
     expect(f.prepareEditorRoot).not.toHaveBeenCalled();
     expect(employee.host.catalog.creationRequests).toHaveLength(0);

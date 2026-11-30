@@ -467,27 +467,21 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
           // the running foreground VM. There is no detached prewarm ticket.
           const capacity = new AbortController();
           admissionSettled = false;
-          try {
-            const proof = await data.assertEditorReady(
-              auth.context,
-              auth.identity,
-              AbortSignal.any([preparing, capacity.signal]),
-              source.vmBinding,
-              (limit) => {
-                if (limit !== undefined)
-                  capacity.abort(new DEntryNativeUnavailable());
-              },
-            );
-            admissionSettled = true;
-            proof.throwIfAborted();
-          } catch (error) {
-            if (!(
-              error instanceof PersonVmError &&
-              error.code === 'CLEANUP_INCOMPLETE'
-            ))
+          const proof = await data.assertEditorReady(
+            auth.context,
+            auth.identity,
+            AbortSignal.any([preparing, capacity.signal]),
+            source.vmBinding,
+            (limit) => {
+              if (limit !== undefined)
+                capacity.abort(new DEntryNativeUnavailable());
+            },
+            () => {
               admissionSettled = true;
-            throw error;
-          }
+            },
+          );
+          if (!admissionSettled) throw new PersonVmError('CLEANUP_INCOMPLETE');
+          proof.throwIfAborted();
           await source.assertCurrent(preparing);
         }
         preparing.throwIfAborted();
@@ -593,14 +587,15 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
         throw denied();
       const finishAdmission = timing.begin('admission-activation');
       admissionSettled = false;
+      const settled = () => {
+        admissionSettled = true;
+      };
       await runDEntryAdmittedActivity(
         {
           ports: data.admission,
           signal: current.signal,
           mapSettledFailure: pageAuthorityFailure,
-          onRetired() {
-            admissionSettled = true;
-          },
+          ...(source ? { onReleased: settled } : { onRetired: settled }),
           owner: {
             ...owner,
             async assertCurrent(caller) {
