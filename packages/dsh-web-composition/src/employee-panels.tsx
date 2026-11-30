@@ -381,7 +381,8 @@ function employeePanelView(
                   'x-allrice-expected-viewer-id': viewerId,
                 }}
                 signal={signal}
-                onStart={async (scene) => {
+                ownerSignal={binding.signal}
+                onStart={async (scene, requireCurrent) => {
                   current();
                   const native = ctx.sessions.binding(sessionId);
                   if (
@@ -410,6 +411,10 @@ function employeePanelView(
                     ctx.sessions.binding(sessionId) !== native
                   )
                     throw Error('工作场景尚未同步到当前对话，请稍后重试。');
+                  await requireCurrent();
+                  current();
+                  if (ctx.sessions.binding(sessionId) !== native)
+                    throw Error('当前会话已切换，请重新打开工作场景。');
                   const outcome =
                     ctx.conversation.input.requestDraftInitialization(native, {
                       prompt: `/${frontmatter.name} `,

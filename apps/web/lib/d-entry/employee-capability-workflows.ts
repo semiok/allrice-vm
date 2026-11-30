@@ -18,6 +18,7 @@ import {
   getPersonalSceneSkill,
   listEmployeeSceneSkills,
   listPersonalSceneSkills,
+  parseWorkflowSkillSections,
   removePersonalSceneSkill,
   requireEmployeePanelsAccess,
   setPersonalSceneActivation,
@@ -113,7 +114,10 @@ async function readWorkflow(scope: WorkflowScope, query: URLSearchParams) {
     const directory = await listEmployeeSceneSkills(context, instanceId);
     if (!directory.skills.some((entry) => isDeepStrictEqual(entry.pin, pin)))
       throw new DataAccessError('not_found');
-    return getEmployeeSceneSkill(context, instanceId, pin);
+    const published = await getEmployeeSceneSkill(context, instanceId, pin);
+    return published.skillPackage.frontmatter
+      ? { ...published, ...parseWorkflowSkillSections(published.content) }
+      : published;
   }
   const [details, catalog] = await Promise.all([
     getEmployeeDetails(context, instanceId),

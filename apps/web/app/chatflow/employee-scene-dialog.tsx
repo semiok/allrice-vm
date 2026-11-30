@@ -195,7 +195,7 @@ function SceneDetails({
       </section>
       <section className={css.section}>
         <h3>工作步骤</h3>
-        {selected.personal && selected.value.stepsMarkdown ? (
+        {selected.value.stepsMarkdown ? (
           <div className={css.markdown}>
             <AssistantMarkdown
               text={selected.value.stepsMarkdown}
@@ -209,7 +209,7 @@ function SceneDetails({
       <section className={`${css.section} ${css.delivery}`}>
         <div>
           <h3>交付内容</h3>
-          {selected.personal && selected.value.deliverablesMarkdown ? (
+          {selected.value.deliverablesMarkdown ? (
             <div className={css.markdown}>
               <AssistantMarkdown
                 text={selected.value.deliverablesMarkdown}
@@ -334,7 +334,7 @@ export function EmployeeSceneList(props: {
                       ? '已停用'
                       : version(item.version)
                     : catalog.setEnabled
-                      ? version(item.bundleVersion)
+                      ? version(item.authorVersion)
                       : '未提供'
                 }
                 disabled={catalog.busy}
@@ -473,6 +473,10 @@ export function EmployeeSceneDialog(props: {
               : undefined
       : undefined;
   const supportsStart = !nativeUsageNotice;
+  const activationToConfirm =
+    personal && catalog.pendingActivation?.sceneId === personal.sceneId
+      ? catalog.pendingActivation
+      : undefined;
   const page =
     catalog.accessUnavailable || (catalog.loading && !catalog.profile)
       ? 'list'
@@ -651,7 +655,10 @@ export function EmployeeSceneDialog(props: {
     setError('');
     try {
       if (
-        await catalog.setEnabled(personal, Boolean(personal.nativeDisabled))
+        await catalog.setEnabled(
+          personal,
+          activationToConfirm?.enabled ?? Boolean(personal.nativeDisabled),
+        )
       ) {
         if (returnToList) returnToList();
         else setPage('list');
@@ -745,10 +752,14 @@ export function EmployeeSceneDialog(props: {
                 <Button
                   type="button"
                   variant="outline"
-                  disabled={busy || catalog.uncertain}
+                  disabled={busy || (catalog.uncertain && !activationToConfirm)}
                   onClick={() => void changeActivation()}
                 >
-                  {personal.nativeDisabled ? '启用' : '停用'}
+                  {activationToConfirm
+                    ? '核对上次操作'
+                    : personal.nativeDisabled
+                      ? '启用'
+                      : '停用'}
                 </Button>
               )
             }

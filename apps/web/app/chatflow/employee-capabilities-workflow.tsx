@@ -1,5 +1,6 @@
 'use client';
 
+import { Button } from '@deepseek-ai/dsh-client-ui-primitives';
 import { useEffect, useRef, useState } from 'react';
 import {
   EmployeeSceneDialog,
@@ -25,11 +26,15 @@ export function EmployeeCapabilitiesWorkflow(props: {
   employeeName: string;
   headers: Record<string, string>;
   signal: AbortSignal;
-  onStart: (scene: SceneSelection) => Promise<void>;
+  ownerSignal: AbortSignal;
+  onStart: (
+    scene: SceneSelection,
+    requireCurrent: () => Promise<void>,
+  ) => Promise<void>;
   onDeliveries: () => void;
 }) {
   const catalog = useEmployeeSceneCatalog(props);
-  const [initial, setInitial] = useState<Initial>();
+  const [initial, setInitial] = useState<Initial | true>();
   const load = useRef(catalog.ensureLoaded);
   load.current = catalog.ensureLoaded;
   useEffect(() => {
@@ -44,16 +49,23 @@ export function EmployeeCapabilitiesWorkflow(props: {
         onChoose={(entry) => setInitial({ page: 'detail', entry })}
         onCreate={() => setInitial({ page: 'source' })}
       />
+      {catalog.mutation?.uncertain && !initial && (
+        <Button size="sm" variant="outline" onClick={() => setInitial(true)}>
+          核对上次操作
+        </Button>
+      )}
       {initial && (
         <EmployeeSceneDialog
           open
           controller={catalog}
           employeeName={props.employeeName}
-          initial={initial}
+          initial={initial === true ? undefined : initial}
           onClose={() => setInitial(undefined)}
           onBackToList={() => setInitial(undefined)}
           onStart={async (scene) => {
-            await props.onStart(scene);
+            await props.onStart(scene, () =>
+              catalog.requireCurrentSelection(scene),
+            );
             if (!props.signal.aborted) setInitial(undefined);
           }}
           onDeliveries={props.onDeliveries}

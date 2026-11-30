@@ -53,6 +53,7 @@ type Scope = {
   headers: Record<string, string>;
   nativeThreadId?: string;
   signal?: AbortSignal;
+  ownerSignal?: AbortSignal;
 };
 type ReadView = {
   key: string;
@@ -90,6 +91,43 @@ type UnresolvedWrite =
       input: PersonalSceneRemoveRequest;
       sceneId: PersonalSceneSkill['sceneId'];
     };
+
+type Activation = {
+  key: string;
+  sceneId: string;
+  request: PersonalSceneActivationRequest;
+};
+const workflowWrites = new WeakMap<
+  AbortSignal,
+  {
+    pending: Map<string, Mutation>;
+    unresolved: Map<string, UnresolvedWrite>;
+    activation: Map<string, Activation>;
+  }
+>();
+
+function writesFor(owner: AbortSignal) {
+  const existing = workflowWrites.get(owner);
+  if (existing) return existing;
+  const writes = {
+    pending: new Map<string, Mutation>(),
+    unresolved: new Map<string, UnresolvedWrite>(),
+    activation: new Map<string, Activation>(),
+  };
+  if (!owner.aborted) {
+    workflowWrites.set(owner, writes);
+    owner.addEventListener(
+      'abort',
+      () => {
+        writes.pending.clear();
+        writes.unresolved.clear();
+        writes.activation.clear();
+      },
+      { once: true },
+    );
+  }
+  return writes;
+}
 
 function unresolvedIdentity(operation: Mutation): UnresolvedWrite {
   return operation.kind === 'confirm'
@@ -216,16 +254,26 @@ export function useEmployeeSceneCatalog(input: Scope) {
   const detailRead = useRef<AbortController | null>(null);
   const sourceRead = useRef<AbortController | null>(null);
   const write = useRef<AbortController | null>(null);
-  const pending = useRef(new Map<string, Mutation>());
-  const unresolved = useRef(new Map<string, UnresolvedWrite>());
+  const legacyPending = useRef(new Map<string, Mutation>());
+  const legacyUnresolved = useRef(new Map<string, UnresolvedWrite>());
+  const nativeWrites = input.ownerSignal
+    ? writesFor(input.ownerSignal)
+    : undefined;
+  const pending = nativeWrites?.pending ?? legacyPending.current;
+  const unresolved = nativeWrites?.unresolved ?? legacyUnresolved.current;
+  const activation = nativeWrites?.activation;
+  const pendingActivation = activation?.get(key);
   const ownerScope = `${input.scopeId}/${input.workspaceId}/${input.viewerId}`;
   const lastOwner = useRef(ownerScope);
   if (lastOwner.current !== ownerScope) {
     lastOwner.current = ownerScope;
-    for (const [previousKey, operation] of pending.current)
+    for (const [previousKey, operation] of legacyPending.current)
       if (operation.busy || operation.uncertain)
-        unresolved.current.set(previousKey, unresolvedIdentity(operation));
-    pending.current.clear();
+        legacyUnresolved.current.set(
+          previousKey,
+          unresolvedIdentity(operation),
+        );
+    legacyPending.current.clear();
     // Memory-only technical identities survive a return to this exact scope.
     // Private previews never do. A whole-page reload has no persistence promise.
   }
@@ -256,14 +304,14 @@ export function useEmployeeSceneCatalog(input: Scope) {
   const visible: ReadView = view.key === key ? view : { key, loading: false };
   const detail: typeof selection =
     selection.key === key ? selection : { key, loading: false };
-  const mutation = pending.current.get(key);
+  const mutation = pending.get(key);
   const canMaintain =
     visible.catalog?.personal === true &&
     visible.profile?.canMaintainPersonal === true &&
     visible.instance?.archivedAt === null;
 
   function store(next: Mutation) {
-    pending.current.set(key, next);
+    pending.set(key, next);
     if (current()) changed((value) => value + 1);
   }
   useEffect(() => {
@@ -280,9 +328,9 @@ export function useEmployeeSceneCatalog(input: Scope) {
       detailRead.current?.abort();
       sourceRead.current?.abort();
       write.current?.abort();
-      const unfinished = pending.current.get(key);
-      if (unfinished?.busy)
-        pending.current.set(key, {
+      const unfinished = pending.get(key);
+      if (!input.ownerSignal?.aborted && unfinished?.busy)
+        pending.set(key, {
           ...unfinished,
           busy: false,
           uncertain: true,
@@ -292,7 +340,7 @@ export function useEmployeeSceneCatalog(input: Scope) {
       sourceRead.current = null;
       write.current = null;
     };
-  }, [key]);
+  }, [key, pending, input.ownerSignal]);
 
   function revoked(cause: unknown) {
     if (
@@ -305,10 +353,10 @@ export function useEmployeeSceneCatalog(input: Scope) {
       sourceRead.current?.abort();
       setSelection({ key, loading: false });
       setView({ key, loading: false, error: cause.message });
-      const operation = pending.current.get(key);
+      const operation = pending.get(key);
       if (operation?.uncertain)
-        unresolved.current.set(key, unresolvedIdentity(operation));
-      pending.current.delete(key);
+        unresolved.set(key, unresolvedIdentity(operation));
+      pending.delete(key);
       changed((value) => value + 1);
       return true;
     }
@@ -473,6 +521,32 @@ export function useEmployeeSceneCatalog(input: Scope) {
         });
     }
   }
+  async function requireCurrentSelection(scene: SceneSelection) {
+    if (!current()) throw Error('当前会话已切换，请重新打开工作场景。');
+    const query = params();
+    if (scene.personal) query.set('sceneId', scene.value.sceneId);
+    else
+      for (const [name, value] of Object.entries(scene.value.pin))
+        query.set(name, value);
+    try {
+      const raw = await sceneJson(scopedUrl('', query), input.headers, {
+        signal: input.signal,
+      });
+      const exact = scene.personal
+        ? PersonalSceneSkillSchema.parse(raw)
+        : EmployeePublishedSceneSkillSchema.parse(raw);
+      if (
+        !current() ||
+        exact.bundleChecksum !== scene.value.bundleChecksum ||
+        JSON.stringify(exact) !== JSON.stringify(scene.value)
+      )
+        throw Error('工作场景版本或状态已变化，请重新打开。');
+    } catch (error) {
+      if (current() && revoked(error))
+        throw Error('当前会话已无权使用这个工作场景。');
+      throw error;
+    }
+  }
   function clearSelection() {
     detailRead.current?.abort();
     setSelection({ key, loading: false });
@@ -491,7 +565,8 @@ export function useEmployeeSceneCatalog(input: Scope) {
       !current() ||
       mutation?.busy ||
       mutation?.uncertain ||
-      unresolved.current.has(key)
+      activation?.has(key) ||
+      unresolved.has(key)
     )
       return;
     cancelPreview();
@@ -557,10 +632,11 @@ export function useEmployeeSceneCatalog(input: Scope) {
       !canMaintain ||
       !current() ||
       write.current ||
-      unresolved.current.has(key)
+      activation?.has(key) ||
+      unresolved.has(key)
     )
       return;
-    const previous = pending.current.get(key);
+    const previous = pending.get(key);
     if (
       previous?.uncertain &&
       (previous.kind !== 'confirm' ||
@@ -660,11 +736,12 @@ export function useEmployeeSceneCatalog(input: Scope) {
       !canMaintain ||
       !current() ||
       write.current ||
-      unresolved.current.has(key) ||
+      activation?.has(key) ||
+      unresolved.has(key) ||
       !visible.catalog?.personal
     )
       return;
-    const previous = pending.current.get(key);
+    const previous = pending.get(key);
     if (
       previous?.uncertain &&
       (previous.kind !== 'remove' ||
@@ -738,22 +815,19 @@ export function useEmployeeSceneCatalog(input: Scope) {
       if (write.current === controller) write.current = null;
     }
   }
-  const activation = useRef<
-    | { key: string; sceneId: string; request: PersonalSceneActivationRequest }
-    | undefined
-  >(undefined);
   async function setEnabled(scene: PersonalSceneSkill, enabled: boolean) {
     if (
       !input.nativeThreadId ||
+      !activation ||
       !canMaintain ||
       !current() ||
       write.current ||
       visible.catalog?.personal !== true ||
-      unresolved.current.has(key) ||
+      unresolved.has(key) ||
       mutation?.uncertain
     )
       throw Error('工作场景状态已变化，请重新读取。');
-    const previous = activation.current;
+    const previous = activation.get(key);
     if (
       previous?.key === key &&
       (previous.sceneId !== scene.sceneId ||
@@ -770,7 +844,8 @@ export function useEmployeeSceneCatalog(input: Scope) {
             expectedContentRef: scene.contentRef,
             enabled,
           });
-    activation.current = { key, sceneId: scene.sceneId, request };
+    activation.set(key, { key, sceneId: scene.sceneId, request });
+    changed((value) => value + 1);
     const controller = new AbortController();
     write.current = controller;
     try {
@@ -796,7 +871,7 @@ export function useEmployeeSceneCatalog(input: Scope) {
         receipt.revision <= request.expectedRevision
       )
         throw Error('回执暂无法确认，请重试同一次操作。');
-      activation.current = undefined;
+      activation.delete(key);
       if (current() && !controller.signal.aborted) {
         clearSelection();
         await load(true);
@@ -812,10 +887,11 @@ export function useEmployeeSceneCatalog(input: Scope) {
         error.status < 500 &&
         ![401, 403, 404].includes(error.status)
       )
-        activation.current = undefined;
+        activation.delete(key);
       throw error;
     } finally {
       if (write.current === controller) write.current = null;
+      if (current()) changed((value) => value + 1);
     }
     return false;
   }
@@ -863,7 +939,16 @@ export function useEmployeeSceneCatalog(input: Scope) {
     detail,
     canMaintain,
     mutation,
-    uncertain: mutation?.uncertain === true || unresolved.current.has(key),
+    uncertain:
+      mutation?.uncertain === true ||
+      unresolved.has(key) ||
+      pendingActivation !== undefined,
+    pendingActivation: pendingActivation
+      ? {
+          sceneId: pendingActivation.sceneId,
+          enabled: pendingActivation.request.enabled,
+        }
+      : undefined,
     busy: mutation?.busy === true,
     load,
     ensureLoaded,
@@ -876,6 +961,7 @@ export function useEmployeeSceneCatalog(input: Scope) {
     remove,
     currentInstance,
     setEnabled: input.nativeThreadId ? setEnabled : undefined,
+    requireCurrentSelection,
   };
 }
 export type EmployeeSceneCatalogController = ReturnType<

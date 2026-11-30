@@ -108,6 +108,9 @@ async function readScenePackages(
           createdAt: row.created_at.toISOString(),
         },
         bundleVersion: bundle.version,
+        ...(text.skillPackage.frontmatter && {
+          authorVersion: text.skillPackage.frontmatter.metadata.version,
+        }),
         bundleChecksum: bundle.checksum,
         contentChecksum: bundle.contentChecksum,
         resources: bundle.resources.map(

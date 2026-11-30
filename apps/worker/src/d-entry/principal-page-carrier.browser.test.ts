@@ -3055,7 +3055,11 @@ it
       await workbench
         .getByRole('button', { name: '返回能力列表', exact: true })
         .click();
-      await editor.fill('');
+      await editor.press('ControlOrMeta+a');
+      await editor.press('Backspace');
+      await expect
+        .poll(async () => (await editor.textContent())?.trim())
+        .toBe('');
       await workbench
         .getByRole('button', { name: '每周工作回顾', exact: true })
         .click();
