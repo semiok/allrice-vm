@@ -268,6 +268,7 @@ it
     'outer-sidebar-retain',
     'outer-sidebar-background-prewarm',
     'outer-sidebar-background-prewarm-close',
+    'outer-sidebar-background-prewarm-priority',
     'outer-sidebar-warm-threads',
     'outer-sidebar-automations',
     'outer-sidebar-startup-empty',
@@ -316,6 +317,8 @@ it
     );
     const closeDuringPrewarm =
       scenario === 'outer-sidebar-background-prewarm-close';
+    const foregroundPreempts =
+      scenario === 'outer-sidebar-background-prewarm-priority';
     const startupSelection = scenario.startsWith('outer-sidebar-startup-');
     const unopenedAutomation = scenario === 'outer-sidebar-automations';
     const automation =
@@ -613,7 +616,7 @@ it
     if (backgroundPrewarm) {
       closes.push(async () => releasePrewarm.resolve());
       f.setFixtureBackgroundReadiness(
-        async (context, identity, signal, binding) => {
+        async (context, identity, signal, binding, _capacity, released) => {
           expect(context.sessionId).toBe(f.context.sessionId);
           expect(binding).toEqual(f.binding);
           prewarmStarts.push(identity.employeeInstanceId);
@@ -636,9 +639,10 @@ it
                 }),
               ]);
             } finally {
+              released?.();
               joinedPrewarm.resolve();
             }
-          }
+          } else released?.();
           signal.throwIfAborted();
           return f.owner.revoked;
         },
@@ -3204,6 +3208,20 @@ it
         await context.close();
         return;
       }
+      if (foregroundPreempts) {
+        const target = employees[1]!.identity;
+        await open(target);
+        await joinedPrewarm.promise;
+        await selected(target);
+        expect(employeeOpens.get(inFlight.employeeInstanceId)).toBe(1);
+        expect(pageSockets.get(inFlight.employeeInstanceId)?.destroyed).toBe(
+          true,
+        );
+        expect(prewarmStarts).not.toContain(target.employeeInstanceId);
+        expect(unary).not.toContain('session/create');
+        await context.close();
+        return;
+      }
       await open(inFlight);
       expect(page.url()).toBe(firstUrl);
       releasePrewarm.resolve();
@@ -3297,6 +3315,18 @@ it
         .poll(() => documentLoads, { timeout: 15_000 })
         .toBe(before.documentLoads + 1);
       expect(await page.locator('iframe').count()).toBeLessThanOrEqual(5);
+      const evicted = employees[1]!.identity;
+      const keyboard = page.locator(
+        `[data-row-key="workspace:${evicted.employeeInstanceId}"]`,
+      );
+      await keyboard.focus();
+      await expect
+        .poll(() => employeeOpens.get(evicted.employeeInstanceId), {
+          timeout: 12_000,
+        })
+        .toBe(2);
+      expect(running.destroyed).toBe(false);
+      expect(active.destroyed).toBe(false);
       expect(page.url()).toBe(firstUrl);
       expect(await page.locator('html').getAttribute('data-wait-count')).toBe(
         '0',
