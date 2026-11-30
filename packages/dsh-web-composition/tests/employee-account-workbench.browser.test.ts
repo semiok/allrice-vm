@@ -56,11 +56,16 @@ declare global {
     __a6Applied: boolean;
     __a6DelayClose?: Promise<void>;
     __a6PeakSockets: number;
-    __a6Creation?: { count: number; receipt: PromiseWithResolvers<string> };
+    __a6Creation?: {
+      count: number;
+      receipt: PromiseWithResolvers<string>;
+      abandoned?: PromiseWithResolvers<string>;
+    };
     __a6Observed?: {
       selections: { threadId: string; at: number }[];
       setTheme(mode: 'light' | 'dark'): void;
       openMain(): void;
+      cancelNavigation(): void;
       inspect(): unknown;
       generation(): number | null;
     };
@@ -405,10 +410,29 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
             const creation = window.__a6Creation!;
             creation.receipt.resolve('thread-a');
             await creation.receipt.promise;
+            creation.receipt = Promise.withResolvers<string>();
           });
           await newConversation.click();
           expect(await page.evaluate(() => window.__a6Creation!.count)).toBe(2);
           await page.evaluate(() => {
+            window.__a6Observed!.cancelNavigation();
+            const creation = window.__a6Creation!;
+            creation.abandoned = creation.receipt;
+            creation.receipt = Promise.withResolvers<string>();
+          });
+          await newConversation.click();
+          expect(await page.evaluate(() => window.__a6Creation!.count)).toBe(3);
+          await page.evaluate(async () => {
+            const creation = window.__a6Creation!;
+            creation.abandoned!.resolve('reference-a');
+            await creation.abandoned!.promise;
+          });
+          expect(await editor(a.nativeSessionId).isVisible()).toBe(true);
+          expect(await editor(a.referenceNativeSessionId).isVisible()).toBe(
+            false,
+          );
+          await page.evaluate(() => {
+            window.__a6Creation!.receipt.resolve('thread-a');
             delete window.__a6Creation;
           });
           await button('b').click();

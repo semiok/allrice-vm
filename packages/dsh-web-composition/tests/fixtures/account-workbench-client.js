@@ -53,6 +53,9 @@ window.__ModuleLoader__.load({
           generation: () => ctx.connection.generation.getSnapshot()?.id ?? null,
           setTheme: (mode) => ctx.theme.setTheme(mode),
           openMain: () => ctx.layout.selectPanel(id),
+          cancelNavigation: () => {
+            ctx.layout.beginNavigation();
+          },
         };
         return () => {
           off();

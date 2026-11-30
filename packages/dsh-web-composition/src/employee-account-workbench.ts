@@ -101,7 +101,11 @@ export function bindEmployeeAccountWorkbench(
       let sidebarSnapshot: EmployeeSidebarSnapshot | null = null;
       let selected: EmployeeAccountActiveRoot | null = null;
       let request:
-        | { controller: AbortController; creating?: DEntrySelectionInput }
+        | {
+            controller: AbortController;
+            signal: AbortSignal;
+            creating?: DEntrySelectionInput;
+          }
         | undefined;
       let error: string | undefined;
       let withdrawn = false;
@@ -303,20 +307,21 @@ export function bindEmployeeAccountWorkbench(
           request?.creating?.workspaceId === selection.workspaceId &&
           request.creating.employeeInstanceId ===
             selection.employeeInstanceId &&
-          !request.controller.signal.aborted
+          !request.signal.aborted
         )
           return;
         request?.controller.abort();
         const current = new AbortController();
-        request = {
-          controller: current,
-          ...(create && { creating: selection }),
-        };
         const signal = AbortSignal.any([
           active,
           current.signal,
           ...(initial ? [] : [native.layout.beginNavigation()]),
         ]);
+        request = {
+          controller: current,
+          signal,
+          ...(create && { creating: selection }),
+        };
         if (initial) {
           const openedPanel = () => {
             if (native.layout.panelInfo.getSnapshot().activePanelId !== null)
