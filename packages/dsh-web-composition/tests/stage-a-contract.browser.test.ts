@@ -8,7 +8,10 @@ import { startInstalledProfile } from './installed-profile';
 
 declare global {
   interface Window {
-    __allriceStageAContract?: { openSession(sessionId: string): void };
+    __allriceStageAContract?: {
+      hasSession(sessionId: string): boolean;
+      openSession(sessionId: string): void;
+    };
   }
 }
 
@@ -191,7 +194,11 @@ suite('MET-299 Stage A public native upgrade contract', () => {
             carriers.push(new URL(socket.url()).pathname),
           );
           await page.goto(host.origin);
-          await page.waitForFunction(() => !!window.__allriceStageAContract);
+          await page.waitForFunction(
+            (sessionId) =>
+              window.__allriceStageAContract?.hasSession(sessionId),
+            passed.original.sessionId,
+          );
           await page.evaluate(
             (sessionId) =>
               window.__allriceStageAContract!.openSession(sessionId),

@@ -2,12 +2,14 @@
 window.__ModuleLoader__.load({
   id: '@allrice/composition-test-fixture',
   factory: (require) => ({
-    inject: ['slots', 'layout', 'uiWorkspace'],
+    inject: ['slots', 'layout', 'uiWorkspace', 'sessions'],
     apply(ctx) {
       const React = require('react');
       const key = 'stage-a-contract';
       ctx.effect(() => {
         const fixture = {
+          hasSession: (sessionId) =>
+            ctx.sessions.list.getSnapshot().byId[sessionId] !== undefined,
           openSession: (sessionId) => ctx.uiWorkspace.openSession(sessionId),
         };
         window.__allriceStageAContract = fixture;
