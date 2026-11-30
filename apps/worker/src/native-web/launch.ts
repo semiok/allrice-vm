@@ -153,6 +153,13 @@ export async function prepareNativeWebLaunch(
   commandMemory?: ReturnType<typeof createPersonVmDshCommandMemoryPatch>,
   modelAdapter?: NativeWebModelAdapter,
 ): Promise<NativeWebLaunchPlan> {
+  const principalBinding: PersonVmBinding = {
+    organizationId: binding.organizationId,
+    personId: binding.personId,
+    vmId: binding.vmId,
+    instanceId: binding.instanceId,
+    leaseEpoch: binding.leaseEpoch,
+  };
   let origin: URL, publicUrl: URL;
   if (config.nativeMemoryEnabled && !modelAdapter)
     throw new PersonVmError('PROVIDER_FAILED');
@@ -309,7 +316,7 @@ export async function prepareNativeWebLaunch(
     };
   }
   return Object.freeze({
-    binding: Object.freeze({ ...binding }),
+    binding: Object.freeze(principalBinding),
     auth,
     files: Object.freeze([
       { path: plugin, contents: ownerSource, mode: 0o600 },
@@ -404,7 +411,7 @@ export function apply(ctx, config) {
                 name: `file://${principalPlugin}`,
                 config: {
                   profile: config.account?.profiles ?? config.principalProfile,
-                  binding,
+                  binding: principalBinding,
                   moduleBase: config.cliPath,
                 },
               },

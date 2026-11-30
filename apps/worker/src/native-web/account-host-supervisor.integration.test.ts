@@ -1247,7 +1247,7 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
       code: 'authorization_denied',
     });
     const laneHost = { close: vi.fn(async () => {}) };
-    const selectLane = vi.fn(async (_lane: 'legacy' | 'account') => laneHost);
+    const selectLane = vi.fn(async () => laneHost);
     await expect(
       startCurrentDEntryPersonVmHost(signal(), selectLane),
     ).resolves.toBe(laneHost);

@@ -83,8 +83,13 @@ export function createProductionAccountWorkbench(input: {
       recover: input.recover,
       onSupervisorError: report,
       async onReady(guest, signal) {
-        if (!guest.revoked || !guest.scheduleRetirement)
+        if (
+          !guest.revoked ||
+          !guest.scheduleRetirement ||
+          !guest.startTaskObserver
+        )
           throw Error('D_ENTRY_ACCOUNT_SCHEDULE_CONTROL_UNAVAILABLE');
+        await guest.startTaskObserver(signal);
         await scheduleOwner.ready(
           {
             host: guest.host,

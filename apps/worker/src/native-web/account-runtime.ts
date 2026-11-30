@@ -45,6 +45,7 @@ export type StageAAccountGuestControl = Readonly<{
   host: DEntryAccountHostKey;
   jobId: string;
   revoked?: AbortSignal;
+  startTaskObserver?(signal: AbortSignal): Promise<void>;
   scheduleRetirement?: Readonly<{
     active(
       signal: AbortSignal,

@@ -113,6 +113,7 @@ export function createAccountTaskRuntime(input: {
 
   return {
     done,
+    revoked: lifetime,
     business,
     finish: dispatcher.finish,
     async close() {

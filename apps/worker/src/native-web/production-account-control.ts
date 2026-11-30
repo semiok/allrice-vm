@@ -278,6 +278,10 @@ export function createProductionStageAAccountControl(input: {
       host: entry.host,
       jobId: job.jobId,
       revoked: owner.revoked,
+      async startTaskObserver(signal) {
+        await assertExact(entry, signal);
+        taskRuntime(entry, guest, owner).revoked.throwIfAborted();
+      },
       sessions,
       history: {
         async rename(id, title, signal) {
@@ -902,7 +906,12 @@ export function createProductionStageAAccountControl(input: {
       if (entry.failure || entry.owner?.revoked.aborted) throw denied();
       const current = await input.store.read(binding.personId);
       if (entry.model && current?.phase === 'running') {
+        const { guest, owner } = entry;
+        if (!guest || !owner) throw denied();
         await assertExact(entry, active);
+        // A scheduled turn may reach the gateway without ever opening a
+        // page. Its accepted task needs a live owner for terminal release.
+        taskRuntime(entry, guest, owner).revoked.throwIfAborted();
         return entry.model;
       }
       await delay(25, undefined, { signal: active, ref: false });
