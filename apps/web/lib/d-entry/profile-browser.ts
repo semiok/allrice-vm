@@ -1,4 +1,5 @@
 import { borrowPageMux, type NativePageSocket } from './page-mux-client';
+import { parseRemoteStreamClientMessage } from '@deepseek-ai/dsh-api-gateway/stream-protocol';
 import {
   DEntryPageBorrowSchema,
   DEntryPageSwitchResultSchema,
@@ -34,6 +35,7 @@ import {
   pendingPageResult,
 } from './page-carrier';
 import {
+  pageInitialRootOpened,
   pageNativeThreadRegistered,
   pageSkillsRefreshed,
   pageThreadScope,
@@ -266,6 +268,35 @@ export function nativeProfileDocument(
   const graphRev = container.dataset.graphRev!;
   const releasedBundle = releasedBundleResolver(container.dataset);
   const lifetime = new AbortController();
+  // rc.2 restores after both catalogs become ready. Hold only the initial
+  // Workspace read until the native UI has opened the authenticated root.
+  // Session catalog, history, auth and every other stream remain independent.
+  let initialRootOpened = false;
+  let deferredWorkspace:
+    { socket: NativePageSocket; id: string; data: string } | undefined;
+  container.ownerDocument.addEventListener(
+    pageInitialRootOpened,
+    (event) => {
+      const detail = (
+        event as CustomEvent<{ scopeId: string; nativeSessionId: string }>
+      ).detail;
+      if (
+        detail?.scopeId !== scopeId ||
+        detail.nativeSessionId !== nativeSessionId
+      )
+        return;
+      initialRootOpened = true;
+      const deferred = deferredWorkspace;
+      deferredWorkspace = undefined;
+      if (
+        deferred &&
+        deferred.socket === peer &&
+        deferred.socket.readyState === WebSocket.OPEN
+      )
+        deferred.socket.send(deferred.data);
+    },
+    { signal: lifetime.signal },
+  );
   let authority = {
     scopeId,
     selection,
@@ -296,6 +327,7 @@ export function nativeProfileDocument(
   };
   const cancel = () => {
     lifetime.abort();
+    deferredWorkspace = undefined;
     authority.lifetime.abort();
     authority.pluginLifetime.abort();
     earlyBundles?.cancel();
@@ -706,7 +738,35 @@ export function nativeProfileDocument(
             );
           }),
         );
-        return socket;
+        return {
+          get readyState() {
+            return socket.readyState;
+          },
+          close: socket.close.bind(socket),
+          addEventListener: socket.addEventListener.bind(socket),
+          removeEventListener: socket.removeEventListener.bind(socket),
+          send(data: Parameters<NativePageSocket['send']>[0]) {
+            if (!initialRootOpened && typeof data === 'string') {
+              const frame = parseRemoteStreamClientMessage(data);
+              if (
+                frame.type === 'open' &&
+                frame.endpoint === 'workspace/follow'
+              ) {
+                deferredWorkspace = { socket, id: frame.streamId, data };
+                return;
+              }
+              if (
+                deferredWorkspace?.socket === socket &&
+                deferredWorkspace.id === frame.streamId
+              ) {
+                if (frame.type === 'end' || frame.type === 'cancel')
+                  deferredWorkspace = undefined;
+                return;
+              }
+            }
+            socket.send(data);
+          },
+        } satisfies NativePageSocket;
       },
       loadBundle(reference: string) {
         return owned(
