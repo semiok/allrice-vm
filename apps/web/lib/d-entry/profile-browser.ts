@@ -1,4 +1,8 @@
-import { borrowPageMux, type NativePageSocket } from './page-mux-client';
+import {
+  borrowPageMux,
+  nativePageSocketOpen,
+  type NativePageSocket,
+} from './page-mux-client';
 import { parseRemoteStreamClientMessage } from '@deepseek-ai/dsh-api-gateway/stream-protocol';
 import {
   DEntryPageBorrowSchema,
@@ -291,7 +295,7 @@ export function nativeProfileDocument(
       if (
         deferred &&
         deferred.socket === peer &&
-        deferred.socket.readyState === WebSocket.OPEN
+        deferred.socket.readyState === nativePageSocketOpen
       )
         deferred.socket.send(deferred.data);
     },
