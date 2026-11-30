@@ -11,7 +11,7 @@ import uuid
 import storage
 from engine import JOURNAL, old_open, run_cutover
 from rehearse import FAULTS, Fixture, exercise
-from storage import Blocked, LAYOUT, LocalStorage, PRIVATE_BACKING, PRIVATE_TARGET
+from storage import Blocked, LAYOUT, LocalStorage, PRIVATE_BACKING, PRIVATE_TARGET, digest
 
 
 class Cutover(unittest.TestCase):
@@ -308,6 +308,15 @@ class Cutover(unittest.TestCase):
             run_cutover(earlier, f.store, f.control, clock=lambda: next(times))
         self.assertEqual(f.gate(), old_open(earlier))
         journal = f.read(JOURNAL)
+        def audit_path(receipt):
+            return f"expired-unstarted-{earlier.cutover_id}-{digest(receipt)}.json"
+
+        # Simulate a crash after saving the audit copy, then an old-plan retry.
+        with f.store.locked():
+            f.store.write(audit_path(journal), journal)
+        with self.assertRaisesRegex(Blocked, "retention must end after the new freeze"):
+            run_cutover(earlier, f.store, f.control, clock=lambda: earlier.retain_until)
+        retried = f.read(JOURNAL)
         replacement = dataclasses.replace(
             earlier, cutover_id=str(uuid.uuid4()), retain_until=earlier.retain_until + 86400,
         )
@@ -317,16 +326,19 @@ class Cutover(unittest.TestCase):
             "awaiting-approval",
         )
         self.closed(f)
-        self.assertEqual(f.read(f"expired-unstarted-{earlier.cutover_id}.json"), journal)
+        self.assertEqual(f.read(audit_path(journal)), journal)
+        self.assertEqual(f.read(audit_path(retried)), retried)
 
     def test_completed_clear_can_be_reconciled_without_resigning(self):
-        f = self.fixture()
-        token = self.approve(f)
-        f.crash("after-clear-complete", token)
-        self.closed(f)
-        self.assertEqual(f.read(JOURNAL)["next"], "dispose")
-        self.assertEqual(f.run()["status"], "complete")
-        self.assertEqual(f.read(JOURNAL)["receipts"]["dispose"]["approval"], token[0]["id"])
+        for point in ("after-clear-final-removal", "after-clear-complete"):
+            with self.subTest(point=point), tempfile.TemporaryDirectory(dir=self.parent) as root:
+                f = Fixture(root, "clear")
+                token = self.approve(f)
+                f.crash(point, token)
+                self.closed(f)
+                self.assertEqual(f.read(JOURNAL)["next"], "dispose")
+                self.assertEqual(f.run()["status"], "complete")
+                self.assertEqual(f.read(JOURNAL)["receipts"]["dispose"]["approval"], token[0]["id"])
 
     def test_exclusive_storage_namespace_requires_independent_proof(self):
         f = self.fixture()

@@ -367,7 +367,8 @@ class LocalStorage:
         with directory(plan.new_name, destination) as target:
             remaining = self._check_remaining(target, approved, subset=plan.mode == "clear")
             if plan.mode == "clear":
-                for relative in sorted(remaining, key=lambda name: (-name.count("/"), name)):
+                removal_order = sorted(remaining, key=lambda name: (-name.count("/"), name))
+                for relative in removal_order:
                     directory_names = relative.split("/")
                     with contextlib.ExitStack() as stack:
                         parent = target
@@ -387,6 +388,8 @@ class LocalStorage:
                             os.rmdir(name, dir_fd=parent)
                         else:
                             os.unlink(name, dir_fd=parent)
+                        if relative == removal_order[-1]:
+                            inject("after-clear-final-removal")
                         os.fsync(parent)
                         inject("after-clear-entry")
             os.fsync(target)
@@ -403,6 +406,8 @@ class LocalStorage:
             entries = self._check_remaining(target, approved, subset=plan.mode == "clear")
             if plan.mode == "clear" and entries:
                 raise Blocked("clear receipt still has legacy files")
+            if plan.mode == "clear":
+                os.fsync(target)
             return {
                 "location": plan.disposition_path,
                 "mode": plan.mode,

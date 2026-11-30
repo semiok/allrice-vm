@@ -22,6 +22,7 @@ FAULTS = (
     "after-drain",
     "after-retire-rename",
     "after-clear-entry",
+    "after-clear-final-removal",
     "after-clear-complete",
     "after-generation-marker",
     "after-generation-rename",
@@ -39,6 +40,9 @@ class FixtureControl:
     def __init__(self, store, plan):
         self.store = store
         self.plan = plan
+        volume = Path(store.base).stat()
+        self.volume_uid = volume.st_uid
+        self.volume_gid = volume.st_gid
         self.key = secrets.token_bytes(32)
         self.old_writer_busy = False
         self.old_schedule_unknown = False
@@ -115,12 +119,12 @@ class FixtureControl:
             return {"path": filename, "device": actual.st_dev, "inode": actual.st_ino}
 
         def guest_directory(backing):
-            # Exercise explicit ID mapping on both macOS and Linux. Only the
-            # isolated fixture operator maps to the synthetic Guest root.
+            # Map the isolated volume owner, including the inherited BSD
+            # directory group, to the synthetic Guest root.
             info = (root / backing).lstat()
             return {
-                "uid": 0 if info.st_uid == os.geteuid() else -1,
-                "gid": 0 if info.st_gid == os.getegid() else -1,
+                "uid": 0 if info.st_uid == self.volume_uid else -1,
+                "gid": 0 if info.st_gid == self.volume_gid else -1,
                 "mode": stat.S_IMODE(info.st_mode),
             }
 

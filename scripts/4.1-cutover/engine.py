@@ -160,7 +160,7 @@ def replace_expired_unstarted(plan, store, control, recorded, clock):
         return recorded
     if plan.mode == "archive" and plan.retain_until <= clock():
         raise Blocked("archive retention must end after the new freeze")
-    audit_name = f"expired-unstarted-{previous.cutover_id}.json"
+    audit_name = f"expired-unstarted-{previous.cutover_id}-{digest(recorded)}.json"
     earlier = store.read(audit_name)
     if earlier is None:
         store.write(audit_name, recorded)
