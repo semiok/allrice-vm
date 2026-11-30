@@ -1,6 +1,6 @@
 import type { DEntrySelectionInput } from '@allrice/contracts';
 
-export const employeeFrameLimit = 3;
+export const employeeFrameLimit = 5;
 
 type EmployeeFrameRequest = {
   selection: DEntrySelectionInput;

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   emptyEmployeeFramePool,
+  employeeFrameLimit,
   updateEmployeeFramePool,
 } from './employee-frame-pool';
 
@@ -47,20 +48,25 @@ describe('employee workbench frame pool', () => {
     const a = state.open('a');
     const b = state.open('b');
     const c = state.open('c');
+    const d = state.open('d');
+    const e = state.open('e');
+    expect(employeeFrameLimit).toBe(5);
     expect(state.select('a')?.id).toBe(a);
     expect(state.pool.visible).toBe(a);
-    expect(state.select('d')).toBeUndefined();
+    expect(state.select('f')).toBeUndefined();
     expect(state.pool.frames.map(({ id, phase }) => [id, phase])).toEqual([
       [a, 'ready'],
       [b, 'closing'],
       [c, 'ready'],
+      [d, 'ready'],
+      [e, 'ready'],
     ]);
     state.apply({ type: 'joined', id: b, confirmed: true });
-    const d = state.pool.frames.find((frame) => frame.query === 'd')!;
-    expect(d.phase).toBe('opening');
+    const f = state.pool.frames.find((frame) => frame.query === 'f')!;
+    expect(f.phase).toBe('opening');
     expect(state.pool.visible).toBe(a);
-    state.apply({ type: 'ready', id: d.id });
-    expect(state.pool.visible).toBe(d.id);
+    state.apply({ type: 'ready', id: f.id });
+    expect(state.pool.visible).toBe(f.id);
   });
 
   it('ignores late readiness when the user abandons a cold employee', () => {

@@ -293,7 +293,11 @@ export function EmployeeOuterSidebar({
     fallback?: () => void,
     opener?: HTMLElement,
   ) {
-    if (pending || dialogOpen || !principal) return;
+    if (dialogOpen || !principal) return;
+    if (pending) {
+      fallback?.();
+      return;
+    }
     if (drawer) {
       const employee = readAnchor();
       setDrawer(false);
@@ -343,7 +347,7 @@ export function EmployeeOuterSidebar({
         className={styles.sidebar}
         data-collapsed={railCollapsed || undefined}
         hidden={isCompact && !drawerOpen}
-        inert={pending || settingsOpen || dialogOpen}
+        inert={settingsOpen || dialogOpen}
       >
         {workspace && management && (
           <ChatSidebarFrame
@@ -370,26 +374,6 @@ export function EmployeeOuterSidebar({
                 archive={management.archive}
                 collapsed={railCollapsed}
                 onDetails={management.openDetails}
-                onEmployeeNavigate={(employeeInstanceId) => {
-                  if (!employeeChoice(workspace, employeeInstanceId)) return;
-                  if (selection.employeeInstanceId === employeeInstanceId) {
-                    workbenchAction('conversation');
-                    return;
-                  }
-                  const first = workspace.sessions.find(
-                    (session) =>
-                      sessionEmployeeKey(session) === employeeInstanceId,
-                  );
-                  navigate(
-                    {
-                      workspaceId: workspace.workspaceId,
-                      employeeInstanceId,
-                      threadId: first?.id,
-                    },
-                    !first,
-                    true,
-                  );
-                }}
                 onSelectSession={(threadId) => {
                   const session = workspace.sessions.find(
                     ({ id }) => id === threadId,
@@ -458,7 +442,7 @@ export function EmployeeOuterSidebar({
         {isCompact && principal && (
           <div
             className={styles.toolbar}
-            inert={pending || drawerOpen || settingsOpen || dialogOpen}
+            inert={drawerOpen || settingsOpen || dialogOpen}
           >
             <Button
               ref={menu}

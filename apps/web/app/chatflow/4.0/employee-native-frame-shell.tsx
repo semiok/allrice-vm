@@ -52,6 +52,7 @@ type Controller = {
   archive(id: string, stop: boolean): Promise<Response>;
   archiveEmployee(): void;
   select(selection: DEntrySelectionInput, reopen: boolean): void;
+  selectRetained(selection: DEntrySelectionInput): boolean;
   restore(query: string): void;
 };
 type RecoverSelection = (signal: AbortSignal) => Promise<string | undefined>;
@@ -71,7 +72,9 @@ export type EmployeeFrameOwner = {
     reopen: boolean,
     resumeEmployee: boolean,
   ): void;
-  route(query: string, push?: boolean): void;
+  route(query: string, push?: boolean, creationRequestId?: string): void;
+  retainedSelectionCurrent(selection: DEntrySelectionInput): boolean;
+  retainedCreationCurrent(requestId: string): boolean;
   foregroundSelectionChanged(): void;
   directoryChanged(beforeReady?: boolean): void;
   workbenchState(state: Record<string, unknown>): void;
@@ -100,6 +103,15 @@ type Intent = {
   fromHistory?: boolean;
 };
 
+type RetainedSelection = {
+  id: number;
+  intent: Intent;
+  creationRequestId?: string;
+  started?: boolean;
+  confirmedQuery?: string;
+  timer?: number;
+};
+
 const entryPath = '/chatflow/4.0';
 
 export function readFrameIntent(query: string): Intent | undefined {
@@ -123,7 +135,10 @@ export function EmployeeNativeFrameShell({
     owner: EmployeeFrameOwner,
     pendingArea: HTMLElement | null,
   ): ReactNode;
-  fallback(state: 'warming' | 'failed' | 'unknown'): ReactNode;
+  fallback(
+    state: 'warming' | 'failed' | 'unknown',
+    stop?: () => void,
+  ): ReactNode;
 }) {
   const [pool, setPool] = useState(() =>
     updateEmployeeFramePool(emptyEmployeeFramePool(), {
@@ -133,6 +148,8 @@ export function EmployeeNativeFrameShell({
   );
   const current = useRef(pool);
   const lastIntent = useRef(initial);
+  const retainedSelection = useRef<RetainedSelection | undefined>(undefined);
+  const focusRetained = useRef<number | undefined>(undefined);
   const propQuery = useRef(initial.query);
   const directory = useRef(
     new Map<
@@ -171,7 +188,7 @@ export function EmployeeNativeFrameShell({
   interactionBlocked.current = drawer || blockedByDialog;
   const [automationsOpen, setAutomationsOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [sessionCreateFailed, setSessionCreateFailed] = useState(false);
+  const [selectionFailure, setSelectionFailure] = useState<'create' | 'open'>();
   const [workbenchRevision, setWorkbenchRevision] = useState(0);
   const settingsReturn = useRef<{ entry: number; target: HTMLElement } | null>(
     null,
@@ -232,43 +249,33 @@ export function EmployeeNativeFrameShell({
       if (frame.phase === 'ready') refreshDirectory(frame.id);
   }, [outerSidebar, refreshDirectory]);
 
-  const publish = useCallback(
-    (id: number, intent: Intent, push: boolean) => {
-      const record = directory.current.get(id);
-      if (!record) return;
-      if (intent.fromHistory) {
-        record.controller.restore(intent.query);
-        return;
-      }
-      reportURL(record.query, push);
-      const selected = readFrameIntent(record.query);
-      if (outerSidebar && selected) {
-        directoryAnchor.current = selected.selection.employeeInstanceId;
-        if (intent.resumeEmployee) setDisplayed(selected.selection);
-        record.controller.command({ action: 'conversation' });
-      }
-      if (
-        selected &&
-        !intent.resumeEmployee &&
-        (outerSidebar ||
-          intent.selection.threadId !== selected.selection.threadId ||
-          !intent.selection.threadId)
-      )
-        record.controller.select(intent.selection, !!intent.reopen);
-    },
-    [outerSidebar],
-  );
+  const cancelRetainedSelection = useCallback((restoreHistory = false) => {
+    const attempt = retainedSelection.current;
+    window.clearTimeout(attempt?.timer);
+    retainedSelection.current = undefined;
+    if (
+      restoreHistory &&
+      attempt?.intent.fromHistory &&
+      location.search === '?' + attempt.intent.query
+    ) {
+      const visible = current.current.visible;
+      const record =
+        visible === undefined ? undefined : directory.current.get(visible);
+      if (record) reportURL(record.query, false);
+    }
+  }, []);
 
   const resetLogin = useCallback(() => {
     if (replacingLogin.current) return;
     replacingLogin.current = true;
+    cancelRetainedSelection();
     if (outerSidebar) {
       principalRef.current = undefined;
       setPrincipal(undefined);
     }
     archivedThreads.current.clear();
     update({ type: 'reset' });
-  }, [outerSidebar, update]);
+  }, [cancelRetainedSelection, outerSidebar, update]);
 
   const confirmLogin = useCallback(async () => {
     const signal = lifetime.current?.signal;
@@ -300,11 +307,177 @@ export function EmployeeNativeFrameShell({
     [confirmLogin],
   );
 
+  const publish = useCallback(
+    (id: number, intent: Intent, push: boolean) => {
+      const record = directory.current.get(id);
+      if (!record) return;
+      if (intent.fromHistory) {
+        record.controller.restore(intent.query);
+        return;
+      }
+      reportURL(record.query, push);
+      const selected = readFrameIntent(record.query);
+      if (!selected) return;
+      const target = intent.selection.threadId;
+      if (outerSidebar) {
+        directoryAnchor.current = selected.selection.employeeInstanceId;
+        if (intent.resumeEmployee || !target) setDisplayed(selected.selection);
+        record.controller.command({ action: 'conversation' });
+      }
+      if (
+        intent.resumeEmployee ||
+        (!outerSidebar && target && target === selected.selection.threadId)
+      )
+        return;
+      const select = () =>
+        record.controller.select(intent.selection, !!intent.reopen);
+      select();
+    },
+    [outerSidebar],
+  );
+
+  const failRetainedSelection = useCallback(
+    (attempt: RetainedSelection) => {
+      if (retainedSelection.current !== attempt) return;
+      cancelRetainedSelection(true);
+      setSelectionFailure(attempt.creationRequestId ? 'create' : 'open');
+    },
+    [cancelRetainedSelection],
+  );
+
+  const promoteRetainedSelection = useCallback(
+    (attempt: RetainedSelection) => {
+      const query = attempt.confirmedQuery;
+      const confirmed = query && readFrameIntent(query);
+      if (!confirmed || interactionBlocked.current) return;
+      void confirmLogin()
+        .then((currentLogin) => {
+          if (retainedSelection.current !== attempt) return;
+          if (
+            !currentLogin ||
+            directory.current.get(attempt.id)?.query !== query ||
+            !current.current.frames.some(
+              ({ id, phase }) => id === attempt.id && phase === 'ready',
+            )
+          )
+            return failRetainedSelection(attempt);
+          if (interactionBlocked.current) return;
+          const next = update({ type: 'select', request: confirmed });
+          if (next.visible !== attempt.id || next.wanted)
+            return failRetainedSelection(attempt);
+          cancelRetainedSelection();
+          lastIntent.current = confirmed;
+          focusRetained.current = attempt.id;
+          directoryAnchor.current = confirmed.selection.employeeInstanceId;
+          setDisplayed(confirmed.selection);
+          setSelectionFailure(undefined);
+          reportURL(confirmed.query, !attempt.intent.fromHistory);
+        })
+        .catch(() => failRetainedSelection(attempt));
+    },
+    [cancelRetainedSelection, confirmLogin, failRetainedSelection, update],
+  );
+
+  useEffect(() => {
+    const attempt = retainedSelection.current;
+    if (!drawer && !blockedByDialog && attempt?.confirmedQuery)
+      promoteRetainedSelection(attempt);
+  }, [drawer, blockedByDialog, promoteRetainedSelection]);
+
   const request = useCallback(
     (intent: Intent) => {
       if (replacingLogin.current || leavingWorkspace.current) return;
+      const preparing = retainedSelection.current;
+      const cold = current.current.wanted;
+      const creating = preparing?.creationRequestId
+        ? preparing.intent.selection
+        : cold && new URLSearchParams(cold.query).has('new')
+          ? cold.selection
+          : undefined;
+      if (
+        creating &&
+        !intent.selection.threadId &&
+        !intent.fromHistory &&
+        !intent.reopen &&
+        !intent.resumeEmployee &&
+        intent.selection.workspaceId === creating.workspaceId &&
+        intent.selection.employeeInstanceId === creating.employeeInstanceId
+      )
+        return;
+      cancelRetainedSelection();
+      setSelectionFailure(undefined);
       const revision = ++selectionRevision.current;
       const select = () => {
+        const pool = current.current;
+        const { selection } = intent;
+        const retained =
+          outerSidebar &&
+          (!intent.fromHistory || !!selection.threadId) &&
+          !intent.resumeEmployee &&
+          !intent.reopen &&
+          pool.frames.find(
+            (frame) =>
+              frame.id !== pool.visible &&
+              frame.phase === 'ready' &&
+              frame.selection.workspaceId === selection.workspaceId &&
+              frame.selection.employeeInstanceId ===
+                selection.employeeInstanceId,
+          );
+        const record = retained && directory.current.get(retained.id);
+        if (retained && record) {
+          // Keep the current conversation on screen until the retained pane
+          // confirms its target thread or its correlated native creation.
+          const attempt: RetainedSelection = {
+            id: retained.id,
+            intent,
+            creationRequestId: selection.threadId
+              ? undefined
+              : crypto.randomUUID(),
+          };
+          retainedSelection.current = attempt;
+          setDrawer(false);
+          if (pool.wanted && pool.visible !== undefined) {
+            const foreground = directory.current.get(pool.visible);
+            const visible = foreground && readFrameIntent(foreground.query);
+            if (visible) {
+              lastIntent.current = visible;
+              setDisplayed(visible.selection);
+              update({ type: 'select', request: visible });
+            }
+          }
+          void confirmLogin()
+            .then((confirmed) => {
+              if (retainedSelection.current !== attempt) return;
+              if (!confirmed) return failRetainedSelection(attempt);
+              if (
+                !current.current.frames.some(
+                  ({ id, phase }) => id === retained.id && phase === 'ready',
+                ) ||
+                directory.current.get(retained.id) !== record
+              )
+                return failRetainedSelection(attempt);
+              attempt.started = true;
+              const started = attempt.creationRequestId
+                ? record.controller.command({
+                    action: 'new-session',
+                    requestId: attempt.creationRequestId,
+                  })
+                : record.controller.selectRetained(selection);
+              if (!started) failRetainedSelection(attempt);
+              else
+                attempt.timer = window.setTimeout(() => {
+                  if (
+                    retainedSelection.current !== attempt ||
+                    attempt.confirmedQuery
+                  )
+                    return;
+                  if (attempt.creationRequestId) setSelectionFailure('open');
+                  else failRetainedSelection(attempt);
+                }, 15_000);
+            })
+            .catch(() => failRetainedSelection(attempt));
+          return;
+        }
         lastIntent.current = intent;
         if (outerSidebar) {
           setDisplayed(intent.selection);
@@ -365,7 +538,16 @@ export function EmployeeNativeFrameShell({
         },
       );
     },
-    [outerSidebar, publish, refreshDirectory, resetLogin, update],
+    [
+      cancelRetainedSelection,
+      confirmLogin,
+      failRetainedSelection,
+      outerSidebar,
+      publish,
+      refreshDirectory,
+      resetLogin,
+      update,
+    ],
   );
 
   useEffect(() => {
@@ -380,8 +562,9 @@ export function EmployeeNativeFrameShell({
     return () => {
       signal.abort();
       lifetime.current = null;
+      cancelRetainedSelection();
     };
-  }, [request]);
+  }, [cancelRetainedSelection, request]);
 
   useEffect(() => {
     if (propQuery.current !== initial.query) {
@@ -393,9 +576,10 @@ export function EmployeeNativeFrameShell({
   const leaveWorkspace = useCallback(
     (path: string) => {
       leavingWorkspace.current = path;
+      cancelRetainedSelection();
       update({ type: 'reset' });
     },
-    [update],
+    [cancelRetainedSelection, update],
   );
 
   const saveAppearance = useCallback(
@@ -541,9 +725,37 @@ export function EmployeeNativeFrameShell({
             directory.current.delete(id);
         };
       },
-      route(id: number, query: string, push?: boolean) {
+      route(
+        id: number,
+        query: string,
+        push?: boolean,
+        creationRequestId?: string,
+      ) {
         const record = directory.current.get(id);
         if (record) record.query = query;
+        const attempt = retainedSelection.current;
+        if (
+          attempt?.started &&
+          attempt.id === id &&
+          record &&
+          push !== undefined
+        ) {
+          const confirmed = readFrameIntent(query);
+          const requested = attempt.intent.selection;
+          if (
+            !confirmed?.selection.threadId ||
+            confirmed.selection.workspaceId !== requested.workspaceId ||
+            confirmed.selection.employeeInstanceId !==
+              requested.employeeInstanceId ||
+            (attempt.creationRequestId
+              ? creationRequestId !== attempt.creationRequestId
+              : confirmed.selection.threadId !== requested.threadId)
+          )
+            return;
+          attempt.confirmedQuery = query;
+          promoteRetainedSelection(attempt);
+          return;
+        }
         if (
           push !== undefined &&
           current.current.visible === id &&
@@ -554,8 +766,22 @@ export function EmployeeNativeFrameShell({
             const selected = readFrameIntent(query)?.selection;
             if (selected) setDisplayed(selected);
           }
-          reportURL(query, push);
+          if (!retainedSelection.current?.intent.fromHistory)
+            reportURL(query, push);
         }
+      },
+      retainedSelectionCurrent(id: number, selection: DEntrySelectionInput) {
+        const attempt = retainedSelection.current;
+        const target = attempt?.intent.selection;
+        return (
+          attempt?.id === id &&
+          !!attempt.started &&
+          !attempt.creationRequestId &&
+          target !== undefined &&
+          target.threadId === selection.threadId &&
+          target.workspaceId === selection.workspaceId &&
+          target.employeeInstanceId === selection.employeeInstanceId
+        );
       },
       directoryChanged(id: number, beforeReady?: boolean) {
         const source = directory.current.get(id);
@@ -574,16 +800,36 @@ export function EmployeeNativeFrameShell({
             .catch(() => {});
         }
       },
+      retainedCreationCurrent(id: number, requestId: string) {
+        const attempt = retainedSelection.current;
+        return (
+          attempt?.started === true &&
+          attempt.id === id &&
+          attempt.creationRequestId === requestId
+        );
+      },
       recordArchivedThread(threadId: string) {
         archivedThreads.current.add(threadId);
       },
       workbenchState(id: number, state: Record<string, unknown>) {
+        const attempt = retainedSelection.current;
+        if (
+          attempt?.id === id &&
+          (attempt.creationRequestId
+            ? state.sessionCreateFailed === true &&
+              state.creationRequestId === attempt.creationRequestId
+            : state.retainedThreadFailed === attempt.intent.selection.threadId)
+        )
+          failRetainedSelection(attempt);
+        if (state.sessionCreateFailed === true)
+          void confirmLogin().catch(() => {});
         if (current.current.visible !== id || current.current.wanted) return;
         if (typeof state.automationsOpen === 'boolean')
           setAutomationsOpen(state.automationsOpen);
         if (typeof state.settingsOpen === 'boolean')
           setSettingsOpen(state.settingsOpen);
-        if (state.sessionCreateFailed === true) setSessionCreateFailed(true);
+        if (state.sessionCreateFailed === true && !state.creationRequestId)
+          setSelectionFailure('create');
         const appearance = readWorkbenchAppearance(state.appearance);
         if (appearance) saveAppearance(appearance);
       },
@@ -604,6 +850,7 @@ export function EmployeeNativeFrameShell({
       },
       expectedLogin: () => loginSessionId.current,
       foregroundSelectionChanged() {
+        cancelRetainedSelection(true);
         ++selectionRevision.current;
       },
       wasThreadArchived(threadId: string) {
@@ -675,6 +922,8 @@ export function EmployeeNativeFrameShell({
       },
       joined(id: number, confirmed: boolean) {
         rememberedFocus.current.delete(id);
+        const attempt = retainedSelection.current;
+        if (attempt?.id === id) failRetainedSelection(attempt);
         if (!confirmed) setUnavailable('unknown');
         update({ type: 'joined', id, confirmed });
       },
@@ -684,10 +933,13 @@ export function EmployeeNativeFrameShell({
     }),
     [
       bindMemoryWrites,
+      cancelRetainedSelection,
       confirmLogin,
+      failRetainedSelection,
       invalidateDirectories,
       leaveWorkspace,
       outerSidebar,
+      promoteRetainedSelection,
       refreshDirectory,
       request,
       resetLogin,
@@ -744,7 +996,14 @@ export function EmployeeNativeFrameShell({
         frame.focus({ preventScroll: true });
       if (remembered?.isConnected && remembered.ownerDocument === doc)
         remembered.focus({ preventScroll: true });
+      else if (focusRetained.current === visible)
+        doc
+          .querySelector<HTMLElement>(
+            '[data-composer-input][contenteditable="true"]',
+          )
+          ?.focus({ preventScroll: true });
     }
+    if (focusRetained.current === visible) focusRetained.current = undefined;
     rememberControl(doc.activeElement);
     const remember = (event: FocusEvent) => rememberControl(event.target);
     doc.addEventListener('focusin', remember);
@@ -797,6 +1056,33 @@ export function EmployeeNativeFrameShell({
     settingsWasOpen.current = settingsOpen;
   }, [settingsOpen]);
 
+  const keepSidebarDuringWait = outerSidebar && !!principal;
+  const cancelUnopened =
+    keepSidebarDuringWait && !opening && pool.visible !== undefined
+      ? () => {
+          const id = current.current.visible;
+          const record =
+            id === undefined ? undefined : directory.current.get(id);
+          const visible = record && readFrameIntent(record.query);
+          if (visible) {
+            lastFocusedDocument.current = undefined;
+            request({ ...visible, resumeEmployee: true });
+          }
+        }
+      : undefined;
+  const wait = pending && (
+    <div
+      ref={setPendingArea}
+      data-employee-transition
+      className={keepSidebarDuringWait ? styles.paneTransition : undefined}
+      role={keepSidebarDuringWait ? 'region' : undefined}
+      aria-label={keepSidebarDuringWait ? '打开员工工作台' : undefined}
+    >
+      {(!opening || blocked || !pendingArea) &&
+        fallback(blocked ? 'unknown' : 'warming', cancelUnopened)}
+    </div>
+  );
+
   const workbench = (
     <div className={outerSidebar ? styles.outerFramePool : styles.framePool}>
       {pool.frames
@@ -814,14 +1100,12 @@ export function EmployeeNativeFrameShell({
           />
         ))}
       {foreground === undefined && !pending && fallback(unavailable)}
-      {pending && (
-        <EmployeeEntryTransition>
-          <div ref={setPendingArea} data-employee-transition>
-            {(!opening || blocked || !pendingArea) &&
-              fallback(blocked ? 'unknown' : 'warming')}
-          </div>
-        </EmployeeEntryTransition>
-      )}
+      {pending &&
+        (keepSidebarDuringWait ? (
+          wait
+        ) : (
+          <EmployeeEntryTransition>{wait}</EmployeeEntryTransition>
+        ))}
     </div>
   );
   if (!outerSidebar) return workbench;
@@ -835,6 +1119,7 @@ export function EmployeeNativeFrameShell({
   ) => {
     const visible = current.current.visible;
     if (current.current.wanted || visible === undefined) return false;
+    cancelRetainedSelection(true);
     const sent =
       directory.current.get(visible)?.controller.command({ action }) === true;
     if (sent && action === 'settings')
@@ -884,13 +1169,15 @@ export function EmployeeNativeFrameShell({
       }}
     >
       {workbench}
-      {sessionCreateFailed && (
+      {selectionFailure && (
         <div className={styles.reconnecting} role="alert">
-          暂时无法新建会话。
+          {selectionFailure === 'create'
+            ? '暂时无法新建会话。'
+            : '暂时无法打开这条会话。'}
           <Button
             size="sm"
             variant="ghost"
-            onClick={() => setSessionCreateFailed(false)}
+            onClick={() => setSelectionFailure(undefined)}
           >
             关闭
           </Button>
@@ -913,7 +1200,7 @@ export function EmployeeEntryTransition({ children }: { children: ReactNode }) {
   );
   // rc.2 Modal portals to document.body. Keep the waiting copy visible through
   // SSR and hydration, then give browser focus and keyboard ownership to Modal.
-  if (!canPortal) return children;
+  if (!canPortal) return <div className={styles.transition}>{children}</div>;
   return (
     <Modal
       open
@@ -938,7 +1225,17 @@ type Driver = {
     identity?: DEntryIdentity,
   ): void;
   register(id: number, query: string, controller: Controller): () => void;
-  route(id: number, query: string, push?: boolean): void;
+  route(
+    id: number,
+    query: string,
+    push?: boolean,
+    creationRequestId?: string,
+  ): void;
+  retainedSelectionCurrent(
+    id: number,
+    selection: DEntrySelectionInput,
+  ): boolean;
+  retainedCreationCurrent(id: number, requestId: string): boolean;
   foregroundSelectionChanged(): void;
   directoryChanged(id: number, beforeReady?: boolean): void;
   workbenchState(id: number, state: Record<string, unknown>): void;
@@ -994,7 +1291,12 @@ function FrameSlot({
         };
       },
       navigate: driver.navigate,
-      route: (query, push) => driver.route(frame.id, query, push),
+      route: (query, push, creationRequestId) =>
+        driver.route(frame.id, query, push, creationRequestId),
+      retainedSelectionCurrent: (selection) =>
+        driver.retainedSelectionCurrent(frame.id, selection),
+      retainedCreationCurrent: (requestId) =>
+        driver.retainedCreationCurrent(frame.id, requestId),
       foregroundSelectionChanged: driver.foregroundSelectionChanged,
       directoryChanged: (beforeReady) =>
         driver.directoryChanged(frame.id, beforeReady),

@@ -1,5 +1,9 @@
 import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
+import {
+  employeeColorPalette,
+  type EmployeePaletteColor,
+} from '@allrice/contracts';
 import { chromium, type Browser, type Page } from 'playwright-core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { startInstalledProfile } from './installed-profile';
@@ -16,7 +20,10 @@ declare global {
       openSession: (id: string) => void;
       officeUnavailable: () => string;
       startSession: (cwd: string) => Promise<void>;
-      selectFixtureEmployee: (id: 'gold' | 'orange') => void;
+      selectFixtureEmployee: (
+        id: 'gold' | 'orange',
+        accent?: EmployeePaletteColor,
+      ) => void;
       setTheme: (mode: 'light' | 'dark') => void;
     };
   }
@@ -286,6 +293,77 @@ suite('installed AllRice native Web composition', () => {
           animations: 'disabled',
         });
       };
+      const userMessage = page
+        .locator('[data-chat-flow-kind="user"]')
+        .getByText('请读取当前工作区的测试文件。', { exact: true });
+      const palette = Object.keys(
+        employeeColorPalette,
+      ) as EmployeePaletteColor[];
+      const contrasts: Record<string, number> = {};
+      for (const mode of ['light', 'dark'] as const) {
+        const backgrounds = new Set<string>();
+        for (const accent of palette) {
+          await page.evaluate(
+            ({ mode, accent }) => {
+              const fixture = window.__allriceCompositionTest!;
+              fixture.setTheme(mode);
+              fixture.selectFixtureEmployee('gold', accent);
+            },
+            { mode, accent },
+          );
+          const bubble = await userMessage.evaluate((text) => {
+            const canvas = document.createElement('canvas');
+            canvas.width = canvas.height = 1;
+            const color = canvas.getContext('2d')!;
+            const rgb = (css: string) => {
+              color.clearRect(0, 0, 1, 1);
+              color.fillStyle = css;
+              color.fillRect(0, 0, 1, 1);
+              return color.getImageData(0, 0, 1, 1).data;
+            };
+            const luminance = (data: Uint8ClampedArray) =>
+              [0.2126, 0.7152, 0.0722].reduce((sum, weight, index) => {
+                const channel = data[index]! / 255;
+                return (
+                  sum +
+                  weight *
+                    (channel <= 0.04045
+                      ? channel / 12.92
+                      : ((channel + 0.055) / 1.055) ** 2.4)
+                );
+              }, 0);
+            const textBrightness = luminance(rgb(getComputedStyle(text).color));
+            for (
+              let element: Element | null = text;
+              element;
+              element = element.parentElement
+            ) {
+              const style = getComputedStyle(element);
+              const pixels = rgb(style.backgroundColor);
+              if (pixels[3] !== 255) continue;
+              const fillBrightness = luminance(pixels);
+              return {
+                token: style.getPropertyValue('--dsw-specific-bubble').trim(),
+                background: [...pixels].join(','),
+                contrast:
+                  (Math.max(textBrightness, fillBrightness) + 0.05) /
+                  (Math.min(textBrightness, fillBrightness) + 0.05),
+              };
+            }
+            throw Error('Native user message bubble has no opaque background');
+          });
+          expect(bubble.token.toLowerCase()).toContain(
+            employeeColorPalette[accent].value.toLowerCase(),
+          );
+          expect(bubble.contrast, mode + '/' + accent).toBeGreaterThanOrEqual(
+            7,
+          );
+          backgrounds.add(bubble.background);
+          contrasts[mode + '/' + accent] = Number(bubble.contrast.toFixed(2));
+        }
+        expect(backgrounds.size).toBe(palette.length);
+      }
+      console.info('EMPLOYEE_BUBBLE_CONTRAST', JSON.stringify(contrasts));
       const status = page.locator('[data-chat-running]');
       expect(await status.getByRole('status').textContent()).toBe('思考中');
       expect(await status.locator('svg:visible').count()).toBe(0);

@@ -90,6 +90,17 @@
   height: 100%;
 }
 
+.paneTransition .status {
+  box-sizing: border-box;
+  min-height: 100%;
+}
+
+.paneTransition {
+  position: absolute;
+  inset: 0;
+  overflow: auto;
+}
+
 .foregroundFrame,
 .backgroundFrame {
   position: absolute;
