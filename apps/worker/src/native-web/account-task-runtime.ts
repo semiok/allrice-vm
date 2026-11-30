@@ -6,16 +6,21 @@ import type {
   RequestContext,
 } from '@allrice/contracts';
 import {
+  assertDEntryAccountHostWriter,
   assertDEntryCutoverOpen,
   createDEntryTaskQueue,
   DataAccessError,
-  type AuthorizeQueuedSchedule,
+  DEntryAccountHostFenceError,
   type createDEntryAccountHostStore,
 } from '@allrice/database';
 import { DEntryTaskEnqueueSchema } from '@allrice/contracts';
 import { clientRequestSchema } from '@deepseek-ai/dsh-client-connection';
 import { z } from 'zod';
 import { parseDEntryNativeInvocation } from '../d-entry/native-invocation.js';
+import {
+  createProductionDEntryBusiness,
+  type AccountBusinessProof,
+} from '../person-vm/production-dentry-business.js';
 import { createEmployeeTaskDispatcher } from './employee-task-queue.js';
 
 const denied = () => new DataAccessError('authorization_denied');
@@ -26,17 +31,17 @@ const prompt = z.object({
 
 type NativeTaskPorts = Omit<
   Parameters<typeof createEmployeeTaskDispatcher>[0],
-  'host' | 'queue' | 'lifetime'
+  'host' | 'queue' | 'lifetime' | 'scheduleAuthority'
 >;
 
-/** One A4 dispatcher for an authenticated A3 generation. A5 supplies the
- * source-specific schedule and recovery authority and the real inbox port. */
+/** One dispatcher per authenticated A3 generation. The Guest supplies native
+ * evidence and inbox operations. A5 uses the same writer for Run attribution. */
 export function createAccountTaskRuntime(input: {
   host: DEntryAccountHostKey;
   lifetime: AbortSignal;
   store: ReturnType<typeof createDEntryAccountHostStore>;
   ports: NativeTaskPorts;
-  authorizeSchedule: AuthorizeQueuedSchedule;
+  businessProof: AccountBusinessProof;
   authorizePrompt(
     context: RequestContext,
     sessionId: string,
@@ -48,8 +53,28 @@ export function createAccountTaskRuntime(input: {
   const queue = createDEntryTaskQueue(undefined, input.store, {
     requireCutover: true,
   });
+  const business = createProductionDEntryBusiness({
+    host: input.host,
+    lifetime,
+    session: input.ports.sessionNative,
+    proof: input.businessProof,
+    async assertHostCurrent(signal, tx) {
+      signal.throwIfAborted();
+      try {
+        if (tx) await assertDEntryAccountHostWriter(tx, input.host, true);
+        else await input.store.withWriter(input.host, async () => {});
+      } catch (error) {
+        if (error instanceof DEntryAccountHostFenceError) throw denied();
+        throw error;
+      }
+      signal.throwIfAborted();
+    },
+    withHostWriter: (operation) =>
+      input.store.withWriter(input.host, ({ tx }) => operation(tx)),
+  });
   const dispatcher = createEmployeeTaskDispatcher({
     ...input.ports,
+    scheduleAuthority: business.scheduleAuthority,
     host: input.host,
     lifetime,
     queue,
@@ -86,6 +111,8 @@ export function createAccountTaskRuntime(input: {
 
   return {
     done,
+    business,
+    finish: dispatcher.finish,
     async close() {
       closing.abort();
       await done;
@@ -95,11 +122,18 @@ export function createAccountTaskRuntime(input: {
       command: DEntryTaskEnqueue,
       signal: AbortSignal,
     ) {
+      const active = AbortSignal.any([signal, lifetime]);
       return queue.enqueueSchedule(
         address(sessionId),
         command,
-        input.authorizeSchedule,
-        AbortSignal.any([signal, lifetime]),
+        (tx, binding, occurrenceId) =>
+          business.scheduleAuthority.authorizeQueuedSchedule(
+            tx,
+            binding,
+            occurrenceId,
+            active,
+          ),
+        active,
       );
     },
     async prompt(

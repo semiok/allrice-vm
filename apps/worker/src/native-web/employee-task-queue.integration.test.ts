@@ -22,6 +22,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as database from '../../../../packages/database/src/core/client.ts';
 import { createRunAuthorityFixture } from '../../../../packages/database/src/run-authority.fixture.ts';
 import { createRuntimeFixtureDatabase } from '../../../../packages/database/src/runtime.fixture.ts';
+import { createAccountTaskRuntime } from './account-task-runtime.js';
 import { createEmployeeSessionAuthority } from './employee-session-authority.js';
 import {
   createEmployeeTaskDispatcher,
@@ -280,6 +281,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       fence,
       journal,
       sessionAuthority,
+      sessionNative,
       context,
       initial,
       login,
@@ -444,6 +446,62 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       message_id: receipt.messageId,
     });
   });
+
+  it('rolls back adoption without an A3 recovery decision and adopts the same native message once proved', async () => {
+    const f = await setup();
+    const queue = createDEntryTaskQueue(isolated.db, f.hostStore);
+    const job = await f.prompt(f.a);
+    const reserved = (await queue.reserve(f.initial))!;
+    const armed = (await queue.arm(f.initial, reserved, 'dispatch'))!;
+    const receipt = acceptance(armed);
+    await expect(queue.accepted(f.initial, armed, receipt)).resolves.toBe(true);
+    const replacement = await f.takeover(true);
+    const fences =
+      () => isolated.db`select generation,stage,message_id,cursor,superseded_by
+      from allrice_d_entry_account_execution_fences where execution_id=${job.id}`;
+
+    await expect(queue.recoverNext(replacement)).resolves.toBeNull();
+    expect(await f.state(job.id)).toBe('running');
+    expect(await fences()).toEqual([
+      expect.objectContaining({
+        generation: f.initial.generation,
+        stage: 'accepted',
+        message_id: receipt.messageId,
+        superseded_by: null,
+      }),
+    ]);
+    const [prior] = await f.hostStore.readRecoveryCandidates(replacement);
+    expect(prior?.executionId).toBe(job.id);
+    await f.hostStore.recordRecovery(replacement, prior!, {
+      state: 'resume-native',
+      cursor: receipt.cursor,
+    });
+    await expect(queue.recoverNext(replacement)).resolves.toMatchObject({
+      kind: 'reconcile',
+      task: {
+        id: job.id,
+        generation: replacement.generation,
+        attempt: { attemptId: receipt.attemptId, messageId: receipt.messageId },
+      },
+    });
+    expect(await f.state(job.id)).toBe('recovering');
+    expect(await fences()).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          generation: f.initial.generation,
+          superseded_by: replacement.generation,
+        }),
+        expect.objectContaining({
+          generation: replacement.generation,
+          stage: 'accepted',
+          message_id: receipt.messageId,
+          superseded_by: null,
+        }),
+      ]),
+    );
+    await expect(queue.recoverNext(replacement)).resolves.toBeNull();
+    expect(f.send).not.toHaveBeenCalled();
+  }, 30_000);
 
   it('linearizes cancellation against a claim and projects neither input nor native identifiers', async () => {
     const f = await setup();
@@ -1048,4 +1106,113 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       directory.roots.some((root) => root.threadId === first.threadId),
     ).toBe(false);
   });
+
+  it('uses A5 occurrence authority at schedule enqueue and again before the A4 native inbox write', async () => {
+    const f = await setup();
+    const gate = createDEntryCutoverGateStore(isolated.db);
+    if (!(await gate.read()).gate) {
+      const plan = {
+        cutoverId: randomUUID(),
+        generation: '41',
+        fence: randomUUID(),
+        plan: 'a'.repeat(64),
+      };
+      await gate.freeze(plan);
+      const receipt = 'b'.repeat(64);
+      await gate.openOnce(plan, receipt, async () => receipt);
+    }
+    const store = createDEntryAccountHostStore(isolated.db, undefined, {
+      requireCutover: true,
+    });
+    const queue = createDEntryTaskQueue(isolated.db, store, {
+      requireCutover: true,
+    });
+    await queue.configureAccount(f.initial.personId, 1);
+    await f.prompt(f.a);
+    const reserved = (await queue.reserve(f.initial))!;
+    const armed = (await queue.arm(f.initial, reserved, 'dispatch'))!;
+    const active = acceptance(armed);
+    await queue.accepted(f.initial, armed, active);
+    const trustedOccurrence = randomUUID();
+    const withdrawnOccurrence = randomUUID();
+    f.scheduled.set(trustedOccurrence, f.b.nativeSessionId);
+    f.scheduled.set(withdrawnOccurrence, f.b.nativeSessionId);
+    const deny = async () => {
+      throw new DataAccessError('authorization_denied');
+    };
+    const runtime = createAccountTaskRuntime({
+      host: f.initial,
+      lifetime: signal,
+      store,
+      authorizePrompt: deny,
+      businessProof: {
+        assertSource: deny,
+        assertBuiltinModule: deny,
+        async assertScheduleAdmission(occurrence, binding) {
+          if (f.scheduled.get(occurrence) !== binding.nativeSessionId)
+            await deny();
+        },
+      },
+      ports: {
+        sessionAuthority: f.sessionAuthority,
+        sessionNative: f.sessionNative,
+        recoveryAuthority: { withCurrent: deny },
+        nativeInbox: { send: f.send, observe: f.observe, resume: f.resume },
+      },
+    });
+    const enqueue = (nativeSessionId: string, requestId: string) =>
+      runtime.enqueueSchedule(
+        nativeSessionId,
+        { requestId, input: {} },
+        signal,
+      );
+    try {
+      await expect(
+        enqueue(f.a.nativeSessionId, trustedOccurrence),
+      ).rejects.toMatchObject({
+        code: 'authorization_denied',
+      });
+      const withdrawn = await enqueue(f.b.nativeSessionId, withdrawnOccurrence);
+      const accepted = await enqueue(f.b.nativeSessionId, trustedOccurrence);
+      await expect(
+        enqueue(f.b.nativeSessionId, trustedOccurrence),
+      ).resolves.toEqual(accepted);
+      expect(await f.state(withdrawn.id)).toBe('queued');
+      expect(await f.state(accepted.id)).toBe('queued');
+      expect(f.send).not.toHaveBeenCalled();
+      f.scheduled.delete(withdrawnOccurrence);
+      await expect(
+        queue.terminal(
+          f.initial,
+          armed,
+          'succeeded',
+          'fixture-terminal',
+          active,
+        ),
+      ).resolves.toBe(true);
+
+      await vi.waitFor(
+        async () => {
+          expect(await f.state(withdrawn.id)).toBe('failed');
+          expect(await f.state(accepted.id)).toBe('running');
+        },
+        { timeout: 6000 },
+      );
+      expect(f.send.mock.calls.map(([task]) => task.id)).toEqual([accepted.id]);
+      const [task] = f.send.mock.lastCall!;
+      const receipt = (await f.send.mock.results[0]!.value) as ReturnType<
+        typeof acceptance
+      >;
+      await expect(
+        runtime.finish(task, {
+          ...receipt,
+          kind: 'succeeded',
+          acceptance: receipt,
+        }),
+      ).resolves.toBe(true);
+      expect(await f.state(accepted.id)).toBe('succeeded');
+    } finally {
+      await runtime.close();
+    }
+  }, 30_000);
 });
