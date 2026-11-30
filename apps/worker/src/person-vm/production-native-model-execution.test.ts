@@ -13,6 +13,7 @@ import {
 } from '../native-web/prompt-observation.js';
 import type { openNativeWebOwner } from '../native-web/owner.js';
 import { installDEntryNativeOwnerPort } from '../d-entry/native-owner.js';
+import type { BusinessTransaction } from './production-dentry-business.js';
 import { createProductionPersonVmAuthority } from './production-authority.js';
 import { selectNativeMemoryConfiguration } from './production-native-memory.js';
 import {
@@ -463,6 +464,17 @@ it('resolves a durable account checkpoint without an in-memory prompt or a refre
   const context = login();
   const root = issue.root.nativeSessionId;
   const execution = { runId: randomUUID(), executionId: randomUUID() };
+  const readExecution = vi
+    .fn()
+    .mockResolvedValueOnce([{ id: execution.runId }])
+    .mockResolvedValueOnce([])
+    .mockResolvedValueOnce([{ id: execution.executionId }])
+    .mockResolvedValueOnce([]);
+  const tx = Object.assign(readExecution, {
+    json: (value: unknown) => value,
+    savepoint: (work: (tx: BusinessTransaction) => Promise<unknown>) =>
+      work(readExecution as unknown as BusinessTransaction),
+  }) as unknown as BusinessTransaction;
   const assertCurrent = vi.fn(async () => {});
   const assertClaimed = vi.fn(async () => {});
   const interactiveRoot = vi.fn(async () => {
@@ -505,9 +517,7 @@ it('resolves a durable account checkpoint without an in-memory prompt or a refre
         },
         assertCurrent,
         assertInherited: vi.fn(),
-        async persist() {
-          return null;
-        },
+        persist: (signal, work) => work(tx, signal),
         withDispatch: vi.fn(),
         withReferences: vi.fn(),
         withConfirmedMemory: vi.fn(),
