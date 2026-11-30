@@ -35,10 +35,10 @@ import {
 } from './document-preview-controls';
 import { ReferencePrepareStatus } from './reference-prepare-status';
 import reader from './document-reader.module.css';
-import styles from './workbench.module.css';
 import { WorkbenchFileToolbarActions } from './workbench-file-toolbar-actions';
 import type { WorkbenchFileReferenceProps } from './use-workbench-file-reference';
 import { useWorkbenchFileReference } from './use-workbench-file-reference';
+import { WorkbenchPanelAlert } from './workbench-panel-alert';
 import detail from './workbench-files-panel.module.css';
 import { employeeAccentStyle } from './employee-navigation';
 import { useWorkbenchFileFavorite } from './use-workbench-file-favorite';
@@ -170,7 +170,7 @@ export function WorkbenchDeliverablePreview(props: {
     return failure.denied ? (
       <p className={detail.empty}>无权访问</p>
     ) : (
-      <p className={detail.error} role="alert">
+      <WorkbenchPanelAlert>
         预览加载失败{' '}
         <Button
           type="button"
@@ -180,7 +180,7 @@ export function WorkbenchDeliverablePreview(props: {
         >
           重新加载
         </Button>
-      </p>
+      </WorkbenchPanelAlert>
     );
   if (snapshot?.key !== key || snapshot.client !== data)
     return <DocumentPreviewLoading />;
@@ -494,37 +494,9 @@ export function WorkspaceFilePreview(props: {
           </button>
         )}
       </div>
-      {(reference.error ||
-        download.error ||
-        favorite.error ||
-        props.metadataError ||
-        reference.notice) && (
-        <p
-          role={
-            reference.error ||
-            download.error ||
-            favorite.error ||
-            props.metadataError
-              ? 'alert'
-              : 'status'
-          }
-          className={detail.notice}
-        >
-          {reference.error ||
-            download.error ||
-            favorite.error ||
-            (props.metadataError ? '预览加载失败' : '') ||
-            reference.notice}
-          {props.metadataError && (
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              onClick={props.onReloadMetadata}
-            >
-              重新加载
-            </Button>
-          )}
+      {reference.notice && (
+        <p role="status" className={detail.notice}>
+          {reference.notice}
         </p>
       )}
       {reference.pending && (
@@ -537,6 +509,7 @@ export function WorkspaceFilePreview(props: {
       )}
     </footer>
   ) : undefined;
+  const actionError = reference.error || download.error || favorite.error;
   const nativeViewport = hasNativeViewport(preview) && !source;
   const pdfFooter =
     !!props.deliverable && !error && preview?.kind === 'pdf' && !source;
@@ -544,24 +517,7 @@ export function WorkspaceFilePreview(props: {
     <div
       className={`${reader.content} ${nativeViewport ? reader.officeContent : ''} ${props.deliverable ? detail.deliveryPreview : ''} ${props.deliverable && nativeViewport ? detail.deliveryViewport : ''} ${props.deliverable ? documentPreviewPresentation(preview, source) : ''}`}
     >
-      {error ? (
-        <p
-          className={props.deliverable ? detail.previewError : styles.error}
-          role="alert"
-        >
-          {props.deliverable ? '预览加载失败' : error}
-          {props.deliverable && (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={() => setAttempt((n) => n + 1)}
-            >
-              重新加载
-            </Button>
-          )}
-        </p>
-      ) : preview ? (
+      {preview ? (
         <>
           <NativeDocumentPreview
             active={props.active}
@@ -589,9 +545,9 @@ export function WorkspaceFilePreview(props: {
               </Button>
             )}
         </>
-      ) : (
+      ) : !error ? (
         <DocumentPreviewLoading />
-      )}
+      ) : null}
     </div>
   );
   return (
@@ -722,6 +678,26 @@ export function WorkspaceFilePreview(props: {
           }
         }}
       />
+      {actionError && <WorkbenchPanelAlert>{actionError}</WorkbenchPanelAlert>}
+      {(props.metadataError || error) && (
+        <WorkbenchPanelAlert>
+          {props.deliverable ? '预览加载失败' : error}
+          {props.deliverable && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={
+                props.metadataError
+                  ? props.onReloadMetadata
+                  : () => setAttempt((n) => n + 1)
+              }
+            >
+              重新加载
+            </Button>
+          )}
+        </WorkbenchPanelAlert>
+      )}
       {props.deliverable ? (
         <div className={detail.deliveryReadingArea}>
           {content}

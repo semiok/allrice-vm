@@ -39,6 +39,7 @@ import {
   CreateEmployeeInstanceInputSchema,
   EmployeeInstanceSchema,
   employeeColorPalette,
+  encodeReferenceShortId,
   EmployeeInstanceProfileSchema,
   EmployeeSkillCatalogSchema,
   EmployeeMemoryListSchema,
@@ -15624,15 +15625,26 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
       const link = new URL(
         await f.page.evaluate(() => navigator.clipboard.readText()),
       );
-      expect(link.searchParams.get('workspaceId')).toBe(workspace);
-      expect(link.searchParams.get('referenceSource')).toBe(reference.sourceId);
-      expect(link.searchParams.get('referenceRevision')).toBe(
-        reference.revisionId,
+      expect(link.origin).toBe(new URL(f.page.url()).origin);
+      expect(link.pathname).toBe(
+        '/r/' + encodeReferenceShortId(reference.revisionId),
       );
-      expect(link.searchParams.has('file')).toBe(false);
-      expect(link.pathname).toBe('/chatflow');
-      expect(link.searchParams.get('organizationId')).toBe(org);
-      link.searchParams.set('disabled', '1');
+      expect(link.search).toBe('');
+      const detail = new URLSearchParams({
+        workspaceId: workspace,
+        referenceSource: reference.sourceId,
+        referenceRevision: reference.revisionId,
+        organizationId: org,
+        disabled: '1',
+      });
+      // The fixture owns routing here; production Next separately exercises
+      // the short-link handler with real cookie identity and PostgreSQL.
+      await f.page.route(link.href, (route) =>
+        route.fulfill({
+          status: 307,
+          headers: { Location: '/chatflow?' + detail },
+        }),
+      );
       const linkedWorkspace = f.page.waitForRequest((request) => {
         const url = new URL(request.url());
         return (
@@ -17063,34 +17075,10 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
           await directory
             .getByRole('button', { name: business.fileName, exact: true })
             .click();
-          await f.panel
+          const failure = f.panel
             .getByRole('alert')
-            .filter({ hasText: '预览加载失败' })
-            .waitFor();
-          const errorStyle = await f.panel
-            .getByRole('alert')
-            .evaluate((node) => {
-              const reader = node.parentElement!.parentElement!;
-              const button = node.querySelector('button')!;
-              const box = node.getBoundingClientRect();
-              const action = button.getBoundingClientRect();
-              return {
-                layout: getComputedStyle(node).display,
-                align: getComputedStyle(node).textAlign,
-                color: getComputedStyle(node).color,
-                label: getComputedStyle(reader.querySelector('dl dt')!).color,
-                button: getComputedStyle(button).color,
-                body: getComputedStyle(reader.querySelector('dl dd')!).color,
-                offset: Math.abs(
-                  action.x + action.width / 2 - box.x - box.width / 2,
-                ),
-              };
-            });
-          expect(errorStyle.layout).toBe('grid');
-          expect(errorStyle.align).toBe('center');
-          expect(errorStyle.color).toBe(errorStyle.label);
-          expect(errorStyle.button).toBe(errorStyle.body);
-          expect(errorStyle.offset).toBeLessThan(1);
+            .filter({ hasText: '预览加载失败' });
+          const retry = await expectPreviewFailureBelowToolbar(failure);
           await capture('preview-error');
           const errorFooter = f.panel.locator('footer:visible');
           await errorFooter.scrollIntoViewIfNeeded();
@@ -17107,13 +17095,16 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
           await errorArea.evaluate((node) => {
             node.scrollTop = 0;
           });
+          const failedPreviewReads = f.state.workbenchPreviewReads;
           f.state.filePreviewStatus = 200;
-          await f.panel
-            .getByRole('button', { name: '重新加载', exact: true })
-            .click();
+          await retry.click();
+          await failure.waitFor({ state: 'hidden' });
           await f.panel
             .getByRole('heading', { name: '上传的文件', exact: true })
             .waitFor();
+          await expect
+            .poll(() => f.state.workbenchPreviewReads)
+            .toBe(failedPreviewReads + 1);
           expect(await f.panel.getByRole('alert').count()).toBe(0);
           expect(
             await f.panel.locator('dl:visible dt').allTextContents(),
@@ -18459,6 +18450,67 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
     30000,
   );
 
+  async function expectPreviewFailureBelowToolbar(failure: Locator) {
+    await failure.waitFor();
+    const geometry = await failure.evaluate((node) => {
+      const toolbar = node.previousElementSibling!;
+      const preview = node.nextElementSibling!;
+      const alertBox = node.getBoundingClientRect();
+      const toolbarBox = toolbar.getBoundingClientRect();
+      const toolbarStyle = getComputedStyle(toolbar);
+      const style = getComputedStyle(node);
+      const probe = document.createElement('span');
+      probe.hidden = true;
+      probe.style.color =
+        'var(--ar-danger-text, var(--dsw-alias-state-error-primary))';
+      node.append(probe);
+      const dangerColor = getComputedStyle(probe).color;
+      probe.remove();
+      return {
+        afterToolbar:
+          toolbar.matches('header[aria-label="文件操作"]') &&
+          alertBox.top >= toolbarBox.bottom,
+        beforePreview:
+          preview.matches('[class*="deliveryReadingArea"]') &&
+          alertBox.bottom <= preview.getBoundingClientRect().top,
+        inViewport: alertBox.top >= 0 && alertBox.bottom <= innerHeight,
+        inlineInsetError: Math.max(
+          Math.abs(
+            alertBox.left -
+              toolbarBox.left -
+              Number.parseFloat(toolbarStyle.paddingInlineStart),
+          ),
+          Math.abs(
+            toolbarBox.right -
+              alertBox.right -
+              Number.parseFloat(toolbarStyle.paddingInlineEnd),
+          ),
+        ),
+        background: style.backgroundColor,
+        color: style.color,
+        dangerColor,
+        borderWidth: style.borderTopWidth,
+        radius: style.borderTopLeftRadius,
+      };
+    });
+    expect(geometry.afterToolbar).toBe(true);
+    expect(geometry.beforePreview).toBe(true);
+    expect(geometry.inViewport).toBe(true);
+    expect(geometry.inlineInsetError).toBeLessThanOrEqual(0.5);
+    expect(geometry.background).not.toBe('rgba(0, 0, 0, 0)');
+    expect(geometry.color).toBe(geometry.dangerColor);
+    expect(geometry.borderWidth).toBe('1px');
+    expect(geometry.radius).toBe('8px');
+
+    const retry = failure.getByRole('button', {
+      name: '重新加载',
+      exact: true,
+    });
+    await retry.waitFor();
+    expect(await retry.isEnabled()).toBe(true);
+    return retry;
+  }
+
   async function expectFooterActionsReachable(footer: Locator, frame: Locator) {
     await frame
       .getByRole('button', { name: '选择缩放比例', exact: true })
@@ -19016,12 +19068,9 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
           release();
           readerStage = 'metadata-failure';
           const failure = f.panel
-            .locator('footer:visible')
             .getByRole('alert')
             .filter({ hasText: '预览加载失败' });
-          await failure
-            .getByRole('button', { name: '重新加载', exact: true })
-            .waitFor();
+          const retry = await expectPreviewFailureBelowToolbar(failure);
           expect(
             f.state.favoriteIds.has(`${user}/${workspace}/${file.objectId}`),
           ).toBe(true);
@@ -19048,24 +19097,15 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
               .getByRole('button', { name: '收藏', exact: true })
               .isEnabled(),
           ).toBe(true);
-          // V7 moves metadata errors into the same reader after the PDF pages.
-          // The unchanged reader above is still at the user's original offset;
-          // only the user's explicit scroll to the footer changes that offset.
-          await failure.scrollIntoViewIfNeeded();
-          const failureBox = (await failure.boundingBox())!;
-          const failedPreviewBox = (await frame.boundingBox())!;
-          expect(failureBox.y).toBeGreaterThanOrEqual(failedPreviewBox.y);
-          expect(failureBox.y + failureBox.height).toBeLessThanOrEqual(
-            failedPreviewBox.y + failedPreviewBox.height + 1,
-          );
-          const footerTop = await scroll.evaluate((node) => node.scrollTop);
-          await expectFooterActionsReachable(
-            f.panel.locator('footer:visible'),
-            frame,
-          );
-          expect(failureBox.y + failureBox.height).toBeLessThanOrEqual(
-            width === 1440 ? 1000 : 844,
-          );
+          const footer = f.panel.locator('footer:visible');
+          await scroll.evaluate((node) => {
+            node.scrollTop = node.scrollHeight;
+          });
+          await expectFooterActionsReachable(footer, frame);
+          const retryTop = await scroll.evaluate((node, prior) => {
+            node.scrollTop = prior;
+            return node.scrollTop;
+          }, top);
           const reviewDir = process.env.ALLRICE_DELIVERABLES_REVIEW_DIR;
           if (reviewDir) {
             await (
@@ -19081,9 +19121,8 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
           }
           f.state.deliverablesStatus = 200;
           readerStage = 'manual-recovery';
-          await failure
-            .getByRole('button', { name: '重新加载', exact: true })
-            .click();
+          await retry.click();
+          await failure.waitFor({ state: 'hidden' });
           await toolbar
             .getByRole('button', { name: '取消收藏', exact: true })
             .waitFor();
@@ -19098,7 +19137,7 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
                   node.scrollTop -
                     Math.min(prior, node.scrollHeight - node.clientHeight),
                 ),
-              footerTop,
+              retryTop,
             ),
           ).toBeLessThan(1);
           expect(

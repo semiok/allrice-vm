@@ -1366,6 +1366,7 @@ suite('installed native employee panels with synthetic business owner', () => {
                 animations: 'disabled',
               });
               let expectedPng = historicalPng;
+              const alertNegatives: { reason: string; png: Buffer }[] = [];
               const nativeReloadReference =
                 value === 'denied' &&
                 (kind === 'files' || kind === 'materials');
@@ -1375,45 +1376,57 @@ suite('installed native employee panels with synthetic business owner', () => {
               const expected = await (async () => {
                 if (!nativeReloadReference)
                   return inspectContent(baseline, kind, true);
-                // Preserve the original replay. For the approved B change,
-                // derive a second reference by replacing just its retry
-                // control with the RC.2 Button from this independent Host.
+                // Keep the pinned panel as the reference outside the alert.
+                // Render the new alert independently with the semantic token
+                // contract and the native Button from the pinned Host.
                 const alert = referencePane.getByRole('alert');
-                const [paneBox, before] = await Promise.all([
+                const [paneBox, before, original] = await Promise.all([
                   referencePane.boundingBox(),
                   alert.boundingBox(),
+                  alert.elementHandle(),
                 ]);
-                const original = await alert
-                  .getByRole('button', {
-                    name: '重新加载',
-                    exact: true,
-                  })
-                  .elementHandle();
                 try {
-                  await original.evaluate((original) => {
+                  await original.evaluate((oldAlert) => {
                     const probes = document.querySelectorAll(
                       '[data-reference-native-reload]',
                     );
                     const native = probes[0];
+                    const retry = oldAlert.querySelector('button');
                     if (
                       probes.length !== 1 ||
                       !(native instanceof HTMLButtonElement) ||
-                      native.textContent !== original.textContent
+                      !retry ||
+                      native.textContent !== retry.textContent
                     )
                       throw Error(
                         'Missing independent native reload reference',
                       );
-                    const replacement = native.cloneNode(
-                      true,
-                    ) as HTMLButtonElement;
-                    replacement.setAttribute(
-                      'data-reference-native-reload',
-                      'comparison',
-                    );
-                    original.replaceWith(replacement);
+                    const alert = document.createElement('div');
+                    alert.setAttribute('role', 'alert');
+                    alert.dataset.referenceDangerAlert = 'true';
+                    alert.style.cssText = [
+                      'flex: none',
+                      'margin: 10px var(--ar-space-5, 20px)',
+                      'padding: 10px 12px',
+                      'font-size: var(--dsw-font-s-14-font-size, var(--dsw-font-markdown-base-font-size))',
+                      'line-height: 1.7',
+                      'color: var(--ar-danger-text, var(--dsw-alias-state-error-primary))',
+                      'background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 9%, var(--dsw-alias-bg-layer-1))',
+                      'border: 1px solid color-mix(in srgb, var(--dsw-alias-state-error-primary) 32%, transparent)',
+                      'border-radius: 8px',
+                      'overflow-wrap: anywhere',
+                    ].join(';');
+                    for (const child of oldAlert.childNodes) {
+                      alert.append(
+                        child === retry
+                          ? native.cloneNode(true)
+                          : child.cloneNode(true),
+                      );
+                    }
+                    oldAlert.replaceWith(alert);
                   });
                   const updated = await referencePane.screenshot({
-                    path: join(artifacts, `${prefix}-rev2-native-reload.png`),
+                    path: join(artifacts, `${prefix}-rev2-danger-alert.png`),
                     animations: 'disabled',
                   });
                   const after = await alert.boundingBox();
@@ -1450,13 +1463,57 @@ suite('installed native employee panels with synthetic business owner', () => {
                     join(artifacts, `${prefix}-rev2-with-native-alert.png`),
                     expectedPng,
                   );
+                  const noDangerPaint = await referencePane.screenshot({
+                    animations: 'disabled',
+                    style:
+                      '[data-reference-danger-alert] { background: transparent !important; border-color: transparent !important; }',
+                  });
+                  alertNegatives.push({
+                    reason: 'missing danger paint',
+                    png: projectPanelReferenceAlert(
+                      historicalPng,
+                      noDangerPaint,
+                      reloadAlert,
+                    ),
+                  });
+                  const nativeButton = await alert
+                    .getByRole('button', { name: '重新加载', exact: true })
+                    .elementHandle();
+                  const oldButton = await nativeButton.evaluateHandle(
+                    (button, oldAlert) => {
+                      const old = oldAlert
+                        .querySelector('button')!
+                        .cloneNode(true) as HTMLButtonElement;
+                      button.replaceWith(old);
+                      return old;
+                    },
+                    original,
+                  );
+                  try {
+                    const oldReload = await referencePane.screenshot({
+                      animations: 'disabled',
+                    });
+                    alertNegatives.push({
+                      reason: 'legacy reload button',
+                      png: projectPanelReferenceAlert(
+                        historicalPng,
+                        oldReload,
+                        reloadAlert,
+                      ),
+                    });
+                  } finally {
+                    await oldButton.evaluate(
+                      (old, native) => old.replaceWith(native),
+                      nativeButton,
+                    );
+                    await oldButton.dispose();
+                    await nativeButton.dispose();
+                  }
                   return await inspectContent(baseline, kind, true);
                 } finally {
                   await original.evaluate((old) => {
                     document
-                      .querySelector(
-                        '[data-reference-native-reload="comparison"]',
-                      )
+                      .querySelector('[data-reference-danger-alert]')
                       ?.replaceWith(old);
                   });
                   await original.dispose();
@@ -1733,15 +1790,15 @@ suite('installed native employee panels with synthetic business owner', () => {
                   `${prefix} visual parity (${pixels.changedPixels} differing pixels)`,
                 )
                 .toBe(true);
-              if (nativeReloadReference) {
-                const oldReload = compareApprovedPanelPixels(
+              for (const { reason, png } of alertNegatives) {
+                const negative = compareApprovedPanelPixels(
                   pixelBrowser,
                   scope,
                   expectedPng,
-                  historicalPng,
+                  png,
                   rasterControls,
                 );
-                expect(oldReload.accepted).toBe(false);
+                expect(negative.accepted, prefix + ' ' + reason).toBe(false);
               }
               if (prefix === '1440-light-denied-materials') {
                 expect(rasterControls?.actual.searchIcon).toBeTruthy();

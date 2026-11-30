@@ -112,6 +112,11 @@ async function call(
       status: 403,
     });
   if (state === 'error') throw Error('合同替身读取失败，请重试。');
+  if (
+    state === 'download-error' &&
+    (name === 'downloadDeliverable' || name === 'downloadMaterial')
+  )
+    throw Object.assign(Error('文件服务请求失败 (502)。'), { status: 502 });
 }
 const bound = createEmployeePanelDataClient({
   async queryMaterials(input, signal) {

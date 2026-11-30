@@ -58,7 +58,6 @@ const hooks = vi.hoisted(() => {
   };
 });
 vi.mock('react', () => hooks);
-import { referencePublicationLink } from './reference-publication-link';
 import { useSession } from './use-session';
 
 function deferred<T>() {
@@ -166,15 +165,13 @@ describe('P26 History selection async control flow (synthetic fetch, explicit ho
       const sourceId = '10000000-0000-4000-8000-000000000002';
       const revisionId = '10000000-0000-4000-8000-000000000003';
       const organizationId = '10000000-0000-4000-8000-000000000004';
-      const link = new URL(
-        referencePublicationLink(
-          workspaceId,
-          sourceId,
-          revisionId,
-          organizationId,
-        ),
-      );
-      expect(link.pathname).toBe('/chatflow');
+      const link = new URL('/chatflow', window.location.origin);
+      link.search = new URLSearchParams({
+        workspaceId,
+        referenceSource: sourceId,
+        referenceRevision: revisionId,
+        organizationId,
+      }).toString();
       if (ambiguous) link.searchParams.append('workspaceId', sourceId);
       window.location.search = link.search;
       const loading = render().loadWorkspace();

@@ -483,4 +483,7 @@ export {
   createPostgresPersonalSkillPackageSource,
   type PersonalSkillPackageRead,
 } from './capabilities/personal-skill-package-source.ts';
-export { withEmployeeFileMentions } from './employee-file-mention.ts';
+export {
+  withEmployeeFileMentions,
+  type EmployeeFileMentionTarget,
+} from './employee-file-mention.ts';

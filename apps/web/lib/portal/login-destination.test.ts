@@ -41,3 +41,20 @@ it('keeps admin deep links only on the admin entry', () => {
     ),
   ).toBe(next);
 });
+
+it.each([false, true])(
+  'preserves a same-origin material short link as a login destination (%s)',
+  (portal) => {
+    const origin = 'https://allrice.bplabs.xyz';
+    const next = '/r/EAAAABAASACAAAAAAAAAAw';
+    expect(loginDestination(next, '/chatflow', origin, portal)).toBe(next);
+    expect(
+      loginDestination(
+        'https://foreign.example' + next,
+        '/chatflow',
+        origin,
+        portal,
+      ),
+    ).toBe('/chatflow');
+  },
+);

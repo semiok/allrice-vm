@@ -1,4 +1,7 @@
-import { safeNavigationQuery } from './navigation-query';
+import {
+  isPortalNavigationPath,
+  safeNavigationQuery,
+} from './navigation-query';
 /** Preserve employee trial navigation after tenant login, never redirect off-site.
  * `employeeEntry` comes from the server, which knows this deployment's hosts: an
  * employee entry never navigates into the admin console. */
@@ -14,9 +17,7 @@ export function loginDestination(
     if (
       target.origin === origin &&
       !(employeeEntry && /^\/runtime-console(\/|$)/.test(target.pathname)) &&
-      /^\/(chatflow|runtime-console|workspace|employees|automation)(\/|$)/.test(
-        target.pathname,
-      )
+      isPortalNavigationPath(target.pathname)
     )
       return target.pathname + safeNavigationQuery(target);
   } catch {

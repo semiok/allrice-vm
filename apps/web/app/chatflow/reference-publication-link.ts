@@ -1,22 +1,11 @@
-import { UuidSchema } from '@allrice/contracts';
+import { UuidSchema, encodeReferenceShortId } from '@allrice/contracts';
 
 /** Application location only; each read still authenticates the current viewer. */
-export function referencePublicationLink(
-  workspaceId: string,
-  sourceId: string,
-  revisionId: string,
-  organizationId?: string,
-) {
-  // The native 4.0 entry accepts employee selections. The shared material
-  // preview keeps its compatible /chatflow address and exact revision.
-  const url = new URL('/chatflow', window.location.origin);
-  url.search = new URLSearchParams({
-    workspaceId,
-    referenceSource: sourceId,
-    referenceRevision: revisionId,
-  }).toString();
-  if (organizationId) url.searchParams.set('organizationId', organizationId);
-  return url.href;
+export function referencePublicationLink(revisionId: string) {
+  return new URL(
+    '/r/' + encodeReferenceShortId(revisionId),
+    window.location.origin,
+  ).href;
 }
 
 export function readReferencePublicationLocation() {

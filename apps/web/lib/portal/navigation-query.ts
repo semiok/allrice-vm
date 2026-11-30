@@ -1,3 +1,13 @@
+const portalNavigationPath =
+  /^\/(chatflow|runtime-console|workspace|employees|automation)(\/|$)/;
+export const referenceShortLinkPath = /^\/r\/[A-Za-z0-9_-]{22}$/;
+
+export function isPortalNavigationPath(pathname: string) {
+  return (
+    portalNavigationPath.test(pathname) || referenceShortLinkPath.test(pathname)
+  );
+}
+
 /** Keep useful page state while preventing credential-bearing legacy bookmarks
  * from forwarding passwords or session tokens to another portal. */
 export function safeNavigationQuery(url: URL) {
@@ -16,9 +26,7 @@ export function safeNavigationQuery(url: URL) {
       const target = new URL(next, url.origin);
       if (
         target.origin !== url.origin ||
-        !/^\/(chatflow|runtime-console|workspace|employees|automation)(\/|$)/.test(
-          target.pathname,
-        )
+        !isPortalNavigationPath(target.pathname)
       )
         query.delete('next');
       else {

@@ -25,6 +25,7 @@ import { WorkbenchIcon } from './workbench-modules';
 import { ReferencePrepareStatus } from './reference-prepare-status';
 import { useWorkbenchFileReference } from './use-workbench-file-reference';
 import { useWorkbenchFileFavorite } from './use-workbench-file-favorite';
+import { WorkbenchPanelAlert } from './workbench-panel-alert';
 import css from './workbench-files-panel.module.css';
 import nativeFiles from './dsh-upstream/files/FilesBody.module.css';
 import { FileRow } from './dsh-upstream/files/FileRow';
@@ -312,7 +313,7 @@ export function WorkbenchFilesPanel(props: {
         referenceActions.error ||
         favorite.error ||
         (linkStatus?.scope === props.ownerKey && linkStatus.error)) && (
-        <p className={css.error} role="alert">
+        <WorkbenchPanelAlert>
           {error ||
             download.error ||
             referenceActions.error ||
@@ -323,7 +324,7 @@ export function WorkbenchFilesPanel(props: {
               重新加载
             </Button>
           )}
-        </p>
+        </WorkbenchPanelAlert>
       )}
       {referenceActions.notice && (
         <p className={css.notice} role="status">

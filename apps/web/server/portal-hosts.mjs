@@ -10,6 +10,17 @@ export const builtInAdminHosts = [
   'allrice-dsh.traditionow.ai',
 ];
 
+/** Historical employee bookmarks still redirect to the current portal. */
+export const legacyEmployeeHosts = {
+  snow: [
+    'allrice-snow.bplabs.xyz',
+    'allrice-snow.traditionow.ai',
+    'allrice.traditionow.ai',
+    'rice.traditionow.ai',
+  ],
+  drink: ['allrice-drink.bplabs.xyz', 'allrice-drink.traditionow.ai'],
+};
+
 /** Loopback hosts; ALLRICE_LOCAL_PORTAL decides what they serve. */
 export const loopbackHosts = ['localhost', '127.0.0.1', '::1'];
 

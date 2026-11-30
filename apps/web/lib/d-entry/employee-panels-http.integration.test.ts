@@ -9,6 +9,7 @@ import { createServer, type ServerResponse } from 'node:http';
 import { createRequire } from 'node:module';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
+import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import type { Browser, Response as BrowserResponse } from 'playwright-core';
 import { randomUUID, createHash } from 'node:crypto';
@@ -20,6 +21,7 @@ import {
   brandMediaModule,
   brandMediaRelease,
   encodeEmployeeFileMention,
+  encodeReferenceShortId,
   REFERENCE_UPLOAD_MAX_BYTES,
   type EmployeeFileMentionPin,
 } from '@allrice/contracts';
@@ -60,6 +62,7 @@ import {
   completeReferenceUpload,
   referenceLibraryOptions,
 } from '../../../../packages/database/src/reference-library.ts';
+import { nativeDocumentUrl } from '../chatflow/native-document-location';
 import { createEmployeePanelsHandlers } from './employee-panels-http';
 import {
   employeePanelsDependencies,
@@ -365,15 +368,16 @@ suite(
       if (f) await f.close();
     }, 30000);
     async function person(
-      role: 'admin' | 'viewer' = 'admin',
+      role: 'admin' | 'member' | 'viewer' = 'admin',
       organizationSlug = 'panel-' + randomUUID(),
       employeeKey = 'panels',
+      workspaceSlug = 'default',
     ) {
       const p = await ensureBootstrapPortalPrincipal(
         {
           organizationSlug,
           organizationName: 'Panel company',
-          workspaceSlug: 'default',
+          workspaceSlug,
           workspaceName: 'Panel workspace',
           email: randomUUID() + '@example.test',
           displayName: 'Panel owner',
@@ -1427,6 +1431,65 @@ suite(
       },
     );
 
+    it('stops a download after session revocation while consuming it outside the request scope', async () => {
+      const p = await person();
+      await release(p);
+      const body = 'permission boundary\n'.repeat(10_000);
+      const file = await p.client.uploadDeliverable(
+        uploadInput(p, 'original.txt', body),
+        signal(),
+      );
+      const request = new Request(
+        base +
+          '/api/v1/d-entry/panels/' +
+          p.selection.employeeInstanceId +
+          '/deliverables/' +
+          file.objectId +
+          '/download?workspaceId=' +
+          p.selection.workspaceId,
+        { signal: signal() },
+      );
+      const readCookie = cookieBridge.read;
+      cookieBridge.read = () => {
+        const cookie = cookieScope.getStore();
+        if (cookie === undefined)
+          throw Error('cookies called outside the request scope');
+        return cookie;
+      };
+      try {
+        const response = await cookieScope.run(
+          'allrice_session=' + p.login.token,
+          () =>
+            handlers.downloadDeliverable(request, {
+              params: Promise.resolve({
+                panelEmployeeInstanceId: p.selection.employeeInstanceId,
+                objectId: file.objectId,
+              }),
+            }),
+        );
+        expect(response.status).toBe(200);
+        const reader = response.body!.getReader();
+        try {
+          expect(cookieScope.getStore()).toBeUndefined();
+          const first = await reader.read();
+          expect(
+            Buffer.from(first.value!).equals(
+              Buffer.from(body).subarray(0, 64 * 1024),
+            ),
+          ).toBe(true);
+          await f.db`update allrice_sessions set revoked_at=clock_timestamp() where id=${p.context.sessionId}`;
+          await expect(reader.read()).rejects.toMatchObject({
+            code: 'authorization_denied',
+          });
+        } finally {
+          await reader.cancel().catch(() => {});
+          reader.releaseLock();
+        }
+      } finally {
+        cookieBridge.read = readCookie;
+      }
+    });
+
     async function startProductionWeb() {
       // The fixture validates the host/database before creating its schema.
       const databaseUrl = new URL(process.env.ALLRICE_TEST_DATABASE_URL!);
@@ -1500,6 +1563,151 @@ suite(
         });
       }
     }
+    it.skipIf(process.env.ALLRICE_RUN_NEXT_UPLOAD_INTEGRATION !== '1')(
+      'streams both downloads and opens authorized material short links in production Next',
+      { timeout: 60_000 },
+      async () => {
+        const organization = 'company-' + randomUUID();
+        const p = await person('admin', organization);
+        const peer = await person(
+          'viewer',
+          organization,
+          'reader',
+          'another-workspace',
+        );
+        await f.db`update allrice_memberships set workspace_id=${peer.selection.workspaceId}
+          where user_id=${peer.context.actor.id} and organization_id=${peer.context.organizationId}`;
+        const foreign = await person();
+        await release(p);
+        const bytes = '文件原件 🌲\n'.repeat(8_192);
+        const sha256 = (value: ArrayBuffer | string) =>
+          createHash('sha256')
+            .update(typeof value === 'string' ? value : Buffer.from(value))
+            .digest('hex');
+        const deliverable = await p.client.uploadDeliverable(
+          uploadInput(p, '交付成果.txt', bytes),
+          signal(),
+        );
+        const publication = await p.client.publishUpload(
+          {
+            ...uploadInput(p, '企业资料.txt', bytes),
+            origin: 'upload',
+            purpose: '',
+            audience: { scope: 'company', departmentIds: [] },
+          },
+          signal(),
+        );
+        const production = await startProductionWeb();
+        try {
+          const fetchAs = (pathname: string, login?: typeof p.login) =>
+            fetch(production.origin + pathname, {
+              redirect: 'manual',
+              headers: login
+                ? { Cookie: 'allrice_session=' + login.token }
+                : {},
+            });
+          const panels =
+            '/api/v1/d-entry/panels/' + p.selection.employeeInstanceId;
+          const workspace = '?workspaceId=' + p.selection.workspaceId;
+          const downloads = [
+            panels +
+              '/deliverables/' +
+              deliverable.objectId +
+              '/download' +
+              workspace,
+            panels +
+              '/materials/revisions/' +
+              publication.revisionId +
+              '/download' +
+              workspace,
+          ];
+          for (const download of downloads) {
+            const response = await fetchAs(download, p.login);
+            expect(response.status, production.diagnostics()).toBe(200);
+            expect(response.headers.get('content-disposition')).toMatch(
+              /^attachment;/,
+            );
+            const body = await response.arrayBuffer();
+            expect(body.byteLength).toBe(Buffer.byteLength(bytes));
+            expect(sha256(body)).toBe(sha256(bytes));
+          }
+          const short = '/r/' + encodeReferenceShortId(publication.revisionId);
+          const anonymous = await fetchAs(short);
+          expect(anonymous.status).toBe(307);
+          const publicOrigin = 'https://allrice.example';
+          const login = new URL(
+            anonymous.headers.get('location')!,
+            publicOrigin,
+          );
+          expect(login.origin).toBe(publicOrigin);
+          expect(login.pathname).toBe('/login');
+          expect(login.searchParams.get('next')).toBe(short);
+          const authenticated = await fetchAs(short, p.login);
+          expect(authenticated.status, production.diagnostics()).toBe(307);
+          const detail = new URL(
+            authenticated.headers.get('location')!,
+            publicOrigin,
+          );
+          expect(detail.origin).toBe(publicOrigin);
+          expect(detail.pathname).toBe('/chatflow');
+          expect(Object.fromEntries(detail.searchParams)).toEqual({
+            organizationId: p.context.organizationId,
+            workspaceId: p.selection.workspaceId,
+            referenceSource: publication.sourceId,
+            referenceRevision: publication.revisionId,
+          });
+          expect(authenticated.headers.get('cache-control')).toContain(
+            'no-store',
+          );
+          const peerResult = await fetchAs(short, peer.login);
+          expect(peerResult.status).toBe(307);
+          expect(
+            new URL(
+              peerResult.headers.get('location')!,
+              publicOrigin,
+            ).searchParams.get('workspaceId'),
+          ).toBe(peer.selection.workspaceId);
+          const deniedLink = await fetchAs(short, foreign.login);
+          expect(deniedLink.status).toBe(404);
+          expect(deniedLink.headers.get('cache-control')).toContain('no-store');
+          const pdf = await fetch(
+            production.origin + nativeDocumentUrl('pdf'),
+            {
+              headers: {
+                Cookie: 'allrice_session=' + p.login.token,
+                'Accept-Encoding': 'deflate',
+              },
+            },
+          );
+          expect(pdf.status).toBe(200);
+          expect(pdf.headers.get('content-encoding')).toBeNull();
+          expect(pdf.headers.get('etag')).toBe(
+            '"' + sha256(await pdf.arrayBuffer()) + '"',
+          );
+          expect(
+            (
+              await fetchAs(
+                '/r/' + encodeReferenceShortId(randomUUID()),
+                p.login,
+              )
+            ).status,
+          ).toBe(404);
+          await f.db`update allrice_sessions set revoked_at=clock_timestamp() where id=${p.context.sessionId}`;
+          for (const download of downloads) {
+            const denied = await fetchAs(download, p.login);
+            expect(denied.status).toBe(401);
+          }
+          expect(
+            new URL(
+              (await fetchAs(short, p.login)).headers.get('location')!,
+              production.origin,
+            ).pathname,
+          ).toBe('/login');
+        } finally {
+          await production.close();
+        }
+      },
+    );
     it.skipIf(
       process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1' ||
         process.env.ALLRICE_RUN_NEXT_UPLOAD_INTEGRATION !== '1',
@@ -1693,6 +1901,151 @@ suite(
         adopted = new Set(messages.flatMap(({ id }) => (id ? [id] : []))),
       ) => read(call, messages, adopted, active);
     }
+    it('reads pasted short and legacy material links only from authorized adopted 4.0 messages', async () => {
+      const organization = 'shared-' + randomUUID();
+      const p = await person('admin', organization);
+      const peer = await person(
+        'member',
+        organization,
+        'reader',
+        'another-workspace',
+      );
+      await f.db`update allrice_memberships set workspace_id=${peer.selection.workspaceId}
+        where user_id=${peer.context.actor.id} and organization_id=${peer.context.organizationId}`;
+      const foreign = await person();
+      await release(p, peer, foreign);
+      const text = '企业资料原件测试 ' + randomUUID();
+      const published = await p.client.publishUpload(
+        {
+          ...uploadInput(p, 'share.txt', text),
+          origin: 'upload',
+          purpose: '',
+          audience: { scope: 'company', departmentIds: [] },
+        },
+        signal(),
+      );
+      const short =
+        'https://allricevm.bplabs.xyz/r/' +
+        encodeReferenceShortId(published.revisionId);
+      const long = new URL('https://allrice-snow.bplabs.xyz/chatflow');
+      long.search = new URLSearchParams({
+        workspaceId: p.selection.workspaceId,
+        organizationId: p.context.organizationId,
+        referenceSource: published.sourceId,
+        referenceRevision: published.revisionId,
+      }).toString();
+      const submit = async (viewer: typeof p) =>
+        modelCall(
+          viewer,
+          (
+            await createChatSession(viewer.context, viewer.selection, {
+              executionGeneration: '4.0',
+            })
+          ).id,
+        );
+      const call = await submit(peer);
+      const foreignCall = await submit(foreign);
+      const storage = runtimeFixtureStorage(f.db);
+      const get = vi.fn(storage.get.bind(storage));
+      const read = fileMentions({ get });
+      const message = (link: string) =>
+        [
+          {
+            id: randomUUID() as NonNullable<
+              GatewayModelInput['messages'][number]['id']
+            >,
+            role: 'user',
+            source: { kind: 'user' },
+            content: [{ type: 'text', text: '帮我看看（' + link + '）。' }],
+          },
+        ] satisfies GatewayModelInput['messages'];
+      const unrelated = message(
+        short.replace('allricevm.bplabs.xyz', 'unrelated.example'),
+      );
+      expect(await read(call, unrelated, signal())).toBeUndefined();
+      const alternateAuthority = message(
+        short.replace('allricevm.bplabs.xyz', 'allricevm.bplabs.xyz:8443'),
+      );
+      expect(await read(call, alternateAuthority, signal())).toBeUndefined();
+      expect(get).not.toHaveBeenCalled();
+      for (const link of [short, long.href]) {
+        const input = message(link);
+        expect(await read(call, input, signal(), new Set())).toBeUndefined();
+        const prepared = await read(call, input, signal());
+        expect(JSON.stringify(prepared?.messages)).toContain(text);
+        expect(JSON.stringify(prepared?.messages)).toContain(
+          published.revisionId,
+        );
+        const dispatch = vi.fn(async () => {});
+        await prepared!.withCurrent(signal(), undefined, dispatch);
+        expect(dispatch).toHaveBeenCalledTimes(1);
+        get.mockClear();
+        const denied = await read(foreignCall, input, signal());
+        expect(JSON.stringify(denied?.messages)).toContain('当前无法读取');
+        expect(JSON.stringify(denied?.messages)).not.toContain(text);
+        await denied!.withCurrent(signal(), undefined, dispatch);
+        expect(dispatch).toHaveBeenCalledTimes(2);
+        expect(get).not.toHaveBeenCalled();
+      }
+      const unreadableOriginals = [
+        {
+          fileName: 'locked.pdf',
+          mediaType: 'application/pdf',
+          bytes: await readFile('tests/fixtures/pdf/05-password-protected.pdf'),
+        },
+        {
+          fileName: 'damaged.docx',
+          mediaType:
+            'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+          bytes: Buffer.from('synthetic damaged document'),
+        },
+      ];
+      for (const { fileName, mediaType, bytes } of unreadableOriginals) {
+        const unreadable = await p.client.publishUpload(
+          {
+            ...uploadInput(p, fileName),
+            contentBase64: bytes.toString('base64'),
+            mediaType,
+            origin: 'upload',
+            purpose: '',
+            audience: { scope: 'company', departmentIds: [] },
+          },
+          signal(),
+        );
+        const locked =
+          'https://allricevm.bplabs.xyz/r/' +
+          encodeReferenceShortId(unreadable.revisionId);
+        const unavailable = await read(call, message(locked), signal());
+        expect(JSON.stringify(unavailable?.messages)).toContain('当前无法读取');
+        const replyDespiteUnreadable = vi.fn(async () => {});
+        await unavailable!.withCurrent(
+          signal(),
+          undefined,
+          replyDespiteUnreadable,
+        );
+        expect(replyDespiteUnreadable).toHaveBeenCalledTimes(1);
+      }
+      const prepared = await read(call, message(short), signal());
+      await p.client.changePublication(
+        {
+          sourceId: published.sourceId,
+          body: {
+            workspaceId: p.selection.workspaceId,
+            requestId: randomUUID(),
+            action: 'audience',
+            expectedRevision: 1,
+            audience: { scope: 'personal', departmentIds: [] },
+          },
+        },
+        signal(),
+      );
+      const dispatch = vi.fn(async () => {});
+      await expect(
+        prepared!.withCurrent(signal(), undefined, dispatch),
+      ).rejects.toMatchObject({ code: 'REFERENCE_UNAVAILABLE' });
+      expect(dispatch).not.toHaveBeenCalled();
+    });
+
     it('rechecks a sealed file quote after queued publication withdrawal and denies other employees and organizations before reading bytes', async () => {
       const p = await person();
       const other = await person();

@@ -1,3 +1,4 @@
+import { referenceShortLinkPath } from './lib/portal/navigation-query';
 import type { NextRequest } from 'next/server';
 import { NextResponse } from 'next/server';
 
@@ -99,6 +100,9 @@ export function portalGate(request: NextRequest) {
 
   if (
     publicPaths.has(request.nextUrl.pathname) ||
+    // The short-link route authenticates the revision and preserves browser origin.
+    (request.method === 'GET' &&
+      referenceShortLinkPath.test(request.nextUrl.pathname)) ||
     // Machine endpoints verify their installation key, never a browser cookie.
     (request.method === 'GET' &&
       request.nextUrl.pathname === '/api/v1/maintenance/connection') ||
