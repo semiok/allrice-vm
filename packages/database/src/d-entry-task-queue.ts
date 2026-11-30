@@ -333,7 +333,8 @@ export function createDEntryTaskQueue(
   }
 
   return {
-    /** Retain the existing limit if lowering it would overbook active tasks. */
+    /** Existing inbox attempts drain after a reduction. Return excess
+     * unarmed reservations to the queue before they can start new work. */
     async configureAccount(personId: string, requestedLimit: number) {
       const id = UuidSchema.parse(personId);
       const limit = DEntryTaskActiveLimitSchema.parse(requestedLimit);
@@ -342,13 +343,20 @@ export function createDEntryTaskQueue(
           await tx`insert into allrice_d_entry_task_quotas(person_id,active_limit)
           values (${id},${limit}) on conflict (person_id) do nothing returning person_id`;
         if (created) return;
-        await lockQuota(tx, id);
-        const [count] = await tx<
-          { used: number }[]
-        >`select count(*)::integer as used
-          from allrice_d_entry_task_queue where person_id=${id} and state in ${tx(active)}`;
-        if (count && count.used > limit)
-          throw Error('D_ENTRY_TASK_LIMIT_IN_USE');
+        const previous = await lockQuota(tx, id);
+        if (previous !== null && previous > limit) {
+          const [alreadyArmed] = await tx<
+            { count: number }[]
+          >`select count(*)::integer as count
+            from allrice_d_entry_task_queue where person_id=${id}
+              and state in ${tx(['dispatching', 'running', 'recovering', 'uncertain'])}`;
+          const keep = Math.max(0, limit - (alreadyArmed?.count ?? 0));
+          await tx`update allrice_d_entry_task_queue set state='queued',
+            claim_id=null, claim_instance_id=null, claim_epoch=null, claim_generation=null,
+            updated_at=clock_timestamp()
+            where id in (select id from allrice_d_entry_task_queue where person_id=${id}
+              and state='reserved' order by position offset ${keep})`;
+        }
         await tx`update allrice_d_entry_task_quotas set active_limit=${limit} where person_id=${id}`;
       });
     },
