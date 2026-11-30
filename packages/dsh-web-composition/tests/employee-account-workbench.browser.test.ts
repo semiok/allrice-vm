@@ -1000,7 +1000,11 @@ suite('A8 managed account transport with genuine rc.2', () => {
           sockets.push(new URL(socket.url()).pathname),
         );
         const errors: string[] = [];
+        const consoleErrors: string[] = [];
         page.on('pageerror', (error) => errors.push(error.message));
+        page.on('console', (message) => {
+          if (message.type() === 'error') consoleErrors.push(message.text());
+        });
         await page.goto(origin + '/chatflow/4.0/account');
         const editor = (native: (typeof roots)[number]) =>
           page.locator(
@@ -1027,12 +1031,24 @@ suite('A8 managed account transport with genuine rc.2', () => {
         await editor(roots[1]!).waitFor();
         expect(sockets).toEqual(['/api/v1/d-entry/account-mux']);
         expect(await page.locator('iframe').count()).toBe(0);
-        expect(
-          await page.getByRole('button', { name: '企业资料' }).count(),
-        ).toBeGreaterThan(0);
-        expect(
-          await page.getByRole('button', { name: '能力' }).count(),
-        ).toBeGreaterThan(0);
+        for (const name of ['企业资料', '交付成果', '记忆', '能力']) {
+          await page
+            .getByRole('button', { name: new RegExp(name) })
+            .waitFor()
+            .catch(async (cause: unknown) => {
+              throw Error(
+                JSON.stringify({
+                  name,
+                  consoleErrors,
+                  ui: await page.locator('body').ariaSnapshot(),
+                  native: await page.evaluate(() =>
+                    window.__a6Observed?.inspect(),
+                  ),
+                }),
+                { cause },
+              );
+            });
+        }
         const artifacts = process.env.ALLRICE_COMPOSITION_TEST_ARTIFACT_DIR;
         if (artifacts) {
           for (const width of [1440, 390]) {
