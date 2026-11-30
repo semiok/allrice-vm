@@ -884,11 +884,11 @@ export function createDEntryTaskQueue(
         // Check the whole page at a fresh read snapshot. Account views can
         // span other workspaces, so a valid login scope alone does not suffice.
         if (!(await readContentPrincipal(access, tx))) return deny();
-        const page = tasks.slice(0, 100);
-        if (page.length) {
+        // The lookahead row authorizes the presence of the next cursor.
+        if (tasks.length) {
           const current = await tx`
             select q.id from allrice_d_entry_task_queue q
-            where q.id in ${tx(page.map(({ id }) => id))} and ${visible(tx, context)}
+            where q.id in ${tx(tasks.map(({ id }) => id))} and ${visible(tx, context)}
               and exists (
                 select 1 from allrice_sessions login
                 join allrice_users person on person.id=login.user_id and person.status='active'
@@ -897,8 +897,9 @@ export function createDEntryTaskQueue(
                 where login.id=${context.sessionId} and login.user_id=q.person_id
                   and login.revoked_at is null and login.expires_at>clock_timestamp()
               )`;
-          if (current.length !== page.length) return deny();
+          if (current.length !== tasks.length) return deny();
         }
+        const page = tasks.slice(0, 100);
         return DEntryTaskQueueViewSchema.parse({
           activeLimit: quota?.active_limit ?? D_ENTRY_DEFAULT_ACTIVE_TASK_LIMIT,
           tasks: page.map((row) => ({
