@@ -279,7 +279,7 @@ export async function setupNativeWebFixture(
           patch.push({
             id: 'terminal-controller',
             config: {
-              shell: { name, path: `/bin/${name}`, args: [] },
+              shell: { name, path: `/bin/${name}`, args: ['-i'] },
               unattendedTimeoutMs: isolated.terminalIdleTimeoutMs,
               activityPollIntervalMs: 250,
             },
