@@ -326,12 +326,16 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       uncertain: 0,
     });
 
-    await f.queue.configureAccount(f.initial.personId, 1);
+    await expect(
+      f.queue.configureAccount(f.initial.personId, 1),
+    ).rejects.toThrow('D_ENTRY_TASK_LIMIT_IN_USE');
+    expect((await f.queue.read(f.context)).activeLimit).toBe(2);
     const first = sent.find((task) => task.id === a1.id)!;
     const other = sent.find((task) => task.id !== a1.id)!;
     await expect(
       worker.finish(first, { ...witness(first), kind: 'succeeded' }),
     ).resolves.toBe(true);
+    await f.queue.configureAccount(f.initial.personId, 1);
     await expect(worker.dispatchOne(signal)).resolves.toBe(false);
     await expect(
       worker.finish(other, { ...witness(other), kind: 'succeeded' }),
@@ -491,7 +495,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     expect(await worker.recheckUncertain(job.id, signal)).toBe(false);
     const accepted = await f.send(armed, signal);
     f.observe.mockResolvedValueOnce(accepted);
-    expect(await worker.recheckJoinedAttempt(armed, signal)).toBe(true);
+    const reloaded = createDEntryTaskQueue(isolated.db, f.fence);
+    const [recovered] = await reloaded.readActiveAttempts(f.initial);
+    expect(recovered).toEqual(armed);
+    expect(await worker.recheckJoinedAttempt(recovered!, signal)).toBe(true);
     expect(await f.state(job.id)).toBe('running');
     expect(
       await worker.finish(armed, { ...witness(armed), kind: 'succeeded' }),

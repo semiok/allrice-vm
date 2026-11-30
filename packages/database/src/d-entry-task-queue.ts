@@ -333,13 +333,24 @@ export function createDEntryTaskQueue(
   }
 
   return {
-    /** Privileged configuration seam. A limit decrease leaves existing active
-     * tasks accounted for until they settle. */
+    /** Retain the existing limit if lowering it would overbook active tasks. */
     async configureAccount(personId: string, requestedLimit: number) {
       const id = UuidSchema.parse(personId);
       const limit = DEntryTaskActiveLimitSchema.parse(requestedLimit);
-      await db`insert into allrice_d_entry_task_quotas(person_id,active_limit)
-        values (${id},${limit}) on conflict (person_id) do update set active_limit=excluded.active_limit`;
+      await transaction(async (tx) => {
+        const [created] =
+          await tx`insert into allrice_d_entry_task_quotas(person_id,active_limit)
+          values (${id},${limit}) on conflict (person_id) do nothing returning person_id`;
+        if (created) return;
+        await lockQuota(tx, id);
+        const [count] = await tx<
+          { used: number }[]
+        >`select count(*)::integer as used
+          from allrice_d_entry_task_queue where person_id=${id} and state in ${tx(active)}`;
+        if (count && count.used > limit)
+          throw Error('D_ENTRY_TASK_LIMIT_IN_USE');
+        await tx`update allrice_d_entry_task_quotas set active_limit=${limit} where person_id=${id}`;
+      });
     },
 
     enqueuePrompt(
@@ -532,6 +543,20 @@ export function createDEntryTaskQueue(
             claim_epoch=${host.leaseEpoch}, claim_generation=${host.generation}, updated_at=clock_timestamp() where id=${row.id} returning *`;
         if (!adopted) throw Error('D_ENTRY_TASK_QUEUE_LOST_RECOVERY');
         return { kind: 'reconcile', task: claim(adopted) } as const;
+      });
+    },
+
+    /** Supervisors can rebuild observers after joining the previous Worker.
+     * Listing an attempt only identifies it. It grants no replay permission. */
+    async readActiveAttempts(host: DEntryTaskHost) {
+      if (!authority) throw Error('D_ENTRY_TASK_HOST_FENCE_REQUIRED');
+      return authority.withWriter(host, async ({ tx }) => {
+        const rows = await tx<Row[]>`select * from allrice_d_entry_task_queue
+          where person_id=${host.personId} and organization_id=${host.organizationId}
+            and vm_id=${host.vmId} and claim_generation=${host.generation}
+            and state in ${tx(active)} and native_attempt_id is not null
+          order by position`;
+        return rows.map(claim);
       });
     },
 
