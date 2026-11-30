@@ -466,7 +466,7 @@ export function installEmployeeProductOwner(ctx: Context) {
           return false;
         const catalog = list.getSnapshot();
         return (
-          catalog.ids.includes(activeNativeSession) &&
+          catalog.ids.some((id) => id === activeNativeSession) &&
           catalog.ids.every((id) => catalog.byId[id]?.running === false)
         );
       });
