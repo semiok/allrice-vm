@@ -4721,22 +4721,46 @@ it
         await editor.fill('刚建会话的稿件');
         createdResponse = deferred();
         deliverCreatedResponse = deferred();
+        const switchAuthStarted = deferred();
+        const releaseSwitchAuth = deferred();
+        const authRoute = '**/api/v1/auth/session';
+        await page.route(authRoute, async (route) => {
+          if (route.request().frame() === page.mainFrame()) {
+            switchAuthStarted.resolve();
+            await releaseSwitchAuth.promise;
+          }
+          await route.continue();
+        });
         holdCreatedResponse = true;
         try {
           await newB.click();
           await createdResponse.promise;
-          await open(a);
+          await bRow(f.selection.threadId).click();
+          await switchAuthStarted.promise;
+          deliverCreatedResponse.resolve();
+          await expect.poll(() => warmCreated.length).toBe(warmed.created + 2);
+          await bRow(warmCreated.at(-1)!.threadId!).waitFor({
+            state: 'attached',
+          });
+          expect(await scope()).toBe(secondScope);
+          expect(await editor.innerText()).toBe('刚建会话的稿件');
+          expect(new URL(page.url()).searchParams.get('threadId')).toBe(
+            created,
+          );
         } finally {
           deliverCreatedResponse.resolve();
+          releaseSwitchAuth.resolve();
+          await page.unroute(authRoute);
         }
-        await expect.poll(() => warmCreated.length).toBe(warmed.created + 2);
-        await bRow(warmCreated.at(-1)!.threadId!).waitFor({
-          state: 'attached',
-        });
+        await expect.poll(scope).toBe(firstScope);
+        await page.waitForURL(
+          (url) => url.searchParams.get('threadId') === f.selection.threadId,
+        );
         await page.goBack();
         await page.waitForURL(
           (url) => url.searchParams.get('threadId') === created,
         );
+        await expect.poll(scope).toBe(secondScope);
         expect(await editor.innerText()).toBe('刚建会话的稿件');
         await open(a);
         await selectB(created, nativeIdsByThread.get(created)!);

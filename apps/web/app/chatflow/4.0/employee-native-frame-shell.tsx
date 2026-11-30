@@ -840,6 +840,7 @@ export function EmployeeNativeFrameShell({
         if (state.sessionCreateFailed === true)
           void confirmLogin().catch(() => {});
         if (current.current.visible !== id || current.current.wanted) return;
+        if (state.foregroundThreadFailed === true) setSelectionFailure('open');
         if (typeof state.automationsOpen === 'boolean')
           setAutomationsOpen(state.automationsOpen);
         if (typeof state.settingsOpen === 'boolean')

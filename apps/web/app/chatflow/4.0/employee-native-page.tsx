@@ -39,8 +39,10 @@ import {
   pageWorkbenchState,
   pageRevoked,
   pageStartupFailed,
+  readCreationSelection,
   readPageMessage,
   sendPageMessage,
+  setCreationSelection,
   type ActiveSessionArchiveHost,
   type WorkbenchCommand,
 } from '../../../lib/d-entry/page-messages';
@@ -1157,6 +1159,10 @@ function EmployeeNativePane({
         if (navigateQueuedRow()) return;
         if (target.parked) return failRetained(target.selection);
         if (target.restored) restoreUnavailable();
+        else if (owner && selectedQuery) {
+          commitRoute(selectedQuery, false);
+          owner.workbenchState({ foregroundThreadFailed: true });
+        }
       }, liveSwitchWaitMs);
       sendToFrame({
         type: pageThreadSwitchPrepare,
@@ -1580,6 +1586,9 @@ function EmployeeNativePane({
           navigating ||
           remoteRevoked ||
           detached ||
+          (typeof data.creationSelectionToken === 'string' &&
+            data.creationSelectionToken !==
+              readCreationSelection(frame.current?.contentDocument)) ||
           nextQuery.current !== displayedQuery.current ||
           location.pathname !== '/chatflow/4.0'
         )
@@ -1589,6 +1598,8 @@ function EmployeeNativePane({
           employeeInstanceId: next.data.employeeInstanceId,
           threadId: next.data.threadId,
         }).toString();
+        if (typeof data.creationSelectionToken === 'string')
+          setCreationSelection(frame.current?.contentDocument, undefined);
         // The child already mounted a root registered in this resource
         // scope. Only the saved route changes. External thread selection
         // still uses the existing proof and in-place scope handoff.
@@ -1658,6 +1669,14 @@ function EmployeeNativePane({
     };
     function postWorkbenchCommand(command: WorkbenchCommand) {
       const peer = frame.current?.contentWindow;
+      const child = frame.current?.contentDocument;
+      if (command.action === 'cancel-creation-selection')
+        return setCreationSelection(child, undefined);
+      if (
+        command.action === 'conversation' ||
+        command.action === 'select-session'
+      )
+        setCreationSelection(child, undefined);
       if (
         !peer ||
         !scopeId ||
@@ -1671,11 +1690,19 @@ function EmployeeNativePane({
         switching
       )
         return false;
+      const creationSelectionToken =
+        command.action === 'new-session' ? crypto.randomUUID() : undefined;
+      if (
+        creationSelectionToken &&
+        !setCreationSelection(child, creationSelectionToken)
+      )
+        return false;
       sendPageMessage(peer, {
         type: pageWorkbenchCommand,
         scopeId,
         resourceScopeId,
         ...command,
+        ...(creationSelectionToken && { creationSelectionToken }),
       });
       return true;
     }
@@ -2369,6 +2396,17 @@ function EmployeeNativePane({
         if (command.action === 'cancel-creation-selection') {
           queuedCreation = undefined;
           return postWorkbenchCommand(command);
+        }
+        if (
+          command.action === 'conversation' &&
+          owner.interactive() &&
+          selectedEmployee?.threadId &&
+          readCreationSelection(frame.current?.contentDocument)
+        ) {
+          return (
+            postWorkbenchCommand(command) &&
+            selectNativeThread(selectedEmployee, false)
+          );
         }
         if (
           command.action === 'new-session' &&

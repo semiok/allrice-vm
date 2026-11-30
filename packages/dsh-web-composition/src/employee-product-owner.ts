@@ -38,6 +38,7 @@ import {
   pageWorkbenchCommand,
   pageWorkbenchState,
   type PageThreadScope,
+  readCreationSelection,
   readPageMessage,
   readWorkbenchAppearance,
   sendPageMessage,
@@ -118,10 +119,16 @@ export function installEmployeeProductOwner(ctx: Context) {
   const registered = new Map([[nativeSessionId, { threadId, scopeId }]]);
   let openRegisteredSession: ((thread: string) => boolean) | undefined;
   let startNativeSession:
-    | ((onError: () => void, onRegistered?: (id: string) => void) => boolean)
+    | ((
+        onError: () => void,
+        onRegistered?: (id: string) => void,
+        stillRequested?: () => boolean,
+      ) => boolean)
     | undefined;
   let cancelCreationSelection: (() => void) | undefined;
-  let requestedCreation: { requestId: string; nativeId: string } | undefined;
+  let requestedCreation:
+    | { requestId?: string; nativeId: string; selectionToken: string }
+    | undefined;
   let reflectNativeTitle: (() => void) | undefined;
   let observeMemoryTurn: (() => void) | undefined;
   let beginNativeNavigation: (() => AbortSignal) | undefined;
@@ -403,19 +410,21 @@ export function installEmployeeProductOwner(ctx: Context) {
     )
       return;
     selectThread(thread);
-    const creation = requestedCreation;
-    const requestId =
-      creation?.nativeId === activeNativeSession
-        ? creation.requestId
+    const creation =
+      requestedCreation?.nativeId === activeNativeSession
+        ? requestedCreation
         : undefined;
-    if (requestId) requestedCreation = undefined;
+    if (creation) requestedCreation = undefined;
     sendPageMessage(parent, {
       type: pageNativeThreadSelected,
       scopeId,
       navigationId: queuePageNavigation(document),
       resourceScopeId,
       selection: { ...selection, threadId: thread },
-      ...(requestId && { creationRequestId: requestId }),
+      ...(creation && {
+        creationRequestId: creation.requestId,
+        creationSelectionToken: creation.selectionToken,
+      }),
     });
   }
 
@@ -549,6 +558,7 @@ export function installEmployeeProductOwner(ctx: Context) {
       const start = (
         onError: () => void,
         onRegistered?: (id: string) => void,
+        stillRequested = () => true,
       ) => {
         const sourceScope = resourceScopeId;
         const source =
@@ -559,7 +569,8 @@ export function installEmployeeProductOwner(ctx: Context) {
               root?.scopeId === sourceScope && root.threadId === activeThreadId
             );
           });
-        if (signal.aborted || switchingScope || !source) return false;
+        if (signal.aborted || switchingScope || !source || !stillRequested())
+          return false;
         const sourceRoot = registered.get(source);
         if (
           sourceRoot?.scopeId !== sourceScope ||
@@ -571,13 +582,18 @@ export function installEmployeeProductOwner(ctx: Context) {
           .items.find((item) => item.sessionIds.some((id) => id === source));
         if (!workspace || (creation && creation.scopeId !== sourceScope))
           return false;
-        if (requestedCreation) return !onRegistered;
+        if (
+          requestedCreation &&
+          requestedCreation.selectionToken === readCreationSelection(document)
+        )
+          return !onRegistered;
         const sourceThread = activeThreadId;
         native.layout.selectPanel(null);
         const navigation = beginNavigation();
         const current = () =>
           !disposed &&
           !signal.aborted &&
+          stillRequested() &&
           !navigation.aborted &&
           !switchingScope &&
           activeThreadId === sourceThread &&
@@ -854,27 +870,27 @@ export function installEmployeeProductOwner(ctx: Context) {
               typeof message.requestId === 'string'
                 ? message.requestId
                 : undefined;
+            const selectionToken = message.creationSelectionToken;
+            if (typeof selectionToken !== 'string') return;
+            const stillRequested = () =>
+              readCreationSelection(document) === selectionToken;
+            if (!stillRequested()) return;
             const failed = () => {
-              if (requestId && requestedCreation?.requestId === requestId)
+              if (!stillRequested()) return;
+              if (requestedCreation?.selectionToken === selectionToken)
                 requestedCreation = undefined;
               report({
                 sessionCreateFailed: true,
                 creationRequestId: requestId,
               });
             };
-            const onRegistered = requestId
-              ? (nativeId: string) => {
-                  requestedCreation = { requestId, nativeId };
-                }
-              : undefined;
-            if (!startNativeSession?.(failed, onRegistered)) {
-              if (requestId) failed();
-              else navigate(selection.employeeInstanceId);
-            }
+            const onRegistered = (nativeId: string) => {
+              requestedCreation = { requestId, nativeId, selectionToken };
+            };
+            if (!startNativeSession?.(failed, onRegistered, stillRequested))
+              failed();
           } else if (message.action === 'conversation') {
             native.layout.selectPanel(null);
-          } else if (message.action === 'cancel-creation-selection') {
-            cancelCreationSelection?.();
           } else if (
             message.action === 'automations' &&
             !document.documentElement.inert
