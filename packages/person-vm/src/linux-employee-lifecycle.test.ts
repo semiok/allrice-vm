@@ -1,3 +1,4 @@
+import type * as ChildProcessModule from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { openSync } from 'node:fs';
 import { mkdtemp, open, rm } from 'node:fs/promises';
@@ -6,6 +7,7 @@ import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { expect, it, vi } from 'vitest';
 import { createLinuxEmployeeIsolation } from './linux-employee-isolation.ts';
+import type * as LayoutModule from './linux-employee-layout.ts';
 
 const launch = vi.hoisted(() => ({
   spawn: vi.fn(),
@@ -16,12 +18,12 @@ const launch = vi.hoisted(() => ({
 }));
 
 vi.mock('node:child_process', async (original) => ({
-  ...(await original<typeof import('node:child_process')>()),
+  ...(await original<typeof ChildProcessModule>()),
   spawn: launch.spawn,
 }));
 
 vi.mock('./linux-employee-layout.ts', async (original) => {
-  const actual = await original<typeof import('./linux-employee-layout.ts')>();
+  const actual = await original<typeof LayoutModule>();
   return {
     ...actual,
     LINUX_EMPLOYEE_GUEST: {

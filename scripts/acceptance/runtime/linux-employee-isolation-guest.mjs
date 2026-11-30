@@ -186,7 +186,7 @@ try {
           },
           signal(),
         ),
-      /hard link crosses its root/,
+      /workspace hard link is unsupported/,
     );
   } finally {
     await unsafeSameUid.close();
@@ -215,7 +215,7 @@ try {
           },
           signal(),
         ),
-      /hard link crosses its root/,
+      /workspace hard link is unsupported/,
     );
   } finally {
     await unsafeFilename.close();
@@ -299,6 +299,16 @@ try {
       0,
     );
   }
+
+  assert.notEqual(
+    (
+      await run(left, 'hardlink-creation-denied', {
+        entry: 'shell',
+        command: 'ln own.txt linked.txt',
+      })
+    ).code,
+    0,
+  );
 
   for (const target of [
     '/work/shared/new',

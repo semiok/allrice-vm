@@ -13,7 +13,7 @@ import {
   readdirSync,
   realpathSync,
 } from 'node:fs';
-import { lstat, open, readdir, type FileHandle } from 'node:fs/promises';
+import { lstat, open, opendir, type FileHandle } from 'node:fs/promises';
 import { posix as path } from 'node:path';
 import process from 'node:process';
 
@@ -164,7 +164,6 @@ export async function pinLinuxEmployeeWorkspace(
   signal: AbortSignal,
 ) {
   signal.throwIfAborted();
-  const links = new Map<bigint, { seen: bigint; links: bigint }>();
   const flags =
     constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
   const root = await open(cwd, flags);
@@ -179,9 +178,16 @@ export async function pinLinuxEmployeeWorkspace(
     async function visit(directory: FileHandle) {
       const anchor = '/proc/self/fd/' + directory.fd;
       const prefix = Buffer.from(anchor + '/');
-      for (const child of await readdir(anchor, { encoding: 'buffer' })) {
+      const children = await opendir(anchor, {
+        // Node 22 supports raw Dirent names. Its declaration omits this encoding.
+        encoding: 'buffer' as BufferEncoding,
+        bufferSize: 32,
+      });
+      for await (const child of children) {
         signal.throwIfAborted();
-        const entry = Buffer.concat([prefix, child]);
+        if (!Buffer.isBuffer(child.name))
+          denyLinuxEmployee('directory enumeration lost raw filename bytes');
+        const entry = Buffer.concat([prefix, child.name]);
         const item = await lstat(entry, { bigint: true });
         if (item.dev !== stat.dev || item.uid !== BigInt(uid))
           denyLinuxEmployee('foreign workspace inode');
@@ -192,25 +198,15 @@ export async function pinLinuxEmployeeWorkspace(
           } finally {
             await childDirectory.close();
           }
-        } else if (
-          (item.isFile() || item.isSymbolicLink()) &&
-          item.nlink > 1n
-        ) {
-          const previous = links.get(item.ino);
-          if (previous && previous.links !== item.nlink)
-            denyLinuxEmployee('workspace link identity changed');
-          links.set(item.ino, {
-            seen: (previous?.seen ?? 0n) + 1n,
-            links: item.nlink,
-          });
-        } else if (!item.isFile() && !item.isSymbolicLink())
+        } else if (!item.isFile() && !item.isSymbolicLink()) {
           denyLinuxEmployee('unsupported workspace inode');
+        } else if (item.nlink !== 1n) {
+          denyLinuxEmployee('workspace hard link is unsupported');
+        }
       }
     }
     await visit(root);
     signal.throwIfAborted();
-    if ([...links.values()].some(({ seen, links }) => seen !== links))
-      denyLinuxEmployee('workspace hard link crosses its root');
     return { root, identity: stat.dev + ':' + stat.ino };
   } catch (error) {
     await root.close();
