@@ -55,6 +55,10 @@ suite('4.1 single-document workbench entry', () => {
         const page = await browser.newPage({
           viewport: { width, height: 800 },
         });
+        page.setDefaultTimeout(5_000);
+        let phase = 'loading the fixture';
+        const errors: string[] = [];
+        page.on('pageerror', (error) => errors.push(error.message));
         let requests = 0;
         let releaseAccount!: () => void;
         const accountReady = new Promise<void>((resolve) => {
@@ -95,14 +99,16 @@ suite('4.1 single-document workbench entry', () => {
               .locator('html')
               .evaluate((root) => getComputedStyle(root).scrollbarGutter),
           ).toBe('stable');
+          phase = 'waiting for the account request';
           const sent = page.waitForRequest(
             (request) =>
               new URL(request.url()).pathname === '/chatflow/4.0/account',
           );
           await page
             .getByRole('button', { name: '打开工作台' })
-            .evaluate((button) => (button as HTMLButtonElement).click());
+            .dispatchEvent('click');
           await sent;
+          phase = 'measuring the waiting dialog';
           const dialog = page.getByRole('dialog');
           await dialog.getByText('正在打开对话', { exact: true }).waitFor();
           const viewport = await dialog.evaluate((element) => {
@@ -116,9 +122,17 @@ suite('4.1 single-document workbench entry', () => {
           });
           expect(viewport).toEqual({ gutter: 'auto', left: 0, width });
           expect(page.frames()).toHaveLength(1);
+          phase = 'opening the returned account document';
           releaseAccount();
           await page.getByRole('heading', { name: '员工工作台' }).waitFor();
           expect(requests).toBe(1);
+        } catch (cause) {
+          throw new Error(
+            `${width}px: ${phase}, requests=${requests}, errors=${errors.join(', ')}`,
+            {
+              cause,
+            },
+          );
         } finally {
           releaseAccount();
           await page.close();
