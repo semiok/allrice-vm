@@ -67,7 +67,8 @@ export const PRINCIPAL_SKILL_BODY_MAX_LENGTH = 500_000;
 export type PrincipalScopeCommand =
   | CloseCommand
   | Readonly<{ type: 'skill-result'; id: string; result: PrincipalSkillResult }>
-  | Readonly<{ type: 'skills-changed' }>;
+  | Readonly<{ type: 'skills-changed' }>
+  | Readonly<{ type: 'confirm-follow-delivery'; followId: string }>;
 
 export const D_ENTRY_PAGE_UPLINK_BYTES = 262_144;
 export type DEntryPageInput =
@@ -84,6 +85,11 @@ export type ScopeFrame =
     }>
   | Readonly<{ type: 'revoked'; scopeId: string }>
   | Readonly<{ type: 'follow-revoked'; scopeId: string; followId: string }>
+  | Readonly<{
+      type: 'follow-delivery-confirmed';
+      scopeId: string;
+      followId: string;
+    }>
   | Readonly<{
       type: 'skill-read';
       scopeId: string;
@@ -215,6 +221,7 @@ export interface DEntryPrincipalControlScope {
     signal: AbortSignal,
   ): AsyncIterable<DEntryPageNativeItem> & {
     readonly revoked?: AbortSignal;
+    confirmDelivery?(): Promise<void>;
     send(input: DEntryPageInput): void;
   };
   close(): Promise<void>;

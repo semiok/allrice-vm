@@ -45,6 +45,10 @@ function deferred<T>() {
   void promise.catch(() => {});
   return { promise, resolve, reject };
 }
+type FollowDelivery = {
+  stop: AbortController;
+  check?: ReturnType<typeof deferred<void>>;
+};
 const unknown = (cause?: unknown) => Error('PRINCIPAL_JOIN_UNKNOWN', { cause });
 
 function boundedSkillResult(
@@ -356,7 +360,7 @@ export function createDEntryPrincipalControl(
         joined: Promise<void> | undefined;
       const children = new Set<Relay<StreamFrame>>();
       const operations = new Set<Promise<unknown>>();
-      const follows = new Map<string, AbortController>();
+      const follows = new Map<string, FollowDelivery>();
       const skillReads = new Map<string, AbortController>();
       const skillListeners = new Set<() => void>();
       let detachSkills: (() => void) | undefined;
@@ -521,8 +525,12 @@ export function createDEntryPrincipalControl(
                   trackSkill(task);
                   return false;
                 }
+                if (frame.type === 'follow-delivery-confirmed' && published) {
+                  follows.get(frame.followId)?.check?.resolve();
+                  return false;
+                }
                 if (frame.type === 'follow-revoked' && published) {
-                  follows.get(frame.followId)?.abort(
+                  follows.get(frame.followId)?.stop.abort(
                     new RemoteError(
                       'remote-access/denied',
                       'Native session follow unavailable',
@@ -770,14 +778,43 @@ export function createDEntryPrincipalControl(
               },
               streamPage(call, active) {
                 const followId = call.followId;
-                const follow = followId ? new AbortController() : undefined;
-                const child = stream(
-                  call,
-                  follow ? AbortSignal.any([active, follow.signal]) : active,
-                );
-                if (followId && follow) follows.set(followId, follow);
+                const stop = followId ? new AbortController() : undefined;
+                const current = stop
+                  ? AbortSignal.any([active, stop.signal, business])
+                  : active;
+                const follow: FollowDelivery | undefined = stop && {
+                  stop,
+                };
+                const child = stream(call, current);
+                const finishCheck = () => {
+                  follow?.check?.reject(current.reason ?? unknown());
+                };
+                if (followId && follow) {
+                  follows.set(followId, follow);
+                  current.addEventListener('abort', finishCheck, {
+                    once: true,
+                  });
+                }
                 return {
-                  revoked: follow?.signal,
+                  revoked: follow?.stop.signal,
+                  confirmDelivery:
+                    follow && followId
+                      ? async () => {
+                          current.throwIfAborted();
+                          if (follow.check) throw unknown();
+                          const check = deferred<void>();
+                          follow.check = check;
+                          try {
+                            handle.send({
+                              type: 'confirm-follow-delivery',
+                              followId,
+                            });
+                            await check.promise;
+                          } finally {
+                            follow.check = undefined;
+                          }
+                        }
+                      : undefined,
                   send: child.send,
                   async *[Symbol.asyncIterator]() {
                     try {
@@ -798,6 +835,8 @@ export function createDEntryPrincipalControl(
                       if (failure) throw failure;
                     } finally {
                       if (followId) follows.delete(followId);
+                      current.removeEventListener('abort', finishCheck);
+                      finishCheck();
                     }
                   },
                 };

@@ -748,8 +748,14 @@ describe('public rc.2 Host issuer, generated faces and real in-process Node carr
     expect(fixture.parent.signal.aborted).toBe(false);
   });
 
-  it.each(['cold', 'deleted', 'archived', 'reparented'] as const)(
-    'gates a followed child on catalog refresh after api-session/removed (%s)',
+  it.each([
+    'cold',
+    'deleted',
+    'archived',
+    'reparented',
+    'scoped-deleted',
+  ] as const)(
+    'gates a followed child on catalog refresh (%s)',
     async (transition) => {
       const fixture = await setup();
       const parent = SessionId('root');
@@ -844,10 +850,34 @@ describe('public rc.2 Host issuer, generated faces and real in-process Node carr
           }),
         };
         fixture.catalog.items = [summary(parent), other];
-        if (transition !== 'deleted') fixture.catalog.items.push(cold);
+        if (transition !== 'deleted' && transition !== 'scoped-deleted')
+          fixture.catalog.items.push(cold);
         if (transition === 'archived') archivedSessionIds.push(child);
 
-        fixture.host.emit('api-session/removed', child);
+        const otherFollow =
+          transition === 'scoped-deleted'
+            ? TYPERT_REMOTE.methods['allricePrincipal/streamScoped'].invoke(
+                fixture.node.remote,
+                {
+                  call: {
+                    kind: 'page',
+                    scopeId: fixture.selected.scopeId,
+                    endpoint: 'session/follow',
+                    args: {
+                      request: {
+                        address: {
+                          kind: 'session',
+                          sessionId: other.sessionId,
+                        },
+                      },
+                    },
+                  },
+                },
+              )
+            : undefined;
+        const otherFrames = otherFollow?.[Symbol.asyncIterator]();
+        const otherBaseline = otherFrames?.next();
+        if (!otherFollow) fixture.host.emit('api-session/removed', child);
         await refreshEntered.promise;
         sendFirst.resolve();
         await frameProduced.promise;
@@ -885,6 +915,12 @@ describe('public rc.2 Host issuer, generated faces and real in-process Node carr
           expect(await controlFrames.next()).toMatchObject({
             value: { type: 'follow-revoked', followId },
           });
+        }
+        if (otherFollow && otherFrames) {
+          expect(await otherBaseline).toMatchObject({
+            value: { type: 'page-item', value: { type: 'snapshot' } },
+          });
+          await close(otherFollow, otherFrames);
         }
         await close(handle, frames);
         await close(control, controlFrames);

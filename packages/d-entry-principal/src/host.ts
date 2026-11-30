@@ -143,12 +143,14 @@ function signalGate(signal: AbortSignal) {
 async function commands(
   input: AsyncIterator<PrincipalScopeCommand>,
   stop: () => void,
-  skills: PrincipalSkillClient,
+  scope: Scope,
 ) {
   for (;;) {
     const next = await input.next();
     if (next.done || next.value === 'close') break;
-    skills.receive(next.value);
+    if (next.value.type === 'confirm-follow-delivery')
+      scope.confirmFollowDelivery(next.value.followId);
+    else scope.skills.receive(next.value);
   }
   stop();
 }
@@ -269,6 +271,7 @@ class Scope implements Projection {
     chain: ReadonlyMap<SessionId, SessionSummary>;
     followId?: string;
     stop: AbortController;
+    checkingDelivery: boolean;
   }>();
   private followTimer?: ReturnType<typeof setTimeout>;
   private followRead?: Promise<void>;
@@ -370,7 +373,12 @@ class Scope implements Projection {
         this.catalogQueue.delete(start);
         signal.removeEventListener('abort', cancel);
         const work = Promise.resolve().then(read);
-        this.catalogReading = work;
+        // The ordered read owns its error. An unrelated caller cancellation
+        // releases this fence without cancelling already-authorized follows.
+        this.catalogReading = work.then(
+          () => {},
+          () => {},
+        );
         void work.then(resolve, reject).finally(() => {
           this.catalogReading = undefined;
           this.catalogQueue.values().next().value?.();
@@ -483,6 +491,41 @@ class Scope implements Projection {
       }
     }
   }
+  confirmFollowDelivery(followId: string) {
+    const follow = [...this.follows].find((row) => row.followId === followId);
+    if (!follow) {
+      this.notice({
+        type: 'follow-revoked',
+        scopeId: this.issue.scopeId,
+        followId,
+      });
+      return;
+    }
+    if (follow.checkingDelivery || follow.stop.signal.aborted) return;
+    follow.checkingDelivery = true;
+    const signal = AbortSignal.any([this.abort.signal, follow.stop.signal]);
+    // Keep the control uplink responsive to close while the catalog is read.
+    void this.own(async () => {
+      try {
+        let pending;
+        while ((pending = this.pendingFollowRead()))
+          await waitForRead(pending, signal);
+        signal.throwIfAborted();
+        if (this.archivedFollow(follow.chain)) {
+          this.withdrawFollow(follow.stop, followId);
+          return;
+        }
+        if (this.follows.has(follow))
+          this.notice({
+            type: 'follow-delivery-confirmed',
+            scopeId: this.issue.scopeId,
+            followId,
+          });
+      } finally {
+        follow.checkingDelivery = false;
+      }
+    }).catch(() => this.withdrawFollow(follow.stop, followId));
+  }
   private fenceFollowSession(id: SessionId, current: SessionSummary) {
     for (const { chain, stop, followId } of this.follows) {
       const original = chain.get(id);
@@ -544,7 +587,7 @@ class Scope implements Projection {
     this.followTimer.unref();
   }
   pendingFollowRead() {
-    return this.pendingPageRefresh ?? this.followRead;
+    return this.pendingPageRefresh ?? this.followRead ?? this.catalogReading;
   }
   watchFollow(args: unknown, stop: AbortController, followId?: string) {
     const address = followAddress(args);
@@ -565,7 +608,7 @@ class Scope implements Projection {
     while (item && !chain.has(item.sessionId)) {
       chain.set(item.sessionId, { ...item });
       if (item.origin !== 'subagent') {
-        const follow = { chain, stop, followId };
+        const follow = { chain, stop, followId, checkingDelivery: false };
         this.follows.add(follow);
         this.scheduleFollowRead();
         return {
@@ -961,7 +1004,7 @@ class PrincipalService extends TypertRemoteService {
     if (scope.abort.signal.aborted) withdraw();
     const uplink = invocation.uplink<PrincipalScopeCommand>();
     const input = uplink[Symbol.asyncIterator]();
-    const pump = commands(input, gate.stop, scope.skills).catch((error) => {
+    const pump = commands(input, gate.stop, scope).catch((error) => {
       gate.stop();
       throw error;
     });

@@ -939,6 +939,9 @@ function pageStreams(
     const work = page
       .use(child, async (child) => {
         const stream = await source;
+        const confirmDelivery =
+          'confirmDelivery' in stream ? stream.confirmDelivery : undefined;
+        if (follow && !confirmDelivery) throw denied();
         for await (const item of stream) {
           if (item.scopeId !== scopeId || !isRemoteJsonValue(item.value))
             throw denied();
@@ -951,6 +954,8 @@ function pageStreams(
             follow?.signal.throwIfAborted();
             revision = follow?.revision();
             if (verifyRegistration) await verifyRegistration();
+            if ('revoked' in stream) stream.revoked?.throwIfAborted();
+            if (confirmDelivery) await confirmDelivery();
           } while (revision !== follow?.revision());
           follow?.signal.throwIfAborted();
           if ('revoked' in stream) stream.revoked?.throwIfAborted();

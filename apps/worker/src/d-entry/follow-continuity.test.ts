@@ -287,6 +287,7 @@ it('pauses for periodic verification and fails closed on a missed change hint', 
 function watchChild(f: Awaited<ReturnType<typeof fixture>>) {
   const pulled = deferred();
   const revoked = deferred();
+  const checking = deferred();
   const mock = vi.mocked(f.owner.acquirePrincipal);
   const acquire = mock.getMockImplementation()!;
   mock.mockImplementation((...args) => {
@@ -304,15 +305,25 @@ function watchChild(f: Awaited<ReturnType<typeof fixture>>) {
               !JSON.stringify(call.args).includes('"childSessionId":"child"')
             )
               return stream;
+            let receivedChunk = false;
             stream.revoked?.addEventListener('abort', () => revoked.resolve(), {
               once: true,
             });
             return {
               ...stream,
+              ...(stream.confirmDelivery && {
+                async confirmDelivery() {
+                  const confirmed = stream.confirmDelivery!();
+                  if (receivedChunk) checking.resolve();
+                  await confirmed;
+                },
+              }),
               async *[Symbol.asyncIterator]() {
                 for await (const frame of stream) {
-                  if (JSON.stringify(frame.value).includes('"type":"chunk"'))
+                  if (JSON.stringify(frame.value).includes('"type":"chunk"')) {
+                    receivedChunk = true;
                     pulled.resolve();
+                  }
                   yield frame;
                 }
               },
@@ -322,7 +333,7 @@ function watchChild(f: Awaited<ReturnType<typeof fixture>>) {
       },
     };
   });
-  return { pulled, revoked };
+  return { pulled, revoked, checking };
 }
 
 it.each([true, false])(
@@ -368,6 +379,67 @@ it.each([true, false])(
     expect(channel.peer.readyState).toBe(channel.peer.OPEN);
   },
   12_000,
+);
+
+it.each(['cold', 'deleted'] as const)(
+  'holds a Worker-buffered child frame during a native catalog refresh (%s)',
+  async (transition) => {
+    const f = await fixture();
+    const observation = observe(f);
+    const watch = watchChild(f);
+    const releaseChunk = deferred();
+    const atMarker = deferred();
+    const releaseMarker = deferred();
+    const nativeReadStarted = deferred();
+    const releaseNativeRead = deferred();
+    closes.push(async () => {
+      releaseChunk.resolve();
+      releaseMarker.resolve();
+      releaseNativeRead.resolve();
+    });
+    const child = summary('child', 'root').sessionId;
+    f.host.catalog.followFrames = async function* (id) {
+      if (id !== child) return;
+      await releaseChunk.promise;
+      yield chunk(0);
+    };
+    const channel = await connect(f);
+    await channel.follow('child', 'root');
+    observation.marker.mockImplementationOnce(async () => {
+      atMarker.resolve();
+      await releaseMarker.promise;
+    });
+    observation.invalidate();
+    await atMarker.promise;
+    releaseChunk.resolve();
+    await watch.pulled.promise;
+    f.host.catalog.items = f.host.catalog.items.flatMap((row) =>
+      row.sessionId !== child
+        ? [row]
+        : transition === 'cold'
+          ? [{ ...row, cwd: '/work', running: false }]
+          : [],
+    );
+    f.host.catalog.beforeList = async () => {
+      nativeReadStarted.resolve();
+      await releaseNativeRead.promise;
+    };
+    const traffic = vi.fn();
+    channel.peer.on('message', traffic);
+    f.host.host.emit('api-session/removed', child);
+    await nativeReadStarted.promise;
+    releaseMarker.resolve();
+    await watch.checking.promise;
+    await nextTurn();
+    expect(traffic).not.toHaveBeenCalled();
+    releaseNativeRead.resolve();
+
+    expect(await channel.next('child')).toMatchObject(
+      transition === 'cold'
+        ? { type: 'item', value: chunk(0) }
+        : { type: 'error', error: { code: 'remote-access/denied' } },
+    );
+  },
 );
 
 it('honors browser backpressure and suppresses a child withdrawn before the next send', async () => {
