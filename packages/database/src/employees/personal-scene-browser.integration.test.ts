@@ -11,6 +11,7 @@ import {
 } from 'vitest';
 import {
   ApiErrorSchema,
+  EmployeeContentManifestSchema,
   PersonalScenePreviewResponseSchema,
   PersonalSceneConfirmResponseSchema,
   PersonalSceneRemoveResponseSchema,
@@ -430,11 +431,44 @@ suite('browser exact Workflow source confirmation', () => {
         sceneId: receipt.sceneId,
       }),
     };
+    const pin = parsePersonalSceneContentRef(receipt.contentRef);
+    const [active] =
+      await f.db`select manifest from allrice_employee_content_revisions where id=${pin.revisionId}`;
+    const manifest = EmployeeContentManifestSchema.parse(active?.manifest);
+    const draftOnly = {
+      id: randomUUID(),
+      name: 'Unpublished draft only',
+      appliesWhen: 'Still editing',
+      references: [],
+    };
+    const draft = await mutateEmployeeContent(owner, {
+      setId: pin.setId,
+      target: { kind: 'instance', instanceId },
+      ownership: {
+        scope: 'personal',
+        organizationId: owner.organizationId,
+        ownerId: owner.actor.id,
+      },
+      workspaceId,
+      requestId: randomUUID(),
+      expectedRevision: receipt.revision,
+      operation: 'save_draft',
+      changeSummary: 'Keep draft during Workflow activation',
+      manifest: { ...manifest, scenes: [...manifest.scenes, draftOnly] },
+      textEdits: [],
+    });
+    const candidate = async () => {
+      const [row] =
+        await f.db`select r.manifest from allrice_employee_content_sets s
+        join allrice_employee_content_revisions r on r.id=s.candidate_revision_id
+        where s.id=${pin.setId}`;
+      return EmployeeContentManifestSchema.parse(row?.manifest);
+    };
     const disable = {
       workspaceId,
       requestId: randomUUID(),
       enabled: false,
-      expectedRevision: receipt.revision,
+      expectedRevision: draft.revision,
       expectedContentRef: receipt.contentRef,
     };
     const pause = () =>
@@ -443,7 +477,11 @@ suite('browser exact Workflow source confirmation', () => {
         target,
       );
     const first = await pause();
-    expect(first.status).toBe(200);
+    expect(first.status, await first.clone().text()).toBe(200);
+    expect((await candidate()).scenes).toEqual([
+      { ...manifest.scenes[0], nativeDisabled: true },
+      draftOnly,
+    ]);
     expect(await native()).toEqual([]);
     const paused = await getPersonalSceneSkill(
       owner,
@@ -456,7 +494,8 @@ suite('browser exact Workflow source confirmation', () => {
     });
     const replay = await pause();
     expect(replay.status).toBe(200);
-    expect(await replay.json()).toEqual(await first.json());
+    const pausedReceipt = await first.json();
+    expect(await replay.json()).toEqual(pausedReceipt);
     const enable = () =>
       setEmployeePanelWorkflowActivation(
         request(
@@ -465,7 +504,7 @@ suite('browser exact Workflow source confirmation', () => {
             ...disable,
             requestId: randomUUID(),
             enabled: true,
-            expectedRevision: paused.revision,
+            expectedRevision: pausedReceipt.revision,
             expectedContentRef: paused.contentRef,
           }),
         ),
@@ -479,7 +518,8 @@ suite('browser exact Workflow source confirmation', () => {
     ).toBe(true);
     await rollout({ ...policy, revision: randomUUID() });
     const resume = await enable();
-    expect(resume.status).toBe(200);
+    expect(resume.status, await resume.clone().text()).toBe(200);
+    expect((await candidate()).scenes).toEqual([...manifest.scenes, draftOnly]);
     const currentNative = await native();
     expect(currentNative).toMatchObject([
       { name: 'weekly-review', content: originalNative[0]!.content },
