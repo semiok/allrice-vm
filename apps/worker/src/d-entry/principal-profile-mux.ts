@@ -300,7 +300,7 @@ async function runOwner(
     const generation: OwnedPage = {
       setup,
       stop,
-      speculative: !!source,
+      speculative: !!backgroundSource,
       operation: pages.own(
         token,
         { organizationId: input.organizationId, selection },
@@ -351,6 +351,7 @@ async function runOwner(
           generation.retired = true;
         },
         source,
+        !!backgroundSource,
       ),
     };
     return generation;
@@ -771,7 +772,7 @@ async function runOwner(
           break;
         }
         try {
-          await joinPages(!!backgroundSource);
+          await joinPages(!!backgroundSource && !publishedScopeId);
           connected.throwIfAborted();
           const scopeId = publishedScopeId;
           if (!scopeId) {

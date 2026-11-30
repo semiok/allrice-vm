@@ -65,11 +65,18 @@ it.each([
   'readiness-join-unknown',
   'readiness-release-pending',
   'page-release-pending',
+  'page-release-pending-after-switch',
 ] as const)(
   'retires rejected speculative admission before closing (%s)',
   async (reason) => {
     const f = await fixture();
+    const admit = vi.mocked(f.admission.boundary.admit);
+    admit.mockImplementation(async () => ({
+      ...f.permit,
+      permitId: randomUUID(),
+    }));
     const source = await open(f, true);
+    const pageReleasePending = reason.startsWith('page-release-pending');
     const employee = await f.registerOtherEmployee();
     const readiness = vi.fn<
       NonNullable<Parameters<typeof f.setFixtureBackgroundReadiness>[0]>
@@ -82,7 +89,7 @@ it.each([
           new EntryPermitReleasePending(Error('fixture PG release failed')),
         ]);
       released?.();
-      if (reason === 'page-release-pending') return f.owner.revoked;
+      if (pageReleasePending) return f.owner.revoked;
       throw Error('fixture readiness rejected');
     });
     f.setFixtureBackgroundReadiness(readiness);
@@ -121,11 +128,47 @@ it.each([
         },
       },
     });
-    if (reason === 'page-release-pending') {
+    if (pageReleasePending) {
       const opened = await receive();
       expect(opened.value.type).toBe('opened');
-      vi.mocked(f.admission.boundary.finish).mockRejectedValueOnce(
-        new EntryPermitReleasePending(Error('fixture PG release failed')),
+      if (reason === 'page-release-pending-after-switch') {
+        const threadId = randomUUID();
+        employee.registerThread(threadId, 'native-after-handoff', true);
+        const requestId = randomUUID();
+        expect(
+          (
+            await f.proveSwitch(
+              opened.value.scopeReference.scopeId,
+              threadId,
+              requestId,
+              sessionToken,
+              {
+                employeeInstanceId: employee.identity.employeeInstanceId,
+                threadId: employee.identity.threadId!,
+              },
+            )
+          ).status,
+        ).toBe(204);
+        send(peer, {
+          type: 'item',
+          streamId: 'life',
+          value: { type: 'switch', requestId, threadId },
+        });
+        expect(await receive('life')).toMatchObject({
+          value: { type: 'switched', requestId },
+        });
+      }
+      const selectedPermit =
+        await admit.mock.results[
+          reason === 'page-release-pending-after-switch' ? 4 : 2
+        ]!.value;
+      vi.mocked(f.admission.boundary.finish).mockImplementation(
+        async (permit) => {
+          if (permit === selectedPermit)
+            throw new EntryPermitReleasePending(
+              Error('fixture PG release failed'),
+            );
+        },
       );
       closePage(peer);
     }
@@ -133,7 +176,8 @@ it.each([
     expect(failure.type).toBe('error');
     if (
       reason === 'readiness-join-unknown' ||
-      reason.endsWith('release-pending')
+      reason === 'readiness-release-pending' ||
+      pageReleasePending
     ) {
       expect(failure.error).not.toMatchObject({
         code: 'gateway/cancelled',
@@ -147,11 +191,15 @@ it.each([
     }
     expect((await retired)[0]).toBe(1000);
     expect(readiness).toHaveBeenCalledTimes(
-      reason.startsWith('readiness-') || reason === 'page-release-pending'
-        ? 1
-        : 0,
+      reason.startsWith('readiness-') || pageReleasePending ? 1 : 0,
     );
-    expect(f.pageSignals.size).toBe(reason === 'page-release-pending' ? 4 : 2);
+    expect(f.pageSignals.size).toBe(
+      reason === 'page-release-pending-after-switch'
+        ? 5
+        : pageReleasePending
+          ? 4
+          : 2,
+    );
     expect(source.revoked.aborted).toBe(false);
     expect(f.prepareEditorRoot).not.toHaveBeenCalled();
     expect(employee.host.catalog.creationRequests).toHaveLength(0);
