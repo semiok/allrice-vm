@@ -34,15 +34,25 @@ import {
 } from './native-command-observer.ts';
 import { createPersonVmGuestMemoryReader } from './native-resource.ts';
 import {
+  assertLaunchImagePlatform,
+  assertNoReadonlyArtifactReference,
+  assertNoUnsealedNativeMounts,
   assertReadonlyArtifactInspection,
+  assertReadonlyGuestMounts,
+  checkedPersonVmLaunchProfile,
   checkedReadonlyCommandMemoryDirectory,
   checkedReadonlyDshDirectory,
   checkedReadonlyDshRuntimeDisk,
   createReadonlyDshDiskVerifier,
+  createReadonlyVolumeResolver,
+  readonlyArtifactMounts,
   readonlyArtifactReference,
+  READONLY_GUEST_MOUNT_PROBE,
   selectedReadonlyRuntimeDisk,
   verifyReadonlyCommandMemoryDirectory,
   verifyReadonlyDshDirectory,
+  type LaunchImageProof,
+  type PersonVmLaunchProfile,
   type ReadonlyCommandMemoryDirectory,
   type ReadonlyDshDirectory,
   type ReadonlyDshRuntimeDisk,
@@ -245,12 +255,25 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
   private readonly memoryMiB: number;
   private readonly homes = new Map<string, NativePaths>();
   private readonly verifyRuntimeDisk = createReadonlyDshDiskVerifier();
+  private readonly launch?: PersonVmLaunchProfile;
+  private readonly resolveVolumes?: ReturnType<
+    typeof createReadonlyVolumeResolver
+  >;
   constructor(
     private readonly options: {
       binary: string;
       libkrunfw: string;
       agentd: string;
       image: string;
+      /** Host-selected boot specification, scoped to this organization. */
+      launch?: Readonly<{
+        organizationId: string;
+        profile: PersonVmLaunchProfile;
+        artifactRoot: string;
+        probeSha256: string;
+        /** Original digest-bound OCI bytes when no verified public cache is selected. */
+        imageProof?: LaunchImageProof;
+      }>;
       readonlyDshDirectory?: ReadonlyDshDirectory;
       readonlyDshRuntimeDisk?: ReadonlyDshRuntimeDisk;
       readonlyCommandMemoryDirectory?: ReadonlyCommandMemoryDirectory;
@@ -283,6 +306,9 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
   ) {
     this.options = {
       ...options,
+      ...(options.launch
+        ? { launch: Object.freeze({ ...options.launch }) }
+        : {}),
       ...(options.restartMemory
         ? { restartMemory: Object.freeze({ ...options.restartMemory }) }
         : {}),
@@ -322,6 +348,22 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       options.memoryMiB === undefined
         ? PERSON_VM_MEMORY_MIB
         : options.memoryMiB;
+    if (options.launch) {
+      this.launch = checkedPersonVmLaunchProfile(options.launch.profile);
+      if (!this.options.publicImageCache)
+        assertLaunchImagePlatform(this.launch, options.launch.imageProof);
+      this.resolveVolumes = createReadonlyVolumeResolver(
+        options.launch.artifactRoot,
+        options.launch.probeSha256,
+      );
+      if (
+        this.launch.imageRef !== options.image ||
+        this.launch.memoryMiB !== this.memoryMiB ||
+        (options.restartMemory &&
+          options.restartMemory.memoryMiB !== this.launch.memoryMiB)
+      )
+        throw new PersonVmError('PROVIDER_FAILED');
+    }
     if (
       ![
         options.binary,
@@ -514,8 +556,18 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     home = this.homes.get(binding.vmId)?.home,
   ) {
     const c = this.options.readonlyDshDirectory;
-    if (!c) return;
-    if (!home) throw new PersonVmError('PROVIDER_FAILED');
+    if (!c && !this.launch) {
+      if (home) await assertNoReadonlyArtifactReference(home);
+      return;
+    }
+    if (
+      !home ||
+      (this.options.launch &&
+        this.options.launch.organizationId !== binding.organizationId)
+    )
+      throw new PersonVmError('PROVIDER_FAILED');
+    const launch =
+      this.launch && (await this.resolveVolumes!(this.launch, signal));
     const selectedDisk = await selectedReadonlyRuntimeDisk(
       home,
       this.options.readonlyDshRuntimeDisk,
@@ -527,12 +579,18 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
         ? selectedDisk
         : undefined;
     const disk = replaceAbsentDisk ? undefined : selectedDisk;
-    const artifact = disk
-      ? await this.verifyRuntimeDisk(disk, c, this.options.image, signal)
-      : {
-          ...(await verifyReadonlyDshDirectory(c, this.options.image, signal)),
-          cliSha256: undefined,
-        };
+    const artifact = !c
+      ? undefined
+      : disk
+        ? await this.verifyRuntimeDisk(disk, c, this.options.image, signal)
+        : {
+            ...(await verifyReadonlyDshDirectory(
+              c,
+              this.options.image,
+              signal,
+            )),
+            cliSha256: undefined,
+          };
     const controls = this.options.readonlyCommandMemoryDirectory;
     if (controls) await verifyReadonlyCommandMemoryDirectory(controls, signal);
     await readonlyArtifactReference(
@@ -541,12 +599,18 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       c,
       create,
       signal,
-      artifact.descriptorSha256,
+      artifact?.descriptorSha256,
       controls,
       disk,
       replaceAbsentDisk,
+      launch,
     );
-    return { ...artifact, disk };
+    return {
+      sandboxSha256: artifact?.sandboxSha256,
+      cliSha256: artifact?.cliSha256,
+      disk,
+      launch,
+    };
   }
   private async assertArtifact(
     binding: PersonVmBinding,
@@ -554,7 +618,8 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     running = true,
     web?: PersonVmWebEndpointReceipt,
   ) {
-    if (!this.options.readonlyDshDirectory && !web) return;
+    if (!this.options.readonlyDshDirectory && !this.launch && !web)
+      return this.artifact(binding, signal);
     const [artifact] = await this.inspectAndAssertArtifact(
       binding,
       signal,
@@ -577,7 +642,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     if (artifact.status === 'rejected') throw artifact.reason;
     if (inspection.status === 'rejected') throw inspection.reason;
     signal.throwIfAborted();
-    if (c)
+    if (c || this.launch)
       assertReadonlyArtifactInspection(
         inspection.value,
         this.name(binding),
@@ -585,15 +650,95 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
         running,
         this.options.readonlyCommandMemoryDirectory,
         artifact.value?.disk,
+        artifact.value?.launch,
       );
-    if (web)
-      assertWebEndpointInspection(
-        inspection.value,
+    else assertNoUnsealedNativeMounts(inspection.value);
+    let snapshot = inspection.value;
+    if (running && artifact.value?.launch) {
+      const mounts = readonlyArtifactMounts(
+        c,
+        this.options.readonlyCommandMemoryDirectory,
+        artifact.value.disk,
+        artifact.value.launch,
+      );
+      const report = await this.readLiveMountReport(
+        binding,
+        signal,
+        mounts.map((mount) => mount.guest),
+      );
+      assertReadonlyGuestMounts(report, mounts);
+      snapshot = JSON.parse(
+        await this.command(
+          binding,
+          ['inspect', this.name(binding), '--format', 'json'],
+          signal,
+        ),
+      );
+      assertReadonlyArtifactInspection(
+        snapshot,
         this.name(binding),
-        web,
+        c,
         true,
+        this.options.readonlyCommandMemoryDirectory,
+        artifact.value.disk,
+        artifact.value.launch,
       );
-    return [artifact.value, inspection.value] as const;
+    }
+    if (web)
+      assertWebEndpointInspection(snapshot, this.name(binding), web, true);
+    return [artifact.value, snapshot] as const;
+  }
+  private async readLiveMountReport(
+    binding: PersonVmBinding,
+    signal: AbortSignal,
+    targets: readonly string[],
+  ) {
+    const paths = this.homes.get(binding.vmId);
+    if (!paths) throw new PersonVmError('PROVIDER_FAILED');
+    const name = this.name(binding, paths);
+    const cleanupTimeoutMs = this.options.jobCleanupTimeoutMs ?? 10_000;
+    // The caller holds the physical lease. Detached exec only connects to a
+    // running sandbox, unlike the foreground CLI which can implicitly boot it.
+    const scope = {
+      binding,
+      signal,
+      assertCurrent: async () => {
+        signal.throwIfAborted();
+        if (
+          paths !== this.homes.get(binding.vmId) ||
+          name !== this.name(binding)
+        )
+          throw new PersonVmError('LEASE_LOST');
+      },
+    };
+    const job = await spawnMicrosandboxManagedProbe(
+      {
+        scope,
+        name,
+        cleanupTimeoutMs,
+        executionTimeoutSeconds: 10,
+        command: (args, active, nonzero) =>
+          this.runWithPaths(paths, args, active, nonzero),
+      },
+      {
+        executable: READONLY_GUEST_MOUNT_PROBE,
+        args: targets,
+        workdir: dirname(READONLY_GUEST_MOUNT_PROBE),
+      },
+    );
+    const exit = await job.wait(signal).catch(async (error) => {
+      try {
+        await job.cancelAndWait(AbortSignal.timeout(cleanupTimeoutMs));
+      } catch (cleanup) {
+        throw new PersonVmError('CLEANUP_INCOMPLETE', {
+          cause: new AggregateError([error, cleanup]),
+        });
+      }
+      throw error;
+    });
+    if (exit.exitCode !== 0 || exit.timedOut)
+      throw new PersonVmError('PROVIDER_FAILED');
+    return job.stdout(signal);
   }
   private inspectWithArtifact(binding: PersonVmBinding, signal: AbortSignal) {
     // Both reads can overlap under the same owner. Join the native CLI even
@@ -822,6 +967,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       true,
       this.options.readonlyCommandMemoryDirectory,
       artifact.disk,
+      artifact.launch,
     );
     const cleanupTimeoutMs = this.options.jobCleanupTimeoutMs ?? 10_000;
     const job = await spawnMicrosandboxManagedProbe(
@@ -1017,27 +1163,17 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     artifact: Awaited<ReturnType<MicrosandboxPersonVm['artifact']>>,
     directoryOption: '--mount-dir' | '--volume',
   ) {
-    const args: string[] = [];
-    const directory = this.options.readonlyDshDirectory;
-    if (directory) {
-      if (artifact?.disk)
-        args.push(
-          '--mount-disk',
-          `${artifact.disk.diskPath}:${directory.guestDirectory}:format=raw,fstype=ext4,ro`,
-        );
-      else
-        args.push(
-          directoryOption,
-          `${directory.hostDirectory}:${directory.guestDirectory}:ro`,
-        );
-    }
-    const controls = this.options.readonlyCommandMemoryDirectory;
-    if (controls)
-      args.push(
-        directoryOption,
-        `${controls.hostDirectory}:${controls.guestDirectory}:ro`,
-      );
-    return args;
+    return readonlyArtifactMounts(
+      this.options.readonlyDshDirectory,
+      this.options.readonlyCommandMemoryDirectory,
+      artifact?.disk,
+      artifact?.launch,
+    ).flatMap(({ type, host, guest, dataOnly }) => {
+      const modes = dataOnly ? 'ro,nodev,nosuid,noexec' : 'ro';
+      return type === 'DiskImage'
+        ? ['--mount-disk', `${host}:${guest}:format=raw,fstype=ext4,${modes}`]
+        : [directoryOption, `${host}:${guest}:${modes}`];
+    });
   }
   private networkArguments(
     receipt: PersonVmEgressReceipt,
@@ -1162,7 +1298,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     if (inspection.status === 'rejected') throw inspection.reason;
     if (artifact.status === 'rejected') throw artifact.reason;
     signal.throwIfAborted();
-    if (this.options.readonlyDshDirectory)
+    if (this.options.readonlyDshDirectory || this.launch)
       assertReadonlyArtifactInspection(
         inspection.value,
         this.name(receipt.binding),
@@ -1170,7 +1306,9 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
         true,
         this.options.readonlyCommandMemoryDirectory,
         artifact.value?.disk,
+        artifact.value?.launch,
       );
+    else assertNoUnsealedNativeMounts(inspection.value);
     assertWebEndpointInspection(
       inspection.value,
       this.name(receipt.binding),
@@ -1371,6 +1509,25 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     const state = await this.namedStatus(binding, target, signal);
     let capacity: NativeStartFence | void;
     if (state === 'absent') {
+      const artifact = await this.artifact(binding, signal, false);
+      if (artifact?.launch) {
+        const saved: unknown = JSON.parse(
+          await this.command(
+            binding,
+            ['inspect', source, '--format', 'json'],
+            signal,
+          ),
+        );
+        assertReadonlyArtifactInspection(
+          saved,
+          source,
+          this.options.readonlyDshDirectory,
+          false,
+          this.options.readonlyCommandMemoryDirectory,
+          artifact.disk,
+          artifact.launch,
+        );
+      }
       const name = 'before-web-slots';
       const reference = `${source}:${name}`;
       const entries: unknown = JSON.parse(
@@ -1392,7 +1549,6 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
           signal,
         );
       await this.command(binding, ['snap', 'verify', reference], signal);
-      const artifact = await this.artifact(binding, signal, false);
       capacity = memory
         ? await this.reserveRestartMemory(binding, signal, memory)
         : undefined;
@@ -1559,7 +1715,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
   }
   async ping(binding: PersonVmBinding, signal: AbortSignal) {
     await this.command(binding, ['ping', this.name(binding)], signal);
-    await this.assertArtifact(binding, signal);
+    await this.inspectAndAssertArtifact(binding, signal, true);
   }
   async bootstrap(
     scope: PersonVmStartingScope,

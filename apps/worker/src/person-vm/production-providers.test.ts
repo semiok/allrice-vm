@@ -36,6 +36,13 @@ it('constructs actual providers without launching or creating a disk', async () 
   expect(value.disk).toBeInstanceOf(ApfsPersonVmDisk);
   expect(value.diskPool).toBeUndefined();
   expect(value.platform).toBe(f.loaded.platform);
+  expect(value.resolveLaunchProfile(randomUUID(), 'research')).toEqual({
+    imageRef: f.loaded.configuration.native.image,
+    imageDigest: f.loaded.configuration.native.image.split('@')[1],
+    platform: 'linux/arm64',
+    memoryMiB: f.loaded.platform.memoryMiB,
+    readOnlyVolumes: [],
+  });
   expect(value.configuration).toBe(f.loaded.configuration);
   expect(source.run).not.toHaveBeenCalled();
   await expect(stat(f.loaded.configuration.disk.root)).rejects.toMatchObject({
