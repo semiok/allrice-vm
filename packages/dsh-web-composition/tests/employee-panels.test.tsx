@@ -142,11 +142,25 @@ describe('public registration and owner lifetime', () => {
     const installed = bindEmployeePanels(ctx, owner.port);
     await installed;
     expect([...definitions.keys()]).toEqual(Object.values(employeePanelKinds));
-    expect(
+    const paneKeys = () =>
       ctx.slots
         .entries('sidebar.right.pane.tab')
-        .map((entry) => entry.options.key),
-    ).toEqual(Object.values(employeePanelKinds));
+        .map((entry) => entry.options.key);
+    const otherKinds = Object.values(employeePanelKinds).filter(
+      (kind) => kind !== employeePanelKinds.workflow,
+    );
+    expect(paneKeys()).toEqual(otherKinds);
+    // Workflow is the only pane that waits for the native session, composer
+    // and Skill services. Provide their declarative faces without a Host.
+    const skills = { list: vi.fn() };
+    const native = ctx.plugin((scope) => {
+      scope.provide('sessions', {});
+      scope.provide('conversation', {});
+      scope.provide('remote', { skills });
+      scope.provide('remote.skills', skills);
+    });
+    await native;
+    expect(paneKeys()).toEqual(Object.values(employeePanelKinds));
     expect(
       ctx.slots.entries('conversation.session.header.actions'),
     ).toHaveLength(1);
@@ -160,7 +174,10 @@ describe('public registration and owner lifetime', () => {
     ).toHaveLength(0);
     const replacement = bindEmployeePanels(ctx, owner.port);
     await replacement;
-    expect(definitions.size).toBe(4);
+    expect([...definitions.keys()]).toEqual(Object.values(employeePanelKinds));
+    expect(paneKeys()).toEqual(Object.values(employeePanelKinds));
+    await native.dispose();
+    expect(paneKeys()).toEqual(otherKinds);
     await contribution.dispose();
     expect(definitions.size).toBe(0);
     expect(ctx.slots.entries('sidebar.right.pane.tab')).toHaveLength(0);

@@ -1,5 +1,5 @@
 import type { RequestContext } from '@allrice/contracts';
-import { dEntryAuthorityChannel } from '../d-entry-authority.ts';
+import { dEntryAuthorityChannel } from '../d-entry-authority-channel.ts';
 import type { ContentSql } from './employee-content-model.ts';
 
 /** Emit the existing hint after the same transaction commits. The hint never
