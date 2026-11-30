@@ -175,12 +175,11 @@ async function exercise(ctx, adapter, signal) {
 
   if (ctx.agents.get(child.childId))
     throw Error('Continuation fixture still has a live child Agent');
-  const continuationId = await ctx.subagents.queuePrompt(
+  const continuationId = await ctx.subagents.sendMessage(
     parent,
     child.childId,
     [{ type: 'text', text: 'Stage A child continuation' }],
-    { kind: 'user' },
-    signal,
+    { signal },
   );
   const continued = await until(
     () => ctx.sessionController.inspect(child.childId, signal),
