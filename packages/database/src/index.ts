@@ -16,6 +16,7 @@ export * from './d-entry.ts';
 export * from './d-entry-release-policy.ts';
 export * from './d-entry-admission.ts';
 export * from './d-entry-native-root.ts';
+export * from './d-entry-employee-session.ts';
 export {
   DEntryNativeDeliveryClaimSchema,
   DEntryNativeDeliveryCaptureSchema,
@@ -473,6 +474,7 @@ export {
   PERSON_VM_WAKE_CLAIM_MS,
   readCompletePersonVmWakeRoster,
   readPersonVmEmployeeInstructions,
+  readLockedPersonVmEmployeeInstructions,
   readPersonVmWakeRoster,
   readCurrentPersonVmWakeRoster,
   withOwnedPersonVmAuthorityTransaction,

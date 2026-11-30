@@ -1,0 +1,163 @@
+import {
+  sameDEntryEmployeeSessionTarget,
+  type DEntryEmployeePresetSnapshot,
+  type DEntryEmployeeSessionBinding,
+  type DEntryEmployeeSessionTarget,
+} from '@allrice/contracts';
+
+/** The account Host derives these fields from native storage and the Agent.
+ * Page inputs may name a Session, but supply none of these observations. */
+export type DEntryNativeEmployeeSessionObservation = Readonly<{
+  nativeSessionId: string;
+  parentNativeSessionId: string | null;
+  cwd: string | undefined;
+  nativeWorkspaceId: string | undefined;
+  agentPreset: string | undefined;
+  liveAgentPreset: string | null | undefined;
+  started: boolean;
+  subagent: boolean;
+}>;
+
+export type DEntryEmployeeSessionNativePort = Readonly<{
+  ensurePreset(snapshot: DEntryEmployeePresetSnapshot): Promise<void>;
+  create(input: { workspaceId: string; agentPreset: string }): Promise<{
+    sessionId: string;
+    agentPreset?: string;
+  }>;
+  inspect(
+    sessionId: string,
+    workspaceId: string,
+    signal: AbortSignal,
+  ): Promise<DEntryNativeEmployeeSessionObservation>;
+  selectBlankPreset(sessionId: string, agentPreset: string): Promise<void>;
+}>;
+
+function deny(): never {
+  throw new Error('PRINCIPAL_EMPLOYEE_SESSION_DENIED');
+}
+
+function assertPlacement(
+  expected: DEntryEmployeeSessionBinding,
+  actual: DEntryNativeEmployeeSessionObservation,
+) {
+  if (
+    actual.nativeSessionId !== expected.nativeSessionId ||
+    actual.parentNativeSessionId !== expected.parentNativeSessionId ||
+    actual.cwd !== expected.cwd ||
+    actual.subagent !== (expected.parentNativeSessionId !== null) ||
+    actual.nativeWorkspaceId !== expected.nativeWorkspaceId
+  )
+    deny();
+}
+
+function presetMatches(
+  expected: DEntryEmployeeSessionBinding,
+  actual: DEntryNativeEmployeeSessionObservation,
+) {
+  return (
+    actual.agentPreset === expected.preset.agentPreset &&
+    (actual.liveAgentPreset === undefined ||
+      actual.liveAgentPreset === expected.preset.agentPreset)
+  );
+}
+
+export function requireDEntryEmployeeSessionTarget(
+  target: DEntryEmployeeSessionTarget,
+  registered: DEntryEmployeeSessionBinding | undefined | null,
+): DEntryEmployeeSessionBinding {
+  if (!registered || !sameDEntryEmployeeSessionTarget(target, registered))
+    return deny();
+  return registered;
+}
+
+/** Stage A principal seam. Use only inside a current account Host authority
+ * callback. Acks are published only after the caller commits the pin. */
+export function createDEntryEmployeeSessionGate(
+  native: DEntryEmployeeSessionNativePort,
+) {
+  async function inspect(
+    binding: DEntryEmployeeSessionBinding,
+    signal: AbortSignal,
+  ) {
+    signal.throwIfAborted();
+    const observed = await native.inspect(
+      binding.nativeSessionId,
+      binding.nativeWorkspaceId,
+      signal,
+    );
+    signal.throwIfAborted();
+    assertPlacement(binding, observed);
+    return observed;
+  }
+
+  return {
+    async create(
+      target: DEntryEmployeeSessionTarget,
+      snapshot: DEntryEmployeePresetSnapshot,
+      signal: AbortSignal,
+    ): Promise<DEntryEmployeeSessionBinding> {
+      signal.throwIfAborted();
+      await native.ensurePreset(snapshot);
+      signal.throwIfAborted();
+      const reply = await native.create({
+        workspaceId: target.nativeWorkspaceId,
+        agentPreset: snapshot.agentPreset,
+      });
+      const { instructions: _, ...preset } = snapshot;
+      const binding = {
+        ...target,
+        nativeSessionId: reply.sessionId,
+        parentNativeSessionId: null,
+        preset,
+      };
+      if (
+        !reply.sessionId ||
+        reply.agentPreset !== preset.agentPreset ||
+        !presetMatches(binding, await inspect(binding, signal))
+      )
+        return deny();
+      return binding;
+    },
+
+    async inherit(
+      parent: DEntryEmployeeSessionBinding,
+      nativeSessionId: string,
+      signal: AbortSignal,
+    ): Promise<DEntryEmployeeSessionBinding> {
+      if (nativeSessionId === parent.nativeSessionId) return deny();
+      const child = {
+        ...parent,
+        nativeSessionId,
+        parentNativeSessionId: parent.nativeSessionId,
+      };
+      if (!presetMatches(child, await inspect(child, signal))) return deny();
+      return child;
+    },
+
+    async beforeDispatch(
+      binding: DEntryEmployeeSessionBinding,
+      snapshot: DEntryEmployeePresetSnapshot,
+      signal: AbortSignal,
+    ) {
+      if (
+        binding.preset.agentPreset !== snapshot.agentPreset ||
+        binding.preset.employeeRevision !== snapshot.employeeRevision ||
+        binding.preset.employeeVersionId !== snapshot.employeeVersionId
+      )
+        return deny();
+      signal.throwIfAborted();
+      // Restore this exact revision after an account Host restart. New
+      // sessions register a different id and cannot recompose this revision.
+      await native.ensurePreset(snapshot);
+      const observed = await inspect(binding, signal);
+      if (presetMatches(binding, observed)) return;
+      if (observed.started || observed.subagent) return deny();
+      await native.selectBlankPreset(
+        binding.nativeSessionId,
+        snapshot.agentPreset,
+      );
+      if (!presetMatches(binding, await inspect(binding, signal)))
+        return deny();
+    },
+  };
+}

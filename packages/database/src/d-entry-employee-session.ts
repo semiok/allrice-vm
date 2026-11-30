@@ -1,0 +1,190 @@
+import type { TransactionSql } from 'postgres';
+import {
+  DEntryEmployeeSessionBindingSchema,
+  dEntryEmployeeAgentPresetId,
+  sameDEntryEmployeeSessionTarget,
+  type DEntryEmployeePresetSnapshot,
+  type DEntryEmployeeSessionAddress,
+  type DEntryEmployeeSessionBinding,
+  type DEntryEmployeeSessionTarget,
+  type DEntryIdentity,
+  type RequestContext,
+} from '@allrice/contracts';
+import type { PersonVmBinding } from '@allrice/person-vm';
+import { getDatabase } from './core/client.ts';
+import { DataAccessError } from './data.ts';
+import { readContentPrincipal } from './content-maintenance.ts';
+import { readPersonVmWakeRoster } from './capabilities/person-vm-scheduled-wake.ts';
+import { getEmployeeInstance } from './employees/employee-instances.ts';
+
+function deny(): never {
+  throw new DataAccessError('authorization_denied');
+}
+
+type OriginRow = {
+  organization_id: string;
+  person_id: string;
+  vm_id: string;
+  workspace_id: string;
+  employee_instance_id: string;
+  thread_id: string;
+  native_workspace_id: string;
+  cwd: string;
+  native_session_id: string;
+  parent_native_session_id: string | null;
+  preset_id: string;
+  employee_revision: number;
+  employee_version_id: string;
+  instructions: string;
+};
+
+/** Trusted Host lookup. The record identifies the resource; it is not a grant. */
+export async function readDEntryEmployeeSessionOrigin(
+  address: DEntryEmployeeSessionAddress,
+  sql: ReturnType<typeof getDatabase> | TransactionSql = getDatabase(),
+) {
+  const [row] = await sql<OriginRow[]>`
+    select s.*,p.employee_revision,p.employee_version_id,p.instructions
+    from allrice_d_entry_employee_sessions s
+    join allrice_d_entry_employee_presets p on p.id=s.preset_id
+    where s.vm_id=${address.vmId} and s.native_session_id=${address.nativeSessionId}
+      and s.organization_id=${address.organizationId} and s.person_id=${address.personId}`;
+  if (!row) return null;
+  const binding = DEntryEmployeeSessionBindingSchema.parse({
+    organizationId: row.organization_id,
+    personId: row.person_id,
+    vmId: row.vm_id,
+    workspaceId: row.workspace_id,
+    employeeInstanceId: row.employee_instance_id,
+    threadId: row.thread_id,
+    nativeWorkspaceId: row.native_workspace_id,
+    cwd: row.cwd,
+    nativeSessionId: row.native_session_id,
+    parentNativeSessionId: row.parent_native_session_id,
+    preset: {
+      agentPreset: row.preset_id,
+      employeeRevision: row.employee_revision,
+      employeeVersionId: row.employee_version_id,
+    },
+  });
+  return {
+    binding,
+    preset: { ...binding.preset, instructions: row.instructions },
+  };
+}
+
+/** Run only a bounded Host admission or native inbox ACK in this callback.
+ * The existing account/employee/lease writer fences are held until it joins. */
+export async function withDEntryEmployeeSessionAuthority<T>(
+  context: RequestContext,
+  host: PersonVmBinding,
+  target: DEntryEmployeeSessionTarget,
+  signal: AbortSignal,
+  operation: (
+    tx: TransactionSql,
+    current: Pick<DEntryIdentity, 'employeeRevision' | 'employeeVersionId'>,
+    active: AbortSignal,
+  ) => Promise<T>,
+  sql = getDatabase(),
+): Promise<T> {
+  if (
+    !context.sessionId ||
+    context.actor.type !== 'user' ||
+    context.actor.id !== target.personId ||
+    context.organizationId !== target.organizationId ||
+    (context.workspaceId !== null &&
+      context.workspaceId !== target.workspaceId) ||
+    host.vmId !== target.vmId ||
+    host.personId !== target.personId ||
+    host.organizationId !== target.organizationId
+  )
+    return deny();
+
+  signal.throwIfAborted();
+  const result = await sql.begin(async (tx) => {
+    const active = AbortSignal.any([signal, AbortSignal.timeout(3_000)]);
+    await tx`set local lock_timeout = '500ms'`;
+    await tx`set local statement_timeout = '1500ms'`;
+    const scope = { ...context, workspaceId: target.workspaceId };
+    if (!(await readContentPrincipal(scope, tx, true))?.writable) return deny();
+    const employee = await getEmployeeInstance(
+      scope,
+      target.employeeInstanceId,
+      tx,
+    );
+    const current = {
+      employeeRevision: employee.revision,
+      employeeVersionId: employee.source.employeeVersionId,
+    };
+    if (
+      !(await readPersonVmWakeRoster(
+        tx,
+        host,
+        [{ ...target, ...current }],
+        'dispatch',
+      ))
+    )
+      return deny();
+    const [vm] = await tx`select vm_id from person_virtual_machines
+      where vm_id=${target.vmId} and organization_id=${target.organizationId}
+        and person_id=${target.personId} and instance_id=${host.instanceId}
+        and lease_epoch=${host.leaseEpoch} and phase='running'
+        and disk_retained and lease_owner is null for share`;
+    const [thread] = await tx`select id from allrice_chat_sessions
+      where id=${target.threadId} and organization_id=${target.organizationId}
+        and workspace_id=${target.workspaceId} and owner_id=${target.personId}
+        and employee_instance_id=${target.employeeInstanceId}
+        and archived_at is null and visibility='private' and execution_generation='4.0'
+      for share`;
+    if (!vm || !thread) return deny();
+    active.throwIfAborted();
+    return { value: await operation(tx, current, active) };
+  });
+  return result.value;
+}
+
+/** Persist only a verified native receipt while the trusted owner is current.
+ * An idempotent repeat must describe the exact original birth. */
+export async function pinDEntryEmployeeSession(
+  tx: TransactionSql,
+  proposed: DEntryEmployeeSessionBinding,
+  snapshot: DEntryEmployeePresetSnapshot,
+) {
+  const pin = DEntryEmployeeSessionBindingSchema.parse(proposed);
+  const { preset } = pin;
+  if (
+    snapshot.agentPreset !== preset.agentPreset ||
+    snapshot.employeeRevision !== preset.employeeRevision ||
+    snapshot.employeeVersionId !== preset.employeeVersionId ||
+    preset.agentPreset !==
+      dEntryEmployeeAgentPresetId(
+        pin.employeeInstanceId,
+        preset.employeeRevision,
+        preset.employeeVersionId,
+      )
+  )
+    return deny();
+  await tx`insert into allrice_d_entry_employee_presets
+    (id,organization_id,workspace_id,person_id,employee_instance_id,employee_revision,employee_version_id,instructions)
+    values (${preset.agentPreset},${pin.organizationId},${pin.workspaceId},${pin.personId},${pin.employeeInstanceId},
+      ${preset.employeeRevision},${preset.employeeVersionId},${snapshot.instructions})
+    on conflict (id) do nothing`;
+  await tx`insert into allrice_d_entry_employee_sessions
+    (vm_id,native_session_id,organization_id,workspace_id,person_id,employee_instance_id,thread_id,
+      native_workspace_id,cwd,preset_id,parent_native_session_id)
+    values (${pin.vmId},${pin.nativeSessionId},${pin.organizationId},${pin.workspaceId},${pin.personId},
+      ${pin.employeeInstanceId},${pin.threadId},${pin.nativeWorkspaceId},${pin.cwd},${preset.agentPreset},
+      ${pin.parentNativeSessionId})
+    on conflict (vm_id,native_session_id) do nothing`;
+
+  const stored = await readDEntryEmployeeSessionOrigin(pin, tx);
+  if (
+    !stored ||
+    !sameDEntryEmployeeSessionTarget(pin, stored.binding) ||
+    stored.binding.parentNativeSessionId !== pin.parentNativeSessionId ||
+    stored.preset.agentPreset !== preset.agentPreset ||
+    stored.preset.instructions !== snapshot.instructions
+  )
+    return deny();
+  return stored.binding;
+}

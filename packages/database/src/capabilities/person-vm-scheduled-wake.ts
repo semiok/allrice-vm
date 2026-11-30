@@ -279,34 +279,45 @@ export async function readPersonVmEmployeeInstructions(
     await tx`set local statement_timeout = '2s'`;
     if (!(await readPersonVmWakeRoster(tx, binding, [employee])))
       throw new PersonVmError('AUTHORIZATION_DENIED');
-    const [row] = await tx<
-      {
-        profile: unknown;
-        name: string;
-        description: string;
-        manifest: unknown;
-      }[]
-    >`select i.profile,v.name,v.description,v.manifest
-      from allrice_employee_instances i
-      join allrice_employee_versions v on v.id=${employee.employeeVersionId}
-        and v.organization_id=i.organization_id and v.workspace_id=i.workspace_id
-      where i.id=${employee.employeeInstanceId}`;
-    if (!row) throw new PersonVmError('AUTHORIZATION_DENIED');
-    const { name, description, role, mission, workStyle, expressionStyle } =
-      EmployeeInstanceProfileSchema.parse(row.profile);
-    const version = EmployeeManifestSchema.safeParse(row.manifest).data;
-    const identity =
-      version?.schemaVersion === 2 ? version.identity : undefined;
-    const partner = version?.partnerProfile ?? DefaultPartnerProfile;
-    return {
-      name: name ?? row.name,
-      description: description ?? row.description,
-      role: role ?? identity?.role ?? partner.role,
-      mission: mission ?? identity?.mission ?? partner.mission,
-      workStyle: workStyle ?? identity?.workStyle,
-      expressionStyle: expressionStyle ?? partner.communicationStyle,
-    };
+    return readLockedPersonVmEmployeeInstructions(tx, employee);
   });
+}
+
+/** Read persona material for the same employee revision already fenced by
+ * the caller. Keep the current-authority checks at the owning transaction. */
+export async function readLockedPersonVmEmployeeInstructions(
+  tx: TransactionSql,
+  employee: Pick<
+    PersonVmWebRoster['entries'][number],
+    'employeeInstanceId' | 'employeeVersionId'
+  >,
+) {
+  const [row] = await tx<
+    {
+      profile: unknown;
+      name: string;
+      description: string;
+      manifest: unknown;
+    }[]
+  >`select i.profile,v.name,v.description,v.manifest
+    from allrice_employee_instances i
+    join allrice_employee_versions v on v.id=${employee.employeeVersionId}
+      and v.organization_id=i.organization_id and v.workspace_id=i.workspace_id
+    where i.id=${employee.employeeInstanceId}`;
+  if (!row) throw new PersonVmError('AUTHORIZATION_DENIED');
+  const { name, description, role, mission, workStyle, expressionStyle } =
+    EmployeeInstanceProfileSchema.parse(row.profile);
+  const version = EmployeeManifestSchema.safeParse(row.manifest).data;
+  const identity = version?.schemaVersion === 2 ? version.identity : undefined;
+  const partner = version?.partnerProfile ?? DefaultPartnerProfile;
+  return {
+    name: name ?? row.name,
+    description: description ?? row.description,
+    role: role ?? identity?.role ?? partner.role,
+    mission: mission ?? identity?.mission ?? partner.mission,
+    workStyle: workStyle ?? identity?.workStyle,
+    expressionStyle: expressionStyle ?? partner.communicationStyle,
+  };
 }
 
 async function readWakeStartup(

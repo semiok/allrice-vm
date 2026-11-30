@@ -1,0 +1,202 @@
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { chromium } from 'playwright-core';
+import { describe, expect, it, vi } from 'vitest';
+import { z } from 'zod';
+import { startInstalledProfile } from './installed-profile';
+
+const nativeSession = z.object({
+  sessionId: z.string().min(1),
+  agentPreset: z.string(),
+});
+const cut = z.object({ cursor: z.number().int(), preset: z.string() });
+const receipt = z.object({
+  workspaceId: z.string().min(1),
+  original: nativeSession,
+  standard: nativeSession,
+  restored: nativeSession,
+  nextRevision: nativeSession,
+  child: z.object({
+    id: z.string().min(1),
+    parent: z.string(),
+    preset: z.string(),
+  }),
+  initial: cut,
+  committed: z.array(z.number().int()).min(2),
+  resumed: cut,
+  history: z.array(z.number().int()).min(2),
+  schedule: z.object({
+    id: z.string().min(1),
+    sessionId: z.string(),
+    messageId: z.string().min(1),
+    scheduledAt: z.iso.datetime(),
+    deliveredAt: z.iso.datetime(),
+    inJournal: z.literal(true),
+  }),
+  sandbox: z.object({
+    mode: z.literal('workspace-write'),
+    exit: z.literal(0),
+    stdout: z.literal('stage-a-shell-contract'),
+  }),
+  terminal: z.object({
+    id: z.string().min(1),
+    listed: z.array(z.string()),
+    remaining: z.literal(0),
+  }),
+  calls: z
+    .array(z.object({ system: z.string(), tools: z.array(z.string()) }))
+    .min(3),
+});
+
+function verifyNativeContract(input: unknown) {
+  const observed = receipt.parse(input);
+  const root = observed.original.sessionId;
+  expect(observed.original.agentPreset).toBe('a0-employee-v1');
+  expect(observed.standard).toEqual({
+    sessionId: root,
+    agentPreset: 'standard',
+  });
+  expect(observed.restored).toEqual(observed.original);
+  expect(observed.nextRevision.sessionId).not.toBe(root);
+  expect(observed.nextRevision.agentPreset).toBe('a0-employee-v2');
+  expect(observed.child).toMatchObject({
+    parent: root,
+    preset: 'a0-employee-v1',
+  });
+  expect(observed.child.id).not.toBe(root);
+  expect(observed.initial.preset).toBe('a0-employee-v1');
+  expect(observed.resumed).toEqual({
+    cursor: observed.committed.at(-1),
+    preset: 'a0-employee-v1',
+  });
+  expect(observed.committed).toEqual(
+    observed.committed.map((_, index) => observed.initial.cursor + index + 1),
+  );
+  expect(observed.history).toContain(observed.committed[0]);
+  expect(observed.history.at(-1)).toBe(observed.resumed.cursor);
+  expect(observed.schedule.sessionId).toBe(observed.nextRevision.sessionId);
+  expect(Date.parse(observed.schedule.deliveredAt)).toBeGreaterThanOrEqual(
+    Date.parse(observed.schedule.scheduledAt),
+  );
+  expect(observed.terminal.listed).toContain(observed.terminal.id);
+  expect(
+    observed.calls.some(
+      ({ system, tools }) =>
+        system.includes('STAGE_A_PERSONA_V1') && tools.includes('read'),
+    ),
+  ).toBe(true);
+  expect(
+    observed.calls.some(({ system }) => system.includes('STAGE_A_PERSONA_V2')),
+  ).toBe(true);
+  expect(
+    observed.calls.every(
+      ({ system }) =>
+        !system.includes('STAGE_A_PERSONA_V1') ||
+        !system.includes('STAGE_A_PERSONA_V2'),
+    ),
+  ).toBe(true);
+  return observed;
+}
+
+const suite =
+  process.env.ALLRICE_RUN_BROWSER_INTEGRATION === '1'
+    ? describe
+    : describe.skip;
+
+suite('MET-299 Stage A public native upgrade contract', () => {
+  it(
+    'proves the Host and single-workbench contracts on the locked real release',
+    { timeout: 130_000 },
+    async () => {
+      const host = await startInstalledProfile(
+        new URL('./fixtures/stage-a-client.js', import.meta.url),
+        {
+          referenceOnly: true,
+          hostFixture: {
+            source: new URL('./fixtures/stage-a-host.js', import.meta.url),
+            patch: [
+              { id: 'sandbox-policy', config: { mode: 'workspace-write' } },
+              {
+                id: 'agent-default-model',
+                config: {
+                  provider: 'allrice-stage-a-contract',
+                  model: 'fixture-model',
+                },
+              },
+            ],
+          },
+        },
+      );
+      try {
+        const browser = await chromium.launch({
+          headless: true,
+          executablePath: process.env.ALLRICE_BROWSER_EXECUTABLE,
+        });
+        try {
+          const page = await browser.newPage();
+          await page.goto(host.authUrl);
+          const proceed = page.getByRole('button', {
+            name: /^(Continue|继续)$/,
+          });
+          await proceed
+            .waitFor({ state: 'visible', timeout: 5000 })
+            .catch(() => undefined);
+          if (await proceed.isVisible()) await proceed.click();
+          const carriers: string[] = [];
+          page.on('websocket', (socket) =>
+            carriers.push(new URL(socket.url()).pathname),
+          );
+          await page.goto(host.origin);
+          const nativeSidebar = page.getByRole('button', {
+            name: 'Stage A contract panel',
+          });
+          await nativeSidebar.click();
+          await page
+            .getByRole('button', { name: 'Stage A return to conversation' })
+            .click();
+          await expect
+            .poll(() => page.locator('[contenteditable=true]').count())
+            .toBeGreaterThan(0);
+          expect(carriers.filter((path) => path === '/api/remote.mux')).toEqual(
+            ['/api/remote.mux'],
+          );
+          expect(page.frames()).toHaveLength(1);
+        } finally {
+          await browser.close();
+        }
+        const resultPath = join(
+          host.root,
+          'fixture-plugin/stage-a-contract.json',
+        );
+        const proof = await vi.waitFor(
+          async () => {
+            const read: unknown = JSON.parse(
+              await readFile(resultPath, 'utf8'),
+            );
+            return z
+              .union([
+                z.object({ error: z.string() }),
+                z.object({ result: z.unknown() }),
+              ])
+              .parse(read);
+          },
+          { timeout: 50_000, interval: 100 },
+        );
+        if ('error' in proof) throw Error(proof.error);
+        const passed = verifyNativeContract(proof.result);
+        for (const broken of [
+          {
+            ...passed,
+            resumed: { ...passed.resumed, cursor: passed.resumed.cursor + 1 },
+          },
+          { ...passed, child: { ...passed.child, preset: 'standard' } },
+          { ...passed, schedule: { ...passed.schedule, inJournal: false } },
+          { ...passed, terminal: { ...passed.terminal, remaining: 1 } },
+        ])
+          expect(() => verifyNativeContract(broken)).toThrow();
+      } finally {
+        await host.close();
+      }
+    },
+  );
+});
