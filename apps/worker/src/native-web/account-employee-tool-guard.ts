@@ -119,7 +119,7 @@ export function createAccountShellExecutor(
   ShellExecutorBase: ShellExecutorClass,
   current: AsyncLocalStorage<ShellAuthority>,
   linux: Pick<AccountGuest, 'run'>,
-) {
+): CordisPlugin {
   const resolved = new WeakMap<ShellExecSpec, ShellAuthority>();
   return class AccountShell extends ShellExecutorBase {
     override get sandboxMode() {
