@@ -6,10 +6,10 @@ import { build } from 'esbuild';
 import { chromium, type Browser } from 'playwright-core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createBrowserArtifacts } from './browser-artifacts';
-import { brandMediaFixtureScope } from './fixtures/employee-plugin-carrier-client';
 import {
   brandBody,
   brandBodyName,
+  brandMediaFixtureScope,
   longTitle,
   startBrandMediaBrowserApi,
   topicTitle,
@@ -141,9 +141,9 @@ return module.exports.createCarrierProbe(require);
     if (await proceed.isVisible()) await proceed.click();
     const outer = host.origin + '/__plugin_carrier_outer';
     if (brand) {
-      await page.addInitScript(() => {
-        window.__brandMediaBrowser = true;
-      });
+      await page.addInitScript((scope) => {
+        window.__brandMediaBrowser = scope;
+      }, brandMediaFixtureScope);
       await page.route(
         /\/api\/v1\/(d-entry\/panels\/|workbench\/files)/,
         (route) => {
@@ -683,6 +683,60 @@ return module.exports.createCarrierProbe(require);
             .locator('[role="tabpanel"]')
             .evaluate((node) => node.scrollWidth <= node.clientWidth),
         ).toBe(true);
+        const contrast = await panel
+          .locator('[data-tone]')
+          .evaluateAll((tags) =>
+            tags
+              .filter((tag) => tag.checkVisibility())
+              .map((tag) => {
+                const canvas = document.createElement('canvas');
+                canvas.width = canvas.height = 1;
+                const paint = canvas.getContext('2d', {
+                  colorSpace: 'srgb',
+                  willReadFrequently: true,
+                })!;
+                const fill = (color: string) => {
+                  paint.fillStyle = color;
+                  paint.fillRect(0, 0, 1, 1);
+                };
+                const luminance = () => {
+                  const [r, g, b] = [...paint.getImageData(0, 0, 1, 1).data]
+                    .slice(0, 3)
+                    .map((value) => value / 255)
+                    .map((value) =>
+                      value <= 0.04045
+                        ? value / 12.92
+                        : ((value + 0.055) / 1.055) ** 2.4,
+                    );
+                  return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
+                };
+                const background: string[] = [];
+                for (
+                  let node: Element | null = tag;
+                  node;
+                  node = node.parentElement
+                )
+                  background.unshift(getComputedStyle(node).backgroundColor);
+                fill('white');
+                background.forEach(fill);
+                const back = luminance();
+                fill(getComputedStyle(tag).color);
+                const text = luminance();
+                return {
+                  label: tag.textContent,
+                  ratio:
+                    (Math.max(text, back) + 0.05) /
+                    (Math.min(text, back) + 0.05),
+                };
+              }),
+          );
+        expect(contrast.length).toBeGreaterThanOrEqual(width === 390 ? 1 : 2);
+        for (const { label, ratio } of contrast)
+          expect(ratio, `contrast for ${label}`).toBeGreaterThanOrEqual(4.5);
+        await writeFile(
+          join(artifacts, `brand-media-${width}-${theme}-contrast.json`),
+          JSON.stringify(contrast, null, 2),
+        );
         await page.screenshot({
           path: join(artifacts, `brand-media-${width}-${theme}.png`),
           animations: 'disabled',

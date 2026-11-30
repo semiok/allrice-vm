@@ -7,7 +7,14 @@ import {
   type BrandMediaArticle,
   type BrandMediaTopic,
 } from '@allrice/contracts';
-import { brandMediaFixtureScope as scope } from './employee-plugin-carrier-client';
+export const brandMediaFixtureScope = {
+  organizationId: '00000000-0000-4000-8000-000000000011',
+  personId: '00000000-0000-4000-8000-000000000012',
+  workspaceId: '00000000-0000-4000-8000-000000000013',
+  employeeInstanceId: '00000000-0000-4000-8000-000000000014',
+  threadId: '00000000-0000-4000-8000-000000000015',
+};
+const scope = brandMediaFixtureScope;
 
 export const longTitle =
   '给一直支持纸间小岛的读者的一封信以及跨年度品牌合作稿件的详细排期与素材检查记录';

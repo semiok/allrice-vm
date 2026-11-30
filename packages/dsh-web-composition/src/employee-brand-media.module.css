@@ -113,6 +113,9 @@
 .calendar-card > :last-child {
   flex-wrap: wrap;
 }
+.surface .publication-tag[data-tone] {
+  color: var(--dsw-alias-label-primary);
+}
 .empty {
   padding: 16px;
   color: var(--dsw-alias-label-secondary);

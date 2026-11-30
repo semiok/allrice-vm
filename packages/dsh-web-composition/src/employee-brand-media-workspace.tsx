@@ -156,7 +156,11 @@ function compactDay(day: string) {
 }
 
 function PublicationTag({ state }: { state: PublicationState }) {
-  return <Tag tone={tones[state]}>{names[state]}</Tag>;
+  return (
+    <Tag className={css['publication-tag']} tone={tones[state]}>
+      {names[state]}
+    </Tag>
+  );
 }
 
 function BrandCalendar({

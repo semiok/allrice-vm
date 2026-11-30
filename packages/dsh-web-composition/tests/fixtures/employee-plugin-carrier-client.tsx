@@ -29,14 +29,6 @@ const moduleId = 'allrice.carrier-probe';
 
 export const title = '用于验证窄屏中文长标题自然换行的员工插件主区载体验收样例';
 const reference = 'carrier-reference.md';
-export const brandMediaFixtureScope = {
-  organizationId: '00000000-0000-4000-8000-000000000011',
-  personId: '00000000-0000-4000-8000-000000000012',
-  workspaceId: '00000000-0000-4000-8000-000000000013',
-  employeeInstanceId: '00000000-0000-4000-8000-000000000014',
-  threadId: '00000000-0000-4000-8000-000000000015',
-};
-
 export function createCarrierProbe(require: (name: string) => unknown) {
   const product = require('@allrice/dsh-web-composition') as {
     bindEmployeePluginCarrier: typeof bindEmployeePluginCarrier;
@@ -56,7 +48,7 @@ export function createCarrierProbe(require: (name: string) => unknown) {
       'conversation',
     ],
     apply(ctx: Context) {
-      const brandMedia = window.__brandMediaBrowser === true;
+      const brandMedia = window.__brandMediaBrowser;
       const source = 'carrier-browser-reference';
       ctx.effect(() =>
         ctx.inputTriggers.registerSource({
@@ -102,7 +94,7 @@ export function createCarrierProbe(require: (name: string) => unknown) {
       let lastPanel: EmployeePluginPanel | undefined;
       const scope = (id: SessionId): EmployeePluginScope | null => {
         if (id !== selected) return null;
-        if (brandMedia) return brandMediaFixtureScope;
+        if (brandMedia) return brandMedia;
         return {
           organizationId: 'test-org',
           personId: 'test-person',
@@ -145,7 +137,7 @@ export function createCarrierProbe(require: (name: string) => unknown) {
       });
       if (brandMedia) {
         product.bindEmployeeBrandMedia(ctx);
-        const target = brandMediaFixtureScope;
+        const target = brandMedia;
         const coordinates = {
           ownerKey: target.employeeInstanceId,
           viewerId: target.personId,
@@ -313,7 +305,7 @@ export function createCarrierProbe(require: (name: string) => unknown) {
 
 declare global {
   interface Window {
-    __brandMediaBrowser?: boolean;
+    __brandMediaBrowser?: EmployeePluginScope;
     __carrierProbe?: {
       selectThread(id: SessionId): void;
       open(): Promise<void>;
