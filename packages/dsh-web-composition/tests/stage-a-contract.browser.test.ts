@@ -128,42 +128,6 @@ suite('MET-299 Stage A public native upgrade contract', () => {
         },
       );
       try {
-        const browser = await chromium.launch({
-          headless: true,
-          executablePath: process.env.ALLRICE_BROWSER_EXECUTABLE,
-        });
-        try {
-          const page = await browser.newPage();
-          await page.goto(host.authUrl);
-          const proceed = page.getByRole('button', {
-            name: /^(Continue|继续)$/,
-          });
-          await proceed
-            .waitFor({ state: 'visible', timeout: 5000 })
-            .catch(() => undefined);
-          if (await proceed.isVisible()) await proceed.click();
-          const carriers: string[] = [];
-          page.on('websocket', (socket) =>
-            carriers.push(new URL(socket.url()).pathname),
-          );
-          await page.goto(host.origin);
-          const nativeSidebar = page.getByRole('button', {
-            name: 'Stage A contract panel',
-          });
-          await nativeSidebar.click();
-          await page
-            .getByRole('button', { name: 'Stage A return to conversation' })
-            .click();
-          await expect
-            .poll(() => page.locator('[contenteditable=true]').count())
-            .toBeGreaterThan(0);
-          expect(carriers.filter((path) => path === '/api/remote.mux')).toEqual(
-            ['/api/remote.mux'],
-          );
-          expect(page.frames()).toHaveLength(1);
-        } finally {
-          await browser.close();
-        }
         const resultPath = join(
           host.root,
           'fixture-plugin/stage-a-contract.json',
@@ -184,6 +148,61 @@ suite('MET-299 Stage A public native upgrade contract', () => {
         );
         if ('error' in proof) throw Error(proof.error);
         const passed = verifyNativeContract(proof.result);
+        const browser = await chromium.launch({
+          headless: true,
+          executablePath: process.env.ALLRICE_BROWSER_EXECUTABLE,
+        });
+        try {
+          const login = await browser.newPage();
+          await login.goto(host.authUrl);
+          const proceed = login.getByRole('button', {
+            name: /^(Continue|继续)$/,
+          });
+          if (await proceed.isVisible()) await proceed.click();
+          const storageState = await login.context().storageState();
+          await login.close();
+          const page = await browser.newPage({
+            storageState,
+            viewport: { width: 1440, height: 900 },
+          });
+          page.setDefaultTimeout(7000);
+          const errors: string[] = [];
+          page.on('pageerror', (error) => errors.push(error.message));
+          page.on('console', (message) => {
+            if (message.type() === 'error') errors.push(message.text());
+          });
+          const carriers: string[] = [];
+          page.on('websocket', (socket) =>
+            carriers.push(new URL(socket.url()).pathname),
+          );
+          await page.goto(host.origin);
+          const nativeSidebar = page.getByRole('button', {
+            name: 'Stage A contract panel',
+          });
+          await nativeSidebar.click().catch(async (cause: unknown) => {
+            const sidebar = await page.locator('body').innerText();
+            throw Error(
+              JSON.stringify({
+                errors,
+                sidebar: sidebar.slice(0, 900),
+                carriers,
+              }),
+              { cause },
+            );
+          });
+          await page
+            .getByRole('button', { name: 'Stage A return to conversation' })
+            .click();
+          await expect
+            .poll(() => page.locator('[contenteditable=true]').count())
+            .toBeGreaterThan(0);
+          expect(carriers.filter((path) => path === '/api/remote.mux')).toEqual(
+            ['/api/remote.mux'],
+          );
+          expect(page.frames()).toHaveLength(1);
+        } finally {
+          await browser.close();
+        }
         for (const broken of [
           {
             ...passed,
