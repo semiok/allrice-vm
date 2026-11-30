@@ -299,9 +299,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           await db`select state from allrice_d_entry_task_queue where id=${id}`;
         return row?.state;
       },
-      async takeover(logicalOnly = false) {
+      async takeover(logicalOnly = false, replaceVm = false) {
         host = {
           ...host,
+          vmId: replaceVm ? randomUUID() : host.vmId,
           ...(logicalOnly
             ? {}
             : { instanceId: randomUUID(), leaseEpoch: host.leaseEpoch + 1 }),
@@ -309,7 +310,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         };
         await db.begin(async (tx) => {
           if (!logicalOnly)
-            await tx`update person_virtual_machines set instance_id=${host.instanceId},lease_epoch=${host.leaseEpoch}
+            await tx`update person_virtual_machines set vm_id=${host.vmId},instance_id=${host.instanceId},lease_epoch=${host.leaseEpoch}
               where person_id=${host.personId}`;
           await tx`update a4_test_hosts set generation=${host.generation} where person_id=${host.personId}`;
         });
@@ -537,6 +538,23 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     expect(f.send).toHaveBeenCalledTimes(1);
   }, 30_000);
 
+  it('releases an unarmed old VM reservation after replacement without replaying it', async () => {
+    const f = await setup();
+    await f.queue.configureAccount(f.initial.personId, 1);
+    const old = await f.prompt(f.a);
+    const oldReservation = await f.queue.reserve(f.initial);
+    expect(oldReservation?.id).toBe(old.id);
+    const replacement = await f.takeover(false, true);
+    expect(replacement.vmId).not.toBe(f.initial.vmId);
+    const next = await f.prompt(await f.employeeA());
+    await expect(f.worker().dispatchOne(signal)).resolves.toBe(true);
+    expect(f.send.mock.calls.map(([task]) => task.id)).toEqual([next.id]);
+    expect(await f.state(old.id)).toBe('failed');
+    await expect(
+      f.queue.arm(f.initial, oldReservation!, 'dispatch'),
+    ).resolves.toBeNull();
+  }, 30_000);
+
   it('commits the dispatch marker and execution fence together before original intake', async () => {
     const f = await setup();
     const queued = await f.prompt(f.a);
@@ -615,6 +633,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     expect(recovered).toEqual(armed);
     expect(await worker.recheckJoinedAttempt(recovered!, signal)).toBe(true);
     expect(await f.state(job.id)).toBe('running');
+    const [running] = await reloaded.readActiveAttempts(f.initial);
+    expect(await worker.recheckJoinedAttempt(running!, signal)).toBe(true);
+    expect(await f.state(job.id)).toBe('uncertain');
     expect(
       await worker.finish(armed, { ...witness(armed), kind: 'succeeded' }),
     ).toBe(true);
