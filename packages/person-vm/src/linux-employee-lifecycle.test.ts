@@ -55,7 +55,14 @@ it('blocks a pending dispatch and preserves the failure when a started launcher 
     stdio: Array.from({ length: 4 }, () => new PassThrough()),
     kill: vi.fn(),
   });
-  launch.spawn.mockReturnValue(child);
+  launch.spawn.mockReset();
+  launch.spawn
+    .mockImplementationOnce(() => {
+      const failed = new EventEmitter();
+      queueMicrotask(() => failed.emit('error', Error('synthetic EMFILE')));
+      return failed;
+    })
+    .mockReturnValue(child);
   let releasePending!: () => void;
   const authorizePending = new Promise<void>((resolve) => {
     releasePending = resolve;
@@ -89,6 +96,11 @@ it('blocks a pending dispatch and preserves the failure when a started launcher 
     { runtimeDigest: 'a'.repeat(64), bwrapSha256: 'b'.repeat(64) },
   );
 
+  await expect(
+    broker.start({ entry: 'shell', command: 'unavailable' }, controller.signal),
+  ).rejects.toThrow('LINUX_EMPLOYEE_LAUNCH_FAILED');
+  expect(launch.spawn).toHaveBeenCalledOnce();
+  launch.spawn.mockClear();
   const failing = broker.start(
     { entry: 'shell', command: 'failing' },
     controller.signal,

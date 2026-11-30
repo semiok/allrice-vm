@@ -307,6 +307,7 @@ function withViewFiles<T>(
   const args: string[] = [];
   const fds: number[] = [];
   const directory = mkdtempSync(LINUX_EMPLOYEE_GUEST.run + '/view-');
+  let staged = true;
   try {
     fds.push(openSnapshot(directory, 0, linuxEmployeeSeccomp(process.arch)));
     let total = 0;
@@ -336,10 +337,11 @@ function withViewFiles<T>(
       fds.push(openSnapshot(directory, fds.length, bytes));
     }
     rmSync(directory, { recursive: true });
+    staged = false;
     return use(args, fds, paths);
   } finally {
     for (const fd of fds) closeSync(fd);
-    rmSync(directory, { recursive: true, force: true });
+    if (staged) rmSync(directory, { recursive: true, force: true });
   }
 }
 
@@ -425,6 +427,7 @@ export type LinuxEmployeeExecution = Readonly<{
 }>;
 
 class IsolatedSpawnFailed extends Error {}
+class UnprovenLauncher extends Error {}
 
 function connectExecution(
   child: ChildProcess,
@@ -434,9 +437,16 @@ function connectExecution(
 ) {
   let namespace: number | undefined;
   let spawnError: Error | undefined;
-  const [stdin, stdout, stderr, info] = child.stdio;
-  if (!stdin || !stdout || !stderr || !info)
-    return denyLinuxEmployee('missing isolated streams');
+  child.on('error', (error) => {
+    spawnError = error;
+  });
+  const [stdin, stdout, stderr, info] = child.stdio ?? [];
+  if (!stdin || !stdout || !stderr || !info) {
+    if (child.pid === undefined)
+      throw new IsolatedSpawnFailed('LINUX_EMPLOYEE_LAUNCH_FAILED');
+    child.kill('SIGKILL');
+    throw new UnprovenLauncher('LINUX_EMPLOYEE_NAMESPACE_JOIN_UNCONFIRMED');
+  }
   const input = stdin as Writable;
   let cancelExpired!: () => void;
   const cancelDeadline = new Promise<never>((_, reject) => {
@@ -444,7 +454,8 @@ function connectExecution(
       reject(Error('LINUX_EMPLOYEE_CANCEL_JOIN_UNCONFIRMED'));
   });
   const terminalLife = new AbortController();
-  const resizing = new Set<Promise<void>>();
+  let resizeFlight: Promise<void> | undefined;
+  let requestedSize: [rows: number, columns: number] | undefined;
   let stopTimer: NodeJS.Timeout | undefined;
   let settled = false;
   const terminate = () => {
@@ -474,9 +485,6 @@ function connectExecution(
   });
   const closed = new Promise<Awaited<LinuxEmployeeExecution['done']>>(
     (resolve) => {
-      child.once('error', (error) => {
-        spawnError = error;
-      });
       child.once('close', (code, signal) =>
         resolve({ code, signal, revoked: false }),
       );
@@ -491,6 +499,7 @@ function connectExecution(
     namespace = pinNamespace(pid, child.pid);
     if (stopTimer) terminate();
   });
+  void ready.catch(() => undefined);
   const joined = (async () => {
     try {
       await exited;
@@ -506,7 +515,7 @@ function connectExecution(
       const deadline = new AbortController();
       try {
         const exit = await Promise.race([
-          Promise.all([closed, Promise.allSettled(resizing)]).then(
+          Promise.all([closed, resizeFlight?.catch(() => undefined)]).then(
             ([exit]) => exit,
           ),
           delay(joinMs, undefined, { signal: deadline.signal }).then(() => {
@@ -547,18 +556,12 @@ function connectExecution(
     });
   }
   async function resizeTerminal(rows: number, columns: number) {
-    if (
-      ![rows, columns].every(
-        (size) => Number.isInteger(size) && size > 0 && size <= 65_535,
-      )
-    )
-      denyLinuxEmployee('invalid terminal dimensions');
     const active = AbortSignal.any([
       signal,
       terminalLife.signal,
       AbortSignal.timeout(bootMs),
     ]);
-    await waitForOperation(assertCurrent(), active);
+    await waitForOperation(assertCurrent, active);
     for (;;) {
       active.throwIfAborted();
       if (namespace === undefined)
@@ -615,14 +618,27 @@ function connectExecution(
       }
     }
   }
-  function resize(rows: number, columns: number) {
-    const operation = resizeTerminal(rows, columns);
-    resizing.add(operation);
-    const remove = () => {
-      resizing.delete(operation);
-    };
-    void operation.then(remove, remove);
-    return operation;
+  async function resize(rows: number, columns: number) {
+    if (
+      ![rows, columns].every(
+        (size) => Number.isInteger(size) && size > 0 && size <= 65_535,
+      )
+    )
+      denyLinuxEmployee('invalid terminal dimensions');
+    requestedSize = [rows, columns];
+    resizeFlight ??= (async () => {
+      try {
+        while (requestedSize) {
+          const size = requestedSize;
+          requestedSize = undefined;
+          await resizeTerminal(...size);
+        }
+      } finally {
+        requestedSize = undefined;
+        resizeFlight = undefined;
+      }
+    })();
+    return resizeFlight;
   }
   const execution: LinuxEmployeeExecution = Object.freeze({
     stdin: input,
@@ -640,7 +656,7 @@ function connectExecution(
 }
 
 async function waitForOperation<T>(
-  audit: Promise<T>,
+  run: () => Promise<T>,
   signal: AbortSignal,
 ): Promise<T> {
   signal.throwIfAborted();
@@ -649,7 +665,11 @@ async function waitForOperation<T>(
     subscription = addAbortListener(signal, () => reject(signal.reason));
   });
   try {
-    return await Promise.race([aborted, audit]);
+    const operation = Promise.resolve().then(() => {
+      signal.throwIfAborted();
+      return run();
+    });
+    return await Promise.race([aborted, operation]);
   } finally {
     subscription?.[Symbol.dispose]();
   }
@@ -698,11 +718,11 @@ export function createLinuxEmployeeIsolation(
     // Snapshot untrusted values before consulting the trusted owner.
     const operation = checkedRequest(request);
     await waitForOperation(
-      authority.assertCurrent(operation, admission),
+      () => authority.assertCurrent(operation, admission),
       admission,
     );
     const snapshots = await waitForOperation(
-      authority.readViews(operation, admission),
+      () => authority.readViews(operation, admission),
       admission,
     );
     if (snapshots.length > limits.files)
@@ -726,7 +746,10 @@ export function createLinuxEmployeeIsolation(
       admission,
       ...views.map(({ revoked }) => revoked),
     ]);
-    await waitForOperation(authority.assertCurrent(operation, signal), signal);
+    await waitForOperation(
+      () => authority.assertCurrent(operation, signal),
+      signal,
+    );
     signal.throwIfAborted();
     const sources = checkLinuxEmployeeSources(layout, sealed);
     if (!workspace) {
@@ -740,7 +763,8 @@ export function createLinuxEmployeeIsolation(
         if (workspace === audit) workspace = undefined;
       });
     }
-    const pinned = await waitForOperation(workspace, signal);
+    const audit = workspace;
+    const pinned = await waitForOperation(() => audit, signal);
     signal.throwIfAborted();
     const { cwd, identity, artifact, runtime } = checkLinuxEmployeeSources(
       layout,
@@ -832,7 +856,7 @@ export function createLinuxEmployeeIsolation(
           async () => {
             signal.throwIfAborted();
             await waitForOperation(
-              authority.assertCurrent(operation, signal),
+              () => authority.assertCurrent(operation, signal),
               signal,
             );
             signal.throwIfAborted();
@@ -840,6 +864,12 @@ export function createLinuxEmployeeIsolation(
         );
         track(opened.execution);
         return opened;
+      } catch (error) {
+        if (error instanceof UnprovenLauncher) {
+          uncertain = error;
+          lifetime.abort(error);
+        }
+        throw error;
       } finally {
         closeSync(executable);
       }
@@ -847,7 +877,7 @@ export function createLinuxEmployeeIsolation(
     try {
       await ready;
       await waitForOperation(
-        authority.assertCurrent(operation, signal),
+        () => authority.assertCurrent(operation, signal),
         signal,
       );
       signal.throwIfAborted();

@@ -2,8 +2,8 @@ import { denyLinuxEmployee } from './linux-employee-layout.ts';
 
 // Audit ABI and syscall numbers from Linux UAPI headers for supported guests.
 const abis = {
-  arm64: { audit: 0xc00000b7, blocked: [37, 198, 200, 203, 425] },
-  x64: { audit: 0xc000003e, blocked: [41, 42, 49, 86, 265, 425] },
+  arm64: { audit: 0xc00000b7, blocked: [33, 37, 198, 200, 203, 425] },
+  x64: { audit: 0xc000003e, blocked: [41, 42, 49, 86, 133, 259, 265, 425] },
 } as const;
 
 const readWord = 0x20;
@@ -14,7 +14,7 @@ const killProcess = 0x80000000;
 const permissionDenied = 0x00050001;
 const allow = 0x7fff0000;
 
-/** Linux classic BPF disallows sockets, hardlinks and new io_uring instances. The
+/** Linux classic BPF disallows sockets, hardlinks, special files and new io_uring instances. The
  * workspace persists across requests, so a mount/PID/net namespace alone
  * cannot isolate Unix socket endpoints placed in the shared workspace. */
 export function linuxEmployeeSeccomp(arch: string) {

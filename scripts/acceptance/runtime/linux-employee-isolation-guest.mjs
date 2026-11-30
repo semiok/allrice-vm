@@ -310,6 +310,16 @@ try {
     0,
   );
 
+  assert.notEqual(
+    (
+      await run(left, 'persistent-fifo-creation-denied', {
+        entry: 'shell',
+        command: 'mkfifo private.pipe',
+      })
+    ).code,
+    0,
+  );
+
   for (const target of [
     '/work/shared/new',
     '/work/capabilities/new',
@@ -540,7 +550,7 @@ try {
 
   const terminal = await left.start({ entry: 'pty' }, signal());
   assert.equal(typeof terminal.resize, 'function');
-  await terminal.resize(41, 113);
+  await Promise.all([terminal.resize(30, 100), terminal.resize(41, 113)]);
   terminal.stdin.end('stty size\nexit\n');
   let terminalOutput = '';
   for await (const chunk of terminal.stdout) terminalOutput += chunk;

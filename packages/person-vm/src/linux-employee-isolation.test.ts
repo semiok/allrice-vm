@@ -131,6 +131,7 @@ it('propagates grant revocation before filesystem setup', async () => {
       signal(),
     ),
   ).rejects.toHaveProperty('name', 'AbortError');
+  expect(f.assertCurrent).toHaveBeenCalledTimes(1);
   await f.service.close();
 });
 
