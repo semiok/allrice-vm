@@ -84,7 +84,7 @@ suite('physical account work disk custody', () => {
           },
         );
         await db`update person_virtual_machines
-        set phase='running',native_created=true,lease_owner=null,lease_expires_at=null
+        set phase='running',native_created=true,lease_owner=null,lease_expires_at=null,egress_receipt='{}'
         where person_id=${vm.personId}`;
         await expect(
           withDEntryAccountWorkDisk(db, vm, true, signal, operation),

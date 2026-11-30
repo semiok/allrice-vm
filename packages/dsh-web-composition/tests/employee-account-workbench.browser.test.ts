@@ -1179,6 +1179,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 );
                 return new Response(new Uint8Array(await result.body()), {
                   status: result.status(),
+                  headers: {
+                    'content-type': result.headers()['content-type']!,
+                  },
                 });
               },
             }),
