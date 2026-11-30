@@ -268,6 +268,9 @@ async function exercise(ctx, adapter, signal) {
         firstId: child.messageId,
         nextId: continuationId,
         preset: continued.meta.agentPreset,
+        completed:
+          continued.events.filter((event) => event.type === 'turn/end').at(-1)
+            .data.reason.kind === 'completed',
         inJournal: continued.events.some((event) =>
           JSON.stringify(event.data).includes(continuationId),
         ),
@@ -287,6 +290,9 @@ async function exercise(ctx, adapter, signal) {
       id: task.id,
       sessionId: coldId,
       resumedPreset,
+      completed:
+        scheduled.events.find((event) => event.type === 'turn/end').data.reason
+          .kind === 'completed',
       ...receipt,
       inJournal: scheduled.events.some((event) =>
         JSON.stringify(event.data).includes(receipt.messageId),
