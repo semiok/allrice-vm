@@ -58,6 +58,25 @@ export type WorkbenchCommand =
   | { action: 'select-session'; threadId: string; requestId: string }
   | { action: 'appearance'; preference: Appearance };
 
+// This selection belongs to the same-origin document, including across the
+// native owner's separate bundle. A posted cancellation alone can arrive late.
+const creationSelection = Symbol.for('allrice:d-entry:creation-selection');
+
+export function readCreationSelection(doc: Document | null | undefined) {
+  const app = doc?.getElementById('app');
+  return app
+    ? (Reflect.get(app, creationSelection) as string | undefined)
+    : undefined;
+}
+
+export function setCreationSelection(
+  doc: Document | null | undefined,
+  token: string | undefined,
+) {
+  const app = doc?.getElementById('app');
+  return !!app && Reflect.set(app, creationSelection, token);
+}
+
 export function readWorkbenchAppearance(
   value: unknown,
 ): Appearance | undefined {
