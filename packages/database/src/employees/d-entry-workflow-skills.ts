@@ -4,6 +4,7 @@ import type {
   RequestContext,
 } from '@allrice/contracts';
 import { DataAccessError } from '../data.ts';
+import { EmployeeContentError } from './employee-content-model.ts';
 import { getEmployeeInstance } from './employee-instances.ts';
 import { canUsePersonalEmployeeScenes } from './employee-instance-policy.ts';
 import {
@@ -31,6 +32,7 @@ export function dEntryWorkflowSkill(
   return {
     name: frontmatter.name,
     description: frontmatter.description,
+    whenToUse: frontmatter.whenToUse,
     userInvocable: frontmatter.invocation.userInvocable,
     modelInvocable: frontmatter.invocation.modelInvocable,
     revision: scene.bundleChecksum,
@@ -57,7 +59,18 @@ export async function readDEntryWorkflowSkills(
     }
   };
   if (personal) {
-    const current = await listPersonalSceneSkills(context, instanceId);
+    const current = await listPersonalSceneSkills(context, instanceId).catch(
+      (error: unknown) => {
+        // A conflicting Workflow layer supplies no executable packages. Keep
+        // unrelated, independently validated native skills available.
+        if (
+          error instanceof EmployeeContentError &&
+          error.code === 'version_conflict'
+        )
+          return { skills: [] };
+        throw error;
+      },
+    );
     for (const scene of current.skills) {
       if (scene.nativeDisabled || (name && name !== scene.nativeName)) continue;
       const detail = await ignoreWithdrawn(() =>

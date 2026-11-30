@@ -55,6 +55,7 @@ export type PrincipalSkillRead =
 export type PrincipalSkillSummary = Readonly<{
   name: string;
   description: string;
+  whenToUse?: string;
   revision: string;
   userInvocable: boolean;
   modelInvocable: boolean;

@@ -199,10 +199,18 @@ export function installPrincipalSkillProvider(
               candidates:
                 result?.kind === 'catalog'
                   ? result.entries.map(
-                      ({ name, description, revision, ...invocation }) => ({
+                      ({
                         name,
                         description,
-                        invocation,
+                        whenToUse,
+                        revision,
+                        userInvocable,
+                        modelInvocable,
+                      }) => ({
+                        name,
+                        description,
+                        ...(whenToUse && { whenToUse }),
+                        invocation: { userInvocable, modelInvocable },
                         ...source,
                         locator: revision,
                         rank: BUNDLED_SKILL_RANK,
@@ -225,10 +233,11 @@ export function installPrincipalSkillProvider(
               signal ? AbortSignal.any([claim.signal, signal]) : claim.signal,
             );
             if (content !== undefined) {
-              const { name, description, invocation } = candidate;
+              const { name, description, whenToUse, invocation } = candidate;
               return {
                 name,
                 description,
+                ...(whenToUse && { whenToUse }),
                 invocation,
                 ...source,
                 content,

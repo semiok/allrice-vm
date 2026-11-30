@@ -368,10 +368,23 @@ suite('browser exact Workflow source confirmation', () => {
     expect(resources.status).toBe(422);
     expect(await counts()).toEqual(before);
     const preview = await previewEmployeePanelWorkflow(
-      request('POST', await input(contentFiles().slice(0, 1))),
+      request(
+        'POST',
+        await input([
+          {
+            path: 'SKILL.md',
+            bytes: Buffer.from(
+              raw().replace(
+                'Read assets/result.txt for v1.',
+                'Summarize the week.',
+              ),
+            ),
+          },
+        ]),
+      ),
       params,
     );
-    expect(preview.status).toBe(200);
+    expect(preview.status, await preview.clone().text()).toBe(200);
     const { previewId, digest } = PersonalScenePreviewResponseSchema.parse(
       await preview.json(),
     );

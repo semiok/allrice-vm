@@ -208,7 +208,7 @@ export function nativeWebSkillSource(
     // Every read uses current rows again after the last asynchronous authority
     // verification, including policy, enabled state, and exact package pin.
     const current = await readAll(signal, name);
-    signal.throwIfAborted();
+    await requireCurrent(signal);
     const stable = first.filter((entry) =>
       current.some(
         (next) => next.name === entry.name && next.revision === entry.revision,
@@ -218,9 +218,17 @@ export function nativeWebSkillSource(
       return {
         kind: 'catalog',
         entries: stable.map(
-          ({ name, description, revision, userInvocable, modelInvocable }) => ({
+          ({
             name,
             description,
+            whenToUse,
+            revision,
+            userInvocable,
+            modelInvocable,
+          }) => ({
+            name,
+            description,
+            ...(whenToUse && { whenToUse }),
             revision,
             userInvocable,
             modelInvocable,
