@@ -62,12 +62,15 @@ import {
 } from './employee-panels';
 import { bindEmployeeSettings } from './employee-settings-port';
 import { bindEmployeeAutomations } from './employee-automations';
+import { bindEmployeePluginCarrier } from './employee-plugin-carrier';
 
 import {
   rememberNativeTitle,
   retainNativeTitle,
   type PendingNativeTitle,
 } from './employee-directory-title';
+
+export { bindEmployeePluginCarrier };
 
 function position<T>() {
   let snapshot: T | null = null;
@@ -126,14 +129,15 @@ export function installEmployeeProductOwner(ctx: Context) {
   const sidebar = position<EmployeeSidebarSnapshot>();
   const pendingNativeTitles = new Map<string, PendingNativeTitle>();
   const panels = position<EmployeePanelsSnapshot>();
-  const panelSelection = (nativeId: string) => {
-    if (signal.aborted || switchingScope || nativeId !== activeNativeSession)
-      return null;
+  const registeredSelection = (nativeId: string) => {
+    if (signal.aborted || switchingScope) return null;
     const root = registered.get(nativeId);
     return root?.scopeId === resourceScopeId && root.threadId === activeThreadId
       ? { selection: { ...selection, threadId: root.threadId }, viewerId }
       : null;
   };
+  const panelSelection = (nativeId: string) =>
+    nativeId === activeNativeSession ? registeredSelection(nativeId) : null;
   if (data.loginSessionId)
     bindEmployeeSettings(ctx, {
       signal,
@@ -421,6 +425,23 @@ export function installEmployeeProductOwner(ctx: Context) {
       update();
       return unsubscribe;
     }, 'AllRice selected native conversation');
+    bindEmployeePluginCarrier(native, {
+      signal: signal!,
+      resolveScope(nativeId) {
+        const current = registeredSelection(nativeId);
+        const threadId = current && current.selection.threadId;
+        return threadId
+          ? {
+              organizationId,
+              personId: viewerId,
+              workspaceId: selection.workspaceId,
+              employeeInstanceId: selection.employeeInstanceId,
+              threadId,
+            }
+          : null;
+      },
+      subscribe: panels.subscribe,
+    });
   });
 
   const clear = () => {

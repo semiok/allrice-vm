@@ -54,7 +54,7 @@ suite('employee plugin carrier on the installed rc.2 Host', () => {
         `window.__ModuleLoader__.load({id:'@allrice/composition-test-fixture',factory:(require)=>{
 const module={exports:{}},exports=module.exports;
 ${bundle.outputFiles[0]!.text}
-return module.exports.createCarrierProbe();
+return module.exports.createCarrierProbe(require);
 }});`,
       );
       host = await startInstalledProfile(pathToFileURL(client), {
@@ -224,6 +224,7 @@ return module.exports.createCarrierProbe();
       await openPanel();
       await chat.waitFor({ state: 'detached' });
       const during = await inspect();
+      expect(during.retain.retainedBy.mainView).toBe(1);
       await panel
         .getByRole('button', { name: '返回聊天', exact: true })
         .click();
@@ -340,6 +341,55 @@ return module.exports.createCarrierProbe();
       await context.close();
     }
   }, 55_000);
+
+  it.each(['module', 'scope'] as const)(
+    'closes immediately after %s revocation and denies stale writes and reopen',
+    async (kind) => {
+      const { context, frame, editor, panel, openPanel, inspect } =
+        await openWorkbench();
+      try {
+        await openPanel();
+        const before = await frame.evaluate(() =>
+          window.__carrierProbe!.write(),
+        );
+        expect(before).toEqual({
+          organizationId: 'test-org',
+          personId: 'test-person',
+          workspaceId: 'test-workspace',
+          employeeInstanceId: 'test-employee',
+          threadId: 'fixture-thread-036',
+        });
+        const revoked = await frame.evaluate(
+          ({ kind, session }) => {
+            const probe = window.__carrierProbe!;
+            probe.revoke(kind);
+            return { ...probe.witness(), panel: probe.inspect(session).panel };
+          },
+          { kind, session: processSession },
+        );
+        expect(revoked).toEqual({ committed: 1, aborted: true, panel: null });
+        await panel.waitFor({ state: 'detached' });
+        await editor.waitFor();
+        await expect(
+          frame.evaluate(() => window.__carrierProbe!.write()),
+        ).rejects.toThrow('unavailable');
+        await expect(
+          frame.evaluate(() => window.__carrierProbe!.open()),
+        ).rejects.toThrow('unavailable');
+        expect((await inspect()).panel).toBeNull();
+        expect(
+          await frame.evaluate(() => window.__carrierProbe!.witness()),
+        ).toEqual({ committed: 1, aborted: true });
+        await writeFile(
+          join(artifacts, `revoked-${kind}.json`),
+          JSON.stringify({ before, revoked, final: await inspect() }, null, 2),
+        );
+      } finally {
+        await context.close();
+      }
+    },
+    25_000,
+  );
 
   it.each([
     [1440, 'light'],

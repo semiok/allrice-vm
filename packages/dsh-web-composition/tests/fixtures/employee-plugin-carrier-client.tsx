@@ -7,14 +7,25 @@ import type {} from '@deepseek-ai/dsh-client-ui-sidebar-right/client';
 import type {} from '@deepseek-ai/dsh-client-ui-theme/client';
 import type {} from '@deepseek-ai/dsh-client-ui-workspace/client';
 import { Button } from '@deepseek-ai/dsh-client-ui-primitives';
+import type {
+  bindEmployeePluginCarrier,
+  EmployeePluginPanel,
+} from '../../src/employee-plugin-carrier';
+import type {
+  EmployeePluginGrant,
+  EmployeePluginScope,
+} from '../../src/employee-plugin-carrier-authority';
 
 type SessionId = Parameters<Context['sessions']['retainInfo']>[0];
-const panelKey = 'allrice-plugin-carrier-probe' as MainPanelId;
+const moduleId = 'allrice.carrier-probe';
 
 export const title = '用于验证窄屏中文长标题自然换行的员工插件主区载体验收样例';
 const reference = 'carrier-reference.md';
 
-export function createCarrierProbe() {
+export function createCarrierProbe(require: (name: string) => unknown) {
+  const product = require('@allrice/dsh-web-composition') as {
+    bindEmployeePluginCarrier: typeof bindEmployeePluginCarrier;
+  };
   return {
     inject: [
       'layout',
@@ -26,7 +37,6 @@ export function createCarrierProbe() {
       'inputTriggers',
     ],
     apply(ctx: Context) {
-      const close = () => ctx.layout.selectPanel(null);
       const source = 'carrier-browser-reference';
       ctx.effect(() =>
         ctx.inputTriggers.registerSource({
@@ -54,18 +64,51 @@ export function createCarrierProbe() {
         }),
       );
 
-      function Panel() {
+      const lifetime = new AbortController();
+      const accessListeners = new Set<() => void>();
+      const grant: EmployeePluginGrant = {
+        release: {
+          moduleId,
+          contractVersion: 1,
+          contentVersion: '1.0.0',
+          digest: 'sha256:' + 'c'.repeat(64),
+        },
+        revision: 1,
+      };
+      let enabled = true;
+      let committed = 0;
+      let selected: SessionId | undefined;
+      let lastPanel: EmployeePluginPanel | undefined;
+      const scope = (id: SessionId): EmployeePluginScope | null => {
+        if (id !== selected) return null;
+        return {
+          organizationId: 'test-org',
+          personId: 'test-person',
+          workspaceId: 'test-workspace',
+          employeeInstanceId: 'test-employee',
+          threadId: 'fixture-thread-' + id.slice(-3),
+        };
+      };
+      product.bindEmployeePluginCarrier(ctx, {
+        signal: lifetime.signal,
+        resolveScope: scope,
+        subscribe: () => () => {},
+      });
+      const write = (panel: EmployeePluginPanel) =>
+        panel.write(async (target) => {
+          target.signal.throwIfAborted();
+          committed++;
+          return target.scope;
+        });
+      function Panel(panel: EmployeePluginPanel) {
         const back = useRef<HTMLButtonElement>(null);
-        useEffect(() => back.current?.focus(), []);
+        useEffect(() => {
+          lastPanel = panel;
+          back.current?.focus();
+        }, [panel]);
         return (
           <section
             aria-labelledby="carrier-probe-title"
-            onKeyDown={(event) => {
-              if (event.key === 'Escape' && !event.nativeEvent.isComposing) {
-                event.stopPropagation();
-                close();
-              }
-            }}
             style={{
               minWidth: 0,
               height: '100%',
@@ -74,7 +117,7 @@ export function createCarrierProbe() {
               background: 'var(--dsw-alias-bg-base)',
             }}
           >
-            <Button ref={back} variant="outline" onClick={close}>
+            <Button ref={back} variant="outline" onClick={panel.returnToChat}>
               返回聊天
             </Button>
             <h1
@@ -88,27 +131,68 @@ export function createCarrierProbe() {
         );
       }
 
-      ctx.slots.inject('main', () =>
-        ctx.slots.register({ name: 'main', key: panelKey }, Panel),
+      ctx.inject(['allriceEmployeePluginCarrier'], (native) =>
+        native.effect(() => {
+          const carrier = native.allriceEmployeePluginCarrier;
+          const stop = carrier.register({
+            moduleId,
+            Panel,
+            access: {
+              getGrant: () => (enabled ? grant : null),
+              subscribe(listener) {
+                accessListeners.add(listener);
+                return () => accessListeners.delete(listener);
+              },
+              async revalidate(target, lease, signal) {
+                signal.throwIfAborted();
+                const current = selected && scope(selected);
+                return (
+                  enabled &&
+                  !lifetime.signal.aborted &&
+                  JSON.stringify(current) === JSON.stringify(target) &&
+                  lease.revision === grant.revision
+                );
+              },
+            },
+          });
+          const probe = {
+            selectThread(id: SessionId) {
+              selected = id;
+              ctx.uiWorkspace.openSession(id);
+            },
+            open: () => carrier.open(moduleId),
+            revoke(kind: 'scope' | 'module') {
+              if (kind === 'scope') lifetime.abort();
+              else {
+                enabled = false;
+                for (const notify of [...accessListeners]) notify();
+              }
+            },
+            write: () => {
+              if (!lastPanel) throw Error('Plugin did not mount');
+              return write(lastPanel);
+            },
+            witness: () => ({
+              committed,
+              aborted: lastPanel?.signal.aborted ?? false,
+            }),
+            theme: (mode: 'light' | 'dark') => ctx.theme.setTheme(mode),
+            inspect: (id: SessionId) => ({
+              phase: ctx.sessions.list.getSnapshot().phase,
+              ids: ctx.sessions.list.getSnapshot().ids,
+              mounted: ctx.sidebarRight.mounted.getSnapshot() ?? null,
+              panel: ctx.layout.panelInfo.getSnapshot().activePanelId,
+              retain: ctx.sessions.retainInfo(id).getSnapshot(),
+            }),
+          };
+          window.__carrierProbe = probe;
+          return () => {
+            stop();
+            lifetime.abort();
+            delete window.__carrierProbe;
+          };
+        }),
       );
-      ctx.effect(() => {
-        const probe = {
-          selectThread: (id: SessionId) => ctx.uiWorkspace.openSession(id),
-          open: () => ctx.layout.selectPanel(panelKey),
-          theme: (mode: 'light' | 'dark') => ctx.theme.setTheme(mode),
-          inspect: (id: SessionId) => ({
-            phase: ctx.sessions.list.getSnapshot().phase,
-            ids: ctx.sessions.list.getSnapshot().ids,
-            mounted: ctx.sidebarRight.mounted.getSnapshot() ?? null,
-            panel: ctx.layout.panelInfo.getSnapshot().activePanelId,
-            retain: ctx.sessions.retainInfo(id).getSnapshot(),
-          }),
-        };
-        window.__carrierProbe = probe;
-        return () => {
-          delete window.__carrierProbe;
-        };
-      });
     },
   };
 }
@@ -117,14 +201,20 @@ declare global {
   interface Window {
     __carrierProbe?: {
       selectThread(id: SessionId): void;
-      open(): void;
+      open(): Promise<void>;
+      revoke(kind: 'scope' | 'module'): void;
+      write(): Promise<EmployeePluginScope>;
+      witness(): { committed: number; aborted: boolean };
       theme(mode: 'light' | 'dark'): void;
       inspect(id: SessionId): {
         phase: string;
         ids: readonly SessionId[];
         mounted: SessionId | null;
         panel: MainPanelId | null;
-        retain: { referenceCount: number };
+        retain: {
+          referenceCount: number;
+          retainedBy: Readonly<Partial<Record<string, number>>>;
+        };
       };
     };
   }
