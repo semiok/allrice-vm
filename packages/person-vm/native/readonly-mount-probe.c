@@ -27,7 +27,9 @@ static int read_attribute(const char *device, const char *attribute, char *out,
   if (length < 0 || (size_t)length >= sizeof(path)) return -1;
   FILE *stream = open_kernel_file(path, SYSFS_MAGIC);
   if (!stream) return -1;
-  int valid = fgets(out, size, stream) != NULL && strchr(out, '\n') != NULL;
+  /* virtio-blk serial_show returns its value without a final newline. */
+  int valid = fgets(out, size, stream) != NULL &&
+              (strchr(out, '\n') != NULL || feof(stream)) && !ferror(stream);
   fclose(stream);
   if (!valid) return -1;
   out[strcspn(out, "\r\n")] = '\0';

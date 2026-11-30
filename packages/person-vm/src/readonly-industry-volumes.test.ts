@@ -15,6 +15,7 @@ import { MicrosandboxPersonVm } from './microsandbox.ts';
 import { PersonVmService } from './person-vm.ts';
 import { context, harness } from './test-support.ts';
 import {
+  assertNoUnsealedNativeMounts,
   assertReadonlyArtifactInspection,
   assertReadonlyGuestMounts,
   checkedPersonVmLaunchProfile,
@@ -244,6 +245,15 @@ it('checks both saved and live native mounts as exact sets, with guest proof', a
       undefined,
       launch,
     );
+  expect(() => assertNoUnsealedNativeMounts(snapshot)).toThrow(
+    expect.objectContaining(failure),
+  );
+  expect(() =>
+    assertNoUnsealedNativeMounts({
+      config: { mounts: [] },
+      active_config: null,
+    }),
+  ).not.toThrow();
   expect(() => check(snapshot)).not.toThrow();
   for (const key of ['config', 'active_config'] as const) {
     const arm = () => structuredClone(snapshot);

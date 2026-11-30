@@ -35,6 +35,7 @@ import {
 import { createPersonVmGuestMemoryReader } from './native-resource.ts';
 import {
   assertNoReadonlyArtifactReference,
+  assertNoUnsealedNativeMounts,
   assertReadonlyArtifactInspection,
   assertReadonlyGuestMounts,
   checkedPersonVmLaunchProfile,
@@ -645,6 +646,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
         artifact.value?.disk,
         artifact.value?.launch,
       );
+    else assertNoUnsealedNativeMounts(inspection.value);
     let snapshot = inspection.value;
     if (running && artifact.value?.launch) {
       const mounts = readonlyArtifactMounts(
@@ -1300,6 +1302,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
         artifact.value?.disk,
         artifact.value?.launch,
       );
+    else assertNoUnsealedNativeMounts(inspection.value);
     assertWebEndpointInspection(
       inspection.value,
       this.name(receipt.binding),

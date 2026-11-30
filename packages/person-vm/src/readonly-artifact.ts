@@ -836,6 +836,17 @@ export function readonlyArtifactMounts(
   return mounts;
 }
 
+/** A missing seal cannot turn a retained native mount into a default mount. */
+export function assertNoUnsealedNativeMounts(value: unknown) {
+  const snapshot = object(value);
+  for (const config of [snapshot.config, snapshot.active_config]) {
+    if (!config) continue;
+    const mounts = object(config).mounts;
+    if (mounts !== undefined && (!Array.isArray(mounts) || mounts.length !== 0))
+      invalid();
+  }
+}
+
 /** Exact v0.7.16 public VolumeMount serialization for both sealed transports. */
 export function assertReadonlyArtifactInspection(
   value: unknown,
