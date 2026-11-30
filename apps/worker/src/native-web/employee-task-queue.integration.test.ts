@@ -3,6 +3,7 @@ import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
 import {
   authenticateSession,
   createChatSession,
+  createDEntryAccountHostStore,
   createDEntryTaskQueue,
   createEmployeeInstance,
   createSession,
@@ -53,7 +54,6 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     vi.stubEnv('ALLRICE_DSH_NATIVE_ARTIFACT_ID', 'sha256:' + 'a'.repeat(64));
     isolated = await createRuntimeFixtureDatabase({ ownSchemaOnly: true });
     vi.spyOn(database, 'getDatabase').mockReturnValue(isolated.db);
-    await isolated.db`create table a4_test_hosts(person_id uuid primary key, generation uuid not null)`;
     await isolated.db`create table a4_test_execution_journal (
       execution_id uuid not null, generation uuid not null, evidence jsonb not null
     )`;
@@ -173,33 +173,26 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       values (${host.personId},${host.vmId},${host.organizationId},'running','warm',true,${host.instanceId},1,'{}')`;
     const a = await employeeA();
     const b = await employeeB();
-    await db`insert into a4_test_hosts values (${host.personId},${host.generation})`;
+    await db`insert into allrice_d_entry_account_hosts
+      (person_id,organization_id,vm_id,instance_id,lease_epoch,generation,phase,job_id,last_activity_at)
+      values (${host.personId},${host.organizationId},${host.vmId},${host.instanceId},${host.leaseEpoch},
+        ${host.generation},'running',${randomUUID()},clock_timestamp())`;
+    const hostStore = createDEntryAccountHostStore(db);
     const journal =
       vi.fn<(transition: DEntryTaskExecutionTransition) => void>();
     const fence: DEntryTaskHostAuthority = {
-      async withWriter(key, operation) {
-        const { value } = await db.begin(async (tx) => {
-          const [physical] = await tx`select vm_id from person_virtual_machines
-            where person_id=${key.personId} and organization_id=${key.organizationId}
-              and vm_id=${key.vmId} and instance_id=${key.instanceId}
-              and lease_epoch=${key.leaseEpoch} and lease_owner is null and phase='running'
-            for share`;
-          const [logical] = await tx`select generation from a4_test_hosts
-            where person_id=${key.personId} and generation=${key.generation} for update`;
-          if (!physical || !logical) throw Error('D_ENTRY_ACCOUNT_HOST_FENCE');
-
-          const value = await operation({
-            tx,
-            touch() {},
+      withEvidenceWriter: hostStore.withEvidenceWriter,
+      withWriter(key, operation) {
+        return hostStore.withWriter(key, (writer) =>
+          operation({
+            ...writer,
             async advance(transition) {
-              await tx`insert into a4_test_execution_journal values (
-                ${transition.executionId},${key.generation},${tx.json(transition)})`;
+              await writer.tx`insert into a4_test_execution_journal values (
+                ${transition.executionId},${key.generation},${writer.tx.json(transition)})`;
               journal(transition);
             },
-          });
-          return { value };
-        });
-        return value;
+          }),
+        );
       },
     };
     const queue = createDEntryTaskQueue(db, fence);
@@ -312,7 +305,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           if (!logicalOnly)
             await tx`update person_virtual_machines set vm_id=${host.vmId},instance_id=${host.instanceId},lease_epoch=${host.leaseEpoch}
               where person_id=${host.personId}`;
-          await tx`update a4_test_hosts set generation=${host.generation} where person_id=${host.personId}`;
+          await tx`update allrice_d_entry_account_hosts set vm_id=${host.vmId},
+            instance_id=${host.instanceId},lease_epoch=${host.leaseEpoch},generation=${host.generation}
+            where person_id=${host.personId}`;
         });
         return host;
       },
@@ -631,6 +626,30 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     expect(await worker.dispatchOne(signal)).toBe(true);
     expect(f.send.mock.lastCall?.[0].id).toBe(other.id);
     expect(await f.state(second.id)).toBe('queued');
+  }, 30_000);
+
+  it('rejects no-intake evidence from a superseded Host even before the next Host adopts the task', async () => {
+    const f = await setup();
+    await f.queue.configureAccount(f.initial.personId, 1);
+    const original = await f.prompt(f.a);
+    const ticket = await f.queue.reserve(f.initial);
+    const armed = await f.queue.arm(f.initial, ticket!, 'dispatch');
+    if (!armed) throw Error('fixture_arm');
+    const next = await f.takeover(true);
+    expect(next.leaseEpoch).toBe(f.initial.leaseEpoch);
+    await expect(
+      f.queue.noteNoAcceptance(f.initial, armed, {
+        retryable: true,
+        receiptId: null,
+      }),
+    ).resolves.toBe(false);
+    const worker = f.worker(next);
+    expect(await worker.recoverOne(signal)).toBe(true);
+    expect(f.observe).toHaveBeenCalledOnce();
+    expect(await f.state(original.id)).toBe('uncertain');
+    await f.prompt(f.b);
+    expect(await worker.dispatchOne(signal)).toBe(false);
+    expect(f.send).not.toHaveBeenCalled();
   }, 30_000);
 
   it('recovers a joined lost ACK in the same generation and settles a late matching native terminal', async () => {

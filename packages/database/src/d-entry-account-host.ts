@@ -111,12 +111,13 @@ async function lockCurrentVm(
   tx: TransactionSql,
   vm: DEntryAccountVm,
   freezeOwner: string | null = null,
+  allowLiveFreeze = false,
 ) {
   const [row] = await tx`select person_id from person_virtual_machines
     where person_id=${vm.personId} and organization_id=${vm.organizationId}
       and vm_id=${vm.vmId} and instance_id=${vm.instanceId}
       and lease_epoch=${vm.leaseEpoch} and phase='running' and disk_retained
-      and lease_owner is not distinct from ${freezeOwner}::uuid
+      and (${allowLiveFreeze} or lease_owner is not distinct from ${freezeOwner}::uuid)
       and (lease_owner is null or lease_expires_at > clock_timestamp())
     for share`;
   if (!row) denied();
@@ -362,6 +363,20 @@ export function createDEntryAccountHostStore(
         return value;
       });
       return result as T;
+    },
+
+    /** Accept evidence from the exact current Host during a live physical
+     * freeze. This does not authorize capacity changes or native dispatch. */
+    async withEvidenceWriter<T>(
+      key: DEntryAccountHostKey,
+      operation: (tx: TransactionSql) => Promise<T>,
+    ): Promise<T> {
+      const { value } = await sql.begin(async (tx) => {
+        await lockCurrentVm(tx, key, null, true);
+        await exact(tx, key, ['running']);
+        return { value: await operation(tx) };
+      });
+      return value;
     },
 
     async beginIdleStop(

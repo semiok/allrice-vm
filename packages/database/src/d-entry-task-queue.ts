@@ -101,6 +101,10 @@ export interface DEntryTaskHostWriter {
 }
 
 export interface DEntryTaskHostAuthority {
+  withEvidenceWriter<T>(
+    host: DEntryTaskHost,
+    operation: (tx: TransactionSql) => Promise<T>,
+  ): Promise<T>;
   withWriter<T>(
     host: DEntryTaskHost,
     operation: (writer: DEntryTaskHostWriter) => Promise<T>,
@@ -593,7 +597,7 @@ export function createDEntryTaskQueue(
     /** Record positive no-intake evidence without changing any authority,
      * queue state or quota. The task stays active until the A3 writer can
      * settle it. This CAS can run while the physical VM lease is frozen. */
-    noteNoAcceptance(
+    async noteNoAcceptance(
       host: DEntryTaskHost,
       ticket: DEntryTaskClaim,
       proof: DEntryTaskNoAcceptance,
@@ -608,9 +612,11 @@ export function createDEntryTaskQueue(
         throw Error('D_ENTRY_TASK_INVALID_RECEIPT');
       if (!ticket.attempt) throw Error('D_ENTRY_TASK_INVALID_ATTEMPT');
       const attempt = ticket.attempt.attemptId;
-      return transaction(async (tx) => {
-        if ((await lockQuota(tx, host.personId)) === null) return false;
-        const [result] = await tx`update allrice_d_entry_task_queue
+      if (!authority) throw Error('D_ENTRY_TASK_HOST_FENCE_REQUIRED');
+      try {
+        return await authority.withEvidenceWriter(host, async (tx) => {
+          if ((await lockQuota(tx, host.personId)) === null) return false;
+          const [result] = await tx`update allrice_d_entry_task_queue
           set no_acceptance_retryable=${proof.retryable},no_acceptance_receipt=${proof.receiptId},
             updated_at=clock_timestamp()
           where id=${ticket.id} and person_id=${host.personId}
@@ -619,8 +625,16 @@ export function createDEntryTaskQueue(
             and state in ('dispatching','recovering','uncertain') and native_attempt_id=${attempt}
             and native_message_id is null and no_acceptance_retryable is null
           returning id`;
-        return Boolean(result);
-      });
+          return Boolean(result);
+        });
+      } catch (error) {
+        if (
+          error instanceof Error &&
+          error.message === 'D_ENTRY_ACCOUNT_HOST_FENCE'
+        )
+          return false;
+        throw error;
+      }
     },
 
     readUnacceptedDispatch(host: DEntryTaskHost) {
