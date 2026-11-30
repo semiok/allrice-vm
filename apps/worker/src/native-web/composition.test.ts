@@ -1683,7 +1683,7 @@ it('实际employee receipt派生独立HOME/共享workdir；真实public owner逐
   );
   expect(plan.initialize).toBe(f.memory.initialize);
   expect(plan.launcher).toBe(f.memory.launcher);
-  expect(plan.files).toHaveLength(1 + 6 * f.web.receipt.endpoints.length);
+  expect(plan.files).toHaveLength(1 + 7 * f.web.receipt.endpoints.length);
   const deliveryCapture = await readFile(
     new URL('../../dsh/allrice-native-delivery-capture.mjs', import.meta.url),
     'utf8',
@@ -1704,6 +1704,21 @@ it('实际employee receipt派生独立HOME/共享workdir；真实public owner逐
       path.endsWith('/allrice-native-run-journal.mjs'),
     ),
   ).toHaveLength(f.web.receipt.endpoints.length);
+  const scheduleSnapshot = await readFile(
+    new URL('../../dsh/allrice-native-schedule-snapshot.mjs', import.meta.url),
+    'utf8',
+  );
+  expect(
+    plan.files.filter(({ path }) =>
+      path.endsWith('/allrice-native-schedule-snapshot.mjs'),
+    ),
+  ).toEqual(
+    f.web.receipt.endpoints.map(({ employeeInstanceId }) => ({
+      path: `/work/.allrice/employees/${employeeInstanceId}/dsh/native-web/allrice-native-schedule-snapshot.mjs`,
+      contents: scheduleSnapshot,
+      mode: 0o600,
+    })),
+  );
   expect(f.readNativeWebGuestAddress).not.toHaveBeenCalled();
   await f.service.start(f.binding, f.scope.signal, f.scope, f.web);
   expect(f.memoryGuestPlan).toHaveBeenCalledTimes(1);
