@@ -4,6 +4,7 @@ import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import {
   Button,
   IconCloseOutlineRegular,
+  IconChevronRightOutlineRegular,
   Input,
   Modal,
   SegmentedControl,
@@ -14,6 +15,7 @@ import type {
 } from '@allrice/contracts';
 import { AssistantMarkdown } from './assistant-markdown';
 import {
+  SceneSourceHttpError,
   sceneSourceError,
   sceneSourceLabel,
   type SceneCatalogEntry,
@@ -228,6 +230,33 @@ function SceneDetails({
   );
 }
 
+function WorkflowRow({
+  name,
+  description,
+  version,
+  disabled,
+  onOpen,
+}: React.ComponentProps<typeof EmployeeCapabilityRow>) {
+  return (
+    <Button
+      type="button"
+      variant="ghost"
+      className={css.workflowRow}
+      aria-label={name}
+      aria-description={description}
+      onClick={onOpen}
+      disabled={disabled}
+    >
+      <span className={css.workflowRowTitle}>
+        <strong>{name}</strong>
+        <span>{description}</span>
+      </span>
+      <span className={css.workflowVersion}>{version}</span>
+      <IconChevronRightOutlineRegular size={16} aria-hidden="true" />
+    </Button>
+  );
+}
+
 /** The top entry and employee details consume the same authorized catalog. */
 export function EmployeeSceneList(props: {
   controller: EmployeeSceneCatalogController;
@@ -239,6 +268,7 @@ export function EmployeeSceneList(props: {
   const { controller: catalog } = props;
   const heading = useId();
   const writable = catalog.canMaintain && !catalog.loading && !catalog.error;
+  const Row = catalog.setEnabled ? WorkflowRow : EmployeeCapabilityRow;
   const create = (
     <EmployeeCapabilityAddButton
       disabled={catalog.busy || catalog.uncertain}
@@ -284,13 +314,19 @@ export function EmployeeSceneList(props: {
           {catalog.catalog.value.skills.map((item) => {
             const personal = 'sceneId' in item;
             return (
-              <EmployeeCapabilityRow
+              <Row
                 key={personal ? item.sceneId : JSON.stringify(item.pin)}
                 name={personal ? item.name : item.scene.name}
                 description={
                   personal ? item.description : item.scene.appliesWhen
                 }
-                version={personal ? version(item.version) : '未提供'}
+                version={
+                  personal
+                    ? item.nativeDisabled
+                      ? '已停用'
+                      : version(item.version)
+                    : version(item.bundleVersion)
+                }
                 disabled={catalog.busy}
                 onOpen={() => props.onChoose(item)}
               />
@@ -372,6 +408,7 @@ export function EmployeeSceneDialog(props: {
         : undefined,
   );
   const [starting, setStarting] = useState(false);
+  const [changingActivation, setChangingActivation] = useState(false);
   const [mounted, setMounted] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
   const sourceTabs = useId();
@@ -382,7 +419,7 @@ export function EmployeeSceneDialog(props: {
   const currentCatalog = useRef(catalog);
   currentCatalog.current = catalog;
   const selected = catalog.detail.value;
-  const busy = catalog.busy || starting;
+  const busy = catalog.busy || starting || changingActivation;
   const employeeName = catalog.profile?.name ?? props.employeeName;
   const personal = selected?.personal ? selected.value : undefined;
   const selectedName = selected
@@ -410,6 +447,15 @@ export function EmployeeSceneDialog(props: {
       : selected.value.skillPackage.frontmatter?.invocation.userInvocable
     : false;
   const writable = catalog.canMaintain && !catalog.loading && !catalog.error;
+  const supportsStart =
+    !catalog.setEnabled ||
+    Boolean(
+      selected &&
+      !selected.value.resources.length &&
+      (selected.personal
+        ? selected.value.frontmatter && !selected.value.nativeDisabled
+        : selected.value.skillPackage.frontmatter),
+    );
   const page =
     catalog.accessUnavailable || (catalog.loading && !catalog.profile)
       ? 'list'
@@ -562,7 +608,13 @@ export function EmployeeSceneDialog(props: {
     }
   }
   async function start() {
-    if (!selected || !selectedNativeName || userInvocable === false || busy)
+    if (
+      !selected ||
+      !selectedNativeName ||
+      userInvocable === false ||
+      busy ||
+      !supportsStart
+    )
       return;
     setStarting(true);
     setError('');
@@ -574,6 +626,28 @@ export function EmployeeSceneDialog(props: {
       );
     } finally {
       setStarting(false);
+    }
+  }
+  async function changeActivation() {
+    if (!personal || !catalog.setEnabled || busy) return;
+    setChangingActivation(true);
+    setError('');
+    try {
+      if (
+        await catalog.setEnabled(personal, Boolean(personal.nativeDisabled))
+      ) {
+        if (returnToList) returnToList();
+        else setPage('list');
+      }
+    } catch (cause) {
+      if (open.current)
+        setError(
+          cause instanceof SceneSourceHttpError
+            ? (cause.displayMessage ?? '工作场景状态已变化，请重试。')
+            : '暂未确认工作场景的状态，请重试同一次操作。',
+        );
+    } finally {
+      setChangingActivation(false);
     }
   }
   function finish() {
@@ -647,13 +721,30 @@ export function EmployeeSceneDialog(props: {
             updateDisabled={catalog.uncertain}
             startDisabled={!!catalog.error}
             starting={starting}
+            action={
+              writable &&
+              personal &&
+              catalog.setEnabled && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={busy || catalog.uncertain}
+                  onClick={() => void changeActivation()}
+                >
+                  {personal.nativeDisabled ? '启用' : '停用'}
+                </Button>
+              )
+            }
             onUpdate={
               selected && writable && personal
                 ? () => source(personal)
                 : undefined
             }
             onStart={
-              selected && selectedNativeName && userInvocable !== false
+              supportsStart &&
+              selected &&
+              selectedNativeName &&
+              userInvocable !== false
                 ? () => void start()
                 : undefined
             }

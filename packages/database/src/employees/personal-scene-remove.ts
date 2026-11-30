@@ -5,6 +5,7 @@ import {
   UuidSchema,
   type RequestContext,
 } from '@allrice/contracts';
+import { notifyDEntryWorkflowChange } from './personal-scene-change.ts';
 import { getDatabase } from '../core/client.ts';
 import { withDedicatedCallerTransaction } from '../business-runtime/caller-transaction.ts';
 import { DataAccessError } from '../data.ts';
@@ -27,6 +28,7 @@ export async function removePersonalSceneSkill(
   sceneIdInput: string,
   raw: unknown,
   db = getDatabase(),
+  requireCurrent?: (context: RequestContext, tx: ContentSql) => Promise<void>,
 ) {
   const input = PersonalSceneRemoveRequestSchema.parse(raw);
   const instanceId = UuidSchema.parse(instanceIdInput);
@@ -39,6 +41,7 @@ export async function removePersonalSceneSkill(
     throw new DataAccessError('authorization_denied');
   const work = async (tx: ContentSql) => {
     const authorize = async () => {
+      await requireCurrent?.(context, tx);
       const instance = await getEmployeeInstance(context, instanceId, tx);
       if (!(await canUsePersonalEmployeeScenes(instance, tx)))
         throw new DataAccessError('not_found');
@@ -178,6 +181,7 @@ export async function removePersonalSceneSkill(
         }),
       },
     );
+    await notifyDEntryWorkflowChange(tx, context, instanceId);
     return PersonalSceneRemoveReceiptSchema.parse({
       operation: 'remove',
       scope: 'scene_all_history',

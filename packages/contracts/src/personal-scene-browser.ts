@@ -134,3 +134,19 @@ export type PersonalSceneRemoveReceipt = z.infer<
 export type PersonalSceneRemoveResponse = z.infer<
   typeof PersonalSceneRemoveResponseSchema
 >;
+
+export const PersonalSceneActivationRequestSchema =
+  PersonalSceneRemoveRequestSchema.extend({
+    enabled: z.boolean(),
+  }).strict();
+export type PersonalSceneActivationRequest = z.infer<
+  typeof PersonalSceneActivationRequestSchema
+>;
+
+export const PersonalSceneActivationReceiptSchema = z.strictObject({
+  instanceId: UuidSchema,
+  sceneId: UuidSchema,
+  requestId: UuidSchema,
+  enabled: z.boolean(),
+  revision: z.number().int().positive(),
+});

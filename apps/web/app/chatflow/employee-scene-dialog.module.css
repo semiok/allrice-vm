@@ -618,3 +618,35 @@
     min-height: 40px;
   }
 }
+
+.workflowRow.workflowRow {
+  display: flex;
+  gap: var(--ar-space-2);
+  justify-content: flex-start;
+  width: 100%;
+  height: auto;
+  padding: var(--ar-space-2) var(--ar-space-3);
+  text-align: left;
+  white-space: normal;
+}
+
+.workflowRow + .workflowRow {
+  border-top: 1px solid var(--ar-border);
+}
+
+.workflowRowTitle {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.workflowRowTitle > span,
+.workflowVersion {
+  color: var(--ar-text-secondary);
+}
+
+.workflowVersion {
+  max-width: 30%;
+  overflow-wrap: anywhere;
+}

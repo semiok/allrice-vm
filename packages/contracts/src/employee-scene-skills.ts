@@ -88,6 +88,7 @@ export const PersonalSceneSkillSummarySchema = z
     name: z.string(),
     description: z.string(),
     nativeName: z.string(),
+    nativeDisabled: z.literal(true).optional(),
     version: z.string().optional(),
     contentRef: PersonalSceneContentRefSchema.optional(),
     revision: z.number().int().positive().optional(),

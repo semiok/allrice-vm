@@ -43,6 +43,7 @@ export async function previewPersonalSceneSource(
   raw: unknown,
   archive?: Uint8Array,
   signal?: AbortSignal,
+  instructionOnly = false,
 ) {
   const input = PersonalScenePreviewRequestSchema.parse(raw);
   const instanceId = UuidSchema.parse(instanceIdInput);
@@ -53,6 +54,7 @@ export async function previewPersonalSceneSource(
     archive,
     signal,
   );
+  if (instructionOnly) requireInstructionOnlyWorkflow(files);
   const sceneId =
     input.target.operation === 'install' ? randomUUID() : input.target.sceneId;
   const inspected = await inspectWorkflowSkillPackage(
@@ -136,11 +138,24 @@ export async function previewPersonalSceneSource(
   });
 }
 
+export class UnsupportedNativeWorkflowResources extends Error {
+  constructor() {
+    super('此工作场景包含附加文件。4.0 目前只支持仅含 SKILL.md 的工作场景。');
+  }
+}
+
+function requireInstructionOnlyWorkflow(files: readonly { path: string }[]) {
+  if (files.some(({ path }) => path !== 'SKILL.md'))
+    throw new UnsupportedNativeWorkflowResources();
+}
+
 export async function confirmPersonalSceneSource(
   contextInput: RequestContext,
   instanceIdInput: string,
   raw: unknown,
   signal?: AbortSignal,
+  requireCurrent?: Parameters<typeof savePersonalSceneSkill>[4],
+  instructionOnly = false,
 ) {
   const input = PersonalSceneConfirmRequestSchema.parse(raw);
   const instanceId = UuidSchema.parse(instanceIdInput);
@@ -160,6 +175,7 @@ export async function confirmPersonalSceneSource(
     maximumFiles: personalSkillLimits.packageResources + 1,
     signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
   });
+  if (instructionOnly) requireInstructionOnlyWorkflow(files);
   const { file } = await inspectWorkflowSkillPackage(
     files,
     preview.source,
@@ -167,23 +183,29 @@ export async function confirmPersonalSceneSource(
     signal,
   );
   signal?.throwIfAborted();
-  const result = await savePersonalSceneSkill(context, instanceId, {
-    workspaceId: input.workspaceId,
-    requestId: input.requestId,
-    expectedRevision: preview.target.expectedRevision,
-    expectedContentRef: preview.target.expectedContentRef,
-    scene: {
-      id: file.scene.id,
-      name: file.scene.name,
-      appliesWhen: file.scene.appliesWhen,
+  const result = await savePersonalSceneSkill(
+    context,
+    instanceId,
+    {
+      workspaceId: input.workspaceId,
+      requestId: input.requestId,
+      expectedRevision: preview.target.expectedRevision,
+      expectedContentRef: preview.target.expectedContentRef,
+      scene: {
+        id: file.scene.id,
+        name: file.scene.name,
+        appliesWhen: file.scene.appliesWhen,
+      },
+      procedure: file.procedure,
+      references: file.references,
+      changeSummary:
+        preview.target.operation === 'install'
+          ? '本人确认导入工作场景'
+          : '本人确认更新工作场景',
     },
-    procedure: file.procedure,
-    references: file.references,
-    changeSummary:
-      preview.target.operation === 'install'
-        ? '本人确认导入工作场景'
-        : '本人确认更新工作场景',
-  });
+    undefined,
+    requireCurrent,
+  );
   return PersonalSceneConfirmResponseSchema.parse({
     receipt: {
       ...result,

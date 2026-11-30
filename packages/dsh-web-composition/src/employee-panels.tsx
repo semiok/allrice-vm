@@ -27,6 +27,7 @@ import { WorkbenchFilesPanel } from '../../../apps/web/app/chatflow/workbench-fi
 import { EmployeeMemorySidebar } from '../../../apps/web/app/chatflow/employee-memory-sidebar';
 import { EmployeeMemoryManager } from '../../../apps/web/app/chatflow/employee-memory-manager';
 import { EmployeeCapabilitiesPanel } from '../../../apps/web/app/chatflow/employee-capabilities-panel';
+import { EmployeeCapabilitiesWorkflow } from '../../../apps/web/app/chatflow/employee-capabilities-workflow';
 import {
   WorkbenchEntries,
   WorkbenchStart,
@@ -350,19 +351,85 @@ function employeePanelView(
           active
         />
       );
-    case 'workflow':
+    case 'workflow': {
       if (!snapshot.workflow) return null;
+      const props = guardEmployeePanelProps(
+        snapshot.workflow(
+          employeePanelsActions(ctx, binding, sessionId, snapshot, signal),
+        ),
+        current,
+      );
+      const selection = snapshot.publicationManagement;
+      const { viewerId, workspaceId, headers } = snapshot.files;
       return (
         <EmployeeCapabilitiesPanel
-          {...guardEmployeePanelProps(
-            snapshot.workflow(
-              employeePanelsActions(ctx, binding, sessionId, snapshot, signal),
-            ),
-            current,
-          )}
+          {...props}
           active
+          workflow={
+            selection?.threadId && viewerId ? (
+              <EmployeeCapabilitiesWorkflow
+                key={selection.threadId}
+                organizationId={selection.organizationId}
+                scopeId={snapshot.scopeKey}
+                workspaceId={workspaceId}
+                viewerId={viewerId}
+                instanceId={selection.employeeInstanceId}
+                nativeThreadId={selection.threadId}
+                employeeName={props.employeeName}
+                headers={{
+                  ...headers,
+                  'x-allrice-expected-viewer-id': viewerId,
+                }}
+                signal={signal}
+                onStart={async (scene) => {
+                  current();
+                  const native = ctx.sessions.binding(sessionId);
+                  if (
+                    !native ||
+                    native.session.getSnapshot().openState !== 'open'
+                  )
+                    throw Error('当前对话未就绪，请稍后重试。');
+                  const frontmatter = scene.personal
+                    ? scene.value.frontmatter
+                    : scene.value.skillPackage.frontmatter;
+                  if (
+                    !frontmatter?.invocation.userInvocable ||
+                    scene.value.resources.length
+                  )
+                    throw Error('这个工作场景当前无法在 4.0 对话中使用。');
+                  const catalog = await ctx.remote.skills.list(
+                    { sessionId },
+                    signal,
+                  );
+                  current();
+                  if (
+                    !catalog.ok ||
+                    !catalog.value.skills.some(
+                      (skill) => skill.name === frontmatter.name,
+                    ) ||
+                    ctx.sessions.binding(sessionId) !== native
+                  )
+                    throw Error('工作场景尚未同步到当前对话，请稍后重试。');
+                  const outcome =
+                    ctx.conversation.input.requestDraftInitialization(native, {
+                      prompt: `/${frontmatter.name} `,
+                      clearPreviousDraft: false,
+                    });
+                  if (outcome !== 'applied')
+                    throw Error(
+                      '当前输入框已有草稿或正在提交，请先处理后再使用。',
+                    );
+                }}
+                onDeliveries={() => {
+                  current();
+                  ctx.sidebarRight.openTab(employeePanelKinds.files);
+                }}
+              />
+            ) : undefined
+          }
         />
       );
+    }
   }
 }
 

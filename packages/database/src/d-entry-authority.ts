@@ -248,7 +248,8 @@ export async function subscribeDEntrySkillChanges(
           return;
         if (change.personId && change.personId !== identity.personId) return;
         if (
-          change.table === 'allrice_employee_instances' &&
+          (change.table === 'allrice_employee_instances' ||
+            change.table === 'allrice_employee_content_sets') &&
           change.id !== identity.employeeInstanceId
         )
           return;

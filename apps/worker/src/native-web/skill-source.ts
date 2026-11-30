@@ -3,6 +3,7 @@ import {
   createBuiltinSkillSourcesPort,
   createPostgresPersonalSkillPackageSource,
   getDatabase,
+  readDEntryWorkflowSkills,
   requireCurrentWorkspaceWriteAuthority,
   requireDEntryNativeIdentity,
   skillBytesChecksum,
@@ -183,6 +184,14 @@ export function nativeWebSkillSource(
         content: definition.content,
       });
     }
+    found.push(
+      ...(await readDEntryWorkflowSkills(
+        context,
+        identity.employeeInstanceId,
+        signal,
+        name,
+      )),
+    );
     const counts = new Map<string, number>();
     for (const entry of found)
       counts.set(entry.name, (counts.get(entry.name) ?? 0) + 1);
@@ -201,7 +210,9 @@ export function nativeWebSkillSource(
     const current = await readAll(signal, name);
     signal.throwIfAborted();
     const stable = first.filter((entry) =>
-      current.some((next) => next.revision === entry.revision),
+      current.some(
+        (next) => next.name === entry.name && next.revision === entry.revision,
+      ),
     );
     if (read.kind === 'list')
       return {

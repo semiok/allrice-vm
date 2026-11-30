@@ -13,6 +13,8 @@ import {
   PersonalScenePreviewResponseSchema,
   PersonalSceneConfirmRequestSchema,
   PersonalSceneConfirmResponseSchema,
+  PersonalSceneActivationRequestSchema,
+  PersonalSceneActivationReceiptSchema,
   PersonalSceneRemoveRequestSchema,
   PersonalSceneRemoveResponseSchema,
   SkillSourceErrorReasonSchema,
@@ -27,6 +29,7 @@ import {
   type PersonalScenePreviewResponse,
   type PersonalSceneConfirmRequest,
   type PersonalSceneConfirmReceipt,
+  type PersonalSceneActivationRequest,
   type PersonalSceneRemoveRequest,
   type PersonalSceneRemoveReceipt,
   type SkillSourceErrorReason,
@@ -48,6 +51,8 @@ type Scope = {
   viewerId?: string | null;
   instanceId?: string;
   headers: Record<string, string>;
+  nativeThreadId?: string;
+  signal?: AbortSignal;
 };
 type ReadView = {
   key: string;
@@ -187,6 +192,7 @@ export function useEmployeeSceneCatalog(input: Scope) {
     input.workspaceId,
     input.viewerId,
     input.instanceId,
+    input.nativeThreadId,
   ]);
   const lifetime = useRef({ key, generation: 0 });
   if (lifetime.current.key !== key)
@@ -223,6 +229,7 @@ export function useEmployeeSceneCatalog(input: Scope) {
   }
   const current = () =>
     mounted.current &&
+    !input.signal?.aborted &&
     lifetime.current.key === key &&
     lifetime.current.generation === generation;
   const available = Boolean(
@@ -231,8 +238,19 @@ export function useEmployeeSceneCatalog(input: Scope) {
     input.viewerId &&
     input.instanceId,
   );
-  const base = `/api/v1/employee-instances/${encodeURIComponent(input.instanceId ?? '')}`;
-  const query = `workspaceId=${encodeURIComponent(input.workspaceId ?? '')}`;
+  const instancePath = encodeURIComponent(input.instanceId ?? '');
+  const base = `/api/v1/employee-instances/${instancePath}`;
+  const workflows = input.nativeThreadId
+    ? `/api/v1/d-entry/panels/${instancePath}/capabilities/workflows`
+    : `${base}/scene-skills`;
+  const params = () =>
+    new URLSearchParams({
+      workspaceId: input.workspaceId ?? '',
+      ...(input.nativeThreadId && { threadId: input.nativeThreadId }),
+    });
+  const query = params().toString();
+  const scopedUrl = (suffix = '', queryParams = params()) =>
+    `${workflows}${suffix}?${queryParams}`;
   const visible: ReadView = view.key === key ? view : { key, loading: false };
   const detail: typeof selection =
     selection.key === key ? selection : { key, loading: false };
@@ -319,32 +337,43 @@ export function useEmployeeSceneCatalog(input: Scope) {
       const read = async (url: string) => {
         try {
           return await sceneJson(url, input.headers, {
-            signal: controller.signal,
+            signal: input.signal
+              ? AbortSignal.any([controller.signal, input.signal])
+              : controller.signal,
           });
         } catch (cause) {
           if (current() && !controller.signal.aborted) revoked(cause);
           throw cause;
         }
       };
-      const [detailsRead, instanceRead, catalogRead] = await Promise.allSettled(
-        [
-          read(`${base}/content?${query}`),
-          read(`${base}?${query}`),
-          read(`${base}/scene-skills?${query}`),
-        ],
-      );
+      const asRecord = (value: unknown) =>
+        value && typeof value === 'object'
+          ? (value as Record<string, unknown>)
+          : {};
+      let rawDetails: unknown;
+      let rawInstance: unknown;
+      let catalogRead: PromiseSettledResult<unknown>;
+      if (input.nativeThreadId) {
+        const result = asRecord(await read(scopedUrl()));
+        rawDetails = result.details;
+        rawInstance = result.instance;
+        catalogRead = { status: 'fulfilled', value: result.catalog };
+      } else {
+        const [detailsRead, instanceRead, legacyCatalogRead] =
+          await Promise.allSettled([
+            read(`${base}/content?${query}`),
+            read(`${base}?${query}`),
+            read(scopedUrl()),
+          ]);
+        if (detailsRead.status === 'rejected') throw detailsRead.reason;
+        if (instanceRead.status === 'rejected') throw instanceRead.reason;
+        rawDetails = detailsRead.value;
+        rawInstance = asRecord(instanceRead.value).instance;
+        catalogRead = legacyCatalogRead;
+      }
       if (!current() || controller.signal.aborted) return;
-      if (detailsRead.status === 'rejected') throw detailsRead.reason;
-      if (instanceRead.status === 'rejected') throw instanceRead.reason;
-      const details = EmployeeDetailsSchema.parse(detailsRead.value);
-      const rawInstance = instanceRead.value;
-      const instance = EmployeeInstanceSchema.parse(
-        rawInstance &&
-          typeof rawInstance === 'object' &&
-          'instance' in rawInstance
-          ? rawInstance.instance
-          : undefined,
-      );
+      const details = EmployeeDetailsSchema.parse(rawDetails);
+      const instance = EmployeeInstanceSchema.parse(rawInstance);
       validateInstance(instance);
       if (
         details.profile.instanceId !== instance.id ||
@@ -400,18 +429,16 @@ export function useEmployeeSceneCatalog(input: Scope) {
     setSelection({ key, loading: true });
     try {
       const personal = 'sceneId' in entry;
-      const params = new URLSearchParams({ workspaceId: input.workspaceId! });
-      if (personal) params.set('sceneId', entry.sceneId);
+      const detailParams = params();
+      if (personal) detailParams.set('sceneId', entry.sceneId);
       else
         for (const [name, value] of Object.entries(entry.pin))
-          params.set(name, value);
-      const raw = await sceneJson(
-        `${base}/scene-skills?${params}`,
-        input.headers,
-        {
-          signal: controller.signal,
-        },
-      );
+          detailParams.set(name, value);
+      const raw = await sceneJson(scopedUrl('', detailParams), input.headers, {
+        signal: input.signal
+          ? AbortSignal.any([controller.signal, input.signal])
+          : controller.signal,
+      });
       const value: SceneSelection = personal
         ? { personal: true, value: PersonalSceneSkillSchema.parse(raw) }
         : {
@@ -490,11 +517,13 @@ export function useEmployeeSceneCatalog(input: Scope) {
     }
     try {
       const result = PersonalScenePreviewResponseSchema.parse(
-        await sceneJson(`${base}/scene-skills/preview`, input.headers, {
+        await sceneJson(scopedUrl('/preview'), input.headers, {
           method: 'POST',
           headers,
           body,
-          signal: controller.signal,
+          signal: input.signal
+            ? AbortSignal.any([controller.signal, input.signal])
+            : controller.signal,
         }),
       );
       if (
@@ -579,11 +608,13 @@ export function useEmployeeSceneCatalog(input: Scope) {
     write.current = controller;
     try {
       const { receipt } = PersonalSceneConfirmResponseSchema.parse(
-        await sceneJson(`${base}/scene-skills/confirm`, input.headers, {
+        await sceneJson(scopedUrl('/confirm'), input.headers, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify(request),
-          signal: controller.signal,
+          signal: input.signal
+            ? AbortSignal.any([controller.signal, input.signal])
+            : controller.signal,
         }),
       );
       if (
@@ -662,13 +693,15 @@ export function useEmployeeSceneCatalog(input: Scope) {
     try {
       const { receipt } = PersonalSceneRemoveResponseSchema.parse(
         await sceneJson(
-          `${base}/scene-skills/${encodeURIComponent(scene.sceneId)}`,
+          scopedUrl(`/${encodeURIComponent(scene.sceneId)}`),
           input.headers,
           {
             method: 'DELETE',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify(request),
-            signal: controller.signal,
+            signal: input.signal
+              ? AbortSignal.any([controller.signal, input.signal])
+              : controller.signal,
           },
         ),
       );
@@ -703,9 +736,94 @@ export function useEmployeeSceneCatalog(input: Scope) {
       if (write.current === controller) write.current = null;
     }
   }
+  const activation = useRef<
+    | { key: string; sceneId: string; request: PersonalSceneActivationRequest }
+    | undefined
+  >(undefined);
+  async function setEnabled(scene: PersonalSceneSkill, enabled: boolean) {
+    if (
+      !input.nativeThreadId ||
+      !canMaintain ||
+      !current() ||
+      write.current ||
+      visible.catalog?.personal !== true ||
+      unresolved.current.has(key) ||
+      mutation?.uncertain
+    )
+      throw Error('工作场景状态已变化，请重新读取。');
+    const previous = activation.current;
+    if (
+      previous?.key === key &&
+      (previous.sceneId !== scene.sceneId ||
+        previous.request.enabled !== enabled)
+    )
+      throw Error('请先核对上一次停用或启用的结果。');
+    const request =
+      previous?.key === key
+        ? previous.request
+        : PersonalSceneActivationRequestSchema.parse({
+            workspaceId: input.workspaceId,
+            requestId: crypto.randomUUID(),
+            expectedRevision: visible.catalog.value.revision,
+            expectedContentRef: scene.contentRef,
+            enabled,
+          });
+    activation.current = { key, sceneId: scene.sceneId, request };
+    const controller = new AbortController();
+    write.current = controller;
+    try {
+      const receipt = PersonalSceneActivationReceiptSchema.parse(
+        await sceneJson(
+          scopedUrl(`/${encodeURIComponent(scene.sceneId)}`),
+          input.headers,
+          {
+            method: 'PATCH',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(request),
+            signal: input.signal
+              ? AbortSignal.any([controller.signal, input.signal])
+              : controller.signal,
+          },
+        ),
+      );
+      if (
+        receipt.requestId !== request.requestId ||
+        receipt.sceneId !== scene.sceneId ||
+        receipt.instanceId !== input.instanceId ||
+        receipt.enabled !== enabled ||
+        receipt.revision <= request.expectedRevision
+      )
+        throw Error('回执暂无法确认，请重试同一次操作。');
+      activation.current = undefined;
+      if (current() && !controller.signal.aborted) {
+        clearSelection();
+        await load(true);
+        return true;
+      }
+    } catch (error) {
+      if (current() && !controller.signal.aborted) revoked(error);
+      // An explicit rejection before commit is settled. Reuse the same key
+      // if transport or response decoding cannot establish the outcome.
+      if (
+        error instanceof SceneSourceHttpError &&
+        error.status >= 400 &&
+        error.status < 500 &&
+        ![401, 403, 404].includes(error.status)
+      )
+        activation.current = undefined;
+      throw error;
+    } finally {
+      if (write.current === controller) write.current = null;
+    }
+    return false;
+  }
   async function currentInstance() {
     try {
-      const raw = await sceneJson(`${base}?${query}`, input.headers);
+      const raw = await sceneJson(
+        input.nativeThreadId ? scopedUrl() : `${base}?${query}`,
+        input.headers,
+        { signal: input.signal },
+      );
       const instance = EmployeeInstanceSchema.parse(
         raw && typeof raw === 'object' && 'instance' in raw
           ? raw.instance
@@ -755,6 +873,7 @@ export function useEmployeeSceneCatalog(input: Scope) {
     confirm,
     remove,
     currentInstance,
+    setEnabled: input.nativeThreadId ? setEnabled : undefined,
   };
 }
 export type EmployeeSceneCatalogController = ReturnType<

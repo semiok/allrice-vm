@@ -1,0 +1,64 @@
+'use client';
+
+import { useEffect, useRef, useState } from 'react';
+import {
+  EmployeeSceneDialog,
+  EmployeeSceneList,
+} from './employee-scene-dialog';
+import {
+  useEmployeeSceneCatalog,
+  type SceneSelection,
+} from './use-employee-scene-catalog';
+import type { ComponentProps } from 'react';
+
+type Initial = NonNullable<
+  ComponentProps<typeof EmployeeSceneDialog>['initial']
+>;
+
+export function EmployeeCapabilitiesWorkflow(props: {
+  organizationId: string;
+  scopeId: string;
+  workspaceId: string;
+  viewerId: string;
+  instanceId: string;
+  nativeThreadId: string;
+  employeeName: string;
+  headers: Record<string, string>;
+  signal: AbortSignal;
+  onStart: (scene: SceneSelection) => Promise<void>;
+  onDeliveries: () => void;
+}) {
+  const catalog = useEmployeeSceneCatalog(props);
+  const [initial, setInitial] = useState<Initial>();
+  const load = useRef(catalog.ensureLoaded);
+  load.current = catalog.ensureLoaded;
+  useEffect(() => {
+    load.current();
+  }, [catalog.key]);
+  return (
+    <>
+      <EmployeeSceneList
+        controller={catalog}
+        employeeName={props.employeeName}
+        embedded
+        onChoose={(entry) => setInitial({ page: 'detail', entry })}
+        onCreate={() => setInitial({ page: 'source' })}
+      />
+      {initial && (
+        <EmployeeSceneDialog
+          open
+          controller={catalog}
+          employeeName={props.employeeName}
+          initial={initial}
+          onClose={() => setInitial(undefined)}
+          onBackToList={() => setInitial(undefined)}
+          onStart={async (scene) => {
+            await props.onStart(scene);
+            if (!props.signal.aborted) setInitial(undefined);
+          }}
+          onDeliveries={props.onDeliveries}
+        />
+      )}
+    </>
+  );
+}
