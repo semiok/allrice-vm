@@ -2788,6 +2788,17 @@ it
       await expect.poll(() => nativeEventOpens).toBe(1);
       const attempts = await getAttempts();
       expect(attempts).toBeGreaterThanOrEqual(3);
+      const setAutomationAppearance = (theme: 'light' | 'dark') =>
+        outerSidebar
+          ? page.evaluate((value) => {
+              const parent = window as Window & {
+                setFixtureAppearance?(value: string): void;
+              };
+              if (!parent.setFixtureAppearance)
+                throw Error('Missing fixture appearance writer');
+              parent.setFixtureAppearance(value);
+            }, theme)
+          : page.emulateMedia({ colorScheme: theme });
       await editor.waitFor();
       await workbench.locator('html').evaluate((_, offer) => {
         Reflect.apply(window.postMessage, parent, [offer, location.origin]);
@@ -3844,19 +3855,10 @@ it
             ? await mkdtemp(join(tmpdir(), 'allrice-automation-notice-'))
             : undefined;
         if (output) console.log('AUTOMATION_NOTICE_SHOTS', output);
-        const setNoticeAppearance = (theme: 'light' | 'dark') =>
-          page.evaluate((value) => {
-            const parent = window as Window & {
-              setFixtureAppearance?(value: string): void;
-            };
-            if (!parent.setFixtureAppearance)
-              throw Error('Missing fixture appearance writer');
-            parent.setFixtureAppearance(value);
-          }, theme);
         for (const width of [1440, 390]) {
           await page.setViewportSize({ width, height: 900 });
           for (const theme of ['light', 'dark'] as const) {
-            await setNoticeAppearance(theme);
+            await setAutomationAppearance(theme);
             const taskPage =
               currentWorkbench().getByTestId('task-manager-page');
             await expect
@@ -3882,7 +3884,7 @@ it
               });
           }
         }
-        await setNoticeAppearance('light');
+        await setAutomationAppearance('light');
         await page.setViewportSize({ width: 1440, height: 1000 });
         unavailableSnapshot = undefined;
         await notice.getByRole('button', { name: '重试' }).click();
@@ -3903,7 +3905,7 @@ it
               height: width === 390 ? 844 : 900,
             });
             for (const theme of ['light', 'dark'] as const) {
-              await page.emulateMedia({ colorScheme: theme });
+              await setAutomationAppearance(theme);
               await expect
                 .poll(
                   async () =>
@@ -3936,7 +3938,7 @@ it
                 .click();
             }
           }
-          await page.emulateMedia({ colorScheme: 'light' });
+          await setAutomationAppearance('light');
           await page.setViewportSize({ width: 1440, height: 1000 });
         }
         await taskRow('大航哥').click();
