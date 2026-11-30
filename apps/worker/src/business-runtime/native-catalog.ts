@@ -35,6 +35,13 @@ export type PublishedNativeCatalog = Readonly<{
       identity: DEntryIdentity,
       notify: () => void,
     ): Promise<void>;
+    readScheduleSnapshot?(
+      employeeId: string,
+      assertCurrent: (signal: AbortSignal) => Promise<void>,
+      signal: AbortSignal,
+    ): ReturnType<
+      NonNullable<ResolvedDEntryNativeOwner['readScheduleSnapshot']>
+    >;
     runSchedule?(
       endpoint: Parameters<
         NonNullable<ResolvedDEntryNativeOwner['runSchedule']>
@@ -169,6 +176,9 @@ export function createDEntryNativeCatalogPort(input: {
           owner.revoked,
           owner.owner.revoked,
         ]);
+        const readScheduleSnapshot = owner.owner.readScheduleSnapshot?.bind(
+          owner.owner,
+        );
         const runSchedule = owner.owner.runSchedule?.bind(owner.owner);
         const readGraph = owner.owner.readImmutableGraphFor?.bind(owner.owner);
         const readBundle = owner.owner.readImmutableBundleFor?.bind(
@@ -222,6 +232,22 @@ export function createDEntryNativeCatalogPort(input: {
               context = who;
             });
           },
+          ...(readScheduleSnapshot && {
+            readScheduleSnapshot(employeeId: string, caller: AbortSignal) {
+              const who = context;
+              return own(async () => {
+                const active = AbortSignal.any([caller, revoked]);
+                await current(who, active);
+                return readScheduleSnapshot(
+                  employeeId,
+                  async (checking) => {
+                    await current(who, checking);
+                  },
+                  active,
+                );
+              });
+            },
+          }),
           ...(runSchedule && {
             runSchedule(
               endpoint: Parameters<

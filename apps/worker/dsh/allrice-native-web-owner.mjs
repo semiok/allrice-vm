@@ -14,6 +14,7 @@ import {
 } from './allrice-native-run-journal.mjs';
 
 import { observeNativeDeliveries } from './allrice-native-delivery-capture.mjs';
+import { readNativeScheduleSnapshot } from './allrice-native-schedule-snapshot.mjs';
 
 export const name = 'allrice-native-web-owner';
 export const inject = [
@@ -2032,6 +2033,31 @@ export function applyNativeWebOwner(
                 ].includes(value.action)
               )
                 return delivery(value);
+              if (
+                value?.adapterId === id &&
+                value.action === 'schedule-snapshot' &&
+                typeof value.employeeId === 'string' &&
+                value.employeeId.length === 36 &&
+                Object.keys(value).length === 3
+              ) {
+                // Only the authenticated Worker owner can call this fixed
+                // read. No caller-selected path or native mutation.
+                const active = globalThis.AbortSignal.any([
+                  request.signal,
+                  signal,
+                ]);
+                const snapshot = await readNativeScheduleSnapshot(
+                  workdir,
+                  value.employeeId,
+                  active,
+                );
+                active.throwIfAborted();
+                if (!current())
+                  return new globalThis.Response(null, { status: 404 });
+                return globalThis.Response.json(snapshot, {
+                  headers: { 'cache-control': 'no-store' },
+                });
+              }
               if (
                 value?.adapterId === id &&
                 value.action === 'read-root-wake' &&

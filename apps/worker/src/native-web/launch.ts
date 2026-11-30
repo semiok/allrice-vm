@@ -223,6 +223,10 @@ export async function prepareNativeWebLaunch(
     ),
     'utf8',
   );
+  const scheduleSnapshotSource = await readFile(
+    new URL('../../dsh/allrice-native-schedule-snapshot.mjs', import.meta.url),
+    'utf8',
+  );
   const modelOwner = `${directory}/owner-with-model.mjs`;
   const searchPlugin = `${directory}/allrice-managed-web-search.mjs`;
   const searchSource = modelAdapter
@@ -279,6 +283,11 @@ export async function prepareNativeWebLaunch(
       {
         path: `${directory}/allrice-native-run-journal.mjs`,
         contents: journalSource,
+        mode: 0o600,
+      },
+      {
+        path: `${directory}/allrice-native-schedule-snapshot.mjs`,
+        contents: scheduleSnapshotSource,
         mode: 0o600,
       },
       ...(modelAdapter

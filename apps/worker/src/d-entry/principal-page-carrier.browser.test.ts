@@ -1,3 +1,4 @@
+import { TYPERT_REMOTE as Schedule } from '@deepseek-ai/dsh-schedule/remote';
 import { DEntryNativeUnavailable } from './native-owner.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter, on } from 'node:events';
@@ -635,7 +636,7 @@ it
       };
     };
     const scheduleStarts: string[] = [];
-    let failScheduleStart = false;
+    let unavailableSnapshot: string | undefined;
     if (unopenedAutomation) {
       for (const { identity } of employees)
         f.coldScheduleOwners.add(identity.employeeInstanceId);
@@ -649,7 +650,6 @@ it
           );
           await assertSource(signal);
           scheduleStarts.push(identity.employeeInstanceId);
-          if (failScheduleStart) throw new DEntryNativeUnavailable();
           f.coldScheduleOwners.delete(identity.employeeInstanceId);
         },
       );
@@ -679,6 +679,21 @@ it
           },
         ]),
       );
+      if (unopenedAutomation)
+        f.setFixtureScheduleSnapshot(async (employeeId, signal) => {
+          signal.throwIfAborted();
+          expect(f.coldScheduleOwners.has(employeeId)).toBe(true);
+          if (unavailableSnapshot === employeeId)
+            throw new DEntryNativeUnavailable();
+          const task = tasks.get(employeeId);
+          return task
+            ? [
+                Schedule.methods['schedule/catalog'].result
+                  .create()
+                  .parse([task])[0]!,
+              ]
+            : [];
+        });
       f.findRoot.mockImplementation(
         async (context, identity, _vm, nativeId) => {
           if (automationMissingLink && nativeId === 'root-' + otherThread)
@@ -3789,17 +3804,14 @@ it
       if (unopenedAutomation) {
         await taskRow('小力士').waitFor();
         await taskRow('很可以').waitFor();
-        expect(scheduleStarts.toSorted()).toEqual(
-          employees.map(({ identity }) => identity.employeeInstanceId).sort(),
-        );
+        expect(scheduleStarts).toEqual([]);
         expect(
           await currentWorkbench()
             .getByText(/暂未取得任务清单/)
             .count(),
         ).toBe(0);
         const recovered = employees.at(-1)!.identity.employeeInstanceId;
-        failScheduleStart = true;
-        f.coldScheduleOwners.add(recovered);
+        unavailableSnapshot = recovered;
         notifyScheduleChange(f.binding, recovered);
         const notice = currentWorkbench()
           .getByRole('status')
@@ -3841,11 +3853,11 @@ it
         }
         await page.emulateMedia({ colorScheme: 'light' });
         await page.setViewportSize({ width: 1440, height: 1000 });
-        failScheduleStart = false;
+        unavailableSnapshot = undefined;
         await notice.getByRole('button', { name: '重试' }).click();
         await taskRow('很可以').waitFor();
         await notice.waitFor({ state: 'detached' });
-        expect(scheduleStarts.slice(3)).toEqual([recovered, recovered]);
+        expect(scheduleStarts).toEqual([]);
       }
       if (cross) {
         await taskRow('大航哥').waitFor();
@@ -3902,8 +3914,6 @@ it
         });
         expect(await title.inputValue()).toBe('喝水提醒');
         await title.fill('饭后喝水提醒');
-        if (unopenedAutomation)
-          f.coldScheduleOwners.add(cross.identity.employeeInstanceId);
         await currentWorkbench()
           .getByRole('button', { name: '保存修改' })
           .click();
@@ -3917,6 +3927,8 @@ it
             employeeId: cross.identity.employeeInstanceId,
             request: { title: '饭后喝水提醒', expected: { title: '喝水提醒' } },
           });
+        if (unopenedAutomation)
+          expect(scheduleStarts).toEqual([cross.identity.employeeInstanceId]);
         await currentWorkbench()
           .getByRole('tab', { name: '任务运行记录' })
           .click();

@@ -45,14 +45,17 @@ export function subscribeScheduleDirectory(notify: () => void) {
 const managerKey = Symbol.for('allrice.d-entry.schedule-manager');
 
 export function registerScheduleManager() {
-  const manager = {};
+  const manager = new AbortController();
   Reflect.set(document, managerKey, manager);
   return () => {
+    manager.abort();
     if (Reflect.get(document, managerKey) === manager)
       Reflect.deleteProperty(document, managerKey);
   };
 }
 
-export function scheduleManagerIsOpen() {
-  return Reflect.has(document, managerKey);
+export function scheduleManagerSignal(): AbortSignal | undefined {
+  if (document.documentElement.inert) return;
+  return (Reflect.get(document, managerKey) as AbortController | undefined)
+    ?.signal;
 }

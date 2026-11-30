@@ -21,7 +21,7 @@
   margin: var(--dsw-radius-lg) auto 0;
   padding: var(--dsw-radius-sm) var(--dsw-radius-lg);
   border-radius: var(--dsw-radius-md);
-  background: var(--dsw-alias-state-warn-tertiary);
+  background: var(--dsw-alias-bg-layer-2);
   color: var(--dsw-alias-label-primary);
   overflow-wrap: anywhere;
   display: flex;
@@ -31,8 +31,13 @@
   gap: var(--dsw-radius-sm);
 }
 
-.notice > span {
+.warningTag {
   min-width: 0;
+  white-space: normal;
+}
+
+.noticeText {
+  color: var(--dsw-alias-label-primary);
 }
 
 .employeeLabel {

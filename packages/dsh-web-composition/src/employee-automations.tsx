@@ -8,7 +8,7 @@ import {
 } from 'react';
 import type { Context } from '@deepseek-ai/cordis';
 import type { StoredEntry } from '@deepseek-ai/dsh-client-ui-slots';
-import { Button, Modal } from '@deepseek-ai/dsh-client-ui-primitives';
+import { Button, Modal, Tag } from '@deepseek-ai/dsh-client-ui-primitives';
 import type {} from '@deepseek-ai/dsh-client-ui-schedule/client';
 import {
   getScheduleDirectory,
@@ -137,11 +137,19 @@ function wrapSchedule(
       if (manager) return registerScheduleManager();
     }, []);
     useEffect(() => {
-      if (
-        manager &&
-        getScheduleDirectory()?.employees.some(({ available }) => !available)
-      )
-        void props.onRetry().catch(() => setFailure(true));
+      if (!manager) return;
+      let mounted = true;
+      // The native catalog may already have a passive subscriber. Refresh
+      // once the manager is mounted even when its first response is pending.
+      queueMicrotask(() => {
+        if (mounted)
+          void props.onRetry().catch(() => {
+            if (mounted) setFailure(true);
+          });
+      });
+      return () => {
+        mounted = false;
+      };
     }, [props.onRetry]);
 
     useEffect(() => () => newTaskPending.current?.abort(), []);
@@ -200,11 +208,13 @@ function wrapSchedule(
               failure) && (
               <div className={styles.noticeColumn}>
                 <div className={styles.notice} role="status">
-                  <span>
-                    {failure
-                      ? '暂时无法打开，请重试。'
-                      : `暂未取得任务清单：${offline?.map(({ name }) => name).join('、')}`}
-                  </span>
+                  <Tag tone="warning" className={styles.warningTag}>
+                    <span className={styles.noticeText}>
+                      {failure
+                        ? '暂时无法打开，请重试。'
+                        : `暂未取得任务清单：${offline?.map(({ name }) => name).join('、')}`}
+                    </span>
+                  </Tag>
                   <Button
                     size="sm"
                     onClick={() => {

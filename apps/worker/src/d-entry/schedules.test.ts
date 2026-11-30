@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { DataAccessError } from '@allrice/database';
 import { PersonVmError } from '@allrice/person-vm';
+import { TYPERT_REMOTE } from '@deepseek-ai/dsh-schedule/remote';
 import { expect, it, vi } from 'vitest';
 import { nativeEntryFixture } from './native-entry.fixture.js';
 import {
@@ -105,6 +106,11 @@ function setup() {
       Parameters<typeof createDEntryScheduleReader>[1]['prepareOwner']
     >
   >(async () => {});
+  const readSnapshot = vi.fn<
+    NonNullable<ResolvedDEntryNativeOwner['readScheduleSnapshot']>
+  >(async () =>
+    TYPERT_REMOTE.methods['schedule/catalog'].result.create().parse([record]),
+  );
   const invoke = createDEntryScheduleReader(
     deps,
     {
@@ -113,6 +119,7 @@ function setup() {
       binding: f.binding,
       assertCurrent,
       prepareOwner,
+      readSnapshot,
     },
     read,
     findRoot,
@@ -133,6 +140,7 @@ function setup() {
     read,
     findRoot,
     prepareOwner,
+    readSnapshot,
     archive() {
       allowed = false;
     },
@@ -228,12 +236,13 @@ it('marks a missing owner explicitly and does not dispatch to a different user',
       : current;
   });
   f.deps.owners.resolve.mockClear();
-  await f.invoke('schedule/catalog', { prepareScheduleOwners: true }, f.signal);
+  await f.invoke('schedule/catalog', { includeUnopened: true }, f.signal);
   expect(f.deps.owners.resolve).toHaveBeenCalledOnce();
+  expect(f.readSnapshot).not.toHaveBeenCalled();
   expect(f.prepareOwner).not.toHaveBeenCalled();
 });
 
-it('joins an authenticated cold target on manager refresh and preserves catalog retry', async () => {
+it('reads a cold target without occupying a slot, retries, and hot-starts only on a native write', async () => {
   const f = setup();
   const resolve = f.deps.owners.resolve.getMockImplementation()!;
   let running = false;
@@ -242,17 +251,9 @@ it('joins an authenticated cold target on manager refresh and preserves catalog 
       throw new PersonVmError('RUNTIME_NOT_READY');
     return resolve(context, identity);
   });
-  f.prepareOwner
-    .mockRejectedValueOnce(new PersonVmError('RUNTIME_NOT_READY'))
-    .mockImplementation(async (input, signal) => {
-      expect(input.context.workspaceId).toBe(f.target.workspaceId);
-      expect(input.identity).toEqual(f.target);
-      expect(input.binding).toEqual(f.f.binding);
-      await input.assertSource(signal);
-      running = true;
-    });
+  f.readSnapshot.mockRejectedValueOnce(new PersonVmError('PROVIDER_FAILED'));
   const load = () =>
-    f.invoke('schedule/catalog', { prepareScheduleOwners: true }, f.signal);
+    f.invoke('schedule/catalog', { includeUnopened: true }, f.signal);
   expect((await load()).directory?.employees[1]?.available).toBe(false);
   const retry = await load();
   await retry.authorize(f.signal);
@@ -260,20 +261,35 @@ it('joins an authenticated cold target on manager refresh and preserves catalog 
     true,
   );
   expect(retry.directory?.tasks[1]?.threadId).toBe(f.targetThread);
-  expect(f.prepareOwner).toHaveBeenCalledTimes(2);
+  expect(f.readSnapshot).toHaveBeenCalledTimes(2);
+  expect(f.prepareOwner).not.toHaveBeenCalled();
 
   const foreign = retry.directory!.tasks[1]!;
-  running = false;
-  const removed = await f.invoke(
-    'schedule/delete',
-    {
-      request: { id: foreign.id, sessionId: foreign.sessionId },
-    },
-    f.signal,
-  );
+  const remove = () =>
+    f.invoke(
+      'schedule/delete',
+      {
+        request: { id: foreign.id, sessionId: foreign.sessionId },
+      },
+      f.signal,
+    );
+  f.prepareOwner.mockRejectedValueOnce(new PersonVmError('RUNTIME_NOT_READY'));
+  await expect(remove()).rejects.toMatchObject({
+    message: 'ENTRY_ACTION_UNAVAILABLE',
+  });
+  expect(f.runTarget).not.toHaveBeenCalled();
+
+  f.prepareOwner.mockImplementation(async (input, signal) => {
+    expect(input.context.workspaceId).toBe(f.target.workspaceId);
+    expect(input.identity).toEqual(f.target);
+    expect(input.binding).toEqual(f.f.binding);
+    await input.assertSource(signal);
+    running = true;
+  });
+  const removed = await remove();
   expect(removed.result).toMatchObject({ ok: true, value: { deleted: true } });
-  expect(f.prepareOwner).toHaveBeenCalledTimes(3);
-  expect(f.runTarget).toHaveBeenLastCalledWith(
+  expect(f.prepareOwner).toHaveBeenCalledTimes(2);
+  expect(f.runTarget).toHaveBeenCalledExactlyOnceWith(
     'schedule/delete',
     { request: { id: f.record.id, sessionId: f.record.sessionId } },
     expect.any(AbortSignal),
@@ -297,10 +313,11 @@ it('never starts a foreign VM generation or dispatches a malformed schedule writ
   });
   const result = await f.invoke(
     'schedule/catalog',
-    { prepareScheduleOwners: true },
+    { includeUnopened: true },
     f.signal,
   );
   expect(result.directory?.employees[1]?.available).toBe(false);
+  expect(f.readSnapshot).not.toHaveBeenCalled();
   expect(f.prepareOwner).not.toHaveBeenCalled();
   expect(f.runTarget).not.toHaveBeenCalled();
 

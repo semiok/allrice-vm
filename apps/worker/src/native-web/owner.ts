@@ -1,3 +1,4 @@
+import { projectNativeScheduleSnapshot } from '../d-entry/schedule-snapshot.js';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
@@ -1467,6 +1468,37 @@ export async function openNativeWebOwner(input: {
               throw new PersonVmError('PROVIDER_FAILED');
             if (before) seen.add(before);
           } while (before);
+        });
+      },
+      readScheduleSnapshot(
+        employeeId: string,
+        assertCurrent: (signal: AbortSignal) => Promise<void>,
+        caller: AbortSignal,
+      ) {
+        const current = AbortSignal.any([
+          caller,
+          AbortSignal.timeout(input.launch.auth.timeoutMs),
+        ]);
+        return readCurrent(current, assertCurrent, async (active) => {
+          if (!installedModelAdapter)
+            throw new PersonVmError('RUNTIME_NOT_READY');
+          const wire = await transport.readManagedModelProof(
+            JSON.stringify({
+              action: 'schedule-snapshot',
+              adapterId: installedModelAdapter,
+              employeeId,
+            }),
+            active,
+            false,
+            undefined,
+            16 * 1024 * 1024,
+          );
+          if (!wire) throw new PersonVmError('RUNTIME_NOT_READY');
+          try {
+            return projectNativeScheduleSnapshot(JSON.parse(wire));
+          } catch (cause) {
+            throw new PersonVmError('PROVIDER_FAILED', { cause });
+          }
         });
       },
       runSchedule(
