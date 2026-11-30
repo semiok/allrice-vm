@@ -386,25 +386,51 @@ suite('browser exact Workflow source confirmation', () => {
       params,
     );
     expect(preview.status, await preview.clone().text()).toBe(200);
-    const { previewId, digest } = PersonalScenePreviewResponseSchema.parse(
-      await preview.json(),
-    );
+    const { previewId, digest, expiresAt } =
+      PersonalScenePreviewResponseSchema.parse(await preview.json());
+    const confirmation = {
+      workspaceId,
+      requestId: randomUUID(),
+      previewId,
+      digest,
+    };
     const confirm = await confirmEmployeePanelWorkflow(
-      request(
-        'POST',
-        JSON.stringify({
-          workspaceId,
-          requestId: randomUUID(),
-          previewId,
-          digest,
-        }),
-      ),
+      request('POST', JSON.stringify(confirmation)),
       params,
     );
-    expect(confirm.status).toBe(200);
+    expect(confirm.status, await confirm.clone().text()).toBe(200);
     const { receipt } = PersonalSceneConfirmResponseSchema.parse(
       await confirm.json(),
     );
+    const stateAfterConfirm = await counts();
+    const clock = vi
+      .spyOn(Date, 'now')
+      .mockReturnValue(Date.parse(expiresAt) + 1);
+    try {
+      const replay = await confirmEmployeePanelWorkflow(
+        request('POST', JSON.stringify(confirmation)),
+        params,
+      );
+      expect(replay.status, await replay.clone().text()).toBe(200);
+      expect(
+        PersonalSceneConfirmResponseSchema.parse(await replay.json()).receipt,
+      ).toEqual(receipt);
+      const stale = await confirmEmployeePanelWorkflow(
+        request(
+          'POST',
+          JSON.stringify({
+            ...confirmation,
+            requestId: randomUUID(),
+          }),
+        ),
+        params,
+      );
+      expect(stale.status).toBe(422);
+      expect(stale.headers.get(skillSourceErrorHeader)).toBe('preview_expired');
+      expect(await counts()).toEqual(stateAfterConfirm);
+    } finally {
+      clock.mockRestore();
+    }
     const native = () =>
       readDEntryWorkflowSkills(owner, instanceId, new AbortController().signal);
     const originalNative = await native();

@@ -4,7 +4,6 @@ import {
   PersonalSceneActivationRequestSchema,
   PersonalSceneConfirmRequestSchema,
   PersonalScenePreviewRequestSchema,
-  PersonalSceneRemoveRequestSchema,
   UuidSchema,
   sameDEntryIdentity,
   skillSourceErrorHeader,
@@ -19,12 +18,10 @@ import {
   listEmployeeSceneSkills,
   listPersonalSceneSkills,
   parseWorkflowSkillSections,
-  removePersonalSceneSkill,
   requireEmployeePanelsAccess,
   setPersonalSceneActivation,
 } from '@allrice/database';
 import { apiProblem } from '../api-problem';
-import { employeeHubErrorResponse } from '../employeehub/responses';
 import {
   confirmPersonalSceneSource,
   previewPersonalSceneSource,
@@ -83,7 +80,7 @@ async function workflowScope(
     throw new DataAccessError('authorization_denied');
   const { context, identity } = await scope.current();
   const requireCurrent: NonNullable<
-    Parameters<typeof removePersonalSceneSkill>[5]
+    Parameters<typeof setPersonalSceneActivation>[4]
   > = async (candidate, tx) => {
     request.signal.throwIfAborted();
     if (
@@ -239,38 +236,5 @@ export async function setEmployeePanelWorkflowActivation(
     );
   } catch (error) {
     return workflowError(error, 'confirm');
-  }
-}
-
-export async function removeEmployeePanelWorkflow(
-  request: Request,
-  {
-    params,
-  }: {
-    params: Promise<{ panelEmployeeInstanceId: string; sceneId: string }>;
-  },
-) {
-  try {
-    const { panelEmployeeInstanceId, sceneId } = await params;
-    const scope = await workflowScope(request, panelEmployeeInstanceId, true);
-    const input = PersonalSceneRemoveRequestSchema.parse(
-      await readSkillConfirmationRequest(request),
-    );
-    if (input.workspaceId !== scope.context.workspaceId)
-      throw new DataAccessError('authorization_denied');
-    const receipt = await removePersonalSceneSkill(
-      scope.context,
-      panelEmployeeInstanceId,
-      sceneId,
-      input,
-      undefined,
-      scope.requireCurrent,
-    );
-    return result({ receipt });
-  } catch (error) {
-    const response = employeeHubErrorResponse(error);
-    for (const [name, value] of Object.entries(sceneSourceHeaders))
-      response.headers.set(name, value);
-    return response;
   }
 }

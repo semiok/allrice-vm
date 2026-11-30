@@ -855,7 +855,7 @@ export function EmployeeSceneDialog(props: {
                       onDeliveries={props.onDeliveries}
                       nativeUsageNotice={nativeUsageNotice}
                     />
-                    {writable && personal && (
+                    {writable && personal && !catalog.setEnabled && (
                       <EmployeeCapabilityDanger
                         disabled={busy || catalog.uncertain}
                         onRemove={() => setRemoving(personal)}
