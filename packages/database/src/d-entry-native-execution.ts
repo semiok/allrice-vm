@@ -17,6 +17,7 @@ import {
   getDEntryNativeRootPin,
   type DEntryHistoryRootPin,
 } from './d-entry-native-root.ts';
+import { requireDEntryNativeIdentity } from './d-entry.ts';
 import { readDEntryReleasePolicy } from './d-entry-release-policy.ts';
 import { mapEvent, type EventRow, type RunRow } from './queue/row-mappers.ts';
 
@@ -152,8 +153,17 @@ export async function readDEntryNativeRunSnapshot(
   runId: string,
 ) {
   if (context.actor.type !== 'user') return undefined;
-  const [row] = await getDatabase()<RunRow[]>`
-    select r.* from allrice_runs r
+  const sql = getDatabase();
+  const [row] = await sql<
+    (RunRow & { account_attributed: boolean; account_matches: boolean })[]
+  >`
+    select r.*, b.run_id is not null as account_attributed,
+      ${accountRunRootScope(sql)} as account_matches
+    from allrice_runs r
+    join allrice_chat_sessions t on t.id::text=r.execution_spec->>'threadId'
+      and t.organization_id=r.organization_id and t.workspace_id=r.workspace_id
+      and t.owner_id=r.owner_id
+    left join allrice_d_entry_business_run_origins b on b.run_id=r.id
     where r.id=${runId} and r.organization_id=${context.organizationId}
       and r.workspace_id=${workspaceId} and r.owner_id=${context.actor.id}
       and r.visibility='private'
@@ -163,11 +173,13 @@ export async function readDEntryNativeRunSnapshot(
   if (!row) return undefined;
   const source = prompt.parse(row.execution_spec);
   const { threadId, employeeInstanceId, employeeRelease } = source;
-  const root = await getDEntryNativeRootPin(context, {
-    workspaceId,
-    threadId,
-    employeeInstanceId,
-  }).catch((error: unknown) => {
+  if (row.account_attributed && !row.account_matches) return undefined;
+  const selection = { workspaceId, threadId, employeeInstanceId };
+  const current = await (
+    row.account_attributed
+      ? requireDEntryNativeIdentity(context, selection)
+      : getDEntryNativeRootPin(context, selection)
+  ).catch((error: unknown) => {
     if (
       (error instanceof DataAccessError &&
         ['not_found', 'authorization_denied'].includes(error.code)) ||
@@ -186,10 +198,12 @@ export async function readDEntryNativeRunSnapshot(
     throw error;
   });
   if (
-    !root ||
-    root.vmId !== source.vmId ||
-    root.rootNativeSessionId !== source.rootSessionId ||
-    root.identity.employeeVersionId !== employeeRelease
+    !current ||
+    (!row.account_attributed &&
+      (!('identity' in current) ||
+        current.vmId !== source.vmId ||
+        current.rootNativeSessionId !== source.rootSessionId ||
+        current.identity.employeeVersionId !== employeeRelease))
   )
     return undefined;
   return {
@@ -318,11 +332,14 @@ function isDeliveryAttempt(
 export function isDEntryNativeDeliveryAttempt(
   run: unknown,
   execution: unknown,
+  accountAttributed = false,
 ) {
   const source = prompt.safeParse(run);
   const step = attempt.safeParse(execution);
   return (
-    source.success && step.success && isDeliveryAttempt(source.data, step.data)
+    source.success &&
+    step.success &&
+    isDeliveryAttempt(source.data, step.data, accountAttributed)
   );
 }
 
@@ -354,6 +371,40 @@ function currentJournalScope(
     and t.archived_at is null
     and coalesce(t.employee_instance_id,t.employee_assignment_id)=${owner.employeeInstanceId}
   `;
+}
+
+/** Persistent A1/A5 proof for the Run and its owned thread. For a delivery,
+ * also require the original capture step to name the same native Session. */
+export function accountRunRootScope(sql: JournalSql, capture = false) {
+  return sql`(
+    b.run_id is not null
+    and t.execution_generation='4.0' and t.visibility='private'
+    and r.execution_spec->>'personId'=t.owner_id::text
+    and r.execution_spec->>'employeeInstanceId'=t.employee_instance_id::text
+    and r.execution_spec->>'threadId'=t.id::text
+    and r.execution_spec->>'forkedFromNativeSessionId' is null
+    and exists (
+      select 1 from allrice_d_entry_employee_sessions a
+      join allrice_d_entry_employee_sessions root on root.vm_id=a.vm_id
+        and root.thread_id=a.thread_id and root.parent_native_session_id is null
+      where a.native_session_id=b.origin#>>'{employee,session,nativeSessionId}'
+        and a.vm_id::text=r.execution_spec->>'vmId'
+        and a.thread_id=t.id and a.organization_id=t.organization_id
+        and a.workspace_id=t.workspace_id and a.person_id=t.owner_id
+        and a.employee_instance_id=t.employee_instance_id
+        and b.origin#>>'{employee,subject,employeeInstanceId}'=a.employee_instance_id::text
+        and b.origin#>>'{employee,rootNativeSessionId}'=root.native_session_id
+        and root.native_session_id=r.execution_spec->>'rootSessionId'
+        ${
+          capture
+            ? sql`
+          and a.native_session_id=e.payload->>'sessionId'
+          and a.parent_native_session_id is not distinct from (e.payload->>'parentSessionId')
+        `
+            : sql``
+        }
+    )
+  )`;
 }
 
 function journalRootScope(

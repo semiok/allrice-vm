@@ -1827,7 +1827,10 @@ export function createProductionNativeModelExecution(
           fromCheckpoint: true as const,
           call: {
             ...route,
-            context: structuredClone(scope.context),
+            context: {
+              ...structuredClone(scope.context),
+              requestId: randomUUID(),
+            },
             vm: binding,
             execution,
             employeeInstanceId: scope.identity.employeeInstanceId,
@@ -2509,16 +2512,19 @@ export function createProductionNativeModelExecution(
               route,
               deadline,
             ]);
-            const releaseScheduledRead =
-              scope.scheduled &&
-              host.current.registerScheduledRead(
-                scope.context,
-                scope.revoked,
-                scope.scheduled.readPin,
-              );
+            const readAuthority = matched.fromCheckpoint
+              ? attributed?.assertCurrent
+              : scope.scheduled?.readPin;
+            const releaseModelRead = readAuthority
+              ? host.current.registerModelRead(
+                  call.context,
+                  effective,
+                  readAuthority,
+                )
+              : undefined;
             const revoke = () => {
               calls.delete(callId);
-              releaseScheduledRead?.();
+              releaseModelRead?.();
             };
             const entry: NonNullable<ReturnType<typeof calls.get>> = {
               scope,

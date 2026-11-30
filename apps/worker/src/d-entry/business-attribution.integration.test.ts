@@ -13,6 +13,10 @@ import {
   createEmployeeInstance,
   createSession,
   dEntryReleasePolicyKey,
+  getRunForRead,
+  assertDEntryNativeDeliveryRun,
+  findDEntryNativeDelivery,
+  publishCapturedDEntryDelivery,
   publishReference,
   listDEntryNativeRunCandidates,
   publishDEntryNativeRunTerminal,
@@ -345,7 +349,7 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
             source: 'dsh-native-attempt',
             sessionId: f.a.address.nativeSessionId,
             parentSessionId: null,
-            profile: callA.native.profile,
+            profile: 'current-account-adapter',
             nativeInstanceId: callA.native.instanceId,
             vmInstanceId: f.host.instanceId,
             leaseEpoch: f.host.leaseEpoch,
@@ -355,6 +359,27 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
             turn: 1,
             contributingRequestIds: [inherited],
           })})`;
+      await expect(
+        getRunForRead(
+          f.context!,
+          f.a.address.workspaceId,
+          callA.execution.runId,
+        ),
+      ).resolves.toMatchObject({
+        generation: '4.0',
+        id: callA.execution.runId,
+      });
+      await f.db`update allrice_runs set execution_spec=jsonb_set(execution_spec,'{rootSessionId}',to_jsonb(${f.b.address.nativeSessionId}::text))
+        where id=${callA.execution.runId}`;
+      await expect(
+        getRunForRead(
+          f.context!,
+          f.a.address.workspaceId,
+          callA.execution.runId,
+        ),
+      ).rejects.toMatchObject({ code: 'not_found' });
+      await f.db`update allrice_runs set execution_spec=jsonb_set(execution_spec,'{rootSessionId}',to_jsonb(${f.a.address.nativeSessionId}::text))
+        where id=${callA.execution.runId}`;
       const journalOwner = {
         organizationId: f.host.organizationId,
         workspaceId: f.a.address.workspaceId,
@@ -370,6 +395,55 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
         ({ runId }) => runId === callA.execution.runId,
       );
       expect(run?.executionId).toBe(callA.execution.executionId);
+      expect(run).toBeDefined();
+      const storage = runtimeFixtureStorage(f.db);
+      const path = '/work/a5-report.txt';
+      await publishCapturedDEntryDelivery(
+        run!,
+        {
+          ticket: randomUUID(),
+          sessionId: f.a.address.nativeSessionId,
+          turn: 1,
+          callId: 'original-delivery',
+          callSequence: 2,
+          attemptId: run!.attempt.attemptId,
+          cursor: run!.attempt.cursor,
+          files: [
+            {
+              path,
+              base64: Buffer.from('A owns the original').toString('base64'),
+            },
+          ],
+        },
+        storage,
+        (tx) => assertDEntryNativeDeliveryRun(tx, run!, journalOwner, signal),
+        signal,
+      );
+      const coordinate = createHash('sha256')
+        .update(JSON.stringify([f.a.address.nativeSessionId, path]))
+        .digest('hex');
+      const objectId = await findDEntryNativeDelivery(
+        f.context!,
+        f.a.address,
+        coordinate,
+      );
+      await expect(
+        findDEntryNativeDelivery(f.context!, f.b.address, coordinate),
+      ).rejects.toMatchObject({ code: 'not_found' });
+      await expect(
+        publishReference(
+          f.context!,
+          {
+            workspaceId: f.a.address.workspaceId,
+            requestId: randomUUID(),
+            origin: 'file',
+            objectId,
+            purpose: 'A5 owned capture',
+            audience: { scope: 'company', departmentIds: [] },
+          },
+          storage,
+        ),
+      ).resolves.toMatchObject({ revisionId: expect.any(String) });
       const child = await f.child();
       const childReq = f.request(child, {
         kind: 'child',

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { IncomingMessage } from 'node:http';
+import type { IncomingMessage, ServerResponse } from 'node:http';
 import { Readable } from 'node:stream';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import type { DEntryIdentity, RequestContext } from '@allrice/contracts';
@@ -13,6 +13,7 @@ import {
 } from '../native-web/prompt-observation.js';
 import type { openNativeWebOwner } from '../native-web/owner.js';
 import { installDEntryNativeOwnerPort } from '../d-entry/native-owner.js';
+import { createProductionPersonVmAuthority } from './production-authority.js';
 import { selectNativeMemoryConfiguration } from './production-native-memory.js';
 import {
   createProductionNativeModelExecution,
@@ -25,10 +26,14 @@ const mocks = vi.hoisted(() => ({
   pin: vi.fn(),
   watch: vi.fn(),
   query: vi.fn(),
+  run: vi.fn(),
+  contentPrincipal: vi.fn(),
 }));
 vi.mock('@allrice/database', async (original) => ({
   ...(await original<typeof Database>()),
   getDEntryNativeRootPin: mocks.pin,
+  readDEntryNativeExecution: mocks.run,
+  readContentPrincipal: mocks.contentPrincipal,
   getDatabase: () =>
     Object.assign(mocks.query, { json: (value: unknown) => value }),
   watchDEntryNativeRosterAuthority: mocks.watch,
@@ -343,12 +348,24 @@ async function setup(
   };
   const runJournalOwners = vi.fn(() => []);
   const bindReference = vi.fn();
+  const current = createProductionPersonVmAuthority(lifetime.signal);
+  const reserveNativeModelCall = vi.fn();
+  const issueCall = vi.fn(() => 'recovered-reference');
+  const issueReference: NonNullable<
+    Parameters<Attach>[0]['issueReference']
+  > = async (call, active, issue) => {
+    await current.authority.authorize(call.context, 'read', active);
+    return issue(active);
+  };
   const attached = await createProductionNativeModelExecution(
     undefined,
     account,
   ).attach(
     {
       lifetime: lifetime.signal,
+      current,
+      issueReference,
+      reserveNativeModelCall,
       nativeMemory,
       providers: { applicationBuild: { manifestDigest: 'fixture-build' } },
       startup: {
@@ -367,6 +384,7 @@ async function setup(
       assertRouteCurrent: async () => lifetime.signal,
       route: { provider: 'openai-codex', model },
       bindReference,
+      issueCall,
       ...(scopedRouting && { scoped: { applies: () => true } }),
       ...(withWebSearch && {
         webSearch: { provider: { search: vi.fn() }, bind: bindWebSearch },
@@ -378,6 +396,9 @@ async function setup(
     runJournalOwners,
     readNativeAttemptFor,
     bindReference,
+    current,
+    issueCall,
+    reserveNativeModelCall,
     bindWebSearch,
     observeNativeSearchCallFor,
     resolveReference: attached.references?.[0]?.resolve,
@@ -432,7 +453,7 @@ async function setup(
     },
     async close() {
       lifetime.abort();
-      await attached.close();
+      await Promise.all([attached.close(), current.close()]);
     },
   };
 }
@@ -484,7 +505,9 @@ it('resolves a durable account checkpoint without an in-memory prompt or a refre
         },
         assertCurrent,
         assertInherited: vi.fn(),
-        persist: vi.fn(),
+        async persist() {
+          return null;
+        },
         withDispatch: vi.fn(),
         withReferences: vi.fn(),
         withConfirmedMemory: vi.fn(),
@@ -527,14 +550,51 @@ it('resolves a durable account checkpoint without an in-memory prompt or a refre
     },
   });
   try {
+    mocks.contentPrincipal.mockResolvedValue(null);
     await expect(
-      f.resolveReference!(
-        request as unknown as IncomingMessage,
-        binding,
-        revoke.signal,
-      ),
-    ).resolves.toMatchObject({ context });
-    expect(f.bindReference.mock.lastCall?.[0].execution).toEqual(execution);
+      f.current.authority.authorize(context, 'read', revoke.signal),
+    ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+    const selected = await f.resolveReference!(
+      request as unknown as IncomingMessage,
+      binding,
+      revoke.signal,
+    );
+    const call = f.bindReference.mock.lastCall?.[0];
+    expect(selected?.context.sessionId).toBe(context.sessionId);
+    expect(selected?.context.requestId).not.toBe(context.requestId);
+    expect(call.execution).toEqual(execution);
+    mocks.run.mockResolvedValue({
+      state: 'running',
+      prompt: {
+        threadId: call.allriceThreadRef,
+        vmId: call.vm.vmId,
+      },
+      attempt: {
+        sessionId: call.native.sessionId,
+        attemptId: call.native.attemptId,
+        vmInstanceId: call.vm.instanceId,
+        leaseEpoch: call.vm.leaseEpoch,
+        nativeInstanceId: call.native.instanceId,
+        profile: call.native.profile,
+      },
+    });
+    const response = { writeHead: vi.fn(), end: vi.fn() };
+    await selected!.dispatch(
+      response as unknown as ServerResponse,
+      revoke.signal,
+    );
+    expect(response.end).toHaveBeenCalledWith(
+      JSON.stringify({ reference: 'recovered-reference' }),
+    );
+    expect(f.reserveNativeModelCall).toHaveBeenCalledWith(call);
+    await expect(
+      f.current.authority.authorize(call.context, 'start', revoke.signal),
+    ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+    const denied = new Error('account recovered authority revoked');
+    assertCurrent.mockRejectedValueOnce(denied);
+    await expect(
+      f.current.authority.authorize(call.context, 'read', revoke.signal),
+    ).rejects.toBe(denied);
     expect(assertClaimed).toHaveBeenCalledWith(
       expect.any(AbortSignal),
       accepted,
