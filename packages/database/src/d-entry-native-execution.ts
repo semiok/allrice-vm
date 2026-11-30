@@ -79,6 +79,9 @@ export async function readDEntryNativeExecution(
   input: z.infer<typeof ids>,
   signal: AbortSignal,
   readScheduledPin?: (signal: AbortSignal) => Promise<DEntryHistoryRootPin>,
+  /** The account Host has already bound the persisted Run and A1 root in its
+   * own authority. A caller cannot supply both kinds of root authority. */
+  assertAccountOrigin?: (signal: AbortSignal) => Promise<void>,
 ) {
   const { runId, executionId } = ids.parse(input);
   if (context.actor.type !== 'user' || !context.workspaceId)
@@ -102,28 +105,33 @@ export async function readDEntryNativeExecution(
     };
   };
   const before = await query();
-  if (
-    (before.prompt.source === 'dsh-native-schedule') !==
-    Boolean(readScheduledPin)
-  )
-    throw new DataAccessError('authorization_denied');
-  const root = readScheduledPin
-    ? await readScheduledPin(signal)
-    : await getDEntryNativeRootPin(context, {
-        workspaceId: scope.workspaceId,
-        employeeInstanceId: before.prompt.employeeInstanceId,
-        threadId: before.prompt.threadId,
-      });
-  if (
-    root.identity.threadId !== before.prompt.threadId ||
-    root.identity.employeeInstanceId !== before.prompt.employeeInstanceId ||
-    root.vmId !== before.prompt.vmId ||
-    root.rootNativeSessionId !== before.prompt.rootSessionId ||
-    root.forkedFromNativeSessionId !==
-      before.prompt.forkedFromNativeSessionId ||
-    root.identity.employeeVersionId !== before.prompt.employeeRelease
-  )
-    throw new DataAccessError('authorization_denied');
+  if (assertAccountOrigin) {
+    if (readScheduledPin) throw new DataAccessError('authorization_denied');
+    await assertAccountOrigin(signal);
+  } else {
+    if (
+      (before.prompt.source === 'dsh-native-schedule') !==
+      Boolean(readScheduledPin)
+    )
+      throw new DataAccessError('authorization_denied');
+    const root = readScheduledPin
+      ? await readScheduledPin(signal)
+      : await getDEntryNativeRootPin(context, {
+          workspaceId: scope.workspaceId,
+          employeeInstanceId: before.prompt.employeeInstanceId,
+          threadId: before.prompt.threadId,
+        });
+    if (
+      root.identity.threadId !== before.prompt.threadId ||
+      root.identity.employeeInstanceId !== before.prompt.employeeInstanceId ||
+      root.vmId !== before.prompt.vmId ||
+      root.rootNativeSessionId !== before.prompt.rootSessionId ||
+      root.forkedFromNativeSessionId !==
+        before.prompt.forkedFromNativeSessionId ||
+      root.identity.employeeVersionId !== before.prompt.employeeRelease
+    )
+      throw new DataAccessError('authorization_denied');
+  }
   signal.throwIfAborted();
   const current = await query();
   signal.throwIfAborted();

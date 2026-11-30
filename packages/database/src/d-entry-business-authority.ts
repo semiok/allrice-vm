@@ -1,6 +1,7 @@
 import type { TransactionSql } from 'postgres';
 import {
   UuidSchema,
+  supportsEmployeeFileMentionText,
   type DEntryEmployeeSessionAddress,
   type DEntryEmployeeSessionBinding,
   type RequestContext,
@@ -20,7 +21,8 @@ import {
 import { DataAccessError } from './data.ts';
 import { readDEntryReleasePolicy } from './d-entry-release-policy.ts';
 import { getEmployeeInstance } from './employees/employee-instances.ts';
-import { getReferenceFile } from './reference-library.ts';
+import { readReferenceSelection } from './reference-runtime.ts';
+import { businessDeliverablePredicate } from './workbench-file-personal.ts';
 import { personalMemoryIndexReadPredicate } from './workspace/employee-memory-read.ts';
 
 function deny(): never {
@@ -345,18 +347,18 @@ export async function readDEntryBusinessReference(
   scope: DEntryBusinessScope,
   revisionId: string,
 ) {
-  const result = await getReferenceFile(
+  const result = await readReferenceSelection(
     scope.principal,
-    scope.origin.session.workspaceId,
     revisionId,
     tx,
-    undefined,
     true,
+    undefined,
+    'quote-original',
   );
   if (
-    !result.object.immutable ||
-    (result.object.retentionUntil &&
-      Date.parse(result.object.retentionUntil) <= Date.now())
+    !result.publication ||
+    (!supportsEmployeeFileMentionText(result.object) &&
+      !result.readCapabilities.archive)
   )
     return deny();
   return result;
@@ -372,6 +374,16 @@ export async function readDEntryBusinessDelivery(
     origin: { session },
   } = scope;
   await assertWorkbenchSession(tx, principal, session.threadId, false, false);
+  const [eligible] = await tx`select dv.id
+    from allrice_deliverable_versions dv
+    join allrice_storage_objects o on o.id=dv.object_id and o.immutable
+    left join allrice_workbench_artifacts a on a.version_id=dv.id
+      and a.organization_id=dv.organization_id and a.workspace_id=dv.workspace_id and a.owner_id=dv.owner_id
+    where dv.id=${UuidSchema.parse(versionId)} and dv.session_id=${session.threadId}
+      and dv.organization_id=${session.organizationId} and dv.workspace_id=${session.workspaceId}
+      and dv.owner_id=${session.personId}
+      and ${businessDeliverablePredicate(tx)} for share of dv,o`;
+  if (!eligible) return deny();
   return readArtifact(tx, principal, session.threadId, versionId, true);
 }
 

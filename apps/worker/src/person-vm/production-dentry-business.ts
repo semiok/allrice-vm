@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
 import {
@@ -27,7 +28,16 @@ export type BusinessTransaction = Parameters<
 >[1];
 
 export type NativeModelBusinessAdmission = Readonly<{
+  call: ModelCallBinding;
+  recovering: boolean;
+  root: {
+    vmId: string;
+    rootNativeSessionId: string;
+    rootOriginDigest: string;
+    forkedFromNativeSessionId?: never;
+  };
   persist<T>(
+    signal: AbortSignal,
     write: (tx: BusinessTransaction, signal: AbortSignal) => Promise<T>,
   ): Promise<T>;
   assertCurrent(signal: AbortSignal): Promise<void>;
@@ -49,6 +59,12 @@ export type AccountBusinessProof = Readonly<{
   ): Promise<void>;
   /** The native occurrence is eligible to enter the durable inbox. The
    * adopted message and its persistent receipt are checked later at execution. */
+  assertFileModule(
+    module: 'enterprise-materials' | 'deliverables',
+    scope: DEntryBusinessScope,
+    tx: BusinessTransaction,
+    signal: AbortSignal,
+  ): Promise<void>;
   assertScheduleAdmission(
     occurrenceId: string,
     session: DEntryEmployeeSessionBinding,
@@ -189,8 +205,46 @@ export function createProductionDEntryBusiness(input: {
     });
   }
 
+  function scheduled<T>(
+    host: PersonVmBinding,
+    binding: DEntryEmployeeSessionBinding,
+    occurrenceId: string,
+    signal: AbortSignal,
+    run: (active: AbortSignal) => Promise<T>,
+    transaction?: DEntryBusinessTransaction,
+  ) {
+    return withCurrent(
+      {
+        address: binding,
+        host,
+        source: { kind: 'schedule-admission', occurrenceId },
+      },
+      signal,
+      (scope, _tx, active) => {
+        if (!isDeepStrictEqual(scope.origin.session, binding)) return deny();
+        return run(active);
+      },
+      transaction,
+    );
+  }
+
   return {
     scheduleAuthority: {
+      authorizeQueuedSchedule(
+        tx: BusinessTransaction,
+        binding: DEntryEmployeeSessionBinding,
+        occurrenceId: string,
+        signal = input.lifetime,
+      ) {
+        return scheduled(
+          host,
+          binding,
+          occurrenceId,
+          signal,
+          async (active) => active.throwIfAborted(),
+          (use) => use(tx),
+        );
+      },
       withCurrent<T>(
         host: PersonVmBinding,
         binding: DEntryEmployeeSessionBinding,
@@ -198,30 +252,51 @@ export function createProductionDEntryBusiness(input: {
         signal: AbortSignal,
         run: (active: AbortSignal) => Promise<T>,
       ) {
-        return withCurrent(
-          {
-            address: binding,
-            host,
-            source: { kind: 'schedule-admission', occurrenceId },
-          },
-          signal,
-          (scope, _tx, active) => {
-            if (!isDeepStrictEqual(scope.origin.session, binding))
-              return deny();
-            return run(active);
-          },
-        );
+        return scheduled(host, binding, occurrenceId, signal, run);
       },
     },
     withModelIssue,
     assertModelCall,
-    bindModel(
+    async bindModel(
       request: DEntryBusinessRequest,
-      call: ModelCallBinding,
+      proposed: ModelCallBinding,
       signal: AbortSignal,
-    ): NativeModelBusinessAdmission {
+    ): Promise<NativeModelBusinessAdmission> {
+      const recovering = request.source.kind === 'resume';
+      const call =
+        request.source.kind === 'resume'
+          ? {
+              ...proposed,
+              execution: { ...proposed.execution, runId: request.source.runId },
+            }
+          : proposed;
+      const root = await withCurrent(request, signal, async (scope, tx) => {
+        assertModelScope(request, scope, call);
+        const { rootNativeSessionId } = scope.origin;
+        const root = await readDEntryEmployeeSessionOrigin(
+          {
+            ...request.address,
+            nativeSessionId: rootNativeSessionId,
+          },
+          tx,
+        );
+        if (!root) return deny();
+        return {
+          vmId: host.vmId,
+          rootNativeSessionId,
+          rootOriginDigest:
+            'sha256:' +
+            createHash('sha256')
+              .update(JSON.stringify(root.binding))
+              .digest('hex'),
+        };
+      });
       return {
-        persist: (write) => withModelIssue(request, call, signal, write),
+        call,
+        root,
+        recovering,
+        persist: (active, write) =>
+          withModelIssue(request, call, active, write),
         assertCurrent: (active) => assertModelCall(request, call, active),
       };
     },
@@ -256,18 +331,25 @@ export function createProductionDEntryBusiness(input: {
       revisionId: string,
       signal: AbortSignal,
     ) {
-      return withCurrent(request, signal, (scope, tx) =>
-        readDEntryBusinessReference(tx, scope, revisionId),
-      );
+      return withCurrent(request, signal, async (scope, tx, active) => {
+        await input.proof.assertFileModule(
+          'enterprise-materials',
+          scope,
+          tx,
+          active,
+        );
+        return readDEntryBusinessReference(tx, scope, revisionId);
+      });
     },
     deliveryVersion(
       request: DEntryBusinessRequest,
       versionId: string,
       signal: AbortSignal,
     ) {
-      return withCurrent(request, signal, (scope, tx) =>
-        readDEntryBusinessDelivery(tx, scope, versionId),
-      );
+      return withCurrent(request, signal, async (scope, tx, active) => {
+        await input.proof.assertFileModule('deliverables', scope, tx, active);
+        return readDEntryBusinessDelivery(tx, scope, versionId);
+      });
     },
   };
 }

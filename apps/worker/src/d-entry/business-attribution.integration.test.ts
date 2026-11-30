@@ -8,13 +8,17 @@ import {
   createEmployeeInstance,
   createSession,
   dEntryReleasePolicyKey,
+  publishReference,
   type DEntryBusinessRequest,
   type DEntryBusinessSource,
 } from '@allrice/database';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as database from '../../../../packages/database/src/core/client.ts';
 import { createRunAuthorityFixture } from '../../../../packages/database/src/run-authority.fixture.ts';
-import { createRuntimeFixtureDatabase } from '../../../../packages/database/src/runtime.fixture.ts';
+import {
+  createRuntimeFixtureDatabase,
+  runtimeFixtureStorage,
+} from '../../../../packages/database/src/runtime.fixture.ts';
 import { createEmployeeSessionAuthority } from '../native-web/employee-session-authority.js';
 import { createProductionDEntryBusiness } from '../person-vm/production-dentry-business.js';
 import { createDEntryBusinessScheduleRetirement } from './business-schedule-retirement.js';
@@ -146,6 +150,7 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
         lifetime: signal,
         async assertHostCurrent() {},
         proof: {
+          async assertFileModule() {},
           async assertScheduleAdmission(occurrenceId, session) {
             if (
               occurrenceId !== 'pending-task-B' ||
@@ -196,12 +201,14 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
       };
     }
     const business = requests(host);
-    function issue(
+    async function issue(
       request: DEntryBusinessRequest,
-      call: ModelCallBinding,
+      proposed: ModelCallBinding,
       owner = business,
     ) {
-      return owner.withModelIssue(request, call, signal, async (tx) => {
+      const admission = await owner.bindModel(request, proposed, signal);
+      const { call } = admission;
+      return admission.persist(signal, async (tx) => {
         const { runId } = call.execution;
         await tx`insert into allrice_runs(id,organization_id,workspace_id,owner_id,state,execution_spec)
           values (${runId},${f.org},${f.workspace},${f.user},'running',${tx.json(
@@ -237,6 +244,7 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
     }
     return {
       db,
+      context,
       a,
       b,
       host,
@@ -385,13 +393,16 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
         { kind: 'resume', runId: callA.execution.runId },
         next,
       );
-      await expect(
-        resumed.assertModelCall(
-          resumedRequest,
-          f.call(f.a, f.a.address, next, callA.execution.runId),
-          signal,
-        ),
-      ).resolves.toBeUndefined();
+      const recovered = await resumed.bindModel(
+        resumedRequest,
+        f.call(f.a, f.a.address, next),
+        signal,
+      );
+      expect(recovered.call.execution.runId).toBe(callA.execution.runId);
+      expect(recovered.root.rootNativeSessionId).toBe(
+        f.a.address.nativeSessionId,
+      );
+      await expect(recovered.assertCurrent(signal)).resolves.toBeUndefined();
       await expect(
         resumed.assertModelCall(
           f.request(
@@ -503,14 +514,37 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
       ).resolves.toMatchObject({ object: { id: object } });
       await expect(
         f.business.deliveryVersion(b, delivery, signal),
-      ).rejects.toThrow('artifact_not_found');
+      ).rejects.toThrow();
       await expect(
         f.business.enterpriseReference(b, revision, signal),
-      ).resolves.toMatchObject({ object: { id: referenceObject } });
-      await db`update allrice_knowledge_sources set status='archived' where id=${source}`;
+      ).rejects.toThrow();
+      const published = await publishReference(
+        f.context,
+        {
+          origin: 'upload',
+          workspaceId,
+          requestId: randomUUID(),
+          audience: { scope: 'personal', departmentIds: [] },
+          fileName: 'source.txt',
+          mediaType: 'text/plain',
+          contentBase64: Buffer.from('employee-shared content').toString(
+            'base64',
+          ),
+        },
+        runtimeFixtureStorage(db),
+      );
       await expect(
-        f.business.enterpriseReference(b, revision, signal),
-      ).rejects.toThrow('not_found');
+        f.business.enterpriseReference(b, published.revisionId, signal),
+      ).resolves.toMatchObject({
+        selection: {
+          revisionId: published.revisionId,
+          sourceId: published.sourceId,
+        },
+      });
+      await db`update allrice_knowledge_sources set status='archived' where id=${published.sourceId}`;
+      await expect(
+        f.business.enterpriseReference(b, published.revisionId, signal),
+      ).rejects.toThrow();
     },
   );
 });

@@ -190,13 +190,15 @@ async function persistExecution(
 ) {
   const { context, vm, native, execution } = call;
   const identity = prompt.identity;
-  const pin = prompt.scheduled
-    ? await prompt.scheduled.readPin(signal)
-    : await getDEntryNativeRootPin(context, {
-        workspaceId: identity.workspaceId,
-        employeeInstanceId: identity.employeeInstanceId,
-        threadId: call.allriceThreadRef,
-      });
+  const pin =
+    business?.root ??
+    (prompt.scheduled
+      ? await prompt.scheduled.readPin(signal)
+      : await getDEntryNativeRootPin(context, {
+          workspaceId: identity.workspaceId,
+          employeeInstanceId: identity.employeeInstanceId,
+          threadId: call.allriceThreadRef,
+        }));
   if (
     pin.vmId !== vm.vmId ||
     pin.rootNativeSessionId !== native.rootSessionId ||
@@ -246,15 +248,15 @@ async function persistExecution(
   signal.throwIfAborted();
   const write = async (tx: BusinessTransaction, active: AbortSignal) => {
     active.throwIfAborted();
-    if (!provenance.recoveredOriginalRequestId)
+    if (!provenance.recoveredOriginalRequestId && !business?.recovering)
       await tx`insert into allrice_runs(id,organization_id,workspace_id,owner_id,state,execution_spec,started_at)
       values (${execution.runId},${vm.organizationId},${identity.workspaceId},${vm.personId},'running',${tx.json(runSource)},clock_timestamp())
       on conflict (id) do nothing`;
     const [run] =
       await tx`select id from allrice_runs where id=${execution.runId}
       and organization_id=${vm.organizationId} and workspace_id=${identity.workspaceId} and owner_id=${vm.personId}
-      and execution_spec=${tx.json(runSource)}
-      and (${!provenance.recoveredOriginalRequestId} or state='running') for update`;
+      and (${business?.recovering === true} or execution_spec=${tx.json(runSource)})
+      and (${!business?.recovering && !provenance.recoveredOriginalRequestId} or state='running') for update`;
     if (!run) return reject();
     const [event] =
       await tx`select id from allrice_run_events where id=${execution.executionId}
@@ -339,7 +341,7 @@ async function persistExecution(
     return evidence;
   };
   const receipt = business
-    ? await business.persist(write)
+    ? await business.persist(signal, write)
     : await getDatabase().begin((tx) => write(tx, signal));
   signal.throwIfAborted();
   return receipt;
@@ -349,20 +351,24 @@ async function assertPersistedExecution(
   call: ModelCallBinding,
   signal: AbortSignal,
   scheduled?: NativeModelSelection['scheduled'],
+  business?: NativeModelBusinessAdmission,
 ) {
   const { state, prompt, attempt } = await readDEntryNativeExecution(
     call.context,
     call.execution,
     signal,
-    scheduled?.readPin,
+    business ? undefined : scheduled?.readPin,
+    business?.assertCurrent,
   );
   if (
     (scheduled
       ? JSON.stringify(prompt.scheduledMessageIds) !==
         JSON.stringify(call.native.scheduledMessageIds)
-      : prompt.loginSessionId !== call.context.sessionId) ||
+      : !business?.recovering &&
+        prompt.loginSessionId !== call.context.sessionId) ||
     prompt.threadId !== call.allriceThreadRef ||
-    prompt.employeeRelease !== call.employeeRelease ||
+    (!business?.recovering &&
+      prompt.employeeRelease !== call.employeeRelease) ||
     prompt.vmId !== call.vm.vmId ||
     attempt.vmInstanceId !== call.vm.instanceId ||
     attempt.leaseEpoch !== call.vm.leaseEpoch ||
@@ -453,16 +459,22 @@ const rejectScheduleEgress = (error: unknown): never => {
   throw error;
 };
 
+export type NativeModelAccountAttribution = Readonly<{
+  interactiveRoot: typeof getDEntryNativeRootPin;
+  scheduledRoot: typeof getDEntryScheduledRootPin;
+  bind(
+    proposed: ModelCallBinding,
+    signal: AbortSignal,
+  ): Promise<NativeModelBusinessAdmission>;
+}>;
+
 export function createProductionNativeModelExecution(
   deliveryStorage?: StoragePort,
-  /** Account Host only. Resolve the accepted occurrence from the original
-   * Host transport, never from the wire selection or gateway DTO alone. */
-  business?: (
-    call: ModelCallBinding,
-    signal: AbortSignal,
-  ) => Promise<NativeModelBusinessAdmission>,
+  account?: NativeModelAccountAttribution,
 ): ProductionNativeModelExecution {
   let installed: Installed | undefined;
+  const interactiveRoot = account?.interactiveRoot ?? getDEntryNativeRootPin;
+  const scheduledRoot = account?.scheduledRoot ?? getDEntryScheduledRootPin;
 
   return {
     authority: {
@@ -1011,7 +1023,7 @@ export function createProductionNativeModelExecution(
               identity.employeeInstanceId,
             );
             if (profile.owner.modelAdapterId !== adapterId) return reject();
-            const root = await getDEntryNativeRootPin(context, {
+            const root = await interactiveRoot(context, {
               workspaceId: identity.workspaceId,
               employeeInstanceId: identity.employeeInstanceId,
               threadId: identity.threadId,
@@ -1349,6 +1361,7 @@ export function createProductionNativeModelExecution(
           context,
           identity,
           owner: current.owner,
+          root: interactiveRoot,
           nativeSessionId: sessionId,
           requireLiveAgent: true,
           requireRunning,
@@ -1460,7 +1473,7 @@ export function createProductionNativeModelExecution(
             !sameVmBinding(catalog.receipt.binding, binding)
           )
             return reject();
-          const pin = await getDEntryScheduledRootPin(
+          const pin = await scheduledRoot(
             binding,
             profile.endpoint,
             wanted.sessionId,
@@ -1698,10 +1711,13 @@ export function createProductionNativeModelExecution(
           )
             return reject();
           await assertCallRoute(call, active);
-          if (owned.persisted) {
-            await owned.business?.assertCurrent(active);
-            await assertPersistedExecution(call, active, owned.scope.scheduled);
-          }
+          if (owned.persisted)
+            await assertPersistedExecution(
+              call,
+              active,
+              owned.scope.scheduled,
+              owned.business,
+            );
           const { resource, profile, attempt } = owned.scope.scheduled
             ? await readScheduledAttempt(
                 owned.scope.context,
@@ -2073,6 +2089,7 @@ export function createProductionNativeModelExecution(
               const adopted = attempt.observation?.human;
               const first = attempt.prompts[0];
               if (
+                !account &&
                 !proven &&
                 memory &&
                 matchesMemoryTools(attempt.observation) &&
@@ -2235,7 +2252,7 @@ export function createProductionNativeModelExecution(
             if (!matched) return reject();
             const {
               scope,
-              call,
+              call: proposedCall,
               owner: profileOwner,
               address,
               sourceTurn,
@@ -2247,6 +2264,8 @@ export function createProductionNativeModelExecution(
               inheritedPromptIndexes,
               recoveredOriginalRequestId,
             } = matched;
+            const attributed = await account?.bind(proposedCall, active);
+            const call = attributed?.call ?? proposedCall;
             const route = await assertCallRoute(call, active);
             const callId = call.native.callId;
             const deadline = AbortSignal.timeout(30_000);
@@ -2275,6 +2294,7 @@ export function createProductionNativeModelExecution(
               revoke,
               redeemed: false,
               route,
+              business: attributed,
               delegated,
               prompts,
               scheduled,
@@ -2309,15 +2329,15 @@ export function createProductionNativeModelExecution(
                           (_, index) =>
                             !inherited.has(index + firstObservedIndex),
                         );
-                        await assertDelegatedOrigins(
-                          scope,
-                          coalesced.filter((_, index) =>
-                            inherited.has(index + firstObservedIndex),
-                          ),
-                          call,
-                          admitted,
-                        );
-                        entry.business = await business?.(call, admitted);
+                        if (!entry.business)
+                          await assertDelegatedOrigins(
+                            scope,
+                            coalesced.filter((_, index) =>
+                              inherited.has(index + firstObservedIndex),
+                            ),
+                            call,
+                            admitted,
+                          );
                         const evidence = await persistExecution(
                           call,
                           scope,
@@ -2347,6 +2367,7 @@ export function createProductionNativeModelExecution(
                           call,
                           admitted,
                           scope.scheduled,
+                          entry.business,
                         );
                         if (
                           recoveredOriginalRequestId &&
