@@ -30,6 +30,7 @@ export function startEmployeeAccountWebEntry(
   profile: AccountDocumentTransport,
 ) {
   const scope = window as Window & {
+    __DSH_BOOT_READY__?: unknown;
     __DSH_TRANSPORT__?: AccountDocumentTransport['transport'];
   };
   workbench.signal.throwIfAborted();
@@ -37,6 +38,7 @@ export function startEmployeeAccountWebEntry(
     window !== window.top ||
     container.ownerDocument !== document ||
     !container.isConnected ||
+    scope.__DSH_BOOT_READY__ !== undefined ||
     scope.__ALLRICE_ACCOUNT_WORKBENCH__ ||
     scope.__DSH_TRANSPORT__
   )
@@ -44,7 +46,6 @@ export function startEmployeeAccountWebEntry(
       'Account workbench requires its own admitted top-level document',
     );
 
-  installAccountWorkbenchDraftStorage(workbench);
   scope.__ALLRICE_ACCOUNT_WORKBENCH__ = workbench;
   scope.__DSH_TRANSPORT__ = profile.transport;
   function release() {
@@ -54,29 +55,48 @@ export function startEmployeeAccountWebEntry(
     if (scope.__DSH_TRANSPORT__ === profile.transport)
       delete scope.__DSH_TRANSPORT__;
   }
-  const entry = startEmployeeWebEntry(container, {
-    async applyRequiredInjections(signal) {
-      const active = AbortSignal.any([workbench.signal, signal]);
-      const injections = await profile.bootstrap(active);
-      active.throwIfAborted();
-      await applyIndexInjections(injections, profile.transport.loadBundle);
-    },
-    cancel: () => profile.cancel(),
-    async cleanup() {
-      try {
-        await profile.close();
-      } finally {
-        release();
-      }
-    },
-  });
+  let entry: ReturnType<typeof startEmployeeWebEntry>;
+  try {
+    entry = startEmployeeWebEntry(container, {
+      async applyRequiredInjections(signal) {
+        const active = AbortSignal.any([workbench.signal, signal]);
+        const injections = await profile.bootstrap(active);
+        active.throwIfAborted();
+        installAccountWorkbenchDraftStorage(workbench);
+        await applyIndexInjections(injections, profile.transport.loadBundle);
+      },
+      cancel: () => profile.cancel(),
+      async cleanup() {
+        try {
+          await profile.close();
+        } finally {
+          release();
+        }
+      },
+    });
+  } catch (reason) {
+    release();
+    container.inert = true;
+    container.hidden = true;
+    try {
+      profile.cancel();
+    } finally {
+      void profile.close().catch(() => {});
+    }
+    throw reason;
+  }
+  function close() {
+    container.inert = true;
+    container.hidden = true;
+    return entry.close();
+  }
   function revoke() {
-    void entry.close();
+    void close();
   }
   workbench.signal.addEventListener('abort', revoke, { once: true });
   if (workbench.signal.aborted) revoke();
   void entry.started.then((result) => {
     if (result.state === 'failed') revoke();
   });
-  return entry;
+  return Object.freeze({ started: entry.started, close });
 }

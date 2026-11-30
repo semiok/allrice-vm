@@ -96,6 +96,9 @@ export function apply(ctx: Context) {
   )
     return;
   const documentId = crypto.randomUUID();
+  const sessionReferenceSource = account
+    ? 'allrice-account-session-reference'
+    : nativeReferenceSource;
 
   // Publish the document slot before the panels owner starts. Cordis may
   // activate the input services later than the existing business binder.
@@ -541,8 +544,10 @@ export function apply(ctx: Context) {
                 return;
               return {
                 insert: {
-                  source: nativeReferenceSource,
-                  ref: conversation.data.mention,
+                  source: sessionReferenceSource,
+                  ref: account
+                    ? JSON.stringify(conversation.data)
+                    : conversation.data.mention,
                   appearance: 'session',
                   label: candidate.name,
                   clipboardText: conversation.data.mention,
@@ -671,13 +676,42 @@ export function apply(ctx: Context) {
       native.effect(() =>
         native.inputTriggers.registerSource({
           trigger: '@',
-          name: nativeReferenceSource,
+          name: sessionReferenceSource,
           showGroupTitle: false,
           candidates: async () => [],
           onPick: () => undefined,
           codec: {
-            clipboardText: (ref) => ref,
-            serialize: async (ref) => ref,
+            clipboardText: (ref) =>
+              account ? conversationPick.parse(JSON.parse(ref)).mention : ref,
+            async serialize(ref, signal) {
+              if (!account) return ref;
+              const { nativeSessionId } = conversationPick.parse(
+                JSON.parse(ref),
+              );
+              const id = native.sidebarRight.mounted.getSnapshot();
+              if (!id || !nativeSessionId || !mayReference(id, nativeSessionId))
+                throw unavailable();
+              const owner = resolveOwner(id);
+              const binding = current(id);
+              if (!owner || !binding || !lookupConversations)
+                throw unavailable();
+              const attempt = AbortSignal.any([active, signal, owner.signal]);
+              const resolved = await lookupConversations(
+                id,
+                nativeSessionId,
+                attempt,
+              );
+              attempt.throwIfAborted();
+              if (current(id) !== binding || !mayReference(id, nativeSessionId))
+                throw unavailable();
+              const match =
+                resolved.ok &&
+                resolved.value.find(
+                  ({ sessionId }) => sessionId === nativeSessionId,
+                );
+              if (!match) throw unavailable();
+              return match.mention;
+            },
           },
         }),
       );

@@ -105,6 +105,7 @@ export function bindEmployeeAccountWorkbench(
       let selected: EmployeeAccountActiveRoot | null = null;
       let request: AbortController | undefined;
       let error: string | undefined;
+      let withdrawn = false;
       let clearSelected: (() => void) | undefined;
       const rootFor = (selection: DEntrySelectionInput) =>
         findAccountWorkbenchRoot(
@@ -215,13 +216,14 @@ export function bindEmployeeAccountWorkbench(
       function withdrawCurrent() {
         clearSelected?.();
         selected = null;
+        withdrawn = true;
         publish();
         if (active.aborted) return;
         native.layout.beginNavigation();
         native.layout.selectPanel(unavailable);
       }
 
-      function commit(root: AccountWorkbenchRoot) {
+      function commit(root: AccountWorkbenchRoot, initial: boolean) {
         const { nativeSessionId, nativeWorkspaceId } = root.target;
         const id = native.sessions.list
           .getSnapshot()
@@ -242,9 +244,11 @@ export function bindEmployeeAccountWorkbench(
           selected.root.target.nativeSessionId === nativeSessionId &&
           !selected.signal.aborted &&
           nativeSelection.selected() === id
-        )
+        ) {
+          native.layout.selectPanel(null);
           return true;
-        clearSelected?.();
+        }
+        const previous = { selected, clearSelected, withdrawn };
         const controller = new AbortController();
         const signal = AbortSignal.any([
           active,
@@ -261,8 +265,16 @@ export function bindEmployeeAccountWorkbench(
           controller.abort();
         };
         selected = { root, signal };
-        native.layout.beginNavigation();
-        native.uiWorkspace.openSession(id);
+        withdrawn = false;
+        try {
+          if (initial) native.layout.beginNavigation();
+          native.uiWorkspace.openSession(id);
+        } catch (reason) {
+          clearSelected();
+          ({ selected, clearSelected, withdrawn } = previous);
+          throw reason;
+        }
+        previous.clearSelected?.();
         publish();
         return true;
       }
@@ -298,7 +310,7 @@ export function bindEmployeeAccountWorkbench(
             // The same listener must never retain again during that call.
             committing = true;
             try {
-              if (commit(root)) current.abort();
+              if (commit(root, initial)) current.abort();
             } catch {
               failed();
             } finally {
@@ -321,7 +333,7 @@ export function bindEmployeeAccountWorkbench(
         }
         try {
           const root = rootFor(selection);
-          if (!create && root && commit(root)) {
+          if (!create && root && commit(root, initial)) {
             current.abort();
             return;
           }
@@ -352,6 +364,14 @@ export function bindEmployeeAccountWorkbench(
         else publish();
       });
       const offMounted = nativeSelection.subscribe(notify);
+      const offPanel = native.layout.panelInfo.subscribe(() => {
+        if (
+          !active.aborted &&
+          withdrawn &&
+          native.layout.panelInfo.getSnapshot().activePanelId === null
+        )
+          native.layout.selectPanel(unavailable);
+      });
       bindEmployeeSidebar(native, {
         ...port.sidebar,
         getSnapshot: () => sidebarSnapshot,
@@ -381,6 +401,7 @@ export function bindEmployeeAccountWorkbench(
       const clear = () => {
         offDirectory();
         offMounted();
+        offPanel();
         clearSelected?.();
         selected = null;
         publish();

@@ -17,6 +17,7 @@ declare global {
     __a6Admission: EmployeeAccountWorkbenchPort;
     __a6Revoke(): void;
     __a6RevokeEmployee(employee: 'a' | 'b'): void;
+    __a6RevokeReference(employee: 'a' | 'b'): void;
     __a6Runtime: ReturnType<typeof startEmployeeAccountWebEntry>;
     __a6Applied: boolean;
     __a6PeakSockets: number;
@@ -167,8 +168,14 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
               a: new AbortController(),
               b: new AbortController(),
             };
+            const references = {
+              a: new AbortController(),
+              b: new AbortController(),
+            };
             window.__a6RevokeEmployee = (employee) =>
               authority[employee].abort();
+            window.__a6RevokeReference = (employee) =>
+              references[employee].abort();
             const serial = roots.flatMap((root) => [
               {
                 employee: root.employee,
@@ -239,7 +246,9 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
                     vmId: vm,
                     employeeInstanceId: employee,
                   },
-                  signal: authority[employee].signal,
+                  signal: threadId.startsWith('thread-')
+                    ? authority[employee].signal
+                    : references[employee].signal,
                 }),
               ),
             };
@@ -550,7 +559,23 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
             reconnectSockets: sockets.length,
             samples: switches,
           };
+          await page.evaluate(() => window.__a6RevokeReference('a'));
+          await page
+            .getByRole('button', { name: '发送消息', exact: true })
+            .click();
+          await page
+            .getByText(/这条引用已失效/)
+            .first()
+            .waitFor();
+          expect(await modelRequests()).toEqual(['a', 'b', 'b']);
           await page.evaluate(() => window.__a6RevokeEmployee('a'));
+          await page
+            .getByRole('status')
+            .filter({ hasText: '当前会话不可用。' })
+            .waitFor();
+          await editor(a.nativeSessionId).waitFor({ state: 'hidden' });
+          await page.evaluate(() => window.__a6Observed!.openMain());
+          await page.getByRole('button', { name: '返回原生对话' }).click();
           await page
             .getByRole('status')
             .filter({ hasText: '当前会话不可用。' })
