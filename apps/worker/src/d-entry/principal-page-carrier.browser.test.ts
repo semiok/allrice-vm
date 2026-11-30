@@ -568,7 +568,7 @@ it
         ['小夯哥', '大航哥', '小力士', '很可以'][index]!,
       ]),
     );
-    let appearance = 'light';
+    let appearance = unopenedAutomation ? 'system' : 'light';
     const appearanceWrites: string[] = [];
     let launchedEmployee:
       Awaited<ReturnType<typeof f.registerOtherEmployee>> | undefined;
