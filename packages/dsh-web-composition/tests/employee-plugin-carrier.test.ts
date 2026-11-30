@@ -284,16 +284,14 @@ it('restores focus while a cancelled authorization request is still settling', a
   await expect(opening).rejects.toThrow('unavailable');
 });
 
-it('cancels a plugin open queued in the same turn as returning to chat', async () => {
+it('keeps a native panel selected after a later navigation in the same turn', async () => {
   const f = fixture();
-  const restoreFocus = vi.fn();
-  await f.carrier.open(f.moduleId, restoreFocus);
   const opening = f.carrier.open(f.moduleId);
-  f.panel().returnToChat();
+  const unrelated = 'schedules' as MainPanelId;
+  f.selectPanel(unrelated);
   await expect(opening).rejects.toThrow('unavailable');
-  expect(f.current()).toBeNull();
+  expect(f.current()).toBe(unrelated);
   expect(f.authorize).toHaveBeenCalledTimes(1);
-  expect(restoreFocus).toHaveBeenCalledTimes(1);
 });
 
 it('does not restore focus after the returning plugin is replaced by an identical registration', async () => {
@@ -328,6 +326,26 @@ it('retains native cancellation for an open triggered inside a navigation abort'
   checked.resolve(f.grant);
   await expect(reentered).rejects.toThrow('unavailable');
   expect(f.current()).toBe(unrelated);
+});
+
+it('cancels a reentrant open when native selection changes during the abort itself', async () => {
+  const f = fixture();
+  const earlierNavigation = f.beginNavigation();
+  const unrelated = 'schedules' as MainPanelId;
+  let reentered: Promise<void> | undefined;
+  earlierNavigation.addEventListener(
+    'abort',
+    () => {
+      reentered = f.carrier.open(f.moduleId);
+      f.selectPanel(unrelated);
+    },
+    { once: true },
+  );
+  await expect(f.carrier.open(f.moduleId)).rejects.toThrow('unavailable');
+  expect(reentered).toBeDefined();
+  await expect(reentered).rejects.toThrow('unavailable');
+  expect(f.current()).toBe(unrelated);
+  expect(f.authorize).not.toHaveBeenCalled();
 });
 
 it('ignores an unauthorized layout selection and leaves an unrelated panel open on disposal', async () => {

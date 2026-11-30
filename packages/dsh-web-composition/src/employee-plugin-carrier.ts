@@ -84,6 +84,7 @@ export function bindEmployeePluginCarrier(
       };
       let pending: (Use & { openSignal: AbortSignal }) | undefined;
       let active: Active | undefined;
+      let bindingNavigation: { signal?: AbortSignal } | undefined;
 
       const keyFor = (moduleId: string) =>
         `allrice.employee-plugin.${moduleId}` as MainPanelId;
@@ -106,6 +107,7 @@ export function bindEmployeePluginCarrier(
       const offOwner = owner.subscribe(checkOwner);
       const offSelection = sessionSelection.subscribe(checkOwner);
       const offLayout = native.layout.panelInfo.subscribe(() => {
+        if (bindingNavigation) pending?.abort.abort();
         const key = selected();
         if (active && key !== active.key) exit(active, false);
         if (
@@ -208,15 +210,23 @@ export function bindEmployeePluginCarrier(
           pending = attempt;
           try {
             previous?.abort.abort();
-            // DSH aborts the previous navigation synchronously before creating
-            // its next signal. Start after any in-progress abort has unwound.
-            await Promise.resolve();
             if (pending !== attempt || !current())
               throw new EmployeePluginUnavailableError();
-            const openSignal = AbortSignal.any([
-              signal,
-              native.layout.beginNavigation(),
-            ]);
+            let navigation = bindingNavigation;
+            if (navigation) {
+              // A reentrant open shares the signal DSH is already creating.
+              await Promise.resolve();
+            } else {
+              navigation = {};
+              bindingNavigation = navigation;
+              try {
+                navigation.signal = native.layout.beginNavigation();
+              } finally {
+                bindingNavigation = undefined;
+              }
+            }
+            if (!navigation.signal) throw new EmployeePluginUnavailableError();
+            const openSignal = AbortSignal.any([signal, navigation.signal]);
             attempt.openSignal = openSignal;
             if (pending !== attempt || openSignal.aborted)
               throw new EmployeePluginUnavailableError();
