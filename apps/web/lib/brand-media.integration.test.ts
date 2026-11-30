@@ -608,14 +608,33 @@ suite(
       const platformSetting = process.env.ALLRICE_PLATFORM_ADMIN_EMAILS;
       const [viewer] =
         await f.db`select email from allrice_users where id=${a.context.actor.id}`;
-      process.env.ALLRICE_PLATFORM_ADMIN_EMAILS = platformEmail;
-      await f.db`update allrice_users set email=${platformEmail} where id=${a.context.actor.id}`;
       const access = {
         identity,
         bindingRevision: binding.revision,
         signal: new AbortController().signal,
       };
+      const platformFeed = new AbortController();
+      const platformDeadline = AbortSignal.timeout(4_000);
+      const platformDatabaseUrl = process.env.DATABASE_URL;
+      process.env.DATABASE_URL = process.env.ALLRICE_TEST_DATABASE_URL!;
       try {
+        const events = await nativeEvents.GET(
+          nativeRequest(
+            '/events',
+            undefined,
+            AbortSignal.any([platformFeed.signal, platformDeadline]),
+          ),
+          route,
+        );
+        expect(events.status).toBe(200);
+        const reader = events.body!.getReader();
+        expect(new TextDecoder().decode((await reader.read()).value)).toContain(
+          'event: ready',
+        );
+        process.env.ALLRICE_PLATFORM_ADMIN_EMAILS = platformEmail;
+        await f.db`update allrice_users set email=${platformEmail} where id=${a.context.actor.id}`;
+        expect(await reader.read()).toEqual({ done: true, value: undefined });
+        expect(platformDeadline.aborted).toBe(false);
         await expect(
           readBrandMedia(
             a.context,
@@ -633,6 +652,10 @@ suite(
           ),
         ).rejects.toMatchObject({ code: 'authorization_denied' });
       } finally {
+        platformFeed.abort();
+        await closeDEntryAuthorityFeeds();
+        if (platformDatabaseUrl === undefined) delete process.env.DATABASE_URL;
+        else process.env.DATABASE_URL = platformDatabaseUrl;
         await f.db`update allrice_users set email=${viewer!.email} where id=${a.context.actor.id}`;
         if (platformSetting === undefined)
           delete process.env.ALLRICE_PLATFORM_ADMIN_EMAILS;
@@ -855,6 +878,7 @@ suite(
             await f.db`update allrice_employee_module_bindings set revoked_at=clock_timestamp(),revision=revision+1
               where instance_id=${a.scope.instanceId} and module_id=${brandMediaRelease.moduleId}`;
           });
+        const erase = storage.delete.bind(storage);
         const remove = vi
           .spyOn(storage, 'delete')
           .mockRejectedValueOnce(
@@ -880,11 +904,23 @@ suite(
           ).toEqual([{ state: 'deleted' }]);
           await f.db`update allrice_storage_objects set deleted_at=clock_timestamp()-interval '6 minutes',
             updated_at=clock_timestamp()-interval '6 minutes' where id=${object.id}`;
-          await sweepDEntryNativeDeliveryReservations(
-            storage,
-            stop.signal,
-            f.db,
-          );
+          const bothDeleting = Promise.withResolvers<void>();
+          let deleting = 0;
+          const deleteTogether: typeof storage.delete = async (file) => {
+            if (file.id === object.id) {
+              deleting += 1;
+              if (deleting === 2) bothDeleting.resolve();
+              await bothDeleting.promise;
+            }
+            await erase(file);
+          };
+          remove.mockImplementation(deleteTogether);
+          await Promise.all([
+            sweepDEntryNativeDeliveryReservations(storage, stop.signal, f.db),
+            sweepDEntryNativeDeliveryReservations(storage, stop.signal, f.db),
+          ]);
+          remove.mockImplementation(erase);
+          expect(deleting).toBe(2);
           expect(await storage.exists(object)).toBe(false);
           await put(object, new Blob([bytes]).stream());
           expect(await storage.exists(object)).toBe(true);

@@ -1,5 +1,5 @@
 import { UuidSchema } from '@allrice/contracts';
-import { DataAccessError, readWorkbenchFile } from '@allrice/database';
+import { DataAccessError, readWorkbenchFileForPortal } from '@allrice/database';
 import {
   workbenchFileContext,
   workbenchFileError,
@@ -13,9 +13,10 @@ export async function GET(
   try {
     const context = await workbenchFileContext(request);
     const { id } = await route.params;
-    const { object, row } = await readWorkbenchFile(
+    const { object, row } = await readWorkbenchFileForPortal(
       context,
       UuidSchema.parse(id),
+      'employee',
     );
     if (
       object.organizationId !== context.organizationId ||

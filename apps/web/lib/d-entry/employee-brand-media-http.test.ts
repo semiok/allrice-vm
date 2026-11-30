@@ -32,6 +32,7 @@ const ports = vi.hoisted(() => ({
   upload: vi.fn<typeof Database.uploadWorkbenchFile>(),
   qualify: vi.fn(),
   qualifyRead: vi.fn<typeof Database.requireDEntryBrandMediaReadAccess>(),
+  platformAdmin: vi.fn<typeof Database.isPlatformAdmin>(),
   observe: vi.fn<typeof Database.watchDEntryNativeAuthority>(),
 }));
 vi.mock('@allrice/database', async (original) => ({
@@ -44,6 +45,7 @@ vi.mock('@allrice/database', async (original) => ({
   commandBrandMediaUser: ports.command,
   uploadWorkbenchFile: ports.upload,
   requireDEntryBrandMediaReadAccess: ports.qualifyRead,
+  isPlatformAdmin: ports.platformAdmin,
   requireDEntryBrandMediaWriteAccess: ports.qualify,
   watchDEntryNativeAuthority: ports.observe,
 }));
@@ -320,6 +322,11 @@ it('qualifies upload reservation and finalization and rejects a lost binding', a
         ),
       ).toBe(true);
       expect(
+        await qualification?.discardInterrupted?.(
+          new IdentityError('tenant_context_invalid'),
+        ),
+      ).toBe(true);
+      expect(
         await qualification?.discardInterrupted?.(new Error('storage offline')),
       ).toBe(false);
       const transaction = {} as Parameters<
@@ -359,4 +366,15 @@ it('closes the ready stream and its observer when the binding is revoked', async
   revoke.abort();
   expect(await reader.read()).toEqual({ done: true, value: undefined });
   expect(close).toHaveBeenCalledOnce();
+});
+
+it('rejects stream readiness for an account that has become a platform administrator', async () => {
+  ports.platformAdmin.mockResolvedValue(true);
+  ports.observe.mockImplementation(
+    async (_ctx, _scope, _identity, signal, _feed, verify) => {
+      await verify!(signal);
+      throw Error('must not observe a platform administrator as an employee');
+    },
+  );
+  expect((await events(request('/events'), route)).status).toBe(403);
 });

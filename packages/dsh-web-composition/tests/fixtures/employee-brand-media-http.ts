@@ -102,6 +102,9 @@ export async function startBrandMediaBrowserApi() {
   const pendingTopics = new Set([topic.id]);
   const streams = new Set<ServerResponse>();
   const calls = { writes: 0, uploads: 0, denied: 0, previews: 0, downloads: 0 };
+  const uploadRequests: string[] = [];
+  const uploadReceipts = new Map<string, string>();
+  let interruptUpload = false;
   let enabled = true;
   const server = createServer(async (request, response) => {
     function json(body: unknown, status = 200) {
@@ -285,13 +288,29 @@ export async function startBrandMediaBrowserApi() {
           const input = WorkbenchFileUploadSchema.omit({
             workspaceId: true,
           }).parse(raw);
-          const id = randomUUID();
-          files.set(id, {
-            name: input.fileName,
-            type: input.mediaType,
-            bytes: Buffer.from(input.contentBase64, 'base64'),
-          });
-          calls.uploads++;
+          uploadRequests.push(input.requestId);
+          let id = uploadReceipts.get(input.requestId);
+          if (!id) {
+            id = randomUUID();
+            uploadReceipts.set(input.requestId, id);
+            files.set(id, {
+              name: input.fileName,
+              type: input.mediaType,
+              bytes: Buffer.from(input.contentBase64, 'base64'),
+            });
+            calls.uploads++;
+          }
+          if (interruptUpload) {
+            interruptUpload = false;
+            response.writeHead(200, {
+              'Content-Type': 'application/json',
+              'Content-Length': '128',
+            });
+            response.write('{"objectId":');
+            interrupt();
+            setImmediate(() => response.destroy());
+            return;
+          }
           return json({ objectId: id });
         }
         const input = BrandMediaUserCommandSchema.parse({ ...raw, ...ids });
@@ -352,6 +371,10 @@ export async function startBrandMediaBrowserApi() {
   return {
     origin: `http://127.0.0.1:${address.port}`,
     calls,
+    uploadRequests,
+    interruptNextUpload() {
+      interruptUpload = true;
+    },
     interrupt,
     revoke,
     async close() {

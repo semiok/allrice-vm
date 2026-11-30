@@ -91,8 +91,11 @@ type Operation =
       media: UploadKind;
       file?: File;
       requestId: string;
-      uploadId: string;
     };
+
+export type BrandMediaUploadRetry = {
+  pending?: { fingerprint: string; requestId: string; objectId?: string };
+};
 
 function message(error: unknown) {
   return error instanceof Error
@@ -326,7 +329,13 @@ function ArticleDetail({
   );
 }
 
-export function EmployeeBrandMediaWorkspace(panel: EmployeePluginPanel) {
+export function EmployeeBrandMediaWorkspace({
+  panel,
+  uploadRetry,
+}: {
+  panel: EmployeePluginPanel;
+  uploadRetry: BrandMediaUploadRetry;
+}) {
   const client = useMemo(() => createEmployeeBrandMediaClient(panel), [panel]);
   const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
   const now = localDate(new Date(), timezone).slice(0, 7);
@@ -343,9 +352,6 @@ export function EmployeeBrandMediaWorkspace(panel: EmployeePluginPanel) {
   const [notice, setNotice] = useState('');
   const picker = useRef<HTMLInputElement>(null);
   const back = useRef<HTMLButtonElement>(null);
-  const fileUpload = useRef<{ id: string; objectId: string; checksum: string }>(
-    null,
-  );
   const focusArticle = useRef<HTMLElement | null>(null);
   const activeFilter = useRef<HTMLButtonElement>(null);
   const inFlight = useRef(false);
@@ -423,6 +429,7 @@ export function EmployeeBrandMediaWorkspace(panel: EmployeePluginPanel) {
     inFlight.current = true;
     setBusy(true);
     setError('');
+    let submittedUpload: BrandMediaUploadRetry['pending'];
     try {
       const { result } = await panel.write(async (target) => {
         const active = createEmployeeBrandMediaClient(target);
@@ -461,7 +468,7 @@ export function EmployeeBrandMediaWorkspace(panel: EmployeePluginPanel) {
                   : localSchedule(operation.value, timezone),
             },
           });
-        const { file, media, uploadId } = operation;
+        const { file, media } = operation;
         if (!file || file.size < 1 || file.size > platformFileMaximumBytes)
           throw Error('请选择不超过 9 MB 的非空文件。');
         if (
@@ -469,32 +476,55 @@ export function EmployeeBrandMediaWorkspace(panel: EmployeePluginPanel) {
           !['image/png', 'image/jpeg'].includes(file.type)
         )
           throw Error('请选择 PNG 或 JPEG 配图。');
-        let uploaded = fileUpload.current;
-        if (uploaded?.id !== uploadId) {
+        const checksum =
+          'sha256:' +
+          Array.from(
+            new Uint8Array(
+              await crypto.subtle.digest('SHA-256', await file.arrayBuffer()),
+            ),
+            (byte) => byte.toString(16).padStart(2, '0'),
+          ).join('');
+        const mediaType = file.type || 'application/octet-stream';
+        const fingerprint = JSON.stringify({
+          scope: target.scope,
+          grant: target.grant,
+          articleId: article.id,
+          media,
+          fileName: file.name,
+          mediaType,
+          checksum,
+        });
+        const upload =
+          uploadRetry.pending?.fingerprint === fingerprint
+            ? uploadRetry.pending
+            : { fingerprint, requestId: crypto.randomUUID() };
+        uploadRetry.pending = upload;
+        submittedUpload = upload;
+        if (!upload.objectId) {
           const contentBase64 = await fileToBase64(file);
-          const hash = await crypto.subtle.digest(
-            'SHA-256',
-            await file.arrayBuffer(),
-          );
-          const checksum =
-            'sha256:' +
-            Array.from(new Uint8Array(hash), (byte) =>
-              byte.toString(16).padStart(2, '0'),
-            ).join('');
           target.signal.throwIfAborted();
           const receipt = await active.upload({
-            requestId: uploadId,
+            requestId: upload.requestId,
             fileName: file.name,
-            mediaType: file.type || 'application/octet-stream',
+            mediaType,
             contentBase64,
           });
-          uploaded = { id: uploadId, objectId: receipt.objectId, checksum };
-          fileUpload.current = uploaded;
+          upload.objectId = receipt.objectId;
         }
-        const pin = {
-          objectId: uploaded.objectId,
-          checksum: uploaded.checksum,
-        };
+        const pin = { objectId: upload.objectId, checksum };
+        const attached =
+          media === 'image'
+            ? article.images.some(({ file }) => file.objectId === pin.objectId)
+            : article.references.some(
+                (item) =>
+                  item.origin === 'upload' &&
+                  item.file.objectId === pin.objectId,
+              );
+        if (attached)
+          return {
+            result: { kind: 'article' as const, article },
+            replayed: true,
+          };
         if (media === 'image')
           return active.command({
             ...identity,
@@ -507,6 +537,8 @@ export function EmployeeBrandMediaWorkspace(panel: EmployeePluginPanel) {
           references: [...article.references, { origin: 'upload', file: pin }],
         });
       });
+      if (submittedUpload && uploadRetry.pending === submittedUpload)
+        delete uploadRetry.pending;
       panel.signal.throwIfAborted();
       if (result.kind === 'article') openArticle(result.article.id);
       setNotice(
@@ -813,7 +845,6 @@ export function EmployeeBrandMediaWorkspace(panel: EmployeePluginPanel) {
                     article,
                     media,
                     requestId: crypto.randomUUID(),
-                    uploadId: crypto.randomUUID(),
                   })
                 }
               />
@@ -899,7 +930,6 @@ export function EmployeeBrandMediaWorkspace(panel: EmployeePluginPanel) {
                     ...operation,
                     file: event.target.files?.[0],
                     requestId: crypto.randomUUID(),
-                    uploadId: crypto.randomUUID(),
                   })
                 }
               />

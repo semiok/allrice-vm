@@ -16,7 +16,10 @@ import {
 import type { EmployeePluginCarrier } from './employee-plugin-carrier';
 import { readEmployeePluginGrant } from './employee-plugin-carrier-http';
 import { createEmployeeBrandMediaClient } from './employee-brand-media-client';
-import { EmployeeBrandMediaWorkspace } from './employee-brand-media-workspace';
+import {
+  EmployeeBrandMediaWorkspace,
+  type BrandMediaUploadRetry,
+} from './employee-brand-media-workspace';
 import { BrandMediaReadError } from './employee-brand-media-files';
 import css from './employee-brand-media.module.css';
 
@@ -109,13 +112,21 @@ export function observeBrandMediaGrant(
 
 export function bindEmployeeBrandMedia(ctx: Context) {
   return ctx.inject(['allriceEmployeePluginCarrier'], (native) => {
-    native.effect(() =>
-      native.allriceEmployeePluginCarrier.register({
+    native.effect(() => {
+      // The main slot can unmount during a transport interruption. Retain
+      // only the pending receipt, not the File or any browser storage.
+      const uploadRetry: BrandMediaUploadRetry = {};
+      return native.allriceEmployeePluginCarrier.register({
         moduleId,
-        Panel: EmployeeBrandMediaWorkspace,
+        Panel: (panel) => (
+          <EmployeeBrandMediaWorkspace
+            panel={panel}
+            uploadRetry={uploadRetry}
+          />
+        ),
         observeGrant: observeBrandMediaGrant,
-      }),
-    );
+      });
+    });
   });
 }
 

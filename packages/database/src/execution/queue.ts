@@ -1034,16 +1034,6 @@ async function enqueueRunInTransaction(
       },
       '3.x',
     );
-  const execution = options.employeeBinding?.executionSnapshot;
-  if (
-    admission.kind === 'browser' &&
-    execution?.schemaVersion === 2 &&
-    execution.moduleInvocation
-  ) {
-    const { assertLegacyBrowserWriter } =
-      await import('../d-entry-release-policy.ts');
-    await assertLegacyBrowserWriter(admission.context, transaction);
-  }
   if (
     admission.kind === 'maintenance_repair' ||
     admission.kind === 'maintenance_repository'
@@ -1170,6 +1160,16 @@ async function enqueueRunInTransaction(
         options.employeeBinding.executionSnapshot.content,
       );
     }
+  }
+  const execution = options.employeeBinding?.executionSnapshot;
+  if (
+    admission.kind === 'browser' &&
+    execution?.schemaVersion === 2 &&
+    execution.moduleInvocation
+  ) {
+    const { assertLegacyBrowserWriter } =
+      await import('../d-entry-release-policy.ts');
+    await assertLegacyBrowserWriter(admission.context, transaction);
   }
   if (options.employeeBinding?.promptSnapshot.referenceSelections) {
     // Final admission rechecks authority after the message transaction. Pins

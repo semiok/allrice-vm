@@ -631,8 +631,23 @@ return module.exports.createCarrierProbe(require);
       await uploadDialog
         .locator('input[type="file"]')
         .setInputFiles(privateFile);
+      api.interruptNextUpload();
+      await uploadDialog.getByRole('button', { name: '添加' }).click();
+      await panel.waitFor({ state: 'detached' });
+      await editor.waitFor();
+      await openPanel();
+      await panel.getByRole('tab', { name: '文章库' }).click();
+      await panel
+        .getByRole('button', { name: topicTitle, exact: true })
+        .click();
+      await panel.getByRole('button', { name: '上传参考资料' }).click();
+      await uploadDialog
+        .locator('input[type="file"]')
+        .setInputFiles(privateFile);
       await uploadDialog.getByRole('button', { name: '添加' }).click();
       await panel.getByText(privateFile.name, { exact: true }).waitFor();
+      expect(api.uploadRequests).toHaveLength(2);
+      expect(api.uploadRequests[1]).toBe(api.uploadRequests[0]);
       await panel
         .getByRole('button', { name: '预览 ' + privateFile.name })
         .click();

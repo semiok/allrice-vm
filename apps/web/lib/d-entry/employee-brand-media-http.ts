@@ -16,6 +16,7 @@ import {
   EmployeeInstanceError,
   EmployeeModuleError,
   IdentityError,
+  isPlatformAdmin,
   listBrandContentBrands,
   listEmployeeInstanceModules,
   readBrandMedia,
@@ -128,7 +129,9 @@ function withTarget(
 function hasLostUploadAuthority(error: unknown) {
   return (
     error instanceof EmployeeModuleError ||
-    (error instanceof IdentityError && error.code === 'authorization_denied') ||
+    (error instanceof IdentityError &&
+      (error.code === 'authorization_denied' ||
+        error.code === 'tenant_context_invalid')) ||
     (error instanceof EmployeeInstanceError &&
       error.code === 'instance_archived') ||
     (error instanceof BrandContentError && error.code === 'authority_denied') ||
@@ -293,7 +296,11 @@ export async function observeEmployeeBrandMedia(
       access.identity,
       request.signal,
       undefined,
-      assertBinding,
+      async (signal) => {
+        if (await isPlatformAdmin(context))
+          throw new DataAccessError('authorization_denied');
+        await assertBinding(signal);
+      },
     );
     const { revoked } = authority;
     let remove: (() => void) | undefined;

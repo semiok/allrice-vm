@@ -27,6 +27,7 @@ import {
   markStorageReady,
 } from './data.ts';
 import { readContentPrincipal } from './content-maintenance.ts';
+import { isPlatformAdmin } from './platform-authority.ts';
 import {
   completeReferenceUpload,
   canPublishReferenceFile,
@@ -207,6 +208,22 @@ export async function readWorkbenchFile(
     departments: policy?.departments ?? [],
     canMaintain,
   };
+}
+
+/** Check the portal account and file ACL in the same current snapshot. */
+export function readWorkbenchFileForPortal(
+  context: RequestContext,
+  objectId: string,
+  accountKind: 'employee' | 'platform_admin',
+) {
+  return getDatabase().begin('isolation level repeatable read', async (tx) => {
+    if (
+      (await isPlatformAdmin(context, tx)) !==
+      (accountKind === 'platform_admin')
+    )
+      throw new DataAccessError('authorization_denied');
+    return readWorkbenchFile(context, objectId, tx);
+  });
 }
 
 async function auditFile(

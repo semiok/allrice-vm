@@ -4,6 +4,7 @@ import {
   assertLegacyBrowserWriter,
   readDEntryReleasePolicy,
 } from '../d-entry-release-policy.ts';
+import { readContentPrincipal } from '../content-maintenance.ts';
 import {
   BrandMediaInvocationSchema,
   type BrandMediaInvocation,
@@ -1472,6 +1473,7 @@ type ChatMessagePersistenceInput = {
   options: {
     folderEventId?: string;
     moduleInvocation?: BrandMediaInvocation;
+    requireLegacyBrowserWriter?: true;
   };
 };
 
@@ -1578,6 +1580,8 @@ async function persistChatMessageInTransaction(
     session.id,
     true,
   );
+  if (options.requireLegacyBrowserWriter)
+    await assertLegacyBrowserWriter(context, transaction);
   const employeeRows = await transaction<
     { employee_id: string; employee_version_id: string }[]
   >`
@@ -2252,18 +2256,16 @@ export async function sendChatMessage(
     throw new DataAccessError('authorization_denied');
   }
   const sql = getDatabase();
-  const result = await sql.begin(async (transaction) => {
-    if (options.requireLegacyBrowserWriter)
-      await assertLegacyBrowserWriter(context, transaction);
-    return persistChatMessageInTransaction(transaction, {
+  const result = await sql.begin((transaction) =>
+    persistChatMessageInTransaction(transaction, {
       context,
       workspaceId,
       session,
       message,
       requestDigest,
       options,
-    });
-  });
+    }),
+  );
   const effectiveEmployeeVersionId =
     result.currentAssignment.employee_version_id;
   await audit({
@@ -2309,13 +2311,26 @@ export async function sendChatMessage(
     };
   }
   if (result.assistantMessage.status === 'failed') {
-    const retries = await sql<MessageRow[]>`
+    const resetReply = (
+      db: ReturnType<typeof getDatabase> | TransactionSql,
+    ) => db<MessageRow[]>`
       update allrice_messages
-      set content = ${sql.json({ text: 'Rice 正在重试…', citations: [] })},
+      set content = ${db.json({ text: 'Rice 正在重试…', citations: [] })},
           status = 'pending', error_code = null, completed_at = null
-      where id = ${result.assistantMessage.id}
+      where id = ${result.assistantMessage.id} and status='failed'
       returning *
     `;
+    const retries = options.requireLegacyBrowserWriter
+      ? await sql.begin(async (tx) => {
+          if (
+            !(await readContentPrincipal({ ...context, workspaceId }, tx, true))
+              ?.writable
+          )
+            throw new DataAccessError('authorization_denied');
+          await assertLegacyBrowserWriter(context, tx);
+          return resetReply(tx);
+        })
+      : await resetReply(sql);
     if (retries[0]) result.assistantMessage = retries[0];
   }
   const runContext = await loadChatRunContext(
