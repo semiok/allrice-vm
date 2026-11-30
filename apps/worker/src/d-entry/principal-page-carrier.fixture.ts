@@ -390,6 +390,7 @@ export async function fixture(
   let readScheduleSnapshot: ResolvedDEntryNativeOwner['readScheduleSnapshot'];
   let prepareScheduleOwner: DEntryNativeDataPort['prepareScheduleOwner'];
   const coldScheduleOwners = new Set<string>();
+  let assertEditorReady: DEntryNativeDataPort['assertEditorReady'];
   const watchTerminal = vi.fn<
     NonNullable<Parameters<typeof createDEntryPageRequests>[0]['watchTerminal']>
   >(async (...args) => {
@@ -450,6 +451,7 @@ export async function fixture(
     data: () => ({
       ...f.data,
       confirmVerifiedEditor,
+      assertEditorReady,
       prepareScheduleOwner,
       ...(newRoot && { prepareEditorRoot }),
     }),
@@ -487,6 +489,8 @@ export async function fixture(
         borrowable,
         reconnect,
         onRetired,
+        backgroundSource,
+        durableRetirement,
       ) {
         return pages.own(
           token,
@@ -503,6 +507,8 @@ export async function fixture(
           borrowable,
           reconnect,
           onRetired,
+          backgroundSource,
+          durableRetirement,
         );
       },
     },
@@ -770,6 +776,9 @@ export async function fixture(
       readScheduleSnapshot = read;
     },
     coldScheduleOwners,
+    setFixtureBackgroundReadiness(prove: typeof assertEditorReady) {
+      assertEditorReady = prove;
+    },
     setFixtureSchedulePreparation(
       start: NonNullable<typeof prepareScheduleOwner>,
     ) {

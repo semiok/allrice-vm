@@ -266,6 +266,9 @@ it
     'cross-retain',
     'cross-retain-reconnect-login',
     'outer-sidebar-retain',
+    'outer-sidebar-background-prewarm',
+    'outer-sidebar-background-prewarm-close',
+    'outer-sidebar-background-prewarm-priority',
     'outer-sidebar-warm-threads',
     'outer-sidebar-automations',
     'outer-sidebar-startup-empty',
@@ -309,6 +312,13 @@ it
     const bench = coldAssets && process.env.ALLRICE_RUN_ASSET_BENCH;
     const stall = scenario === 'stall';
     const outerSidebar = scenario.startsWith('outer-sidebar');
+    const backgroundPrewarm = scenario.startsWith(
+      'outer-sidebar-background-prewarm',
+    );
+    const closeDuringPrewarm =
+      scenario === 'outer-sidebar-background-prewarm-close';
+    const foregroundPreempts =
+      scenario === 'outer-sidebar-background-prewarm-priority';
     const startupSelection = scenario.startsWith('outer-sidebar-startup-');
     const unopenedAutomation = scenario === 'outer-sidebar-automations';
     const automation =
@@ -431,6 +441,7 @@ it
     );
     let dropTransport: (() => void) | undefined;
     const pageSockets = new Map<string, Duplex>();
+    const employeeOpens = new Map<string, number>();
     if (parkedLoginChange || outerSidebar)
       f.web.on('upgrade', (request, socket) => {
         const query = new URL(request.url!, f.origin).searchParams;
@@ -439,8 +450,10 @@ it
           employee &&
           query.get('carrier') === 'page' &&
           !query.has('scopeId')
-        )
+        ) {
           pageSockets.set(employee, socket);
+          employeeOpens.set(employee, (employeeOpens.get(employee) ?? 0) + 1);
+        }
       });
     if (reconnect) {
       f.web.on('upgrade', (request, socket) => {
@@ -586,6 +599,55 @@ it
         await f.registerOtherEmployee(),
         await f.registerOtherEmployee(),
       );
+    if (backgroundPrewarm) {
+      for (let index = 0; index < 6; ++index)
+        employees.push(await f.registerOtherEmployee());
+      const running = employees[0]!.host.catalog;
+      running.items = running.items.map((row) =>
+        row.sessionId === summary('root').sessionId
+          ? { ...row, running: true }
+          : row,
+      );
+    }
+    const prewarmStarts: string[] = [];
+    const firstPrewarm = deferred();
+    const releasePrewarm = deferred();
+    const joinedPrewarm = deferred();
+    if (backgroundPrewarm) {
+      closes.push(async () => releasePrewarm.resolve());
+      f.setFixtureBackgroundReadiness(
+        async (context, identity, signal, binding, _capacity, released) => {
+          expect(context.sessionId).toBe(f.context.sessionId);
+          expect(binding).toEqual(f.binding);
+          prewarmStarts.push(identity.employeeInstanceId);
+          if (
+            identity.employeeInstanceId ===
+            employees[0]!.identity.employeeInstanceId
+          ) {
+            firstPrewarm.resolve();
+            try {
+              await Promise.race([
+                releasePrewarm.promise,
+                new Promise<never>((_, reject) => {
+                  signal.addEventListener(
+                    'abort',
+                    () => reject(signal.reason),
+                    {
+                      once: true,
+                    },
+                  );
+                }),
+              ]);
+            } finally {
+              released?.();
+              joinedPrewarm.resolve();
+            }
+          } else released?.();
+          signal.throwIfAborted();
+          return f.owner.revoked;
+        },
+      );
+    }
     const warmBlank = warmThreads
       ? cross!.registerThread(randomUUID(), 'warm-blank', true)
       : undefined;
@@ -593,7 +655,15 @@ it
       ? cross!.registerThread(randomUUID(), 'warm-history', false)
       : undefined;
     const warmCreated: (typeof f.identity)[] = [];
-    const names = ['小夯哥', '大航哥', '小力士', '很可以', '第五位', '第六位'];
+    const names = [
+      '小夯哥',
+      '大航哥',
+      '小力士',
+      '很可以',
+      '第五位',
+      '第六位',
+      '零会话员工',
+    ];
     const employeeNames = new Map(
       [
         f.selection.employeeInstanceId,
@@ -613,7 +683,12 @@ it
           .map((employee) => employee.identity),
       ];
       const threads = [
-        ...people,
+        ...people.filter(
+          ({ employeeInstanceId }) =>
+            !backgroundPrewarm ||
+            employeeInstanceId !==
+              employees.at(-1)?.identity.employeeInstanceId,
+        ),
         ...(warmBlank && warmHistory
           ? [warmBlank, warmHistory, ...warmCreated]
           : []),
@@ -3010,13 +3085,275 @@ it
       return;
     }
     const workbench = page.frameLocator(
-      crossRetain || scenario === 'switch' || reconnect
+      crossRetain || backgroundPrewarm || scenario === 'switch' || reconnect
         ? 'iframe:visible'
         : 'iframe',
     );
     const editor = workbench.locator(
       '[role="textbox"][data-composer-input][contenteditable="true"]',
     );
+    if (backgroundPrewarm) {
+      await editor.waitFor();
+      if (closeDuringPrewarm) {
+        await page.evaluate(() => {
+          Object.defineProperty(document, 'visibilityState', {
+            configurable: true,
+            value: 'hidden',
+          });
+          document.dispatchEvent(new Event('visibilitychange'));
+        });
+        await delay(1_100);
+        expect(prewarmStarts).toEqual([]);
+        await page.evaluate(() => {
+          Reflect.deleteProperty(document, 'visibilityState');
+          document.dispatchEvent(new Event('visibilitychange'));
+        });
+      }
+      await editor.fill('首屏预热期间保留的草稿');
+      const firstUrl = page.url();
+      const shell = page.locator('iframe:visible');
+      await page.evaluate(() => {
+        document.documentElement.dataset.waitCount = '0';
+        new MutationObserver((records) => {
+          for (const { addedNodes } of records)
+            for (const node of addedNodes)
+              if (
+                node instanceof Element &&
+                (node.matches('[data-employee-transition]') ||
+                  node.querySelector('[data-employee-transition]'))
+              )
+                document.documentElement.dataset.waitCount = String(
+                  Number(document.documentElement.dataset.waitCount) + 1,
+                );
+        }).observe(document.body, { subtree: true, childList: true });
+      });
+      const row = (threadId: string) =>
+        page.locator(`[data-row-key="session:${threadId}"]`);
+      const open = async (identity: typeof f.identity) => {
+        const target = row(identity.threadId!);
+        if (!(await target.isVisible()))
+          await page
+            .getByRole('button', {
+              name: new RegExp(employeeNames.get(identity.employeeInstanceId)!),
+            })
+            .first()
+            .click();
+        await target.evaluate((node) =>
+          node.addEventListener(
+            'click',
+            () => performance.mark('prewarm-click'),
+            { capture: true, once: true },
+          ),
+        );
+        await target.click();
+      };
+      const selected = async (identity: typeof f.identity) => {
+        const handle = await page.waitForFunction(
+          ({ threadId }) => {
+            if (
+              new URL(location.href).searchParams.get('threadId') !== threadId
+            )
+              return false;
+            const frames = Array.from(document.querySelectorAll('iframe'));
+            const visible = frames.find(
+              (frame) => getComputedStyle(frame).visibility === 'visible',
+            );
+            if (
+              !visible?.contentDocument?.querySelector(
+                '[data-composer-input][contenteditable="true"]',
+              )
+            )
+              return false;
+            return (
+              performance.now() -
+              performance.getEntriesByName('prewarm-click').at(-1)!.startTime
+            );
+          },
+          { threadId: identity.threadId },
+          { timeout: 12_000 },
+        );
+        const elapsed = Number(await handle.jsonValue());
+        await handle.dispose();
+        expect(
+          await row(identity.threadId!).getAttribute('aria-selected'),
+        ).toBe('true');
+        return elapsed;
+      };
+      await firstPrewarm.promise;
+      expect(prewarmStarts).toEqual([
+        employees[0]!.identity.employeeInstanceId,
+      ]);
+      expect(page.url()).toBe(firstUrl);
+      expect(
+        await shell.evaluate((node) => document.activeElement === node),
+      ).toBe(true);
+      expect(await editor.innerText()).toBe('首屏预热期间保留的草稿');
+
+      const inFlight = employees[0]!.identity;
+      if (closeDuringPrewarm) {
+        await page.close({ runBeforeUnload: true });
+        await joinedPrewarm.promise;
+        await expect
+          .poll(() =>
+            [...f.pageSignals.values()].every((signal) => signal.aborted),
+          )
+          .toBe(true);
+        await expect
+          .poll(() =>
+            [...pageSockets.values()].every((socket) => socket.destroyed),
+          )
+          .toBe(true);
+        expect(prewarmStarts).toHaveLength(1);
+        expect(unary).not.toContain('session/create');
+        await context.close();
+        return;
+      }
+      if (foregroundPreempts) {
+        const target = employees[1]!.identity;
+        await open(target);
+        await joinedPrewarm.promise;
+        await selected(target);
+        expect(employeeOpens.get(inFlight.employeeInstanceId)).toBe(1);
+        expect(pageSockets.get(inFlight.employeeInstanceId)?.destroyed).toBe(
+          true,
+        );
+        expect(prewarmStarts).not.toContain(target.employeeInstanceId);
+        expect(unary).not.toContain('session/create');
+        await context.close();
+        return;
+      }
+      await open(inFlight);
+      expect(page.url()).toBe(firstUrl);
+      releasePrewarm.resolve();
+      await selected(inFlight);
+      await workbench
+        .getByRole('button', { name: /停止生成|Stop generating/ })
+        .first()
+        .waitFor();
+      expect(employeeOpens.get(inFlight.employeeInstanceId)).toBe(1);
+      await expect
+        .poll(() => prewarmStarts.length, { timeout: 15_000 })
+        .toBe(4);
+      await expect
+        .poll(
+          async () =>
+            page
+              .locator('iframe')
+              .evaluateAll(
+                (frames) =>
+                  frames.filter((node) =>
+                    (node as HTMLIFrameElement).contentDocument?.querySelector(
+                      '[data-composer-input][contenteditable="true"]',
+                    ),
+                  ).length,
+              ),
+          { timeout: 20_000 },
+        )
+        .toBe(5);
+      expect(prewarmStarts).toEqual(
+        employees
+          .slice(0, 4)
+          .map(({ identity }) => identity.employeeInstanceId),
+      );
+
+      const before = { documentLoads, socketCount };
+      const timings = [];
+      for (const employee of employees.slice(1, 4)) {
+        await open(employee.identity);
+        timings.push(await selected(employee.identity));
+      }
+      expect({ documentLoads, socketCount }).toEqual(before);
+      await open(f.identity);
+      await selected(f.identity);
+      expect(await editor.innerText()).toBe('首屏预热期间保留的草稿');
+      expect(await page.locator('html').getAttribute('data-wait-count')).toBe(
+        '0',
+      );
+      expect(unary).not.toContain('session/create');
+      expect(f.host.catalog.creationRequests).toHaveLength(0);
+      for (const employee of employees)
+        expect(employee.host.catalog.creationRequests).toHaveLength(0);
+      expect(
+        employeeOpens.has(employees.at(-1)!.identity.employeeInstanceId),
+      ).toBe(false);
+      expect(Math.max(...timings)).toBeLessThan(warmSwitchBudgetMs);
+
+      const output =
+        process.env.ALLRICE_RUN_PREWARM_SHOTS === '1'
+          ? await mkdtemp(join(tmpdir(), 'allrice-prewarm-shots-'))
+          : undefined;
+      if (output) {
+        await page.screenshot({
+          path: join(output, 'prewarm-five-slots.png'),
+          animations: 'disabled',
+        });
+        console.info('EMPLOYEE_BACKGROUND_PREWARM_SHOTS', output);
+      }
+
+      const sixth = employees[4]!.identity;
+      const running = pageSockets.get(inFlight.employeeInstanceId)!;
+      const active = pageSockets.get(f.identity.employeeInstanceId)!;
+      // The oldest parked slot is still generating, so hover must retire
+      // the next idle one and only spend the replacement after close.
+      const oldestIdle = pageSockets.get(
+        employees[1]!.identity.employeeInstanceId,
+      )!;
+      const entry = page.locator(
+        `[data-row-key="workspace:${sixth.employeeInstanceId}"]`,
+      );
+      await entry.hover();
+      await expect
+        .poll(() => employeeOpens.get(sixth.employeeInstanceId), {
+          timeout: 12_000,
+        })
+        .toBe(1);
+      expect(running.destroyed).toBe(false);
+      expect(active.destroyed).toBe(false);
+      expect(oldestIdle.destroyed).toBe(true);
+      expect(prewarmStarts.at(-1)).toBe(sixth.employeeInstanceId);
+      await expect
+        .poll(() => documentLoads, { timeout: 15_000 })
+        .toBe(before.documentLoads + 1);
+      expect(await page.locator('iframe').count()).toBeLessThanOrEqual(5);
+      const evicted = employees[1]!.identity;
+      const keyboard = page.locator(
+        `[data-row-key="workspace:${evicted.employeeInstanceId}"]`,
+      );
+      await keyboard.focus();
+      await expect
+        .poll(() => employeeOpens.get(evicted.employeeInstanceId), {
+          timeout: 12_000,
+        })
+        .toBe(2);
+      expect(running.destroyed).toBe(false);
+      expect(active.destroyed).toBe(false);
+      expect(page.url()).toBe(firstUrl);
+      expect(await page.locator('html').getAttribute('data-wait-count')).toBe(
+        '0',
+      );
+      console.info(
+        'EMPLOYEE_BACKGROUND_PREWARM',
+        JSON.stringify({
+          timings,
+          ...before,
+          creates: 0,
+          retainedRunningSlot: true,
+        }),
+      );
+      f.loginRevoked.abort();
+      await expect
+        .poll(() =>
+          [...f.pageSignals.values()].every((signal) => signal.aborted),
+        )
+        .toBe(true);
+      await expect
+        .poll(() =>
+          [...pageSockets.values()].every((socket) => socket.destroyed),
+        )
+        .toBe(true);
+      await context.close();
+      return;
+    }
     if (startupSelection) {
       try {
         if (scenario === 'outer-sidebar-startup-foreign') {

@@ -170,8 +170,13 @@ export function installProductionDEntrySource(input: {
     signal: AbortSignal,
     expectedBinding?: PersonVmBinding,
     reportCapacity?: ReportPrewarmCapacity,
+    onReleased?: () => void,
   ) {
-    async function readyProof(active: AbortSignal, expected?: PersonVmBinding) {
+    async function readyProof(
+      caller: AbortSignal,
+      active: AbortSignal,
+      expected?: PersonVmBinding,
+    ) {
       const current = await currentDEntryNativeOwner(
         dEntryNativeOwnerPort,
         context,
@@ -198,26 +203,36 @@ export function installProductionDEntrySource(input: {
       // The read has finished. This observation follows the caller and exact
       // owner, not the temporary permit used to perform it.
       return AbortSignal.any([
-        signal,
+        caller,
         current.owner.revoked,
         proof,
         authenticated,
       ]);
     }
-    const vm = input.vm;
-    if (!vm) return readyProof(signal, expectedBinding);
-    const binding = await vm.resolve(context, signal);
-    if (expectedBinding && !sameVmBinding(binding, expectedBinding))
-      throw new PersonVmError('LEASE_LOST');
-    return withSelectedEmployee(
-      vm,
-      context,
-      identity,
-      binding,
-      signal,
-      (active) => readyProof(active, binding),
-      reportCapacity,
-    );
+    let admissionStarted = false;
+    try {
+      return await own(signal, async (active) => {
+        const vm = input.vm;
+        if (!vm) return readyProof(active, active, expectedBinding);
+        const binding = await vm.resolve(context, active);
+        if (expectedBinding && !sameVmBinding(binding, expectedBinding))
+          throw new PersonVmError('LEASE_LOST');
+        admissionStarted = true;
+        return withSelectedEmployee(
+          vm,
+          context,
+          identity,
+          binding,
+          active,
+          (admitted) => readyProof(active, admitted, binding),
+          reportCapacity,
+          undefined,
+          onReleased,
+        );
+      });
+    } finally {
+      if (!admissionStarted) onReleased?.();
+    }
   }
 
   function withSelectedEmployee<T>(
@@ -229,6 +244,7 @@ export function installProductionDEntrySource(input: {
     read: (signal: AbortSignal) => Promise<T>,
     reportCapacity?: ReportPrewarmCapacity,
     assertSource?: (signal: AbortSignal) => Promise<void>,
+    onReleased?: () => void,
   ) {
     const selection = {
       workspaceId: identity.workspaceId,
@@ -246,6 +262,7 @@ export function installProductionDEntrySource(input: {
       {
         ports: port.admission,
         signal,
+        onReleased,
         owner: {
           binding,
           context,
@@ -295,23 +312,7 @@ export function installProductionDEntrySource(input: {
       boundary: input.admission,
       participant: input.admission.participant('entry'),
     },
-    assertEditorReady(
-      context,
-      identity,
-      signal,
-      expectedBinding,
-      reportCapacity,
-    ) {
-      return own(signal, (active) =>
-        proveSelectedEmployee(
-          context,
-          identity,
-          active,
-          expectedBinding,
-          reportCapacity,
-        ),
-      );
-    },
+    assertEditorReady: proveSelectedEmployee,
     prepareScheduleOwner({ context, identity, binding, assertSource }, signal) {
       return own(signal, async (active) => {
         const vm = input.vm;

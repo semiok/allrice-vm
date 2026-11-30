@@ -1,6 +1,7 @@
 // The parent and same-origin child can check and fence writes synchronously.
 // An asynchronous message could report idle after a new write was sent.
 const reconnectFence = Symbol.for('allrice:d-entry:reconnect-fence');
+const readSessionActivity = Symbol.for('allrice:d-entry:read-session-idle');
 type WriteOutcome = boolean | 'recorded';
 export type BeginPageWrite = (
   key?: string,
@@ -101,6 +102,26 @@ export function sealIdlePageWrites(
   resourceScopeId: string,
 ) {
   return readFence(container)?.seal(resourceScopeId) === true;
+}
+
+export function bindPageSessionIdle(doc: Document, idle: () => boolean) {
+  const container = doc.getElementById('app');
+  if (container) Reflect.set(container, readSessionActivity, idle);
+  return () => {
+    if (container && Reflect.get(container, readSessionActivity) === idle)
+      Reflect.deleteProperty(container, readSessionActivity);
+  };
+}
+
+export function sealParkedPageIfIdle(doc: Document, resourceScopeId: string) {
+  const container = doc.getElementById('app');
+  if (!container || !doc.documentElement.inert) return false;
+  const idle: unknown = Reflect.get(container, readSessionActivity);
+  return (
+    typeof idle === 'function' &&
+    idle() === true &&
+    sealIdlePageWrites(container, resourceScopeId)
+  );
 }
 
 export function queuePageNavigation(doc: Document) {

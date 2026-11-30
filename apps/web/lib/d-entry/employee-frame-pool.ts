@@ -13,6 +13,7 @@ export type EmployeeFrame = EmployeeFrameRequest & {
   id: number;
   phase: FramePhase;
   lastUsed: number;
+  backgroundSource?: string;
 };
 
 export type EmployeeFramePool = {
@@ -28,6 +29,7 @@ export function emptyEmployeeFramePool(): EmployeeFramePool {
 
 type FrameAction =
   | { type: 'select'; request: EmployeeFrameRequest }
+  | { type: 'prewarm'; request: EmployeeFrameRequest; source: string }
   | { type: 'ready'; id: number }
   | { type: 'invalidate'; id: number }
   | { type: 'joined'; id: number; confirmed: boolean }
@@ -117,6 +119,37 @@ export function updateEmployeeFramePool(
 ): EmployeeFramePool {
   if (action.type === 'select')
     return advance({ ...pool, wanted: action.request });
+  if (action.type === 'prewarm') {
+    const request = action.request;
+    if (
+      pool.wanted ||
+      pool.visible === undefined ||
+      !request.selection.threadId ||
+      pool.frames.length >= employeeFrameLimit ||
+      pool.frames.some(
+        (frame) =>
+          frame.phase !== 'ready' ||
+          frame.selection.workspaceId !== request.selection.workspaceId ||
+          sameEmployee(frame, request),
+      )
+    )
+      return pool;
+    const id = pool.sequence + 1;
+    return {
+      ...pool,
+      sequence: id,
+      frames: [
+        ...pool.frames,
+        {
+          ...request,
+          id,
+          phase: 'opening',
+          lastUsed: id,
+          backgroundSource: action.source,
+        },
+      ],
+    };
+  }
   if (action.type === 'reset')
     return { sequence: pool.sequence, frames: pool.frames.map(closeFrame) };
 
