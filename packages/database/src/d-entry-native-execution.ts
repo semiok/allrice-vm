@@ -242,6 +242,7 @@ export type DEntryNativeRunCandidate = Readonly<{
   organizationId: string;
   workspaceId: string;
   ownerId: string;
+  accountAttributed?: boolean;
   prompt: z.infer<typeof prompt>;
   attempt: z.infer<typeof attempt>;
 }>;
@@ -278,9 +279,10 @@ export type DEntryNativeRunJournalOwner = Readonly<{
 function matchesRunScope(
   run: DEntryNativeRunCandidate['prompt'],
   execution: DEntryNativeRunCandidate['attempt'],
+  accountAttributed = false,
 ) {
   if (
-    run.adapterId !== execution.profile ||
+    (!accountAttributed && run.adapterId !== execution.profile) ||
     !execution.contributingRequestIds.includes(run.nativeRequestId)
   )
     return false;
@@ -300,13 +302,14 @@ function matchesRunScope(
 function isDeliveryAttempt(
   run: DEntryNativeRunCandidate['prompt'],
   execution: DEntryNativeRunCandidate['attempt'],
+  accountAttributed = false,
 ) {
   return (
     run.source !== 'dsh-native-schedule' &&
     execution.kind === 'assistant' &&
     execution.turn !== null &&
     execution.turn > 0 &&
-    matchesRunScope(run, execution)
+    matchesRunScope(run, execution, accountAttributed)
   );
 }
 
@@ -372,7 +375,9 @@ function journalRootScope(
     : sql`e.payload->>'parentSessionId'`;
   return sql`(
     (
-      t.d_entry_native_root->>'nativeSessionId'=(${root})
+      ${candidate ? candidate.accountAttributed !== true : sql`b.run_id is null`}
+      and ${candidate ? sql`${candidate.prompt.employeeRelease}=${owner.employeeRelease}` : sql`r.execution_spec->>'employeeRelease'=${owner.employeeRelease}`}
+      and t.d_entry_native_root->>'nativeSessionId'=(${root})
       and (t.d_entry_native_root->>'forkedFromNativeSessionId') is not distinct from (${fork})
       and t.d_entry_native_root#>>'{host,binding,vmId}'=${owner.vmId}
       and t.d_entry_native_root#>>'{host,binding,organizationId}'=${owner.organizationId}
@@ -514,14 +519,17 @@ export async function listDEntryNativeRunCandidates(
       organization_id: string;
       workspace_id: string;
       owner_id: string;
+      account_attributed: boolean;
       prompt: unknown;
       attempt: unknown;
     }[]
   >`
     select r.id as run_id, r.organization_id, r.workspace_id, r.owner_id,
+      b.run_id is not null as account_attributed,
       e.id as execution_id, e.sequence, r.execution_spec as prompt, e.payload as attempt
     from allrice_runs r
     join allrice_run_events e on e.run_id=r.id and e.event_type='step.started'
+    left join allrice_d_entry_business_run_origins b on b.run_id=r.id
     join person_virtual_machines v on v.person_id=r.owner_id
       and v.organization_id=r.organization_id
     join allrice_chat_sessions t on t.organization_id=r.organization_id
@@ -537,7 +545,6 @@ export async function listDEntryNativeRunCandidates(
         personId: owner.personId,
         vmId: owner.vmId,
         employeeInstanceId: owner.employeeInstanceId,
-        employeeRelease: owner.employeeRelease,
       })}
       and r.execution_spec->>'source' in ('dsh-native-prompt','dsh-native-delegation','dsh-native-schedule')
       and e.payload->>'source'='dsh-native-attempt'
@@ -566,7 +573,7 @@ export async function listDEntryNativeRunCandidates(
       !source.success ||
       !step.success ||
       source.data.personId !== row.owner_id ||
-      !matchesRunScope(source.data, step.data) ||
+      !matchesRunScope(source.data, step.data, row.account_attributed) ||
       !belongsToRetainedDisk(step.data, owner)
     )
       return [];
@@ -577,6 +584,7 @@ export async function listDEntryNativeRunCandidates(
         organizationId: row.organization_id,
         workspaceId: row.workspace_id,
         ownerId: row.owner_id,
+        accountAttributed: row.account_attributed,
         prompt: source.data,
         attempt: step.data,
       },
@@ -610,7 +618,8 @@ async function checkCurrentRunJournal(
     prompt.personId !== owner.personId ||
     prompt.vmId !== owner.vmId ||
     prompt.employeeInstanceId !== owner.employeeInstanceId ||
-    prompt.employeeRelease !== owner.employeeRelease ||
+    (!candidate.accountAttributed &&
+      prompt.employeeRelease !== owner.employeeRelease) ||
     !belongsToRetainedDisk(candidate.attempt, owner)
   )
     return false;
@@ -678,7 +687,7 @@ export async function assertDEntryNativeDeliveryRun(
     attempt,
   } = candidate;
   if (
-    !isDeliveryAttempt(prompt, attempt) ||
+    !isDeliveryAttempt(prompt, attempt, candidate.accountAttributed) ||
     attempt.leaseEpoch !== owner.leaseEpoch ||
     attempt.vmInstanceId !== owner.vmInstanceId
   )
@@ -746,7 +755,11 @@ export async function publishDEntryNativeRunTerminal(
     candidate;
   if (
     candidate.prompt.personId !== ownerId ||
-    !matchesRunScope(candidate.prompt, candidate.attempt) ||
+    !matchesRunScope(
+      candidate.prompt,
+      candidate.attempt,
+      candidate.accountAttributed,
+    ) ||
     candidate.attempt.sessionId !== end.sessionId ||
     (candidate.attempt.turn !== null && candidate.attempt.turn !== end.turn) ||
     (candidate.attempt.kind !== 'session-title' &&

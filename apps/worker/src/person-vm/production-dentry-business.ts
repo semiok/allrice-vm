@@ -73,6 +73,7 @@ export type NativeModelBusinessAdmission = Readonly<{
   withConfirmedMemory<T>(
     signal: AbortSignal,
     use: (index: string, tx: BusinessTransaction) => Promise<T>,
+    codex?: ModelDispatchAuthority['codex'],
   ): Promise<T>;
 }>;
 
@@ -405,7 +406,7 @@ export function createProductionDEntryBusiness(input: {
             },
             dispatch?.transaction,
           ),
-        withConfirmedMemory: (active, use) =>
+        withConfirmedMemory: (active, use, codex) =>
           withModelDispatch(
             request,
             call,
@@ -421,6 +422,7 @@ export function createProductionDEntryBusiness(input: {
               const index = renderMemoryIndexV2(
                 rows.map(({ summary }) => ({ summary, hasDetails: false })),
               );
+              if (codex) await lockNativeMemoryCodexDispatch(tx, codex);
               return use(index, tx);
             },
           ),

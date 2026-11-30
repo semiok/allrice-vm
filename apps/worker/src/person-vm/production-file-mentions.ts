@@ -1,3 +1,6 @@
+import { createHash } from 'node:crypto';
+import { z } from 'zod';
+import type { NativeScheduledMessage } from '../native-web/owner.js';
 import type {
   BusinessTransaction,
   NativeModelBusinessAdmission,
@@ -50,6 +53,7 @@ function collectMentions(
   messages: Messages,
   adopted: ReadonlySet<string>,
   trustedOrigins: ReadonlySet<string>,
+  scheduled: ReadonlyMap<string, string>,
 ) {
   // A native turn can adopt several queued or steered messages. Only the
   // already-proven occurrences may trigger sourcing, not retained history.
@@ -68,16 +72,36 @@ function collectMentions(
   };
   try {
     for (const [index, message] of messages.entries()) {
-      if (
-        message.role !== 'user' ||
-        message.source?.kind !== 'user' ||
-        !message.id ||
-        !adopted.has(message.id)
-      )
-        continue;
-      for (const block of message.content) {
-        if (block?.type !== 'text' || typeof block.text !== 'string') continue;
-        for (const line of block.text.split('\n')) {
+      if (message.role !== 'user' || !message.id) continue;
+      const texts: string[] = [];
+      const scheduleDigest = scheduled.get(message.id);
+      if (message.source?.kind === 'schedule' && scheduleDigest !== undefined) {
+        const body = message.content[0];
+        if (
+          message.content.length !== 1 ||
+          body?.type !== 'text' ||
+          createHash('sha256').update(body.text).digest('hex') !==
+            scheduleDigest
+        )
+          throw deny();
+        const encoded = body.text.split('\n')[2];
+        const marker = 'reminders_json: ';
+        if (!encoded?.startsWith(marker)) throw deny();
+        for (const { reminder_prompt } of z
+          .array(
+            z.object({
+              reminder_prompt: z.string(),
+            }),
+          )
+          .parse(JSON.parse(encoded.slice(marker.length))))
+          texts.push(reminder_prompt);
+      } else if (message.source?.kind === 'user' && adopted.has(message.id)) {
+        for (const block of message.content)
+          if (block?.type === 'text' && typeof block.text === 'string')
+            texts.push(block.text);
+      }
+      for (const text of texts) {
+        for (const line of text.split('\n')) {
           const mention = decodeEmployeeFileMention(line.trim());
           if (mention) {
             add(index + ':' + encodeEmployeeFileMention(mention), {
@@ -140,8 +164,17 @@ export function createProductionFileMentionContext(
     adopted: ReadonlySet<string>,
     signal: AbortSignal,
     business?: NativeModelBusinessAdmission,
+    reminders: readonly NativeScheduledMessage[] = [],
   ): Promise<PreparedModelReferences | undefined> => {
-    const mentions = collectMentions(messages, adopted, trustedOrigins);
+    const scheduled = new Map(
+      reminders.map(({ messageId, digest }) => [messageId, digest]),
+    );
+    const mentions = collectMentions(
+      messages,
+      adopted,
+      trustedOrigins,
+      scheduled,
+    );
     if (!mentions.length) return;
     const { context } = call;
     const { workspaceId } = context;

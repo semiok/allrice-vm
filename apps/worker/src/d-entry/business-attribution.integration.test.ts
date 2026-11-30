@@ -1,6 +1,7 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   makeObjectKey,
+  encodeEmployeeFileMention,
   type DEntryEmployeeSessionBinding,
 } from '@allrice/contracts';
 import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
@@ -26,6 +27,7 @@ import {
 } from '../../../../packages/database/src/runtime.fixture.ts';
 import { createEmployeeSessionAuthority } from '../native-web/employee-session-authority.js';
 import { createProductionDEntryBusiness } from '../person-vm/production-dentry-business.js';
+import { createProductionFileMentionContext } from '../person-vm/production-file-mentions.js';
 import { createDEntryBusinessScheduleRetirement } from './business-schedule-retirement.js';
 
 const suite =
@@ -319,7 +321,7 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
         {
           source: 'dsh-native-prompt',
           personId: f.host.personId,
-          employeeRelease: callA.employeeRelease,
+          employeeRelease: randomUUID(),
           loginSessionId: callA.context.sessionId,
           adapterId: callA.native.profile,
           nativeRequestId: inherited,
@@ -637,7 +639,91 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
           sourceId: published.sourceId,
         },
       });
+      const reference = await f.business.enterpriseReference(
+        b,
+        published.revisionId,
+        signal,
+      );
+      const scheduled = f.request(f.b.address, {
+        kind: 'schedule',
+        scheduleId: 'native-schedule',
+        messageId: 'scheduled-message',
+      });
+      const proposed = f.call(f.b);
+      const call = {
+        ...proposed,
+        native: {
+          ...proposed.native,
+          scheduledOnly: true as const,
+          scheduledMessageIds: ['scheduled-message'],
+        },
+      };
+      await f.issue(scheduled, call);
+      const admission = await f.business.bindModel(scheduled, call, signal);
+      const mention = encodeEmployeeFileMention({
+        threadId: f.b.address.threadId,
+        label: 'source.txt',
+        pin: {
+          kind: 'material',
+          sourceId: published.sourceId,
+          revisionId: published.revisionId,
+          revision: reference.selection.revision,
+          checksum: reference.object.checksum,
+        },
+      });
+      const frame =
+        '[SCHEDULE REMINDER BATCH]\nNative framing\nreminders_json: ' +
+        JSON.stringify([
+          { schedule_id: 'native-schedule', reminder_prompt: mention },
+        ]);
+      const nativeMessage = {
+        id: 'scheduled-message',
+        role: 'user' as const,
+        source: { kind: 'schedule' as const },
+        content: [{ type: 'text' as const, text: frame }],
+      };
+      const receipt = [
+        {
+          messageId: nativeMessage.id,
+          scheduleIds: ['native-schedule'],
+          digest: createHash('sha256').update(frame).digest('hex'),
+        },
+      ];
+      const parse = createProductionFileMentionContext(
+        runtimeFixtureStorage(db),
+      );
+      const prepared = await parse(
+        call,
+        [nativeMessage],
+        new Set(),
+        signal,
+        admission,
+        receipt,
+      );
+      expect(JSON.stringify(prepared?.messages)).toContain(
+        'employee-shared content',
+      );
+      await expect(
+        parse(
+          call,
+          [
+            {
+              ...nativeMessage,
+              content: [{ type: 'text', text: frame + '\nextra' }],
+            },
+          ],
+          new Set(),
+          signal,
+          admission,
+          receipt,
+        ),
+      ).rejects.toThrow();
       await db`update allrice_knowledge_sources set status='archived' where id=${published.sourceId}`;
+      const dispatch = vi.fn(async () => {});
+      await expect(
+        prepared?.withCurrent(signal, undefined, dispatch),
+      ).rejects.toThrow();
+      expect(dispatch).not.toHaveBeenCalled();
       await expect(
         f.business.enterpriseReference(b, published.revisionId, signal),
       ).rejects.toThrow();

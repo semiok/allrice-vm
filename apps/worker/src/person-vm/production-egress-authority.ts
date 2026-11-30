@@ -38,7 +38,9 @@ export function createProductionEgressAuthority(input: {
   startup: {
     catalog(binding: PersonVmBinding, employeeInstanceId: string): Catalog;
   };
-  modelAuthority: Pick<ModelGatewayAuthority, 'assertCall'>;
+  modelAuthority: Pick<ModelGatewayAuthority, 'assertCall'> & {
+    hasAccountAttribution?(binding: ModelCallBinding): boolean;
+  };
   modelRoute:
     | Pick<ModelCallBinding, 'provider' | 'model'>
     | ((call: ModelCallBinding) => boolean);
@@ -127,7 +129,8 @@ export function createProductionEgressAuthority(input: {
           employeeInstanceId: endpoint.employeeInstanceId,
           threadId: call.allriceThreadRef,
         };
-        if (!call.native.scheduledOnly) {
+        const account = input.modelAuthority.hasAccountAttribution?.(call);
+        if (!account && !call.native.scheduledOnly) {
           const pin = await getDEntryNativeRootPin(context, selection);
           active.throwIfAborted();
           if (
@@ -143,11 +146,11 @@ export function createProductionEgressAuthority(input: {
           )
             throw denied();
         }
-        // Scheduled calls prove the same exact pin without a browser login.
-        // Both paths must still prove the actual attempt and configured route.
+        // Account and legacy schedule bindings carry their own authenticated
+        // origin proof. Every route checks the exact observed attempt.
         await input.modelAuthority.assertCall(call, active);
         active.throwIfAborted();
-        if (!call.native.scheduledOnly) {
+        if (!account && !call.native.scheduledOnly) {
           await requireCurrentWorkspaceWriteAuthority(
             context,
             selection.workspaceId,

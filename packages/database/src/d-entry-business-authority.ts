@@ -26,6 +26,7 @@ import { DataAccessError } from './data.ts';
 import type { DEntryHistoryRootPin } from './d-entry-native-root.ts';
 import { readDEntryReleasePolicy } from './d-entry-release-policy.ts';
 import { getEmployeeInstance } from './employees/employee-instances.ts';
+import { lockEmployeeMemoryOrder } from './employee-memory-management.ts';
 import {
   readReferenceSelection,
   ReferenceRuntimeError,
@@ -426,18 +427,19 @@ export async function recordDEntryBusinessRunOrigin(
   if (!matched) return deny();
 }
 
-export function readDEntryBusinessMemory(
+export async function readDEntryBusinessMemory(
   tx: TransactionSql,
   scope: DEntryBusinessScope,
   memoryId?: string,
 ) {
+  await lockEmployeeMemoryOrder(tx, scope.memoryScope);
   return tx<
     { id: string; summary: string; details: string | null; revision: number }[]
   >`
     select m.id,m.summary,${memoryId ? tx`m.details` : tx`null::text as details`},m.revision
     from allrice_memories m where ${personalMemoryIndexReadPredicate(tx, scope.memoryScope)}
-      and (${memoryId ?? null}::uuid is null or m.id=${memoryId ?? null})
-    order by m.updated_at desc,m.id limit 100`;
+      and m.summary is not null and (${memoryId ?? null}::uuid is null or m.id=${memoryId ?? null})
+    order by m.updated_at desc,m.id limit 100 for share of m`;
 }
 
 export async function readDEntryBusinessReference(

@@ -443,6 +443,7 @@ type Installed = Awaited<
   ReturnType<ProductionNativeModelExecution['attach']>
 > & {
   assertCall: ModelGatewayAuthority['assertCall'];
+  hasAccountAttribution(call: ModelCallBinding): boolean;
   withScheduledDispatch: NonNullable<
     ModelGatewayAuthority['withScheduledDispatch']
   >;
@@ -496,6 +497,9 @@ export function createProductionNativeModelExecution(
 
   return {
     authority: {
+      hasAccountAttribution(call) {
+        return installed?.hasAccountAttribution(call) ?? false;
+      },
       async assertCall(call, signal) {
         if (!installed) return reject();
         await installed.assertCall(call, signal);
@@ -2610,6 +2614,8 @@ export function createProductionNativeModelExecution(
           if (!entry.delivery) return reject();
           const active = AbortSignal.any([signal, entry.delivery, entry.route]);
           if (dispatch) {
+            const { codex } = dispatch.authority;
+            if ((call.provider === 'openai-codex') !== !!codex) return reject();
             await entry.business.withConfirmedMemory(
               active,
               async (document, tx) => {
@@ -2619,6 +2625,7 @@ export function createProductionNativeModelExecution(
                   tx as unknown as ReturnType<typeof getDatabase>,
                 );
               },
+              codex,
             );
             return;
           }
@@ -2700,6 +2707,14 @@ export function createProductionNativeModelExecution(
       }
       let closing: Promise<void> | undefined;
       const owner: Installed = {
+        hasAccountAttribution(call) {
+          const entry = calls.get(call.native.callId);
+          return (
+            !!entry?.business &&
+            !entry.revokedAt.aborted &&
+            JSON.stringify(entry.call) === JSON.stringify(call)
+          );
+        },
         assertCall,
         withScheduledDispatch,
         confirmStopped: input.confirmTransportStopped,
@@ -2783,6 +2798,7 @@ export function createProductionNativeModelExecution(
             new Set(entry.prompts.map(({ messageId }) => messageId)),
             active,
             entry.business,
+            entry.business ? entry.scheduled : undefined,
           );
         },
         async withMemoryIndex(call, signal, authority, start) {

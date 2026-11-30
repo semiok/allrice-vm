@@ -46,7 +46,9 @@ async function closeSources(
  * delivery of each call reference to its Guest stream, and installation proof
  * for the exact employee and VM epoch. It cannot come from a browser payload. */
 export interface ProductionNativeModelExecution {
-  authority: ModelGatewayAuthority;
+  authority: ModelGatewayAuthority & {
+    hasAccountAttribution?(binding: ModelCallBinding): boolean;
+  };
   attach(
     host: HostInput,
     input: {

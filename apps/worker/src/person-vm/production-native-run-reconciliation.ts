@@ -67,10 +67,10 @@ async function reconcileDeliveries(
       const candidate = candidates
         .reverse()
         .find(
-          ({ attempt, prompt }) =>
+          ({ attempt, prompt, accountAttributed }) =>
             attempt.nativeInstanceId === owner.nativeInstanceId &&
             attempt.profile === owner.modelAdapterId &&
-            prompt.adapterId === owner.modelAdapterId &&
+            (accountAttributed || prompt.adapterId === owner.modelAdapterId) &&
             attempt.sessionId === offer.sessionId &&
             attempt.turn === offer.turn &&
             attempt.cursor === offer.cursor &&
@@ -214,7 +214,8 @@ export async function reconcileNativeRunTerminals(
         if (active.aborted) break;
         const { attempt, prompt } = candidate;
         if (
-          prompt.adapterId !== owner.modelAdapterId ||
+          (!candidate.accountAttributed &&
+            prompt.adapterId !== owner.modelAdapterId) ||
           attempt.profile !== owner.modelAdapterId ||
           attempt.nativeInstanceId !== owner.nativeInstanceId ||
           attempt.vmInstanceId !== scope.vmInstanceId ||

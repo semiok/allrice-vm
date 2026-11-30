@@ -102,12 +102,15 @@ function fixture() {
   };
   const catalog = vi.fn(() => published);
   const assertCall = vi.fn<ModelGatewayAuthority['assertCall']>();
+  const hasAccountAttribution = vi
+    .fn<(call: ModelCallBinding) => boolean>()
+    .mockReturnValue(false);
   assertCall.mockResolvedValue(undefined);
   db.pin.mockResolvedValue(pin);
   db.session.mockResolvedValue(undefined);
   const owner = createProductionEgressAuthority({
     startup: { catalog },
-    modelAuthority: { assertCall },
+    modelAuthority: { assertCall, hasAccountAttribution },
     modelRoute: route,
     lifetime: lifetime.signal,
   });
@@ -120,6 +123,7 @@ function fixture() {
     published,
     catalog,
     assertCall,
+    hasAccountAttribution,
     revoked,
     lifetime,
   };
@@ -217,6 +221,22 @@ it('rejects changed person, organization, generation and route at registration',
       EgressError,
     );
   expect(db.pin).not.toHaveBeenCalled();
+});
+
+it('uses the exact live account proof without requiring an old employee profile root', async () => {
+  const f = fixture();
+  const admitted = issued(f);
+  f.hasAccountAttribution.mockImplementation((call) => call === admitted.call);
+  db.pin.mockRejectedValue(new DataAccessError('not_found'));
+  await expect(admitted.allow()).resolves.toBeUndefined();
+  expect(f.assertCall).toHaveBeenCalledWith(
+    admitted.call,
+    expect.any(AbortSignal),
+  );
+  expect(db.pin).not.toHaveBeenCalled();
+  expect(db.session).not.toHaveBeenCalled();
+  await expect(issued(f).allow()).rejects.toMatchObject({ code: 'DENIED' });
+  expect(db.pin).toHaveBeenCalledTimes(1);
 });
 
 it('rejects the wrong workspace, root, VM or current employee configuration', async () => {
