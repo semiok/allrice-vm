@@ -1078,12 +1078,24 @@ suite('A8 managed account transport with genuine rc.2', () => {
         await editor(roots[0]!).waitFor();
         await page.evaluate(() => history.forward());
         await editor(roots[1]!).waitFor();
+        queued.id = randomUUID();
+        cancelled = false;
         await writeFile(join(host.root, 'fixture-plugin', 'release-b'), '');
         await editor(roots[1]!).fill('请整理这周的数据。');
         await page
           .getByRole('button', { name: '发送消息', exact: true })
           .click();
         await page.getByText(/A6-b-complete/).waitFor();
+        const dockQueue = page
+          .locator('[data-composer-dock]')
+          .getByLabel('任务队列', { exact: true });
+        await dockQueue.getByText('排队中', { exact: true }).waitFor();
+        expect(await queue.count()).toBe(1);
+        await dockQueue
+          .getByRole('button', { name: '取消', exact: true })
+          .click();
+        await dockQueue.waitFor({ state: 'hidden' });
+        expect(cancelled).toBe(true);
         expect(sockets).toEqual(['/api/v1/d-entry/account-mux']);
         expect(await page.locator('iframe').count()).toBe(0);
         for (const name of ['企业资料', '交付成果', '记忆', '能力']) {
