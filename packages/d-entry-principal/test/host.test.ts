@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
+import { createRequire } from 'node:module';
 import { setImmediate as nextTurn } from 'node:timers/promises';
+import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { z } from 'zod';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import { RemoteError, remoteErrorOf } from '@deepseek-ai/dsh-typert-protocol';
 import * as PrincipalHost from '@allrice/d-entry-principal/host';
@@ -51,26 +52,25 @@ async function close(
 
 it('keeps the native terminal reservation while a create or login cleanup is still in flight', async () => {
   const fixture = await setup();
-  const local = fixture.host.typert.local;
-  const lookup = local.get.bind(local);
-  const methods = new Set(['terminal/create', 'terminal/close']);
-  const lookupSpy = vi.spyOn(local, 'get').mockImplementation((endpoint) =>
-    methods.has(endpoint)
-      ? {
-          id: `@deepseek-ai/dsh-fixture#${endpoint}`,
-          namespace: 'terminal',
-          method: endpoint.slice('terminal/'.length),
-          service: 'terminalController',
-          invocation: { kind: 'direct' },
-          parameters: [],
-          result: {
-            mode: 'strict',
-            typeSymbol: 'FixtureTerminal',
-            create: () => z.unknown(),
-          },
-        }
-      : lookup(endpoint),
+  const web = createRequire(
+    new URL('../../../apps/web/package.json', import.meta.url),
   );
+  const { TYPERT } = await import(
+    pathToFileURL(
+      web.resolve('@deepseek-ai/dsh-api-terminal-controller/typert'),
+    ).href
+  );
+  fixture.host.typert.register(TYPERT);
+  const terminal = {
+    id: 'fixture-pty',
+    title: 'Shell',
+    cwd: '/work',
+    shell: { path: '/bin/sh', name: 'sh', args: [] },
+    cols: 80,
+    rows: 24,
+    state: 'running',
+    exitCode: null,
+  };
   const beforeCreate = deferred(),
     finishCreate = deferred();
   const beforeCleanupProof = deferred(),
@@ -100,7 +100,7 @@ it('keeps the native terminal reservation while a create or login cleanup is sti
           await finishCreate.promise;
         }
         allocated = true;
-        return { state: 'running' };
+        return terminal;
       }
       if (request.method === 'close') {
         if (blockCleanup) {
@@ -113,7 +113,7 @@ it('keeps the native terminal reservation while a create or login cleanup is sti
       if (request.method === 'list') {
         beforeCleanupProof.resolve();
         await finishCleanupProof.promise;
-        return allocated ? [{ id: 'fixture-pty' }] : [];
+        return allocated ? [terminal] : [];
       }
       throw Error('Unexpected native terminal method');
     });
@@ -134,6 +134,7 @@ it('keeps the native terminal reservation while a create or login cleanup is sti
     );
     const iterator = handle[Symbol.asyncIterator]();
     expect(await iterator.next()).toMatchObject({ value: { type: 'opened' } });
+    let joined: Promise<void> | undefined;
     const run = (endpoint: 'terminal/create' | 'terminal/close') =>
       TYPERT_REMOTE.methods['allricePrincipal/invokeScoped'].invoke(
         fixture.node.remote,
@@ -150,18 +151,25 @@ it('keeps the native terminal reservation while a create or login cleanup is sti
         },
         signal,
       );
-    return { run, join: () => close(handle, iterator) };
+    return { run, join: () => (joined ??= close(handle, iterator)) };
   }
+  const first = await login();
+  const other = await login();
   try {
-    const first = await login();
-    const other = await login();
     expect(await other.run('terminal/create')).toMatchObject({
       ok: false,
       error: { code: 'gateway/lookup-not-found' },
     });
     agentLoaded = true;
     const creating = first.run('terminal/create');
-    await beforeCreate.promise;
+    await Promise.race([
+      beforeCreate.promise,
+      creating.then((result) => {
+        throw Error('Native terminal creation did not reach the fixture', {
+          cause: result,
+        });
+      }),
+    ]);
     expect(await other.run('terminal/close')).toMatchObject({ ok: true });
     expect(await other.run('terminal/create')).toMatchObject({
       ok: false,
@@ -190,7 +198,7 @@ it('keeps the native terminal reservation while a create or login cleanup is sti
   } finally {
     finishCreate.resolve();
     finishCleanupProof.resolve();
-    lookupSpy.mockRestore();
+    await Promise.allSettled([first.join(), other.join()]);
     invokeSpy.mockRestore();
   }
 }, 10_000);
