@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import { RemoteError, remoteErrorOf } from '@deepseek-ai/dsh-typert-protocol';
@@ -9,6 +10,7 @@ import {
   deferred,
   issue,
   observeNativeFollow,
+  summary,
 } from './host-fixture.js';
 
 type Fixture = Awaited<ReturnType<typeof hostFixture>>;
@@ -745,6 +747,155 @@ describe('public rc.2 Host issuer, generated faces and real in-process Node carr
     expect(fixture.catalog.pages).toHaveLength(0);
     expect(fixture.parent.signal.aborted).toBe(false);
   });
+
+  it.each(['cold', 'deleted', 'archived', 'reparented'] as const)(
+    'gates a followed child on catalog refresh after api-session/removed (%s)',
+    async (transition) => {
+      const fixture = await setup();
+      const parent = SessionId('root');
+      const child = SessionId('child');
+      const live = { ...summary(child, parent), cwd: '/work', running: true };
+      const other = summary('other');
+      fixture.catalog.items = [summary(parent), live, other];
+      const archivedSessionIds: SessionId[] = [];
+      fixture.host.provide('workspaceRegistry', { archivedSessionIds });
+
+      const control = TYPERT_REMOTE.methods[
+        'allricePrincipal/openScope'
+      ].invoke(fixture.node.remote, {
+        issue: { ...fixture.selected, access: 'page' },
+      });
+      const controlFrames = control[Symbol.asyncIterator]();
+      expect(await controlFrames.next()).toMatchObject({
+        value: { type: 'opened' },
+      });
+
+      const refreshEntered = deferred();
+      const allowRefresh = deferred();
+      const sendFirst = deferred();
+      const sendSecond = deferred();
+      const frameProduced = deferred();
+      const event = (seq: number) => ({
+        type: 'event' as const,
+        event: {
+          type: 'fixture.event',
+          seq,
+          time: 1,
+          data: {},
+          ignorable: true as const,
+        },
+      });
+      fixture.catalog.followFrames = async function* () {
+        await sendFirst.promise;
+        frameProduced.resolve();
+        yield event(1);
+        await sendSecond.promise;
+        yield event(2);
+      };
+
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        const followId = randomUUID();
+        const handle = TYPERT_REMOTE.methods[
+          'allricePrincipal/streamScoped'
+        ].invoke(fixture.node.remote, {
+          call: {
+            kind: 'page',
+            scopeId: fixture.selected.scopeId,
+            endpoint: 'session/follow',
+            followId,
+            args: {
+              request: {
+                address: {
+                  kind: 'subagent',
+                  childSessionId: child,
+                  parentSessionId: parent,
+                  mode: 'one-shot',
+                },
+              },
+            },
+          },
+        });
+        const frames = handle[Symbol.asyncIterator]();
+        expect(await frames.next()).toMatchObject({
+          value: { type: 'page-item', value: { type: 'snapshot' } },
+        });
+        const pending = frames.next();
+        let settled = false;
+        void pending.then(
+          () => {
+            settled = true;
+          },
+          () => {
+            settled = true;
+          },
+        );
+        fixture.catalog.beforeList = async () => {
+          refreshEntered.resolve();
+          await allowRefresh.promise;
+        };
+        // rc.2 keeps cwd-bearing cold records, including their parent and
+        // origin; its catalog also retains archived records.
+        const cold = {
+          ...live,
+          running: false,
+          ...(transition === 'reparented' && {
+            parentSessionId: other.sessionId,
+          }),
+        };
+        fixture.catalog.items = [summary(parent), other];
+        if (transition !== 'deleted') fixture.catalog.items.push(cold);
+        if (transition === 'archived') archivedSessionIds.push(child);
+
+        fixture.host.emit('api-session/removed', child);
+        await refreshEntered.promise;
+        sendFirst.resolve();
+        await frameProduced.promise;
+        await nextTurn();
+        expect(settled).toBe(false);
+        allowRefresh.resolve();
+
+        if (transition === 'cold') {
+          expect(await pending).toMatchObject({
+            value: { type: 'page-item', value: event(1) },
+          });
+          const periodic = vi.fn(async () => {});
+          fixture.catalog.beforeList = periodic;
+          await vi.advanceTimersByTimeAsync(5_000);
+          expect(periodic).toHaveBeenCalledTimes(1);
+          const next = frames.next();
+          sendSecond.resolve();
+          expect(await next).toMatchObject({
+            value: { type: 'page-item', value: event(2) },
+          });
+        } else {
+          sendSecond.resolve();
+          expect(await pending).toMatchObject({
+            value: {
+              type: 'page-error',
+              error: {
+                code: 'remote-access/denied',
+                details: {
+                  action: 'session/follow',
+                  reason: 'session-changed',
+                },
+              },
+            },
+          });
+          expect(await controlFrames.next()).toMatchObject({
+            value: { type: 'follow-revoked', followId },
+          });
+        }
+        await close(handle, frames);
+        await close(control, controlFrames);
+      } finally {
+        allowRefresh.resolve();
+        sendFirst.resolve();
+        sendSecond.resolve();
+        vi.useRealTimers();
+      }
+    },
+  );
 
   it('retains a transient catalog read error and performs a fresh lookup for the next page request', async () => {
     const fixture = await setup();
