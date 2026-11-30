@@ -330,8 +330,9 @@ export function createAccountHostSupervisor(input: {
     if (!status) {
       const after = await store.read(vm.personId);
       // An idle Host stays asleep until explicit foreground/scheduler demand.
-      if (after?.phase === 'stopped' && after.stopReason === 'crash')
-        return acquire(vm, checking);
+      if (after && after.phase !== 'stopped')
+        return { kind: 'waiting', host: after.key };
+      if (after?.stopReason === 'crash') return acquire(vm, checking);
       return { kind: 'wake-required' };
     }
     if (row.phase === 'running' && status.kind === 'ready')

@@ -282,6 +282,42 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
     expect(await store.confirmStopped(exited(key))).toBe(false);
   }, 20_000);
 
+  it('reports the replacement when a demand wins between retirement and the reconciliation read', async () => {
+    const store = createDEntryAccountHostStore(fixture.db);
+    const vm = await makeVm();
+    const { port, jobs } = stubProcess();
+    const demand = createAccountHostSupervisor({
+      store,
+      process: port,
+      lifetime: signal(),
+    });
+    const initial = await demand.acquire(vm, signal());
+    if (initial.kind !== 'ready') throw Error('missing Host');
+    jobs.set(initial.host.generation, {
+      kind: 'stopped',
+      proof: exited(initial.host),
+    });
+    let replacement: Awaited<ReturnType<typeof demand.acquire>> | undefined;
+    const reading = {
+      ...store,
+      async read(personId: string) {
+        const row = await store.read(personId);
+        if (row?.phase !== 'stopped') return row;
+        replacement = await demand.acquire(vm, signal());
+        return store.read(personId);
+      },
+    };
+    const watcher = createAccountHostSupervisor({
+      store: reading,
+      process: port,
+      lifetime: signal(),
+    });
+    const observed = await watcher.reconcile(vm, signal());
+    expect(replacement?.kind).toBe('ready');
+    expect(observed).toEqual({ ...replacement, kind: 'waiting' });
+    expect(port.launch).toHaveBeenCalledTimes(2);
+  }, 20_000);
+
   it('recovers each execution phase without reissuing an unknown dispatch or external effect', async () => {
     const store = createDEntryAccountHostStore(fixture.db);
     const { vm, origin } = await bindSession();
