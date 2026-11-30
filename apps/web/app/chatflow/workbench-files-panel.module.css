@@ -247,7 +247,10 @@
 .error {
   flex: none;
   margin-inline: var(--ar-space-5, 20px);
-  font: var(--ar-font-body, 400 14px/22px var(--dsw-font-family, sans-serif));
+  font-size: var(
+    --dsw-font-s-14-font-size,
+    var(--dsw-font-markdown-base-font-size)
+  );
   color: var(--ar-danger-text, var(--dsw-alias-state-error-primary));
   background: color-mix(
     in srgb,
