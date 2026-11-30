@@ -881,10 +881,24 @@ export function createDEntryTaskQueue(
             and (${thread}::uuid is null or q.thread_id=${thread})
             and q.state in ${tx(['queued', ...active])} and q.position>${after}::bigint
           order by q.position limit 101`;
-        // A read can race expiry or withdrawal. Recheck before returning its
-        // private view without acquiring the cancellation path's write locks.
+        // Check the whole page at a fresh read snapshot. Account views can
+        // span other workspaces, so a valid login scope alone does not suffice.
         if (!(await readContentPrincipal(access, tx))) return deny();
         const page = tasks.slice(0, 100);
+        if (page.length) {
+          const current = await tx`
+            select q.id from allrice_d_entry_task_queue q
+            where q.id in ${tx(page.map(({ id }) => id))} and ${visible(tx, context)}
+              and exists (
+                select 1 from allrice_sessions login
+                join allrice_users person on person.id=login.user_id and person.status='active'
+                join allrice_organizations organization on organization.id=q.organization_id
+                  and organization.archived_at is null
+                where login.id=${context.sessionId} and login.user_id=q.person_id
+                  and login.revoked_at is null and login.expires_at>clock_timestamp()
+              )`;
+          if (current.length !== page.length) return deny();
+        }
         return DEntryTaskQueueViewSchema.parse({
           activeLimit: quota?.active_limit ?? D_ENTRY_DEFAULT_ACTIVE_TASK_LIMIT,
           tasks: page.map((row) => ({
