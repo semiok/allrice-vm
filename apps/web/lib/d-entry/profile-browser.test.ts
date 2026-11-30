@@ -2,14 +2,140 @@ import { createHash } from 'node:crypto';
 import { afterEach, expect, it, vi } from 'vitest';
 import {
   EmployeeProfileBundleTimeout,
+  nativeProfileDocument,
   profileBundleReference,
   readProfileBundle,
   releasedBundleResolver,
 } from './profile-browser';
+import { pageCompletion } from './page-carrier';
+import {
+  pageThreadScope,
+  pageThreadSwitchCancel,
+  pageThreadSwitchPrepare,
+} from './page-messages';
 
 afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
+});
+
+it('fences the old plugin scope at thread switch prepare, before the native handoff arrives', async () => {
+  const uuid = (suffix: number) =>
+    `10000000-0000-4000-8000-${String(suffix).padStart(12, '0')}`;
+  const scopeId = uuid(1);
+  const threadId = uuid(5);
+  const requestId = uuid(6);
+  const origin = 'https://allrice.test';
+  const parent = {};
+  const handlers = new Map<string, (event: MessageEvent) => void>();
+  vi.stubGlobal('parent', parent);
+  vi.stubGlobal('location', { origin });
+  vi.stubGlobal('window', {
+    addEventListener: (event: string, handle: (event: MessageEvent) => void) =>
+      handlers.set(event, handle),
+    removeEventListener: (event: string) => handlers.delete(event),
+    postMessage: vi.fn(),
+  });
+  const entry = {
+    id: 'test',
+    url: 'plugins/??test/client.js',
+    rev: 'revision',
+  };
+  const profile = nativeProfileDocument(
+    {
+      dataset: {
+        scopeId,
+        organizationId: uuid(2),
+        viewerId: uuid(3),
+        workspaceId: uuid(4),
+        employeeInstanceId: uuid(8),
+        threadId,
+        nativeSessionId: 'original-native',
+        sharedMux: '1',
+        bindingRef: 'binding',
+        graphRev: 'revision',
+      },
+      ownerDocument: {
+        getElementById: () => ({
+          textContent: JSON.stringify({
+            version: 1,
+            scopeReference: { scopeId },
+            bindingRef: 'binding',
+            graph: {
+              rev: 'revision',
+              release: { version: '0.2.1-rc.2' },
+              entries: [entry],
+              batches: [
+                {
+                  phase: 'bootstrap',
+                  url: entry.url,
+                  rev: entry.rev,
+                  entries: [entry.id],
+                },
+              ],
+            },
+            injections: [{ kind: 'global', name: '__DSH_BOOT__', value: {} }],
+          }),
+        }),
+      },
+    } as unknown as HTMLElement,
+    vi.fn(),
+    vi.fn(),
+    undefined,
+    vi.fn(),
+  );
+  const send = (type: string, data: object, isTrusted = true) => {
+    handlers.get('message')!({
+      data: { type, scopeId, ...data },
+      origin,
+      source: parent,
+      isTrusted,
+    } as unknown as MessageEvent);
+  };
+  try {
+    expect(
+      profile.resolveEmployeePluginSelection('original-native'),
+    ).toBeNull();
+    await profile.bootstrap(new AbortController().signal);
+    const prior = profile.resolveEmployeePluginSelection('original-native')!;
+    expect(prior.scope.threadId).toBe(threadId);
+    send(pageThreadSwitchPrepare, { requestId }, false);
+    expect(prior.signal.aborted).toBe(false);
+
+    send(pageThreadSwitchPrepare, { requestId });
+    expect(prior.signal.aborted).toBe(true);
+    expect(
+      profile.resolveEmployeePluginSelection('original-native'),
+    ).toBeNull();
+    expect(profile.resolveEmployeePluginSelection('next-native')).toBeNull();
+
+    send(pageThreadSwitchCancel, { requestId });
+    const restored = profile.resolveEmployeePluginSelection('original-native')!;
+    expect(restored.signal.aborted).toBe(false);
+    expect(restored.signal).not.toBe(prior.signal);
+    send(pageThreadSwitchPrepare, { requestId });
+    const nextThreadId = uuid(7);
+    send(pageThreadScope, {
+      issued: {
+        type: 'switched',
+        requestId,
+        scopeId: uuid(9),
+        threadId: nextThreadId,
+        nativeSessionId: 'next-native',
+      },
+    });
+    expect(
+      profile.resolveEmployeePluginSelection('original-native'),
+    ).toBeNull();
+    expect(
+      profile.resolveEmployeePluginSelection('next-native')?.scope.threadId,
+    ).toBe(nextThreadId);
+    expect(restored.signal.aborted).toBe(true);
+  } finally {
+    const closed = profile.close();
+    send(pageCompletion, { state: 'closed' });
+    await closed;
+  }
 });
 
 it('uses a public digest only for the exact graph resource and revision', () => {

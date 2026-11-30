@@ -298,8 +298,16 @@ return module.exports.createCarrierProbe(require);
   }, 50_000);
 
   it('returns to the same in-flight native turn and finishes the reply exactly once', async () => {
-    const { context, page, workbench, editor, panel, openPanel, inspect } =
-      await openWorkbench(1440, 'light', documentSession);
+    const {
+      context,
+      page,
+      workbench,
+      editor,
+      panel,
+      openPanel,
+      inspect,
+      prompts,
+    } = await openWorkbench(1440, 'light', documentSession);
     const fixture = join(host.root, 'fixture-plugin');
     try {
       const request = '请保持这次流式回复，不要重发。';
@@ -345,6 +353,8 @@ return module.exports.createCarrierProbe(require);
       expect(await workbench.getByText(request, { exact: true }).count()).toBe(
         1,
       );
+      expect(prompts).toHaveLength(1);
+      expect(prompts[0]).toContain(request);
       const after = await inspect();
       expect(after.mounted).toBe(documentSession);
       expect([...after.ids].sort()).toEqual([...before.ids].sort());
@@ -357,6 +367,7 @@ return module.exports.createCarrierProbe(require);
             request,
             complete,
             providerCalls: await readFile(join(fixture, 'turns'), 'utf8'),
+            promptCount: prompts.length,
           },
           null,
           2,

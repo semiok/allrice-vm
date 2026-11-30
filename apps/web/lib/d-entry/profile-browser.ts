@@ -267,6 +267,7 @@ export function nativeProfileDocument(
     scopeId,
     selection,
     lifetime: new AbortController(),
+    pluginLifetime: new AbortController(),
   };
   let pluginThreads = new Map<string, string>();
   if (nativeSessionId && selection.threadId)
@@ -293,6 +294,7 @@ export function nativeProfileDocument(
   const cancel = () => {
     lifetime.abort();
     authority.lifetime.abort();
+    authority.pluginLifetime.abort();
     earlyBundles?.cancel();
   };
   void done.promise.catch(() => {});
@@ -351,6 +353,7 @@ export function nativeProfileDocument(
       const { requestId } = data;
       const handoff = { requestId, drainsComplete: false };
       switching = handoff;
+      authority.pluginLifetime.abort();
       // A native write stays owned through consumption of its registration
       // header and response body, not just until the guest first replies.
       void Promise.allSettled(threadWrites).then(() => {
@@ -367,12 +370,13 @@ export function nativeProfileDocument(
       data.type === pageThreadSwitchCancel &&
       switching &&
       switching.requestId === data.requestId
-    )
+    ) {
       switching = undefined;
-    if (data.type === pageThreadScope)
-      applyThreadScope(data.issued, event.isTrusted);
+      authority.pluginLifetime = new AbortController();
+    }
+    if (data.type === pageThreadScope) applyThreadScope(data.issued);
   };
-  function applyThreadScope(issued: unknown, confirmedSource = true) {
+  function applyThreadScope(issued: unknown) {
     if (
       !onThreadScope ||
       lifetime.signal.aborted ||
@@ -390,14 +394,14 @@ export function nativeProfileDocument(
     const next = result.data;
     switching = undefined;
     authority.lifetime.abort();
+    authority.pluginLifetime.abort();
     authority = {
       scopeId: next.scopeId,
       selection: { ...selection, threadId: next.threadId },
       lifetime: new AbortController(),
+      pluginLifetime: new AbortController(),
     };
-    pluginThreads = new Map(
-      confirmedSource ? [[next.nativeSessionId, next.threadId]] : [],
-    );
+    pluginThreads = new Map([[next.nativeSessionId, next.threadId]]);
     try {
       onThreadScope(next);
       // Native consumers may reopen synchronously after reading EOF.
@@ -431,7 +435,7 @@ export function nativeProfileDocument(
       if (
         !published ||
         lifetime.signal.aborted ||
-        authority.lifetime.signal.aborted ||
+        authority.pluginLifetime.signal.aborted ||
         switching
       )
         return null;
@@ -445,7 +449,7 @@ export function nativeProfileDocument(
           employeeInstanceId: selection.employeeInstanceId,
           threadId,
         },
-        signal: authority.lifetime.signal,
+        signal: authority.pluginLifetime.signal,
       };
     },
     close: stop,
