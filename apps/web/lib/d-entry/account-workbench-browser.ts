@@ -55,6 +55,7 @@ export function createAccountWorkbenchBrowser(
   let closed: Promise<void> | undefined;
   let scheduleRead = 0;
   let restoreVisibility: (() => void) | undefined;
+  let reconnectCheck: AbortController | undefined;
 
   function cancel(reason?: 'sign-in' | 'denied') {
     if (signal.aborted) return;
@@ -79,6 +80,7 @@ export function createAccountWorkbenchBrowser(
       signal: active,
       body: JSON.stringify({ accountId, ...fields }),
     });
+    active.throwIfAborted();
     // A forbidden operation is distinct from a withdrawn account. The Host
     // sends the withdrawn account receipt on the account socket.
     if (reply.status === 401) cancel('sign-in');
@@ -89,6 +91,9 @@ export function createAccountWorkbenchBrowser(
 
   async function revalidate() {
     if (signal.aborted) return;
+    reconnectCheck?.abort();
+    const check = new AbortController();
+    reconnectCheck = check;
     if (!restoreVisibility) {
       const root = document.documentElement;
       const { inert } = root;
@@ -102,13 +107,14 @@ export function createAccountWorkbenchBrowser(
       };
     }
     try {
-      const reply = await request('status', { workspaceId });
+      const reply = await request('status', { workspaceId }, check.signal);
+      check.signal.throwIfAborted();
       if (reply.status === 403 || reply.status === 404) return cancel('denied');
       if (!reply.ok) return;
       const current = accountDirectorySchema.parse(await reply.json());
       signal.throwIfAborted();
-      directory.publish(current);
-      restoreVisibility?.();
+      check.signal.throwIfAborted();
+      if (directory.publish(current)) restoreVisibility?.();
     } catch {
       // A new admitted mux projection can restore visibility after a network loss.
     }
@@ -279,14 +285,14 @@ export function createAccountWorkbenchBrowser(
           )
             return;
           event.stopImmediatePropagation();
-          if (signal.aborted) return;
+          if (signal.aborted || socket !== connecting) return;
           try {
             const frame = accountFrameSchema.parse(
               JSON.parse(event.data.slice(accountFramePrefix.length)),
             );
             if (frame.type === 'revoked') cancel('denied');
-            else {
-              directory.publish(frame.directory);
+            else if (directory.publish(frame.directory)) {
+              reconnectCheck?.abort();
               restoreVisibility?.();
             }
           } catch {

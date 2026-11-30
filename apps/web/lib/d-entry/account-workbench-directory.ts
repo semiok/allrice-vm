@@ -43,7 +43,7 @@ export function createAccountDirectory(
 
   function publish(directory: AccountDirectory) {
     signal.throwIfAborted();
-    if (directory.revision <= revision) return;
+    if (directory.revision < revision) return false;
     if (
       directory.workspace.organizationId !== organizationId ||
       directory.workspace.viewerId !== viewerId ||
@@ -57,6 +57,7 @@ export function createAccountDirectory(
       )
     )
       throw Error('Account directory authority changed');
+    if (directory.revision === revision) return true;
     const workspace: Workspace = {
       ...directory.workspace,
       canAdminister: false,
@@ -75,6 +76,7 @@ export function createAccountDirectory(
     snapshot = { workspace, roots };
     for (const root of removed) root.controller.abort();
     listeners.forEach((listener) => listener());
+    return true;
   }
 
   signal.addEventListener(

@@ -336,6 +336,15 @@ export function bindEmployeeAccountWorkbench(
           if (signal.aborted) return;
           error = '暂时无法打开会话。';
           current.abort();
+          const retained = source === 'history' && activeRoot();
+          if (retained) {
+            const { workspaceId, employeeInstanceId, threadId } =
+              retained.target;
+            port.onSelectionCommitted?.(
+              { workspaceId, employeeInstanceId, threadId },
+              true,
+            );
+          }
           publish();
         };
         function open(target: DEntrySelectionInput) {
