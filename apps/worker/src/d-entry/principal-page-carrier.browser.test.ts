@@ -2788,17 +2788,6 @@ it
       await expect.poll(() => nativeEventOpens).toBe(1);
       const attempts = await getAttempts();
       expect(attempts).toBeGreaterThanOrEqual(3);
-      const setAutomationAppearance = (theme: 'light' | 'dark') =>
-        outerSidebar
-          ? page.evaluate((value) => {
-              const parent = window as Window & {
-                setFixtureAppearance?(value: string): void;
-              };
-              if (!parent.setFixtureAppearance)
-                throw Error('Missing fixture appearance writer');
-              parent.setFixtureAppearance(value);
-            }, theme)
-          : page.emulateMedia({ colorScheme: theme });
       await editor.waitFor();
       await workbench.locator('html').evaluate((_, offer) => {
         Reflect.apply(window.postMessage, parent, [offer, location.origin]);
@@ -3755,6 +3744,17 @@ it
       return;
     }
     if (automation) {
+      const setAutomationAppearance = (theme: 'light' | 'dark') =>
+        outerSidebar
+          ? page.evaluate((value) => {
+              const parent = window as Window & {
+                setFixtureAppearance?(value: string): void;
+              };
+              if (!parent.setFixtureAppearance)
+                throw Error('Missing fixture appearance writer');
+              parent.setFixtureAppearance(value);
+            }, theme)
+          : page.emulateMedia({ colorScheme: theme });
       const currentWorkbench = () =>
         page.locator('iframe:visible').contentFrame();
       const openManager = async () => {
