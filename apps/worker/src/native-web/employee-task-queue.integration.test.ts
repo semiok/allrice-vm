@@ -680,7 +680,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       ...witness(task),
       kind: 'checkpoint',
       checkpointId: 'native-checkpoint-1',
-      acceptance: acceptance(task),
+      acceptance: { ...acceptance(task), attemptId: randomUUID() },
     }));
     f.resume.mockImplementationOnce(async (task) => ({
       ...witness(task),

@@ -100,6 +100,7 @@ function assertWitness(task: DEntryTaskClaim, witness: Witness) {
   if (
     witness.executionId !== task.id ||
     witness.attemptId !== task.attempt?.attemptId ||
+    typeof witness.receiptId !== 'string' ||
     !witness.receiptId ||
     witness.receiptId.length > 256
   )
@@ -309,6 +310,7 @@ export function createEmployeeTaskDispatcher(input: {
         case 'checkpoint':
           if (
             !task.attempt ||
+            typeof observed.checkpointId !== 'string' ||
             !observed.checkpointId ||
             observed.checkpointId.length > 256
           )
@@ -322,7 +324,12 @@ export function createEmployeeTaskDispatcher(input: {
             throw Error('D_ENTRY_TASK_RECEIPT_MISMATCH');
           await dispatch(task, signal, {
             checkpointId: observed.checkpointId,
-            source: { ...task.attempt, ...observed.acceptance },
+            source: {
+              ...task.attempt,
+              receiptId: observed.acceptance.receiptId,
+              messageId: observed.acceptance.messageId,
+              cursor: observed.acceptance.cursor,
+            },
             evidenceId: observed.receiptId,
           });
           break;

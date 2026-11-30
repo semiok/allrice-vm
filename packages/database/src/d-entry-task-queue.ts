@@ -170,8 +170,10 @@ export function assertDEntryTaskNativeAcceptance(
   acceptance: DEntryTaskNativeAcceptance,
 ) {
   if (
+    typeof acceptance.receiptId !== 'string' ||
     !acceptance.receiptId ||
     acceptance.receiptId.length > 256 ||
+    typeof acceptance.messageId !== 'string' ||
     !acceptance.messageId ||
     acceptance.messageId.length > 256 ||
     !Number.isSafeInteger(acceptance.cursor) ||
