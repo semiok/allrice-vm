@@ -576,7 +576,10 @@ export function EmployeeSceneDialog(props: {
           ? {
               operation: 'update',
               sceneId: sourceTarget.sceneId,
-              expectedRevision: sourceTarget.revision,
+              expectedRevision:
+                catalog.setEnabled && catalog.catalog?.personal
+                  ? catalog.catalog.value.revision
+                  : sourceTarget.revision,
               expectedContentRef: sourceTarget.contentRef,
             }
           : { operation: 'install' },
