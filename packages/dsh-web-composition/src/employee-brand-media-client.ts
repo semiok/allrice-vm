@@ -1,0 +1,182 @@
+import {
+  ApiErrorSchema,
+  BrandMediaMutationResultSchema,
+  BrandMediaReadInputSchema,
+  BrandMediaReadResultSchema,
+  BrandMediaWorkspaceContextSchema,
+  DeliverableUploadResultProjectionSchema,
+  UuidSchema,
+  WorkbenchFileUploadSchema,
+  brandMediaRelease,
+  type BrandMediaReadInput,
+  type BrandMediaUserCommand,
+} from '@allrice/contracts';
+import { z } from 'zod';
+import { createSseDataConsumer } from '../../../apps/web/app/chatflow/sse-data-consumer';
+import { parseArtifactPreview } from '../../../apps/web/lib/chatflow/workbench-model';
+import {
+  EmployeePluginUnavailableError,
+  sameEmployeePluginGrant,
+  type EmployeePluginWriteTarget,
+} from './employee-plugin-carrier-authority';
+
+const receipt = z.object({
+  result: BrandMediaMutationResultSchema,
+  replayed: z.boolean(),
+});
+const upload = WorkbenchFileUploadSchema.omit({ workspaceId: true });
+type WithoutScope<T> = T extends { workspaceId: string; instanceId: string }
+  ? Omit<T, 'workspaceId' | 'instanceId'>
+  : never;
+
+/** The carrier supplies the current target and lifetime. These headers and
+ * selectors are preconditions and the server resolves actual authority. */
+export function createEmployeeBrandMediaClient(
+  { scope, grant, signal }: EmployeePluginWriteTarget,
+  fetcher = globalThis.fetch,
+) {
+  if (!sameEmployeePluginGrant(grant, { ...grant, release: brandMediaRelease }))
+    throw new EmployeePluginUnavailableError();
+  const root = `/api/v1/d-entry/panels/${encodeURIComponent(scope.employeeInstanceId)}/brand-media/workspace`;
+  const headers = {
+    'x-allrice-expected-viewer-id': scope.personId,
+    'x-allrice-organization-id': scope.organizationId,
+    'x-allrice-workspace-id': scope.workspaceId,
+    'x-allrice-module-binding-revision': String(grant.revision),
+  };
+  const selections = {
+    workspaceId: scope.workspaceId,
+    threadId: scope.threadId,
+  };
+
+  async function call(url: string, active: AbortSignal, body?: unknown) {
+    active.throwIfAborted();
+    const response = await fetcher(url, {
+      signal: active,
+      credentials: 'same-origin',
+      cache: 'no-store',
+      headers: body
+        ? { ...headers, 'content-type': 'application/json' }
+        : headers,
+      ...(body ? { method: 'POST', body: JSON.stringify(body) } : {}),
+    });
+    if (response.ok) return response;
+    const failure = ApiErrorSchema.safeParse(
+      await response.json().catch(() => null),
+    );
+    const error = failure.success ? failure.data.error : undefined;
+    active.throwIfAborted();
+    if (
+      response.status === 401 ||
+      (url.startsWith(root) &&
+        (response.status === 403 ||
+          (response.status === 409 && error?.code === 'VERSION_CONFLICT')))
+    )
+      throw new EmployeePluginUnavailableError();
+    throw Error(error?.message ?? '品牌自媒体请求失败，请重试。');
+  }
+
+  async function json(
+    path: string,
+    body?: unknown,
+    query = new URLSearchParams(selections),
+  ) {
+    const data: unknown = await (
+      await call(`${root}${path}?${query}`, signal, body)
+    ).json();
+    signal.throwIfAborted();
+    return data;
+  }
+
+  function fileUrl(objectId: string, action: 'preview' | 'download') {
+    const query = new URLSearchParams({ workspaceId: scope.workspaceId });
+    return `/api/v1/workbench/files/${UuidSchema.parse(objectId)}/${action}?${query}`;
+  }
+
+  return {
+    async context() {
+      return BrandMediaWorkspaceContextSchema.parse(await json('/context'));
+    },
+    async read(input: WithoutScope<BrandMediaReadInput>) {
+      const query = new URLSearchParams(selections);
+      const fields = BrandMediaReadInputSchema.parse({
+        ...input,
+        workspaceId: scope.workspaceId,
+        instanceId: scope.employeeInstanceId,
+      });
+      for (const [key, value] of Object.entries(fields)) {
+        if (
+          key !== 'workspaceId' &&
+          key !== 'instanceId' &&
+          value !== undefined
+        )
+          query.set(
+            key,
+            typeof value === 'object' ? JSON.stringify(value) : value,
+          );
+      }
+      const data = BrandMediaReadResultSchema.parse(
+        await json('', undefined, query),
+      );
+      if (data.view !== input.view) throw Error('品牌自媒体读取的视图已变化。');
+      return data;
+    },
+    async command(input: WithoutScope<BrandMediaUserCommand>) {
+      return receipt.parse(await json('', input));
+    },
+    async upload(input: z.input<typeof upload>) {
+      return DeliverableUploadResultProjectionSchema.parse(
+        await json('/files', upload.parse(input)),
+      );
+    },
+    async previewFile(objectId: string) {
+      const result: unknown = await (
+        await call(fileUrl(objectId, 'preview'), signal)
+      ).json();
+      signal.throwIfAborted();
+      return parseArtifactPreview(result);
+    },
+    async downloadFile(objectId: string) {
+      const result = await (
+        await call(fileUrl(objectId, 'download'), signal)
+      ).blob();
+      signal.throwIfAborted();
+      return result;
+    },
+    /** Stream loss after readiness is treated as revocation. Cancellation by
+     * the current carrier closes transport without revoking another panel. */
+    async observe(onReady: () => void, onRevoked: () => void) {
+      const query = new URLSearchParams(selections);
+      const response = await call(`${root}/events?${query}`, signal);
+      if (
+        !response.body ||
+        !response.headers.get('content-type')?.startsWith('text/event-stream')
+      )
+        throw new EmployeePluginUnavailableError();
+      const reader = response.body.getReader();
+      const consume = createSseDataConsumer();
+      const cancel = () => {
+        void reader.cancel().catch(() => {});
+      };
+      signal.addEventListener('abort', cancel, { once: true });
+      let ready = false;
+      try {
+        signal.throwIfAborted();
+        for (;;) {
+          const chunk = await reader.read();
+          if (signal.aborted) return;
+          if (chunk.done) break;
+          if (!ready && consume(chunk.value).includes('{}')) {
+            ready = true;
+            onReady();
+          }
+        }
+      } finally {
+        signal.removeEventListener('abort', cancel);
+        await reader.cancel().catch(() => {});
+        reader.releaseLock();
+        if (!signal.aborted) onRevoked();
+      }
+    },
+  };
+}
