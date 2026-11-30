@@ -20,6 +20,7 @@ import {
 import { getDatabase } from './core/client.ts';
 import { lockWorkspaceStorageQuota } from './core/storage-quota.ts';
 import {
+  abandonStorageMetadata,
   createStorageMetadata,
   DataAccessError,
   getStoredFile,
@@ -228,6 +229,7 @@ export async function uploadWorkbenchFile(
   qualification?: {
     signal: AbortSignal;
     current(transaction?: TransactionSql): Promise<void>;
+    discardInterrupted?: boolean;
   },
 ) {
   const value = WorkbenchFileUploadSchema.parse(input),
@@ -243,9 +245,15 @@ export async function uploadWorkbenchFile(
   const bytes = Buffer.from(value.contentBase64, 'base64'),
     checksum = digest(bytes);
   const requestDigest = digest(
-    JSON.stringify({ ...value, contentBase64: checksum }),
+    JSON.stringify({
+      ...value,
+      contentBase64: checksum,
+      ...(qualification?.discardInterrupted ? { qualifiedUpload: true } : {}),
+    }),
   );
   const db = getDatabase();
+  const uploadKey =
+    context.organizationId + '/' + context.actor.id + '/' + value.requestId;
   const prepared = await db.begin(async (tx) => {
     await lockWorkspaceStorageQuota(
       tx,
@@ -255,7 +263,7 @@ export async function uploadWorkbenchFile(
     if (!(await readContentPrincipal(context, tx, true))?.writable)
       throw new DataAccessError('authorization_denied');
     await qualification?.current(tx);
-    await tx`select pg_advisory_xact_lock(hashtextextended(${context.organizationId + '/' + context.actor.id + '/' + value.requestId},0))`;
+    await tx`select pg_advisory_xact_lock(hashtextextended(${uploadKey},0))`;
     const [existing] = await tx<
       { object_id: string; upload_digest: string; state: string }[]
     >`
@@ -312,7 +320,79 @@ export async function uploadWorkbenchFile(
     );
     return { objectId: id, ready: false };
   });
-  if (!prepared.ready) {
+  if (prepared.ready) return { objectId: prepared.objectId };
+
+  const store = (file: Facts) =>
+    storage.put(object(file), new Blob([new Uint8Array(bytes)]).stream());
+  const finish = async (tx: TransactionSql) => {
+    await qualification?.current(tx);
+    const access = await workbenchFileAccess(
+      context,
+      prepared.objectId,
+      tx,
+      true,
+    );
+    if (!access?.canMaintain) throw new DataAccessError('authorization_denied');
+    const [current] =
+      await tx`select state from allrice_storage_objects where id=${prepared.objectId} for update`;
+    if (qualification?.discardInterrupted) await qualification.current(tx);
+    qualification?.signal.throwIfAborted();
+    if (current?.state === 'pending')
+      await markStorageReady(context, prepared.objectId, tx);
+    else if (current?.state !== 'ready') throw new DataAccessError('not_found');
+  };
+  if (qualification?.discardInterrupted) {
+    const preflightFailure = await Promise.resolve()
+      .then(() => qualification?.current())
+      .then(
+        () => undefined,
+        (error: unknown) => ({ error }),
+      );
+    const outcome = await db.begin(async (tx) => {
+      // Copies and cancellation share a separate lock from reservation so a
+      // retry cannot hold the workspace quota gate while waiting for storage.
+      await tx`select pg_advisory_xact_lock(hashtextextended(${'workbench-upload-copy/' + uploadKey},0))`;
+      const [file] = await tx<
+        (Facts & { state: string })[]
+      >`select * from allrice_storage_objects where id=${prepared.objectId} and owner_id=${context.actor.id}`;
+      if (!file || !['pending', 'ready'].includes(file.state))
+        throw new WorkbenchFileError(
+          'invalid_file',
+          '该上传已不可继续，请重新发起。',
+        );
+      if (file.state === 'ready') {
+        if (preflightFailure) throw preflightFailure.error;
+        qualification.signal.throwIfAborted();
+        return;
+      }
+      try {
+        if (preflightFailure) throw preflightFailure.error;
+        qualification.signal.throwIfAborted();
+        await store(file);
+        qualification.signal.throwIfAborted();
+        await tx.savepoint(finish);
+      } catch (error) {
+        await abandonStorageMetadata(context, prepared.objectId, tx);
+        return { error, abandoned: object(file) };
+      }
+    });
+    if (outcome) {
+      try {
+        await storage.delete({
+          ...outcome.abandoned,
+          immutable: false,
+          deletedAt: new Date().toISOString(),
+        });
+      } catch (cleanup) {
+        throw new AggregateError(
+          [outcome.error, cleanup],
+          'Workbench upload cleanup failed',
+          { cause: outcome.error },
+        );
+      }
+      throw outcome.error;
+    }
+  } else {
     const [pending] = await db<
       Facts[]
     >`select * from allrice_storage_objects where id=${prepared.objectId} and owner_id=${context.actor.id} and state='pending'`;
@@ -323,29 +403,9 @@ export async function uploadWorkbenchFile(
       );
     await qualification?.current();
     qualification?.signal.throwIfAborted();
-    await storage.put(
-      object(pending),
-      new Blob([new Uint8Array(bytes)]).stream(),
-    );
+    await store(pending);
     qualification?.signal.throwIfAborted();
-    await db.begin(async (tx) => {
-      await qualification?.current(tx);
-      const access = await workbenchFileAccess(
-        context,
-        prepared.objectId,
-        tx,
-        true,
-      );
-      if (!access?.canMaintain)
-        throw new DataAccessError('authorization_denied');
-      const [current] =
-        await tx`select state from allrice_storage_objects where id=${prepared.objectId} for update`;
-      qualification?.signal.throwIfAborted();
-      if (current?.state === 'pending')
-        await markStorageReady(context, prepared.objectId, tx);
-      else if (current?.state !== 'ready')
-        throw new DataAccessError('not_found');
-    });
+    await db.begin(finish);
   }
   return { objectId: prepared.objectId };
 }

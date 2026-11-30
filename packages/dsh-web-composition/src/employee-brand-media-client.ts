@@ -30,6 +30,15 @@ type WithoutScope<T> = T extends { workspaceId: string; instanceId: string }
   ? Omit<T, 'workspaceId' | 'instanceId'>
   : never;
 
+export class EmployeeBrandMediaRequestError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
 /** The carrier supplies the current target and lifetime. These headers and
  * selectors are preconditions and the server resolves actual authority. */
 export function createEmployeeBrandMediaClient(
@@ -74,7 +83,10 @@ export function createEmployeeBrandMediaClient(
           (response.status === 409 && error?.code === 'VERSION_CONFLICT')))
     )
       throw new EmployeePluginUnavailableError();
-    throw Error(error?.message ?? '品牌自媒体请求失败，请重试。');
+    throw new EmployeeBrandMediaRequestError(
+      response.status,
+      error?.message ?? '品牌自媒体请求失败，请重试。',
+    );
   }
 
   async function json(

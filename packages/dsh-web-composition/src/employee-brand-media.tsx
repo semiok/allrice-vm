@@ -166,10 +166,14 @@ export function EmployeeBrandMediaLauncher({
     setError('');
     setOpening(true);
     try {
-      await pluginCarrier.open(moduleId, () => {
-        returnLauncherFocus(selection, grant);
-        restoreLauncher(trigger.current, selection, grant);
-      });
+      await pluginCarrier.open(
+        moduleId,
+        () => {
+          returnLauncherFocus(selection, grant);
+          restoreLauncher(trigger.current, selection, grant);
+        },
+        active,
+      );
     } catch {
       if (!active.aborted && !signal.aborted) {
         setError('品牌自媒体暂时无法打开，请核对当前员工和对话权限。');

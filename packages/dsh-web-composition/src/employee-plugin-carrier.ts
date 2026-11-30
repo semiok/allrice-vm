@@ -52,7 +52,11 @@ export interface EmployeePluginRegistration {
 
 export interface EmployeePluginCarrier {
   register(registration: EmployeePluginRegistration): () => void;
-  open(moduleId: string, restoreFocus?: () => void): Promise<void>;
+  open(
+    moduleId: string,
+    restoreFocus?: () => void,
+    caller?: AbortSignal,
+  ): Promise<void>;
 }
 
 declare module '@deepseek-ai/cordis' {
@@ -189,11 +193,12 @@ export function bindEmployeePluginCarrier(
           if (ownerSignal.aborted) dispose();
           return dispose;
         },
-        async open(moduleId, restoreFocus) {
+        async open(moduleId, restoreFocus, caller) {
           const registration = registrations.get(moduleId);
           const selection = getScope();
           if (
             ownerSignal.aborted ||
+            caller?.aborted ||
             !registration ||
             !selection ||
             selection.signal.aborted
@@ -239,7 +244,11 @@ export function bindEmployeePluginCarrier(
               }
             }
             if (!navigation.signal) throw new EmployeePluginUnavailableError();
-            const openSignal = AbortSignal.any([signal, navigation.signal]);
+            const openSignal = AbortSignal.any([
+              signal,
+              navigation.signal,
+              ...(caller ? [caller] : []),
+            ]);
             attempt.openSignal = openSignal;
             if (pending !== attempt || openSignal.aborted)
               throw new EmployeePluginUnavailableError();

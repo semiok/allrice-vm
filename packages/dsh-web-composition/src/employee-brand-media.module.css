@@ -183,6 +183,7 @@
 .preview-text {
   margin-top: 10px;
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
   line-height: var(--dsw-font-base-16-line-height);
 }
 .file-header {
@@ -204,6 +205,9 @@
 }
 .file-row > :last-child {
   flex-shrink: 0;
+}
+.file-status[data-pending='false'] {
+  visibility: hidden;
 }
 .topic-row {
   padding: 14px 16px;

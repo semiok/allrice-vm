@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useSyncExternalStore } from 'react';
+import { useEffect, useRef } from 'react';
 import { brandMediaRelease } from '@allrice/contracts';
 import type { Context } from '@deepseek-ai/cordis';
 import type {} from '@deepseek-ai/dsh-api-session-controller/client';
@@ -21,6 +21,8 @@ import type {
   bindEmployeeBrandMedia,
   EmployeeBrandMediaLauncher,
 } from '../../src/employee-brand-media';
+import type { bindEmployeePanels } from '../../src/employee-panels';
+import type { EmployeePanelsSnapshot } from '../../src/employee-panels-port';
 
 type SessionId = Parameters<Context['sessions']['retainInfo']>[0];
 const moduleId = 'allrice.carrier-probe';
@@ -40,6 +42,7 @@ export function createCarrierProbe(require: (name: string) => unknown) {
     bindEmployeePluginCarrier: typeof bindEmployeePluginCarrier;
     bindEmployeeBrandMedia: typeof bindEmployeeBrandMedia;
     EmployeeBrandMediaLauncher: typeof EmployeeBrandMediaLauncher;
+    bindEmployeePanels: typeof bindEmployeePanels;
   };
   return {
     inject: [
@@ -140,7 +143,46 @@ export function createCarrierProbe(require: (name: string) => unknown) {
         },
         subscribe: () => () => {},
       });
-      if (brandMedia) product.bindEmployeeBrandMedia(ctx);
+      if (brandMedia) {
+        product.bindEmployeeBrandMedia(ctx);
+        const target = brandMediaFixtureScope;
+        const coordinates = {
+          ownerKey: target.employeeInstanceId,
+          viewerId: target.personId,
+          workspaceId: target.workspaceId,
+          sessionId: target.threadId,
+          headers: {},
+          readOnly: true,
+        };
+        const snapshot: EmployeePanelsSnapshot = {
+          scopeKey: target.threadId,
+          filesUnread: null,
+          materials: coordinates,
+          files: {
+            ...coordinates,
+            refreshKey: target.threadId,
+            onOpen() {},
+          },
+          workflow: ({ signal }) => ({
+            scopeKey: target.threadId,
+            employeeName: 'Rice',
+            onRead() {},
+            showSkills: false,
+            children: null,
+            pluginAction: (
+              <product.EmployeeBrandMediaLauncher
+                selection={{ scope: target, signal: resource.signal }}
+                active={signal}
+                carrier={() => ctx.get('allriceEmployeePluginCarrier')}
+              />
+            ),
+          }),
+        };
+        product.bindEmployeePanels(ctx, {
+          getSnapshot: (id) => (scope(id) ? snapshot : null),
+          subscribe: () => () => {},
+        });
+      }
       const write = (panel: EmployeePluginPanel) =>
         panel.write(async (target) => {
           target.signal.throwIfAborted();
@@ -181,36 +223,6 @@ export function createCarrierProbe(require: (name: string) => unknown) {
       ctx.inject(['allriceEmployeePluginCarrier'], (native) =>
         native.effect(() => {
           const carrier = native.allriceEmployeePluginCarrier;
-          function BrandLauncher() {
-            const panel = useSyncExternalStore(
-              ctx.layout.panelInfo.subscribe,
-              ctx.layout.panelInfo.getSnapshot,
-            );
-            const mounted = useSyncExternalStore(
-              ctx.sidebarRight.mounted.subscribe,
-              ctx.sidebarRight.mounted.getSnapshot,
-            );
-            const selection = useMemo(() => {
-              const target = mounted && scope(mounted);
-              return target && { scope: target, signal: resource.signal };
-            }, [mounted]);
-            if (!selection) return null;
-            return (
-              <section
-                aria-label="能力"
-                hidden={
-                  panel.activePanelId ===
-                  `allrice.employee-plugin.${brandMediaRelease.moduleId}`
-                }
-              >
-                <product.EmployeeBrandMediaLauncher
-                  selection={selection}
-                  active={lifetime.signal}
-                  carrier={() => carrier}
-                />
-              </section>
-            );
-          }
           const stop = carrier.register({
             moduleId,
             Panel,
@@ -219,20 +231,19 @@ export function createCarrierProbe(require: (name: string) => unknown) {
               return () => accessListeners.delete(listener);
             },
           });
-          const removeLaunch = ctx.slots.inject('shell.overlay', () =>
-            ctx.slots.register(
-              { name: 'shell.overlay', id: 'plugin-carrier-launcher' },
-              () => (
-                <div
-                  style={{
-                    position: 'fixed',
-                    insetBlockStart: 24,
-                    insetInlineEnd: 24,
-                  }}
-                >
-                  {brandMedia ? (
-                    <BrandLauncher />
-                  ) : (
+          const removeLaunch =
+            !brandMedia &&
+            ctx.slots.inject('shell.overlay', () =>
+              ctx.slots.register(
+                { name: 'shell.overlay', id: 'plugin-carrier-launcher' },
+                () => (
+                  <div
+                    style={{
+                      position: 'fixed',
+                      insetBlockStart: 24,
+                      insetInlineEnd: 24,
+                    }}
+                  >
                     <Button
                       onClick={(event) => {
                         const launcher = event.currentTarget;
@@ -241,11 +252,10 @@ export function createCarrierProbe(require: (name: string) => unknown) {
                     >
                       打开插件
                     </Button>
-                  )}
-                </div>
+                  </div>
+                ),
               ),
-            ),
-          );
+            );
           const probe = {
             selectThread(id: SessionId) {
               selected = id;
@@ -290,7 +300,7 @@ export function createCarrierProbe(require: (name: string) => unknown) {
           };
           window.__carrierProbe = probe;
           return () => {
-            removeLaunch();
+            if (removeLaunch) removeLaunch();
             stop();
             lifetime.abort();
             delete window.__carrierProbe;

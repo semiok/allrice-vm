@@ -6,7 +6,11 @@ import {
   type DEntryIdentity,
   type RequestContext,
 } from '@allrice/contracts';
-import { DataAccessError, EmployeeModuleError } from '@allrice/database';
+import {
+  BrandMediaError,
+  DataAccessError,
+  EmployeeModuleError,
+} from '@allrice/database';
 import type * as Database from '@allrice/database';
 import {
   GET,
@@ -37,7 +41,7 @@ vi.mock('@allrice/database', async (original) => ({
   listBrandContentBrands: ports.listBrands,
   commandBrandMediaUser: ports.command,
   uploadWorkbenchFile: ports.upload,
-  requireDEntryBrandMediaAccess: ports.qualify,
+  requireDEntryBrandMediaWriteAccess: ports.qualify,
   watchDEntryNativeAuthority: ports.observe,
 }));
 vi.mock('../identity/session', () => ({ getRequestContext: ports.context }));
@@ -181,6 +185,20 @@ it('rejects a stale viewer, archived thread, and a cross-origin write', async ()
   expect(ports.command).not.toHaveBeenCalled();
 });
 
+it('withholds a snapshot when one of its fixed sources loses access during the read', async () => {
+  ports.read
+    .mockResolvedValueOnce({
+      view: 'topics',
+      items: [{ title: '私有资料' }],
+      nextCursor: null,
+    })
+    .mockRejectedValueOnce(new BrandMediaError('source_unavailable'));
+  const response = await GET(request(), route);
+  expect(response.status).toBe(409);
+  expect(await response.text()).not.toContain('私有资料');
+  expect(ports.read).toHaveBeenCalledTimes(2);
+});
+
 it('rejects browser authority fields and generation before calling the PG port', async () => {
   for (const body of [
     { ...publication, nativeSessionId: 'pretended' },
@@ -194,25 +212,20 @@ it('rejects browser authority fields and generation before calling the PG port',
 
 it('projects only scoped PG brand names and the supported publication platforms', async () => {
   const id = randomUUID();
-  const transaction = {} as Parameters<
-    typeof Database.requireDEntryBrandMediaAccess
-  >[2];
-  ports.listBrands.mockImplementation(async (_context, _scope, options) => {
-    await options?.beforeCommit?.(transaction);
-    return {
-      brands: [
-        {
-          id,
-          name: '当前员工的品牌',
-          revision: 1,
-          contextRevisionId: randomUUID(),
-          createdAt: '2026-11-01T00:00:00.000Z',
-          updatedAt: '2026-11-01T00:00:00.000Z',
-        },
-      ],
-      truncated: false,
-    };
-  });
+  const brandList = {
+    brands: [
+      {
+        id,
+        name: '当前员工的品牌',
+        revision: 1,
+        contextRevisionId: randomUUID(),
+        createdAt: '2026-11-01T00:00:00.000Z',
+        updatedAt: '2026-11-01T00:00:00.000Z',
+      },
+    ],
+    truncated: false,
+  };
+  ports.listBrands.mockResolvedValue(brandList);
   const selected = request('/context');
   const response = await workspaceContext(selected, route);
   expect(response.status).toBe(200);
@@ -221,21 +234,13 @@ it('projects only scoped PG brand names and the supported publication platforms'
     truncated: false,
     publicationPlatforms: ['wechat', 'xiaohongshu'],
   });
-  expect(ports.listBrands).toHaveBeenCalledWith(
-    context,
-    target,
-    expect.objectContaining({ beforeCommit: expect.any(Function) }),
-  );
-  expect(ports.qualify).toHaveBeenCalledWith(
-    context,
-    { identity, bindingRevision, signal: selected.signal },
-    transaction,
-    'read',
-  );
+  expect(ports.listBrands).toHaveBeenCalledWith(context, target);
+  expect(ports.qualify).not.toHaveBeenCalled();
 
-  ports.qualify.mockRejectedValueOnce(
-    new EmployeeModuleError('module_unavailable'),
-  );
+  ports.listBrands.mockImplementationOnce(async () => {
+    ports.list.mockResolvedValueOnce({ modules: [] });
+    return brandList;
+  });
   const revoked = await workspaceContext(request('/context'), route);
   expect(revoked.status).toBe(403);
   expect(await revoked.json()).not.toHaveProperty('brands');
@@ -255,7 +260,7 @@ it('qualifies upload reservation and finalization and rejects a lost binding', a
         workspaceId: selection.workspaceId,
       });
       const transaction = {} as Parameters<
-        typeof Database.requireDEntryBrandMediaAccess
+        typeof Database.requireDEntryBrandMediaWriteAccess
       >[2];
       await qualification!.current(transaction);
       ports.qualify.mockRejectedValueOnce(

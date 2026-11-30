@@ -30,7 +30,10 @@ import {
   BrandMediaReadError,
   useBrandMediaAsset,
 } from './employee-brand-media-files';
-import { createEmployeeBrandMediaClient } from './employee-brand-media-client';
+import {
+  createEmployeeBrandMediaClient,
+  EmployeeBrandMediaRequestError,
+} from './employee-brand-media-client';
 import { EmployeePluginUnavailableError } from './employee-plugin-carrier-authority';
 import type { EmployeePluginPanel } from './employee-plugin-carrier';
 import css from './employee-brand-media.module.css';
@@ -69,6 +72,9 @@ const tones = {
 } as const;
 const platforms = { wechat: '微信公众号', xiaohongshu: '小红书' } as const;
 const filters = ['all', 'draft', 'scheduled', 'published'] as const;
+const uploadKinds = ['reference', 'image'] as const;
+const uploadLabels = { reference: '参考资料', image: '配图' } as const;
+type UploadKind = (typeof uploadKinds)[number];
 type Cursor = Extract<BrandMediaReadInput, { view: 'articles' }>['cursor'];
 type Operation =
   | { kind: 'help' }
@@ -82,7 +88,7 @@ type Operation =
   | {
       kind: 'upload';
       article: BrandMediaArticle;
-      media: '参考资料' | '配图';
+      media: UploadKind;
       file?: File;
       requestId: string;
       uploadId: string;
@@ -168,6 +174,9 @@ function BrandCalendar({
   setMonth: (month: string) => void;
   openArticle: (id: string) => void;
 }) {
+  const endOfMonth = new Date(shiftMonth(month, 1) + '-01T00:00:00Z');
+  endOfMonth.setUTCDate(0);
+  const lastDay = endOfMonth.toISOString().slice(0, 10);
   return (
     <>
       <div className={css['month-bar']}>
@@ -189,6 +198,8 @@ function BrandCalendar({
         </div>
       </div>
       {naturalWeeks(month).map(({ start, end }, index) => {
+        const first = start < month + '-01' ? month + '-01' : start;
+        const last = end > lastDay ? lastDay : end;
         const scheduled = records.flatMap((article) => {
           const time = scheduledTime(article.publication, timezone);
           return time.slice(0, 10) >= start && time.slice(0, 10) <= end
@@ -200,7 +211,8 @@ function BrandCalendar({
             <div className={css['week-date']}>
               <strong>第 {index + 1} 周</strong>
               <small>
-                {compactDay(start)} – {compactDay(end)}
+                {compactDay(first)}
+                {first === last ? '' : ' – ' + compactDay(last)}
               </small>
             </div>
             <div>
@@ -248,7 +260,7 @@ function ArticleDetail({
   client: ReturnType<typeof createEmployeeBrandMediaClient>;
   onBack: () => void;
   schedule: () => void;
-  upload: (media: '参考资料' | '配图') => void;
+  upload: (media: UploadKind) => void;
 }) {
   const body = useBrandMediaAsset(client, article.body);
   const title = useRef<HTMLHeadingElement>(null);
@@ -291,14 +303,14 @@ function ArticleDetail({
         <h2>稿件和素材</h2>
         {writable && (
           <span className={css.actions}>
-            {(['参考资料', '配图'] as const).map((kind) => (
+            {uploadKinds.map((kind) => (
               <Button
                 key={kind}
                 variant="outline"
                 icon={<IconPlusOutlineRegular size={16} />}
                 onClick={() => upload(kind)}
               >
-                上传{kind}
+                上传{uploadLabels[kind]}
               </Button>
             ))}
           </span>
@@ -322,6 +334,7 @@ export function EmployeeBrandMediaWorkspace(panel: EmployeePluginPanel) {
   const [revision, setRevision] = useState(0);
   const [operation, setOperation] = useState<Operation>();
   const [busy, setBusy] = useState(false);
+  const [needsRevision, setNeedsRevision] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const picker = useRef<HTMLInputElement>(null);
@@ -330,6 +343,7 @@ export function EmployeeBrandMediaWorkspace(panel: EmployeePluginPanel) {
     null,
   );
   const focusArticle = useRef<HTMLElement | null>(null);
+  const activeFilter = useRef<HTMLButtonElement>(null);
   const inFlight = useRef(false);
 
   const reload = useCallback(() => setRevision((next) => next + 1), []);
@@ -383,17 +397,25 @@ export function EmployeeBrandMediaWorkspace(panel: EmployeePluginPanel) {
 
   function openOperation(next: Operation) {
     setError('');
+    setNeedsRevision(false);
     setOperation(next);
   }
 
   function closeOperation() {
     if (inFlight.current) return;
     setError('');
+    setNeedsRevision(false);
     setOperation(undefined);
   }
 
   async function submit() {
-    if (!operation || operation.kind === 'help' || inFlight.current) return;
+    if (
+      !operation ||
+      operation.kind === 'help' ||
+      inFlight.current ||
+      needsRevision
+    )
+      return;
     inFlight.current = true;
     setBusy(true);
     setError('');
@@ -428,14 +450,18 @@ export function EmployeeBrandMediaWorkspace(panel: EmployeePluginPanel) {
             operation: 'article.publication',
             change: {
               action: 'schedule',
-              schedule: localSchedule(operation.value, timezone),
+              schedule:
+                article.publication.schedule &&
+                operation.value === scheduledTime(article.publication, timezone)
+                  ? article.publication.schedule
+                  : localSchedule(operation.value, timezone),
             },
           });
         const { file, media, uploadId } = operation;
         if (!file || file.size < 1 || file.size > platformFileMaximumBytes)
           throw Error('请选择不超过 9 MB 的非空文件。');
         if (
-          media === '配图' &&
+          media === 'image' &&
           !['image/png', 'image/jpeg'].includes(file.type)
         )
           throw Error('请选择 PNG 或 JPEG 配图。');
@@ -465,7 +491,7 @@ export function EmployeeBrandMediaWorkspace(panel: EmployeePluginPanel) {
           objectId: uploaded.objectId,
           checksum: uploaded.checksum,
         };
-        if (media === '配图')
+        if (media === 'image')
           return active.command({
             ...identity,
             operation: 'article.image.add',
@@ -484,12 +510,21 @@ export function EmployeeBrandMediaWorkspace(panel: EmployeePluginPanel) {
           ? '稿件草稿已建立。'
           : operation.kind === 'schedule'
             ? '排期已保存。'
-            : operation.media + '已添加。',
+            : uploadLabels[operation.media] + '已添加。',
       );
       setOperation(undefined);
       reload();
     } catch (error) {
-      if (!panel.signal.aborted) setError(message(error));
+      if (!panel.signal.aborted) {
+        setError(message(error));
+        if (
+          error instanceof EmployeeBrandMediaRequestError &&
+          error.status === 409
+        ) {
+          setNeedsRevision(true);
+          reload();
+        }
+      }
     } finally {
       inFlight.current = false;
       if (!panel.signal.aborted) setBusy(false);
@@ -502,7 +537,7 @@ export function EmployeeBrandMediaWorkspace(panel: EmployeePluginPanel) {
       : operation?.kind === 'schedule'
         ? '修改排期'
         : operation?.kind === 'upload'
-          ? '上传' + operation.media
+          ? '上传' + uploadLabels[operation.media]
           : '使用说明';
   const action =
     operation?.kind === 'topic'
@@ -513,6 +548,24 @@ export function EmployeeBrandMediaWorkspace(panel: EmployeePluginPanel) {
   const invalid =
     (operation?.kind === 'schedule' && !operation.value) ||
     (operation?.kind === 'upload' && !operation.file);
+  const latestArticle =
+    operation &&
+    'article' in operation &&
+    article?.id === operation.article.id &&
+    article.publication.state !== 'published'
+      ? article
+      : undefined;
+
+  function adoptRevision() {
+    if (!operation || !('article' in operation) || !latestArticle) return;
+    setOperation({
+      ...operation,
+      article: latestArticle,
+      requestId: crypto.randomUUID(),
+    });
+    setError('');
+    setNeedsRevision(false);
+  }
 
   return (
     <main
@@ -558,6 +611,9 @@ export function EmployeeBrandMediaWorkspace(panel: EmployeePluginPanel) {
               <small>品牌</small>{' '}
               {context.data.brands.map(({ name }) => name).join(' · ') ||
                 '暂无品牌'}
+              {context.data.truncated && (
+                <small>（仅显示最近 {context.data.brands.length} 个）</small>
+              )}
             </span>
             <span>
               <small>栏目</small>{' '}
@@ -646,6 +702,7 @@ export function EmployeeBrandMediaWorkspace(panel: EmployeePluginPanel) {
               <div className={`${css['section-bar']} ${css.channels}`}>
                 {filters.map((value) => (
                   <Button
+                    ref={filter === value ? activeFilter : undefined}
                     size="sm"
                     variant={filter === value ? 'outline' : 'ghost'}
                     aria-pressed={filter === value}
@@ -730,9 +787,13 @@ export function EmployeeBrandMediaWorkspace(panel: EmployeePluginPanel) {
                 panel={panel}
                 onBack={() => {
                   setSelected(undefined);
-                  requestAnimationFrame(() =>
-                    focusArticle.current?.focus({ preventScroll: true }),
-                  );
+                  requestAnimationFrame(() => {
+                    const previous = focusArticle.current;
+                    (previous?.isConnected
+                      ? previous
+                      : activeFilter.current
+                    )?.focus({ preventScroll: true });
+                  });
                 }}
                 schedule={() =>
                   openOperation({
@@ -779,7 +840,7 @@ export function EmployeeBrandMediaWorkspace(panel: EmployeePluginPanel) {
                   data-modal-autofocus={
                     operation.kind === 'topic' ? true : undefined
                   }
-                  disabled={busy || invalid}
+                  disabled={busy || invalid || needsRevision}
                   onClick={() => void submit()}
                 >
                   {busy ? '正在保存…' : action}
@@ -825,7 +886,7 @@ export function EmployeeBrandMediaWorkspace(panel: EmployeePluginPanel) {
                 hidden
                 type="file"
                 accept={
-                  operation.media === '配图'
+                  operation.media === 'image'
                     ? 'image/png,image/jpeg'
                     : undefined
                 }
@@ -852,6 +913,11 @@ export function EmployeeBrandMediaWorkspace(panel: EmployeePluginPanel) {
             </>
           )}
           {error && <BrandMediaReadError message={error} />}
+          {needsRevision && latestArticle && (
+            <Button variant="outline" onClick={adoptRevision}>
+              按最新版本继续
+            </Button>
+          )}
         </Modal>
       )}
     </main>

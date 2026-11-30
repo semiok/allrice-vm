@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import {
   BrandMediaPublicationPlatformSchema,
@@ -9,6 +10,7 @@ import {
   WorkbenchFileUploadSchema,
 } from '@allrice/contracts';
 import {
+  BrandMediaError,
   commandBrandMediaUser,
   DataAccessError,
   EmployeeModuleError,
@@ -16,10 +18,11 @@ import {
   listEmployeeInstanceModules,
   readBrandMedia,
   ReferenceLibraryError,
-  requireDEntryBrandMediaAccess,
+  requireDEntryBrandMediaWriteAccess,
   requireDEntryNativeIdentity,
   uploadWorkbenchFile,
   watchDEntryNativeAuthority,
+  WorkbenchFileError,
 } from '@allrice/database';
 import { brandMediaErrorResponse } from '../brand-media/responses';
 import { getStorageAdapter } from '../storage/runtime';
@@ -90,7 +93,9 @@ async function brandMediaRequest(
 
 function errorResponse(error: unknown) {
   const response =
-    error instanceof ReferenceLibraryError
+    error instanceof ReferenceLibraryError ||
+    error instanceof WorkbenchFileError ||
+    (error instanceof DataAccessError && error.code === 'quota_exceeded')
       ? workbenchFileError(error)
       : brandMediaErrorResponse(error);
   for (const [header, value] of Object.entries(workbenchFileHeaders))
@@ -132,7 +137,15 @@ export async function readEmployeeBrandMedia(
     );
     const { context, access } = await current();
     const data = await readBrandMedia(context, input, undefined, access);
-    await current();
+    const fresh = await current();
+    const checked = await readBrandMedia(
+      fresh.context,
+      input,
+      undefined,
+      fresh.access,
+    );
+    if (!isDeepStrictEqual(data, checked))
+      throw new BrandMediaError('version_conflict');
     await assertBinding(request.signal);
     return Response.json(data, { headers: workbenchFileHeaders });
   } catch (error) {
@@ -150,15 +163,9 @@ export async function readEmployeeBrandMediaContext(
       route,
       false,
     );
-    const { context, access } = await current();
-    const { brands, truncated } = await listBrandContentBrands(
-      context,
-      target,
-      {
-        beforeCommit: (tx) =>
-          requireDEntryBrandMediaAccess(context, access, tx, 'read'),
-      },
-    );
+    const { context } = await current();
+    await assertBinding(request.signal);
+    const { brands, truncated } = await listBrandContentBrands(context, target);
     await current();
     await assertBinding(request.signal);
     const data = BrandMediaWorkspaceContextSchema.parse({
@@ -219,9 +226,10 @@ export async function uploadEmployeeBrandMediaFile(
       getStorageAdapter(),
       {
         signal: request.signal,
+        discardInterrupted: true,
         async current(tx) {
           if (tx) {
-            await requireDEntryBrandMediaAccess(context, access, tx, 'write');
+            await requireDEntryBrandMediaWriteAccess(context, access, tx);
           } else {
             await current();
             await assertBinding(request.signal);

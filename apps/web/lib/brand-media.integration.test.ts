@@ -607,6 +607,24 @@ suite(
       );
       expect(upload.status).toBe(200);
       const { objectId } = await upload.json();
+      const fileRoute = { params: Promise.resolve({ id: objectId }) };
+      const fileRequest = (action: 'preview' | 'download') =>
+        new Request(
+          `https://example.test/api/v1/workbench/files/${objectId}/${action}?workspaceId=${selection.workspaceId}`,
+          { headers: nativeRequest().headers },
+        );
+      const preview = await imagePreviewHttp.GET(
+        fileRequest('preview'),
+        fileRoute,
+      );
+      expect(preview.status).toBe(200);
+      expect(await preview.text()).toContain(bytes.toString());
+      const download = await imageDownloadHttp.GET(
+        fileRequest('download'),
+        fileRoute,
+      );
+      expect(download.status).toBe(200);
+      expect(Buffer.from(await download.arrayBuffer())).toEqual(bytes);
       const attachment = await nativeBusiness.POST(
         nativeRequest('', {
           operation: 'article.references',
@@ -667,8 +685,32 @@ suite(
         expect(new TextDecoder().decode((await reader.read()).value)).toContain(
           'event: ready',
         );
-        await f.db`update allrice_employee_module_bindings set revoked_at=clock_timestamp(),revision=revision+1
-          where instance_id=${a.scope.instanceId} and module_id=${brandMediaRelease.moduleId}`;
+        const storage = runtimeFixtureStorage(f.db);
+        const put = storage.put.bind(storage);
+        const interrupted = { ...uploadInput, requestId: randomUUID() };
+        const copy = vi
+          .spyOn(storage, 'put')
+          .mockImplementationOnce(async (file, bytes) => {
+            await put(file, bytes);
+            await f.db`update allrice_employee_module_bindings set revoked_at=clock_timestamp(),revision=revision+1
+              where instance_id=${a.scope.instanceId} and module_id=${brandMediaRelease.moduleId}`;
+          });
+        try {
+          const rejected = await nativeUpload.POST(
+            nativeRequest('/files', interrupted),
+            route,
+          );
+          expect(rejected.status).toBe(403);
+          expect(copy).toHaveBeenCalledOnce();
+          expect(await storage.exists(copy.mock.calls[0]![0])).toBe(false);
+          expect(
+            await f.db`select o.state from allrice_storage_objects o
+              join allrice_workbench_file_policies p on p.object_id=o.id
+              where p.owner_id=${a.context.actor.id} and p.upload_request_id=${interrupted.requestId}`,
+          ).toEqual([{ state: 'deleted' }]);
+        } finally {
+          copy.mockRestore();
+        }
         expect(await reader.read()).toEqual({ done: true, value: undefined });
         expect(deadline.aborted).toBe(false);
         expect(

@@ -136,13 +136,11 @@ async function holdDEntryBrandMediaThread(
   access.signal.throwIfAborted();
 }
 
-/** Used by other business readers and writers to hold the plugin grant in
- * their transaction. Uploads qualify both reservation and finalization. */
-export async function requireDEntryBrandMediaAccess(
+/** Uploads hold the current plugin grant through reservation and finalization. */
+export async function requireDEntryBrandMediaWriteAccess(
   context: RequestContext,
   access: DEntryBrandMediaAccess,
   tx: Tx,
-  mode: 'read' | 'write',
 ) {
   const scope = await requireBrandContentScope(
     tx,
@@ -151,7 +149,7 @@ export async function requireDEntryBrandMediaAccess(
       workspaceId: access.identity.workspaceId,
       instanceId: access.identity.employeeInstanceId,
     },
-    mode === 'write',
+    true,
   );
   await holdDEntryBrandMediaThread(tx, context, scope, access);
   await requireEmployeeModuleBinding(
@@ -492,7 +490,13 @@ export async function commandBrandMediaUser(
         return result;
       },
     );
-    access?.signal.throwIfAborted();
+    if (access) {
+      // Time can pass while a command waits on a record lock. The locked
+      // login row does not stop its actual deadline from expiring.
+      if (!(await readContentPrincipal(context, tx))?.writable)
+        throw new DataAccessError('authorization_denied');
+      access.signal.throwIfAborted();
+    }
     return result;
   });
 }
@@ -500,7 +504,7 @@ export async function readBrandMedia(
   context: BrandContentIdentity,
   raw: unknown,
   db: Db = getDatabase(),
-  access?: DEntryBrandMediaAccess,
+  access?: Pick<DEntryBrandMediaAccess, 'bindingRevision' | 'signal'>,
 ) {
   const input = BrandMediaReadInputSchema.parse(raw);
   return transaction(
@@ -514,7 +518,6 @@ export async function readBrandMedia(
         'user',
         false,
       );
-      if (access) await holdDEntryBrandMediaThread(tx, context, scope, access);
       await requireEmployeeModuleBinding(
         tx,
         scope,

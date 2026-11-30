@@ -207,13 +207,43 @@ return module.exports.createCarrierProbe(require);
       : workbench.getByRole('region', {
           name: /员工插件主区载体验收样例/,
         });
-    const openPanel = async () => {
-      if (brand)
+    const launcher = workbench.getByRole('button', {
+      name: '打开 品牌自媒体',
+    });
+    const openCapability = async () => {
+      if (await launcher.isVisible()) return;
+      if (width < 768) {
+        const expand = workbench.getByRole('button', {
+          name: '打开右侧边栏',
+          exact: true,
+        });
+        if (await expand.isVisible()) await expand.click();
+        const entry = workbench.getByRole('button').filter({
+          has: workbench.locator('strong').filter({ hasText: /^能力$/ }),
+        });
+        if (!(await entry.isVisible())) {
+          const guide = workbench.getByRole('tab', { name: /^开始/ });
+          if (await guide.isVisible()) await guide.click();
+          else
+            await workbench
+              .getByRole('button', { name: '新标签页', exact: true })
+              .click();
+        }
+        await entry.click();
+      } else {
         await workbench
-          .getByRole('region', { name: '能力', exact: true })
-          .getByRole('button', { name: '打开 品牌自媒体' })
+          .getByLabel('工作台入口')
+          .getByRole('button', { name: '能力', exact: true })
           .click();
-      else await frame.evaluate(() => window.__carrierProbe!.open());
+      }
+      await workbench.getByRole('tab', { name: /^能力/ }).waitFor();
+      await launcher.waitFor();
+    };
+    const openPanel = async () => {
+      if (brand) {
+        await openCapability();
+        await launcher.click();
+      } else await frame.evaluate(() => window.__carrierProbe!.open());
       await panel.waitFor();
     };
     const inspect = () =>
@@ -226,6 +256,8 @@ return module.exports.createCarrierProbe(require);
       chat,
       editor,
       panel,
+      launcher,
+      openCapability,
       openPanel,
       inspect,
       prompts,
@@ -589,7 +621,7 @@ return module.exports.createCarrierProbe(require);
     'renders BrandMedia on the real main slot at %ipx %s and restores keyboard focus',
     async (width, theme) => {
       const api = await startBrandMediaBrowserApi();
-      const { context, page, frame, workbench, panel, editor } =
+      const { context, page, frame, panel, editor, launcher, openCapability } =
         await openWorkbench(width, theme, processSession, api).catch(
           async (error) => {
             await api.close();
@@ -597,9 +629,7 @@ return module.exports.createCarrierProbe(require);
           },
         );
       try {
-        const launcher = workbench.getByRole('button', {
-          name: '打开 品牌自媒体',
-        });
+        await openCapability();
         await launcher.focus();
         await page.keyboard.press('Enter');
         const back = panel.getByRole('button', {

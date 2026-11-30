@@ -17,7 +17,8 @@ export type BrandMediaClient = ReturnType<
   typeof createEmployeeBrandMediaClient
 >;
 type Asset = { label: string } & (
-  { objectId: string; checksum: string } | { revisionId: string }
+  | { objectId: string; checksum: string }
+  | { revisionId: string; sourceId: string }
 );
 
 export function BrandMediaReadError({
@@ -85,6 +86,12 @@ export function BrandMediaFiles({
         {
           expectedViewerId: scope.personId,
           lifetimeSignal: signal,
+          fetch(input, init) {
+            const headers = new Headers(init?.headers);
+            headers.set('x-allrice-organization-id', scope.organizationId);
+            headers.set('x-allrice-workspace-id', scope.workspaceId);
+            return fetch(input, { ...init, headers });
+          },
         },
       ),
     [scope, signal],
@@ -93,7 +100,11 @@ export function BrandMediaFiles({
     ...(article.body ? [{ ...article.body, label: '稿件正文' }] : []),
     ...article.references.map((ref) =>
       ref.origin === 'reference'
-        ? { revisionId: ref.revisionId, label: '企业资料' }
+        ? {
+            revisionId: ref.revisionId,
+            sourceId: ref.sourceId,
+            label: '企业资料',
+          }
         : { ...ref.file, label: '参考资料' },
     ),
     ...article.images.map(({ file }) => ({ ...file, label: '配图' })),
@@ -125,24 +136,42 @@ function BrandMediaFileRow({
 }) {
   const objectId = 'objectId' in file ? file.objectId : undefined;
   const checksum = 'checksum' in file ? file.checksum : undefined;
+  const revisionId = 'revisionId' in file ? file.revisionId : undefined;
+  const sourceId = 'sourceId' in file ? file.sourceId : undefined;
   const [name, setName] = useState(file.label);
   const [preview, setPreview] = useState<ArtifactPreview>();
   const [open, setOpen] = useState(false);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
   useEffect(() => {
-    if (!objectId || !checksum) return;
     let active = true;
-    void client
-      .fileInfo({ objectId, checksum })
-      .then((meta) => {
-        if (active) setName(meta.fileName);
+    const readName =
+      objectId && checksum
+        ? client.fileInfo({ objectId, checksum }).then((meta) => meta.fileName)
+        : revisionId && sourceId
+          ? source
+              .selectMaterial(
+                { workspaceId: scope.workspaceId, revisionId },
+                signal,
+              )
+              .then((meta) =>
+                meta.viewerId === scope.personId &&
+                meta.workspaceId === scope.workspaceId &&
+                meta.selection.revisionId === revisionId &&
+                meta.selection.sourceId === sourceId
+                  ? meta.selection.fileName
+                  : null,
+              )
+          : Promise.resolve(null);
+    void readName
+      .then((fileName) => {
+        if (active && fileName) setName(fileName);
       })
       .catch(() => {});
     return () => {
       active = false;
     };
-  }, [client, objectId, checksum]);
+  }, [client, objectId, checksum, revisionId, sourceId, source, scope, signal]);
 
   async function readFile(
     page?: { source?: boolean; offset?: number },
@@ -200,7 +229,13 @@ function BrandMediaFileRow({
       <div className={css['file-row']}>
         <span>{name}</span>
         <span className={css.actions}>
-          {pending && <TextShimmer active>正在读取…</TextShimmer>}
+          <span
+            className={css['file-status']}
+            data-pending={pending}
+            role={pending ? 'status' : undefined}
+          >
+            <TextShimmer active={pending}>正在读取…</TextShimmer>
+          </span>
           <Button
             size="sm"
             disabled={pending}
