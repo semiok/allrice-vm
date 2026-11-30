@@ -126,11 +126,15 @@ suite('MET-299 account Host employee origin on real PostgreSQL', () => {
         });
       type Employee = Awaited<ReturnType<typeof employee>>;
       async function thread(value: Employee, workspace = randomUUID()) {
-        const root = await createChatSession(context!, {
-          workspaceId: f.workspace,
-          employeeInstanceId: value.id,
-          title: 'Stage A test',
-        });
+        const root = await createChatSession(
+          context!,
+          {
+            workspaceId: f.workspace,
+            employeeInstanceId: value.id,
+            title: 'Stage A test',
+          },
+          { executionGeneration: '4.0' },
+        );
         const target = {
           organizationId: f.org,
           personId: f.user,
@@ -290,6 +294,31 @@ suite('MET-299 account Host employee origin on real PostgreSQL', () => {
           send,
         ),
       ).rejects.toMatchObject({ code: 'authorization_denied' });
+      const raced = await thread(employeeA, targetA.nativeWorkspaceId);
+      const entered = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const allocate = n.create.getMockImplementation()!;
+      n.create.mockImplementationOnce(async (request) => {
+        entered.resolve();
+        await release.promise;
+        return allocate(request);
+      });
+      const first = n.authority.open(context, host, raced, signal);
+      try {
+        await Promise.race([entered.promise, first]);
+        const onlyCreate = n.create.mock.calls.length;
+        await expect(
+          n.authority.open(context, host, raced, signal),
+        ).rejects.toThrow('PRINCIPAL_EMPLOYEE_SESSION_DENIED');
+        expect(n.create).toHaveBeenCalledTimes(onlyCreate);
+      } finally {
+        release.resolve();
+        await first;
+      }
+      await expect(
+        n.authority.open(context, host, raced, signal),
+      ).resolves.toEqual(await first);
+
       const unknown = await thread(employeeA, targetA.nativeWorkspaceId);
       n.create.mockRejectedValueOnce(Error('native create ACK lost'));
       await expect(

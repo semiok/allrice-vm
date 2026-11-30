@@ -1,3 +1,5 @@
+import type { Agent } from '@deepseek-ai/dsh-agent';
+import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
 import type { Context } from '@deepseek-ai/cordis';
 import type { PresetDefinition } from '@deepseek-ai/dsh-agent-preset-registry';
 import type { SessionId } from '@deepseek-ai/dsh-session/types';
@@ -88,5 +90,73 @@ export function createNativeEmployeeSessionPort(
       if ('error' in resolved) throw resolved.error;
       await ctx.agentPresets.select(resolved.agent, agentPreset);
     },
+  };
+}
+
+/** Install on the account Host before it accepts direct native traffic.
+ * These callbacks must use the authenticated Host and current business
+ * authority. The serial creation listener runs before a child's first inbox
+ * admission. The request listener covers native sources such as schedules. */
+export function installNativeEmployeeExecutionAuthority(
+  ctx: Context,
+  input: {
+    lifetime: AbortSignal;
+    registerChild(
+      parentId: string,
+      childId: string,
+      signal: AbortSignal,
+    ): Promise<DEntryEmployeeSessionBinding>;
+    readCurrent(
+      nativeSessionId: string,
+      signal: AbortSignal,
+    ): Promise<DEntryEmployeeSessionBinding | null>;
+  },
+) {
+  function assertAgent(
+    agent: Agent,
+    binding: DEntryEmployeeSessionBinding | null,
+  ) {
+    const { header } = agent.session;
+    if (
+      !binding ||
+      ctx.agents.get(agent.id) !== agent ||
+      header.id !== binding.nativeSessionId ||
+      header.cwd !== binding.cwd ||
+      (header.parentSession ?? null) !== binding.parentNativeSessionId ||
+      ctx.sessionProjections.stateOf(agent.session, 'agentPreset') !==
+        binding.preset.agentPreset ||
+      ctx.agentPresets.composedPreset(agent.ctx) !== binding.preset.agentPreset
+    )
+      throw Error('PRINCIPAL_EMPLOYEE_SESSION_DENIED');
+  }
+
+  const closeChild = ctx.on('agent/created', async ({ agent, signal }) => {
+    const { header } = agent.session;
+    if (header.origin !== 'subagent') return;
+    const active = signal
+      ? AbortSignal.any([input.lifetime, signal])
+      : input.lifetime;
+    active.throwIfAborted();
+    const parent = header.parentSession && ctx.agents.get(header.parentSession);
+    if (!parent || !ctx.agents.isOwnedBy(agent.id, parent))
+      throw Error('PRINCIPAL_EMPLOYEE_SESSION_DENIED');
+    const binding = await input.registerChild(parent.id, agent.id, active);
+    active.throwIfAborted();
+    assertAgent(agent, binding);
+  });
+  const closeDispatch = ctx.on(
+    'agent/request',
+    async ({ agent, signal }, next) => {
+      const active = AbortSignal.any([input.lifetime, signal]);
+      active.throwIfAborted();
+      const binding = await input.readCurrent(agent.id, active);
+      active.throwIfAborted();
+      assertAgent(agent, binding);
+      return next();
+    },
+  );
+  return () => {
+    closeDispatch();
+    closeChild();
   };
 }
