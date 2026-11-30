@@ -256,6 +256,7 @@ it
     'stall',
     'switch',
     'skills-refresh',
+    'native-workflow',
     'automations-return',
     'memory-refresh',
     'cross-retain',
@@ -332,6 +333,7 @@ it
       rejectsClone;
     const skillsRefresh =
       scenario === 'skills-refresh' || scenario === 'wallet-skills-refresh';
+    const workflow = scenario === 'native-workflow';
     const memoryRefresh = scenario === 'memory-refresh';
     const memoryDraftReconnect = scenario === 'reconnect-background';
     const automationsReturn = scenario === 'automations-return';
@@ -363,6 +365,7 @@ it
       wrapsChildSocket ||
       bindsChildPostMessage ||
       skillsRefresh ||
+      workflow ||
       reconnect ||
       automationsReturn ||
       memoryRefresh;
@@ -533,6 +536,14 @@ it
         sync.mockRestore();
       });
     }
+    if (workflow)
+      f.setFixtureSkills([
+        {
+          name: 'weekly-review',
+          description: 'Activity review',
+          modelInvocable: true,
+        },
+      ]);
     if (skillsRefresh)
       f.setFixtureSkills([
         {
@@ -2377,6 +2388,122 @@ it
       { name: 'allrice_session', value: sessionToken, url: f.origin },
     ]);
     const page = await context.newPage();
+    if (workflow) {
+      const organizationId = f.identity.organizationId;
+      const { workspaceId, employeeInstanceId } = f.selection;
+      const viewerId = f.identity.personId;
+      const sceneId = randomUUID();
+      const employeeId = randomUUID();
+      const source = {
+        kind: 'tenant_version',
+        employeeVersionId: f.identity.employeeVersionId,
+      };
+      const at = '2026-11-29T00:00:00.000Z';
+      const checksum = 'sha256:' + 'a'.repeat(64);
+      const skill = {
+        sceneId,
+        name: '每周工作回顾',
+        nativeName: 'weekly-review',
+        description: '汇总本周进展和待办。',
+        version: '1.0.0',
+        contentRef: 'fixture-content',
+        revision: 1,
+        invocation: { userInvocable: true, modelInvocable: true },
+      };
+      await page.route('**/capabilities/workflows?*', async (route) => {
+        const query = new URL(route.request().url()).searchParams;
+        if (
+          query.get('threadId') !== f.selection.threadId ||
+          query.get('workspaceId') !== workspaceId ||
+          route.request().headers()['x-allrice-expected-viewer-id'] !== viewerId
+        )
+          return route.fulfill({ status: 403 });
+        if (query.get('sceneId') === sceneId)
+          return route.fulfill({
+            json: {
+              ...skill,
+              content: '工作回顾',
+              contentChecksum: checksum,
+              bundleChecksum: checksum,
+              bundleVersion: '1.0.0',
+              resources: [],
+              sources: [],
+              frontmatter: {
+                name: skill.nativeName,
+                description: skill.description,
+                metadata: { displayName: skill.name, version: '1.0.0' },
+                whenToUse: '周末回顾',
+                invocation: skill.invocation,
+              },
+              whenToUse: '周末回顾',
+              stepsMarkdown: '整理本周工作。',
+              deliverablesMarkdown: '一份周报。',
+            },
+          });
+        return route.fulfill({
+          json: {
+            instance: {
+              id: employeeInstanceId,
+              organizationId,
+              workspaceId,
+              assignmentId: employeeId,
+              ownerId: viewerId,
+              kind: 'custom',
+              revision: 1,
+              profile: {},
+              source,
+              creationSource: source,
+              createdAt: at,
+              updatedAt: at,
+              archivedAt: null,
+            },
+            details: {
+              profile: {
+                instanceId: employeeInstanceId,
+                revision: 1,
+                source,
+                kind: 'custom',
+                name: 'Fixture employee',
+                description: 'Synthetic employee',
+                personalFields: [],
+                canMaintainPersonal: true,
+                identity: {
+                  role: '助手',
+                  mission: '工作',
+                  workStyle: '事实',
+                  behaviorRules: [],
+                  safetyBoundaries: [],
+                },
+              },
+              content: {
+                instanceId: employeeInstanceId,
+                employeeId,
+                platform: {
+                  revisionId: null,
+                  digest: checksum,
+                  requirements: [],
+                },
+                layers: [],
+                common: [],
+                scenes: [],
+                sources: [],
+                validation: {
+                  valid: true,
+                  issues: [],
+                  semanticConsistency: 'not_proven',
+                  dependencyDigest: checksum,
+                },
+              },
+            },
+            catalog: {
+              instanceId: employeeInstanceId,
+              revision: 1,
+              skills: [skill],
+            },
+          },
+        });
+      });
+    }
     if (scenario === 'reconnect-foreground-probe') {
       await page.addInitScript(() => {
         const BrowserWebSocket = window.WebSocket;
@@ -2900,6 +3027,48 @@ it
           .locator('#app')
           .getAttribute('data-automation-return-document'),
       ).toBe(mark);
+      await context.close();
+      return;
+    }
+    if (workflow) {
+      await editor.waitFor({ timeout: 15_000 });
+      await editor.fill('已写好的草稿');
+      await workbench
+        .locator('[data-conversation-header-corner]')
+        .getByRole('button', { name: /^(打开右侧边栏|Open right sidebar)$/ })
+        .click();
+      await workbench
+        .getByRole('button', { name: /^能力\s*打开这位员工的业务工作台$/ })
+        .click();
+      await workbench
+        .getByRole('button', { name: '每周工作回顾', exact: true })
+        .click();
+      await workbench
+        .getByRole('button', { name: '开始工作', exact: true })
+        .click();
+      await workbench
+        .getByText('当前输入框已有草稿或正在提交，请先处理后再使用。', {
+          exact: true,
+        })
+        .waitFor();
+      expect(await editor.textContent()).toBe('已写好的草稿');
+      await workbench
+        .getByRole('button', { name: '返回能力列表', exact: true })
+        .click();
+      await editor.fill('');
+      await workbench
+        .getByRole('button', { name: '每周工作回顾', exact: true })
+        .click();
+      await workbench
+        .getByRole('button', { name: '开始工作', exact: true })
+        .click();
+      await expect
+        .poll(async () => (await editor.textContent())?.trim())
+        .toBe('/weekly-review');
+      expect(
+        unary.filter((method) => method === 'skills/list').length,
+      ).toBeGreaterThanOrEqual(2);
+      expect(unary).not.toContain('session/prompt');
       await context.close();
       return;
     }
