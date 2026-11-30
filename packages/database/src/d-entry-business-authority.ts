@@ -192,6 +192,12 @@ export async function readDEntryBusinessMemoryRoot(
   };
 }
 
+export type DEntryLiveModelAttempt = Readonly<{
+  callId: string;
+  executionId: string;
+  nativeInstanceId: string;
+}>;
+
 /** Caller is the authenticated account Host. The bounded SQL callback must
  * use this transaction for its PG reads/writes. Native observation happens
  * before the lock, then the caller's live Host/lifetime fences dispatch. */
@@ -204,6 +210,7 @@ export async function withDEntryBusinessAuthority<T>(
     signal: AbortSignal,
   ) => Promise<T>,
   withTransaction?: DEntryBusinessTransaction,
+  liveAttempt?: DEntryLiveModelAttempt,
 ): Promise<T> {
   const { address, host, source } = request;
   if (
@@ -325,6 +332,14 @@ export async function withDEntryBusinessAuthority<T>(
         where c.organization_id=${session.organizationId} and c.person_id=${session.personId}
           and c.binding->'execution'->>'runId'=${source.runId}
           and (a.closed_at is null or coalesce(a.receipt->>'outcome','unknown')='unknown')
+          and not coalesce((
+            a.closed_at is null
+            and c.binding->'execution'->>'executionId'=${liveAttempt?.executionId ?? null}
+            and c.binding->'native'->>'callId'=${liveAttempt?.callId ?? null}
+            and c.binding->'native'->>'instanceId'=${liveAttempt?.nativeInstanceId ?? null}
+            and c.binding->'vm'->>'instanceId'=${host.instanceId}
+            and c.binding->'vm'->>'leaseEpoch'=${String(host.leaseEpoch)}
+          ), false)
         limit 1`;
       if (unsettled) return deny();
     } else if (source.kind === 'child') {

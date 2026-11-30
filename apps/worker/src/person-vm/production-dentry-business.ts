@@ -21,6 +21,7 @@ import {
   type EmployeeFileMentionTarget,
   type DEntryBusinessSource,
   type DEntryBusinessTransaction,
+  type DEntryLiveModelAttempt,
 } from '@allrice/database';
 import {
   createDEntryEmployeeSessionGate,
@@ -130,6 +131,7 @@ export function createProductionDEntryBusiness(input: {
       signal: AbortSignal,
     ) => Promise<T>,
     transaction?: DEntryBusinessTransaction,
+    liveAttempt?: DEntryLiveModelAttempt,
   ) {
     if (
       !sameVmBinding(host, request.host) ||
@@ -162,6 +164,7 @@ export function createProductionDEntryBusiness(input: {
         return work(scope, tx, locked);
       },
       transaction,
+      liveAttempt,
     );
   }
 
@@ -246,6 +249,11 @@ export function createProductionDEntryBusiness(input: {
         return run(scope, tx, active);
       },
       transaction ? (use) => use(transaction) : undefined,
+      {
+        callId: call.native.callId,
+        executionId: call.execution.executionId,
+        nativeInstanceId: call.native.instanceId,
+      },
     );
   }
 

@@ -470,6 +470,13 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
           signal,
         ),
       ).rejects.toThrow();
+      const liveCharge = randomUUID();
+      const liveIntent = randomUUID();
+      await f.db`insert into allrice_model_gateway_calls(id,native_key,person_id,organization_id,binding,request_digest)
+        values (${liveCharge},${randomUUID()},${f.host.personId},${f.host.organizationId},${f.db.json(recovered.call)},'current')`;
+      await f.db`insert into allrice_model_gateway_attempts(id,call_id,person_id,owner_id,kind,protocol)
+        values (${liveIntent},${liveCharge},${f.host.personId},'current-account-host','model','opaque')`;
+      await expect(recovered.assertCurrent(signal)).resolves.toBeUndefined();
       const charge = randomUUID();
       const intent = randomUUID();
       await f.db`insert into allrice_model_gateway_calls(id,native_key,person_id,organization_id,binding,request_digest)
