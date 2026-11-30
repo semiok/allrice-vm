@@ -5151,6 +5151,11 @@ it
           await editor.evaluate((node) => node === document.activeElement),
         ).toBe(true);
         expect(warmCreated).toHaveLength(warmed.created + 2);
+        const countCreates = () => ({
+          rpc: unary.filter((endpoint) => endpoint === 'session/create').length,
+          host: cross!.host.catalog.creationRequests.length,
+        });
+        const beforeRepeat = countCreates();
         await page.evaluate(() => {
           document.documentElement.dataset.fixtureCreationRepeated = 'pending';
         });
@@ -5166,6 +5171,20 @@ it
           (url) => url.searchParams.get('threadId') === awaitingParent,
         );
         expect(await scope()).toBe(secondScope);
+        expect(countCreates()).toEqual({
+          rpc: beforeRepeat.rpc + 1,
+          host: beforeRepeat.host + 1,
+        });
+        await newB.click();
+        await expect.poll(() => warmCreated.length).toBe(warmed.created + 4);
+        const nextCreated = warmCreated.at(-1)!.threadId!;
+        expect(nextCreated).not.toBe(awaitingParent);
+        await page.waitForURL(
+          (url) => url.searchParams.get('threadId') === nextCreated,
+        );
+        expect(await scope()).toBe(secondScope);
+        expect(await editor.isEditable()).toBe(true);
+        expect(await editor.innerText()).toBe('');
         await open(a);
         await selectB(warmHistory.threadId!, 'warm-history');
         const priorAnswers = workbench.getByText(/供滚动验收的第\d+个回答/);
@@ -5182,7 +5201,11 @@ it
           documentLoads,
           socketCount,
           created: warmCreated.length,
-        }).toEqual({ ...warmed, created: warmed.created + 3 });
+        }).toEqual({ ...warmed, created: warmed.created + 4 });
+        expect(countCreates()).toEqual({
+          rpc: beforeRepeat.rpc + 2,
+          host: beforeRepeat.host + 2,
+        });
         expect(await page.locator('iframe').count()).toBe(4);
         expect(
           await page.locator('html').getAttribute('data-warm-transition-count'),
