@@ -228,6 +228,7 @@ export function createAccountHostSupervisor(input: {
   async function acquire(
     vm: DEntryAccountVm,
     signal: AbortSignal,
+    retryAfterStop = true,
   ): Promise<Admission> {
     const checking = AbortSignal.any([lifetime, signal]);
     checking.throwIfAborted();
@@ -247,7 +248,19 @@ export function createAccountHostSupervisor(input: {
       const native = await port.launch(record.key, lifetime);
       return observe(record, vm, native, lifetime);
     }
-    return observe(record, vm, await port.observe(record, checking), checking);
+    const observed = await port.observe(record, checking);
+    checking.throwIfAborted();
+    if (
+      retryAfterStop &&
+      observed.kind === 'stopped' &&
+      sameDEntryAccountHost(record.key, observed.proof.host) &&
+      (await store.confirmStopped(observed.proof))
+    ) {
+      // This foreground/schedule demand is still outstanding. Consume the
+      // confirmed predecessor and retry once under the current physical VM.
+      return acquire(vm, checking, false);
+    }
+    return observe(record, vm, observed, checking);
   }
 
   async function stopIdle(
@@ -320,7 +333,9 @@ export function createAccountHostSupervisor(input: {
   }
 
   return {
-    acquire,
+    acquire(vm: DEntryAccountVm, signal: AbortSignal) {
+      return acquire(vm, signal);
+    },
     reconcile,
     /** A8 supplies the currently attested physical VM and owns closing this
      * loop. Each iteration joins before the next; an unknown stop is retried

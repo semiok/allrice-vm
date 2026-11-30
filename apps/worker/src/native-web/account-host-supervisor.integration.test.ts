@@ -522,7 +522,7 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
     jobs.set(start.host.generation, { kind: 'stopped', proof });
     const nextVm = { ...vm, leaseEpoch: 2, instanceId: randomUUID() };
     await putVm(nextVm);
-    await service.reconcile(nextVm, signal());
+    // Demand itself encounters the old stop receipt and must continue launch.
     expect(port.launch).toHaveBeenCalledTimes(1);
     const wakes = await Promise.all([
       service.acquire(nextVm, signal()),
