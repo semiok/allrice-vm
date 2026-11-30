@@ -70,7 +70,7 @@ suite('4.1 single-document workbench entry', () => {
             if (path === '/chatflow/4.0/account') {
               requests++;
               return route.fulfill({
-                contentType: 'text/html',
+                contentType: 'text/html; charset=utf-8',
                 body: '<!doctype html><h1>员工工作台</h1>',
               });
             }
@@ -85,7 +85,7 @@ suite('4.1 single-document workbench entry', () => {
                 body: styles.text,
               });
             return route.fulfill({
-              contentType: 'text/html',
+              contentType: 'text/html; charset=utf-8',
               body: `<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">
                 <style>html { scrollbar-gutter: stable; overflow-y: scroll }</style>
                 <link rel="stylesheet" href="/entry.css"><div id="root"></div>
@@ -120,11 +120,14 @@ suite('4.1 single-document workbench entry', () => {
               window as unknown as { hydrateEntryFixture(): void }
             ).hydrateEntryFixture();
           });
+          await page.waitForURL(
+            (url) => url.pathname === '/chatflow/4.0/account',
+          );
           await page.getByRole('heading', { name: '员工工作台' }).waitFor();
           expect(requests).toBe(1);
         } catch (cause) {
           throw new Error(
-            `${width}px: ${phase}, requests=${requests}, errors=${errors.join(', ')}`,
+            `${width}px: ${phase}, url=${page.url()}, requests=${requests}, errors=${errors.join(', ')}`,
             {
               cause,
             },
