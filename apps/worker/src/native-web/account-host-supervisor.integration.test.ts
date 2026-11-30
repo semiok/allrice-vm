@@ -956,7 +956,11 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
       memoryMiB: 2048,
       readOnlyVolumes: [],
     }));
-    const attest = vi.fn(async () => readonly);
+    const attest = vi.fn<
+      Parameters<
+        typeof createStageAAccountRuntime
+      >[0]['native']['attestAccountGuest']
+    >(async () => readonly);
     const launch: Parameters<
       typeof createStageAAccountRuntime
     >[0]['native']['launchPreparedAccountGuest'] = async (
@@ -1096,6 +1100,48 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
         retireAfterPhysicalStop: async () => {},
       },
     });
+    const active = signal();
+    const employeeInstanceId = randomUUID();
+    await assembly.runtime.start(
+      vm,
+      active,
+      {
+        binding: vm,
+        signal: active,
+        async assertCurrent() {},
+        async launch() {
+          expect(attest.mock.lastCall?.[2]).toEqual({
+            attachedMount: '/isolated-mount',
+            stage: 'before-layout',
+          });
+          const exit = { exitCode: 0, timedOut: false };
+          return {
+            binding: vm,
+            jobId: 'fixture-provision',
+            wait: async () => exit,
+            cancelAndWait: async () => exit,
+          };
+        },
+      },
+      {
+        purpose: 'scheduled-wake',
+        scheduledEmployeeIds: [employeeInstanceId],
+        receipt: {
+          binding: vm,
+          rosterDigest: 'fixture-roster',
+          endpoints: [
+            {
+              employeeInstanceId,
+              employeeRevision: 1,
+              employeeVersionId: randomUUID(),
+              workspaceId: randomUUID(),
+              hostPort: 9000,
+              guestPort: 3000,
+            },
+          ],
+        },
+      },
+    );
     expect(await assembly.supervisor.acquire(vm, signal())).toMatchObject({
       kind: 'waiting',
     });
@@ -1125,7 +1171,11 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
       predecessor.key.generation,
     );
     expect(current.size).toBe(1);
-    expect(attest).toHaveBeenCalledTimes(2);
+    expect(attest.mock.calls.map(([, , options]) => options)).toEqual([
+      { attachedMount: '/isolated-mount', stage: 'before-layout' },
+      { attachedMount: '/isolated-mount', stage: 'host-start' },
+      { attachedMount: '/isolated-mount', stage: 'host-start' },
+    ]);
     expect(resolveLaunchProfile).toHaveBeenCalledWith(vm.organizationId);
     await expect(
       fixture.db.begin((tx) =>

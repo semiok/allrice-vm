@@ -35,6 +35,7 @@ export function installProductionAccountWorkbench(input: {
     async () => {
       const { native, disk, resolveLaunchProfile, memoryGuestPlan } =
         input.providers;
+      native.requireAccountLaunchProfile();
       const runtime = createStageAAccountPersonVm(
         { ...input.vm, native, disk },
         {

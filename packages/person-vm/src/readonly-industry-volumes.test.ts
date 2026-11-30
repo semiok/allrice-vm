@@ -26,6 +26,7 @@ import {
   ACCOUNT_WORK_DISK_NAME,
   checkedPersonVmLaunchProfile,
   createReadonlyVolumeResolver,
+  guestHasA2PrivateMount,
   issuePersonVmWorkDisk,
   readonlyArtifactMounts,
   readonlyArtifactReference,
@@ -435,6 +436,10 @@ async function checkMountProofs(withWork: boolean) {
     expect(() =>
       assertReadonlyGuestMounts(report([first, second, privateBind]), mounts),
     ).not.toThrow();
+    expect(guestHasA2PrivateMount(report([first, second]))).toBe(false);
+    expect(guestHasA2PrivateMount(report([first, second, privateBind]))).toBe(
+      true,
+    );
     for (const bad of [
       report([first, second, work.replace('/work', '/mnt/alias')]),
       report([first, second, work.replace('/work', '/work/nested')]),
@@ -674,6 +679,7 @@ it('requires the sealed writable work disk before attesting an account Guest', a
         },
       },
       f.selected,
+      { attachedMount: f.dir, stage: 'host-start' },
     ),
   ).rejects.toMatchObject(failure);
 });

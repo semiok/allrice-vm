@@ -197,11 +197,10 @@ export function createStageAAccountRuntime(input: {
       const setup = await (async () => {
         const mount = await attachedMount(scope);
         const profile = input.resolveLaunchProfile(host.organizationId);
-        const seal = await input.native.attestAccountGuest(
-          scope,
-          profile,
-          mount,
-        );
+        const seal = await input.native.attestAccountGuest(scope, profile, {
+          attachedMount: mount,
+          stage: 'host-start',
+        });
         const plan = await input.memoryGuestPlan(host, signal);
         const command = await input.control.command(host, signal);
         if (
@@ -344,7 +343,10 @@ export function createStageAAccountRuntime(input: {
       if (!web || !sameDEntryAccountVm(binding, web.receipt.binding))
         return unavailable();
       const profile = input.resolveLaunchProfile(binding.organizationId);
-      await input.native.attestAccountGuest(scope, profile);
+      await input.native.attestAccountGuest(scope, profile, {
+        attachedMount: await attachedMount(scope),
+        stage: 'before-layout',
+      });
       const employeeIds = web.receipt.endpoints.map(
         ({ employeeInstanceId }) => employeeInstanceId,
       );

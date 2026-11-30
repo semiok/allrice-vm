@@ -94,6 +94,12 @@ type NativePaths = {
   userHome: string;
   upgrade?: PersonVmWebEndpointReceipt['upgrade'];
 };
+
+type AccountArtifactScope = {
+  paths: NativePaths;
+  scope: PersonVmStartingScope;
+  requirePrivateMount: boolean;
+};
 type RestartMemoryRequest = Readonly<{
   binding: PersonVmBinding;
   memoryMiB: number;
@@ -646,7 +652,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     signal: AbortSignal,
     running = true,
     web?: PersonVmWebEndpointReceipt,
-    account?: { paths: NativePaths; scope: PersonVmStartingScope },
+    account?: AccountArtifactScope,
   ) {
     if (!this.options.readonlyDshDirectory && !this.launch && !web)
       return this.artifact(binding, signal);
@@ -664,7 +670,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     signal: AbortSignal,
     running: boolean,
     web?: PersonVmWebEndpointReceipt,
-    account?: { paths: NativePaths; scope: PersonVmStartingScope },
+    account?: AccountArtifactScope,
   ) {
     const c = this.options.readonlyDshDirectory;
     const name = this.name(binding, account?.paths);
@@ -716,6 +722,8 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
               [...targets, LINUX_EMPLOYEE_GUEST.private],
               account,
             );
+          if (account?.requirePrivateMount && !guestHasA2PrivateMount(report))
+            throw new PersonVmError('PROVIDER_FAILED');
           assertReadonlyGuestMounts(report, mounts);
           const live = await this.inspectJson(binding, signal, account?.paths);
           assertReadonlyArtifactInspection(
@@ -759,7 +767,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     binding: PersonVmBinding,
     signal: AbortSignal,
     targets: readonly string[],
-    account?: { paths: NativePaths; scope: PersonVmStartingScope },
+    account?: AccountArtifactScope,
   ) {
     const paths = account?.paths ?? this.homes.get(binding.vmId);
     if (!paths) throw new PersonVmError('PROVIDER_FAILED');
@@ -1810,29 +1818,42 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     await this.command(binding, ['ping', this.name(binding)], signal);
     await this.inspectAndAssertArtifact(binding, signal, true);
   }
-  /** Bind the A7 selected profile to the actual running compute and its
-   * inspected readonly volumes before exposing the A2 sandbox seal. */
+  /** The production owner checks this before publishing the account entry.
+   * The mounted disk and Guest are still attested on the current VM lease. */
+  requireAccountLaunchProfile(): PersonVmLaunchProfile {
+    if (
+      !this.launch ||
+      !this.options.launch?.workDisk ||
+      !this.options.readonlyDshDirectory
+    )
+      throw new PersonVmError('PROVIDER_FAILED');
+    return this.launch;
+  }
+
+  /** Bind the selected profile to this compute and its inspected work and
+   * readonly volumes before exposing the A2 sandbox seal. */
   async attestAccountGuest(
     scope: PersonVmStartingScope,
     profile: PersonVmLaunchProfile,
-    attachedMount?: string,
+    options: {
+      attachedMount: string;
+      stage: 'before-layout' | 'host-start';
+    },
   ) {
-    const configured = this.launch;
+    const configured = this.requireAccountLaunchProfile();
     if (
-      !configured ||
-      !this.options.launch?.workDisk ||
       JSON.stringify(checkedPersonVmLaunchProfile(profile)) !==
-        JSON.stringify(configured)
+      JSON.stringify(configured)
     )
       throw new PersonVmError('PROVIDER_FAILED');
     await scope.assertCurrent();
-    const paths = await this.accountPaths(scope, attachedMount);
+    const paths = await this.accountPaths(scope, options.attachedMount);
     const artifact = await this.assertArtifact(
       scope.binding,
       scope.signal,
       true,
       undefined,
-      { scope, paths },
+      { scope, paths, requirePrivateMount: options.stage === 'host-start' },
     );
     const guestRoot = this.options.readonlyDshDirectory?.guestDirectory;
     const runtimeDigest = guestRoot?.slice('/opt/allrice/dsh/'.length);
@@ -1861,7 +1882,10 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     attachedMount: string,
     dispatch: PersonVmGuestLaunchDispatch,
   ) {
-    const seal = await this.attestAccountGuest(scope, profile, attachedMount);
+    const seal = await this.attestAccountGuest(scope, profile, {
+      attachedMount,
+      stage: 'host-start',
+    });
     const paths = await this.accountPaths(scope, attachedMount);
     const readonly = this.options.readonlyDshDirectory;
     if (!readonly) throw new PersonVmError('PROVIDER_FAILED');
