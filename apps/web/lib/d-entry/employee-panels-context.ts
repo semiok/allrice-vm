@@ -122,6 +122,7 @@ export async function requireEmployeePanelsContext(
   };
   return {
     context,
+    identity,
     selection,
     current: () => current(context, request.signal),
     requireDeliverables: (signal: AbortSignal) =>

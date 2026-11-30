@@ -279,6 +279,10 @@ it('reports only the exact installed module revision for the scoped owner', asyn
         displayName: brandMediaModule.displayName,
         release: brandMediaRelease,
         revision: 3,
+        employee: {
+          revision: identity.employeeRevision,
+          versionId: identity.employeeVersionId,
+        },
       },
     ],
   });

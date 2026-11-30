@@ -15,6 +15,10 @@ export const brandMediaFixtureScope = {
   threadId: '00000000-0000-4000-8000-000000000015',
 };
 const scope = brandMediaFixtureScope;
+export const brandMediaFixtureEmployee = {
+  revision: 1,
+  versionId: '00000000-0000-4000-8000-000000000016',
+};
 
 export const longTitle =
   '给一直支持纸间小岛的读者的一封信以及跨年度品牌合作稿件的详细排期与素材检查记录';
@@ -117,7 +121,7 @@ export async function startBrandMediaBrowserApi() {
         response.setHeader('Access-Control-Allow-Credentials', 'true');
         response.setHeader(
           'Access-Control-Allow-Headers',
-          'content-type,x-allrice-expected-viewer-id,x-allrice-module-binding-revision,x-allrice-organization-id,x-allrice-workspace-id',
+          'content-type,x-allrice-expected-viewer-id,x-allrice-module-binding-revision,x-allrice-organization-id,x-allrice-workspace-id,x-allrice-employee-revision,x-allrice-employee-version-id',
         );
       }
       if (request.method === 'OPTIONS') return json({}, 204);
@@ -130,13 +134,25 @@ export async function startBrandMediaBrowserApi() {
       if (url.pathname === root + '/modules')
         return json({
           instanceId: scope.employeeInstanceId,
-          modules: enabled ? [{ revision: 1, release: brandMediaRelease }] : [],
+          modules: enabled
+            ? [
+                {
+                  revision: 1,
+                  release: brandMediaRelease,
+                  employee: brandMediaFixtureEmployee,
+                },
+              ]
+            : [],
         });
       if (
         url.pathname.startsWith(workspace) &&
         (!enabled ||
           url.searchParams.get('threadId') !== scope.threadId ||
-          request.headers['x-allrice-module-binding-revision'] !== '1')
+          request.headers['x-allrice-module-binding-revision'] !== '1' ||
+          request.headers['x-allrice-employee-revision'] !==
+            String(brandMediaFixtureEmployee.revision) ||
+          request.headers['x-allrice-employee-version-id'] !==
+            brandMediaFixtureEmployee.versionId)
       ) {
         calls.denied++;
         return json({}, 403);
@@ -202,6 +218,8 @@ export async function startBrandMediaBrowserApi() {
         if (!file) return json({}, 404);
         if (action === 'preview') {
           calls.previews++;
+          if (file.type === 'application/pdf')
+            return json({ kind: 'pdf', base64: file.bytes.toString('base64') });
           return json({
             kind: 'text',
             text: file.bytes.toString('utf8'),

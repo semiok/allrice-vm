@@ -7,6 +7,7 @@ import {
   BrandMediaWorkspaceContextSchema,
   brandMediaRelease,
   sameDEntryIdentity,
+  UuidSchema,
   WorkbenchFileUploadSchema,
 } from '@allrice/contracts';
 import {
@@ -59,6 +60,12 @@ async function brandMediaRequest(
   const bindingRevision = bindingRevisionSchema.parse(
     request.headers.get(bindingRevisionHeader),
   );
+  const employeeRevision = bindingRevisionSchema.parse(
+    request.headers.get('x-allrice-employee-revision'),
+  );
+  const employeeVersionId = UuidSchema.parse(
+    request.headers.get('x-allrice-employee-version-id'),
+  );
   const target = {
     workspaceId: scope.selection.workspaceId,
     instanceId: scope.selection.employeeInstanceId,
@@ -66,7 +73,11 @@ async function brandMediaRequest(
   async function current() {
     const { context, identity } = await scope.current();
     const live = await requireDEntryNativeIdentity(context, scope.selection);
-    if (!sameDEntryIdentity(identity, live))
+    if (
+      !sameDEntryIdentity(identity, live) ||
+      identity.employeeRevision !== employeeRevision ||
+      identity.employeeVersionId !== employeeVersionId
+    )
       throw new DataAccessError('authorization_denied');
     request.signal.throwIfAborted();
     return {
@@ -147,6 +158,7 @@ export async function readEmployeeBrandMedia(
     if (!isDeepStrictEqual(data, checked))
       throw new BrandMediaError('version_conflict');
     await assertBinding(request.signal);
+    await current();
     return Response.json(data, { headers: workbenchFileHeaders });
   } catch (error) {
     return errorResponse(error);
@@ -166,8 +178,8 @@ export async function readEmployeeBrandMediaContext(
     const { context } = await current();
     await assertBinding(request.signal);
     const { brands, truncated } = await listBrandContentBrands(context, target);
-    await current();
     await assertBinding(request.signal);
+    await current();
     const data = BrandMediaWorkspaceContextSchema.parse({
       brands: brands.map(({ id, name }) => ({ id, name })),
       truncated,
@@ -226,7 +238,11 @@ export async function uploadEmployeeBrandMediaFile(
       getStorageAdapter(),
       {
         signal: request.signal,
-        discardInterrupted: true,
+        discardInterrupted: (error) =>
+          error instanceof EmployeeModuleError ||
+          (error instanceof DataAccessError &&
+            (error.code === 'authorization_denied' ||
+              error.code === 'authentication_required')),
         async current(tx) {
           if (tx) {
             await requireDEntryBrandMediaWriteAccess(context, access, tx);

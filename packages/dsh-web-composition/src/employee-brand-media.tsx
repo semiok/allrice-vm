@@ -133,28 +133,65 @@ export function EmployeeBrandMediaLauncher({
   const [error, setError] = useState('');
   const [opening, setOpening] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
-  const { scope, signal } = selection;
+  const {
+    organizationId,
+    personId,
+    workspaceId,
+    employeeInstanceId,
+    threadId,
+  } = selection.scope;
+  const { signal } = selection;
   useEffect(() => {
     const lifecycle = new AbortController();
     const current = AbortSignal.any([active, signal, lifecycle.signal]);
+    const scope = {
+      organizationId,
+      personId,
+      workspaceId,
+      employeeInstanceId,
+      threadId,
+    };
     void readEmployeePluginGrant(scope, moduleId, current)
-      .then((found) => {
-        if (!current.aborted)
-          setGrant(
-            found &&
-              sameEmployeePluginGrant(found, {
-                ...found,
-                release: brandMediaRelease,
-              })
-              ? found
-              : null,
-          );
+      .then(async (found) => {
+        if (current.aborted) return;
+        if (
+          !found?.employee ||
+          !sameEmployeePluginGrant(found, {
+            ...found,
+            release: brandMediaRelease,
+          })
+        ) {
+          setGrant(null);
+          return;
+        }
+        let valid = true;
+        await observeBrandMediaGrant(
+          { scope, grant: found, signal: current },
+          current,
+          () => {
+            valid = false;
+            if (!current.aborted) setGrant(null);
+          },
+        );
+        if (valid && !current.aborted) setGrant(found);
       })
-      .catch(() => {
-        if (!current.aborted) setError('暂时无法读取品牌自媒体的启用状态。');
+      .catch((error: unknown) => {
+        if (current.aborted) return;
+        setGrant(null);
+        if (!(error instanceof EmployeePluginUnavailableError))
+          setError('暂时无法读取品牌自媒体的启用状态。');
       });
     return () => lifecycle.abort();
-  }, [active, scope, signal, attempt]);
+  }, [
+    active,
+    signal,
+    attempt,
+    organizationId,
+    personId,
+    workspaceId,
+    employeeInstanceId,
+    threadId,
+  ]);
   useLayoutEffect(() => {
     restoreLauncher(trigger.current, selection, grant);
   }, [selection, grant, opening]);

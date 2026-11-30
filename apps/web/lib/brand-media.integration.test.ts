@@ -43,6 +43,7 @@ import * as buildIdentity from '../../../packages/database/src/service-build-ide
 import { readApplicationBuiltinModules } from '../../../packages/database/src/builtin-modules.ts';
 import { requireDEntryNativeIdentity } from '../../../packages/database/src/d-entry.ts';
 import { closeDEntryAuthorityFeeds } from '../../../packages/database/src/d-entry-authority.ts';
+import { sweepDEntryNativeDeliveryReservations } from '../../../packages/database/src/d-entry-native-delivery.ts';
 import { mutateBrandContent } from '../../../packages/database/src/brand-content/service.ts';
 import { readDEntryReleasePolicy } from '../../../packages/database/src/d-entry-release-policy.ts';
 import {
@@ -556,6 +557,10 @@ suite(
       const thread = await createChatSession(a.context, selection, {
         executionGeneration: '4.0',
       });
+      const identity = await requireDEntryNativeIdentity(a.context, {
+        ...selection,
+        threadId: thread.id,
+      });
       const route = {
         params: Promise.resolve({
           panelEmployeeInstanceId: selection.employeeInstanceId,
@@ -577,6 +582,8 @@ suite(
               'x-allrice-workspace-id': selection.workspaceId,
               'x-allrice-expected-viewer-id': a.context.actor.id,
               'x-allrice-module-binding-revision': String(binding.revision),
+              'x-allrice-employee-revision': String(identity.employeeRevision),
+              'x-allrice-employee-version-id': identity.employeeVersionId,
             },
             method: input ? 'POST' : 'GET',
             body: input && JSON.stringify(input),
@@ -594,6 +601,37 @@ suite(
         publicationPlatforms: ['wechat', 'xiaohongshu'],
         truncated: false,
       });
+      const withdrawn = await reference(a);
+      const savedTopic = await command(a, {
+        ...topicInput(a),
+        references: [withdrawn],
+      });
+      if (savedTopic.result.kind !== 'topic') throw Error('Expected a topic');
+      const { topic } = savedTopic.result;
+      const [policyRow] =
+        await f.db`select revision from allrice_workbench_file_policies
+        where reference_source_id=${withdrawn.sourceId}`;
+      await changeReferencePublication(a.context, withdrawn.sourceId, {
+        workspaceId: a.scope.workspaceId,
+        requestId: randomUUID(),
+        action: 'delete',
+        expectedRevision: policyRow!.revision,
+      });
+      const blockedDraft = await nativeBusiness.POST(
+        nativeRequest('', {
+          operation: 'article.start',
+          topicId: topic.id,
+          expectedRevision: topic.revision,
+          requestId: randomUUID(),
+          requirements: '检查原选题的固定资料权限',
+          references: [],
+        }),
+        route,
+      );
+      expect(blockedDraft.status).toBe(409);
+      expect(
+        await f.db`select id from allrice_brand_media_articles where topic_id=${topic.id}`,
+      ).toHaveLength(0);
       const bytes = Buffer.from('已确认的私有参考资料。', 'utf8');
       const uploadInput = {
         requestId: randomUUID(),
@@ -601,6 +639,18 @@ suite(
         mediaType: 'text/plain',
         contentBase64: bytes.toString('base64'),
       };
+      const storage = runtimeFixtureStorage(f.db);
+      const transient = vi
+        .spyOn(storage, 'put')
+        .mockRejectedValueOnce(new Error('Synthetic storage rejection'));
+      try {
+        expect(
+          (await nativeUpload.POST(nativeRequest('/files', uploadInput), route))
+            .status,
+        ).toBe(500);
+      } finally {
+        transient.mockRestore();
+      }
       const upload = await nativeUpload.POST(
         nativeRequest('/files', uploadInput),
         route,
@@ -685,7 +735,6 @@ suite(
         expect(new TextDecoder().decode((await reader.read()).value)).toContain(
           'event: ready',
         );
-        const storage = runtimeFixtureStorage(f.db);
         const put = storage.put.bind(storage);
         const interrupted = { ...uploadInput, requestId: randomUUID() };
         const copy = vi
@@ -695,20 +744,42 @@ suite(
             await f.db`update allrice_employee_module_bindings set revoked_at=clock_timestamp(),revision=revision+1
               where instance_id=${a.scope.instanceId} and module_id=${brandMediaRelease.moduleId}`;
           });
+        const remove = vi
+          .spyOn(storage, 'delete')
+          .mockRejectedValueOnce(
+            new Error('Synthetic storage delete rejection'),
+          )
+          .mockRejectedValueOnce(
+            new Error('Synthetic storage delete rejection'),
+          );
         try {
           const rejected = await nativeUpload.POST(
             nativeRequest('/files', interrupted),
             route,
           );
-          expect(rejected.status).toBe(403);
+          expect(rejected.status).toBe(500);
           expect(copy).toHaveBeenCalledOnce();
-          expect(await storage.exists(copy.mock.calls[0]![0])).toBe(false);
+          expect(remove).toHaveBeenCalledTimes(2);
+          const object = copy.mock.calls[0]![0];
+          expect(await storage.exists(object)).toBe(true);
           expect(
             await f.db`select o.state from allrice_storage_objects o
               join allrice_workbench_file_policies p on p.object_id=o.id
               where p.owner_id=${a.context.actor.id} and p.upload_request_id=${interrupted.requestId}`,
           ).toEqual([{ state: 'deleted' }]);
+          await f.db`update allrice_storage_objects set deleted_at=clock_timestamp()-interval '6 minutes' where id=${object.id}`;
+          await sweepDEntryNativeDeliveryReservations(
+            storage,
+            stop.signal,
+            f.db,
+          );
+          expect(await storage.exists(object)).toBe(false);
+          expect(
+            await f.db`select action from allrice_audit_events where resource_id=${object.id}
+            and action='workbench.file.upload.swept'`,
+          ).toHaveLength(1);
         } finally {
+          remove.mockRestore();
           copy.mockRestore();
         }
         expect(await reader.read()).toEqual({ done: true, value: undefined });

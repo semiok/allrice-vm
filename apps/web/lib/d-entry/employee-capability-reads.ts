@@ -173,6 +173,7 @@ async function requireSameBrandBinding(
 }
 
 async function readModuleDirectory(scope: Scope) {
+  const { identity } = scope;
   const binding = await currentBrandBinding(scope);
   return {
     data: {
@@ -183,6 +184,10 @@ async function readModuleDirectory(scope: Scope) {
               displayName: brandMediaModule.displayName,
               release: binding.release,
               revision: binding.revision,
+              employee: {
+                revision: identity.employeeRevision,
+                versionId: identity.employeeVersionId,
+              },
             },
           ]
         : [],

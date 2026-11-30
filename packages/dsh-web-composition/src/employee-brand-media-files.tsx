@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Button,
   IconDownloadOutlineRegular,
@@ -16,6 +16,36 @@ import css from './employee-brand-media.module.css';
 export type BrandMediaClient = ReturnType<
   typeof createEmployeeBrandMediaClient
 >;
+
+function BrandMediaPdfPreview({
+  base64,
+  name,
+}: {
+  base64: string;
+  name: string;
+}) {
+  const [url, setUrl] = useState('');
+  useEffect(() => {
+    const bytes = Uint8Array.from(atob(base64), (character) =>
+      character.charCodeAt(0),
+    );
+    const objectUrl = URL.createObjectURL(
+      new Blob([bytes], { type: 'application/pdf' }),
+    );
+    setUrl(objectUrl);
+    return () => URL.revokeObjectURL(objectUrl);
+  }, [base64]);
+  return url ? (
+    <iframe
+      className={css['pdf-preview']}
+      title={name}
+      src={url}
+      referrerPolicy="no-referrer"
+    />
+  ) : (
+    <TextShimmer>正在读取 PDF…</TextShimmer>
+  );
+}
 type Asset = { label: string } & (
   | { objectId: string; checksum: string }
   | { revisionId: string; sourceId: string }
@@ -143,9 +173,8 @@ function BrandMediaFileRow({
   const [open, setOpen] = useState(false);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
-  useEffect(() => {
-    let active = true;
-    const readName =
+  const readName = useCallback(
+    () =>
       objectId && checksum
         ? client.fileInfo({ objectId, checksum }).then((meta) => meta.fileName)
         : revisionId && sourceId
@@ -162,8 +191,12 @@ function BrandMediaFileRow({
                   ? meta.selection.fileName
                   : null,
               )
-          : Promise.resolve(null);
-    void readName
+          : Promise.resolve(null),
+    [client, objectId, checksum, revisionId, sourceId, source, scope, signal],
+  );
+  useEffect(() => {
+    let active = true;
+    void readName()
       .then((fileName) => {
         if (active && fileName) setName(fileName);
       })
@@ -171,7 +204,7 @@ function BrandMediaFileRow({
     return () => {
       active = false;
     };
-  }, [client, objectId, checksum, revisionId, sourceId, source, scope, signal]);
+  }, [readName]);
 
   async function readFile(
     page?: { source?: boolean; offset?: number },
@@ -199,9 +232,10 @@ function BrandMediaFileRow({
         setOpen(true);
         return;
       }
+      const fileName = await readName();
+      if (!fileName) throw Error('无法读取这份文件。');
       let blob: Blob;
       if ('objectId' in file) {
-        await client.fileInfo(file);
         blob = await client.downloadFile(file.objectId);
       } else {
         blob = await source.downloadMaterial(
@@ -213,7 +247,7 @@ function BrandMediaFileRow({
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.href = url;
-      link.download = name;
+      link.download = fileName;
       link.click();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (error) {
@@ -239,6 +273,7 @@ function BrandMediaFileRow({
           <Button
             size="sm"
             disabled={pending}
+            aria-label={`预览 ${name}`}
             onClick={() => void perform('preview')}
           >
             预览
@@ -268,11 +303,23 @@ function BrandMediaFileRow({
           }
         >
           <div className={css.preview}>
-            <NativeDocumentPreview
-              preview={preview}
-              fileName={name}
-              readPage={readFile}
-            />
+            {preview.kind === 'pdf' ? (
+              <BrandMediaPdfPreview base64={preview.base64} name={name} />
+            ) : preview.kind === 'spreadsheet' ? (
+              <p>请下载查看表格原件。</p>
+            ) : (
+              <NativeDocumentPreview
+                preview={preview}
+                fileName={name}
+                readPage={readFile}
+                onReadFailure={() => {
+                  setPreview(undefined);
+                  setOpen(false);
+                  if (!signal.aborted)
+                    setError('无法继续读取这份文件，请重新核对资料权限。');
+                }}
+              />
+            )}
           </div>
         </Modal>
       )}

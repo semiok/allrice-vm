@@ -80,7 +80,6 @@ import {
 } from './employee-directory-title';
 
 export { bindEmployeePluginCarrier };
-export { bindEmployeeBrandMedia, EmployeeBrandMediaLauncher };
 export { EmployeePluginUnavailableError } from './employee-plugin-carrier-authority';
 
 function position<T>() {

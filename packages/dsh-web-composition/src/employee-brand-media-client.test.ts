@@ -14,16 +14,20 @@ function setup() {
     employeeInstanceId: randomUUID(),
     threadId: randomUUID(),
   };
-  const grant = { release: brandMediaRelease, revision: 4 };
+  const grant = {
+    release: brandMediaRelease,
+    revision: 4,
+    employee: { revision: 2, versionId: randomUUID() },
+  };
   const client = createEmployeeBrandMediaClient(
     { scope, grant, signal: active.signal },
     fetcher,
   );
-  return { client, scope, fetcher, active };
+  return { client, scope, grant, fetcher, active };
 }
 
 it('selects only the carrier employee and thread and preserves the request id on retry', async () => {
-  const { client, fetcher, scope, active } = setup();
+  const { client, fetcher, scope, grant, active } = setup();
   fetcher.mockImplementationOnce(async () =>
     Response.json({ view: 'topics', items: [], nextCursor: null }),
   );
@@ -46,6 +50,8 @@ it('selects only the carrier employee and thread and preserves the request id on
       'x-allrice-expected-viewer-id': scope.personId,
       'x-allrice-organization-id': scope.organizationId,
       'x-allrice-module-binding-revision': '4',
+      'x-allrice-employee-revision': '2',
+      'x-allrice-employee-version-id': grant.employee.versionId,
     },
   });
 

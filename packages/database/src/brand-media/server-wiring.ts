@@ -58,6 +58,7 @@ import {
 import {
   applyBrandMediaUserCommand,
   readBrandMediaRecords,
+  readTopic,
   readBrandMediaWritingSource,
   submitBrandMediaArticleRecord,
   type BrandMediaScope,
@@ -472,6 +473,12 @@ export async function commandBrandMediaUser(
       await assertSourceRun(tx, context, scope, input.sourceRunId);
     if (input.operation === 'article.image.add')
       await assertImages(tx, context, scope, [input.image]);
+    const assertStartingTopic = async () => {
+      if (access && input.operation === 'article.start') {
+        const topic = await readTopic(tx, scope, input.topicId);
+        await assertResult(tx, context, scope, { kind: 'topic', topic });
+      }
+    };
     const result = await requestOnce(
       tx,
       context,
@@ -480,11 +487,13 @@ export async function commandBrandMediaUser(
       { command: input, module: brandMediaRelease },
       input.operation,
       async (rawResult) => {
+        await assertStartingTopic();
         const result = BrandMediaMutationResultSchema.parse(rawResult);
         await assertResult(tx, context, scope, result);
         return result;
       },
       async () => {
+        await assertStartingTopic();
         const result = await applyBrandMediaUserCommand(tx, scope, input);
         await assertResult(tx, context, scope, result);
         return result;

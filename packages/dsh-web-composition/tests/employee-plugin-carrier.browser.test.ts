@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { access, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -9,6 +10,7 @@ import { createBrowserArtifacts } from './browser-artifacts';
 import {
   brandBody,
   brandBodyName,
+  brandMediaFixtureEmployee,
   brandMediaFixtureScope,
   longTitle,
   startBrandMediaBrowserApi,
@@ -21,6 +23,26 @@ const suite =
   process.env.ALLRICE_RUN_BROWSER_INTEGRATION === '1'
     ? describe
     : describe.skip;
+
+function privatePdf() {
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] >>',
+  ];
+  let pdf = '%PDF-1.4\n';
+  const offsets = objects.map((object, index) => {
+    const offset = pdf.length;
+    pdf += `${index + 1} 0 obj\n${object}\nendobj\n`;
+    return String(offset).padStart(10, '0') + ' 00000 n \n';
+  });
+  return Buffer.from(
+    pdf +
+      'xref\n0 4\n0000000000 65535 f \n' +
+      offsets.join('') +
+      `trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n${pdf.length}\n%%EOF`,
+  );
+}
 
 suite('employee plugin carrier on the installed rc.2 Host', () => {
   let host: Awaited<ReturnType<typeof startInstalledProfile>>;
@@ -91,6 +113,9 @@ return module.exports.createCarrierProbe(require);
           browser: browser.version(),
           platform: process.platform,
           dsh: '0.2.1-rc.2',
+          commit: execFileSync('git', ['rev-parse', 'HEAD'], {
+            encoding: 'utf8',
+          }).trim(),
           dpr: 1,
         },
         null,
@@ -121,6 +146,11 @@ return module.exports.createCarrierProbe(require);
       acceptDownloads: true,
     });
     const page = await context.newPage();
+    page.on('pageerror', (error) => console.warn('Installed profile:', error));
+    page.on('console', (message) => {
+      if (brand && message.type() === 'error')
+        console.warn('Installed profile console:', message.text());
+    });
     page.setDefaultTimeout(8_000);
     const prompts: string[] = [];
     const muxes: string[] = [];
@@ -141,9 +171,83 @@ return module.exports.createCarrierProbe(require);
     if (await proceed.isVisible()) await proceed.click();
     const outer = host.origin + '/__plugin_carrier_outer';
     if (brand) {
-      await page.addInitScript((scope) => {
-        window.__brandMediaBrowser = scope;
-      }, brandMediaFixtureScope);
+      await page.addInitScript(
+        ({ scope, nativeId, employee }) => {
+          if (window === top) return;
+          const lifetime = new AbortController();
+          const resource = new AbortController();
+          window.__brandMediaBrowser = { resource };
+          Object.assign(window, {
+            __ALLRICE_D_ENTRY_LIFETIME__: lifetime.signal,
+            __ALLRICE_EMPLOYEE_PLUGIN_SELECTION__: (id: string) =>
+              id === nativeId && !resource.signal.aborted
+                ? { scope, signal: resource.signal }
+                : null,
+          });
+          const activateProduct = () => {
+            if (!document.body) return;
+            const app =
+              document.getElementById('app') ?? document.createElement('div');
+            app.id = 'app';
+            Object.assign(app.dataset, {
+              scopeId: crypto.randomUUID(),
+              organizationId: scope.organizationId,
+              viewerId: scope.personId,
+              workspaceId: scope.workspaceId,
+              employeeInstanceId: scope.employeeInstanceId,
+              threadId: scope.threadId,
+              nativeSessionId: nativeId,
+            });
+            if (!app.isConnected) document.body.prepend(app);
+            const directory = document.createElement('script');
+            directory.type = 'application/json';
+            directory.id = 'allrice-employee-directory';
+            directory.textContent = JSON.stringify({
+              organizationId: scope.organizationId,
+              workspaceId: scope.workspaceId,
+              viewerId: scope.personId,
+              employees: [
+                {
+                  id: scope.employeeInstanceId,
+                  isDefault: false,
+                  ownerId: scope.personId,
+                  organizationId: scope.organizationId,
+                  workspaceId: scope.workspaceId,
+                  revision: employee.revision,
+                  currentVersion: {
+                    id: employee.versionId,
+                    manifest: { name: '品牌编辑' },
+                  },
+                },
+              ],
+              sessions: [
+                {
+                  id: scope.threadId,
+                  employeeInstanceId: scope.employeeInstanceId,
+                  employeeAssignmentId: scope.employeeInstanceId,
+                  employeeVersionId: employee.versionId,
+                  ownerId: scope.personId,
+                  organizationId: scope.organizationId,
+                  workspaceId: scope.workspaceId,
+                  title: '品牌素材准备',
+                  archivedAt: null,
+                  updatedAt: '2026-11-27T00:00:00.000Z',
+                },
+              ],
+            });
+            document.body.append(directory);
+            observer.disconnect();
+          };
+          const observer = new MutationObserver(activateProduct);
+          observer.observe(document, { childList: true, subtree: true });
+          activateProduct();
+        },
+        {
+          scope: brandMediaFixtureScope,
+          nativeId: session,
+          employee: brandMediaFixtureEmployee,
+        },
+      );
       await page.route(
         /\/api\/v1\/(d-entry\/panels\/|workbench\/files)/,
         (route) => {
@@ -201,7 +305,18 @@ return module.exports.createCarrierProbe(require);
     const editor = workbench.locator(
       '[data-composer-input][contenteditable="true"]',
     );
-    await editor.waitFor();
+    await editor.waitFor().catch(async (error) => {
+      if (brand) {
+        console.warn(
+          await frame.evaluate(
+            (id) => window.__carrierProbe?.inspect(id),
+            session,
+          ),
+        );
+        console.warn(await workbench.locator('body').ariaSnapshot());
+      }
+      throw error;
+    });
     const panel = brand
       ? workbench.locator('[data-employee-brand-media]')
       : workbench.getByRole('region', {
@@ -518,7 +633,9 @@ return module.exports.createCarrierProbe(require);
         .setInputFiles(privateFile);
       await uploadDialog.getByRole('button', { name: '添加' }).click();
       await panel.getByText(privateFile.name, { exact: true }).waitFor();
-      await panel.getByRole('button', { name: '预览', exact: true }).click();
+      await panel
+        .getByRole('button', { name: '预览 ' + privateFile.name })
+        .click();
       await workbench
         .getByRole('dialog', { name: '稿件预览' })
         .getByText(privateFile.buffer.toString('utf8'), { exact: false })
@@ -531,6 +648,39 @@ return module.exports.createCarrierProbe(require);
         .getByRole('button', { name: '下载 ' + privateFile.name })
         .click();
       expect((await download).suggestedFilename()).toBe(privateFile.name);
+      const legacyRequests: string[] = [];
+      page.on('request', (request) => {
+        if (new URL(request.url()).pathname.startsWith('/api/dsh-ui/'))
+          legacyRequests.push(request.url());
+      });
+      const pdf = {
+        name: '私有品牌参考.pdf',
+        mimeType: 'application/pdf',
+        buffer: privatePdf(),
+      };
+      await panel.getByRole('button', { name: '上传参考资料' }).click();
+      await uploadDialog.locator('input[type="file"]').setInputFiles(pdf);
+      await uploadDialog.getByRole('button', { name: '添加' }).click();
+      await panel.getByRole('button', { name: '预览 ' + pdf.name }).click();
+      const pdfFrame = workbench
+        .getByRole('dialog', { name: '稿件预览' })
+        .locator(`iframe[title="${pdf.name}"]`);
+      expect(await pdfFrame.getAttribute('src')).toMatch(/^blob:/);
+      expect(
+        await pdfFrame.evaluate(async (node: HTMLIFrameElement) => {
+          const response = await fetch(node.src);
+          return {
+            type: response.headers.get('content-type'),
+            bytes: (await response.arrayBuffer()).byteLength,
+          };
+        }),
+      ).toEqual({ type: pdf.mimeType, bytes: pdf.buffer.length });
+      expect(legacyRequests).toEqual([]);
+      await workbench
+        .getByRole('dialog', { name: '稿件预览' })
+        .getByRole('button', { name: '关闭', exact: true })
+        .click();
+      await pdfFrame.waitFor({ state: 'detached' });
 
       await panel.getByRole('button', { name: '排期', exact: true }).click();
       await workbench.getByLabel('发布时间').fill('2026-12-18T12:30');
@@ -538,7 +688,7 @@ return module.exports.createCarrierProbe(require);
         .getByRole('button', { name: '保存排期', exact: true })
         .click();
       await panel.getByText('排期已保存。', { exact: true }).waitFor();
-      expect(api.calls).toMatchObject({ writes: 3, uploads: 1, downloads: 1 });
+      expect(api.calls).toMatchObject({ writes: 4, uploads: 2, downloads: 1 });
       expect(api.calls.previews).toBeGreaterThan(0);
 
       await panel.getByRole('button', { name: '排期', exact: true }).click();
@@ -566,29 +716,33 @@ return module.exports.createCarrierProbe(require);
       const launcher = workbench.getByRole('button', {
         name: '打开 品牌自媒体',
       });
-      if (await launcher.isVisible()) await launcher.click();
       await launcher.waitFor({ state: 'hidden' });
-      const refused = await frame.evaluate(async (scope) => {
-        const query = new URLSearchParams({
-          workspaceId: scope.workspaceId,
-          threadId: scope.threadId,
-        });
-        const response = await fetch(
-          `/api/v1/d-entry/panels/${scope.employeeInstanceId}/brand-media/workspace?${query}`,
-          {
-            method: 'POST',
-            headers: {
-              'content-type': 'application/json',
-              'x-allrice-expected-viewer-id': scope.personId,
-              'x-allrice-module-binding-revision': '1',
+      const refused = await frame.evaluate(
+        async ({ scope, employee }) => {
+          const query = new URLSearchParams({
+            workspaceId: scope.workspaceId,
+            threadId: scope.threadId,
+          });
+          const response = await fetch(
+            `/api/v1/d-entry/panels/${scope.employeeInstanceId}/brand-media/workspace?${query}`,
+            {
+              method: 'POST',
+              headers: {
+                'content-type': 'application/json',
+                'x-allrice-expected-viewer-id': scope.personId,
+                'x-allrice-module-binding-revision': '1',
+                'x-allrice-employee-revision': String(employee.revision),
+                'x-allrice-employee-version-id': employee.versionId,
+              },
+              body: '{}',
             },
-            body: '{}',
-          },
-        );
-        return response.status;
-      }, brandMediaFixtureScope);
+          );
+          return response.status;
+        },
+        { scope: brandMediaFixtureScope, employee: brandMediaFixtureEmployee },
+      );
       expect(refused).toBe(403);
-      expect(api.calls.writes).toBe(3);
+      expect(api.calls.writes).toBe(4);
       await writeFile(
         join(artifacts, 'brand-media-state.json'),
         JSON.stringify(
@@ -611,6 +765,27 @@ return module.exports.createCarrierProbe(require);
       await api.close();
     }
   }, 55_000);
+
+  it('withdraws the launch action from an already open Capability Dock', async () => {
+    const api = await startBrandMediaBrowserApi();
+    const view = await openWorkbench(1440, 'light', processSession, api).catch(
+      async (error) => {
+        await api.close();
+        throw error;
+      },
+    );
+    try {
+      await view.openCapability();
+      expect(await view.launcher.isVisible()).toBe(true);
+      api.revoke();
+      await view.launcher.waitFor({ state: 'detached', timeout: 2_000 });
+      expect(await view.panel.isVisible()).toBe(false);
+      expect(await view.editor.isVisible()).toBe(true);
+    } finally {
+      await view.context.close();
+      await api.close();
+    }
+  }, 30_000);
 
   it.each([
     [1440, 'light'],

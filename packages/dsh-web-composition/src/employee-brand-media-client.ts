@@ -45,7 +45,10 @@ export function createEmployeeBrandMediaClient(
   { scope, grant, signal }: EmployeePluginWriteTarget,
   fetcher = globalThis.fetch,
 ) {
-  if (!sameEmployeePluginGrant(grant, { ...grant, release: brandMediaRelease }))
+  if (
+    !grant.employee ||
+    !sameEmployeePluginGrant(grant, { ...grant, release: brandMediaRelease })
+  )
     throw new EmployeePluginUnavailableError();
   const root = `/api/v1/d-entry/panels/${encodeURIComponent(scope.employeeInstanceId)}/brand-media/workspace`;
   const headers = {
@@ -53,6 +56,8 @@ export function createEmployeeBrandMediaClient(
     'x-allrice-organization-id': scope.organizationId,
     'x-allrice-workspace-id': scope.workspaceId,
     'x-allrice-module-binding-revision': String(grant.revision),
+    'x-allrice-employee-revision': String(grant.employee.revision),
+    'x-allrice-employee-version-id': grant.employee.versionId,
   };
   const selections = {
     workspaceId: scope.workspaceId,

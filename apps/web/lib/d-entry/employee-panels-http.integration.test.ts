@@ -2912,6 +2912,10 @@ suite(
       });
       const installed = await read('modules');
       expect(installed.status).toBe(200);
+      const identity = await requireDEntryNativeIdentity(p.context, {
+        ...p.selection,
+        threadId: native.id,
+      });
       expect(await installed.json()).toEqual({
         instanceId,
         modules: [
@@ -2919,6 +2923,10 @@ suite(
             displayName: brandMediaModule.displayName,
             release: binding.release,
             revision: binding.revision,
+            employee: {
+              revision: identity.employeeRevision,
+              versionId: identity.employeeVersionId,
+            },
           },
         ],
       });

@@ -1,4 +1,4 @@
-import { EmployeeModuleReleaseSchema } from '@allrice/contracts';
+import { EmployeeModuleReleaseSchema, UuidSchema } from '@allrice/contracts';
 import { z } from 'zod';
 import type {
   EmployeePluginGrant,
@@ -11,6 +11,12 @@ const directory = z.object({
     z.object({
       release: EmployeeModuleReleaseSchema,
       revision: z.number().int().positive(),
+      employee: z
+        .object({
+          revision: z.number().int().positive(),
+          versionId: UuidSchema,
+        })
+        .optional(),
     }),
   ),
 });

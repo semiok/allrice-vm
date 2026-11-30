@@ -1,5 +1,4 @@
 import { useEffect, useRef } from 'react';
-import { brandMediaRelease } from '@allrice/contracts';
 import type { Context } from '@deepseek-ai/cordis';
 import type {} from '@deepseek-ai/dsh-api-session-controller/client';
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client';
@@ -11,18 +10,13 @@ import type {} from '@deepseek-ai/dsh-client-ui-workspace/client';
 import { Button } from '@deepseek-ai/dsh-client-ui-primitives';
 import type {
   bindEmployeePluginCarrier,
+  EmployeePluginCarrier,
   EmployeePluginPanel,
 } from '../../src/employee-plugin-carrier';
 import type {
   EmployeePluginGrant,
   EmployeePluginScope,
 } from '../../src/employee-plugin-carrier-authority';
-import type {
-  bindEmployeeBrandMedia,
-  EmployeeBrandMediaLauncher,
-} from '../../src/employee-brand-media';
-import type { bindEmployeePanels } from '../../src/employee-panels';
-import type { EmployeePanelsSnapshot } from '../../src/employee-panels-port';
 
 type SessionId = Parameters<Context['sessions']['retainInfo']>[0];
 const moduleId = 'allrice.carrier-probe';
@@ -32,9 +26,6 @@ const reference = 'carrier-reference.md';
 export function createCarrierProbe(require: (name: string) => unknown) {
   const product = require('@allrice/dsh-web-composition') as {
     bindEmployeePluginCarrier: typeof bindEmployeePluginCarrier;
-    bindEmployeeBrandMedia: typeof bindEmployeeBrandMedia;
-    EmployeeBrandMediaLauncher: typeof EmployeeBrandMediaLauncher;
-    bindEmployeePanels: typeof bindEmployeePanels;
   };
   return {
     inject: [
@@ -77,7 +68,7 @@ export function createCarrierProbe(require: (name: string) => unknown) {
       );
 
       const lifetime = new AbortController();
-      const resource = new AbortController();
+      const resource = brandMedia?.resource ?? new AbortController();
       const accessListeners = new Set<() => void>();
       const grant: EmployeePluginGrant = {
         release: {
@@ -94,7 +85,6 @@ export function createCarrierProbe(require: (name: string) => unknown) {
       let lastPanel: EmployeePluginPanel | undefined;
       const scope = (id: SessionId): EmployeePluginScope | null => {
         if (id !== selected) return null;
-        if (brandMedia) return brandMedia;
         return {
           organizationId: 'test-org',
           personId: 'test-person',
@@ -103,78 +93,24 @@ export function createCarrierProbe(require: (name: string) => unknown) {
           threadId: 'fixture-thread-' + id.slice(-3),
         };
       };
-      product.bindEmployeePluginCarrier(ctx, {
-        signal: lifetime.signal,
-        resolveScope(id) {
-          const current = scope(id);
-          return current ? { scope: current, signal: resource.signal } : null;
-        },
-        async readGrant(target, id, signal) {
-          signal.throwIfAborted();
-          if (brandMedia && id === brandMediaRelease.moduleId) {
-            const query = new URLSearchParams({
-              workspaceId: target.workspaceId,
-              threadId: target.threadId,
-            });
-            const response = await fetch(
-              `/api/v1/d-entry/panels/${target.employeeInstanceId}/modules?${query}`,
-              {
-                signal,
-                headers: { 'x-allrice-expected-viewer-id': target.personId },
-              },
-            );
-            if (!response.ok) return null;
-            return (await response.json()).modules[0] ?? null;
-          }
-          const current = selected && scope(selected);
-          return enabled &&
-            id === moduleId &&
-            JSON.stringify(current) === JSON.stringify(target)
-            ? grant
-            : null;
-        },
-        subscribe: () => () => {},
-      });
-      if (brandMedia) {
-        product.bindEmployeeBrandMedia(ctx);
-        const target = brandMedia;
-        const coordinates = {
-          ownerKey: target.employeeInstanceId,
-          viewerId: target.personId,
-          workspaceId: target.workspaceId,
-          sessionId: target.threadId,
-          headers: {},
-          readOnly: true,
-        };
-        const snapshot: EmployeePanelsSnapshot = {
-          scopeKey: target.threadId,
-          filesUnread: null,
-          materials: coordinates,
-          files: {
-            ...coordinates,
-            refreshKey: target.threadId,
-            onOpen() {},
+      if (!brandMedia)
+        product.bindEmployeePluginCarrier(ctx, {
+          signal: lifetime.signal,
+          resolveScope(id) {
+            const current = scope(id);
+            return current ? { scope: current, signal: resource.signal } : null;
           },
-          workflow: ({ signal }) => ({
-            scopeKey: target.threadId,
-            employeeName: 'Rice',
-            onRead() {},
-            showSkills: false,
-            children: null,
-            pluginAction: (
-              <product.EmployeeBrandMediaLauncher
-                selection={{ scope: target, signal: resource.signal }}
-                active={signal}
-                carrier={() => ctx.get('allriceEmployeePluginCarrier')}
-              />
-            ),
-          }),
-        };
-        product.bindEmployeePanels(ctx, {
-          getSnapshot: (id) => (scope(id) ? snapshot : null),
+          async readGrant(target, id, signal) {
+            signal.throwIfAborted();
+            const current = selected && scope(selected);
+            return enabled &&
+              id === moduleId &&
+              JSON.stringify(current) === JSON.stringify(target)
+              ? grant
+              : null;
+          },
           subscribe: () => () => {},
         });
-      }
       const write = (panel: EmployeePluginPanel) =>
         panel.write(async (target) => {
           target.signal.throwIfAborted();
@@ -212,100 +148,105 @@ export function createCarrierProbe(require: (name: string) => unknown) {
         );
       }
 
-      ctx.inject(['allriceEmployeePluginCarrier'], (native) =>
-        native.effect(() => {
-          const carrier = native.allriceEmployeePluginCarrier;
-          const stop = carrier.register({
-            moduleId,
-            Panel,
-            subscribeRevoked(listener) {
-              accessListeners.add(listener);
-              return () => accessListeners.delete(listener);
-            },
-          });
-          const removeLaunch =
-            !brandMedia &&
-            ctx.slots.inject('shell.overlay', () =>
-              ctx.slots.register(
-                { name: 'shell.overlay', id: 'plugin-carrier-launcher' },
-                () => (
-                  <div
-                    style={{
-                      position: 'fixed',
-                      insetBlockStart: 24,
-                      insetInlineEnd: 24,
+      const attachProbe = (carrier?: EmployeePluginCarrier) => {
+        const stop = carrier?.register({
+          moduleId,
+          Panel,
+          subscribeRevoked(listener) {
+            accessListeners.add(listener);
+            return () => accessListeners.delete(listener);
+          },
+        });
+        const removeLaunch =
+          carrier &&
+          ctx.slots.inject('shell.overlay', () =>
+            ctx.slots.register(
+              { name: 'shell.overlay', id: 'plugin-carrier-launcher' },
+              () => (
+                <div
+                  style={{
+                    position: 'fixed',
+                    insetBlockStart: 24,
+                    insetInlineEnd: 24,
+                  }}
+                >
+                  <Button
+                    onClick={(event) => {
+                      const launcher = event.currentTarget;
+                      void carrier.open(moduleId, () => launcher.focus());
                     }}
                   >
-                    <Button
-                      onClick={(event) => {
-                        const launcher = event.currentTarget;
-                        void carrier.open(moduleId, () => launcher.focus());
-                      }}
-                    >
-                      打开插件
-                    </Button>
-                  </div>
-                ),
+                    打开插件
+                  </Button>
+                </div>
               ),
-            );
-          const probe = {
-            selectThread(id: SessionId) {
-              selected = id;
-              ctx.uiWorkspace.openSession(id);
-            },
-            open: () => carrier.open(moduleId),
-            revoke(kind: 'scope' | 'module') {
-              if (kind === 'scope') resource.abort();
-              else {
-                enabled = false;
-                for (const notify of [...accessListeners]) notify();
-              }
-            },
-            write: () => {
-              if (!lastPanel) throw Error('Plugin did not mount');
-              return write(lastPanel);
-            },
-            witness: () => ({
-              committed,
-              aborted: lastPanel?.signal.aborted ?? false,
-            }),
-            theme: (mode: 'light' | 'dark') => ctx.theme.setTheme(mode),
-            inspectInput: (id: SessionId) =>
-              ctx.sessions.using(
-                id,
-                { source: 'workspaceOperation' },
-                async (reference) => {
-                  const { ctx: session } = await reference.ready;
-                  const { draft, occurrences } = ctx.conversation.input
-                    .for(session)
-                    .state.getSnapshot();
-                  return { draft, occurrences: [...occurrences] };
-                },
-              ),
-            inspect: (id: SessionId) => ({
-              phase: ctx.sessions.list.getSnapshot().phase,
-              ids: ctx.sessions.list.getSnapshot().ids,
-              mounted: ctx.sidebarRight.mounted.getSnapshot() ?? null,
-              panel: ctx.layout.panelInfo.getSnapshot().activePanelId,
-              retain: ctx.sessions.retainInfo(id).getSnapshot(),
-            }),
-          };
-          window.__carrierProbe = probe;
-          return () => {
-            if (removeLaunch) removeLaunch();
-            stop();
-            lifetime.abort();
-            delete window.__carrierProbe;
-          };
-        }),
-      );
+            ),
+          );
+        const probe = {
+          selectThread(id: SessionId) {
+            selected = id;
+            ctx.uiWorkspace.openSession(id);
+          },
+          open: () => {
+            if (!carrier) throw Error('Generic probe carrier unavailable');
+            return carrier.open(moduleId);
+          },
+          revoke(kind: 'scope' | 'module') {
+            if (kind === 'scope') resource.abort();
+            else {
+              enabled = false;
+              for (const notify of [...accessListeners]) notify();
+            }
+          },
+          write: () => {
+            if (!lastPanel) throw Error('Plugin did not mount');
+            return write(lastPanel);
+          },
+          witness: () => ({
+            committed,
+            aborted: lastPanel?.signal.aborted ?? false,
+          }),
+          theme: (mode: 'light' | 'dark') => ctx.theme.setTheme(mode),
+          inspectInput: (id: SessionId) =>
+            ctx.sessions.using(
+              id,
+              { source: 'workspaceOperation' },
+              async (reference) => {
+                const { ctx: session } = await reference.ready;
+                const { draft, occurrences } = ctx.conversation.input
+                  .for(session)
+                  .state.getSnapshot();
+                return { draft, occurrences: [...occurrences] };
+              },
+            ),
+          inspect: (id: SessionId) => ({
+            phase: ctx.sessions.list.getSnapshot().phase,
+            ids: ctx.sessions.list.getSnapshot().ids,
+            mounted: ctx.sidebarRight.mounted.getSnapshot() ?? null,
+            panel: ctx.layout.panelInfo.getSnapshot().activePanelId,
+            retain: ctx.sessions.retainInfo(id).getSnapshot(),
+          }),
+        };
+        window.__carrierProbe = probe;
+        return () => {
+          if (removeLaunch) removeLaunch();
+          stop?.();
+          lifetime.abort();
+          delete window.__carrierProbe;
+        };
+      };
+      if (brandMedia) ctx.effect(() => attachProbe());
+      else
+        ctx.inject(['allriceEmployeePluginCarrier'], (native) =>
+          native.effect(() => attachProbe(native.allriceEmployeePluginCarrier)),
+        );
     },
   };
 }
 
 declare global {
   interface Window {
-    __brandMediaBrowser?: EmployeePluginScope;
+    __brandMediaBrowser?: { resource: AbortController };
     __carrierProbe?: {
       selectThread(id: SessionId): void;
       open(): Promise<void>;

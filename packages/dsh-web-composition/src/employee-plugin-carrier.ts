@@ -266,6 +266,9 @@ export function bindEmployeePluginCarrier(
             const grant = Object.freeze({
               revision: grantSnapshot.revision,
               release: Object.freeze({ ...grantSnapshot.release }),
+              ...(grantSnapshot.employee && {
+                employee: Object.freeze({ ...grantSnapshot.employee }),
+              }),
             });
             if (active?.registration === registration && active.current()) {
               if (sameEmployeePluginGrant(active.grant, grant)) return;

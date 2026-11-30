@@ -229,7 +229,7 @@ export async function uploadWorkbenchFile(
   qualification?: {
     signal: AbortSignal;
     current(transaction?: TransactionSql): Promise<void>;
-    discardInterrupted?: boolean;
+    discardInterrupted?(error: unknown): boolean;
   },
 ) {
   const value = WorkbenchFileUploadSchema.parse(input),
@@ -314,7 +314,9 @@ export async function uploadWorkbenchFile(
       context,
       id,
       value.workspaceId,
-      'workbench.file.upload',
+      qualification?.discardInterrupted
+        ? 'workbench.file.upload.scoped'
+        : 'workbench.file.upload',
       1,
       tx,
     );
@@ -341,71 +343,71 @@ export async function uploadWorkbenchFile(
       await markStorageReady(context, prepared.objectId, tx);
     else if (current?.state !== 'ready') throw new DataAccessError('not_found');
   };
-  if (qualification?.discardInterrupted) {
-    const preflightFailure = await Promise.resolve()
-      .then(() => qualification?.current())
-      .then(
-        () => undefined,
-        (error: unknown) => ({ error }),
-      );
-    const outcome = await db.begin(async (tx) => {
-      // Copies and cancellation share a separate lock from reservation so a
-      // retry cannot hold the workspace quota gate while waiting for storage.
-      await tx`select pg_advisory_xact_lock(hashtextextended(${'workbench-upload-copy/' + uploadKey},0))`;
-      const [file] = await tx<
-        (Facts & { state: string })[]
-      >`select * from allrice_storage_objects where id=${prepared.objectId} and owner_id=${context.actor.id}`;
-      if (!file || !['pending', 'ready'].includes(file.state))
-        throw new WorkbenchFileError(
-          'invalid_file',
-          '该上传已不可继续，请重新发起。',
-        );
-      if (file.state === 'ready') {
-        if (preflightFailure) throw preflightFailure.error;
-        qualification.signal.throwIfAborted();
-        return;
-      }
-      try {
-        if (preflightFailure) throw preflightFailure.error;
-        qualification.signal.throwIfAborted();
-        await store(file);
-        qualification.signal.throwIfAborted();
-        await tx.savepoint(finish);
-      } catch (error) {
+  const [file] = await db<
+    (Facts & { state: 'pending' | 'ready' | 'deleted' })[]
+  >`select * from allrice_storage_objects
+      where id=${prepared.objectId} and organization_id=${context.organizationId}
+        and workspace_id=${value.workspaceId} and owner_id=${context.actor.id}`;
+  const abandoned = async () => {
+    const file = await db.begin(async (tx) => {
+      const [row] = await tx<(Facts & { state: string })[]>`
+        select * from allrice_storage_objects where id=${prepared.objectId}
+          and organization_id=${context.organizationId}
+          and workspace_id=${value.workspaceId} and owner_id=${context.actor.id}
+        for update`;
+      if (!row || row.state === 'ready') return;
+      if (row.state === 'pending')
         await abandonStorageMetadata(context, prepared.objectId, tx);
-        return { error, abandoned: object(file) };
-      }
+      return object(row);
     });
-    if (outcome) {
-      try {
-        await storage.delete({
-          ...outcome.abandoned,
-          immutable: false,
-          deletedAt: new Date().toISOString(),
-        });
-      } catch (cleanup) {
-        throw new AggregateError(
-          [outcome.error, cleanup],
-          'Workbench upload cleanup failed',
-          { cause: outcome.error },
-        );
-      }
-      throw outcome.error;
-    }
-  } else {
-    const [pending] = await db<
-      Facts[]
-    >`select * from allrice_storage_objects where id=${prepared.objectId} and owner_id=${context.actor.id} and state='pending'`;
-    if (!pending)
-      throw new WorkbenchFileError(
-        'invalid_file',
-        '该上传已不可继续，请重新发起。',
-      );
+    if (!file) return;
+    const tombstone = {
+      ...file,
+      immutable: false,
+      deletedAt: file.deletedAt ?? new Date().toISOString(),
+    };
+    // Retry transient deletion failures. The tombstone also lets a later
+    // replay of this upload clean up the same key after storage recovers.
+    await storage.delete(tombstone).catch(() => storage.delete(tombstone));
+  };
+  if (qualification?.discardInterrupted && file?.state === 'ready')
+    return { objectId: prepared.objectId };
+  const unavailable = new WorkbenchFileError(
+    'invalid_file',
+    '该上传已不可继续，请重新发起。',
+  );
+  if (file?.state !== 'pending') {
+    if (qualification?.discardInterrupted && file?.state === 'deleted')
+      await abandoned();
+    throw unavailable;
+  }
+
+  // Identical retries only copy the bytes for this request digest. A late
+  // writer encountering a tombstone repeats deletion after its copy settles.
+  // Storage I/O runs without occupying a PostgreSQL connection.
+  try {
     await qualification?.current();
     qualification?.signal.throwIfAborted();
-    await store(pending);
+    await store(file);
     qualification?.signal.throwIfAborted();
     await db.begin(finish);
+  } catch (error) {
+    if (
+      qualification?.discardInterrupted &&
+      (qualification.discardInterrupted(error) ||
+        (error instanceof DataAccessError && error.code === 'not_found'))
+    ) {
+      try {
+        await abandoned();
+      } catch (cleanup) {
+        throw new AggregateError(
+          [error, cleanup],
+          'Workbench upload cleanup failed',
+          { cause: error },
+        );
+      }
+    }
+    throw error;
   }
   return { objectId: prepared.objectId };
 }

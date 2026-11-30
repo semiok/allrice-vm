@@ -29,13 +29,7 @@ export function EmployeeCapabilitiesPanel({
   skillsHost?: Omit<EmployeeSkillsHostProps, 'children'>;
   pluginAction?: ReactNode;
 }) {
-  if (!skillsHost)
-    return (
-      <EmployeeCapabilitiesBody {...props}>
-        {pluginAction}
-        {props.children}
-      </EmployeeCapabilitiesBody>
-    );
+  if (!skillsHost) return <EmployeeCapabilitiesBody {...props} />;
   return (
     <EmployeeSkillsHost {...skillsHost}>
       {(skills) => (
