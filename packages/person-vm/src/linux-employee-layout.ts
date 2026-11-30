@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   chmodSync,
@@ -13,7 +13,7 @@ import {
   readdirSync,
   realpathSync,
 } from 'node:fs';
-import { lstat, open, opendir, type FileHandle } from 'node:fs/promises';
+import { open } from 'node:fs/promises';
 import { posix as path } from 'node:path';
 import process from 'node:process';
 
@@ -154,26 +154,87 @@ function checkEmployeeUid(layout: LinuxEmployeeLayout) {
   }
 }
 
-// Every active traversal level owns a root-relative directory descriptor and a
-// directory stream. Keep their aggregate usage below a fixed Guest budget.
-let directoriesUnderAudit = 0;
-async function withinAuditBudget<T>(
-  openAndInspect: () => Promise<T>,
-): Promise<T> {
-  if (directoriesUnderAudit >= 64)
-    denyLinuxEmployee('workspace audit directory budget exhausted');
-  directoriesUnderAudit++;
-  try {
-    return await openAndInspect();
-  } finally {
-    directoriesUnderAudit--;
+// This program is part of the sealed Guest module. The caller passes the
+// opened workspace root, never a user path or an executable from the tree.
+const auditWorkspace = String.raw`
+const { fstatSync, constants } = require('node:fs');
+const { lstat, open, opendir } = require('node:fs/promises');
+const uid = BigInt(process.getuid());
+const device = fstatSync(3, { bigint: true }).dev;
+const flags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
+
+async function visit(fd) {
+  const anchor = '/proc/self/fd/' + fd;
+  const prefix = Buffer.from(anchor + '/');
+  const children = await opendir(anchor, { encoding: 'buffer', bufferSize: 32 });
+  for await (const child of children) {
+    if (!Buffer.isBuffer(child.name)) return 13;
+    const entry = Buffer.concat([prefix, child.name]);
+    const item = await lstat(entry, { bigint: true });
+    if (item.dev !== device || item.uid !== uid) return 10;
+    if (item.isDirectory()) {
+      const directory = await open(entry, flags);
+      try {
+        const rejected = await visit(directory.fd);
+        if (rejected) return rejected;
+      } finally {
+        await directory.close();
+      }
+    } else if (!item.isFile() && !item.isSymbolicLink()) return 11;
+    else if (item.nlink !== 1n) return 12;
   }
+  return 0;
 }
 
-/** Once per broker lifetime, before any command starts, verify that existing
- * inode links stay in this employee's view. During that lifetime the only
- * workspace writers are this UID in the namespace and trusted byte-copy
- * importers. Privileged writers must never introduce links or mount sources. */
+void visit(3).then(
+  (result) => { process.exitCode = result; },
+  () => { process.exitCode = 13; },
+);
+`;
+
+function inspectWorkspaceTree(root: number, uid: number, signal: AbortSignal) {
+  signal.throwIfAborted();
+  return new Promise<void>((resolve, reject) => {
+    // The one-shot inspector owns its descriptor table and heap. Deep or wide
+    // trees cannot consume the trusted Guest supervisor's descriptors.
+    const inspector = spawn(
+      LINUX_EMPLOYEE_GUEST.node,
+      ['--max-old-space-size=64', '-e', auditWorkspace],
+      {
+        cwd: '/',
+        env: { NODE_ENV: 'production' },
+        uid,
+        gid: uid,
+        stdio: ['ignore', 'ignore', 'ignore', root],
+        signal,
+        killSignal: 'SIGKILL',
+      },
+    );
+    let failure: Error | undefined;
+    inspector.on('error', (error) => {
+      failure = error;
+    });
+    inspector.once('close', (code) => {
+      if (failure) reject(failure);
+      else if (code === 0) resolve();
+      else {
+        const reason =
+          code === 10
+            ? 'foreign workspace inode'
+            : code === 11
+              ? 'unsupported workspace inode'
+              : code === 12
+                ? 'workspace hard link is unsupported'
+                : 'workspace audit could not finish';
+        reject(Error('LINUX_EMPLOYEE_ISOLATION_DENIED: ' + reason));
+      }
+    });
+  });
+}
+
+/** Once per broker lifetime, before any command starts, verify inode
+ * ownership and link count. During the lifetime the only workspace writers
+ * are this UID in the namespace and trusted byte-copy importers. */
 export async function pinLinuxEmployeeWorkspace(
   cwd: string,
   uid: number,
@@ -182,56 +243,22 @@ export async function pinLinuxEmployeeWorkspace(
   signal.throwIfAborted();
   const flags =
     constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
-  return withinAuditBudget(async () => {
-    const root = await open(cwd, flags);
-    try {
-      const stat = await root.stat({ bigint: true });
-      if (
-        stat.uid !== BigInt(uid) ||
-        stat.gid !== BigInt(uid) ||
-        stat.mode & 0o7077n
-      )
-        denyLinuxEmployee('pinned workspace ownership');
-      async function visit(directory: FileHandle) {
-        const anchor = '/proc/self/fd/' + directory.fd;
-        const prefix = Buffer.from(anchor + '/');
-        const children = await opendir(anchor, {
-          // Node 22 supports raw Dirent names. Its declaration omits this encoding.
-          encoding: 'buffer' as BufferEncoding,
-          bufferSize: 32,
-        });
-        for await (const child of children) {
-          signal.throwIfAborted();
-          if (!Buffer.isBuffer(child.name))
-            denyLinuxEmployee('directory enumeration lost raw filename bytes');
-          const entry = Buffer.concat([prefix, child.name]);
-          const item = await lstat(entry, { bigint: true });
-          if (item.dev !== stat.dev || item.uid !== BigInt(uid))
-            denyLinuxEmployee('foreign workspace inode');
-          if (item.isDirectory()) {
-            await withinAuditBudget(async () => {
-              const childDirectory = await open(entry, flags);
-              try {
-                await visit(childDirectory);
-              } finally {
-                await childDirectory.close();
-              }
-            });
-          } else if (!item.isFile() && !item.isSymbolicLink()) {
-            denyLinuxEmployee('unsupported workspace inode');
-          } else if (item.nlink !== 1n) {
-            denyLinuxEmployee('workspace hard link is unsupported');
-          }
-        }
-      }
-      await visit(root);
-      signal.throwIfAborted();
-      return { root, identity: stat.dev + ':' + stat.ino };
-    } catch (error) {
-      await root.close();
-      throw error;
-    }
-  });
+  const root = await open(cwd, flags);
+  try {
+    const stat = await root.stat({ bigint: true });
+    if (
+      stat.uid !== BigInt(uid) ||
+      stat.gid !== BigInt(uid) ||
+      stat.mode & 0o7077n
+    )
+      denyLinuxEmployee('pinned workspace ownership');
+    await inspectWorkspaceTree(root.fd, uid, signal);
+    signal.throwIfAborted();
+    return { root, identity: stat.dev + ':' + stat.ino };
+  } catch (error) {
+    await root.close();
+    throw error;
+  }
 }
 
 /** Provision only under the person VM's exact work volume and root-owned

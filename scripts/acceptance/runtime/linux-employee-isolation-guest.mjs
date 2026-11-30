@@ -519,48 +519,26 @@ try {
     execFileSync('/usr/bin/rmdir', [aliasDir]);
   }
 
-  const deep = Array(65).fill('nest').join('/');
+  const deep = Array(96).fill('d').join('/');
   assert.equal(
     (
       await run(left, 'prepare-deep-audit-tree', {
         entry: 'shell',
-        command: 'mkdir -p ' + deep,
+        command: 'mkdir -p ' + deep + ' && printf deep > ' + deep + '/record',
       })
     ).code,
     0,
   );
   const audited = owner(a, revokeA, 'AUTHORIZED-B');
   try {
-    await expectDenied(
-      'audit-directory-budget',
-      () =>
-        audited.start(
-          {
-            entry: 'shell',
-            command: 'true',
-          },
-          signal(),
-        ),
-      /workspace audit directory budget exhausted/,
-    );
     assert.equal(
       (
-        await run(left, 'clear-synthetic-deep-tree', {
-          entry: 'shell',
-          command: 'rm -r -- nest',
-        })
-      ).code,
-      0,
-    );
-    assert.equal(
-      (
-        await run(audited, 'audit-retry-after-repair', {
+        await run(audited, 'deep-tree-reopens-after-audit', {
           entry: 'native-file',
-          view: 'shared',
-          path: 'sibling.txt',
+          ...pathFromOwn(deep + '/record'),
         })
       ).stdout,
-      'AUTHORIZED-B',
+      'deep',
     );
   } finally {
     await audited.close();
