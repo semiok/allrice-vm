@@ -307,9 +307,13 @@ export async function prepareNativeWebLaunch(
         host,
         seal,
         secret,
-        employees: profiles.map(({ employeeInstanceId }) => employeeInstanceId),
+        employees: profiles.map(({ employeeInstanceId, workspaceId }) => ({
+          employeeInstanceId,
+          workspaceId,
+        })),
         presets,
         plugins: standard.config.plugins,
+        cliPath: config.cliPath,
         reverseOrigin: modelAdapter.origin,
         egressCapability: modelAdapter.capability,
       },
@@ -452,6 +456,7 @@ export function apply(ctx, config) {
             : []),
           ...(config.account
             ? [
+                'bash-sandbox',
                 'terminal-controller',
                 'ui-sidebar-terminal',
                 'workspace-files',

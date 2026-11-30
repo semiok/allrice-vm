@@ -6,6 +6,7 @@ import { createProductionAccountModel } from './production-account-model.js';
 import type { NativeWebModelAdapter } from '../native-web/launch.js';
 import { createProductionFileMentionContext } from './production-file-mentions.js';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import type { IncomingMessage } from 'node:http';
 import { setTimeout as wait } from 'node:timers/promises';
@@ -20,6 +21,7 @@ import {
 import {
   DataAccessError,
   IdentityError,
+  type DEntryTaskScheduleTurn,
   getDEntryNativeRootPin,
   getDEntryScheduledRootPin,
   withDEntryScheduledRootAuthority,
@@ -192,6 +194,7 @@ async function persistExecution(
     moduleConfigRevisionRef?: string;
     recoveredOriginalRequestId?: string;
     accountDelegated?: true;
+    accountSchedule?: DEntryTaskScheduleTurn;
   },
   signal: AbortSignal,
   business?: NativeModelBusinessAdmission,
@@ -214,6 +217,15 @@ async function persistExecution(
   )
     return reject();
   const scheduled = prompt.scheduled || native.scheduledOnly;
+  const accountSchedule = provenance.accountSchedule;
+  if (
+    accountSchedule &&
+    !isDeepStrictEqual(
+      native.scheduledMessageIds,
+      accountSchedule.messages.map(({ messageId }) => messageId),
+    )
+  )
+    return reject();
   const runSource = {
     generation: '4.0',
     source: scheduled
@@ -229,7 +241,13 @@ async function persistExecution(
     rootSessionId: native.rootSessionId,
     adapterId: prompt.adapterId,
     ...(scheduled
-      ? { scheduledMessageIds: call.native.scheduledMessageIds }
+      ? {
+          // Later steps may adopt more native messages in the same turn.
+          // The Run's original scheduling anchor remains stable.
+          scheduledMessageIds: accountSchedule
+            ? [accountSchedule.messages[0]!.messageId]
+            : native.scheduledMessageIds,
+        }
       : { loginSessionId: context.sessionId }),
     nativeRequestId: provenance.recoveredOriginalRequestId ?? prompt.requestId,
     ...(pin.forkedFromNativeSessionId && {
@@ -253,6 +271,10 @@ async function persistExecution(
     ...(provenance.accountDelegated && { accountDelegated: true }),
     ...(native.scheduledMessageIds && {
       scheduledMessageIds: native.scheduledMessageIds,
+    }),
+    ...(accountSchedule && {
+      accountScheduleTurn: accountSchedule.turn,
+      accountScheduleContributors: accountSchedule.messages,
     }),
     ...(delegated && directRequestIds.length ? { directRequestIds } : {}),
   };
@@ -371,6 +393,7 @@ async function assertPersistedExecution(
   signal: AbortSignal,
   scheduled?: NativeModelSelection['scheduled'],
   business?: NativeModelBusinessAdmission,
+  accountSchedule?: DEntryTaskScheduleTurn,
 ) {
   const { state, prompt, attempt } = await readDEntryNativeExecution(
     call.context,
@@ -381,10 +404,20 @@ async function assertPersistedExecution(
   );
   if (
     (scheduled || call.native.scheduledOnly
-      ? JSON.stringify(prompt.scheduledMessageIds) !==
-        JSON.stringify(call.native.scheduledMessageIds)
+      ? !isDeepStrictEqual(
+          prompt.scheduledMessageIds,
+          accountSchedule
+            ? [accountSchedule.messages[0]!.messageId]
+            : call.native.scheduledMessageIds,
+        )
       : !business?.recovering &&
         prompt.loginSessionId !== call.context.sessionId) ||
+    (accountSchedule &&
+      (attempt.accountScheduleTurn !== accountSchedule.turn ||
+        !isDeepStrictEqual(
+          attempt.accountScheduleContributors,
+          accountSchedule.messages,
+        ))) ||
     prompt.threadId !== call.allriceThreadRef ||
     (!business?.recovering &&
       prompt.employeeRelease !== call.employeeRelease) ||
@@ -2009,6 +2042,7 @@ export function createProductionNativeModelExecution(
               active,
               owned.scope.scheduled,
               owned.business,
+              owned.account?.scheduleTurn,
             );
           const { resource, profile, attempt } = owned.account
             ? {
@@ -2856,6 +2890,7 @@ export function createProductionNativeModelExecution(
                               ? memory?.moduleConfigRevisionRef
                               : undefined,
                             recoveredOriginalRequestId,
+                            accountSchedule: accountAdmission?.scheduleTurn,
                             ...((accountChild ||
                               (accountAdmission && delegated)) && {
                               accountDelegated: true,
@@ -2870,6 +2905,7 @@ export function createProductionNativeModelExecution(
                           admitted,
                           scope.scheduled,
                           entry.business,
+                          accountAdmission?.scheduleTurn,
                         );
                         if (
                           recoveredOriginalRequestId &&

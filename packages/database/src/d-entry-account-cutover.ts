@@ -80,7 +80,9 @@ export async function assertDEntryCutoverOpen(lane: 'legacy' | 'account') {
 export function runDEntryCutoverWrite<T>(
   lane: 'legacy' | 'account',
   signal: AbortSignal,
-  operation: () => Promise<T>,
+  operation: (
+    assertCurrent: (probe: AbortSignal) => Promise<void>,
+  ) => Promise<T>,
 ) {
   // This transaction calls business operations which still need the main pool.
   // Give its advisory lock a separate connection to avoid pool starvation.
@@ -89,7 +91,14 @@ export function runDEntryCutoverWrite<T>(
     async (tx) => {
       await assertDEntryCutoverAdmission(tx, lane);
       signal.throwIfAborted();
-      return operation();
+      return operation(async (probe) => {
+        signal.throwIfAborted();
+        probe.throwIfAborted();
+        // The original connection must still own the shared cutover lock.
+        await tx`select 1`;
+        signal.throwIfAborted();
+        probe.throwIfAborted();
+      });
     },
     signal,
   );

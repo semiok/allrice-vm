@@ -35,7 +35,7 @@ import {
 } from '@deepseek-ai/dsh-api-gateway/stream-protocol';
 import { z } from 'zod';
 import { TYPERT, TYPERT_REMOTE } from '#principal-artifacts';
-import { UuidSchema } from '@allrice/contracts';
+import { UuidSchema, type DEntryIdentity } from '@allrice/contracts';
 import {
   issueSchema,
   pageEventRoles,
@@ -1004,18 +1004,19 @@ class PrincipalService extends TypertRemoteService {
       (issue.access !== 'page' && !issue.identity.threadId) ||
       issue.identity.organizationId !== binding.organizationId ||
       issue.identity.personId !== binding.personId ||
-      !(Array.isArray(profile)
-        ? profile.some(
-            (entry) =>
-              issue.identity.workspaceId === entry.workspaceId &&
-              issue.identity.employeeInstanceId === entry.employeeInstanceId,
-          )
-        : Object.keys(profile).every(
-            (key) =>
-              Reflect.get(issue.identity, key) === Reflect.get(profile, key),
-          )) ||
       this.scopes.has(issue.scopeId)
     )
+      throw Error('PRINCIPAL_ISSUE_INVALID');
+    const allowed = Array.isArray(profile)
+      ? await this.hostContext
+          .get('allriceAccountWorkspaceScope')
+          ?.permits(issue.identity, signal)
+      : Object.keys(profile).every(
+          (key) =>
+            Reflect.get(issue.identity, key) === Reflect.get(profile, key),
+        );
+    signal.throwIfAborted();
+    if (!allowed || this.scopes.has(issue.scopeId))
       throw Error('PRINCIPAL_ISSUE_INVALID');
     const observer = this.graphObserver;
     const observerCurrent = observer?.current();
@@ -1881,6 +1882,12 @@ class PrincipalService extends TypertRemoteService {
 declare module '@deepseek-ai/cordis' {
   interface Context {
     allricePrincipal: PrincipalService;
+    allriceAccountWorkspaceScope: {
+      permits(
+        identity: Pick<DEntryIdentity, 'workspaceId' | 'employeeInstanceId'>,
+        signal: AbortSignal,
+      ): Promise<boolean>;
+    };
   }
 }
 export const name = 'allrice-current-principal';

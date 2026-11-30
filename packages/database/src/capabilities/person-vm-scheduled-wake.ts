@@ -248,6 +248,22 @@ export async function readCurrentPersonVmWakeRoster(
   return readWakeRosterEntries(tx, binding, [...census.keys()], false);
 }
 
+/** Existing employees retain their own current authority while another
+ * assignment is still being materialized for this running account. */
+export async function readCurrentPersonVmWakeEmployee(
+  tx: TransactionSql,
+  binding: PersonVmBinding,
+  employeeInstanceId: string,
+) {
+  const roster = await readWakeRosterEntries(
+    tx,
+    binding,
+    [employeeInstanceId],
+    false,
+  );
+  return roster?.entries[0] ?? null;
+}
+
 /** Stop needs a current census, including employees with no local owner. */
 export async function readCompletePersonVmWakeRoster(
   tx: TransactionSql,

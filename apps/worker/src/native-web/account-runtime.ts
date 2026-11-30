@@ -61,6 +61,11 @@ export type StageAAccountGuestControl = Readonly<{
     employeeId: string,
     signal: AbortSignal,
   ): Promise<string | null>;
+  enrollEmployee?(
+    context: RequestContext,
+    identity: DEntryIdentity,
+    signal: AbortSignal,
+  ): Promise<string>;
   editor(
     context: RequestContext,
     editor: PersonVmEditorSelection,
@@ -91,6 +96,12 @@ export interface StageAAccountControlPort {
       seal: Awaited<ReturnType<Native['attestAccountGuest']>>;
     }>,
   ): Promise<PersonVmGuestCommand>;
+  readIdleSample?(
+    host: DEntryAccountHostKey,
+    signal: AbortSignal,
+    frozen?: { owner: string; stopId?: string },
+  ): Promise<{ revision: number; quiet: boolean }>;
+  idleSampleCurrent?(host: DEntryAccountHostKey, revision: number): boolean;
   adopt?(
     host: DEntryAccountHostKey,
     job: PersonVmManagedJob,
@@ -515,10 +526,9 @@ export function createStageAAccountRuntime(input: {
       )
         return unavailable();
       const port = await runningControl(binding, signal);
-      const nativeWorkspaceId = await port.employeeWorkspace(
-        employeeInstanceId,
-        signal,
-      );
+      const nativeWorkspaceId = port.enrollEmployee
+        ? await port.enrollEmployee(context, identity, signal)
+        : await port.employeeWorkspace(employeeInstanceId, signal);
       if (!nativeWorkspaceId) return unavailable();
       const root = await createEmployeeSessionAuthority(
         port.sessions,

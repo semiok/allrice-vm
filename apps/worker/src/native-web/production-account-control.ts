@@ -5,6 +5,7 @@ import {
   sameDEntryAccountHost,
   sameDEntryAccountVm,
   type DEntryAccountHostKey,
+  type DEntryIdentity,
   type RequestContext,
 } from '@allrice/contracts';
 import {
@@ -12,8 +13,11 @@ import {
   dEntryBusinessRootDigest,
   getDatabase,
   pinDEntryEmployeeSession,
+  readContentPrincipal,
+  readCurrentPersonVmWakeEmployee,
   readCurrentPersonVmWakeRoster,
   readDEntryEmployeeSessionOrigin,
+  readPersonVmWakeRoster,
   requireDEntryNativeIdentity,
   type DEntryAccountHostStore,
   type DEntryTaskClaim,
@@ -44,6 +48,11 @@ import type {
 } from './account-runtime.js';
 import type { DEntryAccountHostProcessPort } from './account-host-supervisor.js';
 import { createAccountTaskRuntime } from './account-task-runtime.js';
+import {
+  createAccountRecoveryAuthority,
+  readAccountRecoveryDecision,
+  readAccountRecoveryPrompt,
+} from './production-account-recovery.js';
 import { createEmployeeSessionAuthority } from './employee-session-authority.js';
 import type { DEntryTaskNativeInbox } from './employee-task-queue.js';
 import {
@@ -79,12 +88,20 @@ const reverseRequest = z.discriminatedUnion('command', [
 type WebGuest = Awaited<
   ReturnType<MicrosandboxPersonVm['openAccountWebGuest']>
 >;
+type EmployeeProfile = Pick<
+  DEntryIdentity,
+  | 'workspaceId'
+  | 'employeeInstanceId'
+  | 'employeeRevision'
+  | 'employeeVersionId'
+>;
 type Entry = {
   host: DEntryAccountHostKey;
   secret: string;
   launch: NativeWebLaunch;
   web: WebGuest;
   stop: AbortController;
+  profiles: Map<string, EmployeeProfile>;
   job?: PersonVmManagedJob;
   opening?: Promise<void>;
   failure?: unknown;
@@ -173,16 +190,10 @@ export function createProductionStageAAccountControl(input: {
         and s.archived_at is null and s.visibility='private'
         and s.execution_generation='4.0'`;
     if (!current) return null;
-    const roster = await getDatabase().begin((tx) =>
-      readCurrentPersonVmWakeRoster(tx, entry.host),
+    const employee = await getDatabase().begin((tx) =>
+      readCurrentPersonVmWakeEmployee(tx, entry.host, row.employeeInstanceId),
     );
-    return roster?.entries.some(
-      ({ workspaceId, employeeInstanceId }) =>
-        workspaceId === row.workspaceId &&
-        employeeInstanceId === row.employeeInstanceId,
-    )
-      ? origin
-      : null;
+    return employee?.workspaceId === row.workspaceId ? origin : null;
   }
 
   async function call(
@@ -274,6 +285,65 @@ export function createProductionStageAAccountControl(input: {
       },
     };
     const current = (active: AbortSignal) => assertExact(entry, active);
+    const enrollEmployee: NonNullable<
+      StageAAccountGuestControl['enrollEmployee']
+    > = async (context, identity, signal) => {
+      if (
+        !context.sessionId ||
+        context.actor.type !== 'user' ||
+        context.actor.id !== entry.host.personId ||
+        identity.personId !== entry.host.personId ||
+        context.organizationId !== entry.host.organizationId ||
+        identity.organizationId !== entry.host.organizationId ||
+        (context.workspaceId !== null &&
+          context.workspaceId !== identity.workspaceId)
+      )
+        throw denied();
+      const active = AbortSignal.any([
+        signal,
+        owner.revoked,
+        AbortSignal.timeout(3_000),
+      ]);
+      const { employeeInstanceId, workspaceId } = identity;
+      const enrolled = await input.store.withWriter(
+        entry.host,
+        async ({ tx }) => {
+          await tx`set local lock_timeout='500ms'`;
+          await tx`set local statement_timeout='1500ms'`;
+          const principal = await readContentPrincipal(
+            { ...context, workspaceId },
+            tx,
+            true,
+          );
+          const roster =
+            principal?.writable &&
+            (await readPersonVmWakeRoster(
+              tx,
+              entry.host,
+              [identity],
+              'dispatch',
+            ));
+          const profile = roster ? roster.entries[0] : undefined;
+          if (!profile) throw denied();
+          active.throwIfAborted();
+          const workspace = nativeId.parse(
+            await invoke(
+              'workspace-enroll',
+              {
+                employeeInstanceId,
+                workspaceId,
+              },
+              active,
+            ),
+          );
+          active.throwIfAborted();
+          return { workspace, profile };
+        },
+      );
+      await current(active);
+      entry.profiles.set(employeeInstanceId, enrolled.profile);
+      return enrolled.workspace;
+    };
     const guest: StageAAccountGuestControl = {
       host: entry.host,
       jobId: job.jobId,
@@ -311,6 +381,7 @@ export function createProductionStageAAccountControl(input: {
           .nullable()
           .parse(await invoke('workspace', { id }, signal));
       },
+      enrollEmployee,
       async editor(context, editor, signal) {
         const employee = await requireDEntryNativeIdentity(context, {
           workspaceId: editor.employee.workspaceId,
@@ -318,17 +389,8 @@ export function createProductionStageAAccountControl(input: {
           threadId: editor.threadId,
         });
         await current(signal);
-        const workspace = z
-          .string()
-          .nullable()
-          .parse(
-            await invoke(
-              'workspace',
-              { id: employee.employeeInstanceId },
-              signal,
-            ),
-          );
-        const ready = workspace !== null && owner.controlReady();
+        await enrollEmployee(context, employee, signal);
+        const ready = owner.controlReady();
         return { authenticated: ready, editorReady: ready, canSend: ready };
       },
       async activity(signal) {
@@ -494,6 +556,12 @@ export function createProductionStageAAccountControl(input: {
         launch,
         secret,
         stop: new AbortController(),
+        profiles: new Map(
+          roster.entries.map((profile) => [
+            profile.employeeInstanceId,
+            profile,
+          ]),
+        ),
       });
       return { ...launch.command, workdir: home };
     },
@@ -584,6 +652,58 @@ export function createProductionStageAAccountControl(input: {
       if (!entry.guest || entry.guest.revoked?.aborted) return null;
       await assertExact(entry, signal, true);
       return entry.guest;
+    },
+    async readIdleSample(host, signal, frozen) {
+      const entry = entries.get(host.personId);
+      const owner = entry?.owner;
+      if (!entry || !owner || !sameDEntryAccountHost(entry.host, host))
+        throw unavailable();
+      const current = async (active: AbortSignal) => {
+        if (!frozen) return assertExact(entry, active);
+        owner.revoked.throwIfAborted();
+        const [vm, row] = await Promise.all([
+          input.vmStore.read(host.personId),
+          input.store.read(host.personId),
+        ]);
+        if (
+          entries.get(host.personId) !== entry ||
+          !vm?.instanceId ||
+          !vm.nativeCreated ||
+          !vm.diskRetained ||
+          vm.phase !== 'running' ||
+          vm.leaseOwner !== frozen.owner ||
+          !sameDEntryAccountVm(host, { ...vm, instanceId: vm.instanceId }) ||
+          !row ||
+          !sameDEntryAccountHost(row.key, host) ||
+          row.jobId !== entry.job?.jobId ||
+          (frozen.stopId
+            ? row.phase !== 'stopping' || row.stopId !== frozen.stopId
+            : row.phase !== 'running')
+        )
+          throw unavailable();
+        active.throwIfAborted();
+      };
+      const revision = owner.nativeActivityRevision();
+      const activity = await owner.readNativeActivity(current, signal);
+      const catalog = await owner.readScheduleCatalog(current, signal);
+      signal.throwIfAborted();
+      return {
+        revision,
+        quiet:
+          activity.complete &&
+          !activity.work.size &&
+          !catalog.some(({ status }) => status === 'active') &&
+          owner.nativeActivityRevision() === revision,
+      };
+    },
+    idleSampleCurrent(host, revision) {
+      const entry = entries.get(host.personId);
+      return Boolean(
+        entry?.owner &&
+        sameDEntryAccountHost(host, entry.host) &&
+        !entry.owner.revoked.aborted &&
+        entry.owner.nativeActivityRevision() === revision,
+      );
     },
     async retireAfterJobJoin(host, jobId, signal) {
       const entry = entries.get(host.personId);
@@ -726,10 +846,44 @@ export function createProductionStageAAccountControl(input: {
         if (
           !fact ||
           fact.cursor !== attempt.cursor ||
-          fact.messageId !== attempt.messageId ||
-          !fact.terminal
+          fact.messageId !== attempt.messageId
         )
           return { kind: 'unknown' };
+        if (!fact.terminal) {
+          if (!(await readAccountRecoveryDecision(entry.host, task)))
+            return { kind: 'unknown' };
+          const binding = await taskOrigin(entry, task);
+          const proof = z
+            .object({ checkpointId: z.hex().length(64) })
+            .nullable()
+            .parse(
+              await call(
+                entry,
+                'read-resume',
+                {
+                  binding,
+                  nativeSessionId: binding.nativeSessionId,
+                  requestId: task.requestId,
+                  messageId: attempt.messageId,
+                  cursor: attempt.cursor,
+                },
+                signal,
+              ),
+            );
+          if (!proof) return { kind: 'unknown' };
+          return {
+            kind: 'checkpoint',
+            executionId: task.id,
+            attemptId: attempt.attemptId,
+            receiptId: attempt.receiptId,
+            checkpointId: proof.checkpointId,
+            acceptance: {
+              receiptId: attempt.receiptId,
+              messageId: fact.messageId,
+              cursor: fact.cursor,
+            },
+          };
+        }
         // A root terminal record is insufficient while delegated native
         // descendants or PTY/jobs may still be running on its acceptance.
         const activity = await owner.readNativeActivity(
@@ -751,8 +905,49 @@ export function createProductionStageAAccountControl(input: {
           },
         };
       },
-      async resume() {
-        throw unavailable();
+      async resume(task, checkpointId, signal) {
+        const source = task.checkpoint?.source;
+        if (
+          !task.attempt ||
+          task.attempt.operation !== 'resume' ||
+          task.checkpoint?.checkpointId !== checkpointId ||
+          !source?.messageId ||
+          source.cursor === null
+        )
+          throw unavailable();
+        const binding = await taskOrigin(entry, task);
+        const moved = z
+          .strictObject({
+            messageId: nativeId,
+            cursor: z.number().int().nonnegative(),
+          })
+          .parse(
+            await call(
+              entry,
+              'resume',
+              {
+                binding,
+                checkpointId,
+                nativeSessionId: binding.nativeSessionId,
+                requestId: task.requestId,
+                messageId: source.messageId,
+                cursor: source.cursor,
+              },
+              signal,
+            ),
+          );
+        if (
+          moved.messageId !== source.messageId ||
+          moved.cursor !== source.cursor
+        )
+          throw unavailable();
+        return {
+          kind: 'accepted',
+          executionId: task.id,
+          attemptId: task.attempt.attemptId,
+          receiptId: moved.messageId,
+          ...moved,
+        };
       },
     };
     entry.tasks = createAccountTaskRuntime({
@@ -763,11 +958,7 @@ export function createProductionStageAAccountControl(input: {
         sessionAuthority: authority,
         sessionNative: guest.sessions,
         nativeInbox,
-        recoveryAuthority: {
-          async withCurrent() {
-            throw unavailable();
-          },
-        },
+        recoveryAuthority: createAccountRecoveryAuthority(input.store),
       },
       businessProof: {
         async assertSource() {
@@ -923,7 +1114,7 @@ export function createProductionStageAAccountControl(input: {
       [...entries.values()].flatMap((entry) => {
         const owner = entry.owner;
         if (!owner || !entry.guest || owner.revoked.aborted) return [];
-        return entry.web.receipt.endpoints.map((endpoint) => ({
+        return [...entry.profiles.values()].map((endpoint) => ({
           owner,
           receipt: { binding: entry.host },
           endpoint,
@@ -949,6 +1140,39 @@ export function createProductionStageAAccountControl(input: {
       address(entry, prior.nativeSessionId),
     );
     if (!origin || origin.binding.parentNativeSessionId !== null) return null;
+    const requestId = await readAccountRecoveryPrompt(
+      origin.binding,
+      prior,
+      signal,
+    );
+    if (requestId) {
+      const proof = z
+        .object({ checkpointId: z.hex().length(64) })
+        .nullable()
+        .parse(
+          await call(
+            entry,
+            'read-resume',
+            {
+              binding: origin.binding,
+              nativeSessionId: prior.nativeSessionId,
+              requestId,
+              messageId: prior.messageId,
+              cursor: prior.cursor,
+            },
+            signal,
+          ),
+        );
+      if (proof)
+        return {
+          executionId: prior.executionId,
+          predecessor: prior.generation,
+          sessionId: prior.nativeSessionId,
+          messageId: prior.messageId,
+          cursor: prior.cursor,
+          disposition: 'native-resumable',
+        };
+    }
     const fact = await readInbox(
       entry,
       prior.nativeSessionId,

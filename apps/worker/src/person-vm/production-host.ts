@@ -1052,6 +1052,23 @@ export function createProductionPersonVmHost(input: {
           store: accountStore,
           control: accountControl.control,
           recover: accountControl.recover,
+          ...(providers.configuration.lifecycle.idleStopEnabled === true && {
+            idle: {
+              idleMs: providers.platform.idleMs,
+              sampleIntervalMs:
+                providers.configuration.lifecycle.idleSampleIntervalMs ??
+                DEFAULT_IDLE_SAMPLE_INTERVAL_MS,
+              enabled: (binding) => {
+                const owned = ownedVms.get(binding.personId);
+                return (
+                  !pauseIdle &&
+                  Boolean(
+                    owned?.stopNative && sameVmBinding(owned.binding, binding),
+                  )
+                );
+              },
+            },
+          }),
           openCarrier: createProductionAccountCarrier(
             accountControl.openNativeDocument,
           ),
@@ -1609,11 +1626,11 @@ export function createProductionPersonVmHost(input: {
         });
       }
 
-      if (scheduledWake)
+      if (scheduledWake || accountWorkbench)
         void own(async () => {
           while (!lifetime.aborted) {
             try {
-              if (!pauseIdle) {
+              if (!pauseIdle && !accountWorkbench?.stoppingIdle()) {
                 const active = AbortSignal.any([
                   lifetime,
                   AbortSignal.timeout(3000),
@@ -1834,7 +1851,7 @@ export function createProductionPersonVmHost(input: {
           try {
             // An older idle inspection can still publish its wake after
             // dispatch. Let it finish with the scheduler running.
-            if (inspectingIdle.size)
+            if (inspectingIdle.size || accountWorkbench?.stoppingIdle())
               throw new PersonVmError('ACTIVITY_UNKNOWN');
             await assertNoCommittedWake(active);
             await scheduledWake?.pause(active);
@@ -2081,7 +2098,7 @@ export function createProductionPersonVmHost(input: {
           pauseIdle = true;
           let reopen: (() => void) | undefined;
           try {
-            if (inspectingIdle.size)
+            if (inspectingIdle.size || accountWorkbench?.stoppingIdle())
               throw new PersonVmError('ACTIVITY_UNKNOWN');
             await assertNoCommittedWake(signal);
             await scheduledWake?.pause(signal);

@@ -17,6 +17,7 @@ import type { PersonVmBinding } from '@allrice/person-vm';
 import { readContentPrincipal } from './content-maintenance.ts';
 import { getDatabase } from './core/client.ts';
 import { assertDEntryAccountHostWriter } from './d-entry-account-host.ts';
+import { hasUnsettledDEntryRootEffects } from './d-entry-business-authority.ts';
 import { assertDEntryCutoverAdmission } from './d-entry-account-cutover.ts';
 import { readDEntryEmployeeSessionOrigin } from './d-entry-employee-session.ts';
 import { DataAccessError } from './data.ts';
@@ -120,6 +121,13 @@ export type DEntryTaskNativeAcceptance = Readonly<{
   cursor: number;
 }>;
 
+export type DEntryTaskScheduleTurn = Readonly<{
+  turn: number;
+  messages: readonly (DEntryTaskNativeAcceptance & {
+    readonly scheduleIds: readonly string[];
+  })[];
+}>;
+
 export type DEntryTaskNoAcceptance = Readonly<{
   retryable: boolean;
   receiptId: string | null;
@@ -196,6 +204,67 @@ export function assertDEntryTaskNativeAcceptance(
     acceptance.cursor < 0
   )
     throw Error('D_ENTRY_TASK_INVALID_RECEIPT');
+}
+
+function assertScheduleTurn(proof: DEntryTaskScheduleTurn, cursor: number) {
+  if (
+    !Number.isSafeInteger(proof.turn) ||
+    proof.turn < 1 ||
+    !proof.messages.length ||
+    proof.messages.length > 64
+  )
+    return deny();
+  const ids = new Set<string>();
+  for (const message of proof.messages) {
+    assertDEntryTaskNativeAcceptance(message);
+    if (
+      ids.has(message.messageId) ||
+      message.cursor > cursor ||
+      !/^[a-f0-9]{64}$/.test(message.receiptId) ||
+      !message.scheduleIds.length ||
+      new Set(message.scheduleIds).size !== message.scheduleIds.length ||
+      message.scheduleIds.some((id) => !id || id.length > 256)
+    )
+      return deny();
+    ids.add(message.messageId);
+  }
+  return [...ids];
+}
+
+/** Each accepted schedule shares the existing A4 root slot. The original
+ * step ledger prevents a receipt from moving to a different task or turn. */
+async function assertModelScheduleReceipts(
+  tx: TransactionSql,
+  root: Row,
+  schedule: DEntryTaskScheduleTurn,
+  ids: string[],
+) {
+  const first = schedule.messages[0]!;
+  if (
+    root.source === 'schedule'
+      ? root.native_message_id !== first.messageId ||
+        root.native_receipt_id !== first.receiptId ||
+        Number(root.native_cursor) !== first.cursor
+      : ids.includes(root.native_message_id!)
+  )
+    return deny();
+  const [claimedElsewhere] = await tx`select id from allrice_d_entry_task_queue
+    where person_id=${root.person_id} and organization_id=${root.organization_id}
+      and id<>${root.id} and (native_message_id=any(${ids}::text[])
+        or (source='schedule' and request_id=any(${ids}::text[])))
+    limit 1 for share`;
+  if (claimedElsewhere) return deny();
+  const [recordedElsewhere] = await tx`select e.id
+    from allrice_run_events e join allrice_runs r on r.id=e.run_id
+    cross join lateral jsonb_array_elements(e.payload->'accountScheduleContributors') recorded(receipt)
+    join jsonb_array_elements(${tx.json(schedule.messages)}) wanted(receipt)
+      on wanted.receipt->>'messageId'=recorded.receipt->>'messageId'
+    where e.organization_id=${root.organization_id} and r.owner_id=${root.person_id}
+      and e.event_type='step.started' and e.payload->'scheduledMessageIds' ?| ${ids}::text[]
+      and (e.run_id<>${root.id} or e.payload->>'accountScheduleTurn' is distinct from ${String(schedule.turn)}
+        or recorded.receipt<>wanted.receipt)
+    limit 1`;
+  if (recordedElsewhere) return deny();
 }
 
 function claim(row: Row): DEntryTaskClaim {
@@ -395,6 +464,7 @@ export function createDEntryTaskQueue(
       notAcceptedReceiptId?: string;
       clearCheckpoint?: true;
       matchAttemptOnly?: true;
+      confirmExternalEffects?: true;
       postpone?: true;
     } = {},
   ) {
@@ -411,6 +481,16 @@ export function createDEntryTaskQueue(
           and native_attempt_id is not distinct from ${ticket.attempt?.attemptId ?? null}::uuid
         for update`;
       if (!previous) return null;
+      if (
+        options.confirmExternalEffects &&
+        (await hasUnsettledDEntryRootEffects(tx, {
+          ...host,
+          nativeSessionId: previous.native_session_id,
+          workspaceId: previous.workspace_id,
+          threadId: previous.thread_id,
+        }))
+      )
+        return null;
       if (
         options.acceptance &&
         previous.native_message_id &&
@@ -481,8 +561,11 @@ export function createDEntryTaskQueue(
       messageId: string,
       cursor: number,
       transaction?: TransactionSql,
+      schedule?: DEntryTaskScheduleTurn,
     ) {
       if (!authority) throw Error('D_ENTRY_TASK_HOST_FENCE_REQUIRED');
+      if (source === 'schedule' && !schedule) return deny();
+      const scheduleIds = schedule && assertScheduleTurn(schedule, cursor);
       async function read(tx: TransactionSql) {
         const [row] = await tx<
           Row[]
@@ -503,7 +586,10 @@ export function createDEntryTaskQueue(
             and q.native_message_id=${messageId} and q.native_cursor<=${cursor}
             and f.stage in ('accepted','streaming') and f.superseded_by is null
             for share of q,f`;
-        return row ? claim(row) : null;
+        if (!row) return null;
+        if (schedule && scheduleIds)
+          await assertModelScheduleReceipts(tx, row, schedule, scheduleIds);
+        return claim(row);
       }
       return transaction
         ? read(transaction)
@@ -524,12 +610,14 @@ export function createDEntryTaskQueue(
     async adoptDeliveredSchedule(
       host: DEntryTaskHost,
       binding: DEntryEmployeeSessionBinding,
-      acceptance: DEntryTaskNativeAcceptance,
+      schedule: DEntryTaskScheduleTurn,
+      modelCursor: number,
       authorize: (tx: TransactionSql) => Promise<void>,
       signal: AbortSignal,
     ) {
       signal.throwIfAborted();
-      assertDEntryTaskNativeAcceptance(acceptance);
+      const ids = assertScheduleTurn(schedule, modelCursor);
+      const acceptance = schedule.messages[0]!;
       if (
         !authority ||
         binding.personId !== host.personId ||
@@ -545,10 +633,18 @@ export function createDEntryTaskQueue(
           values (${host.personId}) on conflict (person_id) do nothing`;
         const limit = await lockQuota(tx, host.personId);
         if (limit === null) return deny();
-        const [have] = await tx`select id from allrice_d_entry_task_queue
+        const [have] = await tx<Row[]>`select * from allrice_d_entry_task_queue
           where person_id=${host.personId} and organization_id=${host.organizationId}
-            and source='schedule' and request_id=${acceptance.messageId}`;
-        if (have) return;
+            and source='schedule' and request_id=${acceptance.messageId} for share`;
+        if (have) {
+          if (
+            have.claim_generation !== host.generation ||
+            have.native_session_id !== binding.nativeSessionId ||
+            have.state !== 'running'
+          )
+            return deny();
+          return assertModelScheduleReceipts(tx, have, schedule, ids);
+        }
         const [count] = await tx<{ used: number; busy: boolean }[]>`select
           count(*)::integer as used, coalesce(bool_or(vm_id=${host.vmId}
             and native_session_id=${binding.nativeSessionId}),false) as busy
@@ -572,6 +668,7 @@ export function createDEntryTaskQueue(
             ${host.generation},${id},'dispatch',${host.instanceId},${host.leaseEpoch},${host.generation},
             ${acceptance.receiptId},${acceptance.messageId},${acceptance.cursor}) returning *`;
         if (!row) return deny();
+        await assertModelScheduleReceipts(tx, row, schedule, ids);
         const armed = {
           ...row,
           state: 'dispatching' as const,
@@ -905,6 +1002,7 @@ export function createDEntryTaskQueue(
             receiptId,
             acceptance,
             matchAttemptOnly: true,
+            confirmExternalEffects: true,
             clearCheckpoint: true,
           },
         ),

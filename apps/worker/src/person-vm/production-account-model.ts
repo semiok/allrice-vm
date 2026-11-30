@@ -17,6 +17,7 @@ import {
   readDEntryEmployeeSessionRoot,
   withDEntryBusinessAuthority,
   type DEntryBusinessRequest,
+  type DEntryTaskScheduleTurn,
 } from '@allrice/database';
 import {
   createDEntryEmployeeSessionGate,
@@ -195,8 +196,8 @@ export function createProductionAccountModel(
       return denied();
 
     const messages = attempt.scheduled;
-    // A root holds only one A4 slot. Admit only the exact A4-backed human
-    // message or one native scheduled occurrence, never an unrelated turn.
+    // A root holds one A4 slot. The human anchor and every co-adopted
+    // schedule must have current native receipts for this turn.
     if (
       (messages && (parent || kind === 'session-title')) ||
       attempt.prompts.length > 1 ||
@@ -213,7 +214,8 @@ export function createProductionAccountModel(
       !messageId ||
       (prompted &&
         (prompted.sessionId !== root.binding.nativeSessionId ||
-          prompted.parentSessionId !== undefined))
+          prompted.parentSessionId !== undefined ||
+          (!parent && prompted.turn !== attempt.sourceTurn)))
     )
       return denied();
     const scheduledOnly = !prompted && scheduled;
@@ -225,16 +227,7 @@ export function createProductionAccountModel(
           messageId,
         }
       : undefined;
-    const readAdmission = (tx?: BusinessTransaction) =>
-      queue.readModelAdmission(
-        key,
-        root.binding,
-        sourceKind,
-        messageId,
-        attempt.cursor,
-        tx,
-      );
-
+    let scheduleTurn: DEntryTaskScheduleTurn | undefined;
     if (messages) {
       await createDEntryEmployeeSessionGate(sessions).assertPreset(
         session,
@@ -248,27 +241,36 @@ export function createProductionAccountModel(
         active,
         true,
       );
+      const evidence = AbortSignal.any([active, AbortSignal.timeout(5_000)]);
+      const accepted: DEntryTaskScheduleTurn['messages'][number][] = [];
+      for (const message of messages) {
+        const native = await readAcceptedMessage(
+          session.nativeSessionId,
+          message.messageId,
+          evidence,
+        );
+        if (
+          !native ||
+          native.messageId !== message.messageId ||
+          native.cursor > attempt.cursor
+        )
+          return denied();
+        accepted.push({
+          receiptId: message.digest,
+          messageId: native.messageId,
+          cursor: native.cursor,
+          scheduleIds: [...message.scheduleIds],
+        });
+      }
+      await assertHostCurrent(evidence);
+      scheduleTurn = { turn: attempt.sourceTurn, messages: accepted };
     }
-    if (scheduledOnly && source) {
-      const acceptance = await readAcceptedMessage(
-        session.nativeSessionId,
-        messageId,
-        active,
-      );
-      if (
-        !acceptance ||
-        acceptance.messageId !== messageId ||
-        acceptance.cursor > attempt.cursor
-      )
-        return denied();
+    if (scheduledOnly && source && scheduleTurn) {
       await queue.adoptDeliveredSchedule(
         key,
         session,
-        {
-          receiptId: scheduledOnly.digest,
-          messageId: acceptance.messageId,
-          cursor: acceptance.cursor,
-        },
+        scheduleTurn,
+        attempt.cursor,
         (tx) =>
           withDEntryBusinessAuthority(
             { address: session, host: binding, source: source! },
@@ -279,6 +281,16 @@ export function createProductionAccountModel(
         active,
       );
     }
+    const readAdmission = (tx?: BusinessTransaction) =>
+      queue.readModelAdmission(
+        key,
+        root.binding,
+        sourceKind,
+        messageId,
+        attempt.cursor,
+        tx,
+        scheduleTurn,
+      );
     // The native turn can reach Llm before the A4 dispatch callback persists
     // its genuine acceptance. Wait only for that original receipt.
     const receiving = AbortSignal.any([active, AbortSignal.timeout(5_000)]);
@@ -410,6 +422,7 @@ export function createProductionAccountModel(
       guest,
       attempt,
       messages,
+      scheduleTurn,
       scheduledOnly: Boolean(scheduledOnly),
       address,
       assertHostCurrent,

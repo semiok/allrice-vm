@@ -479,6 +479,7 @@ export {
   readPersonVmEmployeeInstructions,
   readLockedPersonVmEmployeeInstructions,
   readPersonVmWakeRoster,
+  readCurrentPersonVmWakeEmployee,
   readCurrentPersonVmWakeRoster,
   withOwnedPersonVmAuthorityTransaction,
   withBoundedPersonVmWakeAuthorityRead,

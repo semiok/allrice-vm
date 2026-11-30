@@ -8,28 +8,45 @@ import type * as LinuxAccount from '@allrice/person-vm/linux-account-guest';
 import type { Context } from '@deepseek-ai/cordis';
 import type { PresetDefinition } from '@deepseek-ai/dsh-agent-preset-registry';
 import type { SessionId } from '@deepseek-ai/dsh-session/types';
-import { installAccountEmployeeToolGuard } from './account-employee-tool-guard.js';
+import {
+  accountEmployeePresetTools,
+  installAccountEmployeeTools,
+  loadAccountEmployeeToolModules,
+} from './account-employee-tool-guard.js';
+import type { AccountWorkspaceIdentity } from './account-employee-workspaces.js';
 import { createStageAAccountGuest } from './account-guest-runtime.js';
+import { assertNativeEmployeeAgent } from './employee-session-native.js';
+import {
+  activatePendingAccountRecovery,
+  readPendingAccountRecovery,
+  type PendingAccountRecovery,
+} from './account-pending-recovery.js';
 
 export const name = 'allrice-account-guest-control';
 export const inject = [
   'agentPresets',
   'agents',
   'connection',
+  'sandboxPolicy',
   'sessionController',
   'sessionProjections',
   'sessions',
+  'shellEnv',
+  'systemPrompt',
   'tools',
+  'userQuestions',
+  'workingDirectory',
   'workspaceController',
   'workspaceRegistry',
 ];
 
 type Configuration = {
   host: DEntryAccountHostKey;
-  employees: readonly string[];
+  employees: readonly AccountWorkspaceIdentity[];
   presets: readonly DEntryEmployeePresetSnapshot[];
   seal: { runtimeDigest: string; bwrapSha256: string };
   plugins: PresetDefinition['plugins'];
+  cliPath: string;
   reverseOrigin: string;
   egressCapability: string;
   secret: string;
@@ -145,22 +162,24 @@ export async function apply(ctx: Context, config: Configuration) {
     });
   }
 
+  async function readSession(id: string, signal: AbortSignal) {
+    const response = await reverse('read-session', { id }, signal);
+    if (response.status === 404) return null;
+    if (!response.ok) throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+    const binding = (await response.json()) as DEntryEmployeeSessionBinding;
+    signal.throwIfAborted();
+    return { binding, revoked: closing.signal };
+  }
+
   const guest = await createStageAAccountGuest(ctx, {
     binding: host,
     seal: config.seal,
     lifetime: closing.signal,
     linux,
-    plugins: config.plugins,
+    plugins: accountEmployeePresetTools(config.plugins),
     employees: config.employees,
     authority: {
-      async readSession(id, signal) {
-        const response = await reverse('read-session', { id }, signal);
-        if (response.status === 404) return null;
-        if (!response.ok) throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
-        const binding = (await response.json()) as DEntryEmployeeSessionBinding;
-        signal.throwIfAborted();
-        return { binding, revoked: closing.signal };
-      },
+      readSession,
       // Employee directories are real A2 roots. This bridge grants no virtual
       // files unless the Worker supplies exact immutable per-operation files.
       async readCapabilityViews() {
@@ -175,12 +194,68 @@ export async function apply(ctx: Context, config: Configuration) {
       return binding;
     },
   });
-  installAccountEmployeeToolGuard(ctx);
+  await installAccountEmployeeTools(ctx, {
+    modules: await loadAccountEmployeeToolModules(config.cliPath),
+    plugins: config.plugins,
+    linux: guest.linux,
+    lifetime: closing.signal,
+    async readCurrent(agent, active) {
+      const current = await readSession(agent.id, active);
+      if (!current) throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+      assertNativeEmployeeAgent(ctx, agent, current.binding);
+      return current;
+    },
+  });
   for (const preset of config.presets)
     await guest.sessions.ensurePreset(preset);
 
+  type Resume = PendingAccountRecovery & {
+    binding: DEntryEmployeeSessionBinding;
+  };
+  async function pendingResume(wanted: Resume, signal: AbortSignal) {
+    const { binding, nativeSessionId } = wanted;
+    if (
+      binding.nativeSessionId !== nativeSessionId ||
+      binding.parentNativeSessionId !== null ||
+      binding.organizationId !== host.organizationId ||
+      binding.personId !== host.personId ||
+      binding.vmId !== host.vmId
+    )
+      return null;
+    const fact = await guest.sessions.inspect(
+      nativeSessionId,
+      binding.nativeWorkspaceId,
+      signal,
+    );
+    if (
+      fact.subagent ||
+      fact.parentNativeSessionId !== null ||
+      fact.nativeSessionId !== nativeSessionId ||
+      fact.nativeWorkspaceId !== binding.nativeWorkspaceId ||
+      fact.cwd !== binding.cwd ||
+      fact.agentPreset !== binding.preset.agentPreset ||
+      (fact.liveAgentPreset !== undefined &&
+        fact.liveAgentPreset !== binding.preset.agentPreset)
+    )
+      return null;
+    const id = nativeSessionId as SessionId;
+    const live = ctx.sessions.get(id);
+    const inspection = await ctx.sessionController.inspect(id, signal);
+    const proof = readPendingAccountRecovery(inspection, wanted);
+    if (!proof) return null;
+    if (
+      live &&
+      (!(await ctx.sessions.flush(live)) || live !== ctx.sessions.get(id))
+    )
+      return null;
+    signal.throwIfAborted();
+    return proof;
+  }
+
   const commands = {
     prove: async () => ({ host }),
+    'workspace-enroll': (args: AccountWorkspaceIdentity, signal: AbortSignal) =>
+      guest.enrollEmployee(args, signal),
     workspace: (args: { id: string }, signal: AbortSignal) =>
       guest.employeeWorkspace(args.id, signal),
     'ensure-preset': async (
@@ -237,6 +312,36 @@ export async function apply(ctx: Context, config: Configuration) {
     },
     'read-archived': (args: { id: string }, signal: AbortSignal) =>
       guest.history.readArchived(args.id, signal),
+    'read-resume': async (args: Resume, signal: AbortSignal) => {
+      const proof = await pendingResume(args, signal);
+      return proof ? { checkpointId: proof.checkpointId } : null;
+    },
+    resume: async (
+      args: Resume & { checkpointId: string },
+      signal: AbortSignal,
+    ) => {
+      const retained = await pendingResume(args, signal);
+      if (retained?.checkpointId !== args.checkpointId)
+        throw Error('D_ENTRY_ACCOUNT_NATIVE_RESUME_UNCONFIRMED');
+      // Resolving the original cold Agent restores its actual inbox. rc.2
+      // exposes no wake-only method and refuses steer while it is idle.
+      const result = await ctx.sessionController.resolveAgent(
+        args.nativeSessionId as SessionId,
+      );
+      if ('error' in result) throw result.error;
+      const { agent } = result;
+      const proof = await pendingResume(args, signal);
+      assertNativeEmployeeAgent(ctx, agent, args.binding);
+      if (!proof || proof.checkpointId !== args.checkpointId)
+        throw Error('D_ENTRY_ACCOUNT_NATIVE_RESUME_UNCONFIRMED');
+      const messageId = await activatePendingAccountRecovery(
+        agent,
+        proof.message,
+        () => ctx.sessions.flush(agent.session),
+        signal,
+      );
+      return { messageId, cursor: args.cursor };
+    },
     'read-inbox': async (
       args: Parameters<typeof nativeInboxFacts>[1] & { id: string },
       signal: AbortSignal,

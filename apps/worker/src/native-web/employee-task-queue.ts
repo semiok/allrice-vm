@@ -406,15 +406,19 @@ export function createEmployeeTaskDispatcher(input: {
     },
     /** The native log owns terminal status, including an already delivered
      * schedule admitted at model ingress. A missing read does not release
-     * the account or Session slot. */
+     * the account or Session slot. A native terminal may precede the A5
+     * disposition, including after recovery; observe until both settle. */
     async observeRunning(signal: AbortSignal) {
       const active = AbortSignal.any([lifetime, signal]);
       active.throwIfAborted();
-      const running = (await queue.readActiveAttempts(host)).filter(
-        (task) => task.state === 'running',
+      const observedAttempts = (await queue.readActiveAttempts(host)).filter(
+        (task) =>
+          task.state === 'running' ||
+          task.state === 'recovering' ||
+          task.state === 'uncertain',
       );
       await Promise.all(
-        running.map(async (task) => {
+        observedAttempts.map(async (task) => {
           const observed = await nativeInbox
             .observe(task, active)
             .catch((error: unknown) => {

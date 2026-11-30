@@ -17,6 +17,7 @@ import {
   type StageAAccountControlPort,
 } from '../native-web/account-runtime.js';
 import type { createProductionPersonVmProviders } from './production-providers.js';
+import { createProductionAccountIdle } from './production-account-idle.js';
 import { createProductionCurrentPrewarm } from './production-prewarm.js';
 
 type Providers = Awaited<ReturnType<typeof createProductionPersonVmProviders>>;
@@ -36,6 +37,11 @@ export function createProductionAccountWorkbench(input: {
   openCarrier: OpenAccountNativeCarrier;
   lifetime: AbortSignal;
   recover?: RuntimeOptions['recover'];
+  idle?: {
+    idleMs: number;
+    sampleIntervalMs: number;
+    enabled(host: PersonVmBinding): boolean;
+  };
   authority: Parameters<typeof createProductionCurrentPrewarm>[0]['current'];
 }) {
   const { native, disk, resolveLaunchProfile, memoryGuestPlan } =
@@ -70,6 +76,19 @@ export function createProductionAccountWorkbench(input: {
     return { kind: 'vm-stopped', host, receiptId: host.generation } as const;
   }
 
+  const idle: ReturnType<typeof createProductionAccountIdle> | undefined =
+    input.idle &&
+    createProductionAccountIdle({
+      native: input.control,
+      account: input.store,
+      store: input.vm.store,
+      idleMs: input.idle.idleMs,
+      sampleIntervalMs: input.idle.sampleIntervalMs,
+      enabled: input.idle.enabled,
+      leaseTtlMs: input.vm.leaseTtlMs,
+      now: input.vm.now,
+      service: () => runtime.service,
+    });
   const runtime = createStageAAccountPersonVm(
     { ...input.vm, native, disk },
     {
@@ -80,6 +99,7 @@ export function createProductionAccountWorkbench(input: {
       control: input.control,
       lifetime: input.lifetime,
       readPhysicalStop,
+      withIdleFence: idle?.withIdleFence,
       recover: input.recover,
       onSupervisorError: report,
       async onReady(guest, signal) {
@@ -177,6 +197,7 @@ export function createProductionAccountWorkbench(input: {
   let closing: Promise<void> | undefined;
   return {
     runtime,
+    stoppingIdle: () => idle?.stopping() ?? false,
     publish() {
       if (closing || uninstall)
         throw Error('D_ENTRY_ACCOUNT_WORKBENCH_NOT_PUBLISHABLE');
@@ -188,10 +209,17 @@ export function createProductionAccountWorkbench(input: {
       void runtime.watchAccount(personId, report).catch(report);
     },
     async confirmPhysicalStop(binding: PersonVmBinding, signal: AbortSignal) {
+      idle?.forget(binding.personId);
       const row = await input.store.read(binding.personId);
       if (!row || !sameDEntryAccountVm(row.key, binding)) return;
       const proof = await readPhysicalStop(row.key, signal);
-      if (proof && !(await input.store.confirmStopped(proof)))
+      if (
+        proof &&
+        !(await input.store.confirmStopped({
+          ...proof,
+          receiptId: row.stopId ?? proof.receiptId,
+        }))
+      )
         throw Error('D_ENTRY_ACCOUNT_PHYSICAL_STOP_CHANGED');
     },
     close() {

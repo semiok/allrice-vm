@@ -227,6 +227,37 @@ export function unsettledDEntryModelAttempts(
   )`;
 }
 
+/** Call under the account writer before advancing an A4 terminal or accepting
+ * recovery. A native terminal event cannot settle the business Run or any
+ * gateway attempt of the root or its delegated descendants. */
+export async function hasUnsettledDEntryRootEffects(
+  tx: TransactionSql,
+  root: DEntryEmployeeSessionAddress & {
+    workspaceId: string;
+    threadId: string;
+  },
+) {
+  const [pending] = await tx`
+    select r.id from allrice_d_entry_business_run_origins o
+    join allrice_runs r on r.id=o.run_id
+    where r.organization_id=${root.organizationId} and r.owner_id=${root.personId}
+      and r.workspace_id=${root.workspaceId}
+      and o.origin->'employee'->'session'->>'vmId'=${root.vmId}
+      and o.origin->'employee'->'session'->>'threadId'=${root.threadId}
+      and o.origin->'employee'->>'rootNativeSessionId'=${root.nativeSessionId}
+      and (r.state in ('queued','running','waiting_approval','needs_attention') or exists (
+        select 1 from allrice_model_gateway_attempts a
+        join allrice_model_gateway_calls c on c.id=a.call_id
+        where c.organization_id=r.organization_id and c.person_id=r.owner_id
+          and c.binding->'execution'->>'runId'=r.id::text
+          and (a.closed_at is null or exists (
+            select 1 from allrice_model_gateway_slots slot where slot.attempt_id=a.id
+          ) or (coalesce(a.receipt->>'outcome','unknown')='unknown'
+            and a.recovery_evidence_ref is null))))
+    limit 1`;
+  return Boolean(pending);
+}
+
 /** Caller is the authenticated account Host. The bounded SQL callback must
  * use this transaction for its PG reads/writes. Native observation happens
  * before the lock, then the caller's live Host/lifetime fences dispatch. */

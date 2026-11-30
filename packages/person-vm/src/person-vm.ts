@@ -3388,6 +3388,48 @@ export class PersonVmService
     }
     return drain();
   }
+  /** The account supervisor already owns the physical lease and the matching
+   * stopping A3 generation. Reuse the regular native stop and cleanup receipt. */
+  async stopIdleAccount(
+    binding: PersonVmBinding,
+    lease: VmLease,
+    requestId: string,
+    signal: AbortSignal,
+    assertCurrent: (signal: AbortSignal) => Promise<void>,
+  ): Promise<'stopped' | 'undispatched'> {
+    const row = this.required(lease.row);
+    if (
+      !lease.ownerToken ||
+      !row.instanceId ||
+      row.phase !== 'running' ||
+      !sameVmBinding(binding, bindingOf(row)) ||
+      row.holds.length
+    )
+      throw new PersonVmError('ACTIVITY_UNKNOWN');
+    let approved = false;
+    try {
+      await lease.guard();
+      await lease.assertAdmissionOpen(true);
+      signal.throwIfAborted();
+      await this.commitStop(requestId, lease, row, {
+        requestId,
+        signal: lease.signal,
+        assertCurrent,
+        async dispatch(active, stop) {
+          active.throwIfAborted();
+          approved = true;
+          await stop(active);
+        },
+      });
+      await this.options.observeOwnedStop?.(binding);
+      return 'stopped';
+    } catch (error) {
+      if (approved) throw error;
+      await lease.guard();
+      return 'undispatched';
+    }
+  }
+
   private async commitStop(
     requestId: string,
     lease: VmLease,

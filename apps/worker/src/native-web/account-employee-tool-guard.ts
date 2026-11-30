@@ -1,10 +1,410 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { createRequire } from 'node:module';
+import { posix } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
+import type * as LinuxAccount from '@allrice/person-vm/linux-account-guest';
+import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { Context } from '@deepseek-ai/cordis';
+import type { PresetDefinition } from '@deepseek-ai/dsh-agent-preset-registry';
+import type {
+  ShellExecutor,
+  ShellExecution,
+  ShellExecRequest,
+  ShellExecSpec,
+  ShellRunResult,
+} from '@deepseek-ai/dsh-shell';
+import type { ToolDefinition, ToolExecution } from '@deepseek-ai/dsh-tools';
 
-/** Account tools require the A2 broker to resolve the live A1 session and
- * execute under its employee namespace. With no broker-owned tool registration
- * in this profile, deny stock execution, including agent-local tool overrides.
- * This guard belongs to the account Cordis scope. The legacy Host never installs it.
- */
-export function installAccountEmployeeToolGuard(ctx: Context) {
-  ctx.tools.guard(() => 'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE');
+type AccountGuest = ReturnType<typeof LinuxAccount.createLinuxAccountGuest>;
+type ShellExecutorClass = abstract new (ctx: Context) => ShellExecutor;
+type CordisPlugin = Parameters<Context['plugin']>[0];
+
+const unavailable = 'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE';
+const nativeTools = [
+  ['@deepseek-ai/dsh-tool-bash', ['bash']],
+  ['@deepseek-ai/dsh-tool-ask-user', ['ask_user_question']],
+  ['@deepseek-ai/dsh-tool-todo', ['todo_write']],
+  [
+    '@deepseek-ai/dsh-tool-schedule',
+    ['schedule_create', 'schedule_list', 'schedule_update', 'schedule_delete'],
+  ],
+] as const;
+type NativeToolPackage = (typeof nativeTools)[number][0];
+
+export function accountEmployeePresetTools(
+  plugins: PresetDefinition['plugins'],
+) {
+  // The account composition mounts this audited subset once. A preset may
+  // still provide context and other capabilities, but cannot shadow this set.
+  return plugins.filter(
+    ({ name }) => !nativeTools.some(([pkg]) => name === pkg),
+  );
+}
+
+export type AccountEmployeeToolModules = {
+  shell: ShellExecutorClass;
+  tools: ReadonlyMap<NativeToolPackage, CordisPlugin>;
+};
+
+export async function loadAccountEmployeeToolModules(
+  cliPath: string,
+): Promise<AccountEmployeeToolModules> {
+  const cliRequire = createRequire(cliPath);
+  const webRequire = createRequire(
+    cliRequire.resolve('@deepseek-ai/dsh-web-app/package.json'),
+  );
+  const baseRequire = createRequire(
+    cliRequire.resolve('@deepseek-ai/dsh-base/package.json'),
+  );
+  const shellRequire = createRequire(
+    baseRequire.resolve('@deepseek-ai/dsh-bash-sandbox'),
+  );
+  const shell = (
+    await import(
+      pathToFileURL(shellRequire.resolve('@deepseek-ai/dsh-shell')).href
+    )
+  ).default as ShellExecutorClass;
+  const tools = new Map<NativeToolPackage, CordisPlugin>();
+  for (const [name] of nativeTools) {
+    const pkg = pathToFileURL(webRequire.resolve(name)).href;
+    tools.set(name, (await import(pkg)) as CordisPlugin);
+  }
+  return { shell, tools };
+}
+
+type ShellAuthority = {
+  binding: DEntryEmployeeSessionBinding;
+  signal: AbortSignal;
+};
+
+function outputTail(limit: number) {
+  let end = 0;
+  let tail = Buffer.alloc(0);
+  return {
+    async read(stream: AsyncIterable<Buffer>) {
+      for await (const chunk of stream) {
+        end += chunk.byteLength;
+        // Don't retain the backing buffer of an unbounded input chunk.
+        tail =
+          chunk.byteLength >= limit
+            ? Buffer.from(chunk.subarray(chunk.byteLength - limit))
+            : Buffer.concat([
+                tail.subarray(
+                  Math.max(0, tail.length + chunk.byteLength - limit),
+                ),
+                chunk,
+              ]);
+      }
+    },
+    readFrom(offset: number) {
+      const base = end - tail.length;
+      return {
+        text: tail.subarray(Math.max(0, offset - base)).toString('utf8'),
+        nextOffset: end,
+        lossy: offset < base,
+      };
+    },
+  };
+}
+
+const maximumOutputBytes = 48 * 1024;
+const maximumForegroundMs = 60_000;
+
+/** Live rc.2 ShellExecutor. Every spec is minted for one native ToolRuntime
+ * dispatch. Only the A2 broker can start a command. */
+function accountShell(
+  ShellExecutorBase: ShellExecutorClass,
+  current: AsyncLocalStorage<ShellAuthority>,
+  linux: Pick<AccountGuest, 'run'>,
+) {
+  const resolved = new WeakMap<ShellExecSpec, ShellAuthority>();
+  return class AccountShell extends ShellExecutorBase {
+    override get sandboxMode() {
+      return 'workspace-write' as const;
+    }
+
+    resolve(request: ShellExecRequest): ShellExecSpec {
+      const owner = current.getStore();
+      if (!owner) throw Error(unavailable);
+      owner.signal.throwIfAborted();
+      const timeoutMs = request.timeoutMs ?? maximumForegroundMs;
+      if (
+        !Number.isFinite(timeoutMs) ||
+        timeoutMs <= 0 ||
+        request.onExpiry === 'none' ||
+        request.stdin !== undefined ||
+        request.env !== undefined
+      )
+        throw Error(unavailable);
+      const mode = request.sandboxPolicy?.mode;
+      if (mode !== 'workspace-write' && mode !== 'read-only')
+        throw Error(unavailable);
+      const { cwd } = owner.binding;
+      const workdir = posix.resolve(cwd, request.workdir ?? cwd);
+      const relative = posix.relative(cwd, workdir);
+      if (relative === '..' || relative.startsWith('../'))
+        throw Error(unavailable);
+      const requestedOutput = request.stdoutMaxBytes ?? maximumOutputBytes;
+      if (!Number.isSafeInteger(requestedOutput) || requestedOutput <= 0)
+        throw Error(unavailable);
+      const spec = Object.freeze({
+        command: request.command,
+        workdir,
+        timeoutMs: Math.min(timeoutMs, maximumForegroundMs),
+        onExpiry: 'kill' as const,
+        stdoutMaxBytes: Math.min(requestedOutput, maximumOutputBytes),
+        signal: request.signal,
+        sandboxPolicy: request.sandboxPolicy,
+      });
+      resolved.set(spec, owner);
+      return spec;
+    }
+
+    async execute(spec: ShellExecSpec): Promise<ShellExecution> {
+      const owner = current.getStore();
+      if (!owner || resolved.get(spec) !== owner) throw Error(unavailable);
+      resolved.delete(spec);
+      const stop = new AbortController();
+      const deadline = new AbortController();
+      const timedOut = Error('D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_TIMEOUT');
+      const signal = AbortSignal.any([
+        owner.signal,
+        stop.signal,
+        deadline.signal,
+        ...(spec.signal ? [spec.signal] : []),
+      ]);
+      signal.throwIfAborted();
+      const timer = setTimeout(() => deadline.abort(timedOut), spec.timeoutMs);
+      const mode = spec.sandboxPolicy!.mode;
+      const stdout = outputTail(spec.stdoutMaxBytes);
+      const stderr = outputTail(maximumOutputBytes);
+      const sandbox = { mode, denied: false };
+      let exitCode: ShellExecution['exitCode'] = null;
+      let exitSignal: ShellExecution['signal'] = null;
+      let status: ShellExecution['status'] = 'running';
+      const { cwd } = owner.binding;
+      let execution;
+      try {
+        // workdir is bound below the authorized employee root. Shell reads
+        // and directory changes still occur inside the A2 namespace.
+        const command =
+          spec.workdir === cwd
+            ? spec.command
+            : "cd -- '" +
+              spec.workdir.replaceAll("'", "'\\''") +
+              "' || exit $?\n" +
+              spec.command;
+        execution = await linux.run(
+          owner.binding.nativeSessionId,
+          {
+            entry: 'shell',
+            command,
+            readOnly: mode === 'read-only',
+          },
+          signal,
+        );
+      } catch (error) {
+        clearTimeout(timer);
+        throw Error(unavailable, { cause: error });
+      }
+      const result = (async (): Promise<ShellRunResult> => {
+        try {
+          const [exit, out, err] = await Promise.allSettled([
+            execution.done,
+            stdout.read(execution.stdout),
+            stderr.read(execution.stderr),
+          ]);
+          // A failure to join the actual namespace must never read as a valid
+          // tool result, even when cancellation or timeout happened first.
+          if (exit.status === 'rejected') throw exit.reason;
+          if (!signal.aborted) {
+            if (out.status === 'rejected') throw out.reason;
+            if (err.status === 'rejected') throw err.reason;
+          }
+          ({ code: exitCode, signal: exitSignal } = exit.value);
+          status =
+            signal.aborted || exit.value.revoked || exitSignal
+              ? 'killed'
+              : 'completed';
+          const output = (reader: typeof stdout) => {
+            const data = reader.readFrom(0);
+            return { text: data.text, truncated: data.lossy };
+          };
+          return {
+            exitCode,
+            signal: exitSignal,
+            aborted: signal.aborted && signal.reason !== timedOut,
+            timedOut: signal.aborted && signal.reason === timedOut,
+            timeoutMs: spec.timeoutMs,
+            stdout: output(stdout),
+            stderr: output(stderr),
+            sandbox,
+          };
+        } catch (error) {
+          status = 'killed';
+          throw Error(unavailable, { cause: error });
+        } finally {
+          clearTimeout(timer);
+        }
+      })();
+      const done = result.then(
+        () => {},
+        () => {},
+      );
+      let stdoutOffset = 0;
+      let stderrOffset = 0;
+      return {
+        get status() {
+          return status;
+        },
+        get exitCode() {
+          return exitCode;
+        },
+        get signal() {
+          return exitSignal;
+        },
+        sandbox,
+        observed: { stdout, stderr },
+        readOutput() {
+          const out = stdout.readFrom(stdoutOffset);
+          const err = stderr.readFrom(stderrOffset);
+          stdoutOffset = out.nextOffset;
+          stderrOffset = err.nextOffset;
+          return {
+            delta: out.text + (err.text ? '\n[stderr]\n' + err.text : ''),
+            lossy: out.lossy || err.lossy,
+          };
+        },
+        kill() {
+          if (status !== 'running' || signal.aborted) return false;
+          stop.abort();
+          return true;
+        },
+        done,
+        result: () => result,
+      };
+    }
+  };
+}
+
+type ReadCurrent = (
+  agent: Agent,
+  signal: AbortSignal,
+) => Promise<{ binding: DEntryEmployeeSessionBinding; revoked: AbortSignal }>;
+
+/** Only the sealed account plugin can admit definitions. Check object identity
+ * at both native guard and dispatch, and abort a call if a layer shadows its
+ * definition while an around-dispatch policy is yielding. */
+export function installAccountEmployeeToolGuard(
+  ctx: Context,
+  options?: {
+    admitted: () => ReadonlyMap<string, ToolDefinition>;
+    readCurrent: ReadCurrent;
+    current: AsyncLocalStorage<ShellAuthority>;
+    lifetime: AbortSignal;
+  },
+) {
+  function approved(exec: ToolExecution) {
+    const { agent, name } = exec;
+    if (!options || !agent) return null;
+    const definition = ctx.tools.get(name, agent);
+    if (!definition || options.admitted().get(name) !== definition) return null;
+    return { agent, definition };
+  }
+  ctx.tools.guard((exec) => (approved(exec) ? undefined : unavailable));
+  if (!options) return;
+  ctx.on('tools/execute', async (exec, next) => {
+    const access = approved(exec);
+    if (!access) throw Error(unavailable);
+    const previous = exec.signal;
+    const retiring = new AbortController();
+    const signal = AbortSignal.any([
+      previous,
+      retiring.signal,
+      options.lifetime,
+    ]);
+    const unwatch = ctx.on('tools/change', () => {
+      if (approved(exec)?.definition !== access.definition)
+        retiring.abort(Error(unavailable));
+    });
+    try {
+      const { binding, revoked } = await options.readCurrent(
+        access.agent,
+        signal,
+      );
+      const active = AbortSignal.any([signal, revoked]);
+      active.throwIfAborted();
+      if (approved(exec)?.definition !== access.definition)
+        throw Error(unavailable);
+      exec.signal = active;
+      const result =
+        exec.name === 'bash'
+          ? await options.current.run({ binding, signal: active }, next)
+          : await next();
+      active.throwIfAborted();
+      await options.readCurrent(access.agent, active);
+      return result;
+    } finally {
+      exec.signal = previous;
+      retiring.abort();
+      unwatch();
+    }
+  });
+}
+
+export async function installAccountEmployeeTools(
+  ctx: Context,
+  input: {
+    modules: AccountEmployeeToolModules;
+    plugins: PresetDefinition['plugins'];
+    linux: Pick<AccountGuest, 'run'>;
+    readCurrent: ReadCurrent;
+    lifetime: AbortSignal;
+  },
+) {
+  const current = new AsyncLocalStorage<ShellAuthority>();
+  const admitted = new Map<string, ToolDefinition>();
+  installAccountEmployeeToolGuard(ctx, {
+    admitted: () => admitted,
+    readCurrent: input.readCurrent,
+    current,
+    lifetime: input.lifetime,
+  });
+  await ctx.plugin(accountShell(input.modules.shell, current, input.linux));
+  async function mount(
+    scope: Context,
+    pkg: NativeToolPackage,
+    names: readonly string[],
+  ) {
+    const plugin = input.modules.tools.get(pkg);
+    const source = input.plugins.find(({ name }) => name === pkg);
+    if (!plugin || !source || names.some((name) => ctx.tools.get(name)))
+      throw Error(unavailable);
+    await scope.plugin(
+      plugin,
+      pkg === '@deepseek-ai/dsh-tool-bash'
+        ? {
+            ...source.config,
+            enableRunInBackground: false,
+            promoteOnTimeout: false,
+          }
+        : source.config,
+    );
+    for (const name of names) {
+      const actual = ctx.tools.get(name);
+      if (!actual) throw Error(unavailable);
+      admitted.set(name, actual);
+    }
+    scope.effect(() => () => {
+      for (const name of names) admitted.delete(name);
+    });
+  }
+  for (const [pkg, names] of nativeTools) {
+    if (pkg === '@deepseek-ai/dsh-tool-schedule') {
+      // Its native service follows account-ready publication. Keep rc.2's
+      // dynamic service subscription so the dependency cannot deadlock startup.
+      ctx.inject(['schedule'], (scope) => mount(scope, pkg, names));
+    } else await mount(ctx, pkg, names);
+  }
 }

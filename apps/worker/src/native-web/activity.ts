@@ -128,10 +128,18 @@ export async function readNativeProfileActivity(
     );
   }
 
-  // A profile with no sessions still has an unowned Job bucket.
+  // Account-wide quiet includes Jobs without a Session, even when the
+  // account has other Sessions. A root-scoped sample excludes that bucket.
   let complete = true;
-  if (sessions.length === 0 && hasActiveJob(await read.jobs(undefined, signal)))
-    return { work: new Set(['job']), complete: false };
+  if (!root) {
+    try {
+      if (hasActiveJob(await read.jobs(undefined, signal)))
+        return { work: new Set(['job']), complete: false };
+    } catch {
+      signal.throwIfAborted();
+      complete = false;
+    }
+  }
   // Prefer loaded Agents, while still checking older Sessions for owned Jobs
   // within the existing deadline. The first positive fact settles the state.
   const ordered = [

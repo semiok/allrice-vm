@@ -5,6 +5,10 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { PresetDefinition } from '@deepseek-ai/dsh-agent-preset-registry';
 import type { WorkspaceController } from '@deepseek-ai/dsh-api-workspace-controller';
 import {
+  createAccountEmployeeWorkspaces,
+  type AccountWorkspaceIdentity,
+} from './account-employee-workspaces.js';
+import {
   createNativeEmployeeSessionPort,
   installNativeEmployeeExecutionAuthority,
 } from './employee-session-native.js';
@@ -59,7 +63,7 @@ export async function createStageAAccountGuest(
     linux: typeof LinuxAccount;
     plugins: PresetDefinition['plugins'];
     /** Roster selected by the Host and provisioned on the same physical boot. */
-    employees: readonly string[];
+    employees: readonly AccountWorkspaceIdentity[];
     registerChild(
       parentId: string,
       childId: string,
@@ -67,7 +71,11 @@ export async function createStageAAccountGuest(
     ): Promise<DEntryEmployeeSessionBinding>;
   },
 ) {
-  const { createLinuxAccountGuest, linuxAccountEmployeeLayout } = input.linux;
+  const {
+    createLinuxAccountGuest,
+    linuxAccountEmployeeLayout,
+    provisionLinuxAccountGuest,
+  } = input.linux;
   const closing = new AbortController();
   const lifetime = AbortSignal.any([input.lifetime, closing.signal]);
   const sessions = createNativeEmployeeSessionPort(ctx, input.plugins);
@@ -87,36 +95,33 @@ export async function createStageAAccountGuest(
         : null;
     },
   });
+  const workspaces = createAccountEmployeeWorkspaces({
+    lifetime,
+    layout: linuxAccountEmployeeLayout,
+    provision: provisionLinuxAccountGuest,
+    register: (path) => ctx.workspaceRegistry.create(path),
+    read: () => ctx.workspaceRegistry.list(),
+  });
   ctx.effect(() => async () => {
     closing.abort();
     closeAdmission();
-    await linux.close();
+    try {
+      await workspaces.close();
+    } finally {
+      await linux.close();
+    }
   });
-  const workspaces = new Map<string, { path: string; id: string }>();
-  const employees = input.employees.map(linuxAccountEmployeeLayout);
-  if (new Set(employees.map(({ uid }) => uid)).size !== employees.length)
-    throw Error('ACCOUNT_GUEST_EMPLOYEE_UID_CONFLICT');
-  for (const { employeeId } of employees) {
-    lifetime.throwIfAborted();
-    const path = '/work/employees/' + employeeId;
-    const workspace = await ctx.workspaceRegistry.create(path);
-    if (workspace.path !== path)
-      throw Error('ACCOUNT_GUEST_WORKSPACE_MISMATCH');
-    workspaces.set(employeeId, { path, id: workspace.id });
-  }
+  for (const employee of input.employees)
+    await workspaces.enroll(employee, lifetime);
+  ctx.provide('allriceAccountWorkspaceScope', {
+    permits: workspaces.permits,
+  });
   lifetime.throwIfAborted();
   return {
     sessions,
     linux,
     history: accountGuestHistory(ctx),
-    async employeeWorkspace(employeeId: string, signal: AbortSignal) {
-      lifetime.throwIfAborted();
-      signal.throwIfAborted();
-      const allowed = workspaces.get(employeeId);
-      const actual = ctx.workspaceRegistry
-        .list()
-        .find(({ id }) => id === allowed?.id);
-      return allowed && actual?.path === allowed.path ? actual.id : null;
-    },
+    employeeWorkspace: workspaces.employeeWorkspace,
+    enrollEmployee: workspaces.enroll,
   };
 }

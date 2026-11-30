@@ -107,6 +107,25 @@ export function createNativeEmployeeSessionPort(
   };
 }
 
+export function assertNativeEmployeeAgent(
+  ctx: Context,
+  agent: Agent,
+  binding: DEntryEmployeeSessionBinding | null,
+) {
+  const { header } = agent.session;
+  if (
+    !binding ||
+    ctx.agents.get(agent.id) !== agent ||
+    header.id !== binding.nativeSessionId ||
+    header.cwd !== binding.cwd ||
+    (header.parentSession ?? null) !== binding.parentNativeSessionId ||
+    ctx.sessionProjections.stateOf(agent.session, 'agentPreset') !==
+      binding.preset.agentPreset ||
+    ctx.agentPresets.composedPreset(agent.ctx) !== binding.preset.agentPreset
+  )
+    throw Error('PRINCIPAL_EMPLOYEE_SESSION_DENIED');
+}
+
 /** Install on the account Host before it accepts direct native traffic.
  * These callbacks must use the authenticated Host and current business
  * authority. The serial creation listener runs before a child's first inbox
@@ -126,24 +145,6 @@ export function installNativeEmployeeExecutionAuthority(
     ): Promise<DEntryEmployeeSessionBinding | null>;
   },
 ) {
-  function assertAgent(
-    agent: Agent,
-    binding: DEntryEmployeeSessionBinding | null,
-  ) {
-    const { header } = agent.session;
-    if (
-      !binding ||
-      ctx.agents.get(agent.id) !== agent ||
-      header.id !== binding.nativeSessionId ||
-      header.cwd !== binding.cwd ||
-      (header.parentSession ?? null) !== binding.parentNativeSessionId ||
-      ctx.sessionProjections.stateOf(agent.session, 'agentPreset') !==
-        binding.preset.agentPreset ||
-      ctx.agentPresets.composedPreset(agent.ctx) !== binding.preset.agentPreset
-    )
-      throw Error('PRINCIPAL_EMPLOYEE_SESSION_DENIED');
-  }
-
   const closeChild = ctx.on('agent/created', async ({ agent, signal }) => {
     const { header } = agent.session;
     if (header.origin !== 'subagent') return;
@@ -156,7 +157,7 @@ export function installNativeEmployeeExecutionAuthority(
       throw Error('PRINCIPAL_EMPLOYEE_SESSION_DENIED');
     const binding = await input.registerChild(parent.id, agent.id, active);
     active.throwIfAborted();
-    assertAgent(agent, binding);
+    assertNativeEmployeeAgent(ctx, agent, binding);
   });
   const closeDispatch = ctx.on(
     'agent/request',
@@ -165,7 +166,7 @@ export function installNativeEmployeeExecutionAuthority(
       active.throwIfAborted();
       const binding = await input.readCurrent(agent.id, active);
       active.throwIfAborted();
-      assertAgent(agent, binding);
+      assertNativeEmployeeAgent(ctx, agent, binding);
       return next();
     },
   );

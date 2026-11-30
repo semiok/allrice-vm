@@ -22,8 +22,10 @@ export async function readStageAAccountGuestFiles(): Promise<
   ];
   const workerModules = [
     'account-employee-tool-guard.js',
+    'account-employee-workspaces.js',
     'account-guest-control.js',
     'account-guest-runtime.js',
+    'account-pending-recovery.js',
     'employee-session-native.js',
     'employee-preset.js',
   ];
