@@ -145,27 +145,28 @@ export async function reconcileNativeDeliveries(
     void closed.catch(() => {});
   };
   signal.addEventListener('abort', close, { once: true });
-  const active = new Map<NativeWebOwner, Promise<void>>();
+  const active = new Map<NativeWebOwner, Map<string, Promise<void>>>();
   let sweeping: Promise<void> | undefined;
   let nextSweep = 0;
   try {
     while (!signal.aborted) {
       for (const location of startup.runJournalOwners()) {
         const { owner, revoked } = location;
-        if (!owner.modelAdapterId || revoked.aborted || active.has(owner))
-          continue;
+        if (!owner.modelAdapterId || revoked.aborted) continue;
+        const scope = ownerScope(location);
+        const activeScopes =
+          active.get(owner) ?? new Map<string, Promise<void>>();
+        if (activeScopes.has(scope.employeeInstanceId)) continue;
+        active.set(owner, activeScopes);
         const current = AbortSignal.any([signal, revoked]);
-        active.set(
-          owner,
-          reconcileDeliveries(
-            owner,
-            ownerScope(location),
-            storage,
-            current,
-            sql,
-          )
+        activeScopes.set(
+          scope.employeeInstanceId,
+          reconcileDeliveries(owner, scope, storage, current, sql)
             .catch(() => {})
-            .finally(() => active.delete(owner)),
+            .finally(() => {
+              activeScopes.delete(scope.employeeInstanceId);
+              if (!activeScopes.size) active.delete(owner);
+            }),
         );
       }
       if (!sweeping && Date.now() >= nextSweep) {
@@ -183,7 +184,11 @@ export async function reconcileNativeDeliveries(
   } finally {
     signal.removeEventListener('abort', close);
     close();
-    await Promise.allSettled([...active.values(), sweeping, closed]);
+    await Promise.allSettled([
+      ...Array.from(active.values()).flatMap((scopes) => [...scopes.values()]),
+      sweeping,
+      closed,
+    ]);
   }
 }
 
@@ -195,7 +200,7 @@ export async function reconcileNativeRunTerminals(
 ) {
   const positions = new WeakMap<
     NativeWebOwner,
-    Parameters<typeof listDEntryNativeRunCandidates>[1]
+    Map<string, Parameters<typeof listDEntryNativeRunCandidates>[1]>
   >();
   while (!signal.aborted) {
     const local = startup.runJournalOwners();
@@ -205,9 +210,11 @@ export async function reconcileNativeRunTerminals(
         continue;
       const active = AbortSignal.any([signal, location.revoked]);
       const scope = ownerScope(location);
+      const employeePositions = positions.get(owner) ?? new Map();
+      positions.set(owner, employeePositions);
       const page = await listDEntryNativeRunCandidates(
         scope,
-        positions.get(owner),
+        employeePositions.get(scope.employeeInstanceId),
       ).catch(() => null);
       if (!page) continue;
       for (const candidate of page.candidates) {
@@ -247,7 +254,7 @@ export async function reconcileNativeRunTerminals(
           // the existing row discoverable on the next pass through this page.
         }
       }
-      positions.set(owner, page.next);
+      employeePositions.set(scope.employeeInstanceId, page.next);
     }
     await wait(10_000, undefined, { signal, ref: false }).catch(
       (error: unknown) => {

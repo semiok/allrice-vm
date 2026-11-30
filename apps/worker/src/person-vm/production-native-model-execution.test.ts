@@ -17,6 +17,7 @@ import { selectNativeMemoryConfiguration } from './production-native-memory.js';
 import {
   createProductionNativeModelExecution,
   nativeRunExecutionIds,
+  type NativeModelAccountAttribution,
   readNativePromptContributors,
 } from './production-native-model-execution.js';
 
@@ -304,6 +305,7 @@ async function setup(
   nativeMemory?: Parameters<Attach>[0]['nativeMemory'],
   withWebSearch = false,
   scopedRouting = false,
+  account?: NativeModelAccountAttribution,
 ) {
   const lifetime = new AbortController();
   let observed!: Observer;
@@ -341,7 +343,10 @@ async function setup(
   };
   const runJournalOwners = vi.fn(() => []);
   const bindReference = vi.fn();
-  const attached = await createProductionNativeModelExecution().attach(
+  const attached = await createProductionNativeModelExecution(
+    undefined,
+    account,
+  ).attach(
     {
       lifetime: lifetime.signal,
       nativeMemory,
@@ -431,6 +436,116 @@ async function setup(
     },
   };
 }
+
+it('resolves a durable account checkpoint without an in-memory prompt or a refreshed login', async () => {
+  const revoke = new AbortController();
+  const context = login();
+  const root = issue.root.nativeSessionId;
+  const execution = { runId: randomUUID(), executionId: randomUUID() };
+  const assertCurrent = vi.fn(async () => {});
+  const assertClaimed = vi.fn(async () => {});
+  const interactiveRoot = vi.fn(async () => {
+    throw Error('legacy login path');
+  });
+  const account: NativeModelAccountAttribution = {
+    interactiveRoot,
+    scheduledRoot: async () => null,
+    scheduledEmployee: async () => null,
+    async recover() {
+      return {
+        execution,
+        scope: {
+          context,
+          identity,
+          binding,
+          revoked: revoke.signal,
+          runId: execution.runId,
+          requestId: 'adopted-request',
+          scopeId: issue.scopeId,
+          adapterId: 'a'.repeat(64),
+          root,
+          sessionId: root,
+          authorityKey: 'persisted-checkpoint',
+          assertCurrent,
+          assertClaimed,
+          assertObserved: assertCurrent,
+          assertObservedNow: () => revoke.signal.throwIfAborted(),
+        },
+      };
+    },
+    async bind(call) {
+      return {
+        call,
+        recovering: true,
+        root: {
+          vmId: binding.vmId,
+          rootNativeSessionId: root,
+          rootOriginDigest: 'account-origin',
+        },
+        assertCurrent,
+        assertInherited: vi.fn(),
+        persist: vi.fn(),
+        withDispatch: vi.fn(),
+        withReferences: vi.fn(),
+        withConfirmedMemory: vi.fn(),
+      };
+    },
+  };
+  const f = await setup(undefined, false, false, account);
+  const recipient = 'r'.repeat(43);
+  const accepted = {
+    sessionId: root,
+    scopeId: issue.scopeId,
+    requestId: 'adopted-request',
+    messageId: 'adopted-message',
+    turn: 1,
+  };
+  f.readNativeAttemptFor.mockImplementation(
+    async (_context, _address, active, _kind, verify) => {
+      await verify(active);
+      return {
+        kind: 'assistant',
+        id: 'resumed-native-attempt',
+        turn: 1,
+        sourceTurn: 1,
+        cursor: 4,
+        recipient,
+        rootSessionId: root,
+        delegated: false,
+        prompts: [accepted],
+        inheritedPromptIndexes: [],
+      };
+    },
+  );
+  const body = Buffer.from(
+    JSON.stringify({ ...f.selection, sessionId: root, recipient }),
+  );
+  const request = Object.assign(Readable.from([body]), {
+    headers: {
+      'content-type': 'application/json',
+      'content-length': String(body.length),
+    },
+  });
+  try {
+    await expect(
+      f.resolveReference!(
+        request as unknown as IncomingMessage,
+        binding,
+        revoke.signal,
+      ),
+    ).resolves.toMatchObject({ context });
+    expect(f.bindReference.mock.lastCall?.[0].execution).toEqual(execution);
+    expect(assertClaimed).toHaveBeenCalledWith(
+      expect.any(AbortSignal),
+      accepted,
+    );
+    expect(interactiveRoot).not.toHaveBeenCalled();
+    expect(mocks.pin).not.toHaveBeenCalled();
+  } finally {
+    revoke.abort();
+    await f.close();
+  }
+});
 
 it('in a new Host, selects the persisted B only after a newly adopted steer proves the same native turn', async () => {
   const publication = { root: vi.fn(), call: vi.fn() };

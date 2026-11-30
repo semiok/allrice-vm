@@ -471,6 +471,11 @@ const rejectScheduleEgress = (error: unknown): never => {
 export type NativeModelAccountAttribution = Readonly<{
   interactiveRoot: typeof getDEntryNativeRootPin;
   scheduledRoot: typeof getDEntryScheduledRootPin;
+  scheduledEmployee(
+    host: PersonVmBinding,
+    nativeSessionId: string,
+    signal: AbortSignal,
+  ): Promise<string | null>;
   /** A3's accepted checkpoint and A4's durable occurrence. Missing or
    * uncertain effects produce no claim and are never replayed here. */
   recover(input: {
@@ -1468,13 +1473,20 @@ export function createProductionNativeModelExecution(
           active,
           AbortSignal.timeout(20_000),
         ]);
+        const employee = await account?.scheduledEmployee(
+          binding,
+          wanted.sessionId,
+          publication,
+        );
+        if (account && !employee) return reject();
         const findProfile = () =>
           host.startup
             .runJournalOwners()
             .filter(
               (profile) =>
                 sameVmBinding(profile.receipt.binding, binding) &&
-                profile.owner.modelAdapterId === wanted.adapterId,
+                profile.owner.modelAdapterId === wanted.adapterId &&
+                (!employee || profile.endpoint.employeeInstanceId === employee),
             );
         let profiles = findProfile();
         while (!profiles.length && host.startup.hasLocalOwner(binding)) {
@@ -1668,6 +1680,71 @@ export function createProductionNativeModelExecution(
         };
       }
 
+      async function readAccountRecoveryAttempt(
+        scope: PromptOwner,
+        sessionId: string,
+        kind: NativeModelAttemptKind,
+        signal: AbortSignal,
+      ) {
+        if (sessionId !== scope.sessionId) return reject();
+        const { binding, identity } = scope;
+        const profile = host.startup.catalog(
+          binding,
+          identity.employeeInstanceId,
+        );
+        const active = AbortSignal.any([
+          signal,
+          scope.revoked,
+          profile.revoked,
+        ]);
+        const verify = async (current: AbortSignal) => {
+          await scope.assertCurrent(current);
+          const selected = host.startup.catalog(
+            binding,
+            identity.employeeInstanceId,
+          );
+          if (
+            selected.owner !== profile.owner ||
+            selected.bindingRef !== profile.bindingRef ||
+            !sameVmBinding(selected.receipt.binding, binding) ||
+            selected.endpoint.workspaceId !== identity.workspaceId ||
+            selected.endpoint.employeeVersionId !==
+              identity.employeeVersionId ||
+            selected.endpoint.employeeRevision !== identity.employeeRevision
+          )
+            return reject();
+          current.throwIfAborted();
+        };
+        const nativeAddress: SessionAddress = scope.parentSessionId
+          ? {
+              kind: 'subagent',
+              parentSessionId: SessionId(scope.parentSessionId),
+              childSessionId: SessionId(sessionId),
+              mode: 'unknown',
+            }
+          : { kind: 'session', sessionId: SessionId(sessionId) };
+        const attempt = await profile.owner.readNativeAttemptFor(
+          scope.context,
+          nativeAddress,
+          active,
+          kind,
+          verify,
+        );
+        if (!attempt || attempt.rootSessionId !== scope.root) return reject();
+        await verify(active);
+        return {
+          resource: {
+            rootNativeSessionId: scope.root,
+            parentNativeSessionId: scope.parentSessionId ?? null,
+            threadId: identity.threadId,
+            bindingRef: profile.bindingRef,
+            nativeAddress,
+          },
+          profile,
+          attempt,
+        };
+      }
+
       async function resolveAccountRecovery(
         wanted: Awaited<ReturnType<typeof readSelection>>,
         binding: PersonVmBinding,
@@ -1696,7 +1773,12 @@ export function createProductionNativeModelExecution(
               kind,
               active,
             )
-          : await resolveSession(scope, wanted.sessionId, kind, active);
+          : await readAccountRecoveryAttempt(
+              scope,
+              wanted.sessionId,
+              kind,
+              active,
+            );
         if (
           resource.rootNativeSessionId !== scope.root ||
           attempt.rootSessionId !== scope.root ||
@@ -1854,7 +1936,11 @@ export function createProductionNativeModelExecution(
                 call.native.attemptKind ?? 'assistant',
                 active,
               )
-            : await resolveSession(
+            : await (
+                owned.business?.recovering
+                  ? readAccountRecoveryAttempt
+                  : resolveSession
+              )(
                 owned.scope,
                 call.native.sessionId,
                 call.native.attemptKind ?? 'assistant',

@@ -271,6 +271,16 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
     { timeout: 30_000 },
     async () => {
       const f = await setup();
+      await expect(
+        f.business.scheduledEmployee(
+          f.host,
+          f.b.address.nativeSessionId,
+          signal,
+        ),
+      ).resolves.toBe(f.b.employee.id);
+      await expect(
+        f.business.scheduledEmployee(f.host, randomUUID(), signal),
+      ).resolves.toBeNull();
       const reqA = f.request(f.a.address);
       const reqB = f.request(f.b.address);
       const callA = f.call(f.a);

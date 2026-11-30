@@ -290,6 +290,27 @@ export function createProductionDEntryBusiness(input: {
   }
 
   return {
+    async scheduledEmployee(
+      binding: PersonVmBinding,
+      nativeSessionId: string,
+      signal: AbortSignal,
+    ) {
+      if (!sameVmBinding(binding, host)) return deny();
+      const active = AbortSignal.any([signal, input.lifetime]);
+      active.throwIfAborted();
+      // Lookup during startup is a locator. The subsequent scheduled binding
+      // establishes current readiness and authority before any model call.
+      const origin = await readDEntryEmployeeSessionOrigin({
+        organizationId: host.organizationId,
+        personId: host.personId,
+        vmId: host.vmId,
+        nativeSessionId,
+      });
+      active.throwIfAborted();
+      return origin?.binding.parentNativeSessionId === null
+        ? origin.binding.employeeInstanceId
+        : null;
+    },
     scheduleAuthority: {
       authorizeQueuedSchedule(
         tx: BusinessTransaction,
