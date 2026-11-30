@@ -105,6 +105,22 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
         instance_id=excluded.instance_id,lease_epoch=excluded.lease_epoch`;
   }
 
+  async function withPhysicalFreeze<T>(
+    personId: string,
+    run: (owner: string) => Promise<T>,
+  ) {
+    const owner = randomUUID();
+    await fixture.db`update person_virtual_machines set lease_owner=${owner},
+      lease_expires_at=clock_timestamp()+interval '1 minute'
+      where person_id=${personId}`;
+    try {
+      return await run(owner);
+    } finally {
+      await fixture.db`update person_virtual_machines set lease_owner=null,lease_expires_at=null
+        where person_id=${personId} and lease_owner=${owner}`;
+    }
+  }
+
   async function makeVm(
     organizationId: string = randomUUID(),
     personId: string = randomUUID(),
@@ -412,21 +428,24 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
       throw Error('stop receipt lost');
     });
     port.withIdleFence = async (host, _signal, run) =>
-      run({
-        sample: {
-          host,
-          continuousIdleSince: new Date(baseline),
-          continuousIdleMs: now - baseline,
-          nextWakeAt: null,
-          queued: 0,
-          active: 0,
-          activePtys: 0,
-          activeSchedules: 0,
-          cleanup: 'joined',
-          ...activity,
-        },
-        stop: requestStop,
-      });
+      withPhysicalFreeze(vm.personId, (freezeOwner) =>
+        run({
+          freezeOwner,
+          sample: {
+            host,
+            continuousIdleSince: new Date(baseline),
+            continuousIdleMs: now - baseline,
+            nextWakeAt: null,
+            queued: 0,
+            active: 0,
+            activePtys: 0,
+            activeSchedules: 0,
+            cleanup: 'joined',
+            ...activity,
+          },
+          stop: requestStop,
+        }),
+      );
     const service = createAccountHostSupervisor({
       store,
       process: port,
@@ -455,9 +474,9 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
       .catch((error: unknown) => error);
     try {
       await closing.pending;
-      await expect(service.acquire(vm, signal())).resolves.toMatchObject({
-        kind: 'waiting',
-      });
+      await expect(service.acquire(vm, signal())).rejects.toThrow(
+        'D_ENTRY_ACCOUNT_HOST_FENCE',
+      );
       expect(port.launch).toHaveBeenCalledTimes(1);
       expect(await store.confirmStopped(exited(start.host))).toBe(false);
       await expect(
@@ -503,11 +522,14 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
     const current = await oldWorker.acquire(vm, signal());
     if (current.kind !== 'ready') throw Error('missing Host');
     now += PERSON_VM_IDLE_MS;
-    const stopId = await store.beginIdleStop(current.host, {
-      continuousSince: new Date(time),
-      continuousMs: PERSON_VM_IDLE_MS,
-      nextWakeAt: null,
-    });
+    const stopId = await withPhysicalFreeze(vm.personId, (freezeOwner) =>
+      store.beginIdleStop(current.host, {
+        freezeOwner,
+        continuousSince: new Date(time),
+        continuousMs: PERSON_VM_IDLE_MS,
+        nextWakeAt: null,
+      }),
+    );
     expect(stopId).toEqual(expect.any(String));
     const restartedWorker = createAccountHostSupervisor({
       store,
@@ -519,6 +541,7 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
     ).resolves.toMatchObject({ kind: 'waiting' });
     const observation = {
       kind: 'idle-undispatched',
+      freezeOwner: null,
       host: current.host,
       jobId: 'job-' + current.host.generation,
     } as const;
@@ -731,17 +754,26 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
       set last_activity_at=clock_timestamp()-interval '19 minutes 59 seconds'
       where generation=${start.host.generation} returning last_activity_at`;
     expect(baseline).toBeDefined();
-    const evidence = () => ({
-      continuousSince: baseline!.last_activity_at,
-      continuousMs: Date.now() - baseline!.last_activity_at.getTime(),
-      nextWakeAt: null,
+    await withPhysicalFreeze(vm.personId, async (freezeOwner) => {
+      const evidence = () => ({
+        freezeOwner,
+        continuousSince: baseline!.last_activity_at,
+        continuousMs: Date.now() - baseline!.last_activity_at.getTime(),
+        nextWakeAt: null,
+      });
+      await expect(
+        store.beginIdleStop(start.host, evidence()),
+      ).resolves.toBeNull();
+      await delay(1150);
+      await expect(
+        store.beginIdleStop(start.host, {
+          ...evidence(),
+          freezeOwner: randomUUID(),
+        }),
+      ).rejects.toThrow('D_ENTRY_ACCOUNT_HOST_FENCE');
+      await expect(
+        store.beginIdleStop(start.host, evidence()),
+      ).resolves.toEqual(expect.any(String));
     });
-    await expect(
-      store.beginIdleStop(start.host, evidence()),
-    ).resolves.toBeNull();
-    await delay(1150);
-    await expect(store.beginIdleStop(start.host, evidence())).resolves.toEqual(
-      expect.any(String),
-    );
   }, 10_000);
 });

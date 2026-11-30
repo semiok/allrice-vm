@@ -29,6 +29,7 @@ export type DEntryAccountProcessObservation =
       host: DEntryAccountHostKey;
       jobId: string;
       stopId: string;
+      freezeOwner: string | null;
     }>;
 
 export type DEntryAccountNativeRecoveryProof = Readonly<{
@@ -54,6 +55,7 @@ export type DEntryAccountIdleEvidence = Readonly<{
 
 export type DEntryAccountIdleFence = Readonly<{
   sample: DEntryAccountIdleEvidence;
+  freezeOwner: string;
   /** A8 uses the existing Person VM physical stop/versioned wake barrier.
    * A positive receipt means the exact compute stopped and its cleanup joined.
    * The only alternative is proof that this stop did not dispatch. */
@@ -205,7 +207,11 @@ export function createAccountHostSupervisor(input: {
       record.stopId === native.stopId &&
       observing(record, vm, native)
     ) {
-      await store.withdrawIdleStop(record.key, native.stopId);
+      await store.withdrawIdleStop(
+        record.key,
+        native.stopId,
+        native.freezeOwner,
+      );
       return { kind: 'ready', host: record.key };
     } else if (
       native.kind === 'ready' &&
@@ -262,6 +268,7 @@ export function createAccountHostSupervisor(input: {
         return ready;
       signal.throwIfAborted();
       const stop = await store.beginIdleStop(record.key, {
+        freezeOwner: fence.freezeOwner,
         continuousSince: sample.continuousIdleSince,
         nextWakeAt: sample.nextWakeAt,
         continuousMs: sample.continuousIdleMs,
@@ -271,7 +278,7 @@ export function createAccountHostSupervisor(input: {
       // not to the inspection caller. A failed ACK remains in 'stopping'.
       const result = await fence.stop(stop, lifetime);
       if (result.kind === 'undispatched') {
-        await store.withdrawIdleStop(record.key, stop);
+        await store.withdrawIdleStop(record.key, stop, fence.freezeOwner);
         return ready;
       }
       if (
