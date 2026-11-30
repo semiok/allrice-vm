@@ -1,6 +1,8 @@
 import { readFile } from 'node:fs/promises';
 import { brotliDecompressSync, gunzipSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
+import { GET as pdf } from '../../app/api/dsh-ui/pdf/route';
+import { nativeDocumentUrl } from './native-document-location';
 import { nativeExcelAssetResponse } from './native-document-asset';
 
 const request = (encoding?: string, etag?: string) =>
@@ -71,5 +73,48 @@ describe('exact upstream Excel software asset transport', () => {
   });
   it('does not send a representation when all supported encodings were explicitly rejected', async () => {
     expect((await nativeExcelAssetResponse(request('*;q=0'))).status).toBe(406);
+  });
+});
+
+it('serves the pinned PDF route compressed, with immutable versioning and conditional requests', async () => {
+  const url = 'http://fixture' + nativeDocumentUrl('pdf');
+  const request = (encoding: string, match?: string) =>
+    new Request(url, {
+      headers: {
+        'accept-encoding': encoding,
+        ...(match ? { 'if-none-match': match } : {}),
+      },
+    });
+  const [identity, gzip, br] = await Promise.all([
+    pdf(request('identity')),
+    pdf(request('gzip')),
+    pdf(request('br, gzip')),
+  ]);
+  const raw = Buffer.from(await identity.arrayBuffer());
+  const gz = Buffer.from(await gzip.arrayBuffer());
+  const brotli = Buffer.from(await br.arrayBuffer());
+  const expected = await readFile(
+    'apps/web/node_modules/@deepseek-ai/dsh-client-ui-sidebar-documentpreview/lib/client.pdf.js',
+  );
+  expect(raw.equals(expected)).toBe(true);
+  expect(gunzipSync(gz).equals(raw)).toBe(true);
+  expect(brotliDecompressSync(brotli).equals(raw)).toBe(true);
+  expect(gz.length).toBeLessThan(raw.length / 2);
+  expect(brotli.length).toBeLessThan(gz.length);
+  expect(gzip.headers.get('content-encoding')).toBe('gzip');
+  expect(br.headers.get('content-encoding')).toBe('br');
+  expect(br.headers.get('cache-control')).toBe(
+    'public, max-age=31536000, immutable, no-transform',
+  );
+  expect(br.headers.get('x-content-type-options')).toBe('nosniff');
+  expect(br.headers.get('vary')).toBe('Accept-Encoding');
+  const etag = br.headers.get('etag')!;
+  expect((await pdf(request('br, gzip', etag))).status).toBe(304);
+  expect((await pdf(request('identity', etag))).status).toBe(200);
+  expect((await pdf(new Request(url + '&version=wrong'))).status).toBe(409);
+  console.info('DSH PDF transport bytes', {
+    identity: raw.length,
+    gzip: gz.length,
+    br: brotli.length,
   });
 });

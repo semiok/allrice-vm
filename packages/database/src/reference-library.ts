@@ -476,6 +476,26 @@ export async function getReferenceFile(
   };
 }
 
+/** An address for a public-format short link. The caller must authenticate
+ * against this scope and pass the resource ACL before disclosing it. */
+export async function locateReferencePublicationRevision(revisionId: string) {
+  const [location] = await getDatabase()<
+    {
+      organizationId: string;
+      workspaceId: string;
+      sourceId: string;
+    }[]
+  >`
+    select r.organization_id as "organizationId", r.workspace_id as "workspaceId",
+      s.id as "sourceId"
+    from allrice_knowledge_revisions r
+    join allrice_knowledge_sources s on s.id = r.knowledge_source_id
+    where r.id = ${UuidSchema.parse(revisionId)} and r.status = 'published'
+      and r.file_object_id is not null and s.publication_kind is not null
+      and s.status = 'active'`;
+  return location;
+}
+
 /** Exact published revision facts for browser resources, including immutable
  * retention and the current source/object ACL. Never chooses a newer revision. */
 export async function getAuthorizedReferenceFile(

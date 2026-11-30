@@ -1,6 +1,7 @@
 import type { Sql } from 'postgres';
 import {
   supportsEmployeeFileMentionText,
+  type parseReferenceLink,
   type DEntryIdentity,
   type EmployeeFileMentionPin,
   type RequestContext,
@@ -10,7 +11,10 @@ import { getDatabase } from './core/client.ts';
 import { readContentPrincipal } from './content-maintenance.ts';
 import { requireEmployeePanelsAccess } from './employee-panels-access.ts';
 import { DataAccessError } from './data.ts';
-import { readReferenceSelection } from './reference-runtime.ts';
+import {
+  readReferenceSelection,
+  ReferenceRuntimeError,
+} from './reference-runtime.ts';
 import { readWorkbenchFile } from './workbench-files.ts';
 import { personalWorkbenchOrigins } from './workbench-file-personal.ts';
 import { lockNativeMemoryCodexDispatch } from './employee-memory-runtime.ts';
@@ -22,15 +26,29 @@ type Owner = {
   employeeVersionId: string;
 };
 
+export type EmployeeFileMentionTarget =
+  | EmployeeFileMentionPin
+  | {
+      kind: 'material-link';
+      location: NonNullable<ReturnType<typeof parseReferenceLink>>;
+    };
+
 async function requireOriginal(
   tx: Sql,
   context: RequestContext,
-  pin: EmployeeFileMentionPin,
+  target: EmployeeFileMentionTarget,
 ) {
-  if (pin.kind === 'material') {
+  if (target.kind !== 'deliverable') {
+    const location = target.kind === 'material-link' ? target.location : target;
+    if (
+      'organizationId' in location &&
+      location.organizationId &&
+      location.organizationId !== context.organizationId
+    )
+      throw new ReferenceRuntimeError();
     const current = await readReferenceSelection(
       context,
-      pin.revisionId,
+      location.revisionId,
       tx,
       true,
       undefined,
@@ -41,18 +59,33 @@ async function requireOriginal(
       !current.publication ||
       (!supportsEmployeeFileMentionText(current.object) &&
         !current.readCapabilities.archive) ||
-      exact.sourceId !== pin.sourceId ||
-      exact.revision !== pin.revision ||
-      exact.checksum !== pin.checksum ||
-      (pin.digest !== undefined && exact.digest !== pin.digest)
+      (location.sourceId !== undefined &&
+        exact.sourceId !== location.sourceId) ||
+      (target.kind === 'material' &&
+        (exact.revision !== target.revision ||
+          exact.checksum !== target.checksum ||
+          (target.digest !== undefined && exact.digest !== target.digest)))
     )
       throw new DataAccessError('not_found');
+    const pin: EmployeeFileMentionPin =
+      target.kind === 'material'
+        ? target
+        : {
+            kind: 'material',
+            sourceId: exact.sourceId,
+            revisionId: exact.revisionId,
+            revision: exact.revision,
+            checksum: exact.checksum,
+            digest: exact.digest,
+          };
     return {
+      pin,
       object: current.object,
       fileName: exact.fileName,
       archive: current.readCapabilities.archive,
     };
   }
+  const pin = target;
   // Lock the immutable original and business directory witnesses. This uses the
   // same owner-only origins as the 4.0 directory, including legacy exclusions.
   const [original] = await tx`
@@ -88,6 +121,7 @@ async function requireOriginal(
   if (file.object.checksum !== pin.checksum)
     throw new DataAccessError('not_found');
   return {
+    pin,
     object: file.object,
     fileName: file.row.file_name,
     archive: file.object.mediaType === 'application/zip',
@@ -99,11 +133,11 @@ async function requireOriginal(
 export async function withEmployeeFileMentions<T>(
   context: RequestContext,
   owner: Owner,
-  pins: readonly EmployeeFileMentionPin[],
+  targets: readonly EmployeeFileMentionTarget[],
   signal: AbortSignal,
   qualify: (identity: DEntryIdentity) => Promise<void>,
   body: (
-    files: Awaited<ReturnType<typeof requireOriginal>>[],
+    files: (Awaited<ReturnType<typeof requireOriginal>> | null)[],
     tx: Sql,
   ) => Promise<T>,
   dispatch?: {
@@ -125,9 +159,23 @@ export async function withEmployeeFileMentions<T>(
       throw new DataAccessError('authorization_denied');
     await qualify(identity);
     const files = [];
-    for (const pin of pins) {
+    for (const target of targets) {
       signal.throwIfAborted();
-      files.push(await requireOriginal(tx, context, pin));
+      try {
+        files.push(await requireOriginal(tx, context, target));
+      } catch (error) {
+        if (
+          target.kind !== 'material-link' ||
+          !(
+            error instanceof ReferenceRuntimeError ||
+            (error instanceof DataAccessError && error.code === 'not_found')
+          )
+        )
+          throw error;
+        // A pasted link is optional context. Missing, denied and unsupported
+        // originals are indistinguishable and disclose no bytes or metadata.
+        files.push(null);
+      }
     }
     if (dispatch?.codex && !dispatch.transaction)
       await lockNativeMemoryCodexDispatch(tx, dispatch.codex);

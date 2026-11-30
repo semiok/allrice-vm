@@ -2,7 +2,14 @@ import type { WorkbenchDeliverable } from '../../../../contracts/src/index';
 import type { EmployeePanelDataMethod } from '../../../../../apps/web/lib/chatflow/employee-panel-data';
 
 export type PanelDataState =
-  'list' | 'empty' | 'loading' | 'error' | 'denied' | 'unbound' | 'longname';
+  | 'list'
+  | 'empty'
+  | 'loading'
+  | 'error'
+  | 'denied'
+  | 'unbound'
+  | 'longname'
+  | 'download-error';
 export type PanelDataCall = {
   method: EmployeePanelDataMethod;
   input: unknown;

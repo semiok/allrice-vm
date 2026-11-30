@@ -39,6 +39,7 @@ import type { ReferenceDraft } from './reference-chips';
 import { ReferenceSnapshotPreview } from './workbench-reference-preview';
 import { WorkbenchIcon } from './workbench-modules';
 import { WorkbenchFileIcon } from './workbench-file-icon';
+import { WorkbenchPanelAlert } from './workbench-panel-alert';
 import {
   referencePublicationLink,
   clearReferencePublicationLocation,
@@ -373,12 +374,7 @@ export function EnterpriseMaterialsPanel(props: {
   async function copy(r: ReferenceRevision) {
     try {
       await navigator.clipboard.writeText(
-        referencePublicationLink(
-          props.workspaceId,
-          r.sourceId,
-          r.revisionId,
-          props.headers['x-allrice-organization-id'],
-        ),
+        referencePublicationLink(r.revisionId),
       );
       if (current.current === identity && active.current) {
         const notice = '链接已复制，查看仍需资料访问权限';
@@ -513,15 +509,14 @@ export function EnterpriseMaterialsPanel(props: {
         <p>无权访问</p>
       </section>
     );
+  const actionError = activeAction?.error || download.error;
   return (
     <section
       className={`${files.panel} ${css.panel} ${reference ? css.detail : ''}`}
       aria-label="企业资料"
     >
-      {(activeAction?.error || download.error) && (
-        <div className={files.error} role="alert">
-          {activeAction?.error || download.error}
-        </div>
+      {!reference && actionError && (
+        <WorkbenchPanelAlert>{actionError}</WorkbenchPanelAlert>
       )}
       {activeAction?.notice && (
         <div className={css.toast} role="status">
@@ -599,22 +594,30 @@ export function EnterpriseMaterialsPanel(props: {
                   )}
                 </>
               ),
-              beforePreview:
-                reference.processing === 'failed' ? (
-                  <div className={`${files.error} ${css.failure}`} role="alert">
-                    <span>读取失败：Rice 暂时无法读取这份资料的内容</span>
-                    {!props.readOnly &&
-                      reference.canRetryProcessing === true && (
-                        <button
-                          type="button"
-                          disabled={!!activeAction?.busy}
-                          onClick={() => void retry(reference)}
-                        >
-                          重新处理
-                        </button>
-                      )}
-                  </div>
-                ) : null,
+              beforePreview: (
+                <>
+                  {actionError && (
+                    <WorkbenchPanelAlert>{actionError}</WorkbenchPanelAlert>
+                  )}
+                  {reference.processing === 'failed' && (
+                    <WorkbenchPanelAlert className={css.failure}>
+                      <span>读取失败：Rice 暂时无法读取这份资料的内容</span>
+                      {!props.readOnly &&
+                        reference.canRetryProcessing === true && (
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            disabled={!!activeAction?.busy}
+                            onClick={() => void retry(reference)}
+                          >
+                            重新处理
+                          </Button>
+                        )}
+                    </WorkbenchPanelAlert>
+                  )}
+                </>
+              ),
               footer: (
                 <footer className={files.detailFooter}>
                   <dl className={files.metadata}>
@@ -702,7 +705,7 @@ export function EnterpriseMaterialsPanel(props: {
             ))}
           </div>
           {visibleStatus?.error ? (
-            <div className={files.error} role="alert">
+            <WorkbenchPanelAlert>
               资料加载失败{' '}
               <Button
                 type="button"
@@ -712,7 +715,7 @@ export function EnterpriseMaterialsPanel(props: {
               >
                 重新加载
               </Button>
-            </div>
+            </WorkbenchPanelAlert>
           ) : !catalog ? (
             <MaterialLoading />
           ) : (

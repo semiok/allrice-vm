@@ -31,13 +31,32 @@ export const sessionCookieOptions = {
   path: '/',
 };
 
+type RequestTarget = Pick<RequestContext, 'organizationId' | 'workspaceId'>;
+
+/** Capture only credentials from the original request. The returned function
+ * always checks current authority, including after a response starts streaming. */
+export async function bindRequestContext(request: Request) {
+  const cookieStore = await cookies();
+  const token = cookieStore.get(sessionCookieName)?.value;
+  const portalToken = cookieStore.get(portalSessionCookieName)?.value;
+  return (target?: RequestTarget) =>
+    authenticateRequest(request, token, portalToken, target);
+}
+
 /** target is an authoritative server-side resource scope, never request input. */
 export async function getRequestContext(
   request: Request,
-  target?: Pick<RequestContext, 'organizationId' | 'workspaceId'>,
+  target?: RequestTarget,
 ) {
-  const cookieStore = await cookies();
-  const token = cookieStore.get(sessionCookieName)?.value;
+  return (await bindRequestContext(request))(target);
+}
+
+async function authenticateRequest(
+  request: Request,
+  token: string | undefined,
+  portalToken: string | undefined,
+  target?: RequestTarget,
+) {
   if (!token) return null;
   if (
     portalAuthEnabled() &&
@@ -45,10 +64,7 @@ export async function getRequestContext(
   ) {
     const portal = resolvePortal(request.headers.get('host'));
     if (!portal) return null;
-    const portalSession = verifyPortalSession(
-      cookieStore.get(portalSessionCookieName)?.value,
-      portal,
-    );
+    const portalSession = verifyPortalSession(portalToken, portal);
     if (!portalSession) return null;
     if (
       target &&

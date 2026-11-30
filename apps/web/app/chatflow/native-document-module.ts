@@ -2,20 +2,17 @@
 import * as React from 'react';
 import * as jsxRuntime from 'react/jsx-runtime';
 import * as primitives from '@deepseek-ai/dsh-client-ui-primitives';
-import uiSource from '../dsh-upstream/upstream.json';
+import { nativeDocumentUrl } from '../../lib/chatflow/native-document-location';
 import { loadNativeClientModule } from './native-client-module';
 
 type Chunk = 'pdf' | 'excel';
 /** Serialize native chunk registration so simultaneous PDF and Excel tabs cannot
  * replace one another's loader. Only pinned, locally served assets are accepted. */
 export function loadNativeDocumentModule<T>(chunk: Chunk): Promise<T> {
-  const version = uiSource.componentSets.find(
-    (g) => g.id === 'native-document',
-  )!.version;
   return loadNativeClientModule({
     packageId: '@deepseek-ai/dsh-client-ui-sidebar-documentpreview',
     chunk: `client.${chunk}.js`,
-    url: `/api/dsh-ui/${chunk}?version=${encodeURIComponent(version)}`,
+    url: nativeDocumentUrl(chunk),
     dependencies: {
       react: React,
       'react/jsx-runtime': jsxRuntime,

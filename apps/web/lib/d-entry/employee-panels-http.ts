@@ -20,6 +20,7 @@ import {
 } from '@allrice/database';
 import { workbenchFileError, workbenchFileHeaders } from '../workbench-files';
 import { apiProblem } from '../api-error-response';
+import { bindRequestContext } from '../identity/session';
 import { readStaticArtifactPreview } from '../runtime/static-artifact-preview';
 import {
   requireEmployeePanelsContext,
@@ -87,15 +88,19 @@ export function createEmployeePanelsHandlers(
         params: Params,
         request: Request,
       ) => Promise<unknown>,
+      bindContext?: typeof bindRequestContext,
     ) =>
     async (request: Request, input: PanelRoute) => {
       try {
         const params = await input.params;
+        const authenticate = await bindContext?.(request);
         const scope = await requireEmployeePanelsContext(
           request,
           params.panelEmployeeInstanceId,
           write,
-          dependencies,
+          authenticate
+            ? { ...dependencies, context: () => authenticate() }
+            : dependencies,
         );
         const result = await action(scope, params, request);
         try {
@@ -194,20 +199,24 @@ export function createEmployeePanelsHandlers(
       return result;
     });
   const download = (kind: 'material' | 'file') =>
-    route(false, async (scope, params, request) => {
-      const { original, checksum, authorize } = await resource(
-        scope,
-        params,
-        request,
-        kind,
-      );
-      return preparePanelDownload(
-        original,
-        checksum,
-        request.signal,
-        authorize,
-      );
-    });
+    route(
+      false,
+      async (scope, params, request) => {
+        const { original, checksum, authorize } = await resource(
+          scope,
+          params,
+          request,
+          kind,
+        );
+        return preparePanelDownload(
+          original,
+          checksum,
+          request.signal,
+          authorize,
+        );
+      },
+      bindRequestContext,
+    );
   return {
     queryMaterials: route(false, async (scope, _params, request) => {
       const params = new URL(request.url).searchParams;

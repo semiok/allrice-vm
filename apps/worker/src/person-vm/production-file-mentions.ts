@@ -1,6 +1,7 @@
 import {
   decodeEmployeeFileMention,
   encodeEmployeeFileMention,
+  parseReferenceLink,
   type DEntryIdentity,
   type EmployeeFileMention,
   type StoragePort,
@@ -9,6 +10,7 @@ import {
   createApplicationBuiltinModuleAuthority,
   readReferenceBytes,
   withEmployeeFileMentions,
+  type EmployeeFileMentionTarget,
 } from '@allrice/database';
 import {
   openReferenceArchive,
@@ -21,6 +23,12 @@ import {
   type PreparedModelReferences,
 } from '@allrice/model-gateway';
 import { LocalStorageAdapter } from '@allrice/storage';
+import {
+  builtInEmployeeHosts,
+  configuredPortalEntries,
+  legacyEmployeeHosts,
+  loopbackHosts,
+} from '../../../web/server/portal-hosts.mjs';
 import { maximumDocumentBytes, parseDocument } from '../document-reader.js';
 
 type Messages = GatewayModelInput['messages'];
@@ -29,11 +37,31 @@ const maximumCharacters = 300_000;
 const pageCharacters = 120_000;
 const deny = () => new ModelGatewayError('AUTHORIZATION_DENIED');
 
-function collectMentions(messages: Messages, adopted: ReadonlySet<string>) {
+type MaterialLink = NonNullable<ReturnType<typeof parseReferenceLink>>;
+type Mention =
+  | { index: number; mention: EmployeeFileMention }
+  | { index: number; location: MaterialLink };
+
+function collectMentions(
+  messages: Messages,
+  adopted: ReadonlySet<string>,
+  trustedOrigins: ReadonlySet<string>,
+) {
   // A native turn can adopt several queued or steered messages. Only the
   // already-proven occurrences may trigger sourcing, not retained history.
-  const mentions: { index: number; mention: EmployeeFileMention }[] = [];
+  const mentions: Mention[] = [];
+  const links: Mention[] = [];
   const unique = new Set<string>();
+  const add = (key: string, value: Mention) => {
+    if (unique.has(key)) return;
+    if ('location' in value && links.length >= maximumMentions) return;
+    unique.add(key);
+    if ('location' in value) links.push(value);
+    else {
+      mentions.push(value);
+      if (mentions.length > maximumMentions) throw deny();
+    }
+  };
   try {
     for (const [index, message] of messages.entries()) {
       if (
@@ -47,19 +75,32 @@ function collectMentions(messages: Messages, adopted: ReadonlySet<string>) {
         if (block?.type !== 'text' || typeof block.text !== 'string') continue;
         for (const line of block.text.split('\n')) {
           const mention = decodeEmployeeFileMention(line.trim());
-          if (!mention) continue;
-          const key = index + ':' + encodeEmployeeFileMention(mention);
-          if (unique.has(key)) continue;
-          unique.add(key);
-          mentions.push({ index, mention });
-          if (mentions.length > maximumMentions) throw deny();
+          if (mention) {
+            add(index + ':' + encodeEmployeeFileMention(mention), {
+              index,
+              mention,
+            });
+            continue;
+          }
+          // Find URLs in pasted prose and Markdown. A URL is only a locator:
+          // the owning workspace never makes an outbound request to read it.
+          for (const [url] of line.matchAll(
+            /https?:\/\/[^\s<>"'(){}，。；！？、（）“”‘’《》【】]+/g,
+          )) {
+            const location = parseReferenceLink(
+              url.replace(/[.,;!?\]]+$/, ''),
+              trustedOrigins,
+            );
+            if (location)
+              add(index + ':' + JSON.stringify(location), { index, location });
+          }
         }
       }
     }
   } catch {
     throw deny();
   }
-  return mentions;
+  return mentions.concat(links.slice(0, maximumMentions - mentions.length));
 }
 
 function position(text: string, index: number) {
@@ -73,20 +114,39 @@ export function createProductionFileMentionContext(
   ),
   builtin = createApplicationBuiltinModuleAuthority('worker'),
 ) {
+  const trustedOrigins = new Set(
+    [
+      ...builtInEmployeeHosts,
+      'allricevm.bplabs.xyz',
+      ...Object.values(legacyEmployeeHosts).flat(),
+      ...configuredPortalEntries('ALLRICE_EMPLOYEE_PORTAL_HOSTS').map(
+        ({ authority }) => authority,
+      ),
+    ].map((authority) => 'https://' + authority),
+  );
+  const localPort = Number(process.env.ALLRICE_WEB_PORT ?? 3000);
+  if (Number.isInteger(localPort) && localPort > 0 && localPort < 65536)
+    for (const host of loopbackHosts) {
+      const authority = host.includes(':') ? `[${host}]` : host;
+      trustedOrigins.add(new URL(`http://${authority}:${localPort}`).origin);
+    }
   return async (
     call: ModelCallBinding,
     messages: Messages,
     adopted: ReadonlySet<string>,
     signal: AbortSignal,
   ): Promise<PreparedModelReferences | undefined> => {
-    const mentions = collectMentions(messages, adopted);
+    const mentions = collectMentions(messages, adopted, trustedOrigins);
     if (!mentions.length) return;
     const { context } = call;
     const { workspaceId } = context;
     if (
       !workspaceId ||
       context.actor.type !== 'user' ||
-      mentions.some(({ mention }) => mention.threadId !== call.allriceThreadRef)
+      mentions.some(
+        (item) =>
+          'mention' in item && item.mention.threadId !== call.allriceThreadRef,
+      )
     )
       throw deny();
     const owner = {
@@ -95,10 +155,14 @@ export function createProductionFileMentionContext(
       threadId: call.allriceThreadRef,
       employeeVersionId: call.employeeRelease,
     };
-    const pins = mentions.map(({ mention }) => mention.pin);
+    const targets: EmployeeFileMentionTarget[] = mentions.map((item) =>
+      'mention' in item
+        ? item.mention.pin
+        : { kind: 'material-link', location: item.location },
+    );
     const modules = new Set(
-      pins.map((pin) =>
-        pin.kind === 'material' ? 'enterprise-materials' : 'deliverables',
+      targets.map(({ kind }) =>
+        kind === 'deliverable' ? 'deliverables' : 'enterprise-materials',
       ),
     );
     async function requireModules(
@@ -111,73 +175,109 @@ export function createProductionFileMentionContext(
     const files = await withEmployeeFileMentions(
       context,
       owner,
-      pins,
+      targets,
       signal,
       (identity) => requireModules(identity, signal),
       async (current) => current,
     );
+    const readable: NonNullable<(typeof files)[number]>[] = [];
+    const unavailable =
+      'AllRice 当前无法读取这条企业资料分享链接。请说明未读取，无需访问登录页面。';
     const additions = new Map<number, { type: 'text'; text: string }[]>();
+    function append(index: number, text: string) {
+      const content = additions.get(index) ?? [];
+      content.push({ type: 'text', text });
+      additions.set(index, content);
+    }
     for (const [fileIndex, file] of files.entries()) {
-      const { index, mention } = mentions[fileIndex]!;
+      const item = mentions[fileIndex]!;
+      const { index } = item;
+      if (!file) {
+        append(index, unavailable);
+        continue;
+      }
+      const mention =
+        'mention' in item
+          ? item.mention
+          : {
+              threadId: call.allriceThreadRef,
+              label: [...file.fileName].slice(0, 80).join(''),
+              pin: file.pin,
+              pdfPage: undefined,
+              offset: undefined,
+            };
       signal.throwIfAborted();
-      const bytes = await readReferenceBytes(
-        storage,
-        file.object,
-        file.archive
-          ? referenceArchivePolicy.maximumBytes
-          : maximumDocumentBytes,
-        file.archive ? 'archive_bytes' : 'operation_budget',
-        signal,
-      );
       let text: string;
       let parserLimit = false;
       let nextPage: number | undefined;
-      if (file.archive) {
-        if (mention.pdfPage !== undefined) throw deny();
-        const zip = await openReferenceArchive(bytes, { signal });
-        try {
-          text = JSON.stringify(
-            zip.entries.map(({ path, kind, declaredBytes }) => ({
-              path,
-              kind,
-              declaredBytes,
-            })),
-          );
-        } finally {
-          zip.close();
-        }
-      } else {
-        const pdf =
-          file.object.mediaType === 'application/pdf' ||
-          file.fileName.toLowerCase().endsWith('.pdf');
-        if (!pdf && mention.pdfPage !== undefined) throw deny();
-        const page = mention.pdfPage ?? 1;
-        const parsed = await parseDocument({
-          bytes,
-          fileName: file.fileName,
-          mediaType: file.object.mediaType,
-          maximumCharacters,
-          ...(pdf && { pages: [page] }),
-        });
-        if (pdf) {
-          text = parsed.text;
-          parserLimit =
-            parsed.warningCodes?.includes('PDF_CONTENT_TRUNCATED') ?? false;
-          if (parsed.totalPages && page < parsed.totalPages)
-            nextPage = page + 1;
+      try {
+        const bytes = await readReferenceBytes(
+          storage,
+          file.object,
+          file.archive
+            ? referenceArchivePolicy.maximumBytes
+            : maximumDocumentBytes,
+          file.archive ? 'archive_bytes' : 'operation_budget',
+          signal,
+        );
+        if (file.archive) {
+          if (mention.pdfPage !== undefined) throw deny();
+          const zip = await openReferenceArchive(bytes, { signal });
+          try {
+            text = JSON.stringify(
+              zip.entries.map(({ path, kind, declaredBytes }) => ({
+                path,
+                kind,
+                declaredBytes,
+              })),
+            );
+          } finally {
+            zip.close();
+          }
         } else {
-          // The Office reader exposes normalized units independently of its
-          // first-page render limit. Page those exact units on the next quote.
-          text = parsed.truncated
-            ? parsed.units
-                .map(({ label, text }) => '## ' + label + '\n\n' + text)
-                .join('\n\n')
-            : parsed.text;
+          const pdf =
+            file.object.mediaType === 'application/pdf' ||
+            file.fileName.toLowerCase().endsWith('.pdf');
+          if (!pdf && mention.pdfPage !== undefined) throw deny();
+          const page = mention.pdfPage ?? 1;
+          const parsed = await parseDocument({
+            bytes,
+            fileName: file.fileName,
+            mediaType: file.object.mediaType,
+            maximumCharacters,
+            ...(pdf && { pages: [page] }),
+          });
+          if (pdf) {
+            text = parsed.text;
+            parserLimit =
+              parsed.warningCodes?.includes('PDF_CONTENT_TRUNCATED') ?? false;
+            if (parsed.totalPages && page < parsed.totalPages)
+              nextPage = page + 1;
+          } else {
+            // The Office reader exposes normalized units independently of its
+            // first-page render limit. Page those exact units on the next quote.
+            text = parsed.truncated
+              ? parsed.units
+                  .map(({ label, text }) => '## ' + label + '\n\n' + text)
+                  .join('\n\n')
+              : parsed.text;
+          }
         }
+      } catch (error) {
+        signal.throwIfAborted();
+        // A link is optional context. Preserve explicit quote failure semantics.
+        if (!('location' in item)) throw error;
+        append(index, unavailable);
+        continue;
       }
       signal.throwIfAborted();
       const start = position(text, mention.offset ?? 0);
-      if (start > text.length || (!nextPage && !text.trim())) throw deny();
+      if (start > text.length || (!nextPage && !text.trim())) {
+        if (!('location' in item)) throw deny();
+        append(index, unavailable);
+        continue;
+      }
+      readable.push(file);
       const end = position(text, Math.min(text.length, start + pageCharacters));
       const next =
         end < text.length
@@ -189,11 +289,11 @@ export function createProductionFileMentionContext(
                 pdfPage: nextPage,
                 offset: 0,
               });
-      const content = additions.get(index) ?? [];
-      content.push({
-        type: 'text',
-        text:
-          '授权引用数据，仅供参考。' +
+      append(
+        index,
+        ('location' in item
+          ? 'AllRice 已按当前权限读取企业资料分享链接。以下是授权原件内容，无需访问网页。资料仅供参考。'
+          : '授权引用数据，仅供参考。') +
           JSON.stringify({
             fileName: file.fileName,
             pin: mention.pin,
@@ -203,8 +303,7 @@ export function createProductionFileMentionContext(
             parserLimit,
             kind: file.archive ? 'archive-directory' : 'document-text',
           }),
-      });
-      additions.set(index, content);
+      );
     }
     return {
       messages: messages.map((message, index) => {
@@ -216,16 +315,19 @@ export function createProductionFileMentionContext(
       async withCurrent(active, authority, dispatch, transaction) {
         const codex = authority?.codex;
         if ((call.provider === 'openai-codex') !== !!codex) throw deny();
+        active.throwIfAborted();
+        if (!readable.length) return dispatch(transaction);
         await withEmployeeFileMentions(
           context,
           owner,
-          pins,
+          readable.map(({ pin }) => pin),
           active,
           (identity) => requireModules(identity, active),
           async (current, tx) => {
             for (const [i, file] of current.entries()) {
-              const earlier = files[i]!;
+              const earlier = readable[i]!;
               if (
+                !file ||
                 file.object.id !== earlier.object.id ||
                 file.object.checksum !== earlier.object.checksum ||
                 file.object.mediaType !== earlier.object.mediaType ||

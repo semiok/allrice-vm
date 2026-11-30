@@ -3,39 +3,55 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { brotliCompress, constants, gzip } from 'node:zlib';
+import uiSource from '../../app/dsh-upstream/upstream.json';
+import { nativeDocumentVersion } from './native-document-location';
+
+const pdfChecksum = uiSource.componentSets
+  .find(({ id }) => id === 'native-document')
+  ?.packages?.flatMap((pkg) => ('assets' in pkg ? (pkg.assets ?? []) : []))
+  .find(({ path }) => path === 'lib/client.pdf.js')?.sha256;
 
 const compress = promisify(gzip);
 const brotli = promisify(brotliCompress);
-type Asset = { bytes: Buffer; gzip: Buffer; br: Buffer; checksum: string };
-let cached: Promise<Asset> | undefined;
+type AssetEncoding = 'identity' | 'gzip' | 'br';
+type Asset = Record<AssetEncoding, { bytes: Buffer; etag: string }>;
+const sha256 = (bytes: Buffer) =>
+  createHash('sha256').update(bytes).digest('hex');
+type Chunk = 'excel' | 'pdf';
+const assets = new Map<Chunk, Promise<Asset>>();
 
 /** One exact upstream chunk per immutable release process. Compression changes
  * transport bytes only, not the DSH parser, worker or license notices. */
-function excelAsset() {
+function documentAsset(chunk: Chunk) {
+  let cached = assets.get(chunk);
   if (!cached) {
     cached = (async () => {
-      const path =
-        'node_modules/@deepseek-ai/dsh-client-ui-sidebar-documentpreview/lib/client.excel.js';
+      const path = `node_modules/@deepseek-ai/dsh-client-ui-sidebar-documentpreview/lib/client.${chunk}.js`;
       const bytes = await readFile(join(process.cwd(), path)).catch(
         (error: NodeJS.ErrnoException) => {
           if (error.code !== 'ENOENT') throw error;
           return readFile(join(process.cwd(), 'apps/web', path));
         },
       );
+      const checksum = sha256(bytes);
+      if (chunk === 'pdf' && checksum !== pdfChecksum)
+        throw new Error(
+          'The installed DSH PDF asset does not match the release',
+        );
       const [gz, br] = await Promise.all([
         compress(bytes),
         brotli(bytes, { params: { [constants.BROTLI_PARAM_QUALITY]: 5 } }),
       ]);
       return {
-        bytes,
-        gzip: gz,
-        br,
-        checksum: createHash('sha256').update(bytes).digest('hex'),
+        identity: { bytes, etag: `"${checksum}"` },
+        gzip: { bytes: gz, etag: `"${sha256(gz)}"` },
+        br: { bytes: br, etag: `"${sha256(br)}"` },
       };
     })().catch((error) => {
-      cached = undefined;
+      assets.delete(chunk);
       throw error;
     });
+    assets.set(chunk, cached);
   }
   return cached;
 }
@@ -72,18 +88,31 @@ function encoding(value: string | null): 'gzip' | 'br' | 'identity' | null {
   return selected ?? (identity > 0 ? 'identity' : null);
 }
 
-export async function nativeExcelAssetResponse(request: Request) {
-  const asset = await excelAsset();
+async function documentAssetResponse(chunk: Chunk, request: Request) {
+  const versions = new URL(request.url).searchParams.getAll('version');
+  if (
+    chunk === 'pdf' &&
+    versions.length &&
+    (versions.length !== 1 || versions[0] !== nativeDocumentVersion)
+  )
+    return new Response(null, {
+      status: 409,
+      headers: { 'Cache-Control': 'no-store' },
+    });
+  const asset = await documentAsset(chunk);
   const selected = encoding(request.headers.get('accept-encoding'));
   if (!selected)
     return new Response(null, {
       status: 406,
       headers: { Vary: 'Accept-Encoding' },
     });
-  const etag = `"${asset.checksum}-${selected}"`;
+  const { bytes, etag } = asset[selected];
   const headers: Record<string, string> = {
     'Content-Type': 'text/javascript; charset=utf-8',
-    'Cache-Control': 'public, max-age=3600',
+    'Cache-Control':
+      chunk === 'pdf' && versions.length
+        ? 'public, max-age=31536000, immutable, no-transform'
+        : 'public, max-age=3600, no-transform',
     'X-Content-Type-Options': 'nosniff',
     Vary: 'Accept-Encoding',
     ETag: etag,
@@ -96,8 +125,12 @@ export async function nativeExcelAssetResponse(request: Request) {
       (item) => item.trim() === '*' || item.trim().replace(/^W\//, '') === etag,
     );
   if (matches) return new Response(null, { status: 304, headers });
-  const bytes = selected === 'identity' ? asset.bytes : asset[selected];
   return new Response(new Uint8Array(bytes), {
     headers: { ...headers, 'Content-Length': String(bytes.byteLength) },
   });
 }
+
+export const nativeExcelAssetResponse = (request: Request) =>
+  documentAssetResponse('excel', request);
+export const nativePdfAssetResponse = (request: Request) =>
+  documentAssetResponse('pdf', request);

@@ -20,6 +20,7 @@ import {
 import { DocumentToolbar } from './document-reader';
 import { DocumentPreviewLoading } from './document-preview-controls';
 import css from './document-reader.module.css';
+import { WorkbenchPanelAlert } from './workbench-panel-alert';
 import detail from './workbench-files-panel.module.css';
 export function ReferenceSnapshotPreview(props: {
   revisionId: string;
@@ -103,21 +104,7 @@ export function ReferenceSnapshotPreview(props: {
     <div
       className={`${css.content} ${nativeViewport ? css.officeContent : ''} ${props.material ? detail.deliveryPreview : ''} ${props.material && nativeViewport ? detail.deliveryViewport : ''} ${props.material ? documentPreviewPresentation(preview, source) : ''}`}
     >
-      {error && !props.material ? (
-        <p role="alert">{error}</p>
-      ) : error ? (
-        <div className={detail.previewError} role="alert">
-          <span>预览加载失败</span>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            onClick={() => setAttempt((n) => n + 1)}
-          >
-            重新加载
-          </Button>
-        </div>
-      ) : preview ? (
+      {preview ? (
         <NativeDocumentPreview
           active={props.active}
           preview={preview}
@@ -128,11 +115,11 @@ export function ReferenceSnapshotPreview(props: {
           source={source}
           footer={pdfFooter ? props.material?.footer : undefined}
         />
-      ) : (
+      ) : !error ? (
         <DocumentPreviewLoading
           label={props.material ? undefined : '正在读取资料版本…'}
         />
-      )}
+      ) : null}
     </div>
   );
   return (
@@ -177,7 +164,24 @@ export function ReferenceSnapshotPreview(props: {
           if (id === 'source') setSource((v) => !v);
         }}
       />
-      {download.error && <p role="alert">{download.error}</p>}
+      {download.error && (
+        <WorkbenchPanelAlert>{download.error}</WorkbenchPanelAlert>
+      )}
+      {error && (
+        <WorkbenchPanelAlert>
+          {props.material ? '预览加载失败' : error}
+          {props.material && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => setAttempt((n) => n + 1)}
+            >
+              重新加载
+            </Button>
+          )}
+        </WorkbenchPanelAlert>
+      )}
       {props.material?.beforePreview}
       {props.material ? (
         <div className={detail.deliveryReadingArea}>

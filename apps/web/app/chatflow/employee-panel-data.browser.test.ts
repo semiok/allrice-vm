@@ -13,6 +13,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { decodeReferenceShortId } from '@allrice/contracts';
 import type { Browser, Page } from 'playwright-core';
 import type { PanelDataState } from '../../../../packages/dsh-web-composition/tests/fixtures/employee-panels/employee-panel-data-types';
 
@@ -1001,7 +1002,7 @@ suite(
               async () =>
                 await page.evaluate(() => navigator.clipboard.readText()),
             )
-            .toContain('reference');
+            .toMatch(/\/r\/[A-Za-z0-9_-]{22}$/);
           expect(await cancel.isVisible()).toBe(true);
           expect(await quoteSearchResult.isDisabled()).toBe(true);
           await cancel.evaluate((button) =>
@@ -1127,6 +1128,104 @@ suite(
         }
       },
       30_000,
+    );
+
+    it.each(environments)(
+      '$width/$theme: both detail download errors use the danger strip below the toolbar',
+      async (env) => {
+        const context = await browser.newContext({
+          viewport: { width: env.width, height: 900 },
+          deviceScaleFactor: 1,
+          reducedMotion: 'reduce',
+        });
+        try {
+          await context.grantPermissions(
+            ['clipboard-read', 'clipboard-write'],
+            { origin },
+          );
+          const page = await context.newPage();
+          await page.goto(origin + '/?theme=' + env.theme);
+          let danger: object | undefined;
+          for (const kind of ['files', 'materials'] as const) {
+            await control(page, 'download-error', kind);
+            const panel = root(page);
+            await panel.getByText(firstFile, { exact: true }).first().click();
+            const toolbar = panel.locator('header[aria-label="文件操作"]');
+            await toolbar
+              .getByRole('button', { name: '下载', exact: true })
+              .click();
+            const alert = panel
+              .getByRole('alert')
+              .filter({ hasText: '文件服务请求失败 (502)。' });
+            await alert.waitFor();
+            const geometry = await alert.evaluate((node) => {
+              const style = getComputedStyle(node);
+              const previous = node.previousElementSibling!;
+              const next = node.nextElementSibling!;
+              const box = node.getBoundingClientRect();
+              const siblingBox = previous.getBoundingClientRect();
+              return {
+                afterToolbar:
+                  previous.getAttribute('aria-label') === '文件操作' &&
+                  box.top >= siblingBox.bottom,
+                beforePreview: next.getBoundingClientRect().top >= box.bottom,
+                insets: [
+                  box.left - siblingBox.left,
+                  siblingBox.right - box.right,
+                ],
+                toolbarInset: Number.parseFloat(
+                  getComputedStyle(previous).paddingInlineStart,
+                ),
+                style: {
+                  text: style.color,
+                  fontSize: style.fontSize,
+                  lineHeight: style.lineHeight,
+                  background: style.backgroundColor,
+                  border: style.borderColor,
+                  radius: style.borderRadius,
+                  borderWidth: style.borderTopWidth,
+                },
+              };
+            });
+            expect(geometry.afterToolbar).toBe(true);
+            expect(geometry.beforePreview).toBe(true);
+            expect(geometry.toolbarInset).toBeGreaterThanOrEqual(8);
+            for (const inset of geometry.insets)
+              expect(
+                Math.abs(inset - geometry.toolbarInset),
+              ).toBeLessThanOrEqual(0.5);
+            expect(geometry.style.background).not.toBe('rgba(0, 0, 0, 0)');
+            expect(geometry.style.borderWidth).toBe('1px');
+            expect(geometry.style.radius).toBe('8px');
+            if (danger) expect(geometry.style).toEqual(danger);
+            danger = geometry.style;
+            await page.screenshot({
+              path: join(
+                output,
+                `${env.width}-${env.theme}-${kind}-download-alert.png`,
+              ),
+            });
+            if (kind === 'materials') {
+              await toolbar.getByRole('button', { name: '复制链接' }).click();
+              const copied = await page.evaluate(() =>
+                navigator.clipboard.readText(),
+              );
+              const url = new URL(copied);
+              expect(url.origin).toBe(origin);
+              expect(url.pathname).toMatch(/^\/r\/[A-Za-z0-9_-]{22}$/);
+              expect(url.search).toBe('');
+              const download = (await evidence(page)).calls.find(
+                (call) => call.method === 'downloadMaterial',
+              );
+              expect(decodeReferenceShortId(url.pathname.slice(3))).toBe(
+                (download?.input as { revisionId: string }).revisionId,
+              );
+            }
+          }
+        } finally {
+          await context.close();
+        }
+      },
     );
 
     for (const env of environments)

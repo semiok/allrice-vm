@@ -39,6 +39,7 @@ import {
   CreateEmployeeInstanceInputSchema,
   EmployeeInstanceSchema,
   employeeColorPalette,
+  encodeReferenceShortId,
   EmployeeInstanceProfileSchema,
   EmployeeSkillCatalogSchema,
   EmployeeMemoryListSchema,
@@ -15624,15 +15625,26 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
       const link = new URL(
         await f.page.evaluate(() => navigator.clipboard.readText()),
       );
-      expect(link.searchParams.get('workspaceId')).toBe(workspace);
-      expect(link.searchParams.get('referenceSource')).toBe(reference.sourceId);
-      expect(link.searchParams.get('referenceRevision')).toBe(
-        reference.revisionId,
+      expect(link.origin).toBe(new URL(f.page.url()).origin);
+      expect(link.pathname).toBe(
+        '/r/' + encodeReferenceShortId(reference.revisionId),
       );
-      expect(link.searchParams.has('file')).toBe(false);
-      expect(link.pathname).toBe('/chatflow');
-      expect(link.searchParams.get('organizationId')).toBe(org);
-      link.searchParams.set('disabled', '1');
+      expect(link.search).toBe('');
+      const detail = new URLSearchParams({
+        workspaceId: workspace,
+        referenceSource: reference.sourceId,
+        referenceRevision: reference.revisionId,
+        organizationId: org,
+        disabled: '1',
+      });
+      // The fixture owns routing here; production Next separately exercises
+      // the short-link handler with real cookie identity and PostgreSQL.
+      await f.page.route(link.href, (route) =>
+        route.fulfill({
+          status: 307,
+          headers: { Location: '/chatflow?' + detail },
+        }),
+      );
       const linkedWorkspace = f.page.waitForRequest((request) => {
         const url = new URL(request.url());
         return (

@@ -5,6 +5,7 @@ import {
   nativeProfileDocument,
   readEmployeeDocument,
 } from '../../../apps/web/lib/d-entry/profile-browser';
+import { warmNativePdfWhenIdle } from '../../../apps/web/lib/chatflow/native-document-location';
 import { installEmployeeDraftStorage } from './employee-draft-storage';
 import {
   startEmployeeWebEntry,
@@ -124,8 +125,10 @@ function boot(
     });
     documentOwner.signal.addEventListener('abort', close, { once: true });
     void entry.started.then((result) => {
-      if (result.state === 'ready' && !document.signal.aborted && !closing)
+      if (result.state === 'ready' && !document.signal.aborted && !closing) {
         sendPageMessage(parent, { type: pageEditorMounted, scopeId });
+        warmNativePdfWhenIdle(document.signal);
+      }
       if (result.state !== 'failed' || closing) return;
       fail(result.reason);
       close();
