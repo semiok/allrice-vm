@@ -2022,7 +2022,13 @@ it.skipIf(!cli)(
 );
 it
   .skipIf(!cli)
-  .each(['crash', 'close', 'invalid observation', 'carrier loss'] as const)(
+  .each([
+    'crash',
+    'close',
+    'invalid observation',
+    'carrier loss',
+    'retry recovered wait',
+  ] as const)(
   'joins the startup waiter before switching a ready real native owner to observation: %s',
   { tags: [tag], timeout: 30000 },
   async (reason) => {
@@ -2032,7 +2038,9 @@ it
     const invalidObservation = deferred<void>();
     const waitSignals: AbortSignal[] = [];
     const disconnect: (() => void)[] = [];
-    if (reason === 'carrier loss') {
+    const dropCarrier =
+      reason === 'carrier loss' || reason === 'retry recovered wait';
+    if (dropCarrier) {
       const create = NativeTransport.nativeWebTransport;
       vi.spyOn(NativeTransport, 'nativeWebTransport').mockImplementation(
         (...args) => {
@@ -2057,6 +2065,8 @@ it
           async wait(active) {
             const starting = waitSignals.length === 0;
             waitSignals.push(active);
+            if (reason === 'retry recovered wait' && waitSignals.length === 2)
+              throw new Error('exact waiter temporarily could not start');
             if (!starting) resumeExactWait.resolve(active);
             try {
               return await job.wait(active);
@@ -2074,9 +2084,10 @@ it
             }
             if (!connectionLost.aborted)
               await once(connectionLost, 'abort', { signal: active });
-            const exact = job.wait(active);
             waitingAfterLoss.resolve();
-            return exact;
+            if (reason === 'retry recovered wait')
+              throw new Error('exact waiter temporarily could not start');
+            return job.wait(active);
           },
         };
       };
@@ -2087,7 +2098,7 @@ it
     expect(f.owner.jobExited.aborted).toBe(false);
     if (reason !== 'close') {
       const delivered = once(f.owner.jobExited, 'abort');
-      if (reason === 'carrier loss') {
+      if (dropCarrier) {
         expect(disconnect.length).toBeGreaterThan(0);
         disconnect.forEach((close) => close());
         await waitingAfterLoss.promise;
@@ -2100,6 +2111,11 @@ it
         await expect(
           f.owner.readSessionsFor(f.context, new AbortController().signal),
         ).rejects.toBeDefined();
+      }
+      if (reason === 'retry recovered wait') {
+        expect(await resumeExactWait.promise).toBe(observing);
+        expect(waitSignals).toHaveLength(3);
+        expect(f.owner.jobExited.aborted).toBe(false);
       }
       if (reason === 'invalid observation') {
         invalidObservation.resolve();

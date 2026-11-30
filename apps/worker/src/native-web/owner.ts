@@ -942,7 +942,19 @@ export async function openNativeWebOwner(input: {
           // An invalid observation revokes access, but the exact original job
           // can still exit later and release the employee slot.
           lost(observationError);
-          return started.wait(waitAbort.signal);
+          // A short-lived provider failure must not give up ownership of the
+          // exit proof. Keep retrying only this job until Host cleanup joins.
+          for (let backoff = 1_000; ; backoff = Math.min(backoff * 2, 60_000)) {
+            waitAbort.signal.throwIfAborted();
+            try {
+              return await started.wait(waitAbort.signal);
+            } catch {
+              await delay(backoff, undefined, {
+                signal: waitAbort.signal,
+                ref: false,
+              });
+            }
+          }
         }
       });
     void nativeWait.then(
