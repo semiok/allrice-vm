@@ -22,6 +22,7 @@ FAULTS = (
     "after-drain",
     "after-retire-rename",
     "after-clear-entry",
+    "after-clear-complete",
     "after-generation-marker",
     "after-generation-rename",
     "after-layout-directory",
@@ -261,11 +262,11 @@ def main():
     args = parser.parse_args()
     if args.matrix and args.crash:
         parser.error("the matrix runs every applicable fault")
-    if args.mode == "archive" and args.crash == "after-clear-entry":
-        parser.error("the clear-entry fault requires clear mode")
+    if args.mode == "archive" and (args.crash or "").startswith("after-clear-"):
+        parser.error("the selected fault requires clear mode")
     cases = (
         [(mode, fault) for mode in ("archive", "clear") for fault in (None, *FAULTS)
-         if mode != "archive" or fault != "after-clear-entry"]
+         if mode != "archive" or not (fault or "").startswith("after-clear-")]
         if args.matrix else [(args.mode, args.crash)]
     )
     for mode, fault in cases:

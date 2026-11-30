@@ -58,7 +58,10 @@ LAYOUT = {
 }
 GUEST_LAYOUT = {
     f"/{path}": path
-    for path in ("work", "work/employees", "work/shared", "work/capabilities", "var/lib/allrice", "run/allrice")
+    for path in (
+        "work", "work/employees", "work/shared", "work/capabilities",
+        "var", "var/lib", "var/lib/allrice", "run", "run/allrice",
+    )
 }
 GUEST_LAYOUT.update({
     f"/{PRIVATE_TARGET}{path[len(PRIVATE_BACKING):]}": path
@@ -317,6 +320,10 @@ class LocalStorage:
             and maybe_stat(destination, plan.new_name) is not None
         )
 
+    def is_cleared(self, plan):
+        with directory(plan.new_name, self.fds["clearing"]) as target:
+            return not os.listdir(target)
+
     def _check_remaining(self, target, approved, subset):
         actual = inventory(target)
         if actual["root"] != approved["root"]:
@@ -336,6 +343,8 @@ class LocalStorage:
         retired = maybe_stat(destination, plan.new_name)
         if (old is None) == (retired is None):
             raise Blocked("legacy source and disposition destination are ambiguous")
+        if os.listdir(source) != ([] if old is None else [plan.old_name]):
+            raise Blocked("legacy root catalog changed after inventory")
         if old is not None:
             if check is None:
                 raise Blocked("recorded retirement is no longer present")
@@ -381,8 +390,9 @@ class LocalStorage:
                         os.fsync(parent)
                         inject("after-clear-entry")
             os.fsync(target)
-            self.verify_disposition(plan, approved)
-            return {"mode": plan.mode, "location": plan.disposition_path, "inventory": digest(approved)}
+            result = self.verify_disposition(plan, approved)
+            inject("after-clear-complete")
+            return result
 
     def verify_disposition(self, plan, approved):
         self.assert_topology()

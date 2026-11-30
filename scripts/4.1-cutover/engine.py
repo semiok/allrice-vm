@@ -134,6 +134,41 @@ def exclusive_storage(plan, locations):
     return {"plan": plan.key, "locations": locations, "exclusiveAcrossNamespaces": True}
 
 
+def require_storage_namespace(plan, store, control, approved_locations):
+    actual = store.locations()
+    if not equal(actual, approved_locations):
+        raise Blocked("a signed cutover location changed identity")
+    if not equal(control.storage_namespace(plan, actual), exclusive_storage(plan, actual)):
+        raise Blocked("exclusive cutover storage namespace is not proven")
+
+
+def replace_expired_unstarted(plan, store, control, recorded, clock):
+    if (
+        recorded is None or equal(recorded.get("plan"), plan.spec)
+        or recorded.get("next") != "freeze" or recorded.get("receipts") != {}
+    ):
+        return recorded
+    previous = Plan(**{
+        field.name: recorded["plan"][field.name] for field in dataclasses.fields(Plan)
+    })
+    if (
+        previous.mode != "archive" or previous.retain_until > clock()
+        or previous.cutover_id == plan.cutover_id
+        or not equal(old_open(previous), old_open(plan))
+        or not equal(control.read(), old_open(previous))
+    ):
+        return recorded
+    if plan.mode == "archive" and plan.retain_until <= clock():
+        raise Blocked("archive retention must end after the new freeze")
+    audit_name = f"expired-unstarted-{previous.cutover_id}.json"
+    earlier = store.read(audit_name)
+    if earlier is None:
+        store.write(audit_name, recorded)
+    elif not equal(earlier, recorded):
+        raise Blocked("unstarted cutover audit copy disagrees with the journal")
+    return None
+
+
 class Journal:
     def __init__(self, store, plan, recorded):
         self.store = store
@@ -188,10 +223,9 @@ def run_cutover(plan, store, control, approval=None, *, inject=lambda _: None, c
     No production port is installed by this module.
     """
     with store.locked(), control.exclusive(plan):
-        locations = store.locations()
-        if not equal(control.storage_namespace(plan, locations), exclusive_storage(plan, locations)):
-            raise Blocked("exclusive cutover storage namespace is not proven")
+        require_storage_namespace(plan, store, control, store.locations())
         recorded = store.read(JOURNAL)
+        recorded = replace_expired_unstarted(plan, store, control, recorded, clock)
         if recorded is None and plan.mode == "archive" and plan.retain_until <= clock():
             raise Blocked("archive retention must end after the new freeze")
         journal = Journal(store, plan, recorded)
@@ -231,6 +265,15 @@ def _resume(plan, store, control, journal, approval, inject, clock):
             raise Blocked("legacy retirement evidence changed under the fence")
         return fence
 
+    def prior_intent(step):
+        grant = next((
+            event["detail"] for event in reversed(journal.state["events"])
+            if event["step"] == step and event["event"] == "authorized"
+        ), None)
+        if not fence_name(grant):
+            raise Blocked("observed disposition has no authorized " + step + " intent")
+        return grant
+
     def authorized():
         check_frozen()
         if approval is None:
@@ -262,6 +305,8 @@ def _resume(plan, store, control, journal, approval, inject, clock):
     while True:
         step = journal.state["next"]
         observed = control.read()
+        if "survey" in receipts:
+            require_storage_namespace(plan, store, control, receipts["survey"]["locations"])
         if step in ("activate", "complete"):
             activation = digest(receipts["verify"])
             terminal = opened(plan, receipts["freeze"]["fence"], activation)
@@ -273,8 +318,6 @@ def _resume(plan, store, control, journal, approval, inject, clock):
                 raise Blocked("completed journal disagrees with the authoritative admission gate")
 
         journal.note("intent")
-        if "survey" in receipts and not equal(store.locations(), receipts["survey"]["locations"]):
-            raise Blocked("a signed cutover location changed identity")
         if step == "freeze":
             if equal(observed, old_open(plan)):
                 if plan.mode == "archive" and plan.retain_until <= clock():
@@ -311,18 +354,18 @@ def _resume(plan, store, control, journal, approval, inject, clock):
                 return {"status": "awaiting-approval", "scope": scope()}
         elif step == "retire-source" and store.is_retired(plan):
             check_drained()
-            recorded = next((
-                event["detail"] for event in reversed(journal.state["events"])
-                if event["step"] == step and event["event"] == "authorized"
-            ), None)
-            if not fence_name(recorded):
-                raise Blocked("retired legacy root has no authorized move intent")
+            recorded = prior_intent(step)
             result = {**store.stage(plan, receipts["survey"], None, inject), "approval": recorded}
-        elif step == "dispose" and plan.mode == "archive":
+        elif step == "dispose" and (plan.mode == "archive" or store.is_cleared(plan)):
             check_drained()
+            grant = (
+                receipts["retire-source"]["approval"]
+                if plan.mode == "archive" or not receipts["survey"]["entries"]
+                else prior_intent(step)
+            )
             result = {
                 **store.verify_disposition(plan, receipts["survey"]),
-                "approval": receipts["retire-source"]["approval"],
+                "approval": grant,
             }
         elif step in ("retire-source", "dispose"):
             check_drained()
@@ -334,6 +377,7 @@ def _resume(plan, store, control, journal, approval, inject, clock):
             def check_disposition():
                 check_drained()
                 store.require_unallocated_generation(plan)
+                require_storage_namespace(plan, store, control, receipts["survey"]["locations"])
                 if not equal(authorized(), grant):
                     raise Blocked("disposition approval changed during the operation")
 

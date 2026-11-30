@@ -6,6 +6,7 @@ import tempfile
 import time
 import unittest
 from unittest import mock
+import uuid
 
 import storage
 from engine import JOURNAL, old_open, run_cutover
@@ -36,7 +37,7 @@ class Cutover(unittest.TestCase):
     def test_fault_matrix_including_unacknowledged_freeze_and_open(self):
         for mode in ("archive", "clear"):
             for point in (None, *FAULTS):
-                if point == "after-clear-entry" and mode == "archive":
+                if (point or "").startswith("after-clear-") and mode == "archive":
                     continue
                 with self.subTest(mode=mode, point=point):
                     with tempfile.TemporaryDirectory(dir=self.parent) as root:
@@ -247,6 +248,16 @@ class Cutover(unittest.TestCase):
         self.closed(f)
         self.assertTrue((f.old / "schedules/old-plan").is_file())
 
+    def test_unapproved_legacy_sibling_blocks_before_retiring_old_root(self):
+        f = self.fixture()
+        token = self.approve(f)
+        f.old.with_name("other-release").mkdir()
+        with self.assertRaisesRegex(Blocked, "legacy root catalog changed"):
+            f.run(token)
+        self.closed(f)
+        self.assertTrue((f.old / "schedules/old-plan").is_file())
+        self.assertFalse((f.root / f.plan.disposition_path).exists())
+
     def test_destination_created_after_authorization_is_not_overwritten(self):
         f = self.fixture()
         token = self.approve(f)
@@ -289,6 +300,34 @@ class Cutover(unittest.TestCase):
         self.assertEqual(f.gate(), old_open(f.plan))
         self.assertIsNone(f.read(JOURNAL))
 
+    def test_expired_plan_can_be_replaced_only_before_freeze(self):
+        f = self.fixture("archive")
+        earlier = f.plan
+        times = iter((earlier.retain_until - 1, earlier.retain_until))
+        with self.assertRaisesRegex(Blocked, "retention must end after the new freeze"):
+            run_cutover(earlier, f.store, f.control, clock=lambda: next(times))
+        self.assertEqual(f.gate(), old_open(earlier))
+        journal = f.read(JOURNAL)
+        replacement = dataclasses.replace(
+            earlier, cutover_id=str(uuid.uuid4()), retain_until=earlier.retain_until + 86400,
+        )
+        f.plan = f.control.plan = replacement
+        self.assertEqual(
+            run_cutover(replacement, f.store, f.control, clock=lambda: earlier.retain_until)["status"],
+            "awaiting-approval",
+        )
+        self.closed(f)
+        self.assertEqual(f.read(f"expired-unstarted-{earlier.cutover_id}.json"), journal)
+
+    def test_completed_clear_can_be_reconciled_without_resigning(self):
+        f = self.fixture()
+        token = self.approve(f)
+        f.crash("after-clear-complete", token)
+        self.closed(f)
+        self.assertEqual(f.read(JOURNAL)["next"], "dispose")
+        self.assertEqual(f.run()["status"], "complete")
+        self.assertEqual(f.read(JOURNAL)["receipts"]["dispose"]["approval"], token[0]["id"])
+
     def test_exclusive_storage_namespace_requires_independent_proof(self):
         f = self.fixture()
         f.control.storage_exclusive = False
@@ -296,6 +335,22 @@ class Cutover(unittest.TestCase):
             f.run()
         self.assertEqual(f.gate(), old_open(f.plan))
         self.assertIsNone(f.read(JOURNAL))
+
+    def test_clear_rechecks_storage_namespace_before_each_removal(self):
+        f = self.fixture()
+        token = self.approve(f)
+
+        def drift(point):
+            if point == "after-clear-entry":
+                f.control.storage_exclusive = False
+
+        with self.assertRaisesRegex(Blocked, "namespace is not proven"):
+            f.run(token, drift)
+        retained = f.root / f.plan.disposition_path
+        self.assertEqual(len([entry for entry in retained.rglob("*") if entry.is_file()]), 2)
+        self.closed(f)
+        f.control.storage_exclusive = True
+        self.assertEqual(f.run(token)["status"], "complete")
 
     def test_linux_mountinfo_rejects_same_device_aliases(self):
         normal = "33 1 8:1 / / rw - ext4 /dev/sda rw\n"
@@ -328,10 +383,12 @@ class Cutover(unittest.TestCase):
     def test_guest_ownership_is_authoritative(self):
         f = self.fixture()
         token = self.approve(f)
-        f.control.guest_override = {"/work/employees": {"gid": 500, "uid": 0, "mode": 0o755}}
-        with self.assertRaisesRegex(Blocked, "roots could not be sealed"):
-            f.run(token)
-        self.closed(f)
+        for path in ("/work/employees", "/var", "/var/lib", "/run"):
+            with self.subTest(path=path):
+                f.control.guest_override = {path: {"gid": 500, "uid": 0, "mode": 0o755}}
+                with self.assertRaisesRegex(Blocked, "roots could not be sealed"):
+                    f.run(token)
+                self.closed(f)
         f.control.guest_override = {}
         self.assertEqual(f.run(token)["status"], "complete")
 
@@ -417,6 +474,16 @@ class Cutover(unittest.TestCase):
         owner_file.write_bytes(b"new-generation")
         self.assertEqual(f.run()["status"], "complete")
         self.assertEqual(owner_file.read_bytes(), b"new-generation")
+
+    def test_committed_activation_cannot_be_read_back_through_replaced_storage(self):
+        f = self.fixture("archive")
+        token = self.approve(f)
+        f.crash("after-open", token)
+        (f.root / "archive").rename(f.root / "original-archive")
+        (f.root / "archive").mkdir(mode=0o700)
+        with self.assertRaisesRegex(Blocked, "signed cutover location changed"):
+            f.run()
+        self.assertEqual(f.read(JOURNAL)["next"], "activate")
 
     def test_fence_drift_at_resume_is_refused_without_retiring_legacy(self):
         f = self.fixture()
