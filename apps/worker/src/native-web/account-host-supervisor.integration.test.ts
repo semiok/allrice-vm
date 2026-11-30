@@ -711,7 +711,7 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
             ['stop.idle-dispatch', 'started'],
             ['stop.idle-dispatch', 'denied'],
             ['stop', 'failed'],
-          ])
+          ] as const)
             await physical`insert into person_vm_audit
           (vm_id,person_id,organization_id,request_id,action,result,lease_epoch)
           values (${vm.vmId},${vm.personId},${vm.organizationId},${stopId},${action},${result},${vm.leaseEpoch})`;
