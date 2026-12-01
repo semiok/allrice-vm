@@ -326,6 +326,24 @@ export async function setupNativeWebFixture(
       ) {
         const patch = JSON.parse(contents);
         if (isolated.accountHost) {
+          const moduleDirectory = join(dshHome, 'native-web', 'account-host');
+          const moduleUrl = (name: string) =>
+            pathToFileURL(join(moduleDirectory, name)).href;
+          for (const name of [
+            'package.json',
+            'account-guest-control.js',
+            'account-attachment-store.js',
+            'account-terminal-provider.js',
+            'attachment-diagnostics.js',
+            'linux-account-guest.js',
+          ]) {
+            expect(ownerLaunch.files).toContainEqual(
+              expect.objectContaining({
+                path: join(moduleDirectory, name),
+                mode: 0o600,
+              }),
+            );
+          }
           // rc.2 skips mismatched names instead of replacing the package.
           // Assert the effective launch, before changing it for macOS.
           const composed = composeEntries([...nativeWebBundlePatches(), patch]);
@@ -342,19 +360,13 @@ export async function setupNativeWebFixture(
           const control = entries.find(
             ({ id }) => id === 'allrice-account-guest-control',
           );
-          if (
-            control?.name !==
-            'file:///run/allrice-stage-a/account-guest-control.js'
-          )
+          if (control?.name !== moduleUrl('account-guest-control.js'))
             throw Error('Expected the production account Guest control module');
           control.name = pathToFileURL(managedShell).href;
           const subprocess = entries.find(
             ({ id }) => id === 'allrice-account-subprocess',
           );
-          if (
-            subprocess?.name !==
-            'file:///run/allrice-stage-a/account-terminal-provider.js'
-          )
+          if (subprocess?.name !== moduleUrl('account-terminal-provider.js'))
             throw Error(
               'Expected the A2 subprocess provider in a production account launch',
             );
@@ -363,10 +375,7 @@ export async function setupNativeWebFixture(
           const attachments = entries.find(
             ({ id }) => id === 'allrice-account-attachment-store',
           );
-          if (
-            attachments?.name !==
-            'file:///run/allrice-stage-a/account-attachment-store.js'
-          )
+          if (attachments?.name !== moduleUrl('account-attachment-store.js'))
             throw Error('Expected the account attachment store');
           attachments.name = new URL(
             '../../dist/native-web/account-attachment-store.js',

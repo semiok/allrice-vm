@@ -212,7 +212,7 @@ export async function submitAccountWriteReceipt(
 }
 
 export async function apply(ctx: Context, config: Configuration) {
-  const linuxHome = '/run/allrice-stage-a/linux-account-guest.js';
+  const linuxHome = new URL('./linux-account-guest.js', import.meta.url).href;
   const linux: typeof LinuxAccount = await import(linuxHome);
   const closing = new AbortController();
   const { host, secret, reverseOrigin, egressCapability } = config;
