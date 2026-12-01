@@ -169,6 +169,14 @@ export type DshGatewayRoute = ModelRouteKey &
     /** Host approved for this exact route. Only for a supported provider/model capability. */
     hostedWebSearch?: true;
   }>;
+export type ModelPredispatchFailure = (
+  stage:
+    | 'prepare-call'
+    | 'watch-capacity'
+    | 'attempt-authorization'
+    | 'register-attempt',
+  error: unknown,
+) => void;
 export interface GatewayProvider {
   readonly hostedWebSearch?: ModelRouteKey;
   /** Require a confirmed native transport close on every cancellation. */
@@ -194,6 +202,7 @@ export interface GatewayProvider {
     binding: ModelCallBinding,
     input: GatewayModelInput,
     signal: AbortSignal,
+    onPredispatchFailure?: ModelPredispatchFailure,
   ): AsyncIterable<StreamChunk>;
   /** Fixed host configuration recognizes its model and refresh endpoints;
    * never select credentials, owners or arbitrary destinations from guest data.

@@ -14,6 +14,7 @@ import type {
   GatewayProvider,
   ModelDispatchAuthority,
   ModelAttemptReceipt,
+  ModelPredispatchFailure,
 } from './contract.ts';
 import { unknownUsage, WireUsageObserver } from './usage.ts';
 import {
@@ -200,6 +201,7 @@ export function createMeteredTransport(options: {
     authority: ModelDispatchAuthority | void,
     dispatch: (transaction?: Sql) => Promise<void>,
   ): Promise<void>;
+  onPredispatchFailure?: ModelPredispatchFailure;
   activate(): Promise<void>;
 }) {
   const controller = new AbortController();
@@ -210,6 +212,7 @@ export function createMeteredTransport(options: {
   let ledgerFailure: unknown;
   let closureKnown = true;
   let stopped = false;
+  let hasStartedAttempt = false;
   const scope: FetchScope = {
     async authTransaction(operation) {
       if (stopped) throw new ModelGatewayError('ADMISSION_CLOSED');
@@ -315,6 +318,8 @@ export function createMeteredTransport(options: {
             resolveDone();
           }
         })());
+      let registrationStage: Parameters<ModelPredispatchFailure>[0] =
+        'watch-capacity';
       try {
         // Listen first, then atomically try admission: a release between those
         // operations is remembered, so a waiter cannot lose its wakeup.
@@ -324,13 +329,17 @@ export function createMeteredTransport(options: {
             : null;
         try {
           for (;;) {
+            registrationStage = 'attempt-authorization';
             requestSignal.throwIfAborted();
             if (!refreshing) await options.assertCurrent(requestSignal);
+            registrationStage = 'register-attempt';
             if (await options.store.tryStartAttempt(attempt)) {
               started = true;
+              hasStartedAttempt = true;
               break;
             }
             if (!watch) throw new ModelGatewayError('LEDGER_UNAVAILABLE');
+            registrationStage = 'watch-capacity';
             await watch.wait();
           }
         } finally {
@@ -665,6 +674,7 @@ export function createMeteredTransport(options: {
           headers,
         });
       } catch (error) {
+        if (!started) options.onPredispatchFailure?.(registrationStage, error);
         // A rejected fetch before response headers is not itself proof that
         // the dispatched request stopped. Use the same real native close facts
         // as the reader path; keep unknown wire facts and its exact slot.
@@ -689,6 +699,9 @@ export function createMeteredTransport(options: {
   return {
     /** Actual transport/transaction settlement, independent of a failed
      * receipt write. Read only after drain has joined its owned callbacks. */
+    get hasStartedAttempt() {
+      return hasStartedAttempt;
+    },
     get joinKnown() {
       return stopped && pending.size === 0 && closureKnown;
     },

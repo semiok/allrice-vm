@@ -15,6 +15,7 @@ import type {
   GatewayModelInput,
   GatewayProvider,
   ModelDispatchAuthority,
+  ModelPredispatchFailure,
 } from './contract.ts';
 import type {
   PersonVmAdmissionPermit,
@@ -225,6 +226,62 @@ export type PreparedModelReferences = {
   ): Promise<void>;
 };
 
+// Use only fixed diagnostics. Native errors can include prompt text, payloads
+// or credentials in their message, cause or a provider-supplied code.
+const nativeDiagnosticCodes = new Set([
+  'ABORTED',
+  'AUTH',
+  'INVALID_CREDENTIAL',
+  'INVALID_MODEL_CONTEXT',
+  'INVALID_MODEL_INFO',
+  'INVALID_MODEL_MAX_TOKENS',
+  'INVALID_MODEL_REASONING',
+  'MISSING_CREDENTIAL',
+  'NO_ADAPTER',
+  'NO_CREDENTIAL_STORE',
+  'TIMEOUT',
+  'TRANSPORT',
+  'UNKNOWN_MODEL',
+  'UNSUPPORTED_CONTENT',
+  'UNSUPPORTED_OPTION',
+  'UNSUPPORTED_REASONING_EFFORT',
+]);
+const localDiagnosticCodes = new Set([
+  'D_ENTRY_AUTHORITY_CLOSED',
+  'D_ENTRY_AUTHORITY_DISCONNECTED',
+  'D_ENTRY_AUTHORITY_FENCE_TIMEOUT',
+  'D_ENTRY_FOLLOW_AUTHORITY_EXPIRED',
+  'D_ENTRY_FOLLOW_AUTHORITY_PENDING',
+  'model_gateway_client_disconnected',
+  'model_gateway_binding_revoked',
+]);
+function diagnosticCode(error: unknown): string {
+  if (error instanceof ModelGatewayError) return error.code;
+  if (
+    error instanceof LlmError &&
+    nativeDiagnosticCodes.has(error.failure.code)
+  )
+    return error.failure.code;
+  if (error instanceof DOMException) {
+    if (error.name === 'AbortError') return 'ABORTED';
+    if (error.name === 'TimeoutError') return 'TIMEOUT';
+  }
+  if (error instanceof Error) {
+    if (localDiagnosticCodes.has(error.message)) return error.message;
+    if ('code' in error && error.code === 'authorization_denied')
+      return 'AUTHORIZATION_DENIED';
+    if (
+      'code' in error &&
+      typeof error.code === 'string' &&
+      /^[0-9][0-9A-Z]{4}$/.test(error.code) &&
+      error.name === 'PostgresError'
+    )
+      return error.code;
+    if (error instanceof TypeError) return 'TYPE_ERROR';
+  }
+  return 'UNKNOWN';
+}
+
 /** Inert until a trusted host explicitly creates and mounts it. */
 export function createModelGateway(options: {
   ownerId: string;
@@ -353,6 +410,23 @@ export function createModelGateway(options: {
         response.end();
         return;
       }
+      let callId: string | undefined;
+      let diagnosed = false;
+      const reportFailure = (
+        stage:
+          | Parameters<ModelPredispatchFailure>[0]
+          | 'delivery-authorization'
+          | 'provider-stream',
+        error: unknown,
+      ) => {
+        if (diagnosed) return;
+        diagnosed = true;
+        console.warn('[model-gateway] request checkpoint failed', {
+          stage,
+          code: diagnosticCode(error),
+          ...(callId && { callId }),
+        });
+      };
       let delivery: AbortSignal | undefined;
       let ownedDelivery: ReturnType<
         NonNullable<ModelGatewayAuthority['openDelivery']>
@@ -364,7 +438,8 @@ export function createModelGateway(options: {
         );
         delivery =
           ownedDelivery?.signal ?? options.authority.deliverySignal?.(binding);
-      } catch {
+      } catch (error) {
+        reportFailure('delivery-authorization', error);
         response.writeHead(403).end();
         return;
       }
@@ -379,14 +454,19 @@ export function createModelGateway(options: {
         ...(delivery ? [delivery] : []),
       ]);
       const assertDelivery = async (active: AbortSignal) => {
-        active.throwIfAborted();
-        const observed = options.authority.assertDeliveryObserved;
-        if (delivery && observed) {
-          delivery.throwIfAborted();
-          await observed(binding, active);
-          delivery.throwIfAborted();
+        try {
           active.throwIfAborted();
-        } else await assertCurrent(active);
+          const observed = options.authority.assertDeliveryObserved;
+          if (delivery && observed) {
+            delivery.throwIfAborted();
+            await observed(binding, active);
+            delivery.throwIfAborted();
+            active.throwIfAborted();
+          } else await assertCurrent(active);
+        } catch (error) {
+          reportFailure('delivery-authorization', error);
+          throw error;
+        }
       };
       const key = vmKey(binding.vm);
       let finish!: () => void;
@@ -485,7 +565,7 @@ export function createModelGateway(options: {
                 typeof options.provider === 'function'
                   ? options.provider(binding)
                   : options.provider;
-              const callId = await options.store.claimCall(binding, digest);
+              callId = await options.store.claimCall(binding, digest);
               const accountDispatch =
                 binding.provider === 'openai-codex'
                   ? options.authority.withAccountModelDispatch
@@ -498,6 +578,7 @@ export function createModelGateway(options: {
                 signal,
                 assertCurrent,
                 activate,
+                onPredispatchFailure: reportFailure,
                 withScheduledDispatch: options.authority.withScheduledDispatch
                   ? (active, dispatch, transaction) =>
                       options.authority.withScheduledDispatch!(
@@ -555,7 +636,12 @@ export function createModelGateway(options: {
                       },
               });
               iterator = transport.run(() => {
-                const source = provider.stream(binding, input, signal);
+                const source = provider.stream(
+                  binding,
+                  input,
+                  signal,
+                  reportFailure,
+                );
                 return source[Symbol.asyncIterator]();
               });
               response.writeHead(200, {
@@ -569,7 +655,13 @@ export function createModelGateway(options: {
                 Extract<StreamChunk, { type: 'finish' }> | undefined;
               for (;;) {
                 await assertDelivery(signal);
-                const result = await transport.run(() => iterator!.next());
+                const result = await transport
+                  .run(() => iterator!.next())
+                  .catch((error: unknown) => {
+                    if (!transport!.hasStartedAttempt)
+                      reportFailure('provider-stream', error);
+                    throw error;
+                  });
                 if (result.done) {
                   exhausted = true;
                   break;
@@ -593,6 +685,14 @@ export function createModelGateway(options: {
                   terminal.reason.kind === 'aborted')
               ) {
                 const failure = terminal.reason.failure;
+                if (!last)
+                  reportFailure(
+                    'provider-stream',
+                    new LlmError(
+                      'Native provider ended before dispatch',
+                      failure.code,
+                    ),
+                  );
                 terminalReply = {
                   ...terminal,
                   reason: {
