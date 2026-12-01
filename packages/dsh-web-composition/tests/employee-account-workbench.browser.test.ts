@@ -352,6 +352,7 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
               ),
             };
             window.__a6Revoke = () => controller.abort();
+            let delegationReads = 0;
             window.__a6Admission = {
               principal: { organizationId: org, personId: person, vmId: vm },
               signal: controller.signal,
@@ -363,6 +364,26 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
               sidebar: { createEmployee() {}, openEmployeeSettings() {} },
               getDirectory: () => directory,
               subscribeDirectory: () => () => {},
+              async readDelegation(id) {
+                if (id !== '55555555-5555-4555-8555-555555555555')
+                  throw Error('Unexpected native delegation receipt');
+                delegationReads++;
+                return {
+                  id,
+                  workspaceId,
+                  employeeInstanceId: 'b',
+                  threadId: 'thread-b',
+                  state:
+                    delegationReads === 1
+                      ? 'queued'
+                      : delegationReads === 2
+                        ? 'running'
+                        : 'succeeded',
+                  ...(delegationReads >= 3 && {
+                    result: '同事完成了独立会话中的任务',
+                  }),
+                };
+              },
               async openThread(_selection, { create }) {
                 if (create && window.__a6Creation) {
                   window.__a6Creation.count++;
@@ -712,6 +733,16 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
             .first()
             .waitFor();
           expect(await modelRequests()).toEqual(['a', 'b', 'b']);
+          await send(a.nativeSessionId, '把这一项委派给同事');
+          await page.getByText('已受理，排队中', { exact: true }).waitFor();
+          await page.getByText('同事处理中', { exact: true }).waitFor();
+          await page
+            .getByText('同事完成了独立会话中的任务', { exact: true })
+            .waitFor();
+          await page.getByRole('button', { name: '打开同事的会话' }).click();
+          await editor(b.nativeSessionId).waitFor();
+          await button('a').click();
+          await editor(a.nativeSessionId).waitFor();
           await page.evaluate(() => window.__a6RevokeEmployee('a'));
           await page
             .getByRole('status')

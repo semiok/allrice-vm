@@ -126,6 +126,7 @@ const reverseRequest = z.discriminatedUnion('command', [
     args: z.strictObject({
       id: nativeId,
       callId: nativeId,
+      messageId: nativeId,
       request: delegationRequest,
     }),
   }),
@@ -356,6 +357,7 @@ export function createProductionStageAAccountControl(input: {
     entry: Entry,
     id: string,
     callId: string,
+    messageId: string,
     request: z.infer<typeof delegationRequest>,
     signal: AbortSignal,
   ) {
@@ -366,6 +368,7 @@ export function createProductionStageAAccountControl(input: {
         select id from allrice_d_entry_task_queue
         where person_id=${host.personId} and organization_id=${host.organizationId}
           and vm_id=${host.vmId} and native_session_id=${id} and source='prompt'
+          and native_message_id=${messageId}
           and state='running' and claim_generation=${host.generation}
         for share`;
       if (!running) throw denied();
@@ -1914,6 +1917,7 @@ export function createProductionStageAAccountControl(input: {
               entry,
               id,
               body.args.callId,
+              body.args.messageId,
               body.args.request,
               active,
             );

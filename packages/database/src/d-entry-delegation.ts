@@ -16,6 +16,7 @@ export async function requireDEntryDelegationIssuer(
   tx: TransactionSql,
   host: DEntryAccountHostKey,
   input: DEntryDelegationOrigin,
+  phase: 'issue' | 'dispatch' = 'issue',
 ) {
   const origin = DEntryDelegationOriginSchema.parse(input);
   const [row] = await tx<{ workspace_id: string; login_session_id: string }[]>`
@@ -24,13 +25,21 @@ export async function requireDEntryDelegationIssuer(
     join allrice_d_entry_business_run_origins b on b.run_id=q.id
     join allrice_runs r on r.id=q.id
     join allrice_chat_sessions s on s.id=q.thread_id
+    join allrice_employee_instances i on i.id=q.employee_instance_id
+    join allrice_employee_assignments a on a.id=i.assignment_id
+    join allrice_employees e on e.id=a.employee_id
     where q.id=${origin.runId} and q.native_session_id=${origin.nativeSessionId}
       and q.person_id=${host.personId} and q.organization_id=${host.organizationId}
       and q.vm_id=${host.vmId} and q.source='prompt'
       and q.native_message_id is not null
-      and q.state='running' and r.state='running'
-      and q.claim_generation=${host.generation} and q.native_generation=${host.generation}
-      and q.claim_instance_id=${host.instanceId} and q.claim_epoch=${host.leaseEpoch}
+      and (${phase === 'dispatch'} or (q.state='running' and r.state='running'
+        and q.claim_generation=${host.generation} and q.native_generation=${host.generation}
+        and q.claim_instance_id=${host.instanceId} and q.claim_epoch=${host.leaseEpoch}))
+      and i.owner_id=q.person_id and i.organization_id=q.organization_id
+      and i.workspace_id=q.workspace_id and i.archived_at is null
+      and a.user_id=q.person_id and a.organization_id=q.organization_id
+      and a.workspace_id=q.workspace_id and a.active
+      and e.organization_id=q.organization_id and e.workspace_id=q.workspace_id and e.status='active'
       and r.organization_id=q.organization_id and r.owner_id=q.person_id
       and r.workspace_id=q.workspace_id
       and s.organization_id=q.organization_id and s.workspace_id=q.workspace_id
@@ -41,7 +50,7 @@ export async function requireDEntryDelegationIssuer(
       and b.origin->'employee'->>'rootNativeSessionId'=q.native_session_id
       and b.origin->'employee'->'session'->>'employeeInstanceId'=q.employee_instance_id::text
       and b.origin->'employee'->'session'->>'threadId'=q.thread_id::text
-    for share of q,r,b,s`;
+    for share of q,r,b,s,i,a,e`;
   if (!row) throw new DataAccessError('authorization_denied');
   const context: RequestContext = {
     actor: { type: 'user', id: host.personId },

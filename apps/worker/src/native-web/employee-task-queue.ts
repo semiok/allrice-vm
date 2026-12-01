@@ -1,3 +1,4 @@
+import { DEntryDelegationOriginSchema } from '@allrice/contracts';
 import type {
   DEntryEmployeeSessionBinding,
   RequestContext,
@@ -8,6 +9,7 @@ import {
   DEntryEmployeeVmUnavailableError,
   EmployeeInstanceError,
   readDEntryEmployeeSessionOrigin,
+  requireDEntryDelegationIssuer,
   type DEntryTaskCheckpoint,
   type DEntryTaskClaim,
   type DEntryTaskHost,
@@ -186,6 +188,18 @@ export function createEmployeeTaskDispatcher(input: {
         task.nativeSessionId,
         signal,
         (_id, active) => send(active),
+        task.source === 'delegation'
+          ? async (tx) => {
+              const issuer = await requireDEntryDelegationIssuer(
+                tx,
+                host,
+                DEntryDelegationOriginSchema.parse(task.input.delegation),
+                'dispatch',
+              );
+              if (issuer.context.sessionId !== task.loginSessionId)
+                throw new DataAccessError('authorization_denied');
+            }
+          : undefined,
       );
     }
     const withCurrent = <T>(operation: (active: AbortSignal) => Promise<T>) =>

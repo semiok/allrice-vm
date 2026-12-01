@@ -1,10 +1,15 @@
 import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/types';
-import { createUserMessage } from '@deepseek-ai/dsh-llm';
+import {
+  createAssistantMessage,
+  createUserMessage,
+} from '@deepseek-ai/dsh-llm';
 import { SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session';
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
 import { setTimeout as delay } from 'node:timers/promises';
 import { expect, it, vi } from 'vitest';
 import {
+  nativeDelegationIssuer,
+  nativeDelegationResult,
   nativeInboxFacts,
   submitAccountWriteReceipt,
 } from './account-guest-control.js';
@@ -91,6 +96,90 @@ it('does not attach another turn terminal to the accepted message', () => {
   expect(
     nativeInboxFacts(log([insertion, start, used, other]), original),
   ).toMatchObject({ cursor: 0, observedCursor: 3, terminal: null });
+});
+
+it('accepts only the direct native tool call in the current human turn', () => {
+  const callId = 'exact-delegation-call' as Extract<
+    SessionEvent,
+    { type: 'tool/call' }
+  >['data']['callId'];
+  const call: SessionEvent = {
+    type: 'tool/call',
+    seq: SessionSeq(3),
+    time: 3,
+    data: {
+      turn: 1,
+      step: 1,
+      callId,
+      name: 'delegate_to_colleague',
+      arguments: '{}',
+    },
+  };
+  const events = [insertion, start, used, call];
+  expect(nativeDelegationIssuer(log(events), callId)).toBe(prompt.id);
+  expect(nativeDelegationIssuer(log(events), 'forged')).toBeNull();
+  expect(nativeDelegationIssuer(log(events, 4), callId)).toBeNull();
+  expect(nativeDelegationIssuer(log([start, call]), callId)).toBeNull();
+  expect(
+    nativeDelegationIssuer(
+      log([...events, { ...completed, seq: SessionSeq(4) }]),
+      callId,
+    ),
+  ).toBeNull();
+});
+
+it('projects only completed text from the accepted delegation turn', () => {
+  const assistant: SessionEvent = {
+    type: 'assistant/message',
+    surfaceOp: 'append',
+    seq: SessionSeq(3),
+    time: 3,
+    data: {
+      turn: 1,
+      step: 1,
+      message: createAssistantMessage({
+        content: [{ type: 'text', text: 'I completed the delegated task.' }],
+        source: { provider: 'fixture', model: 'fixture' },
+      }),
+      stream: [],
+    },
+  };
+  const events = [
+    insertion,
+    start,
+    used,
+    assistant,
+    { ...completed, seq: SessionSeq(4) },
+    { ...start, seq: SessionSeq(5), data: { turn: 2 } },
+    {
+      ...assistant,
+      seq: SessionSeq(6),
+      data: {
+        ...assistant.data,
+        turn: 2,
+        message: createAssistantMessage({
+          content: [{ type: 'text', text: 'A later unrelated reply' }],
+          source: { provider: 'fixture', model: 'fixture' },
+        }),
+      },
+    },
+  ];
+  expect(
+    nativeDelegationResult(log(events), prompt.id, original.requestId),
+  ).toBe('I completed the delegated task.');
+  expect(
+    nativeDelegationResult(log(events), prompt.id, 'other-request'),
+  ).toBeNull();
+  expect(
+    nativeDelegationResult(
+      log(events.slice(0, 4)),
+      prompt.id,
+      original.requestId,
+    ),
+  ).toBeNull();
+  expect(
+    nativeDelegationResult(log(events, 5), prompt.id, original.requestId),
+  ).toBeNull();
 });
 
 it('delivers the original namespace receipt after transient response loss', async () => {

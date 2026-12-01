@@ -241,6 +241,9 @@ export function createEmployeeSessionAuthority(
       nativeSessionId: string,
       signal: AbortSignal,
       send: (nativeSessionId: string, signal: AbortSignal) => Promise<T>,
+      beforeSend?: Parameters<
+        typeof withDEntryEmployeeSessionAuthority<void>
+      >[4],
     ) {
       const { binding, preset } = await read(
         context,
@@ -255,7 +258,8 @@ export function createEmployeeSessionAuthority(
         host,
         target,
         signal,
-        async (_tx, _current, active) => {
+        async (tx, current, active) => {
+          if (beforeSend) await beforeSend(tx, current, active);
           await gate.assertPreset(binding, active);
           active.throwIfAborted();
           return send(binding.nativeSessionId, active);

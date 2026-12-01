@@ -14,6 +14,7 @@ import {
   readPlatformModelSettings,
   readDEntrySessionArchivePage,
   requireDEntryAccountSessionChangeRoot,
+  readDEntryBusinessMemoryRoot,
   recordDEntryBusinessRunOrigin,
   withDEntryBusinessAuthority,
   createDEntryTaskQueue,
@@ -490,6 +491,19 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         signal,
       ),
     ).rejects.toThrow('D_ENTRY_TASK_REQUEST_CONFLICT');
+    const later = await queue.enqueueDelegation(
+      f.initial,
+      f.b,
+      {
+        ...submit,
+        requestId: randomUUID(),
+        input: {
+          ...submit.input,
+          delegation: { ...issuer, callId: randomUUID() },
+        },
+      },
+      signal,
+    );
     expect(await queue.reserve(f.initial)).toBeNull();
     expect(await f.state(a.id)).toBe('running');
     // A returns and settles before B can acquire the sole permit.
@@ -564,6 +578,41 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         },
       },
     ]);
+    const recipient = {
+      ...f.b,
+      employeeVersionId: f.b.preset.employeeVersionId,
+      employeeRevision: f.b.preset.employeeRevision,
+    };
+    await expect(
+      readDEntryBusinessMemoryRoot(db, recipient, target.id),
+    ).resolves.toMatchObject({
+      session: { employeeInstanceId: f.b.employeeInstanceId },
+    });
+    await expect(
+      readDEntryBusinessMemoryRoot(
+        db,
+        {
+          ...recipient,
+          employeeInstanceId: f.a.employeeInstanceId,
+        },
+        target.id,
+      ),
+    ).rejects.toMatchObject({ code: 'authorization_denied' });
+    await db`update allrice_runs set state='succeeded' where id=${target.id}`;
+    expect(
+      await queue.terminal(
+        f.initial,
+        child.armed,
+        'succeeded',
+        child.observed.receiptId,
+        child.observed,
+      ),
+    ).toBe(true);
+    await expect(f.worker().dispatchOne(signal)).rejects.toMatchObject({
+      code: 'authorization_denied',
+    });
+    expect(f.send).not.toHaveBeenCalled();
+    expect(await f.state(later.id)).toBe('failed');
     await revokeSession(f.login.token);
     await expect(
       withDEntryBusinessAuthority(request, signal, async () => {}),

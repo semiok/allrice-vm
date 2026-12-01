@@ -179,7 +179,8 @@ export async function readDEntryBusinessMemoryRoot(
   if (!row) return null;
   const { session, rootNativeSessionId } = row.origin.employee;
   if (
-    row.origin.source.kind !== 'human' ||
+    (row.origin.source.kind !== 'human' &&
+      row.origin.source.kind !== 'delegation') ||
     session.nativeSessionId !== rootNativeSessionId ||
     session.employeeInstanceId !== identity.employeeInstanceId ||
     session.threadId !== identity.threadId
@@ -838,6 +839,15 @@ export async function assertDEntryBusinessRunOrigin(
     (source.kind === 'human' &&
       (stored.source.kind !== 'human' ||
         source.context.sessionId !== stored.source.loginSessionId)) ||
+    (source.kind === 'delegation' &&
+      (stored.source.kind !== 'delegation' ||
+        source.executionId !== runId ||
+        source.executionId !== stored.source.executionId ||
+        source.loginSessionId !== stored.source.loginSessionId ||
+        source.issuer.runId !== stored.source.issuer.runId ||
+        source.issuer.nativeSessionId !==
+          stored.source.issuer.nativeSessionId ||
+        source.issuer.callId !== stored.source.issuer.callId)) ||
     (source.kind === 'child' &&
       (stored.source.kind !== 'child' ||
         source.parentRunId !== stored.source.parentRunId ||

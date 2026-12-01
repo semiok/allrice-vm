@@ -161,6 +161,41 @@ export function nativeInboxFacts(
   };
 }
 
+export function nativeDelegationIssuer(
+  inspection: Parameters<typeof nativeInboxFacts>[0],
+  callId: string,
+) {
+  const events = inspection.events.slice(inspection.inheritedEventCount);
+  const call = events.findLastIndex(
+    (event) =>
+      event.type === 'tool/call' &&
+      event.data.callId === callId &&
+      event.data.name === 'delegate_to_colleague',
+  );
+  if (
+    call < 0 ||
+    events
+      .slice(call + 1)
+      .some(
+        (event) =>
+          event.type === 'turn/end' ||
+          event.type === 'turn/start' ||
+          (event.type === 'tool/result' &&
+            event.data.message.toolCallId === callId),
+      )
+  )
+    return null;
+  for (let index = call - 1; index >= 0; index--) {
+    const event = events[index]!;
+    if (event.type === 'turn/start' || event.type === 'turn/end') return null;
+    if (event.type === 'user/message') {
+      const { source, id } = event.data;
+      return source?.kind === 'user' && 'rpcId' in source ? id : null;
+    }
+  }
+  return null;
+}
+
 /** Only the completed native turn containing this queue message contributes
  * result text. Later turns, inherited history, reasoning and tool output do not. */
 export function nativeDelegationResult(
@@ -431,15 +466,25 @@ export async function apply(ctx: Context, config: Configuration) {
       render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
       presentationMeta: (_args, value) => value,
     },
-    async execute(args, { agent, callId, signal }) {
+    async execute(args, { agent, callId, parent, signal }) {
       const origin = agent && (await readSession(agent.id, signal));
-      if (!agent || !origin || origin.binding.parentNativeSessionId !== null)
+      if (
+        parent ||
+        !agent ||
+        !origin ||
+        origin.binding.parentNativeSessionId !== null
+      )
         throw Error('D_ENTRY_DELEGATION_DENIED');
       assertNativeEmployeeAgent(ctx, agent, origin.binding);
       const active = AbortSignal.any([signal, AbortSignal.timeout(12_000)]);
+      const messageId = nativeDelegationIssuer(
+        await ctx.sessionController.inspect(agent.id, active),
+        callId,
+      );
+      if (!messageId) throw Error('D_ENTRY_DELEGATION_DENIED');
       const response = await reverse(
         'delegate',
-        { id: agent.id, callId, request: args },
+        { id: agent.id, callId, messageId, request: args },
         active,
       );
       if (!response.ok) {
