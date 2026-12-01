@@ -844,20 +844,25 @@ suite('installed native employee panels with synthetic business owner', () => {
         .getByRole('button', { name: '全公司', exact: true })
         .click();
       const materialCards = await shape(materials, '正在读取企业资料');
-      await expect
-        .poll(() =>
-          pending.some(
-            ({ route }) =>
-              new URL(route.request().url()).pathname ===
-              '/api/v1/references/publications',
-          ),
-        )
-        .toBe(true);
-      await changeState('list');
+      const matchesMaterials = ({ route }: (typeof pending)[number]) =>
+        new URL(route.request().url()).pathname ===
+        '/api/v1/references/publications';
+      await expect.poll(() => pending.some(matchesMaterials)).toBe(true);
+      const materialRead = pending.splice(
+        pending.findIndex(matchesMaterials),
+        1,
+      )[0]!;
+      const data = createSyntheticPanelsData();
+      await materialRead.route.fulfill({ json: data.catalog });
+      materialRead.fixture.completed = true;
+      await contentReady(page, 'materials', 'list');
+      await materials
+        .getByRole('status', { name: '正在读取企业资料', exact: true })
+        .waitFor({ state: 'detached' });
+      state = 'list';
 
       await open('files');
       const files = body(page, 'files');
-      const data = createSyntheticPanelsData();
       const pendingCatalog = async (
         category: string,
         cursor: string | null = null,
@@ -898,6 +903,9 @@ suite('installed native employee panels with synthetic business owner', () => {
           ]);
           fixture.completed = true;
           await contentReady(page, 'files', 'denied');
+          await files
+            .getByRole('status', { name: '正在读取交付成果', exact: true })
+            .waitFor({ state: 'detached' });
           state = 'list';
           await Promise.all([
             catalogResponse(page, 'files', state),
@@ -1506,11 +1514,14 @@ suite('installed native employee panels with synthetic business owner', () => {
                 if (kind === 'files' && value === 'loading') {
                   // Replay the approved materials skeleton in the pinned
                   // deliverables panel, keeping its old toolbar and scope.
-                  const listRegion = await referencePane
+                  const original = await referencePane
                     .getByRole('status')
-                    .evaluate((status) => {
+                    .elementHandle();
+                  try {
+                    const listRegion = await original.evaluate((status) => {
                       const list = status.parentElement!;
                       const skeleton = document.createElement('div');
+                      skeleton.dataset.referenceListLoading = '';
                       skeleton.setAttribute('role', 'status');
                       skeleton.setAttribute('aria-label', '正在读取交付成果');
                       skeleton.style.margin = '0 16px';
@@ -1534,22 +1545,30 @@ suite('installed native employee panels with synthetic business owner', () => {
                         height: Math.round(pane.height) - top,
                       };
                     });
-                  const updated = await referencePane.screenshot({
-                    animations: 'disabled',
-                  });
-                  expectedPng = projectPanelReferenceRegion(
-                    historicalPng,
-                    updated,
-                    listRegion,
-                  );
-                  await writeFile(
-                    join(
-                      artifacts,
-                      `${prefix}-rev2-with-material-skeleton.png`,
-                    ),
-                    expectedPng,
-                  );
-                  return inspectContent(baseline, kind, true);
+                    const updated = await referencePane.screenshot({
+                      animations: 'disabled',
+                    });
+                    expectedPng = projectPanelReferenceRegion(
+                      historicalPng,
+                      updated,
+                      listRegion,
+                    );
+                    await writeFile(
+                      join(
+                        artifacts,
+                        `${prefix}-rev2-with-material-skeleton.png`,
+                      ),
+                      expectedPng,
+                    );
+                    return await inspectContent(baseline, kind, true);
+                  } finally {
+                    await original.evaluate((status) => {
+                      document
+                        .querySelector('[data-reference-list-loading]')
+                        ?.replaceWith(status);
+                    });
+                    await original.dispose();
+                  }
                 }
                 if (!nativeReloadReference)
                   return inspectContent(baseline, kind, true);
