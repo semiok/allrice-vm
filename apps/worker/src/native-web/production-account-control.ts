@@ -1208,6 +1208,7 @@ export function createProductionStageAAccountControl(input: {
                 'sync-model',
                 { id: binding.nativeSessionId },
                 signal,
+                owner,
               );
             await scope.invoke(
               {
