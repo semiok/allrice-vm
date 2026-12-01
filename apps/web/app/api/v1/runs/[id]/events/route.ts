@@ -16,7 +16,7 @@ import {
 } from '@allrice/database';
 
 import { executionErrorResponse } from '../../../../../../lib/execution/responses';
-import { getRequestContext } from '../../../../../../lib/identity/session';
+import { bindRequestContext } from '../../../../../../lib/identity/session';
 import { chatFlowRealtimeEnabled } from '../../../../../../lib/chatflow/rollout';
 import { incrementChatFlowMetric } from '../../../../../../lib/chatflow/metrics';
 import { createChatFlowWaiter } from '../../../../../../lib/chatflow/waiter';
@@ -107,6 +107,7 @@ async function streamEvents(input: {
   initialEvents: RunEvent[];
   afterSequence: number;
   preferNotify: boolean;
+  reauthorize: () => Promise<RequestContext | null>;
 }) {
   const encoder = new TextEncoder();
   let sequence = input.afterSequence;
@@ -141,20 +142,21 @@ async function streamEvents(input: {
     }
     if (!notifyActive) incrementChatFlowMetric('pollingConnections');
     while (!input.request.signal.aborted) {
+      const context = pending.length
+        ? await input.reauthorize()
+        : input.context;
+      if (!context) break;
+      const run = await getRunForRead(context, input.workspaceId, input.runId);
+      if (input.request.signal.aborted) break;
       for (const event of pending) {
         input.controller.enqueue(
-          encoder.encode(encodedEvent(event, input.context, input.workspaceId)),
+          encoder.encode(encodedEvent(event, context, input.workspaceId)),
         );
         sequence = event.sequence;
         incrementChatFlowMetric('eventsDelivered');
       }
-      const run = await getRunForRead(
-        input.context,
-        input.workspaceId,
-        input.runId,
-      );
       const nextEvents = await listRunEvents(
-        input.context,
+        context,
         input.workspaceId,
         input.runId,
         sequence,
@@ -165,6 +167,7 @@ async function streamEvents(input: {
       }
       if (isTerminalRunStatus(run.status)) break;
       if (Date.now() - lastHeartbeat >= 15_000) {
+        if (!(await input.reauthorize())) break;
         input.controller.enqueue(encoder.encode(': heartbeat\n\n'));
         lastHeartbeat = Date.now();
       }
@@ -176,7 +179,7 @@ async function streamEvents(input: {
         await new Promise((resolve) => setTimeout(resolve, 150));
       }
       pending = await listRunEvents(
-        input.context,
+        context,
         input.workspaceId,
         input.runId,
         sequence,
@@ -197,7 +200,8 @@ export async function GET(
   route: { params: Promise<{ id: string }> },
 ) {
   try {
-    const context = await getRequestContext(request);
+    const authenticate = bindRequestContext(request);
+    const context = await authenticate();
     if (!context) throw new DataAccessError('authentication_required');
     const workspaceId = new URL(request.url).searchParams.get('workspaceId');
     if (!workspaceId) throw new DataAccessError('not_found');
@@ -254,6 +258,18 @@ export async function GET(
           initialEvents,
           afterSequence,
           preferNotify,
+          async reauthorize() {
+            const current = await authenticate();
+            return !request.signal.aborted &&
+              current !== null &&
+              current.sessionId === context.sessionId &&
+              current.actor.type === context.actor.type &&
+              current.actor.id === context.actor.id &&
+              current.organizationId === context.organizationId &&
+              current.workspaceId === context.workspaceId
+              ? current
+              : null;
+          },
         });
       },
     });
