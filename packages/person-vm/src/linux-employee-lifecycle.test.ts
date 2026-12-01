@@ -11,7 +11,7 @@ import type * as LayoutModule from './linux-employee-layout.ts';
 
 const launch = vi.hoisted(() => ({
   spawn: vi.fn(),
-  check: vi.fn(),
+  check: vi.fn<typeof LayoutModule.checkLinuxEmployeeSources>(),
   openBwrap: vi.fn(),
   pin: vi.fn(),
   runRoot: '',
@@ -44,6 +44,7 @@ it('blocks a pending dispatch and preserves the failure when a started launcher 
   launch.runRoot = dir;
   launch.check.mockReturnValue({
     cwd: dir,
+    peers: [],
     identity: 'dev:ino',
     artifact: '/sealed',
     runtime: [],
