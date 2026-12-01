@@ -64,7 +64,9 @@ export function createAccountGoalRuntime({
       result: Promise<GoalResult | undefined>;
     }
   >();
-  const mutating = new Set<string>();
+  const pending = new Map<string, Set<symbol>>();
+  const requestKey = (id: string, login: string, request: string) =>
+    JSON.stringify([id, login, request]);
 
   async function exact(scope: DEntryGoalScope, signal: AbortSignal) {
     signal.throwIfAborted();
@@ -109,9 +111,13 @@ export function createAccountGoalRuntime({
     }
     signal.throwIfAborted();
     const closing = (async () => {
+      const pause =
+        disposition === 'pause' && expected
+          ? { expected, ...(line && { line }) }
+          : undefined;
       if (
         disposition !== 'natural' &&
-        !(await queue.fenceGoalClose(host, activation))
+        !(await queue.fenceGoalClose(host, activation, pause))
       )
         throw denied();
       const raw = await invoke(
@@ -127,9 +133,23 @@ export function createAccountGoalRuntime({
       if (raw === null && disposition === 'natural') return;
       const { receipt, value, commandResult } = closeReply.parse(raw);
       if (!isDeepStrictEqual(receipt.scope, scope)) throw denied();
+      if (
+        pause &&
+        !z
+          .object({
+            id: z.literal(pause.expected.id),
+            revision: z.literal(pause.expected.revision + 1),
+            phase: z.literal('paused'),
+          })
+          .safeParse(value).success
+      )
+        throw denied();
       // settleGoal persists positive evidence even while A5 is still
       // settling; the observer will recheck that evidence without re-playing.
-      if ((await queue.settleGoal(host, activation, receipt)) === 'unverified')
+      if (
+        (await queue.settleGoal(host, activation, receipt, disposition)) ===
+        'unverified'
+      )
         throw denied();
       return { value, commandResult };
     })();
@@ -152,41 +172,52 @@ export function createAccountGoalRuntime({
       line?: string,
     ) {
       const active = AbortSignal.any([signal, lifetime]);
-      const activation = await queue.reserveGoal(
-        host,
-        context,
-        binding,
-        { requestId, mutation },
-        active,
+      const key = requestKey(
+        binding.nativeSessionId,
+        context.sessionId,
+        requestId,
       );
-      if (!activation) throw denied();
-      const { scope } = activation;
-      mutating.add(scope.executionId);
-      let result: z.infer<typeof mutationReply>;
+      const operation = Symbol();
+      const inFlight = pending.get(key) ?? new Set<symbol>();
+      inFlight.add(operation);
+      pending.set(key, inFlight);
       try {
-        const raw = await invoke(
-          'goal-mutate',
-          { scope, mutation, ...(line && { line }) },
-          lifetime,
+        const activation = await queue.reserveGoal(
+          host,
+          context,
+          binding,
+          { requestId, mutation },
+          active,
         );
-        result = mutationReply.parse(raw);
-        if (
-          (line !== undefined && result.commandResult === undefined) ||
-          !isDeepStrictEqual(result.receipt.scope, scope) ||
-          !(await queue.recordGoalMutation(host, activation, result.receipt))
-        )
-          throw denied();
-      } catch (error) {
-        // Once the reservation commits a missing response is not evidence
-        // that the mutation failed. Try the original Guest's joined close.
-        if (!lifetime.aborted)
-          await close(activation, 'revoke', lifetime).catch(() => {});
-        throw error;
+        if (!activation) throw denied();
+        const { scope } = activation;
+        let result: z.infer<typeof mutationReply>;
+        try {
+          const raw = await invoke(
+            'goal-mutate',
+            { scope, mutation, ...(line && { line }) },
+            lifetime,
+          );
+          result = mutationReply.parse(raw);
+          if (
+            (line !== undefined && result.commandResult === undefined) ||
+            !isDeepStrictEqual(result.receipt.scope, scope) ||
+            !(await queue.recordGoalMutation(host, activation, result.receipt))
+          )
+            throw denied();
+        } catch (error) {
+          // A lost response can hide a durable mutation. Join in the original
+          // Guest before releasing its already committed ticket.
+          if (!lifetime.aborted)
+            await close(activation, 'revoke', lifetime).catch(() => {});
+          throw error;
+        }
+        active.throwIfAborted();
+        return line === undefined ? result.value : result.commandResult;
       } finally {
-        mutating.delete(scope.executionId);
+        inFlight.delete(operation);
+        if (!inFlight.size) pending.delete(key);
       }
-      active.throwIfAborted();
-      return line === undefined ? result.value : result.commandResult;
     },
     async authorize(
       scope: DEntryGoalScope,
@@ -232,7 +263,10 @@ export function createAccountGoalRuntime({
         !ticket ||
         ticket.scope.employeeInstanceId !== binding.employeeInstanceId ||
         ticket.scope.loginSessionId !== context.sessionId ||
-        !(await queue.readGoalActivationCurrent(host, ticket, signal))
+        !(ticket.pause
+          ? isDeepStrictEqual(ticket.pause.expected, expected) &&
+            ticket.pause.line === line
+          : await queue.readGoalActivationCurrent(host, ticket, signal))
       )
         throw denied();
       const result = await close(ticket, 'pause', lifetime, expected, line);
@@ -247,11 +281,33 @@ export function createAccountGoalRuntime({
       await Promise.allSettled(
         tasks.map(async (task) => {
           signal.throwIfAborted();
+          if (task.pause) {
+            await close(
+              task,
+              'pause',
+              signal,
+              task.pause.expected,
+              task.pause.line,
+            );
+            return;
+          }
           const current =
             enabled &&
             (await queue.readGoalActivationCurrent(host, task, signal));
-          if (current && mutating.has(task.scope.executionId)) return;
-          await close(task, current ? 'natural' : 'revoke', signal);
+          const key = requestKey(
+            task.scope.nativeSessionId,
+            task.scope.loginSessionId,
+            task.requestId,
+          );
+          if (current && pending.has(key)) return;
+          // A successor can see a committed ticket that never reached the
+          // Guest. An explicit close gives the original Guest a tombstone
+          // before it proves that no late mutation can still start.
+          await close(
+            task,
+            current && task.mutation ? 'natural' : 'revoke',
+            signal,
+          );
         }),
       );
       signal.throwIfAborted();

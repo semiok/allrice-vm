@@ -239,6 +239,12 @@ type CloseResult = {
   value: GoalView | null;
   commandResult?: CommandExecution;
 };
+type PauseIntent = { expected: GoalRef; line?: string };
+type ClosedActivation = {
+  scope: DEntryGoalScope;
+  joined: CloseResult;
+  pause?: PauseIntent;
+};
 type NativeAttempt = {
   id: string;
   nativeAttemptId: string;
@@ -266,9 +272,10 @@ type Activation = {
   activationView?: GoalView;
   closeValue?: GoalView;
   closeCommandResult?: CommandExecution;
+  pause?: PauseIntent;
+  pauseTask?: Promise<void>;
   start?: Promise<MutationResult>;
   closing?: Promise<CloseResult>;
-  joined?: CloseResult;
 };
 type RunLinux = ReturnType<typeof LinuxAccount.createLinuxAccountGuest>['run'];
 type ReadSession = (
@@ -493,7 +500,7 @@ export function installAccountGoalGuest(
 ) {
   if (!(ctx.goals as GoalService & { [guardInstalled]?: true })[guardInstalled])
     throw denied();
-  const activations = new Map<string, Activation>();
+  const activations = new Map<string, Activation | ClosedActivation>();
   const attempts = new WeakMap<
     Agent,
     { id: string; turn: number; cursor: number }
@@ -533,6 +540,11 @@ export function installAccountGoalGuest(
     };
     activations.set(scope.nativeSessionId, state);
     return state;
+  }
+
+  function currentActivation(id: string) {
+    const state = activations.get(id);
+    return state && !('joined' in state) ? state : undefined;
   }
 
   async function resolve(id: string, signal: AbortSignal, employeeId?: string) {
@@ -646,8 +658,8 @@ export function installAccountGoalGuest(
 
   function family(agent: Agent | undefined) {
     while (agent) {
-      const state = activations.get(agent.id);
-      if (state?.agent === agent && !state.joined) return state;
+      const state = currentActivation(agent.id);
+      if (state?.agent === agent) return state;
       const parentId = agent.session.header.parentSession;
       const parent = parentId && ctx.agents.get(parentId);
       if (!parent || !ctx.agents.isOwnedBy(agent.id, parent)) break;
@@ -661,7 +673,8 @@ export function installAccountGoalGuest(
     const state = family(ctx.agents.get(id as SessionId));
     if (!state) return input.runLinux(id, request, caller, joined);
     const signal = AbortSignal.any([caller, state.stop.signal]);
-    signal.throwIfAborted();
+    // Even if the Goal stopped during write registration, Linux owns the
+    // no-process receipt and must invoke the original startup-failure hook.
     const settlement = deferred<void>();
     state.effects.add(settlement.promise);
     void settlement.promise.then(
@@ -706,7 +719,7 @@ export function installAccountGoalGuest(
   ctx.on(
     'agent/assistant-stream',
     ({ agent, frame }) => {
-      if (activations.get(agent.id)?.agent !== agent) return;
+      if (currentActivation(agent.id)?.agent !== agent) return;
       if (frame.type === 'start')
         attempts.set(agent, {
           id: frame.attemptId,
@@ -724,7 +737,7 @@ export function installAccountGoalGuest(
   ctx.on(
     'agent/pre-step',
     async ({ agent, messages, turn, signal }, next) => {
-      const state = activations.get(agent.id);
+      const state = currentActivation(agent.id);
       const goals = messages.filter(({ source }) => source.kind === 'goal');
       const [message] = goals;
       if (!message && !state?.candidates.has(turn)) return next();
@@ -844,6 +857,7 @@ export function installAccountGoalGuest(
     const previous = activations.get(scope.nativeSessionId);
     if (previous && isDeepStrictEqual(previous.scope, scope)) {
       if (
+        'joined' in previous ||
         previous.stop.signal.aborted ||
         previous.line !== line ||
         !isDeepStrictEqual(previous.mutation, mutation)
@@ -852,7 +866,7 @@ export function installAccountGoalGuest(
       if (previous.start) return previous.start;
       throw denied();
     }
-    if (previous && !previous.joined) throw denied();
+    if (previous && !('joined' in previous)) throw denied();
     const state = newActivation(scope);
     state.mutation = mutation;
     state.line = line;
@@ -965,7 +979,7 @@ export function installAccountGoalGuest(
         wanted.kind !== 'compaction')
     )
       return null;
-    const state = activations.get(wanted.id);
+    const state = currentActivation(wanted.id);
     if (!state?.acceptedMutation || state.stop.signal.aborted) return null;
     const agent = ownAgent(state);
     const signal = AbortSignal.any([caller, state.stop.signal, input.lifetime]);
@@ -1023,6 +1037,53 @@ export function installAccountGoalGuest(
     return { agent, ref };
   }
 
+  function startPause(state: Activation, expected: GoalRef, line?: string) {
+    const pause = { expected, line };
+    if (state.pause) {
+      if (!isDeepStrictEqual(state.pause, pause)) throw denied();
+      return pause;
+    }
+    const { agent, ref } = pauseExpected(state, expected);
+    state.pause = pause;
+    state.pauseTask = (async () => {
+      const permit = {
+        agent,
+        operation: 'pause' as const,
+        args: ref,
+        signal: input.lifetime,
+        afterWrite(value: GoalView) {
+          state.closeValue = value;
+        },
+      };
+      if (line !== undefined)
+        state.closeCommandResult = await withCommandPermit(permit, () =>
+          executeCommand(agent, line, input.lifetime),
+        );
+      else withPermit(permit, () => ctx.goals.pause(agent, ref));
+      if (!state.closeValue) throw denied();
+    })();
+    void state.pauseTask.catch(() => {});
+    return pause;
+  }
+
+  function confirmPause(
+    joined: CloseResult,
+    observed: PauseIntent | undefined,
+    required: PauseIntent,
+  ) {
+    if (
+      !isDeepStrictEqual(observed, required) ||
+      joined.value?.phase !== 'paused' ||
+      joined.value.activation !== 'disarmed' ||
+      joined.value.id !== required.expected.id ||
+      joined.value.revision !== required.expected.revision + 1 ||
+      (required.line !== undefined &&
+        joined.commandResult?.result.kind !== 'success')
+    )
+      throw denied();
+    return joined;
+  }
+
   function fenceFamily(state: Activation, force: boolean) {
     if (force) state.forceClose = true;
     if (!state.agent || state.mutationCursor === undefined) return;
@@ -1038,13 +1099,19 @@ export function installAccountGoalGuest(
     state.forceApplied = true;
     agent.cancel({ kind: 'user' }, { keepInbox: true });
     const subagents = ctx.get('subagents');
-    if (
-      subagents &&
-      ctx.agents
-        .list()
-        .some((child) => child !== agent && family(child) === state)
-    ) {
-      state.childDrain = subagents.drainDescendants([agent]);
+    const children = ctx.agents
+      .list()
+      .filter(
+        (child) =>
+          child.session.header.parentSession === agent.id &&
+          child.session.header.origin === 'subagent' &&
+          ctx.agents.isOwnedBy(child.id, agent),
+      )
+      .map((child) => child.id);
+    if (subagents && children.length) {
+      // Native selected release joins those subtrees without closing future
+      // delegation on the parent Agent after this Goal is gone.
+      state.childDrain = subagents.drainChildren(agent, children);
       // rc.2 removes a resident child after failed handle disposal too.
       // Keep the first unknown join even after the registry entry disappears.
       void state.childDrain.catch(() => {
@@ -1062,20 +1129,34 @@ export function installAccountGoalGuest(
       disposition !== 'revoke'
     )
       throw denied();
-    let state = activations.get(scope.nativeSessionId);
-    if (state && !isDeepStrictEqual(state.scope, scope)) {
-      if (!state.joined) throw denied();
-      state = undefined;
+    if (disposition === 'pause' && !expected) throw denied();
+    const requested =
+      disposition === 'pause' && expected ? { expected, line } : undefined;
+    const entry = activations.get(scope.nativeSessionId);
+    let state: Activation | undefined;
+    if (entry && 'joined' in entry) {
+      if (isDeepStrictEqual(entry.scope, scope))
+        return requested
+          ? confirmPause(entry.joined, entry.pause, requested)
+          : entry.joined;
+    } else if (entry) {
+      if (!isDeepStrictEqual(entry.scope, scope)) throw denied();
+      state = entry;
     }
     if (!state) {
       if (disposition === 'natural') return null;
       if (disposition === 'pause') throw denied();
       state = newActivation(scope);
     }
-    if (state.joined) return state.joined;
     if (state.closing) {
       if (disposition === 'revoke') fenceFamily(state, true);
-      return state.closing;
+      if (!requested) return state.closing;
+      const retiring = state;
+      startPause(retiring, requested.expected, requested.line);
+      fenceFamily(retiring, true);
+      return state.closing.then((joined) =>
+        confirmPause(joined, retiring.pause, requested),
+      );
     }
     if (disposition === 'natural' && !state.stop.signal.aborted) {
       if (!state.agent || state.mutationCursor === undefined) return null;
@@ -1087,10 +1168,7 @@ export function installAccountGoalGuest(
       )
         return null;
     }
-    const pause =
-      disposition === 'pause' && !state.stop.signal.aborted
-        ? pauseExpected(state, expected)
-        : undefined;
+    if (requested && !state.pause) pauseExpected(state, requested.expected);
 
     // Publish the cutoff before waiting for an in-flight authorization,
     // durability checkpoint, model stream or A2 namespace.
@@ -1098,24 +1176,8 @@ export function installAccountGoalGuest(
     state.ready.resolve(false);
     const retiring = state;
     fenceFamily(retiring, disposition !== 'natural');
+    if (requested) startPause(retiring, requested.expected, requested.line);
     retiring.closing = (async () => {
-      if (pause) {
-        const { agent, ref } = pause;
-        const permit = {
-          agent,
-          operation: 'pause' as const,
-          args: ref,
-          signal: input.lifetime,
-          afterWrite(value: GoalView) {
-            retiring.closeValue = value;
-          },
-        };
-        if (line !== undefined)
-          retiring.closeCommandResult = await withCommandPermit(permit, () =>
-            executeCommand(agent, line, input.lifetime),
-          );
-        else withPermit(permit, () => ctx.goals.pause(agent, ref));
-      }
       await retiring.start?.catch(() => {});
       fenceFamily(retiring, false);
       let receipts: DEntryGoalRoundReceipt[] = [];
@@ -1138,11 +1200,13 @@ export function installAccountGoalGuest(
               (child) =>
                 child !== agent &&
                 family(child) === retiring &&
-                child.status !== 'idle',
+                (retiring.forceClose || child.status !== 'idle'),
             )
         )
           throw denied();
         await confirmMutation(retiring, input.lifetime);
+        const pauseTask = retiring.pauseTask;
+        await pauseTask;
         const events = await durable(
           agent,
           retiring.mutationCursor,
@@ -1152,6 +1216,7 @@ export function installAccountGoalGuest(
           ownAgent(retiring) !== agent ||
           agent.status !== 'idle' ||
           retiring.childDrain !== childDrain ||
+          retiring.pauseTask !== pauseTask ||
           retiring.joinUnconfirmed
         )
           throw denied();
@@ -1174,17 +1239,29 @@ export function installAccountGoalGuest(
           joined: true,
         },
       };
-      return (retiring.joined = {
+      const joined = {
         receipt,
         value: retiring.closeValue ?? null,
         ...(retiring.closeCommandResult && {
           commandResult: retiring.closeCommandResult,
         }),
+      };
+      // Keep only the exact receipt for retransmission. The original Agent,
+      // its effects and live round candidates leave the activation map here.
+      activations.set(scope.nativeSessionId, {
+        scope,
+        joined,
+        pause: retiring.pause,
       });
+      return joined;
     })().finally(() => {
       retiring.closing = undefined;
     });
-    return retiring.closing;
+    return requested
+      ? retiring.closing.then((joined) =>
+          confirmPause(joined, retiring.pause, requested),
+        )
+      : retiring.closing;
   }
 
   return {

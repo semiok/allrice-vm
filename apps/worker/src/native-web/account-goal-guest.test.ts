@@ -113,7 +113,7 @@ async function fixture(
     whenIdle: () => lifecycle.wait,
   } as unknown as Agent;
   Object.assign(agent, { ctx: createScope(ctx, agent).ctx });
-  await ctx.agents.register(agent);
+  const detachAgent = await ctx.agents.register(agent);
   ctx.provide('sessionController', {
     resolveAgent: async () => ({ agent }),
   } as unknown as Context['sessionController']);
@@ -150,7 +150,36 @@ async function fixture(
     ...overrides,
   });
   const native = agentEvents(ctx, agent);
-  return { ctx, guest, scope, agent, session, native, lifecycle, signal };
+  return {
+    ctx,
+    guest,
+    scope,
+    agent,
+    session,
+    native,
+    lifecycle,
+    signal,
+    detachAgent,
+  };
+}
+
+function addChild(f: Awaited<ReturnType<typeof fixture>>, parent: Agent) {
+  const session = f.ctx.sessions.create(SessionId(randomUUID()), {
+    meta: {
+      cwd: f.session.header.cwd,
+      origin: 'subagent',
+      parentSession: parent.id,
+      delegationDepth: (parent.session.header.delegationDepth ?? 0) + 1,
+    },
+  });
+  const child = {
+    id: session.id,
+    session,
+    status: 'running',
+    ctx: f.ctx,
+  } as unknown as Agent;
+  const detach = f.ctx.agents.enter(child, parent);
+  return { child, detach };
 }
 
 it('denies unscoped native writes and executes one authorized stock /goal command', async () => {
@@ -222,6 +251,24 @@ it('denies unscoped native writes and executes one authorized stock /goal comman
       value: { phase: 'paused', activation: 'disarmed' },
       commandResult: { result: { kind: 'success' } },
     });
+    await f.detachAgent();
+    expect(ctx.agents.get(agent.id)).toBeUndefined();
+    expect(
+      guest.close({
+        scope,
+        disposition: 'pause',
+        expected: { id: original.value.id, revision: original.value.revision },
+        line: '/goal pause',
+      }),
+    ).toBe(closed);
+    expect(() =>
+      guest.close({
+        scope,
+        disposition: 'pause',
+        expected: { id: original.value.id, revision: original.value.revision },
+        line: '/goal PAUSE',
+      }),
+    ).toThrow('D_ENTRY_ACCOUNT_GOAL_NOT_ADMITTED');
   } finally {
     await ctx.fiber.dispose();
   }
@@ -479,28 +526,17 @@ it('escalates a natural family join and retains failed descendant teardown after
   const joining = gate();
   const joined = gate();
   const f = await fixture();
-  const session = f.ctx.sessions.create(SessionId(randomUUID()), {
-    meta: {
-      cwd: f.session.header.cwd,
-      origin: 'subagent',
-      parentSession: f.agent.id,
-      delegationDepth: 1,
+  const { child, detach } = addChild(f, f.agent);
+  const drainChildren = vi.fn(
+    async (root: Agent, children: readonly SessionId[]) => {
+      expect(root).toBe(f.agent);
+      expect(children).toEqual([child.id]);
+      await detach();
+      throw Error('native child handle teardown unconfirmed');
     },
-  });
-  const child = {
-    id: session.id,
-    session,
-    status: 'running',
-    ctx: f.ctx,
-  } as unknown as Agent;
-  const detach = f.ctx.agents.enter(child, f.agent);
-  const drainDescendants = vi.fn(async (roots: Agent[]) => {
-    expect(roots).toEqual([f.agent]);
-    await detach();
-    throw Error('native child handle teardown unconfirmed');
-  });
+  );
   f.ctx.provide('subagents', {
-    drainDescendants,
+    drainChildren,
     async waitForChildren() {
       joining.open();
       await joined.ready;
@@ -520,23 +556,201 @@ it('escalates a natural family join and retains failed descendant teardown after
     );
     f.ctx.goals.disarm(f.agent);
     const natural = f.guest.close({ scope: f.scope, disposition: 'natural' });
-    const unconfirmed = expect(natural).rejects.toThrow(
-      'native child handle teardown unconfirmed',
-    );
+    const failed = Promise.resolve(natural).catch((error: unknown) => error);
     await joining.ready;
     expect(f.guest.close({ scope: f.scope, disposition: 'revoke' })).toBe(
       natural,
     );
-    expect(drainDescendants).toHaveBeenCalledOnce();
+    expect(drainChildren).toHaveBeenCalledOnce();
     joined.open();
-    await unconfirmed;
+    expect(await failed).toMatchObject({
+      message: 'native child handle teardown unconfirmed',
+    });
     expect(f.ctx.agents.get(child.id)).toBeUndefined();
     await expect(
       f.guest.close({ scope: f.scope, disposition: 'revoke' }),
     ).rejects.toThrow('native child handle teardown unconfirmed');
-    expect(drainDescendants).toHaveBeenCalledOnce();
+    expect(drainChildren).toHaveBeenCalledOnce();
   } finally {
     joined.open();
+    await f.ctx.fiber.dispose();
+  }
+});
+
+it('runs the original A2 write-finish hook when the Goal closes during registration', async () => {
+  const toolJoined = gate();
+  const finish = vi.fn(async () => {});
+  const linux = vi.fn<
+    Parameters<typeof installAccountGoalGuest>[1]['runLinux']
+  >(async (_id, _request, active, startupFailureJoined) => {
+    expect(active.aborted).toBe(true);
+    await startupFailureJoined?.();
+    throw active.reason;
+  });
+  const f = await fixture({ runLinux: linux });
+  try {
+    await f.guest.mutate(
+      {
+        scope: f.scope,
+        mutation: {
+          operation: 'create',
+          objective: 'Settle the registered write',
+        },
+      },
+      f.signal,
+    );
+    f.lifecycle.status = 'running';
+    f.lifecycle.wait = toolJoined.ready;
+    const closing = f.guest.close({ scope: f.scope, disposition: 'revoke' });
+    await expect(
+      f.guest.runLinux(
+        f.agent.id,
+        { entry: 'shell', command: 'fixture never executes', readOnly: false },
+        f.signal,
+        finish,
+      ),
+    ).rejects.toThrow('D_ENTRY_ACCOUNT_GOAL_NOT_ADMITTED');
+    expect(linux).toHaveBeenCalledOnce();
+    expect(finish).toHaveBeenCalledOnce();
+    f.lifecycle.status = 'idle';
+    toolJoined.open();
+    expect(await closing).toMatchObject({
+      receipt: { join: { joined: true } },
+    });
+  } finally {
+    toolJoined.open();
+    await f.ctx.fiber.dispose();
+  }
+});
+
+it('joins the selected child tree and leaves the original parent open for later work', async () => {
+  const entered = gate();
+  const released = gate();
+  const f = await fixture();
+  const direct = addChild(f, f.agent);
+  const deeper = addChild(f, direct.child);
+  const second = addChild(f, f.agent);
+  const drainDescendants = vi.fn();
+  const drainChildren = vi.fn(
+    async (parent: Agent, ids: readonly SessionId[]) => {
+      expect(parent).toBe(f.agent);
+      expect(new Set(ids)).toEqual(new Set([direct.child.id, second.child.id]));
+      entered.open();
+      await released.ready;
+      await deeper.detach();
+      await direct.detach();
+      await second.detach();
+    },
+  );
+  f.ctx.provide('subagents', {
+    drainChildren,
+    drainDescendants,
+    waitForChildren: async () => false,
+  } as unknown as Context['subagents']);
+  try {
+    await f.guest.mutate(
+      {
+        scope: f.scope,
+        mutation: {
+          operation: 'create',
+          objective: 'Join only the owned tree',
+        },
+      },
+      f.signal,
+    );
+    let settled = false;
+    const close = Promise.resolve(
+      f.guest.close({
+        scope: f.scope,
+        disposition: 'revoke',
+      }),
+    ).then((receipt) => {
+      settled = true;
+      return receipt;
+    });
+    await entered.ready;
+    expect(settled).toBe(false);
+    released.open();
+    expect(await close).toMatchObject({ receipt: { join: { joined: true } } });
+    expect(drainChildren).toHaveBeenCalledOnce();
+    expect(drainDescendants).not.toHaveBeenCalled();
+    const later = addChild(f, f.agent);
+    try {
+      await f.ctx.agents.announce(later.child, 'startup');
+      expect(f.ctx.agents.isOwnedBy(later.child.id, f.agent)).toBe(true);
+    } finally {
+      await later.detach();
+    }
+  } finally {
+    released.open();
+    await f.ctx.fiber.dispose();
+  }
+});
+
+it('answers a stored pause only when the exact native pause succeeded', async () => {
+  const f = await fixture();
+  try {
+    const original = await f.guest.mutate(
+      {
+        scope: f.scope,
+        mutation: { operation: 'create', objective: 'Prove the pause outcome' },
+      },
+      f.signal,
+    );
+    await f.guest.close({ scope: f.scope, disposition: 'revoke' });
+    expect(() =>
+      f.guest.close({
+        scope: f.scope,
+        disposition: 'pause',
+        expected: { id: original.value.id, revision: original.value.revision },
+        line: '/goal pause',
+      }),
+    ).toThrow('D_ENTRY_ACCOUNT_GOAL_NOT_ADMITTED');
+  } finally {
+    await f.ctx.fiber.dispose();
+  }
+});
+
+it('honors the exact native pause while a natural close is joining', async () => {
+  const started = gate();
+  const released = gate();
+  const f = await fixture();
+  f.ctx.provide('subagents', {
+    async waitForChildren() {
+      started.open();
+      await released.ready;
+      return true;
+    },
+  } as unknown as Context['subagents']);
+  try {
+    const original = await f.guest.mutate(
+      {
+        scope: f.scope,
+        mutation: {
+          operation: 'create',
+          objective: 'Confirm the exact pending pause',
+        },
+      },
+      f.signal,
+    );
+    f.ctx.goals.disarm(f.agent);
+    const natural = f.guest.close({ scope: f.scope, disposition: 'natural' });
+    await started.ready;
+    const pause = f.guest.close({
+      scope: f.scope,
+      disposition: 'pause',
+      expected: { id: original.value.id, revision: original.value.revision },
+      line: '/goal pause',
+    });
+    released.open();
+    const result = await pause;
+    expect(await natural).toBe(result);
+    expect(result).toMatchObject({
+      value: { phase: 'paused', activation: 'disarmed' },
+      commandResult: { result: { kind: 'success' } },
+    });
+  } finally {
+    released.open();
     await f.ctx.fiber.dispose();
   }
 });

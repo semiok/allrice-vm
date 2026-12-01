@@ -46,11 +46,13 @@ import {
   appendsGoalRound,
   closedGoalEvidence,
   goalEvidence,
+  goalPauseIntent,
   goalRetirement,
   matchesGoalMutation,
   newGoalEvidence,
   sameGoalScope,
   splitGoalAttempt,
+  type DEntryGoalPauseIntent,
   type GoalEvidence,
 } from './d-entry-goal-evidence.ts';
 import { DataAccessError } from './data.ts';
@@ -59,6 +61,7 @@ import { getEmployeeInstance } from './employees/employee-instances.ts';
 export {
   dEntryGoalRoundFromModelReceipt,
   dEntryGoalRunId,
+  type DEntryGoalPauseIntent,
 } from './d-entry-goal-evidence.ts';
 
 type Source = 'prompt' | 'schedule' | 'goal';
@@ -181,6 +184,7 @@ export type DEntryGoalActivation = Readonly<{
   state: DEntryTaskQueueState;
   mutation: DEntryGoalMutationReceipt | null;
   rounds: readonly DEntryGoalRoundReceipt[];
+  pause: DEntryGoalPauseIntent | null;
 }>;
 export type DEntryGoalSettlement = 'settled' | 'pending' | 'unverified';
 
@@ -464,6 +468,10 @@ function goalActivation(row: Row): DEntryGoalActivation | null {
         state: row.state,
         mutation: evidence.mutation,
         rounds: evidence.rounds,
+        pause:
+          evidence.pause && sameGoalScope(evidence.pause.scope, scope)
+            ? evidence.pause
+            : null,
       }
     : null;
 }
@@ -642,6 +650,16 @@ async function currentGoal(
       and cursor is not distinct from ${row.native_cursor}::bigint
     for share`;
   if (!fence) return null;
+  await assertGoalRowLogin(tx, host, scope, row);
+  return { row, evidence };
+}
+
+async function assertGoalRowLogin(
+  tx: TransactionSql,
+  host: DEntryTaskHost,
+  scope: DEntryGoalScope,
+  row: Row,
+) {
   const origin = await readDEntryEmployeeSessionOrigin(
     { ...host, nativeSessionId: scope.nativeSessionId },
     tx,
@@ -654,7 +672,6 @@ async function currentGoal(
   )
     return deny();
   await assertGoalLogin(tx, host, origin.binding, scope.loginSessionId);
-  return { row, evidence };
 }
 
 function hasGoalRetirement(row: Row, scope: DEntryGoalScope) {
@@ -1217,17 +1234,37 @@ export function createDEntryTaskQueue(
     async fenceGoalClose(
       host: DEntryTaskHost,
       activation: DEntryGoalActivation,
+      pause?: Omit<DEntryGoalPauseIntent, 'scope'>,
     ) {
       const { scope } = activation;
       if (!sameDEntryAccountHost(host, scope.host)) return false;
+      const intent = pause && goalPauseIntent.parse({ ...pause, scope });
       return Boolean(
         await hostTransaction(host, async (writer) => {
           const { tx } = writer;
           const row = await lockGoal(tx, scope);
           if (!row) return false;
-          if (row.state === 'uncertain') return true;
+          const evidence = goalEvidence.safeParse(row.input.goal).data;
+          if (evidence?.pause) return isDeepStrictEqual(evidence.pause, intent);
+          if (row.state === 'uncertain') return !intent;
+          if (intent) {
+            if (
+              (row.state !== 'dispatching' && row.state !== 'running') ||
+              !evidence ||
+              evidence.close ||
+              evidence.mutation?.goalId !== intent.expected.id ||
+              evidence.mutation.revision !== intent.expected.revision
+            )
+              return false;
+            await assertGoalRowLogin(tx, host, scope, row);
+          }
           const [fenced] = await tx<Row[]>`
           update allrice_d_entry_task_queue set state='uncertain', updated_at=clock_timestamp()
+            ${
+              intent && evidence
+                ? tx`, input=jsonb_set(input, '{goal}', ${tx.json({ ...evidence, pause: intent })})`
+                : tx``
+            }
           where id=${row.id} returning *`;
           if (!fenced) throw Error('D_ENTRY_TASK_QUEUE_LOST_TRANSITION');
           await advance(writer, row, fenced);
@@ -1262,6 +1299,7 @@ export function createDEntryTaskQueue(
       host: DEntryTaskHost,
       activation: DEntryGoalActivation,
       proof: DEntryGoalCloseReceipt,
+      disposition?: 'natural' | 'pause' | 'revoke',
     ): Promise<DEntryGoalSettlement> {
       const receipt = DEntryGoalCloseReceiptSchema.parse(proof);
       const { scope } = receipt;
@@ -1277,11 +1315,17 @@ export function createDEntryTaskQueue(
           const [finished] = await tx`
             select q.id from allrice_d_entry_task_queue q
             where ${exactGoalScope(tx, scope)} and q.state='failed'
+              and (${disposition === 'pause'} or jsonb_typeof(q.input->'goal'->'pause') is distinct from 'object')
               and q.input->'goal'->'close'=${tx.json(receipt)}`;
           return finished ? ('settled' as const) : null;
         }
         const evidence = goalEvidence.safeParse(row.input.goal).data;
-        if (!evidence || !hasGoalFirstAcceptance(row, evidence)) return null;
+        if (
+          !evidence ||
+          !hasGoalFirstAcceptance(row, evidence) ||
+          (evidence.pause && disposition !== 'pause')
+        )
+          return null;
         const closed = closedGoalEvidence(scope, evidence, receipt);
         return closed ? settleGoalEvidence(tx, host, row, scope, closed) : null;
       });

@@ -775,6 +775,159 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     ).not.toBeNull();
   });
 
+  it.each(['exact', 'missing', 'other organization'] as const)(
+    'Goal physical-stop recovery after epoch advancement requires an %s terminal audit',
+    async (evidence) => {
+      const f = await setup();
+      const { db } = isolated;
+      const host = f.initial;
+      const queue = createDEntryTaskQueue(db, f.hostStore);
+      const goal = (await queue.reserveGoal(
+        host,
+        f.context,
+        f.a,
+        goalRequest(),
+        signal,
+      ))!;
+      const jobId = (await f.hostStore.read(host.personId))!.jobId!;
+      const write = randomUUID();
+      await f.hostStore.withWriter(host, ({ tx }) =>
+        recordDEntryA2Write(tx, host, jobId, f.a, write),
+      );
+      const auditId = randomUUID();
+      await db.begin(async (tx) => {
+        await tx`update person_virtual_machines set phase='stopped',
+          stopped_at=clock_timestamp(), egress_receipt=null
+          where person_id=${host.personId}`;
+        if (evidence !== 'missing') {
+          await tx`insert into person_vm_audit
+            (vm_id,person_id,organization_id,lease_epoch,request_id,action,result)
+            values (${host.vmId},${host.personId},
+              ${evidence === 'exact' ? host.organizationId : randomUUID()},
+              ${host.leaseEpoch},${auditId},'stop','succeeded')`;
+        }
+      });
+      const proof = {
+        kind: 'vm-stopped' as const,
+        host,
+        receiptId: host.generation,
+      };
+      const nextVm = {
+        ...host,
+        instanceId: randomUUID(),
+        leaseEpoch: host.leaseEpoch + 1,
+      };
+      await db`update person_virtual_machines set phase='running',
+        instance_id=${nextVm.instanceId}, lease_epoch=${nextVm.leaseEpoch},
+        stopped_at=null, egress_receipt='{}' where person_id=${host.personId}`;
+
+      expect(
+        await f.hostStore.confirmStopped({
+          ...proof,
+          host: { ...host, instanceId: nextVm.instanceId },
+        }),
+      ).toBe(false);
+      expect((await f.hostStore.read(host.personId))?.phase).toBe('running');
+      expect(await f.hostStore.confirmStopped(proof)).toBe(true);
+      const [row] =
+        await db`select input->'retired' as retired from allrice_d_entry_task_queue
+        where id=${goal.scope.executionId}`;
+      const [a2] =
+        await db`select completion_kind,stop_receipt from allrice_d_entry_a2_write_operations
+        where operation_id=${write}`;
+      if (evidence === 'exact') {
+        expect(row?.retired).toEqual({
+          generation: host.generation,
+          vmId: host.vmId,
+          instanceId: host.instanceId,
+          leaseEpoch: host.leaseEpoch,
+          kind: 'vm-stopped',
+          jobId,
+          receiptId: auditId,
+        });
+        expect(a2).toEqual({
+          completion_kind: 'vm-stopped',
+          stop_receipt: auditId,
+        });
+      } else {
+        expect(row?.retired).toBeNull();
+        expect(a2).toEqual({ completion_kind: null, stop_receipt: null });
+      }
+      const successor = await f.hostStore.reserve(nextVm);
+      expect(successor.kind).toBe('launch');
+      const next = successor.record.key;
+      await f.hostStore.registerJob(next, randomUUID());
+      const [original] = await f.hostStore.readRecoveryCandidates(next);
+      expect(original?.executionId).toBe(goal.scope.executionId);
+      await f.hostStore.recordRecovery(next, original!, {
+        state: 'needs-reconciliation',
+      });
+      await f.hostStore.publishReady(next);
+      expect(await queue.settleRetiredGoals(next, signal)).toBe(
+        evidence === 'exact' ? 1 : 0,
+      );
+      expect(await f.hostStore.confirmStopped(proof)).toBe(false);
+      expect((await f.hostStore.read(host.personId))?.key).toEqual(next);
+    },
+  );
+
+  it('Goal preserves the exact pause intent when the Worker loses its Guest call', async () => {
+    const f = await setup();
+    const host = f.initial;
+    const queue = createDEntryTaskQueue(isolated.db, f.hostStore);
+    const activation = (await queue.reserveGoal(
+      host,
+      f.context,
+      f.a,
+      goalRequest(),
+      signal,
+    ))!;
+    const mutation = goalMutation(activation);
+    expect(await queue.recordGoalMutation(host, activation, mutation)).toBe(
+      true,
+    );
+    const pause = {
+      expected: { id: mutation.goalId, revision: mutation.revision },
+      line: '/goal pause',
+    };
+    expect(
+      await queue.fenceGoalClose(host, activation, {
+        ...pause,
+        expected: { ...pause.expected, revision: pause.expected.revision + 1 },
+      }),
+    ).toBe(false);
+    expect(await queue.fenceGoalClose(host, activation, pause)).toBe(true);
+
+    const reloaded = createDEntryTaskQueue(isolated.db, f.hostStore);
+    const [ticket] = await reloaded.listGoalActivations(host);
+    expect(ticket).toMatchObject({
+      state: 'uncertain',
+      pause: { ...pause, scope: activation.scope },
+    });
+    expect(await reloaded.fenceGoalClose(host, ticket!)).toBe(false);
+    expect(
+      await reloaded.fenceGoalClose(host, ticket!, {
+        ...pause,
+        line: '/goal stop',
+      }),
+    ).toBe(false);
+    expect(await reloaded.fenceGoalClose(host, ticket!, pause)).toBe(true);
+
+    const close: DEntryGoalCloseReceipt = {
+      scope: activation.scope,
+      mutation,
+      acceptance: { kind: 'none' },
+      join: { receiptId: randomUUID(), joined: true },
+    };
+    expect(await reloaded.settleGoal(host, ticket!, close, 'revoke')).toBe(
+      'unverified',
+    );
+    expect(await f.state(activation.scope.executionId)).toBe('uncertain');
+    expect(await reloaded.settleGoal(host, ticket!, close, 'pause')).toBe(
+      'settled',
+    );
+  });
+
   it('keeps A4 capacity and the A3 fence until the original and delegated A5 effects settle', async () => {
     const f = await setup();
     const { db } = isolated;

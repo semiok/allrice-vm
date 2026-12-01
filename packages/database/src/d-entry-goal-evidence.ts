@@ -6,6 +6,7 @@ import {
   DEntryGoalMutationSchema,
   DEntryGoalMutationReceiptSchema,
   DEntryGoalRoundReceiptSchema,
+  DEntryGoalScopeSchema,
   D_ENTRY_GOAL_MAX_ROUNDS,
   UuidSchema,
   sameDEntryAccountHost,
@@ -25,12 +26,23 @@ const modelAttempt = DEntryGoalModelReceiptSchema.pick({
   nativeInstanceId: true,
 });
 
+export const goalPauseIntent = z.strictObject({
+  scope: DEntryGoalScopeSchema,
+  expected: z.strictObject({
+    id: z.string().min(1).max(256),
+    revision: z.int().positive(),
+  }),
+  line: z.string().min(1).optional(),
+});
+export type DEntryGoalPauseIntent = Readonly<z.infer<typeof goalPauseIntent>>;
+
 export const goalEvidence = z.strictObject({
   request: DEntryGoalMutationSchema,
   mutation: DEntryGoalMutationReceiptSchema.nullable(),
   rounds: z.array(DEntryGoalRoundReceiptSchema).max(D_ENTRY_GOAL_MAX_ROUNDS),
   modelAttempts: z.array(modelAttempt),
   close: DEntryGoalCloseReceiptSchema.nullable(),
+  pause: goalPauseIntent.nullable().default(null),
 });
 export type GoalEvidence = z.infer<typeof goalEvidence>;
 
@@ -40,6 +52,8 @@ export const goalRetirement = z.strictObject({
   instanceId: UuidSchema,
   leaseEpoch: z.number().int().positive(),
   receiptId: z.string().min(1).max(256),
+  kind: z.enum(['job-joined', 'vm-stopped']).optional(),
+  jobId: z.string().min(1).max(256).nullable().optional(),
 });
 
 export function newGoalEvidence(mutation: DEntryGoalMutation): GoalEvidence {
@@ -49,6 +63,7 @@ export function newGoalEvidence(mutation: DEntryGoalMutation): GoalEvidence {
     rounds: [],
     modelAttempts: [],
     close: null,
+    pause: null,
   };
 }
 
