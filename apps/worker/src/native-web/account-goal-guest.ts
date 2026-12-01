@@ -566,8 +566,18 @@ export function installAccountGoalGuest(
       signal,
     });
     try {
+      // rc.2 JSONL emits the root's omitted delegation depth as zero.
+      // Keep the full remaining immutable header and exact inherited cut.
+      const liveHeader = {
+        ...session.header,
+        delegationDepth: session.header.delegationDepth ?? 0,
+      };
+      const storedHeader = {
+        ...stored.header,
+        delegationDepth: stored.header.delegationDepth ?? 0,
+      };
       if (
-        !isDeepStrictEqual(stored.header, session.header) ||
+        !isDeepStrictEqual(storedHeader, liveHeader) ||
         stored.inheritedEventCount !== session.inheritedEventCount ||
         from < stored.inheritedEventCount
       )

@@ -125,7 +125,10 @@ async function fixture(
   ctx.provide('sessionPersistence', {
     async open() {
       return {
-        header: session.header,
+        header: {
+          ...session.header,
+          delegationDepth: session.header.delegationDepth ?? 0,
+        },
         inheritedEventCount: session.inheritedEventCount,
         read: async (from: number) => ({ events: stored.slice(from) }),
         close: async () => {},
@@ -489,7 +492,7 @@ it('escalates a natural family join and retains failed descendant teardown after
     session,
     status: 'running',
     ctx: f.ctx,
-  } as Agent;
+  } as unknown as Agent;
   const detach = f.ctx.agents.enter(child, f.agent);
   const drainDescendants = vi.fn(async (roots: Agent[]) => {
     expect(roots).toEqual([f.agent]);
