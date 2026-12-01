@@ -1118,7 +1118,8 @@ export function createDEntryTaskQueue(
         const [row] = await tx<
           { queued: number; active: number; uncertain: number }[]
         >`
-          select (count(*) filter (where state='queued'))::integer as queued,
+          select (count(*) filter (where state='queued'
+              and (source<>'goal' or native_attempt_id is not null)))::integer as queued,
             (count(*) filter (where state in ${tx(active)}))::integer as active,
             (count(*) filter (where state='uncertain'))::integer as uncertain
           from allrice_d_entry_task_queue where person_id=${host.personId}

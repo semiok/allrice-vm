@@ -517,6 +517,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     });
     await expect(update('goal', sessionId)).resolves.toEqual([{ id: task.id }]);
     expect((await f.queue.read(f.context)).tasks).toEqual([]);
+    expect(await f.queue.readHostActivity(f.initial)).toEqual({
+      queued: 0,
+      active: 0,
+      uncertain: 0,
+    });
     await expect(f.queue.cancel(f.context, task.id)).rejects.toMatchObject({
       code: 'not_found',
     });
