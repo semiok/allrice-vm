@@ -21,7 +21,11 @@ import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
 import { stripVTControlCharacters } from 'node:util';
 import { expect, vi } from 'vitest';
-import type { DEntryIdentity, RequestContext } from '@allrice/contracts';
+import {
+  accountNativeProfileRestrictions,
+  type DEntryIdentity,
+  type RequestContext,
+} from '@allrice/contracts';
 import { readReleasedGuestProfile } from '../d-entry/released-profile.js';
 import {
   PersonVmError,
@@ -36,7 +40,6 @@ import {
 } from '../../../../packages/person-vm/src/native-web-auth.ts';
 import { runCommand } from '../../../../packages/person-vm/src/process.ts';
 import {
-  accountNativeProfileRestrictions,
   dEntryNativePublicUrl,
   prepareNativeWebLaunch,
   type NativeWebLaunch,
@@ -161,7 +164,7 @@ export async function setupNativeWebFixture(
     lifetime: AbortController,
   ) => void,
   isolated?: {
-    accountRestrictions?: true;
+    accountHost?: true;
     resetProbe?: boolean;
     onPublicationDiagnostic?: (text: string) => void;
     nativeToolEvidenceProbe?: string;
@@ -204,7 +207,13 @@ export async function setupNativeWebFixture(
   const head = execFileSync('git', ['rev-parse', 'HEAD'], {
     encoding: 'utf8',
   }).trim();
-  await producer.prepareEmployeeWebServiceArtifact(release, head);
+  await producer.prepareEmployeeWebServiceArtifact(
+    release,
+    head,
+    undefined,
+    !isolated?.accountHost,
+    isolated?.accountHost ? accountNativeProfileRestrictions : [],
+  );
   const artifact = await readFile(join(release, 'artifact.json'));
   const seal = Object.freeze({
     directory: release,
@@ -252,14 +261,37 @@ export async function setupNativeWebFixture(
     nativeMemoryEnabled: isolated?.nativeMemoryEnabled,
     principalProfile,
     employeeInstructions: isolated?.employeeInstructions,
+    ...(isolated?.accountHost && {
+      account: {
+        host: { ...binding, generation: randomUUID() },
+        profiles: [principalProfile],
+        presets: [],
+        seal: { runtimeDigest: '1'.repeat(64), bwrapSha256: '2'.repeat(64) },
+        secret: '3'.repeat(64),
+      },
+    }),
   };
+  const accountModel: NativeWebModelAdapter | undefined = isolated?.accountHost
+    ? {
+        origin: 'http://127.0.0.1:1',
+        capability: 'q'.repeat(43),
+        provider: 'openai-codex',
+        model: 'fixture-codex',
+        modelInfo: {
+          provider: 'openai-codex',
+          id: 'fixture-codex',
+          name: 'fixture-codex',
+          inputModalities: ['text'],
+        },
+      }
+    : undefined;
   const launch = launchOnTestHost(
     await prepareNativeWebLaunch(
       configuration,
       binding,
       profile,
       undefined,
-      managedModel,
+      managedModel ?? accountModel,
     ),
   );
   const bootGate = join(root, 'native-startup-gate.mjs');
@@ -275,15 +307,22 @@ export async function setupNativeWebFixture(
         file.path === join(dshHome, 'native-web/owner.patch.json')
       ) {
         const patch = JSON.parse(contents);
-        if (isolated.accountRestrictions) {
-          patch.push(...accountNativeProfileRestrictions, {
-            insert: [
-              {
-                id: 'fixture-a2-shell',
-                name: pathToFileURL(managedShell).href,
-              },
-            ],
-          });
+        if (isolated.accountHost) {
+          // Replace the Linux-only Guest control module. Keep the restrictions
+          // assembled by the production account launcher intact.
+          const entries: { id: string; name: string }[] = patch.flatMap(
+            ({ insert }: { insert?: { id: string; name: string }[] }) =>
+              insert ?? [],
+          );
+          const control = entries.find(
+            ({ id }) => id === 'allrice-account-guest-control',
+          );
+          if (
+            control?.name !==
+            'file:///run/allrice-stage-a/account-guest-control.js'
+          )
+            throw Error('Expected the production account Guest control module');
+          control.name = pathToFileURL(managedShell).href;
         }
         if (isolated.terminalIdleTimeoutMs !== undefined) {
           // The native activity hook supports zsh and Bash 4.4+, not
@@ -321,7 +360,7 @@ export async function setupNativeWebFixture(
     }
   }
   await stage(launch);
-  if (isolated?.accountRestrictions)
+  if (isolated?.accountHost)
     await writeFile(
       managedShell,
       `import { AsyncLocalStorage } from 'node:async_hooks';
@@ -331,6 +370,7 @@ export async function setupNativeWebFixture(
          await ctx.plugin(createAccountShellExecutor(shell, new AsyncLocalStorage(), {
            async run() { throw Error('No Linux execution in the account startup fixture'); },
          }));
+         ctx.provide('allriceAccountGuestReady', true);
        }`,
       { mode: 0o600 },
     );
@@ -656,6 +696,7 @@ export async function setupNativeWebFixture(
   const current = vi.fn<PersonVmPort['assertCurrentBinding']>(async () => {});
   prepareScope?.(scope, lifetime);
   const owner = await openNativeWebOwner({
+    account: isolated?.accountHost,
     scope,
     launch,
     context,

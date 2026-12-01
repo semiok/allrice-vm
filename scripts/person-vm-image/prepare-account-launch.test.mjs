@@ -93,6 +93,20 @@ describe('prepare persisted account volume release for sealing', () => {
     );
   });
 
+  it('recognizes 10 GiB work volumes and still requires the exact image length', async () => {
+    const f = await fixture({ workMiB: 10 * 1024 });
+    await expect(prepareAccountLaunch(f.root, f.sha)).rejects.toThrow(
+      'Invalid account volume artifact file',
+    );
+  });
+
+  it('rejects a work-volume manifest over 10 GiB', async () => {
+    const f = await fixture({ workMiB: 10 * 1024 + 1 });
+    await expect(prepareAccountLaunch(f.root, f.sha)).rejects.toThrow(
+      'Invalid account volume release manifest',
+    );
+  });
+
   it('rejects changed probe bytes even when their length and mode are unchanged', async () => {
     const f = await fixture();
     await chmod(f.probePath, 0o644);

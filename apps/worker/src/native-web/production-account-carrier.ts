@@ -15,7 +15,10 @@ import {
   requireDEntryAccountSessionChangeRoot,
   writeDEntryAccountSessionMetadata,
 } from '@allrice/database';
-import { REMOTE_EVENT_STREAM_PAYLOAD } from '@deepseek-ai/dsh-api-gateway/stream-protocol';
+import {
+  isRemoteEventClientId,
+  REMOTE_EVENT_STREAM_PAYLOAD,
+} from '@deepseek-ai/dsh-api-gateway/stream-protocol';
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
 import { clientRequestSchema } from '@deepseek-ai/dsh-client-connection';
 import { isRemoteJsonValue } from '@deepseek-ai/dsh-typert-protocol';
@@ -60,6 +63,7 @@ const readSession = new Set([
 ]);
 const metadata = new Set([
   'session/list',
+  'session/modelCatalog',
   'settings/describe',
   'settings/read',
 ]);
@@ -74,9 +78,35 @@ const sessionEvents = new Set([
  * origins and the current browser's AllRice workspace on every disclosure. */
 export function projectAccountCatalog(
   endpoint: string,
-  value: JsonValue | undefined,
+  value: unknown,
   directory: Pick<DEntryAccountDirectory, 'roots'>,
 ): JsonValue | undefined {
+  if (
+    endpoint === '$events' &&
+    value &&
+    typeof value === 'object' &&
+    !Array.isArray(value) &&
+    'type' in value &&
+    value.type === 'ready'
+  ) {
+    const clientId = 'clientId' in value ? value.clientId : undefined;
+    const host = 'host' in value ? value.host : undefined;
+    // Match the rc.2 browser's generation handshake before normalizing JSON.
+    if (
+      Reflect.ownKeys(value).length !== 3 ||
+      !['type', 'clientId', 'host'].every((key) => Object.hasOwn(value, key)) ||
+      !isRemoteEventClientId(clientId) ||
+      !host ||
+      typeof host !== 'object' ||
+      Array.isArray(host) ||
+      Reflect.ownKeys(host).length !== 1 ||
+      !Object.hasOwn(host, 'home') ||
+      !('home' in host) ||
+      typeof host.home !== 'string'
+    )
+      throw denied();
+    return { type: value.type, clientId, host: { home: host.home } };
+  }
   const allowedSessions = new Set(
     directory.roots.map((root) => root.nativeSessionId),
   );
@@ -187,7 +217,6 @@ export function projectAccountCatalog(
     throw denied();
   }
   if (endpoint === '$events') {
-    if (frame.type === 'ready') return { type: 'ready' };
     if (
       frame.type !== 'emit' ||
       typeof frame.event !== 'string' ||
@@ -222,7 +251,7 @@ export function createProductionAccountCarrier(
     const verify = AbortSignal.any([input.signal, revoked]);
     let held: Awaited<ReturnType<typeof holdReleasedProfile>>;
     try {
-      const seal = await readWorkerEmployeeWebSeal(verify);
+      const seal = await readWorkerEmployeeWebSeal(verify, 'account');
       held = await holdReleasedProfile(
         seal.directory,
         {
@@ -508,6 +537,7 @@ export function createProductionAccountCarrier(
             }
             if (!readSession.has(method) && !metadata.has(method))
               throw denied();
+            if (method === 'session/modelCatalog') noArgs.parse(payload);
             const checked = readSession.has(method)
               ? await invocation(context, method, payload, 'http', signal)
               : undefined;
@@ -742,10 +772,9 @@ export function createProductionAccountCarrier(
                           )
                             throw denied();
                           const current = await socket.current(active);
-                          let value: JsonValue | undefined = z
-                            .json()
-                            .parse(item.value);
+                          let value: JsonValue | undefined;
                           if (follow) {
+                            value = z.json().parse(item.value);
                             await invocation(
                               current,
                               endpoint,
@@ -763,7 +792,7 @@ export function createProductionAccountCarrier(
                           } else
                             value = projectAccountCatalog(
                               endpoint,
-                              value,
+                              item.value,
                               await directory(current, active),
                             );
                           active.throwIfAborted();

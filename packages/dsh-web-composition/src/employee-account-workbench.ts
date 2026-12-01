@@ -182,7 +182,7 @@ export function bindEmployeeAccountWorkbench(
                               thread.archivedAt === null &&
                               sessionEmployeeKey(thread) === employeeInstanceId,
                           )?.id;
-                    choose(employeeInstanceId, threadId, false);
+                    if (threadId) choose(employeeInstanceId, threadId, false);
                   },
                   onNewSession(employeeInstanceId) {
                     choose(employeeInstanceId, undefined, true);

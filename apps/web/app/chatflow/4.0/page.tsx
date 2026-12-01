@@ -1,7 +1,12 @@
 import { DEntrySelectionInputSchema, UuidSchema } from '@allrice/contracts';
 import { headers } from 'next/headers';
 import { redirect } from 'next/navigation';
-import { IdentityError, preparePersonNativeWebRoster } from '@allrice/database';
+import {
+  DataAccessError,
+  IdentityError,
+  findExistingDEntryAccountThread,
+  preparePersonNativeWebRoster,
+} from '@allrice/database';
 import {
   findDEntryCreationWorkspace,
   findDEntryEmployee,
@@ -9,7 +14,10 @@ import {
 import { getRequestContext } from '../../../lib/identity/session';
 import { EmployeeFirstStart } from './employee-first-start';
 import { EmployeeAccountUnavailable } from './employee-entry-status';
-import { EmployeeAccountOpening } from './employee-entry-transition';
+import {
+  EmployeeAccountFirstConversation,
+  EmployeeAccountOpening,
+} from './employee-entry-transition';
 
 export const dynamic = 'force-dynamic';
 
@@ -42,31 +50,33 @@ export default async function EmployeeNativeEntryPage({
     query.size === 1 && query.has('workspaceId')
       ? UuidSchema.safeParse(query.get('workspaceId'))
       : undefined;
-  if (!query.size || requestedWorkspace?.success) {
-    const auth = await getRequestContext(
-      new Request('http://localhost/chatflow/4.0', {
-        headers: await headers(),
-      }),
-    ).then(
-      (context) => ({ context, state: 'checked' as const }),
-      (error: unknown) => ({
-        context: null,
-        state:
-          error instanceof IdentityError &&
-          ['tenant_context_invalid', 'authorization_denied'].includes(
-            error.code,
-          )
-            ? ('denied' as const)
-            : ('unavailable' as const),
-      }),
-    );
-    if (auth.state !== 'checked')
-      return (
-        <EmployeeAccountUnavailable
-          status={auth.state === 'unavailable' ? 'failed' : 'denied'}
-        />
-      );
-    if (!auth.context) redirect('/login?next=%2Fchatflow%2F4.0');
+  const needsDiscovery = !query.size || requestedWorkspace?.success;
+  if (
+    !needsDiscovery &&
+    ([...query.keys()].some((key) => query.getAll(key).length !== 1) ||
+      !DEntrySelectionInputSchema.safeParse(Object.fromEntries(query)).success)
+  )
+    return <EmployeeAccountUnavailable status="selection-unavailable" />;
+  const auth = await getRequestContext(
+    new Request('http://localhost/chatflow/4.0', { headers: await headers() }),
+  ).then(
+    (context) => ({ context, state: 'checked' as const }),
+    (error: unknown) => ({
+      context: null,
+      state:
+        error instanceof IdentityError &&
+        ['tenant_context_invalid', 'authorization_denied'].includes(error.code)
+          ? ('denied' as const)
+          : ('failed' as const),
+    }),
+  );
+  if (auth.state !== 'checked')
+    return <EmployeeAccountUnavailable status={auth.state} />;
+  if (!auth.context) {
+    const next = '/chatflow/4.0' + (query.size ? '?' + query : '');
+    redirect('/login?' + new URLSearchParams({ next }));
+  }
+  if (needsDiscovery) {
     const context = requestedWorkspace?.success
       ? { ...auth.context, workspaceId: requestedWorkspace.data }
       : auth.context;
@@ -108,10 +118,36 @@ export default async function EmployeeNativeEntryPage({
       return <EmployeeAccountUnavailable status="failed" />;
     }
   }
-  if (
-    [...query.keys()].some((key) => query.getAll(key).length !== 1) ||
-    !DEntrySelectionInputSchema.safeParse(Object.fromEntries(query)).success
-  )
+  const selection = DEntrySelectionInputSchema.safeParse(
+    Object.fromEntries(query),
+  );
+  if (!selection.success)
     return <EmployeeAccountUnavailable status="selection-unavailable" />;
+  if (!selection.data.threadId) {
+    try {
+      const threadId = await findExistingDEntryAccountThread(
+        auth.context,
+        selection.data,
+      );
+      if (threadId) query.set('threadId', threadId);
+      else
+        return (
+          <EmployeeAccountFirstConversation
+            selection={selection.data}
+            organizationId={auth.context.organizationId}
+            sessionId={auth.context.sessionId}
+          />
+        );
+    } catch (error) {
+      const denied =
+        (error instanceof DataAccessError || error instanceof IdentityError) &&
+        ['authorization_denied', 'not_found'].some(
+          (code) => code === error.code,
+        );
+      return (
+        <EmployeeAccountUnavailable status={denied ? 'denied' : 'failed'} />
+      );
+    }
+  }
   return <EmployeeAccountOpening href={'/chatflow/4.0/account?' + query} />;
 }

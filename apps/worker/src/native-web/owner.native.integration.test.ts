@@ -211,10 +211,17 @@ it.skipIf(!cli)(
   { tags: [tag], timeout: 30000 },
   async () => {
     const f = await setupNativeWebFixture(cli, roots, cleanup, undefined, {
-      accountRestrictions: true,
+      accountHost: true,
     });
     const signal = AbortSignal.timeout(15000);
     expect(f.owner.controlReady()).toBe(true);
+    const graph = z
+      .object({ entries: z.array(z.object({ id: z.string() })) })
+      .parse(await f.owner.readImmutableGraphFor(f.context, signal));
+    const plugins = graph.entries.map(({ id }) => id);
+    expect(plugins).not.toContain(
+      '@deepseek-ai/dsh-client-ui-settings-session-log',
+    );
     const root = await f.owner.createRootFor(f.context, {}, signal);
     const sessions = await f.owner.readSessions(signal);
     if (!sessions.ok) throw Error('Account profile did not expose sessions');

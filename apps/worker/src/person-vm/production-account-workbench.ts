@@ -5,7 +5,11 @@ import {
   requireDEntryNativeIdentity,
   type DEntryAccountHostStore,
 } from '@allrice/database';
-import { PersonVmError, type PersonVmBinding } from '@allrice/person-vm';
+import {
+  isUnfinishedPersonVmCreate,
+  PersonVmError,
+  type PersonVmBinding,
+} from '@allrice/person-vm';
 import { installDEntryAccountWorkbench } from '../d-entry/account-workbench-http.js';
 import {
   createStageAAccountWorkbenchOwner,
@@ -127,8 +131,39 @@ export function createProductionAccountWorkbench(input: {
     openCarrier: input.openCarrier,
     lifetime: input.lifetime,
     async startVm(context, identity, signal) {
+      async function assertCurrentAccount(active: AbortSignal) {
+        await assertDEntryCutoverOpen('account');
+        const current = await requireDEntryNativeIdentity(context, {
+          workspaceId: identity.workspaceId,
+          employeeInstanceId: identity.employeeInstanceId,
+          threadId: identity.threadId,
+        });
+        if (!sameDEntryIdentity(current, identity))
+          throw new PersonVmError('AUTHORIZATION_DENIED');
+        active.throwIfAborted();
+      }
       try {
-        return await runtime.service.start(context, signal);
+        return await input.authority.withCurrentSelection(
+          context,
+          identity,
+          signal,
+          async () => {
+            // Start requires a disk reservation. New accounts enter this
+            // operation before they have a VM row.
+            const row = await input.vm.store.read(identity.personId);
+            if (!row || isUnfinishedPersonVmCreate(row)) {
+              signal.throwIfAborted();
+              await runtime.service.create(context, signal, {
+                vmId: row?.vmId ?? null,
+                instanceId: null,
+                leaseEpoch: (row?.leaseEpoch ?? 0) + 1,
+                deletionFence: row?.prewarmDeletionFence ?? null,
+                assertAuthority: assertCurrentAccount,
+              });
+            }
+            return runtime.service.start(context, signal);
+          },
+        );
       } catch (error) {
         if (
           !(error instanceof PersonVmError) ||
@@ -165,17 +200,7 @@ export function createProductionAccountWorkbench(input: {
             instanceId: null,
             leaseEpoch: predecessor.leaseEpoch + 1,
             deletionFence: predecessor.prewarmDeletionFence ?? null,
-            async assertAuthority(active) {
-              await assertDEntryCutoverOpen('account');
-              const current = await requireDEntryNativeIdentity(context, {
-                workspaceId: identity.workspaceId,
-                employeeInstanceId: identity.employeeInstanceId,
-                threadId: identity.threadId,
-              });
-              if (!sameDEntryIdentity(current, identity))
-                throw new PersonVmError('AUTHORIZATION_DENIED');
-              active.throwIfAborted();
-            },
+            assertAuthority: assertCurrentAccount,
           },
           async assertLockedUpgradeTicket(tx, active) {
             await assertDEntryCutoverAdmission(tx, 'account');

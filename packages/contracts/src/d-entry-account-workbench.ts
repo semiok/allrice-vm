@@ -11,6 +11,26 @@ import { UuidSchema } from './common.ts';
 import { DEntryAccountWorkbenchRootSchema } from './d-entry-employee-session.ts';
 import { z } from 'zod';
 
+/** Used by both the account Host launch and the released profile capture.
+ * Keep fileUploads for sessionController. The account carrier never forwards
+ * its raw HTTP route or upload RPC and the upload UI remains disabled. */
+export const accountNativeProfileRestrictions = Object.freeze(
+  [
+    'bash-sandbox',
+    'terminal-controller',
+    'ui-sidebar-terminal',
+    'workspace-files',
+    'workspace-changes',
+    'ui-sidebar-files',
+    'ui-sidebar-documentpreview',
+    'file-reference-local',
+    'ui-attachment',
+    'office-to-pdf',
+    'mcp-resources',
+    'ui-settings-shell',
+  ].map((id) => Object.freeze({ id, disabled: true })),
+);
+
 const employeeVersion = z.object({
   id: UuidSchema,
   manifest: z.object({

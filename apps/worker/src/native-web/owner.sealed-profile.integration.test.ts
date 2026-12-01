@@ -69,6 +69,49 @@ function assertOneNativeLogin(startup: {
 }
 
 it(
+  'attests the real rc.2 account Host against its restricted release graph',
+  {
+    timeout: 30_000,
+  },
+  async () => {
+    const f = await setupNativeWebFixture(
+      releasedCli(),
+      roots,
+      cleanup,
+      undefined,
+      {
+        accountHost: true,
+      },
+    );
+    const signal = AbortSignal.timeout(15_000);
+    const profile = await holdReleasedProfile(
+      f.seal.directory,
+      {
+        revoked: f.owner.revoked,
+        readImmutableGraph: (active) =>
+          f.owner.readImmutableGraphFor(f.context, active),
+        readImmutableBundle: (reference, bytes, active) =>
+          f.owner.readImmutableBundleFor(f.context, reference, bytes, active),
+      },
+      signal,
+      f.seal.manifestSha256,
+    );
+    const ids = profile.graph.entries.map(({ id }) => id);
+    expect(ids).toContain('@allrice/dsh-web-composition');
+    for (const suffix of [
+      'client-ui-sidebar-terminal',
+      'client-ui-sidebar-files',
+      'client-ui-attachment',
+      'client-ui-sidebar-documentpreview',
+      'api-workspace-files',
+      'api-terminal-controller',
+      'client-ui-settings-session-log',
+    ])
+      expect(ids).not.toContain('@deepseek-ai/dsh-' + suffix);
+  },
+);
+
+it(
   'boots the Worker-sealed AllRice web profile in an initially absent employee DSH_HOME',
   {
     timeout: 30_000,

@@ -635,7 +635,6 @@ describe('public native settings assembly', () => {
       'current-version',
       'permission',
       'developer-tools',
-      'session-log-deepseek',
     ])
       ctx.slots.register({ name: 'settings.general.item', id }, native);
     ctx.slots.register(
@@ -662,7 +661,6 @@ describe('public native settings assembly', () => {
     await plugin.dispose();
     expect(nativeIds()).toContain('permission');
     expect(nativeIds()).toContain('developer-tools');
-    expect(nativeIds()).toContain('session-log-deepseek');
     expect(ctx.slots.entries('settings.section')).toHaveLength(0);
     expect(ctx.slots.entriesOfSlot('settings.action')[0]?.component).toBe(
       native,

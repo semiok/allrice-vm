@@ -1,3 +1,5 @@
+import { promisify } from 'node:util';
+import { zstdCompress, zstdDecompress } from 'node:zlib';
 import {
   ModelGatewayError,
   type GatewayFetchClassification,
@@ -18,6 +20,8 @@ export function classifyOpenAiResponses(
 }
 
 const maxPayloadBytes = 32 * 1024 * 1024;
+const compressModelBody = promisify(zstdCompress);
+const decompressModelBody = promisify(zstdDecompress);
 const maxEventBytes = 1024 * 1024;
 const maxCitations = 128;
 
@@ -55,13 +59,17 @@ function isNeutralContent(value: unknown, assistant = false): boolean {
   );
 }
 
-export async function readModelJsonRequest(request: Request) {
+export async function readModelJsonRequest(
+  request: Request,
+  allowZstd = false,
+) {
+  const encoding = request.headers.get('content-encoding');
   if (
     !request.body ||
     !/^application\/json(?:\s*;|$)/i.test(
       request.headers.get('content-type') ?? '',
     ) ||
-    request.headers.has('content-encoding')
+    (encoding !== null && !(allowZstd && encoding === 'zstd'))
   )
     throw new ModelGatewayError('UNSUPPORTED_UPSTREAM');
   const chunks: Uint8Array[] = [];
@@ -86,25 +94,94 @@ export async function readModelJsonRequest(request: Request) {
   request.signal.throwIfAborted();
   let payload: Record<string, unknown>;
   try {
-    payload = record(JSON.parse(Buffer.concat(chunks, size).toString('utf8')));
+    const bytes = Buffer.concat(chunks, size);
+    const json =
+      encoding === 'zstd'
+        ? await decompressModelBody(bytes, { maxOutputLength: maxPayloadBytes })
+        : bytes;
+    payload = record(JSON.parse(json.toString('utf8')));
   } catch {
     throw new ModelGatewayError('UNSUPPORTED_UPSTREAM');
   }
+  request.signal.throwIfAborted();
   return payload;
 }
 
-export function replaceModelJsonRequest(
+const modelRequestFields = {
+  'openai-chat-completions': [
+    'model',
+    'messages',
+    'stream',
+    'stream_options',
+    'tools',
+    'tool_choice',
+    'parallel_tool_calls',
+    'max_tokens',
+    'max_completion_tokens',
+    'temperature',
+    'top_p',
+    'frequency_penalty',
+    'presence_penalty',
+    'stop',
+    'response_format',
+    'logprobs',
+    'top_logprobs',
+    'seed',
+    'store',
+    'reasoning_effort',
+    'thinking',
+    'prompt_cache_key',
+    'prompt_cache_retention',
+  ],
+  'openai-responses': [
+    'model',
+    'input',
+    'instructions',
+    'stream',
+    'store',
+    'tools',
+    'tool_choice',
+    'parallel_tool_calls',
+    'max_output_tokens',
+    'temperature',
+    'top_p',
+    'text',
+    'reasoning',
+    'include',
+    'prompt_cache_key',
+    'prompt_cache_retention',
+    'prompt_cache_options',
+    'service_tier',
+  ],
+} as const;
+
+/** Rebuild the API envelope from the supported wire fields. SDK extensions
+ * such as dsh_session_log never belong to this boundary. */
+export async function replaceModelJsonRequest(
   request: Request,
   payload: Record<string, unknown>,
+  protocol: keyof typeof modelRequestFields,
 ) {
   const headers = new Headers(request.headers);
   headers.delete('content-length');
+  const allowed = Object.fromEntries(
+    modelRequestFields[protocol]
+      .filter((key) => Object.hasOwn(payload, key))
+      .map((key) => [key, payload[key]]),
+  );
+  const json = JSON.stringify(allowed);
+  // Preserve the native Codex SSE encoding after projecting the JSON body.
+  const body =
+    headers.get('content-encoding') === 'zstd'
+      ? new Uint8Array(await compressModelBody(json))
+      : json;
+  request.signal.throwIfAborted();
   return new Request(request.url, {
     method: request.method,
     headers,
     signal: request.signal,
     redirect: request.redirect,
-    body: JSON.stringify(payload),
+    body,
   });
 }
 
@@ -182,12 +259,13 @@ export async function prepareOpenAiResponsesRequest(
       'include',
       'prompt_cache_key',
       'prompt_cache_retention',
+      'prompt_cache_options',
       'service_tier',
     ])
       delete payload[field];
     payload.reasoning = { effort: 'none' };
   }
-  return replaceModelJsonRequest(request, payload);
+  return replaceModelJsonRequest(request, payload, 'openai-responses');
 }
 
 type Citation = Readonly<{ start: number; end: number; url: string }>;

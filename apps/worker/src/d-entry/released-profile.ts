@@ -32,14 +32,17 @@ export interface DEntryFixedProfileSource {
 }
 const hash = (value: Buffer) =>
   createHash('sha256').update(value).digest('hex');
-const workerReleasePath = 'apps/worker/dist/d-entry-web';
+type EmployeeWebProfile = 'employee' | 'account';
 export type EmployeeWebReleaseSeal = Readonly<{
   directory: string;
   manifestSha256: string;
 }>;
 
 /** Only the actual production Worker installation can select this artifact. */
-export async function readWorkerEmployeeWebSeal(signal: AbortSignal) {
+export async function readWorkerEmployeeWebSeal(
+  signal: AbortSignal,
+  profile: EmployeeWebProfile = 'employee',
+) {
   signal.throwIfAborted();
   const identity = await readServiceBuildIdentity('worker');
   const entrypoint = process.argv[1];
@@ -63,6 +66,10 @@ export async function readWorkerEmployeeWebSeal(signal: AbortSignal) {
     'sha256:' + hash(Buffer.from(JSON.stringify(body))) !== manifestDigest
   )
     throw new DEntryNativeUnavailable();
+  const workerReleasePath =
+    profile === 'account'
+      ? 'apps/worker/dist/d-entry-account-web'
+      : 'apps/worker/dist/d-entry-web';
   const artifact = releaseManifest.files.find(
     (file) =>
       file.scope === 'worker' &&
@@ -340,8 +347,11 @@ const isStatic = (path: string) =>
 
 /** Snapshot bytes from the installed, sealed Worker release before it can
  * publish a page. All later consumers read the retained, checked bytes. */
-export async function primeWorkerEmployeeWebRelease(signal: AbortSignal) {
-  const seal = await readWorkerEmployeeWebSeal(signal);
+export async function primeWorkerEmployeeWebRelease(
+  signal: AbortSignal,
+  profile: EmployeeWebProfile = 'employee',
+) {
+  const seal = await readWorkerEmployeeWebSeal(signal, profile);
   const { frozenRoot, manifest } = await readManifest(
     seal.directory,
     signal,

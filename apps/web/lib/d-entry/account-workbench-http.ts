@@ -205,6 +205,15 @@ export async function renderAccountWorkbenchDocument(request: Request) {
       input.context.workspaceId !== selection.workspaceId
     )
       throw new DataAccessError('authorization_denied');
+    if (!selection.threadId)
+      return reply(
+        new Response(null, {
+          status: 307,
+          headers: {
+            location: '/chatflow/4.0?' + new URLSearchParams(selection),
+          },
+        }),
+      );
     const bootstrap = await readDEntryWorkerJson(
       await requestAccountWorkbench(input, 'bootstrap', { selection }),
       accountBootstrapSchema.parse,
@@ -212,6 +221,8 @@ export async function renderAccountWorkbenchDocument(request: Request) {
     assertInitialScope(input, selection, bootstrap);
     const assets = await readReleasedProfileAssets(
       bootstrap.profile.manifestSha256,
+      undefined,
+      'account',
     );
     const required = [
       'native/assets/index-BxpfOGf3.css',

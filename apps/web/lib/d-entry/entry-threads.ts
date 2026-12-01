@@ -10,6 +10,7 @@ import {
   DataAccessError,
   EmployeeInstanceError,
   IdentityError,
+  assertDEntryCutoverAdmission,
   createAssignedChatSession,
   getDatabase,
   getEmployeeInstance,
@@ -107,6 +108,7 @@ export async function openDEntryThread(
   const personId = context.actor.id;
   signal.throwIfAborted();
   return getDatabase().begin(async (tx) => {
+    await assertDEntryCutoverAdmission(tx, 'legacy');
     // Use the existing per-user admission lock for simultaneous first entry
     // and explicit fixed-ID retries. Readbacks do not log duplicate creates.
     const principal = await readContentPrincipal(scope, tx, 'update_user');

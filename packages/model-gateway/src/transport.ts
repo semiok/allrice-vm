@@ -24,6 +24,8 @@ import {
   OPENAI_RESPONSES_URL,
   OpenAiCitationProjection,
   prepareOpenAiResponsesRequest,
+  readModelJsonRequest,
+  replaceModelJsonRequest,
 } from './openai-responses.ts';
 import { createOwnedModelTransport } from './owned-transport.ts';
 
@@ -343,8 +345,8 @@ export function createMeteredTransport(options: {
         if (!refreshing) await options.assertCurrent(requestSignal);
         requestSignal.throwIfAborted();
         // Construct only after admission and durable intent. A replayable body
-        // (including null) lets native Fetch resend 421 inside one call. Use the
-        // public Request's exact bytes/headers as a one-shot stream, without tee.
+        // (including null) lets native Fetch resend 421 inside one call. Send the
+        // prepared Request as a one-shot stream, without tee.
         const requestInit: RequestInit & { duplex: 'half' } = {
           ...init,
           signal: requestSignal,
@@ -384,6 +386,19 @@ export function createMeteredTransport(options: {
             request,
             options.binding.model,
           );
+        else if (classification.kind === 'model' && request.body) {
+          if (classification.protocol === 'opaque')
+            throw new ModelGatewayError('UNSUPPORTED_UPSTREAM');
+          request = await replaceModelJsonRequest(
+            request,
+            await readModelJsonRequest(
+              request,
+              options.binding.provider === 'openai-codex' &&
+                classification.protocol === 'openai-responses',
+            ),
+            classification.protocol,
+          );
+        }
         const dispatchInit: RequestInit & { duplex: 'half' } = {
           body:
             request.body ??

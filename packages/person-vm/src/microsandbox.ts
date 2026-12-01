@@ -101,7 +101,7 @@ type NativePaths = {
 type AccountArtifactScope = {
   paths: NativePaths;
   scope: PersonVmStartingScope;
-  requirePrivateMount: boolean;
+  stage: 'before-layout' | 'host-start';
 };
 type RestartMemoryRequest = Readonly<{
   binding: PersonVmBinding;
@@ -208,7 +208,7 @@ export interface PersonVmNativePort extends PersonVmGuestBootstrapPort {
     binding: PersonVmBinding,
     roster: PersonVmWebRoster,
     signal: AbortSignal,
-    options?: { runningOnly?: true; retained?: true },
+    options?: { runningOnly?: true; runningAccount?: true; retained?: true },
   ): Promise<PersonVmWebEndpointReceipt>;
   assertWebEndpoints?(
     receipt: PersonVmWebEndpointReceipt,
@@ -709,23 +709,36 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
         binding,
         verified,
         signal,
-        async (active) => {
+        async (active, assertCustody) => {
+          // Disk custody holds a shared VM row lock. Mount probes must use
+          // that transaction's fence. Renewing the outer startup lease here
+          // writes the same row on another connection.
+          const probeAccount =
+            account?.stage === 'before-layout'
+              ? {
+                  ...account,
+                  scope: { ...account.scope, assertCurrent: assertCustody },
+                }
+              : account;
           const targets = mounts.map((mount) => mount.guest);
           if (verified.launch?.workDisk) targets.push('/');
           let report = await this.readLiveMountReport(
             binding,
             active,
             targets,
-            account,
+            probeAccount,
           );
           if (verified.launch?.workDisk && guestHasA2PrivateMount(report))
             report = await this.readLiveMountReport(
               binding,
               active,
               [...targets, LINUX_EMPLOYEE_GUEST.private],
-              account,
+              probeAccount,
             );
-          if (account?.requirePrivateMount && !guestHasA2PrivateMount(report))
+          if (
+            account?.stage === 'host-start' &&
+            !guestHasA2PrivateMount(report)
+          )
             throw new PersonVmError('PROVIDER_FAILED');
           assertReadonlyGuestMounts(report, mounts);
           const live = await this.inspectJson(binding, active, account?.paths);
@@ -750,11 +763,14 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     binding: PersonVmBinding,
     artifact: Awaited<ReturnType<MicrosandboxPersonVm['artifact']>>,
     signal: AbortSignal,
-    operation: (active: AbortSignal) => Promise<T>,
+    operation: (
+      active: AbortSignal,
+      assertCurrent: () => Promise<void>,
+    ) => Promise<T>,
     paths = this.homes.get(binding.vmId),
   ) {
     const owner = this.options.launch?.workDisk;
-    if (!owner) return operation(signal);
+    if (!owner) return operation(signal, async () => signal.throwIfAborted());
     const disk = artifact?.launch?.workDisk;
     if (!disk || !paths) throw new PersonVmError('PROVIDER_FAILED');
     return withVerifiedPersonVmWorkDisk(
@@ -1349,12 +1365,15 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     binding: PersonVmBinding,
     roster: PersonVmWebRoster,
     signal: AbortSignal,
-    options?: { runningOnly?: true; retained?: true },
+    options?: { runningOnly?: true; runningAccount?: true; retained?: true },
   ) {
     const paths = this.homes.get(binding.vmId);
     if (!paths) throw new PersonVmError('PROVIDER_FAILED');
     const state = await this.status(binding, signal);
-    if (options?.runningOnly && state !== 'running')
+    if (
+      (options?.runningOnly || options?.runningAccount) &&
+      state !== 'running'
+    )
       throw new PersonVmError('RUNTIME_NOT_READY');
     if (
       options?.retained ||
@@ -1362,15 +1381,26 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       (paths.upgrade === 'complete' && state === 'absent')
     )
       await this.assertRetainedState(binding, paths, state, signal);
-    const receipt = await prepareWebEndpoints({
-      directory: paths.home,
-      binding,
-      roster,
-      employeePortSlots: this.options.employeePortSlots,
-      state:
-        state === 'absent' && paths.upgrade === 'pending' ? 'stopped' : state,
-      signal,
-    });
+    // Account employee enrollment lives in the running Host. Verify the
+    // VM's unchanged physical ports using its original private receipt.
+    const receipt = options?.runningAccount
+      ? await readPreparedWebEndpoints(paths.home, binding)
+      : await prepareWebEndpoints({
+          directory: paths.home,
+          binding,
+          roster,
+          employeePortSlots: this.options.employeePortSlots,
+          state:
+            state === 'absent' && paths.upgrade === 'pending'
+              ? 'stopped'
+              : state,
+          signal,
+        });
+    if (
+      options?.runningAccount &&
+      (!receipt.slots || receipt.upgrade === 'pending')
+    )
+      throw new PersonVmError('WEB_ENDPOINTS_PREPARING');
     if (receipt.upgrade === 'pending') {
       paths.upgrade = receipt.upgrade;
       return receipt;
@@ -1863,7 +1893,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       scope.signal,
       true,
       undefined,
-      { scope, paths, requirePrivateMount: options.stage === 'host-start' },
+      { scope, paths, stage: options.stage },
     );
     const guestRoot = this.options.readonlyDshDirectory?.guestDirectory;
     const runtimeDigest = guestRoot?.slice('/opt/allrice/dsh/'.length);
