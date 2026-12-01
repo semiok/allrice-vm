@@ -13,22 +13,29 @@ export function accountModelSelectionEnabled(
 ) {
   return Boolean(
     adapter?.accountModelSelection &&
-    !selectScopedModel(
-      adapter.scoped?.rules ?? [],
-      { sessionId, parentSessionId: null, attemptKind: 'assistant' },
-      unpinned,
-    ).provider,
+    !pinnedAccountModelRoute(adapter, sessionId),
   );
+}
+
+export function pinnedAccountModelRoute(
+  adapter: NativeWebModelAdapter | undefined,
+  sessionId: string,
+) {
+  const route = selectScopedModel(
+    adapter?.scoped?.rules ?? [],
+    { sessionId, parentSessionId: null, attemptKind: 'assistant' },
+    unpinned,
+  );
+  return route.provider ? route : undefined;
 }
 
 export async function readAccountModelSelection(
   target: Parameters<typeof readDEntryAccountModelSelection>[0],
   connectionId: string,
-  pool?: Awaited<ReturnType<typeof readDEntryAccountModelPool>>,
 ) {
   const value = await readDEntryAccountModelSelection(target);
   if (!value || value.connectionId !== connectionId) return null;
-  return (pool ?? (await readDEntryAccountModelPool())).some(
+  return (await readDEntryAccountModelPool(target)).some(
     (model) =>
       model.connectionId === value.connectionId &&
       sameModelRoute(model, value.selected) &&

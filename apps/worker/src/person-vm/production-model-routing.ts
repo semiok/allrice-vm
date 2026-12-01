@@ -3,7 +3,6 @@ import { isAbsolute } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
 import { createHash } from 'node:crypto';
 import { PLATFORM_WORK_MODELS } from '@allrice/contracts';
-import { readDEntryAccountModelPool } from '@allrice/database';
 import {
   createDshGatewayProvider,
   ModelGatewayError,
@@ -325,6 +324,8 @@ export async function createProductionModelRouting(
         const explicit = rules.find(({ attempt }) => attempt === kind);
         if (explicit)
           return { provider: explicit.provider, model: explicit.model };
+        if (accountModelSelection && kind === 'compaction')
+          return fallback.route;
         // Inherited maintenance is only allowed on the same policy route as
         // its native session. The Guest cannot request a different fallback.
         return selectScopedModel(
@@ -426,16 +427,6 @@ export async function createProductionModelRouting(
             runtime.connectionId !== selected.connectionId)
         )
           throw new ModelGatewayError('AUTHORIZATION_DENIED');
-        if (
-          selected &&
-          !(await readDEntryAccountModelPool()).some(
-            (model) =>
-              model.connectionId === selected.connectionId &&
-              sameModelRoute(model, call) &&
-              model.efforts.includes(selected.reasoningEffort),
-          )
-        )
-          throw new ModelGatewayError('AUTHORIZATION_DENIED');
         signal.throwIfAborted();
         return runtime.assertCurrent(signal);
       },
@@ -478,7 +469,12 @@ export async function createProductionModelRouting(
           historicalModels,
           rules,
           models,
-          compaction: maintenance('compaction'),
+          compaction:
+            maintenance('compaction') ??
+            (accountModelSelection && {
+              provider: fallback.route.provider,
+              model: fallback.route.model,
+            }),
           title: maintenance('session-title'),
         };
       },

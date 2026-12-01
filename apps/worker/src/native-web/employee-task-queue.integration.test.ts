@@ -10,6 +10,7 @@ import {
   findExistingDEntryAccountThread,
   openDEntryAccountThread,
   readDEntryAccountDirectory,
+  readDEntryAccountModelPool,
   readPlatformModelSettings,
   readDEntrySessionArchivePage,
   requireDEntryAccountSessionChangeRoot,
@@ -20,6 +21,7 @@ import {
   dEntryReleasePolicyKey,
   revokeSession,
   saveDEntryAccountModelSelection,
+  withDEntryAccountModelPoolDispatch,
   writeDEntryAccountSessionMetadata,
   type DEntryTaskClaim,
   type DEntryTaskHostAuthority,
@@ -1697,6 +1699,60 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       await gate.openOnce(plan, receipt, async () => receipt);
     }
   }
+
+  it('locks the current employee model grant through the first upstream write', async () => {
+    const f = await setup();
+    await openModelGate();
+    const db = isolated.db;
+    const {
+      configuration: { connectionId },
+    } = await readPlatformModelSettings(db);
+    await db`update allrice_model_connections set status='ready' where id=${connectionId}`;
+    const chosen = {
+      provider: 'openai-codex',
+      model: 'gpt-6.1-sol',
+      reasoningEffort: 'high',
+    };
+    const scopes = await readDEntryAccountModelPool(f.a, db);
+    expect(scopes.some(({ model }) => model === chosen.model)).toBe(true);
+    const entered = deferred();
+    const finish = deferred();
+    const send = vi.fn(async () => {
+      entered.resolve();
+      await finish.promise;
+    });
+    const route = {
+      connectionId,
+      model: chosen.model,
+      reasoningEffort: chosen.reasoningEffort,
+    };
+    const wire = withDEntryAccountModelPoolDispatch(f.a, route, signal, send);
+    const ready = await Promise.race([
+      entered.promise.then(() => true),
+      wire.then(() => false),
+    ]);
+    expect(ready).toBe(true);
+    try {
+      await expect(
+        db.begin(async (tx) => {
+          await tx`set local lock_timeout = '100ms'`;
+          await tx`update allrice_model_catalog_entries set enabled=false where model=${chosen.model}`;
+        }),
+      ).rejects.toMatchObject({ code: '55P03' });
+    } finally {
+      finish.resolve();
+      await wire;
+    }
+    await db`update allrice_model_catalog_entries set enabled=false where model=${chosen.model}`;
+    try {
+      await expect(
+        withDEntryAccountModelPoolDispatch(f.a, route, signal, send),
+      ).rejects.toMatchObject({ code: 'authorization_denied' });
+      expect(send).toHaveBeenCalledTimes(1);
+    } finally {
+      await db`update allrice_model_catalog_entries set enabled=true where model=${chosen.model}`;
+    }
+  });
 
   it('requires exact A3/A4 native acceptance and applies A5 to the production account model', async () => {
     const f = await setup();

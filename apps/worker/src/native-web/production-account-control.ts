@@ -1190,6 +1190,13 @@ export function createProductionStageAAccountControl(input: {
           let accepted = false;
           try {
             await waitForPromptFact(observer.ready, signal);
+            if (entry.adapter.accountModelSelection)
+              await call(
+                entry,
+                'sync-model',
+                { id: binding.nativeSessionId },
+                signal,
+              );
             await scope.invoke(
               {
                 endpoint: 'session/prompt',

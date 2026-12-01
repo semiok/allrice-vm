@@ -257,6 +257,7 @@ export async function prepareNativeWebLaunch(
     'utf8',
   );
   const modelOwner = `${directory}/owner-with-model.mjs`;
+  const accountModelDefault = `${directory}/account-model-default.mjs`;
   const searchPlugin = `${directory}/allrice-managed-web-search.mjs`;
   const searchSource = modelAdapter
     ? await readFile(
@@ -388,6 +389,24 @@ export function apply(ctx, config) {
             },
           ]
         : []),
+      ...(config.account && modelAdapter?.accountModelSelection
+        ? [
+            {
+              path: accountModelDefault,
+              mode: 0o600,
+              contents: `import { createRequire } from 'node:module';
+import { pathToFileURL } from 'node:url';
+export async function apply(ctx, { cliPath, ...selection }) {
+  const require = createRequire(createRequire(cliPath).resolve('@deepseek-ai/dsh-base'));
+  const { default: DefaultModel } = await import(pathToFileURL(require.resolve('@deepseek-ai/dsh-agent-default-model')).href);
+  // Mounted programmatically, so rc.2 has no shared profile entry to edit
+  // when the Session Controller installs the Session-local selection.
+  await ctx.plugin(DefaultModel, selection).await();
+}
+`,
+            },
+          ]
+        : []),
       ...(searchSource
         ? [{ path: searchPlugin, contents: searchSource, mode: 0o600 }]
         : []),
@@ -482,13 +501,34 @@ export function apply(ctx, config) {
                 { id: 'llm-pi-ai', disabled: true },
                 { id: 'schedule', inject: ['allriceManagedScheduleReady'] },
                 { id: 'web-search-deepseek', disabled: true },
-                {
-                  id: 'agent-default-model',
-                  config: {
-                    provider: modelAdapter.provider,
-                    model: modelAdapter.model,
-                  },
-                },
+                ...(config.account && modelAdapter.accountModelSelection
+                  ? [
+                      { id: 'agent-default-model', disabled: true },
+                      {
+                        insert: [
+                          {
+                            id: 'allrice-account-model-default',
+                            name: `file://${accountModelDefault}`,
+                            config: {
+                              cliPath: config.cliPath,
+                              provider: modelAdapter.provider,
+                              model: modelAdapter.model,
+                              reasoningEffort:
+                                modelAdapter.modelInfo.reasoning?.defaultEffort,
+                            },
+                          },
+                        ],
+                      },
+                    ]
+                  : [
+                      {
+                        id: 'agent-default-model',
+                        config: {
+                          provider: modelAdapter.provider,
+                          model: modelAdapter.model,
+                        },
+                      },
+                    ]),
               ]
             : []),
           ...skillPatches,

@@ -7,6 +7,7 @@ import {
 import type { PersonVmRuntimePort } from '@allrice/person-vm';
 import type { ManagedHostService } from '@allrice/egress-gateway';
 import type { ModelCallBinding } from '@allrice/model-gateway';
+import { withDEntryAccountModelPoolDispatch } from '@allrice/database';
 import type { ReadProductionModelImage } from './production-model-images.js';
 import {
   installProductionDEntrySource,
@@ -120,7 +121,45 @@ export function createProductionPersonVmSources(
       );
       const modelRuntime = routing.fallback;
       const modelLifetime = routing.scoped ? lifetime : modelRuntime.revoked;
-      const authority = execution.authority;
+      const accountModels = routing.accountModelSelection;
+      const authority: ProductionNativeModelExecution['authority'] =
+        accountModels
+          ? {
+              ...execution.authority,
+              async withAccountModelDispatch(
+                call,
+                signal,
+                transport,
+                send,
+                transaction,
+              ) {
+                if (
+                  transport?.codex?.connectionId !==
+                    accountModels.connectionId ||
+                  !call.context.workspaceId
+                )
+                  throw new ModelGatewayError('AUTHORIZATION_DENIED');
+                await withDEntryAccountModelPoolDispatch(
+                  {
+                    threadId: call.allriceThreadRef,
+                    organizationId: call.vm.organizationId,
+                    personId: call.vm.personId,
+                    workspaceId: call.context.workspaceId,
+                    employeeInstanceId: call.employeeInstanceId,
+                  },
+                  {
+                    connectionId: accountModels.connectionId,
+                    model: call.model,
+                    reasoningEffort:
+                      call.accountModelSelection?.reasoningEffort,
+                  },
+                  signal,
+                  () => send(transaction),
+                  transaction,
+                );
+              },
+            }
+          : execution.authority;
       const calls = createNativeModelCallReferences(authority, modelLifetime);
       let entry: ReturnType<typeof installProductionDEntrySource> | undefined;
       try {

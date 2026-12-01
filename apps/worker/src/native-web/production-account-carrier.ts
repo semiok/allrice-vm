@@ -44,9 +44,10 @@ import {
   readWorkerEmployeeWebSeal,
 } from '../d-entry/released-profile.js';
 import { scheduleEndpoints } from '../d-entry/schedules.js';
-import { selectScopedModel, sameModelRoute } from '@allrice/model-gateway';
+import { sameModelRoute } from '@allrice/model-gateway';
 import {
   accountModelSelectionEnabled,
+  pinnedAccountModelRoute,
   readAccountModelSelection,
 } from './account-model-selection.js';
 import { readProductionAccountSchedule } from './production-account-schedules.js';
@@ -254,7 +255,7 @@ export function createProductionAccountCarrier(
     const revoked = AbortSignal.any([native.revoked, closing.signal]);
     const operations = new Set<Promise<unknown>>();
     let selection = input.initial;
-    const selectionObservers = new Set<() => void>();
+    const selectionObservers = new Set<(catalogChanged: boolean) => void>();
     const modelObservers = new Set<(id: string) => void>();
     const stop = () => closing.abort(input.signal.reason);
     input.signal.addEventListener('abort', stop, { once: true });
@@ -386,20 +387,23 @@ export function createProductionAccountCarrier(
 
     async function modelCatalog(
       value: JsonValue | undefined,
-      sessionId: string,
+      target: typeof selection,
     ) {
       const codec =
         TYPERT_REMOTE.methods['session/modelCatalog'].result.create();
       const catalog = codec.parse(value);
       if (!native.adapter?.accountModelSelection) return catalog;
-      const defaultRoute = selectScopedModel(
-        native.adapter.scoped?.rules ?? [],
-        { sessionId, parentSessionId: null, attemptKind: 'assistant' },
-        { provider: native.adapter.provider, model: native.adapter.model },
+      const pin = pinnedAccountModelRoute(
+        native.adapter,
+        target.nativeSessionId,
       );
-      const canChoose = accountModelSelectionEnabled(native.adapter, sessionId);
+      const defaultRoute = pin ?? {
+        provider: native.adapter.provider,
+        model: native.adapter.model,
+      };
+      const canChoose = !pin;
       const choices = canChoose
-        ? (await readDEntryAccountModelPool()).filter(
+        ? (await readDEntryAccountModelPool(target)).filter(
             ({ connectionId }) =>
               connectionId ===
               native.adapter.accountModelSelection!.connectionId,
@@ -551,8 +555,23 @@ export function createProductionAccountCarrier(
       task: native.task,
       assertCurrent: native.assertCurrent,
       setSelection(next) {
+        const before = pinnedAccountModelRoute(
+          native.adapter,
+          selection.nativeSessionId,
+        );
+        const after = pinnedAccountModelRoute(
+          native.adapter,
+          next.nativeSessionId,
+        );
+        const catalogChanged = Boolean(
+          native.adapter?.accountModelSelection &&
+          (before && after
+            ? !sameModelRoute(before, after)
+            : Boolean(before || after)),
+        );
         selection = next;
-        for (const notify of selectionObservers) notify();
+        for (const notify of selectionObservers) notify(catalogChanged);
+        for (const notify of modelObservers) notify(next.nativeSessionId);
       },
       async close() {
         closing.abort();
@@ -699,10 +718,11 @@ export function createProductionAccountCarrier(
             const args = jsonObject.parse(
               DEntryPageRpcRequestSchema.shape.payload.parse(payload).args,
             );
+            const selectedRoot = selection;
             const facts = checked
               ? (await authorize(context, checked.nativeSessionId, signal))
                   .proof
-              : await pin(context, selection, signal);
+              : await pin(context, selectedRoot, signal);
             return use(
               context,
               facts,
@@ -738,10 +758,7 @@ export function createProductionAccountCarrier(
                           await directory(context, active),
                         )
                       : method === 'session/modelCatalog'
-                        ? await modelCatalog(
-                            result.value,
-                            facts.rootNativeSessionId,
-                          )
+                        ? await modelCatalog(result.value, selectedRoot)
                         : result.value;
                   await native.assertCurrent(context, active);
                   active.throwIfAborted();
@@ -871,16 +888,16 @@ export function createProductionAccountCarrier(
                               active,
                             );
                       let refresh = Promise.resolve();
-                      const publishModels = async (sessionId?: string) => {
+                      const publishModels = async (
+                        sessionId = selection.nativeSessionId,
+                      ) => {
                         const option = native.adapter?.accountModelSelection;
                         if (!option) return;
                         const context = await socket.current(active);
                         const current = await directory(context, active);
-                        const pool = await readDEntryAccountModelPool();
                         for (const root of current.roots) {
                           if (
-                            (sessionId !== undefined &&
-                              root.nativeSessionId !== sessionId) ||
+                            root.nativeSessionId !== sessionId ||
                             !accountModelSelectionEnabled(
                               native.adapter,
                               root.nativeSessionId,
@@ -890,7 +907,6 @@ export function createProductionAccountCarrier(
                           const chosen = await readAccountModelSelection(
                             root,
                             option.connectionId,
-                            pool,
                           );
                           if (!chosen) continue;
                           await pin(context, root, active);
@@ -928,7 +944,7 @@ export function createProductionAccountCarrier(
                             }
                           });
                       };
-                      const notify = () => {
+                      const notify = (catalogChanged: boolean) => {
                         const expected = selection;
                         const run = async () => {
                           if (selection !== expected || active.aborted) return;
@@ -971,6 +987,14 @@ export function createProductionAccountCarrier(
                               event: 'api-session/added',
                               args: [row],
                             });
+                            // rc.2 caches the catalog per Host generation. Its
+                            // standard adapter event refreshes a changed view.
+                            if (catalogChanged)
+                              await publish({
+                                type: 'emit',
+                                event: 'llm/adapters-updated',
+                                args: [],
+                              });
                           } else {
                             const view = scope.streamPage(
                               {

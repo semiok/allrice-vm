@@ -1,6 +1,7 @@
 import {
   PLATFORM_WORK_MODELS,
   PlatformModelConfigurationSchema,
+  EmployeeModelPolicySchema,
   sameDEntryEmployeeSessionTarget,
   type DEntryAccountHostKey,
   type DEntryEmployeeSessionBinding,
@@ -11,6 +12,7 @@ import { z } from 'zod';
 import { getDatabase } from './core/client.ts';
 import { DataAccessError } from './data.ts';
 import { assertDEntryAccountHostWriter } from './d-entry-account-host.ts';
+import { withDedicatedCallerTransaction } from './business-runtime/caller-transaction.ts';
 import {
   readDEntryEmployeeSessionRoot,
   withDEntryEmployeeSessionAuthority,
@@ -19,6 +21,15 @@ import {
 const effort = PlatformModelConfigurationSchema.shape.reasoningEffort;
 const model = z.enum(PLATFORM_WORK_MODELS);
 type Sql = ReturnType<typeof getDatabase> | TransactionSql;
+type ModelThread = Pick<
+  DEntryEmployeeSessionBinding,
+  | 'threadId'
+  | 'organizationId'
+  | 'personId'
+  | 'workspaceId'
+  | 'employeeInstanceId'
+>;
+const deny = () => new DataAccessError('authorization_denied');
 
 export const DEntryAccountModelChoiceSchema = z.strictObject({
   provider: z.literal('openai-codex'),
@@ -32,18 +43,65 @@ export type DEntryAccountModelChoice = z.infer<
 /** Same platform connection as the 4.0 work model. Only ready, enabled pool
  * rows on this connection can be picked. Archive-only models stay excluded. */
 export async function readDEntryAccountModelPool(
+  target: ModelThread,
   sql: Sql = getDatabase(),
   lock = false,
 ) {
+  const [employee] = await sql<{ id: string }[]>`
+    select a.employee_id as id
+    from allrice_chat_sessions t
+    join allrice_employee_assignments a on a.id=t.employee_assignment_id
+      and a.organization_id=t.organization_id and a.workspace_id=t.workspace_id
+    where t.id=${target.threadId} and t.organization_id=${target.organizationId}
+      and t.workspace_id=${target.workspaceId} and t.owner_id=${target.personId}
+      and t.employee_instance_id=${target.employeeInstanceId} and t.archived_at is null
+      and t.visibility='private' and t.execution_generation='4.0'`;
+  if (!employee) throw deny();
+  if (lock) {
+    const [gate] = await sql<{ locked: boolean }[]>`
+      select pg_try_advisory_xact_lock_shared(hashtextextended(${'employee-model-policy:' + employee.id},0)) as locked`;
+    if (!gate?.locked) throw deny();
+  }
+  // A legacy run creates a bookkeeping policy row automatically. An explicit
+  // administrator update, recorded with its audit in the same transaction,
+  // is the employee grant and may narrow the shared platform pool.
+  const [grant] = await sql<
+    {
+      connection_id: string;
+      model_catalog_entry_id: string;
+      reasoning_effort: string;
+      fallback_policy: string;
+      fallback_targets: unknown;
+    }[]
+  >`select p.connection_id,p.model_catalog_entry_id,p.reasoning_effort,p.fallback_policy,p.fallback_targets
+    from allrice_employee_model_policies p
+    where p.employee_id=${employee.id} and p.organization_id=${target.organizationId}
+      and p.workspace_id=${target.workspaceId}
+      and exists(select 1 from allrice_audit_events a where a.resource_id=p.employee_id
+        and a.organization_id=p.organization_id and a.workspace_id=p.workspace_id
+        and a.action='employee_model_policy.update' and a.decision='recorded')`;
+  const grants = grant && [
+    {
+      connectionId: grant.connection_id,
+      modelCatalogEntryId: grant.model_catalog_entry_id,
+      reasoningEffort: grant.reasoning_effort,
+    },
+    ...(grant.fallback_policy === 'disabled'
+      ? []
+      : EmployeeModelPolicySchema.shape.fallbackTargets.parse(
+          grant.fallback_targets,
+        )),
+  ];
   const rows = await sql<
     {
       connection_id: string;
+      entry_id: string;
       model: string;
       default_effort: unknown;
       efforts: unknown;
     }[]
   >`
-    select c.id as connection_id,m.model,m.reasoning_efforts as efforts,
+    select c.id as connection_id,m.id as entry_id,m.model,m.reasoning_efforts as efforts,
       m.default_reasoning_effort as default_effort
     from allrice_platform_model_settings p
     join allrice_model_connections c on c.id::text=p.configuration->>'connectionId'
@@ -55,11 +113,21 @@ export async function readDEntryAccountModelPool(
       and v.auth_mode='chatgpt_subscription' and m.enabled
       and m.model=any(${[...PLATFORM_WORK_MODELS]}::text[])
       and exists (select 1 from allrice_codex_subscriptions where enabled
-        ${lock ? sql`for share` : sql``})
-    ${lock ? sql`for share of p,c,v,m` : sql``}`;
+        ${lock ? sql`for share nowait` : sql``})
+    ${lock ? sql`for share of p,c,v,m nowait` : sql``}`;
   return rows.map((row) => {
     const efforts = z.array(z.string()).parse(row.efforts);
-    const available = effort.options.filter((value) => efforts.includes(value));
+    const available = effort.options.filter(
+      (value) =>
+        efforts.includes(value) &&
+        (!grants ||
+          grants.some(
+            (grant) =>
+              grant.connectionId === row.connection_id &&
+              grant.modelCatalogEntryId === row.entry_id &&
+              grant.reasoningEffort === value,
+          )),
+    );
     const preferred = effort.safeParse(row.default_effort);
     return {
       connectionId: row.connection_id,
@@ -75,14 +143,7 @@ export async function readDEntryAccountModelPool(
 }
 
 export async function readDEntryAccountModelSelection(
-  target: Pick<
-    DEntryEmployeeSessionBinding,
-    | 'threadId'
-    | 'organizationId'
-    | 'personId'
-    | 'workspaceId'
-    | 'employeeInstanceId'
-  >,
+  target: ModelThread,
   sql: Sql = getDatabase(),
 ) {
   const [row] = await sql<
@@ -118,7 +179,6 @@ export async function saveDEntryAccountModelSelection(
   requested: { provider: string; model: string; reasoningEffort?: string },
   signal: AbortSignal,
 ) {
-  const deny = () => new DataAccessError('authorization_denied');
   if (target.parentNativeSessionId !== null) throw deny();
   return withDEntryEmployeeSessionAuthority(
     context,
@@ -134,7 +194,7 @@ export async function saveDEntryAccountModelSelection(
         !sameDEntryEmployeeSessionTarget(root.binding, target)
       )
         throw deny();
-      const route = (await readDEntryAccountModelPool(tx, true)).find(
+      const route = (await readDEntryAccountModelPool(target, tx, true)).find(
         (entry) =>
           entry.connectionId === connectionId &&
           entry.provider === requested.provider &&
@@ -170,4 +230,31 @@ export async function saveDEntryAccountModelSelection(
       };
     },
   );
+}
+
+/** Keep the active platform/provider/model rows locked until the owned
+ * transport acknowledges the first write. A model disable can otherwise
+ * commit between the final authorization query and the upstream request. */
+export async function withDEntryAccountModelPoolDispatch(
+  target: ModelThread,
+  route: { connectionId: string; model: string; reasoningEffort?: string },
+  signal: AbortSignal,
+  send: (tx: Sql) => Promise<void>,
+  transaction?: Sql,
+) {
+  async function locked(tx: Sql) {
+    const allowed = (await readDEntryAccountModelPool(target, tx, true)).some(
+      (entry) =>
+        entry.connectionId === route.connectionId &&
+        entry.model === route.model &&
+        entry.efforts.length > 0 &&
+        (route.reasoningEffort === undefined ||
+          entry.efforts.some((effort) => effort === route.reasoningEffort)),
+    );
+    signal.throwIfAborted();
+    if (!allowed) throw new DataAccessError('authorization_denied');
+    await send(tx);
+  }
+  if (transaction) return locked(transaction);
+  return withDedicatedCallerTransaction(getDatabase(), locked, signal);
 }

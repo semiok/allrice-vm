@@ -79,6 +79,13 @@ export interface ModelGatewayAuthority {
     dispatch: (signal: AbortSignal) => Promise<void>,
     transaction?: Sql,
   ): Promise<void>;
+  withAccountModelDispatch?(
+    binding: ModelCallBinding,
+    signal: AbortSignal,
+    authority: ModelDispatchAuthority | void,
+    dispatch: (transaction?: Sql) => Promise<void>,
+    transaction?: Sql,
+  ): Promise<void>;
   /** Trusted continuously watched exact call evidence, established at redeem.
    * A caller without a watcher retains the full authority check on delivery. */
   deliverySignal?(binding: ModelCallBinding): AbortSignal;

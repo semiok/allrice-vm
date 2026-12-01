@@ -486,6 +486,10 @@ export function createModelGateway(options: {
                   ? options.provider(binding)
                   : options.provider;
               const callId = await options.store.claimCall(binding, digest);
+              const accountDispatch =
+                binding.provider === 'openai-codex'
+                  ? options.authority.withAccountModelDispatch
+                  : undefined;
               transport = createMeteredTransport({
                 ...options,
                 provider,
@@ -506,18 +510,29 @@ export function createModelGateway(options: {
                 withContextCurrent:
                   trustedContext === undefined &&
                   !references &&
-                  !binding.native.scheduledMessageIds
+                  !binding.native.scheduledMessageIds &&
+                  !accountDispatch
                     ? undefined
                     : async (active, authority, dispatch) => {
+                        const wire = (transaction?: Sql) =>
+                          accountDispatch
+                            ? accountDispatch(
+                                binding,
+                                active,
+                                authority,
+                                dispatch,
+                                transaction,
+                              )
+                            : dispatch(transaction);
                         const send = (transaction?: Sql) =>
                           references
                             ? references.withCurrent(
                                 active,
                                 authority,
-                                (joined) => dispatch(joined ?? transaction),
+                                (joined) => wire(joined ?? transaction),
                                 transaction,
                               )
-                            : dispatch(transaction);
+                            : wire(transaction);
                         if (trustedContext === undefined) return send();
                         if (!options.withTrustedContext)
                           throw new ModelGatewayError('AUTHORIZATION_DENIED');

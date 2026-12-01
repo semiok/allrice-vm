@@ -506,6 +506,26 @@ export async function apply(ctx: Context, config: Configuration) {
       signal.throwIfAborted();
       return facts;
     },
+    'sync-model': async (args: { id: string }, signal: AbortSignal) => {
+      if (!config.modelSelection || typeof args.id !== 'string' || !args.id)
+        throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+      const selected = await readModel(args.id, signal);
+      signal.throwIfAborted();
+      if (selected) {
+        const id = args.id as SessionId;
+        // The Worker committed the employee's preference before this private
+        // replay. Native prompt admission and its history see the same choice.
+        await ctx.sessionController.selectModel({ ...selected, sessionId: id });
+        const live = ctx.sessions.get(id);
+        if (
+          !live ||
+          !(await ctx.sessions.flush(live)) ||
+          live !== ctx.sessions.get(id)
+        )
+          throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+      }
+      return null;
+    },
   };
   type Command = keyof typeof commands;
 
