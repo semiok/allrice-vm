@@ -101,7 +101,7 @@ type NativePaths = {
 type AccountArtifactScope = {
   paths: NativePaths;
   scope: PersonVmStartingScope;
-  requirePrivateMount: boolean;
+  stage: 'before-layout' | 'host-start';
 };
 type RestartMemoryRequest = Readonly<{
   binding: PersonVmBinding;
@@ -713,10 +713,13 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
           // Disk custody holds a shared VM row lock. Mount probes must use
           // that transaction's fence. Renewing the outer startup lease here
           // writes the same row on another connection.
-          const probeAccount = account && {
-            ...account,
-            scope: { ...account.scope, assertCurrent: assertCustody },
-          };
+          const probeAccount =
+            account?.stage === 'before-layout'
+              ? {
+                  ...account,
+                  scope: { ...account.scope, assertCurrent: assertCustody },
+                }
+              : account;
           const targets = mounts.map((mount) => mount.guest);
           if (verified.launch?.workDisk) targets.push('/');
           let report = await this.readLiveMountReport(
@@ -732,7 +735,10 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
               [...targets, LINUX_EMPLOYEE_GUEST.private],
               probeAccount,
             );
-          if (account?.requirePrivateMount && !guestHasA2PrivateMount(report))
+          if (
+            account?.stage === 'host-start' &&
+            !guestHasA2PrivateMount(report)
+          )
             throw new PersonVmError('PROVIDER_FAILED');
           assertReadonlyGuestMounts(report, mounts);
           const live = await this.inspectJson(binding, active, account?.paths);
@@ -1887,7 +1893,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       scope.signal,
       true,
       undefined,
-      { scope, paths, requirePrivateMount: options.stage === 'host-start' },
+      { scope, paths, stage: options.stage },
     );
     const guestRoot = this.options.readonlyDshDirectory?.guestDirectory;
     const runtimeDigest = guestRoot?.slice('/opt/allrice/dsh/'.length);

@@ -694,6 +694,11 @@ async function checkFailedStartupCleanup(
 ) {
   const withWork = scenario !== 'legacy';
   const replaceWork = scenario === 'work disk replaced during pull';
+  const checkAccount =
+    scenario === 'account attestation uses the disk custody fence';
+  const lostCustody = new PersonVmError('LEASE_LOST');
+  let rejectCustodyAfterLaunch = false;
+  let probeAcknowledged = false;
   const f = await library();
   const launch = await f.resolve(f.selected, signal);
   const home = join(f.dir, 'owned-vm');
@@ -746,9 +751,12 @@ async function checkFailedStartupCleanup(
             expect(diskHeld).toBe(false);
             diskHeld = true;
             try {
-              return await operation(active, async () =>
-                active.throwIfAborted(),
-              );
+              return await operation(active, async () => {
+                active.throwIfAborted();
+                expect(diskHeld).toBe(true);
+                if (rejectCustodyAfterLaunch && probeAcknowledged)
+                  throw lostCustody;
+              });
             } finally {
               diskHeld = false;
             }
@@ -801,6 +809,7 @@ async function checkFailedStartupCleanup(
             pending_changes: [],
           });
         case 'exec':
+          if (checkAccount) expect(diskHeld).toBe(true);
           expect(args).toContain('--detach');
           expect(args[args.indexOf('--workdir') + 1]).toBe(
             '/opt/allrice/readonly-volume-probe',
@@ -813,10 +822,20 @@ async function checkFailedStartupCleanup(
             '/mnt/b',
             ...(withWork ? ['/'] : []),
           ]);
+          probeAcknowledged = true;
           return 'job-owned-vm';
+        case 'kill':
+          expect(diskHeld).toBe(true);
+          expect(args).toEqual(['kill', name, '--job', 'job-owned-vm']);
+          return '';
         case 'wait':
+          if (checkAccount) {
+            expect(diskHeld).toBe(true);
+            expect(args[args.indexOf('--job') + 1]).toBe('job-owned-vm');
+          }
           return JSON.stringify({ code: 0, timed_out: false, success: true });
         case 'logs':
+          if (checkAccount) expect(diskHeld).toBe(true);
           return JSON.stringify({
             id: 'job-owned-vm',
             s: 'stdout',
@@ -832,7 +851,7 @@ async function checkFailedStartupCleanup(
       }
     },
   });
-  if (scenario === 'account attestation uses the disk custody fence') {
+  if (checkAccount) {
     const binding = { ...accountVm(), organizationId: rc.organizationId };
     const disk = { vmId: binding.vmId, tier: 'warm' as const };
     await h.disk.create(disk, signal);
@@ -860,6 +879,39 @@ async function checkFailedStartupCleanup(
     // detached probe has executed and joined under the custody transaction.
     expect(seen.slice(-3)).toEqual(['exec', 'wait', 'logs']);
     expect(renew).toHaveBeenCalled();
+
+    seen.length = 0;
+    probeAcknowledged = false;
+    rejectCustodyAfterLaunch = true;
+    await expect(
+      native.attestAccountGuest(
+        { binding, signal, assertCurrent: renew },
+        f.selected,
+        { attachedMount: home, stage: 'before-layout' },
+      ),
+    ).rejects.toBe(lostCustody);
+    expect(seen.slice(-3)).toEqual(['exec', 'kill', 'wait']);
+    expect(seen).not.toContain('logs');
+
+    seen.length = 0;
+    rejectCustodyAfterLaunch = false;
+    const lostOwner = new PersonVmError('LEASE_LOST');
+    await expect(
+      native.attestAccountGuest(
+        {
+          binding,
+          signal,
+          async assertCurrent() {
+            // The later host-start guard is read-only and must still reject
+            // a competing owner discovered after disk custody begins.
+            if (diskHeld) throw lostOwner;
+          },
+        },
+        f.selected,
+        { attachedMount: home, stage: 'host-start' },
+      ),
+    ).rejects.toBe(lostOwner);
+    expect(seen).not.toContain('exec');
     return;
   }
   const service = new PersonVmService({ ...h.options, native });
