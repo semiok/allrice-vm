@@ -16,6 +16,14 @@ import { integrationShards, shardArtifact } from './ci-shard-evidence.mjs';
 import { gates, summarize } from './nightly-ci-summary.mjs';
 
 const sha = 'a'.repeat(40);
+const source = {
+  checkoutSha: sha,
+  checkoutTree: 'b'.repeat(40),
+  workflowBlob: 'c'.repeat(40),
+  materialDigest: 'sha256:' + 'd'.repeat(64),
+  rootLockChecksum: 'sha256:' + 'e'.repeat(64),
+  dependencyConfigurationDigest: 'sha256:' + 'f'.repeat(64),
+};
 const repository = 'semiok/allrice-vm';
 const repositoryId = 1469490636;
 function fixture() {
@@ -68,8 +76,7 @@ function fixture() {
           job: gate,
           event: 'schedule',
           workflowPath: '.github/workflows/ci.yml',
-          checkoutSha: sha,
-          checkoutTree: 'b'.repeat(40),
+          ...source,
         },
       },
     };
@@ -125,12 +132,12 @@ it('reports success only for the original four successful jobs and complete exac
 it('requires separately archived evidence from every exact-head shard', () => {
   const data = fixture();
   data.jobs.push({ ...data.jobs[0]!, name: 'pr-scope', id: 99 });
-  const source = { checkoutSha: sha, checkoutTree: 'b'.repeat(40) };
   for (const [gate, shards] of Object.entries(integrationShards)) {
     const collection = data.originals.find(
       (original) => original.name === `integration-collection-${gate}-1`,
     )!;
     const files = Object.entries(collection.files);
+    for (const [path] of files) Reflect.deleteProperty(collection.files, path);
     for (const shard of shards) {
       data.jobs.push({
         ...data.jobs[0]!,
@@ -203,6 +210,51 @@ it('requires separately archived evidence from every exact-head shard', () => {
     status: 'success',
     evidenceComplete: true,
   });
+
+  const gate = 'developer-bootstrap';
+  const collection = data.originals.find(
+    (original) => original.name === `integration-collection-${gate}-1`,
+  )!;
+  const artifact = shardArtifact(gate, 'setup', 1);
+  for (const path of [
+    `${artifact}/explicit-extra/vitest.json`,
+    `${shardArtifact(gate, 'unknown', 1)}/explicit-extra/batch.json`,
+  ]) {
+    Object.assign(collection.files, { [path]: { success: false } });
+    expect(summarize(data)).toMatchObject({
+      status: 'failure',
+      evidenceProblems: expect.arrayContaining([
+        `${path} (unlisted): original test batches missing`,
+      ]),
+    });
+    Reflect.deleteProperty(collection.files, path);
+  }
+  for (const rootLockChecksum of ['sha256:' + '9'.repeat(64), undefined]) {
+    const mismatched = { ...source, rootLockChecksum };
+    Object.assign(collection.files, {
+      [artifact + '/shard-before.json']: mismatched,
+      [artifact + '/shard-source.json']: mismatched,
+    });
+    expect(summarize(data)).toMatchObject({
+      status: 'failure',
+      evidenceProblems: expect.arrayContaining([
+        `${gate} / setup: missing or mismatched original shard source`,
+      ]),
+    });
+  }
+  Object.assign(collection.files, {
+    [artifact + '/shard-before.json']: source,
+    [artifact + '/shard-source.json']: source,
+  });
+  data.originals = data.originals.filter(
+    (original) => original.name !== `repository-ci-${gate}-1`,
+  );
+  data.jobs.find((job) => job.name === `${gate} / setup`)!.conclusion =
+    'failure';
+  expect(summarize(data).evidenceProblems).toEqual([
+    `${gate}: original complete gate receipt missing or mismatched`,
+    `${gate} / setup: missing or unsuccessful original shard job`,
+  ]);
 });
 
 it('rejects an original attempt from the old repository ID', () => {

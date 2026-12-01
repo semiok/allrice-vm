@@ -8,6 +8,7 @@ import {
 } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import {
   integrationShards,
   missingShardCollections,
@@ -29,6 +30,16 @@ const save = (path, data) =>
   writeFileSync(path, JSON.stringify(data, null, 2) + '\n');
 const checksum = (bytes) =>
   'sha256:' + createHash('sha256').update(bytes).digest('hex');
+const gitId = /^[a-f0-9]{40}$/;
+const digest = /^sha256:[a-f0-9]{64}$/;
+const sourceFields = {
+  checkoutSha: gitId,
+  checkoutTree: gitId,
+  workflowBlob: gitId,
+  materialDigest: digest,
+  rootLockChecksum: digest,
+  dependencyConfigurationDigest: digest,
+};
 const logFormats = new Map([
   ['Run existing tests and retain their original evidence', 'node-tap'],
   [
@@ -204,10 +215,12 @@ export function summarize({
           const after = collection?.files[artifact + '/shard-source.json'];
           if (
             before?.checkoutSha !== trigger.head_sha ||
-            before.checkoutTree !== receipt?.checkoutTree ||
-            before.materialDigest !== receipt?.materialDigest ||
-            before.workflowBlob !== receipt?.workflowBlob ||
-            JSON.stringify(before) !== JSON.stringify(after)
+            !Object.entries(sourceFields).every(
+              ([key, pattern]) =>
+                pattern.test(before[key] ?? '') &&
+                (!validReceipt || before[key] === receipt[key]),
+            ) ||
+            !isDeepStrictEqual(before, after)
           )
             problems.push(
               `${name}: missing or mismatched original shard source`,

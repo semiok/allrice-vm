@@ -22,6 +22,7 @@ const batchDirectory = /^(?:explicit|browser(?:\+db)?|db)-[\w-]+$/;
 
 export function missingShardCollections(gate, attempt, files, head) {
   const missing = [];
+  const declared = new Set();
   for (const shard of integrationShards[gate]) {
     const artifact = shardArtifact(gate, shard, attempt);
     const manifest = files[artifact + '/shard-manifest.json'];
@@ -40,19 +41,13 @@ export function missingShardCollections(gate, attempt, files, head) {
     for (const path of manifest.batches)
       for (const record of batchRecords) {
         const key = artifact + '/' + path + '/' + record;
+        declared.add(key);
         if (!files[key]) missing.push(key);
       }
-    const declared = new Set(
-      manifest.batches.map((path) => artifact + '/' + path + '/batch.json'),
-    );
-    for (const path of Object.keys(files))
-      if (
-        path.startsWith(artifact + '/') &&
-        path.endsWith('/batch.json') &&
-        !declared.has(path)
-      )
-        missing.push(path + ' (unlisted)');
   }
+  for (const path of Object.keys(files))
+    if (batchRecords.includes(path.split('/').at(-1)) && !declared.has(path))
+      missing.push(path + ' (unlisted)');
   return missing;
 }
 
@@ -70,7 +65,6 @@ if (
     const batches = paths
       .filter((path) => path.endsWith('/batch.json'))
       .map((path) => path.slice(0, -'/batch.json'.length));
-    if (!batches.length) throw Error('No original CI test batches');
     writeFileSync(
       join(root, 'shard-manifest.json'),
       JSON.stringify({ head, batches }) + '\n',

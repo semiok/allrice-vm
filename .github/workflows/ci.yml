@@ -85,6 +85,7 @@ jobs:
           node-version: 22
           cache: pnpm
       - name: Capture actual shard source
+        id: shard-source
         run: node scripts/acceptance/platform/repository-ci.mjs capture --output=.local/integration-collection/shard-before.json
       - run: pnpm install --frozen-lockfile
       - name: Cache exact test dependency outputs
@@ -280,6 +281,7 @@ jobs:
           ALLRICE_TEST_DATABASE_URL: postgres://allrice:allrice@127.0.0.1:54329/allrice
         run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 tests/integration/platform-quality-delivery.integration.test.ts -t 'one available file|pending and failed'
       - name: Verify actual shard source after tests
+        if: ${{ !cancelled() && steps.shard-source.outcome == 'success' }}
         run: |
           node scripts/acceptance/platform/repository-ci.mjs capture --output=.local/integration-collection/shard-source.json
           cmp .local/integration-collection/shard-before.json .local/integration-collection/shard-source.json
@@ -491,6 +493,7 @@ jobs:
           node-version: 22
           cache: pnpm
       - name: Capture actual shard source
+        id: shard-source
         run: node scripts/acceptance/platform/repository-ci.mjs capture --output=.local/integration-collection/shard-before.json
       - run: pnpm install --frozen-lockfile
       - name: Cache exact test dependency outputs
@@ -747,6 +750,7 @@ jobs:
         if: always()
         run: pnpm db:dev:down
       - name: Verify actual shard source after tests
+        if: ${{ !cancelled() && steps.shard-source.outcome == 'success' }}
         run: |
           node scripts/acceptance/platform/repository-ci.mjs capture --output=.local/integration-collection/shard-source.json
           cmp .local/integration-collection/shard-before.json .local/integration-collection/shard-source.json
