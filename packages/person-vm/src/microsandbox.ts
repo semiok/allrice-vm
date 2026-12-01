@@ -123,6 +123,7 @@ const READ_RETAINED_ACCOUNT_CONTROL = `
       secret: control.secret,
       nonce: owner.nonce,
       modelAdapterId: owner.modelAdapter?.id,
+      ...(control.modelSelection === true && { modelSelection: true }),
       origin: owner.baseUrl,
     }));
   } catch {

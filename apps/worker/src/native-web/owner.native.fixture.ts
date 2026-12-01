@@ -211,7 +211,7 @@ export async function setupNativeWebFixture(
     release,
     head,
     undefined,
-    !isolated?.accountHost,
+    true,
     isolated?.accountHost ? accountNativeProfileRestrictions : [],
   );
   const artifact = await readFile(join(release, 'artifact.json'));
@@ -277,6 +277,22 @@ export async function setupNativeWebFixture(
         capability: 'q'.repeat(43),
         provider: 'openai-codex',
         model: 'fixture-codex',
+        accountModelSelection: { connectionId: randomUUID() },
+        scoped: {
+          rules: [],
+          models: [
+            {
+              provider: 'openai-codex',
+              model: 'fixture-alternative',
+              modelInfo: {
+                provider: 'openai-codex',
+                id: 'fixture-alternative',
+                name: 'fixture-alternative',
+                inputModalities: ['text'],
+              },
+            },
+          ],
+        },
         modelInfo: {
           provider: 'openai-codex',
           id: 'fixture-codex',
@@ -323,6 +339,18 @@ export async function setupNativeWebFixture(
           )
             throw Error('Expected the production account Guest control module');
           control.name = pathToFileURL(managedShell).href;
+          const subprocess = patch.find(
+            ({ id }: { id?: string }) => id === 'subprocess',
+          );
+          if (
+            subprocess?.name !==
+            'file:///run/allrice-stage-a/account-terminal-provider.js'
+          )
+            throw Error(
+              'Expected the A2 subprocess provider in a production account launch',
+            );
+          subprocess.name = '@deepseek-ai/dsh-subprocess-local';
+          delete subprocess.config;
           const attachments = patch.find(
             ({ id }: { id?: string }) => id === 'attachment-local',
           );
@@ -380,11 +408,11 @@ export async function setupNativeWebFixture(
        export const inject = ['tools', 'shellEnv', 'userQuestions'];
        export async function apply(ctx, config) {
          const modules = await loadAccountEmployeeToolModules(${JSON.stringify(cliPath)});
-         ctx.provide('allriceAccountWorkspaceScope', {
-           permits: (identity) => config.employees.some(({ employeeInstanceId, workspaceId }) =>
-             employeeInstanceId === identity.employeeInstanceId && workspaceId === identity.workspaceId),
-         });
          if (${isolated.nativeMemoryEnabled === true}) {
+           ctx.provide('allriceAccountWorkspaceScope', {
+             permits: (identity) => config.employees.some(({ employeeInstanceId, workspaceId }) =>
+               employeeInstanceId === identity.employeeInstanceId && workspaceId === identity.workspaceId),
+           });
            const lifetime = new AbortController();
            ctx.on('dispose', () => lifetime.abort());
            const admitMemoryTools = await installAccountEmployeeTools(ctx, {
@@ -401,6 +429,13 @@ export async function setupNativeWebFixture(
          await ctx.plugin(createAccountShellExecutor(modules.shell, new AsyncLocalStorage(), {
            async run() { throw Error('No Linux execution in the account startup fixture'); },
          }));
+         // Match the single enrolled fixture employee without Linux provisioning.
+         const employee = ${JSON.stringify(principalProfile)};
+         ctx.provide('allriceAccountWorkspaceScope', {
+           async permits(identity) {
+             return Object.entries(employee).every(([key, value]) => identity[key] === value);
+           },
+         });
          ctx.provide('allriceAccountGuestReady', true);
        }`,
       { mode: 0o600 },

@@ -1,0 +1,223 @@
+import { randomUUID } from 'node:crypto';
+import type {
+  DEntryAccountHostKey,
+  DEntryAccountWorkbenchRoot,
+  DEntryIdentity,
+  RequestContext,
+} from '@allrice/contracts';
+import * as database from '@allrice/database';
+import { expect, it, vi } from 'vitest';
+import { createStageAAccountWorkbenchOwner } from './account-workbench-owner.js';
+import { deferred } from './native-entry.fixture.js';
+
+vi.mock('@allrice/database', async (original) => ({
+  ...(await original<typeof database>()),
+  openDEntryAccountThread: vi.fn(),
+  requireDEntryNativeIdentity: vi.fn(),
+  readDEntryAccountDirectory: vi.fn(),
+}));
+
+async function fixture() {
+  const root: DEntryAccountWorkbenchRoot = {
+    threadId: randomUUID(),
+    employeeInstanceId: randomUUID(),
+    workspaceId: randomUUID(),
+    organizationId: randomUUID(),
+    personId: randomUUID(),
+    vmId: randomUUID(),
+    nativeWorkspaceId: 'native-workspace',
+    nativeSessionId: 'native-root',
+  };
+  const identity: DEntryIdentity = {
+    organizationId: root.organizationId,
+    personId: root.personId,
+    workspaceId: root.workspaceId,
+    employeeInstanceId: root.employeeInstanceId,
+    threadId: root.threadId,
+    employeeRevision: 1,
+    employeeVersionId: randomUUID(),
+  };
+  const host: DEntryAccountHostKey = {
+    organizationId: root.organizationId,
+    personId: root.personId,
+    vmId: root.vmId,
+    instanceId: randomUUID(),
+    generation: randomUUID(),
+    leaseEpoch: 1,
+  };
+  const context: RequestContext = {
+    requestId: randomUUID(),
+    organizationId: root.organizationId,
+    workspaceId: root.workspaceId,
+    actor: { type: 'user', id: root.personId },
+    sessionId: randomUUID(),
+    authenticatedAt: new Date().toISOString(),
+    memberships: [],
+  };
+  vi.mocked(database.openDEntryAccountThread).mockResolvedValueOnce(root);
+  vi.mocked(database.requireDEntryNativeIdentity).mockResolvedValueOnce(
+    identity,
+  );
+  const directory = {
+    roots: [root],
+    workspace: {
+      organizationId: root.organizationId,
+      workspaceId: root.workspaceId,
+      viewerId: root.personId,
+      employees: [],
+      sessions: [],
+    },
+  };
+  vi.mocked(database.readDEntryAccountDirectory).mockResolvedValueOnce(
+    directory,
+  );
+  const jobId = randomUUID();
+  type Runtime = Parameters<
+    typeof createStageAAccountWorkbenchOwner
+  >[0]['runtime'];
+  const runtime = {
+    service: {
+      async start() {},
+      async resolve() {
+        return host;
+      },
+      async assertCurrentBinding() {},
+    },
+    async runningControl() {
+      return { host, jobId };
+    },
+    async openWorkbenchRoot() {
+      return root;
+    },
+  } as unknown as Runtime;
+  const reply = deferred<Response>();
+  const rpc = vi.fn(() => reply.promise);
+  const close = vi.fn(async () => {});
+  const lifetime = new AbortController().signal;
+  const unexpected = async () => {
+    throw Error('Unexpected native operation during account retirement');
+  };
+  const owner = createStageAAccountWorkbenchOwner({
+    runtime,
+    lifetime,
+    openCarrier: async () => ({
+      host,
+      jobId,
+      profile: {
+        manifestSha256: 'a'.repeat(64),
+        graph: {
+          rev: 'fixture',
+          release: { version: '0.2.1-rc.2' },
+          entries: [],
+          batches: [],
+        },
+        injections: [],
+      },
+      revoked: lifetime,
+      assertCurrent: async () => {},
+      rpc,
+      close,
+      bundle: unexpected,
+      mux: unexpected,
+      task: { prompt: unexpected },
+    }),
+  });
+  const { accountId } = await owner.bootstrap(context, root, lifetime);
+  const document = (await owner.lookup(accountId))!;
+  return {
+    owner,
+    accountId,
+    document,
+    context,
+    lifetime,
+    root,
+    reply,
+    rpc,
+    close,
+    directory,
+  };
+}
+
+it.each([
+  {
+    endpoint: 'session/rename',
+    args: { request: { sessionId: 'native-root', title: 'Renamed' } },
+  },
+  {
+    endpoint: 'settings/mutate',
+    args: {
+      ns: 'ui-theme',
+      ops: [{ op: 'set', path: ['preference'], value: 'light' }],
+    },
+  },
+])(
+  'retires the account document only after its admitted $endpoint settles',
+  async ({ endpoint, args }) => {
+    const { owner, accountId, document, context, lifetime, reply, rpc, close } =
+      await fixture();
+    try {
+      const request = {
+        accountId,
+        endpoint,
+        envelope: JSON.stringify({
+          type: 'client-request',
+          rpcId: 'fixture-write',
+          method: endpoint,
+          payload: { args },
+        }),
+      };
+      const written = document.rpc(context, request, document.revoked);
+      const retiring = document.retire!();
+      await Promise.resolve();
+      expect(await owner.lookup(accountId)).toBeUndefined();
+      expect(document.revoked.aborted).toBe(false);
+      expect(close).not.toHaveBeenCalled();
+      expect(() => document.rpc(context, request, lifetime)).toThrow();
+      expect(rpc).toHaveBeenCalledOnce();
+      const accepted = Response.json({ title: 'Renamed', seq: 7 });
+      reply.resolve(accepted);
+      await expect(written).resolves.toBe(accepted);
+      await retiring;
+      expect(document.revoked.aborted).toBe(true);
+      expect(close).toHaveBeenCalledOnce();
+    } finally {
+      reply.resolve(Response.json(null));
+      await owner.close();
+    }
+  },
+);
+
+it('does not give a delayed selection snapshot a newer revision than a later directory read', async () => {
+  const { owner, document, context, lifetime, root, directory } =
+    await fixture();
+  const started = deferred<void>();
+  const release = deferred<void>();
+  vi.mocked(database.openDEntryAccountThread).mockResolvedValueOnce(root);
+  vi.mocked(database.requireDEntryNativeIdentity).mockResolvedValueOnce({
+    ...root,
+    employeeRevision: 1,
+    employeeVersionId: randomUUID(),
+  });
+  vi.mocked(database.readDEntryAccountDirectory)
+    .mockImplementationOnce(async () => {
+      started.resolve();
+      await release.promise;
+      return directory;
+    })
+    .mockResolvedValueOnce(directory);
+  const selecting = document.select(
+    context,
+    { accountId: document.scope.accountId, selection: root },
+    lifetime,
+  );
+  try {
+    await started.promise;
+    const updated = await document.directory(context, lifetime);
+    release.resolve();
+    expect((await selecting).directory.revision).toBeLessThan(updated.revision);
+  } finally {
+    release.resolve();
+    await Promise.allSettled([selecting]);
+    await owner.close();
+  }
+});

@@ -38,6 +38,7 @@ export type LinuxEmployeeRequest =
   | Readonly<{ entry: 'pty'; readOnly?: boolean }>
   | Readonly<{ entry: 'mcp'; path: string }>
   | Readonly<{ entry: Files; view: ReadView; path: string }>
+  | Readonly<{ entry: 'native-list'; path: string }>
   | Readonly<{
       entry: 'native-search';
       view: ReadView;
@@ -132,6 +133,7 @@ const requestFields = {
   pty: ['entry', 'readOnly'],
   mcp: ['entry', 'path'],
   'native-file': ['entry', 'view', 'path'],
+  'native-list': ['entry', 'path'],
   'native-search': ['entry', 'view', 'text'],
   attachment: ['entry', 'view', 'path'],
   delivery: ['entry', 'view', 'path'],
@@ -154,6 +156,9 @@ function checkedRequest(request: LinuxEmployeeRequest) {
       break;
     case 'mcp':
       childPath(operation.path);
+      break;
+    case 'native-list':
+      if (operation.path !== '') childPath(operation.path);
       break;
     case 'native-search':
       viewRoot(operation.view, '');
@@ -197,6 +202,15 @@ function command(
         denyLinuxEmployee('stdio MCP module has no capability grant');
       return [LINUX_EMPLOYEE_GUEST.node, target];
     }
+    case 'native-list':
+      return [
+        LINUX_EMPLOYEE_GUEST.node,
+        '-e',
+        listWorkspaceDirectory,
+        '--',
+        cwd,
+        request.path === '' ? '' : childPath(request.path),
+      ];
     case 'native-file':
     case 'attachment':
     case 'delivery':
@@ -258,6 +272,66 @@ try {
 } catch {
   process.stderr.write('LINUX_EMPLOYEE_FILE_DENIED\n');
   process.exitCode = 1;
+}
+`;
+
+// The sidebar lists the Session's own mounted workspace. As with the file
+// reader, an opened ancestor is held by FD and symlinks are not traversed.
+const listWorkspaceDirectory = String.raw`
+const fs = require('node:fs');
+const [cwd, relative] = process.argv.slice(1);
+const { O_DIRECTORY, O_NOFOLLOW, O_RDONLY, O_NONBLOCK } = fs.constants;
+const flags = O_DIRECTORY | O_NOFOLLOW | O_RDONLY | O_NONBLOCK;
+function openDir(path) {
+  try {
+    return fs.openSync(path, flags);
+  } catch (error) {
+    if (error.code === 'ENOTDIR' || error.code === 'ELOOP') {
+      const node = fs.lstatSync(path, { throwIfNoEntry: false });
+      if (!node) error.code = 'ENOENT';
+      else error.kind = node.isFile() ? 'file' : node.isSymbolicLink() ? 'symlink' : 'other';
+    }
+    throw error;
+  }
+}
+try {
+  let parent = openDir(cwd);
+  for (const segment of relative ? relative.split('/') : []) {
+    const child = openDir('/proc/self/fd/' + parent + '/' + segment);
+    fs.closeSync(parent);
+    parent = child;
+  }
+  const directory = fs.opendirSync('/proc/self/fd/' + parent);
+  const entries = [];
+  let truncated = false;
+  try {
+    for (let entry; (entry = directory.readSync()) !== null;) {
+      const limit = 512;
+      if (entries.length === limit) {
+        truncated = true;
+        if (entry.name >= entries[limit - 1].name) continue;
+        entries.pop();
+      }
+      let start = 0;
+      let end = entries.length;
+      while (start < end) {
+        const middle = start + ((end - start) >> 1);
+        if (entry.name < entries[middle].name) end = middle;
+        else start = middle + 1;
+      }
+      const type = entry.isDirectory() ? 'directory' : entry.isFile() ? 'file' : 'other';
+      entries.splice(start, 0, { name: entry.name, type });
+    }
+  } finally {
+    directory.closeSync();
+    fs.closeSync(parent);
+  }
+  process.stdout.write(JSON.stringify({ path: relative, entries, truncated }));
+} catch (error) {
+  if (error.code === 'ENOENT') process.stdout.write(JSON.stringify({ error: 'not-found' }));
+  else if (error.code === 'ENOTDIR' || error.code === 'ELOOP')
+    process.stdout.write(JSON.stringify({ error: 'not-directory', kind: error.kind ?? 'other' }));
+  else throw error;
 }
 `;
 
@@ -418,6 +492,8 @@ async function joinNamespace(fd: number) {
 }
 
 export type LinuxEmployeeExecution = Readonly<{
+  /** The confirmed namespace leader, available once start returns. */
+  pid?: number;
   stdin: Writable;
   stdout: AsyncIterable<Buffer>;
   stderr: AsyncIterable<Buffer>;
@@ -444,6 +520,7 @@ function connectExecution(
   assertCurrent: () => Promise<void>,
 ) {
   let namespace: number | undefined;
+  let namespacePid: number | undefined;
   let spawnError: Error | undefined;
   child.on('error', (error) => {
     spawnError = error;
@@ -505,6 +582,7 @@ function connectExecution(
     AbortSignal.timeout(bootMs),
   ).then((pid) => {
     namespace = pinNamespace(pid, child.pid);
+    namespacePid = pid;
     if (stopTimer) terminate();
   });
   void ready.catch(() => undefined);
@@ -649,6 +727,11 @@ function connectExecution(
     return resizeFlight;
   }
   const execution: LinuxEmployeeExecution = Object.freeze({
+    get pid() {
+      if (namespacePid === undefined)
+        denyLinuxEmployee('namespace leader was not confirmed');
+      return namespacePid;
+    },
     stdin: input,
     stdout: output(stdout as Readable),
     stderr: output(stderr as Readable),
@@ -695,7 +778,10 @@ export function createLinuxEmployeeIsolation(
   const binding = Object.freeze({ ...authority.binding });
   const lifetime = new AbortController();
   const running = new Set<Promise<unknown>>();
-  let workspace: ReturnType<typeof pinLinuxEmployeeWorkspace> | undefined;
+  const pins = new Map<
+    'native-list' | 'execution',
+    ReturnType<typeof pinLinuxEmployeeWorkspace>
+  >();
   let uncertain: unknown;
   let close: Promise<void> | undefined;
 
@@ -767,22 +853,26 @@ export function createLinuxEmployeeIsolation(
     );
     signal.throwIfAborted();
     const sources = checkLinuxEmployeeSources(layout, sealed);
-    if (!workspace) {
-      const audit = pinLinuxEmployeeWorkspace(
+    const pinMode =
+      operation.entry === 'native-list' ? 'native-list' : 'execution';
+    let audit = pins.get(pinMode);
+    if (!audit) {
+      const started = pinLinuxEmployeeWorkspace(
         sources.cwd,
         layout.uid,
         AbortSignal.any([lifetime.signal, authority.revoked]),
+        pinMode === 'native-list',
       );
-      workspace = audit;
-      void audit.catch((error: unknown) => {
+      pins.set(pinMode, started);
+      void started.catch((error: unknown) => {
         if (error instanceof LinuxEmployeeAuditJoinUnconfirmed) {
           uncertain = error;
           lifetime.abort(error);
         }
-        if (workspace === audit) workspace = undefined;
+        if (pins.get(pinMode) === started) pins.delete(pinMode);
       });
+      audit = started;
     }
-    const audit = workspace;
     const pinned = await waitForOperation(() => audit, signal);
     signal.throwIfAborted();
     const { cwd, peers, identity, artifact, runtime } =
@@ -823,7 +913,7 @@ export function createLinuxEmployeeIsolation(
         'C',
         '--setenv',
         'TERM',
-        'dumb',
+        operation.entry === 'pty' ? 'xterm-256color' : 'dumb',
         ...runtime,
         '--dev',
         '/dev',
@@ -925,8 +1015,10 @@ export function createLinuxEmployeeIsolation(
       lifetime.abort();
       return (close ??= (async () => {
         await Promise.allSettled(running);
-        const pinned = await workspace?.catch(() => undefined);
-        await pinned?.root.close();
+        for (const audit of pins.values()) {
+          const pinned = await audit.catch(() => undefined);
+          await pinned?.root.close();
+        }
         if (uncertain) throw uncertain;
       })());
     },

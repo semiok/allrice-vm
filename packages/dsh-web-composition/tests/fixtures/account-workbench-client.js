@@ -1,4 +1,4 @@
-/* global window, performance */
+/* global document, window, performance */
 window.__ModuleLoader__.load({
   id: '@allrice/composition-test-fixture',
   factory: (require) => ({
@@ -53,6 +53,20 @@ window.__ModuleLoader__.load({
           generation: () => ctx.connection.generation.getSnapshot()?.id ?? null,
           setTheme: (mode) => ctx.theme.setTheme(mode),
           openMain: () => ctx.layout.selectPanel(id),
+          openFiles() {
+            const target = ctx.sidebarRight.commandTarget(
+              document.activeElement,
+            );
+            if (!target) throw Error('Could not resolve visible Session');
+            ctx.sidebarRight.openTabFromTarget('files', target);
+          },
+          openTerminal() {
+            const target = ctx.sidebarRight.commandTarget(
+              document.activeElement,
+            );
+            if (!target) throw Error('Could not resolve visible Session');
+            ctx.sidebarRight.openTabFromTarget('terminal', target);
+          },
           cancelNavigation: () => {
             ctx.layout.beginNavigation();
           },

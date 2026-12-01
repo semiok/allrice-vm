@@ -100,15 +100,50 @@ it(
     expect(ids).toContain('@allrice/dsh-web-composition');
     expect(ids).toContain('@deepseek-ai/dsh-client-ui-attachment');
     expect(ids).toContain('@deepseek-ai/dsh-client-file-upload');
+    expect(ids).toContain('@deepseek-ai/dsh-client-ui-sidebar-files');
+    expect(ids).toContain('@deepseek-ai/dsh-client-ui-sidebar-terminal');
     for (const suffix of [
-      'client-ui-sidebar-terminal',
-      'client-ui-sidebar-files',
       'client-ui-sidebar-documentpreview',
-      'api-workspace-files',
-      'api-terminal-controller',
       'client-ui-settings-session-log',
     ])
       expect(ids).not.toContain('@deepseek-ai/dsh-' + suffix);
+    const scopeId = randomUUID();
+    const native = f.owner.acquirePrincipal(
+      {
+        scopeId,
+        access: 'page',
+        identity: {
+          ...f.principalProfile,
+          organizationId: f.owner.binding.organizationId,
+          personId: f.owner.binding.personId,
+          threadId: null,
+        },
+      },
+      signal,
+      f.context,
+    );
+    try {
+      const page = await native.run(signal);
+      const change = (ns: string) =>
+        page.invokePage(
+          {
+            kind: 'page',
+            scopeId,
+            endpoint: 'settings/mutate',
+            args: {
+              ns,
+              ops: [{ op: 'set', path: ['preference'], value: 'light' }],
+            },
+          },
+          signal,
+        );
+      await expect(change('ui-theme')).resolves.toMatchObject({
+        value: { ns: 'ui-theme', value: { preference: 'light' } },
+      });
+      await expect(change('agent-preset-registry')).rejects.toThrow();
+    } finally {
+      await native.close();
+    }
   },
 );
 

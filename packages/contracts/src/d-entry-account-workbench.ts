@@ -16,11 +16,7 @@ import { z } from 'zod';
 export const accountNativeProfileRestrictions = Object.freeze(
   [
     'bash-sandbox',
-    'terminal-controller',
-    'ui-sidebar-terminal',
-    'workspace-files',
     'workspace-changes',
-    'ui-sidebar-files',
     'ui-sidebar-documentpreview',
     'file-reference-local',
     'office-to-pdf',

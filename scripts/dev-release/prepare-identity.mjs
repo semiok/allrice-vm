@@ -82,7 +82,7 @@ if (hostConfiguration) {
       ? [
           {
             name: 'd-entry-account-web',
-            terminalEnabled: false,
+            terminalEnabled,
             restrictions: accountNativeProfileRestrictions,
           },
         ]

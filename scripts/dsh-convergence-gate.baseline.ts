@@ -9,6 +9,15 @@ import type { BaselineEntry } from './dsh-convergence-gate.ts';
 
 export const baseline: readonly BaselineEntry[] = [
   {
+    kind: 'table',
+    id: 'allrice_d_entry_account_model_selections',
+    category: '门卫',
+    basis:
+      '4.1 账号 Host 共享 DSH。原生 selectModel 同步更新会话并后台更新 Host 默认值，无法与 AllRice 会话持有者撤权、模型池和 A5 归属原子提交。仅保存该业务会话对已授权 connection/model/effort 的选择，运行与计费仍由原生请求和 A5 驱动。',
+    approvedBy:
+      '2026-12-01 规划线主动选模任务，要求按模型池与账号或员工授权保存，下一条消息生效并由 A5 记到该员工。',
+  },
+  {
     kind: 'patch',
     id: 'allrice-native-web-local-auth-v1',
     category: '门卫',

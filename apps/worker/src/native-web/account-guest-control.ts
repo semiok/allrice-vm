@@ -23,11 +23,14 @@ import {
   type PendingAccountRecovery,
 } from './account-pending-recovery.js';
 
+import { installAccountTerminalBroker } from './account-terminal-provider.js';
 import type AccountAttachmentStore from './account-attachment-store.js';
 
 type WriteCommand =
   | 'begin-a2-write'
   | 'finish-a2-write'
+  | 'begin-terminal-a2-write'
+  | 'discard-terminal-a2-write'
   | 'begin-attachment'
   | 'publish-attachment'
   | 'finish-attachment';
@@ -63,6 +66,13 @@ type Configuration = {
   attachmentUploadMaxBytes: number;
   egressCapability: string;
   secret: string;
+  modelSelection?: true;
+};
+
+type AccountModel = {
+  provider: 'openai-codex';
+  model: string;
+  reasoningEffort: string;
 };
 
 type Facts = Readonly<{
@@ -153,6 +163,7 @@ function matches(expected: string, supplied: string | null) {
 export async function submitAccountWriteReceipt(
   send: (signal: AbortSignal) => Promise<void>,
   lifetime: AbortSignal,
+  waitForRetries = false,
 ): Promise<void> {
   async function resend() {
     for (let wait = 125; ; wait = Math.min(wait * 2, 5_000)) {
@@ -176,6 +187,11 @@ export async function submitAccountWriteReceipt(
     // One final delivery can still use the original egress during retirement.
     await send(AbortSignal.timeout(3_000));
   } catch (error) {
+    if (waitForRetries && !lifetime.aborted) {
+      await resend();
+      lifetime.throwIfAborted();
+      return;
+    }
     if (!lifetime.aborted)
       void resend().catch(() =>
         console.warn('[d-entry-a2] namespace receipt delivery unconfirmed'),
@@ -193,13 +209,15 @@ export async function apply(ctx: Context, config: Configuration) {
     throw Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE');
 
   function reverse(
-    command: 'read-session' | 'register-child' | WriteCommand,
+    command: 'read-session' | 'read-model' | 'register-child' | WriteCommand,
     args: object,
     signal: AbortSignal,
   ) {
     // A2 joins still need to settle the original receipt during retirement.
     const active =
-      command === 'finish-a2-write' || command === 'finish-attachment'
+      command === 'finish-a2-write' ||
+      command === 'finish-attachment' ||
+      command === 'discard-terminal-a2-write'
         ? signal
         : AbortSignal.any([signal, closing.signal]);
     active.throwIfAborted();
@@ -214,6 +232,20 @@ export async function apply(ctx: Context, config: Configuration) {
       },
       body: JSON.stringify({ generation: host.generation, command, args }),
     });
+  }
+
+  async function readModel(id: string, signal?: AbortSignal) {
+    const deadline = AbortSignal.timeout(3_000);
+    const active = signal ? AbortSignal.any([signal, deadline]) : deadline;
+    const response = await reverse('read-model', { id }, active);
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+    }
+    const selected = (await response.json()) as AccountModel | null;
+    active.throwIfAborted();
+    closing.signal.throwIfAborted();
+    return selected;
   }
 
   async function readSession(
@@ -248,7 +280,15 @@ export async function apply(ctx: Context, config: Configuration) {
     operationId: string,
     signal: AbortSignal,
   ) {
-    const response = await reverse(command, { id, operationId }, signal);
+    const response = await reverse(
+      command,
+      {
+        id,
+        operationId,
+        ...(command === 'begin-terminal-a2-write' && { issuedAt: Date.now() }),
+      },
+      signal,
+    );
     if (response.status !== 204) {
       await response.body?.cancel();
       throw Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE');
@@ -276,6 +316,40 @@ export async function apply(ctx: Context, config: Configuration) {
       const binding = (await response.json()) as DEntryEmployeeSessionBinding;
       signal.throwIfAborted();
       return binding;
+    },
+  });
+  installAccountTerminalBroker(ctx, {
+    guest: guest.linux,
+    lifetime: closing.signal,
+    async authorize(id, cwd, signal) {
+      const origin = await readSession(id, signal);
+      const agent = ctx.agents.get(id as SessionId);
+      if (
+        !origin ||
+        !agent ||
+        origin.binding.parentNativeSessionId !== null ||
+        origin.binding.cwd !== cwd
+      )
+        throw Error('D_ENTRY_ACCOUNT_TERMINAL_DENIED');
+      assertNativeEmployeeAgent(ctx, agent, origin.binding);
+    },
+    register(id, operationId, signal) {
+      return observeWrite('begin-terminal-a2-write', id, operationId, signal);
+    },
+    discard(id, operationId) {
+      return submitAccountWriteReceipt(
+        (signal) =>
+          observeWrite('discard-terminal-a2-write', id, operationId, signal),
+        closing.signal,
+        true,
+      );
+    },
+    finish(id, operationId) {
+      return submitAccountWriteReceipt(
+        (signal) => observeWrite('finish-a2-write', id, operationId, signal),
+        closing.signal,
+        true,
+      );
     },
   });
   const admitMemoryTools = await installAccountEmployeeTools(ctx, {
@@ -438,6 +512,49 @@ export async function apply(ctx: Context, config: Configuration) {
       return { messageId, cursor: args.cursor };
     },
 
+    'list-workspace-files': async (
+      { id, path }: { id: string; path: string },
+      signal: AbortSignal,
+    ) => {
+      if (
+        typeof id !== 'string' ||
+        !id ||
+        id.length > 256 ||
+        typeof path !== 'string'
+      )
+        throw Error('D_ENTRY_ACCOUNT_FILE_SCOPE_DENIED');
+      const session = await readSession(id, signal);
+      if (!session || session.binding.parentNativeSessionId !== null)
+        throw Error('D_ENTRY_ACCOUNT_FILE_SCOPE_DENIED');
+      const execution = await guest.linux.run(
+        id,
+        { entry: 'native-list', path },
+        signal,
+      );
+      execution.stdin.end();
+      const chunks: Uint8Array[] = [];
+      const collect = async () => {
+        for await (const chunk of execution.stdout)
+          chunks.push(chunk as Uint8Array);
+      };
+      const drainDiagnostics = async () => {
+        for await (const chunk of execution.stderr) void chunk;
+      };
+      const [exit, output, diagnostics] = await Promise.allSettled([
+        execution.done,
+        collect(),
+        drainDiagnostics(),
+      ]);
+      signal.throwIfAborted();
+      if (exit.status === 'rejected') throw exit.reason;
+      if (
+        exit.value.code !== 0 ||
+        output.status !== 'fulfilled' ||
+        diagnostics.status !== 'fulfilled'
+      )
+        throw Error('D_ENTRY_ACCOUNT_FILE_SCOPE_DENIED');
+      return JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown;
+    },
     'has-attachment-receipts': async (
       { id, receipts }: { id: string; receipts: string[] },
       signal: AbortSignal,
@@ -484,6 +601,26 @@ export async function apply(ctx: Context, config: Configuration) {
         throw Error('D_ENTRY_ACCOUNT_NATIVE_INBOX_UNCONFIRMED');
       signal.throwIfAborted();
       return facts;
+    },
+    'sync-model': async (args: { id: string }, signal: AbortSignal) => {
+      if (!config.modelSelection || typeof args.id !== 'string' || !args.id)
+        throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+      const selected = await readModel(args.id, signal);
+      signal.throwIfAborted();
+      if (selected) {
+        const id = args.id as SessionId;
+        // The Worker committed the employee's preference before this private
+        // replay. Native prompt admission and its history see the same choice.
+        await ctx.sessionController.selectModel({ ...selected, sessionId: id });
+        const live = ctx.sessions.get(id);
+        if (
+          !live ||
+          !(await ctx.sessions.flush(live)) ||
+          live !== ctx.sessions.get(id)
+        )
+          throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+      }
+      return null;
     },
   };
   type Command = keyof typeof commands;
@@ -647,6 +784,7 @@ export async function apply(ctx: Context, config: Configuration) {
       signal.throwIfAborted();
       return binding.cwd;
     },
+    ...(config.modelSelection && { readModel }),
   });
   ctx.effect(() => () => closing.abort());
 }
