@@ -764,6 +764,7 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
             .waitFor();
           await page.getByRole('button', { name: '打开同事的会话' }).click();
           await editor(b.nativeSessionId).waitFor();
+          await page.setViewportSize({ width: 1440, height: 900 });
           await button('a').click();
           await editor(a.nativeSessionId).waitFor();
           await page.evaluate(() => window.__a6RevokeEmployee('a'));
