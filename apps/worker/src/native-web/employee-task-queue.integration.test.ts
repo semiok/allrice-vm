@@ -1627,6 +1627,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     };
     const freeze = randomUUID();
     const writer = vi.spyOn(store, 'withWriter');
+    writer.mockRejectedValueOnce(
+      Object.assign(Error('temporary PostgreSQL disconnect'), {
+        code: 'CONNECTION_CLOSED',
+      }),
+    );
     await isolated.db`update person_virtual_machines set lease_owner=${freeze},
       lease_expires_at=clock_timestamp()+interval '30 seconds'
       where person_id=${f.initial.personId}`;
@@ -1661,6 +1666,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         const attempts = await Promise.allSettled(
           writer.mock.results.map(({ value }) => value),
         );
+        expect(attempts).toContainEqual({
+          status: 'rejected',
+          reason: expect.objectContaining({ code: 'CONNECTION_CLOSED' }),
+        });
         expect(attempts).toContainEqual({
           status: 'rejected',
           reason: expect.objectContaining({

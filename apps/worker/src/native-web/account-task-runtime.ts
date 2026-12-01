@@ -10,6 +10,7 @@ import {
   assertDEntryCutoverOpen,
   createDEntryTaskQueue,
   DataAccessError,
+  databaseErrorCode,
   DEntryAccountHostFenceError,
   type createDEntryAccountHostStore,
 } from '@allrice/database';
@@ -92,6 +93,7 @@ export function createAccountTaskRuntime(input: {
     },
   });
   const done = (async () => {
+    let databaseUnavailable = false;
     try {
       while (!lifetime.aborted) {
         try {
@@ -102,10 +104,29 @@ export function createAccountTaskRuntime(input: {
             await dispatcher.observeRunning(lifetime);
             await delay(200, undefined, { signal: lifetime, ref: false });
           }
+          databaseUnavailable = false;
         } catch (error) {
           // An idle inspection owns the physical lease before dispatch. It
           // can withdraw without retiring this native generation.
           if (error instanceof DEntryAccountHostFenceError) {
+            await delay(200, undefined, { signal: lifetime, ref: false });
+            continue;
+          }
+          const code = databaseErrorCode(error);
+          if (
+            code?.startsWith('08') ||
+            code?.startsWith('CONNECTION_') ||
+            ['57P01', '57P02', '57P03', 'ECONNRESET', 'EPIPE'].includes(
+              code ?? '',
+            )
+          ) {
+            if (!databaseUnavailable)
+              console.warn('[person-vm] account task database unavailable', {
+                code,
+              });
+            databaseUnavailable = true;
+            // Renew neither quota nor native effects while PG is unavailable.
+            // The next pass reads the durable attempt before dispatching.
             await delay(200, undefined, { signal: lifetime, ref: false });
             continue;
           }
