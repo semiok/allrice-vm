@@ -4,6 +4,8 @@ import {
   BrandMediaPluginPicker,
   useBrandMediaEntry,
 } from '../../../apps/web/app/chatflow/brand-media/frontend-wiring';
+import { useEmployeeCapabilitiesPluginLayer } from '../../../apps/web/app/chatflow/employee-capabilities-panel';
+import { useCapabilityEscape } from '../../../apps/web/app/chatflow/use-capability-escape';
 import { EmployeePluginSection } from '../../../apps/web/app/chatflow/employee-capability-presentation';
 import {
   Button,
@@ -152,7 +154,7 @@ export function EmployeeBrandMediaLauncher({
   const [grant, setGrant] = useState<EmployeePluginGrant | null>();
   const [attempt, setAttempt] = useState(0);
   const [directoryReady, setDirectoryReady] = useState(false);
-  const [adding, setAdding] = useState(false);
+  const setPluginLayer = useEmployeeCapabilitiesPluginLayer();
   const [error, setError] = useState('');
   const [opening, setOpening] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -181,7 +183,7 @@ export function EmployeeBrandMediaLauncher({
         const found = modules?.find(
           ({ release }) => release.moduleId === moduleId,
         );
-        setDirectoryReady(modules !== null && !found);
+        setDirectoryReady(modules !== null);
         if (
           !found?.employee ||
           !sameEmployeePluginGrant(found, {
@@ -258,35 +260,22 @@ export function EmployeeBrandMediaLauncher({
     }
   }
 
-  const openAction = grant && (
-    <Button
-      ref={trigger}
-      variant={employeeName ? 'primary' : 'outline'}
-      size={employeeName ? 'sm' : 'md'}
-      aria-label={`打开 ${brandMediaModule.displayName}`}
-      disabled={opening}
-      icon={
-        employeeName ? undefined : <IconChevronRightOutlineRegular size={16} />
-      }
-      onClick={() => void open()}
-    >
-      {employeeName ? '打开' : brandMediaModule.displayName}
-    </Button>
-  );
-  if (employeeName && adding && directoryReady) {
-    return (
+  function showPicker() {
+    if (!setPluginLayer || !employeeName || active.aborted || signal.aborted)
+      return;
+    setPluginLayer(
       <AccountBrandMediaPicker
         selection={selection}
         active={active}
         employeeName={employeeName}
-        close={() => setAdding(false)}
-        added={() => {
-          setAdding(false);
+        close={() => {
+          setPluginLayer(null);
           setAttempt((previous) => previous + 1);
         }}
-      />
+      />,
     );
   }
+
   if (!employeeName && !grant && !error) return null;
 
   return (
@@ -303,15 +292,28 @@ export function EmployeeBrandMediaLauncher({
                     name: brandMediaModule.displayName,
                     description: '想选题、写文章、安排发布计划',
                     href: '#brand-media',
-                    openAction,
+                    onOpen: () => void open(),
+                    openButtonRef: trigger,
+                    opening,
                   },
                 ]
               : []
           }
-          onAdd={directoryReady ? () => setAdding(true) : undefined}
+          onAdd={directoryReady ? showPicker : undefined}
         />
       ) : (
-        openAction
+        grant && (
+          <Button
+            ref={trigger}
+            variant="outline"
+            aria-label={`打开 ${brandMediaModule.displayName}`}
+            disabled={opening}
+            icon={<IconChevronRightOutlineRegular size={16} />}
+            onClick={() => void open()}
+          >
+            {brandMediaModule.displayName}
+          </Button>
+        )
       )}
       {error && (
         <BrandMediaReadError
@@ -331,38 +333,47 @@ function AccountBrandMediaPicker({
   active,
   employeeName,
   close,
-  added,
 }: {
   selection: EmployeePluginSelection;
   active: AbortSignal;
   employeeName: string;
   close: () => void;
-  added: () => void;
 }) {
-  const { organizationId, personId, workspaceId, employeeInstanceId } =
-    selection.scope;
+  const {
+    organizationId,
+    personId,
+    workspaceId,
+    employeeInstanceId,
+    threadId,
+  } = selection.scope;
   const scope = useMemo(
     () => ({
       organizationId,
       ownerId: personId,
       workspaceId,
       instanceId: employeeInstanceId,
+      panelThreadId: threadId,
       headers: {
         'x-allrice-organization-id': organizationId,
         'x-allrice-expected-viewer-id': personId,
         'x-allrice-workspace-id': workspaceId,
       },
     }),
-    [organizationId, personId, workspaceId, employeeInstanceId],
+    [organizationId, personId, workspaceId, employeeInstanceId, threadId],
   );
   const lifetime = useMemo(
     () => AbortSignal.any([selection.signal, active]),
     [selection.signal, active],
   );
-  const controller = useBrandMediaEntry(scope, lifetime, added);
+  const controller = useBrandMediaEntry(scope, lifetime, close);
+  const picker = useRef<HTMLElement>(null);
+  useCapabilityEscape(picker, true, () => {
+    if (!controller.busy) close();
+  });
   return (
     <BrandMediaPluginPicker
       controller={{ ...controller, setPicker: close }}
+      pickerRef={picker}
       employeeName={employeeName}
     />
   );

@@ -219,6 +219,7 @@ export function EmployeePluginOpenLink({
   children,
   disabled,
   onOpen,
+  buttonRef,
   compact = false,
 }: {
   href: string;
@@ -226,6 +227,7 @@ export function EmployeePluginOpenLink({
   children: string;
   disabled?: boolean;
   onOpen?: () => void;
+  buttonRef?: Ref<HTMLButtonElement>;
   compact?: boolean;
 }) {
   const className = `${css.primaryAction} ${compact ? css.pluginOpen : ''}`;
@@ -234,6 +236,8 @@ export function EmployeePluginOpenLink({
       variant="primary"
       size={compact ? 'sm' : 'md'}
       className={className}
+      ref={buttonRef}
+      aria-label={`${children} ${pluginName}`}
       disabled
     >
       {children} {!compact && <span aria-hidden="true">↗</span>}
@@ -243,6 +247,7 @@ export function EmployeePluginOpenLink({
       variant="primary"
       size={compact ? 'sm' : 'md'}
       className={className}
+      ref={buttonRef}
       onClick={onOpen}
       aria-label={`${children} ${pluginName}`}
     >
@@ -303,7 +308,8 @@ export function EmployeePluginSection({
     description: string;
     href: string;
     onOpen?: () => void;
-    openAction?: ReactNode;
+    openButtonRef?: Ref<HTMLButtonElement>;
+    opening?: boolean;
   }>;
   onDetails?: (id: string) => void;
   onAdd?: () => void;
@@ -338,16 +344,16 @@ export function EmployeePluginSection({
                 <p className={css.caption}>{plugin.description}</p>
               </div>
               <div className={css.pluginActions}>
-                {plugin.openAction ?? (
-                  <EmployeePluginOpenLink
-                    compact={compactOpen}
-                    href={plugin.href}
-                    onOpen={plugin.onOpen}
-                    pluginName={plugin.name}
-                  >
-                    打开
-                  </EmployeePluginOpenLink>
-                )}
+                <EmployeePluginOpenLink
+                  compact={compactOpen}
+                  href={plugin.href}
+                  onOpen={plugin.onOpen}
+                  pluginName={plugin.name}
+                  buttonRef={plugin.openButtonRef}
+                  disabled={plugin.opening}
+                >
+                  打开
+                </EmployeePluginOpenLink>
                 {onDetails && (
                   <button type="button" onClick={() => onDetails(plugin.id)}>
                     详情

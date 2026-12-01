@@ -8,6 +8,7 @@ import {
   useState,
   useSyncExternalStore,
   type ReactNode,
+  type Ref,
 } from 'react';
 import { z } from 'zod';
 import {
@@ -67,6 +68,7 @@ export type BrandMediaClientScope = {
   organizationId: string;
   ownerId: string;
   headers: Record<string, string>;
+  panelThreadId?: string;
 };
 const runsSchema = z.object({
   runs: z.array(
@@ -408,16 +410,27 @@ function brandMediaOperations(
     scope,
     catalog,
     add: (requestId: string, signal?: AbortSignal) =>
-      request(base + '/modules', {
-        signal,
-        method: 'POST',
-        body: JSON.stringify({
-          workspaceId: scope.workspaceId,
-          instanceId: scope.instanceId,
-          release: brandMediaRelease,
-          requestId,
-        }),
-      }),
+      request(
+        scope.panelThreadId
+          ? '/api/v1/d-entry/panels/' +
+              encodeURIComponent(scope.instanceId) +
+              '/modules?' +
+              new URLSearchParams({
+                workspaceId: scope.workspaceId,
+                threadId: scope.panelThreadId,
+              })
+          : base + '/modules',
+        {
+          signal,
+          method: 'POST',
+          body: JSON.stringify({
+            workspaceId: scope.workspaceId,
+            instanceId: scope.instanceId,
+            release: brandMediaRelease,
+            requestId,
+          }),
+        },
+      ),
     read: async (
       input: Scoped<BrandMediaReadInput>,
       signal?: AbortSignal,
@@ -848,7 +861,7 @@ export function useBrandMediaEntry(
     : '';
   const client = useMemo(
     () => (scope ? createBrandMediaClient(scope) : null),
-    [key, scope?.headers],
+    [key, scope?.headers, scope?.panelThreadId],
   );
   const [directory, setDirectory] = useState<PluginDirectory | null>(null);
   const [picker, setPicker] = useState(false),
@@ -941,11 +954,14 @@ export function useBrandMediaEntry(
     try {
       await client.add(request.requestId, signal);
       if (!ownsRequest()) return;
+      if (onAdded) {
+        onAdded();
+        return;
+      }
       if (!(await reload(signal)) || !ownsRequest()) return;
       setBusy(false);
       pending.current = null;
       setPicker(false);
-      onAdded?.();
     } catch (cause) {
       if (!ownsRequest()) return;
       setError(cause instanceof Error ? cause.message : '添加失败');
@@ -1012,6 +1028,7 @@ export function BrandMediaPluginSection({
 export function BrandMediaPluginPicker({
   controller,
   employeeName,
+  pickerRef,
 }: {
   controller: Pick<
     ReturnType<typeof useBrandMediaEntry>,
@@ -1025,12 +1042,15 @@ export function BrandMediaPluginPicker({
     | 'add'
   >;
   employeeName: string;
+  pickerRef?: Ref<HTMLElement>;
 }) {
   return (
-    <section className={css.picker} aria-label="选择插件">
+    <section ref={pickerRef} className={css.picker} aria-label="选择插件">
       <header className={css.header}>
         <Button
           aria-label="返回插件列表"
+          data-modal-autofocus
+          disabled={controller.busy}
           onClick={() => controller.setPicker(false)}
         >
           ←
@@ -1060,7 +1080,12 @@ export function BrandMediaPluginPicker({
       ) : null}
       {controller.error && <p role="alert">{controller.error}</p>}
       <footer className={css.pickerFooter}>
-        <Button onClick={() => controller.setPicker(false)}>取消</Button>
+        <Button
+          disabled={controller.busy}
+          onClick={() => controller.setPicker(false)}
+        >
+          取消
+        </Button>
         <Button
           variant="primary"
           disabled={

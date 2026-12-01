@@ -5,12 +5,12 @@ import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { Locator, Page } from 'playwright-core';
 import { expect, vi } from 'vitest';
-import { GET as readModules } from '../../../../apps/web/app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/modules/route';
-import { GET as readBrandMedia } from '../../../../apps/web/app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/route';
 import {
-  GET as readCatalog,
+  GET as readModules,
   POST as addModule,
-} from '../../../../apps/web/app/api/v1/employee-instances/[id]/modules/route';
+} from '../../../../apps/web/app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/modules/route';
+import { GET as readBrandMedia } from '../../../../apps/web/app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/route';
+import { GET as readCatalog } from '../../../../apps/web/app/api/v1/employee-instances/[id]/modules/route';
 import {
   GET as readWorkspace,
   POST as command,
@@ -84,7 +84,10 @@ export async function serveAccountBrandMedia(
       };
       switch (panel[2]) {
         case 'modules':
-          return readModules(request, route);
+          return (incoming.method === 'POST' ? addModule : readModules)(
+            request,
+            route,
+          );
         case 'brand-media':
           return readBrandMedia(request, route);
         case 'brand-media/workspace/context':
@@ -101,11 +104,7 @@ export async function serveAccountBrandMedia(
       }
     }
     const route = { params: Promise.resolve({ id: (catalog ?? file)![1]! }) };
-    if (catalog)
-      return (incoming.method === 'POST' ? addModule : readCatalog)(
-        request,
-        route,
-      );
+    if (catalog) return readCatalog(request, route);
     return (file![2] === 'preview' ? preview : download)(request, route);
   });
   if (active.signal.aborted) {
@@ -135,26 +134,27 @@ export async function exerciseAccountBrandMedia({
   editor,
   instanceId,
   title,
-  onOpened,
+  capture,
   revoke,
 }: {
   page: Page;
   editor: Locator;
   instanceId: string;
   title: string;
-  onOpened: (dock: Locator) => Promise<void>;
+  capture: (state: 'empty' | 'installed' | 'workspace') => Promise<void>;
   revoke: () => Promise<void>;
 }) {
   const button = page.getByRole('button', { name: /^能力/ });
   const dock = page.locator('[data-employee-capabilities]');
-  const pluginSection = dock.getByRole('region', { name: '插件', exact: true });
+  const pluginSection = dock.getByRole('region', { name: /^插件(?: |$)/ });
   const launch = pluginSection.getByRole('button', { name: '打开 品牌自媒体' });
   const workspace = page.getByRole('main', { name: '品牌自媒体工作区' });
   await editor.fill('保留这份尚未发送的账号草稿。');
   const before = await editor.innerHTML();
   await button.click();
+  await dock.waitFor();
+  await capture('empty');
   await pluginSection.getByText('还没有插件').waitFor();
-  await onOpened(dock);
   await pluginSection.getByRole('button', { name: '添加插件' }).click();
   const picker = dock.getByRole('region', { name: '选择插件' });
   await picker.getByRole('checkbox', { name: '品牌自媒体' }).check();
@@ -162,10 +162,13 @@ export async function exerciseAccountBrandMedia({
     (reply) =>
       reply.request().method() === 'POST' &&
       new URL(reply.url()).pathname ===
-        '/api/v1/employee-instances/' + instanceId + '/modules',
+        '/api/v1/d-entry/panels/' + instanceId + '/modules',
   );
   await picker.getByRole('button', { name: '添加', exact: true }).click();
-  expect((await installed).status()).toBe(200);
+  const installedReply = await installed;
+  expect(installedReply.status(), await installedReply.text()).toBe(200);
+  await launch.waitFor();
+  await capture('installed');
   await launch.click();
   await workspace.getByRole('tab', { name: '选题库' }).click();
   const topic = workspace.getByRole('button', {
@@ -178,6 +181,7 @@ export async function exerciseAccountBrandMedia({
     .getByRole('button', { name: '创建稿件', exact: true })
     .click();
   await workspace.getByRole('heading', { name: title, exact: true }).waitFor();
+  await capture('workspace');
   const name = '品牌账号工作台验收.txt';
   const bytes = Buffer.from('账号主区通过授权接口下载这份原件。');
   await workspace.getByRole('button', { name: '上传参考资料' }).click();

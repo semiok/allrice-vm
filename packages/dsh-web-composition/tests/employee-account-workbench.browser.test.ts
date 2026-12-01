@@ -58,6 +58,7 @@ import { employeeWebKernelOptions } from '../build-web-entry.mjs';
 import type { startEmployeeAccountWebEntry } from '../src/employee-account-entry';
 import type { EmployeeAccountWorkbenchPort } from '../src/employee-account-workbench';
 import { startInstalledProfile } from './installed-profile';
+import { createBrowserArtifacts } from './browser-artifacts';
 import {
   exerciseAccountBrandMedia,
   serveAccountBrandMedia,
@@ -897,6 +898,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const page = await browser.newPage({
             viewport: { width: 1440, height: 900 },
             reducedMotion: 'reduce',
+            acceptDownloads: true,
+            timezoneId: 'UTC',
           });
           page.setDefaultTimeout(7000);
           await page.goto(host.authUrl);
@@ -1892,6 +1895,18 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               }
             }
           }
+          const label = process.env.ALLRICE_RUN_PLUGIN_ARTIFACTS;
+          const brandArtifacts = label
+            ? await createBrowserArtifacts(
+                join(process.env.HOME!, '..', 'evidence', label),
+              )
+            : undefined;
+          if (brandArtifacts)
+            console.info(
+              'Account BrandMedia Chromium evidence:',
+              brandArtifacts,
+              browser.version(),
+            );
           const title = '账号工作台品牌选题';
           await db`insert into allrice_brand_media_topics
             (id,organization_id,workspace_id,owner_id,instance_id,candidate,direction,source_run_id)
@@ -1904,11 +1919,40 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             editor: editor(roots[1]!),
             instanceId: pendingB.employeeInstanceId,
             title,
-            async onOpened(dock) {
-              if (artifacts)
-                await dock.screenshot({
-                  path: join(artifacts, 'account-capabilities-plugins.png'),
+            async capture(state) {
+              if (!brandArtifacts) return;
+              for (const width of [1440, 390]) {
+                await page.setViewportSize({
+                  width,
+                  height: width === 1440 ? 900 : 844,
                 });
+                for (const theme of ['light', 'dark'] as const) {
+                  await page.evaluate(
+                    (theme) => window.__a6Observed!.setTheme(theme),
+                    theme,
+                  );
+                  await page.waitForFunction(
+                    (dark) =>
+                      document.body.hasAttribute('data-ds-dark-theme') === dark,
+                    theme === 'dark',
+                  );
+                  await page.evaluate(() => document.fonts.ready);
+                  expect(
+                    await page.evaluate(
+                      () => document.documentElement.scrollWidth,
+                    ),
+                  ).toBe(width);
+                  await page.screenshot({
+                    animations: 'disabled',
+                    path: join(
+                      brandArtifacts,
+                      state + '-' + width + '-' + theme + '.png',
+                    ),
+                  });
+                }
+              }
+              await page.setViewportSize({ width: 1440, height: 900 });
+              await page.evaluate(() => window.__a6Observed!.setTheme('light'));
             },
             async revoke() {
               expect(
@@ -1920,6 +1964,17 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 returning revision`,
               ).toEqual([{ revision: 2 }]);
             },
+          }).catch(async (cause: unknown) => {
+            throw Error(
+              JSON.stringify({
+                browser: browser?.version(),
+                ui: await page.locator('body').ariaSnapshot(),
+                exchanges,
+                consoleErrors,
+                errors,
+              }),
+              { cause },
+            );
           });
           expect(sockets).toEqual(['/api/v1/d-entry/account-mux']);
           expect(await page.locator('iframe').count()).toBe(0);

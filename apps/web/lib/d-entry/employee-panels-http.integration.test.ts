@@ -36,7 +36,10 @@ import {
   updateDEntryReleasePolicy,
   type BuiltinModuleId,
 } from '@allrice/database';
-import { GET as readCapabilityModules } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/modules/route';
+import {
+  GET as readCapabilityModules,
+  POST as addCapabilityModule,
+} from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/modules/route';
 import { GET as readCapabilityBrandMedia } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/route';
 import { authorizeFixturePlatformAdministrator } from '../../../../packages/database/src/platform-authority.fixture.ts';
 import * as database from '../../../../packages/database/src/core/client.ts';
@@ -3256,13 +3259,51 @@ suite(
           ),
         );
       };
+      const install = (threadId: string, headers?: HeadersInit) =>
+        cookieScope.run(cookie, () =>
+          addCapabilityModule(
+            new Request(
+              `${base}/api/v1/d-entry/panels/${instanceId}/modules?${new URLSearchParams(
+                {
+                  workspaceId: p.selection.workspaceId,
+                  threadId,
+                },
+              )}`,
+              {
+                method: 'POST',
+                headers: {
+                  origin: base,
+                  'content-type': 'application/json',
+                  'x-allrice-expected-viewer-id': p.context.actor.id,
+                  'x-allrice-organization-id': p.context.organizationId,
+                  'x-allrice-workspace-id': p.selection.workspaceId,
+                  ...headers,
+                },
+                body: JSON.stringify({
+                  instanceId,
+                  workspaceId: p.selection.workspaceId,
+                  release: brandMediaRelease,
+                  requestId: randomUUID(),
+                }),
+              },
+            ),
+            {
+              params: Promise.resolve({ panelEmployeeInstanceId: instanceId }),
+            },
+          ),
+        );
       expect((await read('brand-media')).status).toBe(403);
-      const { binding } = await addEmployeeInstanceModule(p.context, {
+      expect((await install(legacy)).status).toBe(403);
+      expect(
+        (await install(native.id, { origin: 'https://other.example' })).status,
+      ).toBe(403);
+      expect(await (await read('modules')).json()).toEqual({
         instanceId,
-        workspaceId: p.selection.workspaceId,
-        release: brandMediaRelease,
-        requestId: randomUUID(),
+        modules: [],
       });
+      const result = await install(native.id);
+      expect(result.status).toBe(200);
+      const { binding } = await result.json();
       const installed = await read('modules');
       expect(installed.status).toBe(200);
       const identity = await requireDEntryNativeIdentity(p.context, {
@@ -3315,6 +3356,7 @@ suite(
       } finally {
         cookieBridge.read = originalRead;
       }
+      expect((await install(native.id)).status).toBe(403);
       const revoked = await read('brand-media');
       expect(revoked.status).toBe(403);
       expect(await revoked.json()).not.toHaveProperty('items');
