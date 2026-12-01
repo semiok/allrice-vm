@@ -11,7 +11,10 @@ import {
 } from '@allrice/contracts';
 import { getDatabase, registerDatabaseCloseHook } from './core/client.ts';
 import { DataAccessError } from './data.ts';
-import { dEntryAuthorityChannel } from './d-entry-authority-channel.ts';
+import {
+  dEntryAuthorityChannel,
+  dEntrySessionTitleChannel,
+} from './d-entry-authority-channel.ts';
 import {
   requireDEntryNativeIdentity,
   resolveDEntryIdentity,
@@ -32,6 +35,7 @@ const changeSchema = z.object({
 type Change = z.infer<typeof changeSchema>;
 type Subscription = {
   changed(change: Change): void;
+  sessionTitleChanged?(change: Change): void;
   lost(error: unknown): void;
 };
 
@@ -66,14 +70,16 @@ export function createDEntryAuthorityFeed(databaseUrl: string) {
       fences.get(message.payload ?? '')?.();
       return;
     }
+    const titleChanged = message.channel === dEntrySessionTitleChannel;
     if (
+      !titleChanged &&
       message.channel !== dEntryAuthorityChannel &&
       message.channel !== personVmAdmissionChannel
     )
       return;
     try {
       const change =
-        message.channel === dEntryAuthorityChannel
+        message.channel !== personVmAdmissionChannel
           ? changeSchema.parse(JSON.parse(message.payload ?? ''))
           : {
               schema: '*',
@@ -83,14 +89,18 @@ export function createDEntryAuthorityFeed(databaseUrl: string) {
               workspaceId: null,
               personId: UuidSchema.parse(message.payload),
             };
-      for (const listener of listeners) listener.changed(change);
+      for (const listener of listeners) {
+        if (titleChanged) listener.sessionTitleChanged?.(change);
+        else listener.changed(change);
+      }
     } catch (error) {
-      lost(error); // An unparseable authority announcement is not safe to ignore.
+      if (!titleChanged) lost(error);
     }
   });
   const ready = (async () => {
     await client.connect();
     await client.query(`LISTEN ${dEntryAuthorityChannel}`);
+    await client.query(`LISTEN ${dEntrySessionTitleChannel}`);
     await client.query(`LISTEN ${personVmAdmissionChannel}`);
     await client.query(`LISTEN ${ticketFenceChannel}`);
     if (failed) throw unavailable;
@@ -290,6 +300,10 @@ export async function subscribeDEntryEmployeeArchive(
   let retry: NodeJS.Timeout | undefined;
   let closing = false;
   const stopped = () => closing || signal.aborted;
+  const notifyDirectory = () => {
+    const notified = rosterChanged?.();
+    if (notified) tracked(() => notified);
+  };
   function tracked(run: () => Promise<void>) {
     const operation = Promise.resolve().then(run);
     pending.add(operation);
@@ -326,10 +340,8 @@ export async function subscribeDEntryEmployeeArchive(
             (change.table === 'allrice_chat_sessions' &&
               change.organizationId === scope.organizationId &&
               change.personId === scope.personId)
-          ) {
-            const notified = rosterChanged?.();
-            if (notified) tracked(() => notified);
-          }
+          )
+            notifyDirectory();
           if (
             change.table === 'allrice_employee_instances' &&
             change.organizationId === scope.organizationId &&
@@ -339,6 +351,14 @@ export async function subscribeDEntryEmployeeArchive(
             const id = change.id;
             tracked(() => changed(id));
           }
+        },
+        sessionTitleChanged(change) {
+          if (
+            !stopped() &&
+            change.organizationId === scope.organizationId &&
+            change.personId === scope.personId
+          )
+            notifyDirectory();
         },
         lost: recover,
       },

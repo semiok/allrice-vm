@@ -17,7 +17,7 @@ import {
 } from '@allrice/contracts';
 import { getDatabase } from './core/client.ts';
 import { DataAccessError } from './data.ts';
-import { dEntryAuthorityChannel } from './d-entry-authority-channel.ts';
+import { dEntrySessionTitleChannel } from './d-entry-authority-channel.ts';
 import {
   requireDEntryNativeIdentity,
   resolveDEntryIdentity,
@@ -465,9 +465,9 @@ export async function writeDEntryAccountSessionMetadata(
           : deny();
     await tx`update allrice_chat_sessions set ${update} where id=${selection.threadId}`;
     if ('title' in result && result.title !== session.title) {
-      // The identity trigger watches archive/ownership, so publish a title
-      // invalidation on this same commit. Subscribers re-read their directory.
-      await tx`select pg_notify(${dEntryAuthorityChannel}, jsonb_build_object(
+      // The directory re-reads on commit. Authority observers only receive
+      // the original identity/archive trigger, because a title grants no access.
+      await tx`select pg_notify(${dEntrySessionTitleChannel}, jsonb_build_object(
         'schema', current_schema(), 'table', 'allrice_chat_sessions',
         'id', ${selection.threadId}::uuid, 'organizationId', ${identity.organizationId}::uuid,
         'workspaceId', ${identity.workspaceId}::uuid, 'personId', ${identity.personId}::uuid
