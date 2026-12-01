@@ -570,7 +570,11 @@ export function createDEntryTaskQueue(
               : tx``
           }
           ${release ? tx`claim_id=null,claim_instance_id=null,claim_epoch=null,claim_generation=null,` : tx``}
-          ${options.goalMessage ? tx`input=input || ${tx.json({ goal: options.goalMessage })},` : tx``}
+          ${
+            options.goalMessage
+              ? tx`input=input || ${tx.json({ goalMessages: { [options.goalMessage.round]: options.goalMessage } })},`
+              : tx``
+          }
           ${
             options.checkpoint
               ? tx`checkpoint=${tx.json(options.checkpoint)},`
@@ -741,6 +745,45 @@ export function createDEntryTaskQueue(
               and claim_epoch=${host.leaseEpoch} and claim_id=${ticket.claimId}
               and native_attempt_id=${ticket.attempt?.attemptId ?? null}::uuid
               and (not (input ? 'goalRef') or input->'goalRef'=${tx.json(goalRef)})
+            returning id`;
+          return recorded;
+        }),
+      );
+    },
+
+    /** A verified later native input extends the same activation, without
+     * moving its first native acceptance or allocating another quota slot. */
+    async recordGoalRound(
+      host: DEntryTaskHost,
+      ticket: DEntryTaskClaim,
+      accepted: DEntryGoalMessage,
+    ) {
+      const goal = DEntryGoalMessageSchema.parse(accepted);
+      const round = String(goal.round);
+      const precedingRound = String(goal.round - 1);
+      return Boolean(
+        await hostTransaction(host, async ({ tx }) => {
+          const [recorded] = await tx`update allrice_d_entry_task_queue
+            set input=jsonb_set(input, ${['goalMessages', round]}::text[], ${tx.json(goal)}),
+              updated_at=clock_timestamp()
+            where id=${ticket.id} and source='goal' and person_id=${host.personId}
+              and organization_id=${host.organizationId} and vm_id=${host.vmId}
+              and native_session_id=${ticket.nativeSessionId} and state='running'
+              and claim_generation=${host.generation} and claim_instance_id=${host.instanceId}
+              and claim_epoch=${host.leaseEpoch} and claim_id=${ticket.claimId}
+              and native_attempt_id=${ticket.attempt?.attemptId ?? null}::uuid
+              and input->'goalRef'=${tx.json({ goalId: goal.goalId, revision: goal.revision })}
+              and (
+                input->'goalMessages'->${round}::text=${tx.json(goal)}
+                or (
+                  not ((input->'goalMessages') ? ${round})
+                  and (input->'goalMessages'->${precedingRound}::text->>'cursor')::bigint < ${goal.cursor}
+                  and not exists (
+                    select 1 from jsonb_each(input->'goalMessages') as prior(key, proof)
+                    where prior.proof->>'messageId'=${goal.messageId}
+                  )
+                )
+              )
             returning id`;
           return recorded;
         }),

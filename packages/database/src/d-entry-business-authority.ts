@@ -361,7 +361,8 @@ export async function withDEntryBusinessAuthority<T>(
           and q.claim_generation=${parsed.generation} and q.native_attempt_id=${parsed.attemptId}
           and q.native_instance_id=${host.instanceId} and q.native_epoch=${host.leaseEpoch}
           and q.native_generation=${parsed.generation} and q.login_session_id=${parsed.loginSessionId}
-          and q.native_receipt_id is not null and q.input->'goal'=${tx.json(parsed.message)}
+          and q.native_receipt_id is not null
+          and q.input->'goalMessages'->${String(parsed.message.round)}::text=${tx.json(parsed.message)}
           and f.stage in ('accepted','streaming') and f.superseded_by is null
         for share of q,f`;
       if (!admission) return deny();

@@ -628,91 +628,6 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     30_000,
   );
 
-  it('only attributes the exact current accepted Goal message and login to A5', async () => {
-    const f = await setup();
-    const queue = createDEntryTaskQueue(isolated.db, f.hostStore);
-    const ticket = (await queue.reserveGoal(
-      f.initial,
-      f.context,
-      f.a,
-      {
-        requestId: randomUUID(),
-        input: {},
-      },
-      signal,
-    ))!;
-    expect(ticket.source).toBe('goal');
-    const loginSessionId = f.context.sessionId!;
-    const message = {
-      goalId: 'goal-native',
-      revision: 1,
-      round: 1,
-      messageId: randomUUID(),
-      cursor: 12,
-    };
-    const source = {
-      kind: 'goal' as const,
-      activationId: ticket.id,
-      attemptId: ticket.attempt!.attemptId,
-      generation: ticket.generation,
-      loginSessionId,
-      message,
-    };
-    const authorize = (goal = source) =>
-      withDEntryBusinessAuthority(
-        { host: f.initial, address: f.a, source: goal },
-        signal,
-        async ({ origin }) => origin.subject.employeeInstanceId,
-        (run) => f.hostStore.withWriter(f.initial, ({ tx }) => run(tx)),
-      );
-    await expect(authorize()).rejects.toThrow(DataAccessError);
-    expect(await queue.acceptGoal(f.initial, ticket, message, 'first')).toBe(
-      false,
-    );
-    expect(
-      await queue.recordGoalMutation(f.initial, ticket, {
-        goalId: message.goalId,
-        revision: message.revision,
-      }),
-    ).toBe(true);
-    expect(
-      await queue.acceptGoal(
-        f.initial,
-        ticket,
-        { ...message, revision: 2 },
-        'first',
-      ),
-    ).toBe(false);
-    expect(await queue.acceptGoal(f.initial, ticket, message, 'first')).toBe(
-      true,
-    );
-    await expect(authorize()).resolves.toBe(f.a.employeeInstanceId);
-    await expect(
-      authorize({
-        ...source,
-        message: { ...message, messageId: randomUUID() },
-      }),
-    ).rejects.toThrow(DataAccessError);
-    await expect(
-      authorize({ ...source, loginSessionId: randomUUID() }),
-    ).rejects.toThrow(DataAccessError);
-    await expect(
-      isolated.db`update allrice_d_entry_task_queue set login_session_id=null where id=${ticket.id}`,
-    ).rejects.toMatchObject({ code: '23514' });
-    expect(await queue.fenceGoalClose(f.initial, ticket)).toBe(true);
-    await expect(authorize()).rejects.toThrow(DataAccessError);
-    expect(
-      await queue.finishGoalWithoutMessage(f.initial, ticket, 'incorrect'),
-    ).toBe(false);
-    expect(
-      await queue.terminal(f.initial, ticket, 'failed', 'joined', {
-        receiptId: 'first',
-        messageId: message.messageId,
-        cursor: message.cursor,
-      }),
-    ).toBe(true);
-  });
-
   it('returns excess unarmed reservations to the queue when the limit is lowered', async () => {
     const f = await setup();
     await f.queue.configureAccount(f.initial.personId, 2);
@@ -1928,6 +1843,119 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       await gate.openOnce(plan, receipt, async () => receipt);
     }
   }
+
+  it('only attributes the exact current accepted Goal message and login to A5', async () => {
+    const f = await setup();
+    await openModelGate();
+    const queue = createDEntryTaskQueue(isolated.db, f.hostStore);
+    const ticket = (await queue.reserveGoal(
+      f.initial,
+      f.context,
+      f.a,
+      {
+        requestId: randomUUID(),
+        input: {},
+      },
+      signal,
+    ))!;
+    expect(ticket.source).toBe('goal');
+    const loginSessionId = f.context.sessionId!;
+    const message = {
+      goalId: 'goal-native',
+      revision: 1,
+      round: 1,
+      messageId: randomUUID(),
+      cursor: 12,
+    };
+    const source = {
+      kind: 'goal' as const,
+      activationId: ticket.id,
+      attemptId: ticket.attempt!.attemptId,
+      generation: ticket.generation,
+      loginSessionId,
+      message,
+    };
+    const authorize = (goal = source) =>
+      withDEntryBusinessAuthority(
+        { host: f.initial, address: f.a, source: goal },
+        signal,
+        async ({ origin }) => origin.subject.employeeInstanceId,
+        (run) => f.hostStore.withWriter(f.initial, ({ tx }) => run(tx)),
+      );
+    await expect(authorize()).rejects.toThrow(DataAccessError);
+    expect(await queue.acceptGoal(f.initial, ticket, message, 'first')).toBe(
+      false,
+    );
+    expect(
+      await queue.recordGoalMutation(f.initial, ticket, {
+        goalId: message.goalId,
+        revision: message.revision,
+      }),
+    ).toBe(true);
+    expect(
+      await queue.acceptGoal(
+        f.initial,
+        ticket,
+        { ...message, revision: 2 },
+        'first',
+      ),
+    ).toBe(false);
+    expect(await queue.acceptGoal(f.initial, ticket, message, 'first')).toBe(
+      true,
+    );
+    await expect(authorize()).resolves.toBe(f.a.employeeInstanceId);
+    const next = { ...message, round: 2, messageId: randomUUID(), cursor: 25 };
+    await expect(authorize({ ...source, message: next })).rejects.toThrow(
+      DataAccessError,
+    );
+    expect(
+      await queue.recordGoalRound(f.initial, ticket, {
+        ...next,
+        cursor: message.cursor,
+      }),
+    ).toBe(false);
+    expect(
+      await queue.recordGoalRound(f.initial, ticket, { ...next, round: 3 }),
+    ).toBe(false);
+    expect(await queue.recordGoalRound(f.initial, ticket, next)).toBe(true);
+    expect(
+      await queue.recordGoalRound(f.initial, ticket, {
+        ...next,
+        messageId: randomUUID(),
+      }),
+    ).toBe(false);
+    await expect(authorize({ ...source, message: next })).resolves.toBe(
+      f.a.employeeInstanceId,
+    );
+    await expect(isolated.db`update allrice_d_entry_task_queue
+      set dispatch_position=position-1 where id=${ticket.id}`).rejects.toMatchObject(
+      { code: '23514' },
+    );
+    await expect(
+      authorize({
+        ...source,
+        message: { ...message, messageId: randomUUID() },
+      }),
+    ).rejects.toThrow(DataAccessError);
+    await expect(
+      authorize({ ...source, loginSessionId: randomUUID() }),
+    ).rejects.toThrow(DataAccessError);
+    await expect(
+      isolated.db`update allrice_d_entry_task_queue set login_session_id=null where id=${ticket.id}`,
+    ).rejects.toMatchObject({ code: '23514' });
+    expect(await queue.fenceGoalClose(f.initial, ticket)).toBe(true);
+    await expect(authorize()).rejects.toThrow(DataAccessError);
+    expect(
+      await queue.finishGoalWithoutMessage(f.initial, ticket, 'incorrect'),
+    ).toBe(false);
+    expect(
+      await queue.terminal(f.initial, ticket, 'failed', 'joined', {
+        receiptId: 'first',
+        messageId: message.messageId,
+        cursor: message.cursor,
+      }),
+    ).toBe(true);
+  });
 
   it('locks the current employee model grant through the first upstream write', async () => {
     const f = await setup();
