@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import {
   DEntryPageRpcRequestSchema,
+  sameDEntryIdentity,
   type DEntryAccountDirectory,
   type RequestContext,
 } from '@allrice/contracts';
@@ -24,13 +25,14 @@ import { clientRequestSchema } from '@deepseek-ai/dsh-client-connection';
 import { isRemoteJsonValue } from '@deepseek-ai/dsh-typert-protocol';
 import type { JsonValue } from '@deepseek-ai/dsh-util-values';
 import { z } from 'zod';
-import { DEntryNativeUnavailable } from '../d-entry/native-owner.js';
+import { openAccountStreamAuthority } from '../d-entry/account-stream-authority.js';
 import type { OpenAccountNativeCarrier } from '../d-entry/account-workbench-owner.js';
 import {
   controlTitleTargets,
   snapshotTitleTarget,
 } from '../d-entry/native-title.js';
 import { authorizeDEntryNativeInvocation } from '../d-entry/native-invocation.js';
+import { DEntryNativeUnavailable } from '../d-entry/native-owner.js';
 import {
   encodeResult,
   encodeScopedResult,
@@ -741,7 +743,8 @@ export function createProductionAccountCarrier(
               string,
               { stop: AbortController; joined: Promise<void> }
             >();
-            const send = (value: unknown) => socket.send(JSON.stringify(value));
+            const send = (value: unknown, assertObserved?: () => void) =>
+              socket.send(JSON.stringify(value), assertObserved);
             try {
               for await (const frame of socket.incoming) {
                 signal.throwIfAborted();
@@ -793,14 +796,53 @@ export function createProductionAccountCarrier(
                       .args,
                   );
                   const facts = checked
-                    ? (await authorize(context, checked.nativeSessionId, child))
-                        .proof
+                    ? checked.resource.proof
                     : await pin(context, selection, child);
+                  const authority =
+                    checked &&
+                    (await openAccountStreamAuthority(
+                      facts.identity,
+                      context.sessionId,
+                      child,
+                      async (signal) => {
+                        const current = await socket.current(signal, {
+                          observe: true,
+                        });
+                        const currentResource = (
+                          await invocation(
+                            current,
+                            endpoint,
+                            payload,
+                            'mux',
+                            signal,
+                          )
+                        ).resource;
+                        if (
+                          currentResource.nativeSessionId !==
+                            checked.resource.nativeSessionId ||
+                          currentResource.parentNativeSessionId !==
+                            checked.resource.parentNativeSessionId ||
+                          currentResource.rootNativeSessionId !==
+                            checked.resource.rootNativeSessionId ||
+                          currentResource.bindingRef !==
+                            checked.resource.bindingRef ||
+                          currentResource.proof.rootBindingRef !==
+                            facts.rootBindingRef ||
+                          !sameDEntryIdentity(
+                            currentResource.proof.identity,
+                            facts.identity,
+                          )
+                        )
+                          throw denied();
+                      },
+                    ));
                   await use(
                     context,
                     facts,
-                    child,
+                    authority?.signal ?? child,
                     async (scope, scopeId, active) => {
+                      if (authority && !scope.opened.followWithdrawals)
+                        throw denied();
                       const stream =
                         endpoint === '$events'
                           ? scope.stream(
@@ -926,24 +968,36 @@ export function createProductionAccountCarrier(
                             !isRemoteJsonValue(item.value)
                           )
                             throw denied();
-                          const current = await socket.current(active);
+                          const current = authority
+                            ? context
+                            : await socket.current(active);
                           let value: JsonValue | undefined;
-                          if (follow) {
+                          const confirm =
+                            'confirmDelivery' in stream
+                              ? stream.confirmDelivery
+                              : undefined;
+                          const assertDelivery = () => {
+                            active.throwIfAborted();
+                            authority?.assertCurrent();
+                            if ('revoked' in stream)
+                              stream.revoked?.throwIfAborted();
+                          };
+                          if (authority) {
+                            if (!confirm) throw denied();
                             value = z.json().parse(item.value);
-                            await invocation(
-                              current,
-                              endpoint,
-                              payload,
-                              'mux',
-                              active,
-                            );
-                            if (
-                              !('confirmDelivery' in stream) ||
-                              !stream.confirmDelivery
-                            )
-                              throw denied();
-                            await stream.confirmDelivery(true);
-                            stream.revoked?.throwIfAborted();
+                            let revision: number;
+                            do {
+                              let pending;
+                              let waited = false;
+                              while ((pending = authority.pending())) {
+                                waited = true;
+                                await pending;
+                              }
+                              revision = authority.revision();
+                              assertDelivery();
+                              const confirmed = confirm(waited);
+                              if (confirmed) await confirmed;
+                            } while (revision !== authority.revision());
                           } else
                             value = projectAccountCatalog(
                               endpoint,
@@ -952,7 +1006,10 @@ export function createProductionAccountCarrier(
                             );
                           active.throwIfAborted();
                           if (value !== undefined) {
-                            await send({ type: 'item', streamId, value });
+                            await send(
+                              { type: 'item', streamId, value },
+                              authority && assertDelivery,
+                            );
                             if (
                               endpoint === '$events' ||
                               endpoint === 'workspace/follow'
@@ -999,7 +1056,7 @@ export function createProductionAccountCarrier(
                       active.throwIfAborted();
                       await send({ type: 'end', streamId });
                     },
-                  );
+                  ).finally(() => authority?.close());
                 })().catch(async (error: unknown) => {
                   if (!child.aborted)
                     await send({

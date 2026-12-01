@@ -84,6 +84,7 @@ import {
   NativeRequestObservationSchema,
   observeNativePrompt,
   waitForPromptFact,
+  type NativePromptOccurrence,
   type NativePromptObservation,
   type NativeToolObservation,
   type PublishNativeMemoryCall,
@@ -368,6 +369,20 @@ export async function openNativeWebOwner(input: {
     terminalDispatched: () => activityRevision++,
   });
   const operations = new Set<Promise<unknown>>();
+  const accountPrompts = new Map<
+    string,
+    {
+      observer: NativePromptObservation;
+      calls: Map<string, PublishNativeMemoryCall>;
+      stop: AbortController;
+    }
+  >();
+  const accountPromptKey = ({
+    sessionId,
+    scopeId,
+    requestId,
+  }: Pick<NativePromptOccurrence, 'sessionId' | 'scopeId' | 'requestId'>) =>
+    JSON.stringify([sessionId, scopeId, requestId]);
   function own<T>(operation: Promise<T>): Promise<T> {
     operations.add(operation);
     void operation.then(
@@ -1115,17 +1130,61 @@ export async function openNativeWebOwner(input: {
       observeAccountPrompt(
         wanted: Parameters<typeof observeNativePrompt>[1],
         caller: AbortSignal,
+        memory = false,
       ) {
-        if (!input.account || installedModelAdapter !== wanted.adapterId)
+        const key = accountPromptKey(wanted);
+        if (
+          !input.account ||
+          installedModelAdapter !== wanted.adapterId ||
+          accountPrompts.has(key)
+        )
           throw new PersonVmError('AUTHORIZATION_DENIED');
+        const stop = new AbortController();
+        const calls = new Map<string, PublishNativeMemoryCall>();
         const observation = observeNativePrompt(
           transport,
           wanted,
-          AbortSignal.any([signal, caller]),
+          AbortSignal.any([signal, caller, stop.signal]),
           input.launch.auth.timeoutMs,
+          undefined,
+          memory
+            ? async (fact, active, args) =>
+                (await calls.get(fact.attemptId)?.(fact, active, args)) ?? null
+            : undefined,
         );
-        own(observation.settled);
+        if (memory)
+          accountPrompts.set(key, { observer: observation, calls, stop });
+        own(
+          observation.settled.finally(() => {
+            accountPrompts.delete(key);
+            stop.abort();
+          }),
+        );
         return observation;
+      },
+      async accountMemoryPrompt(
+        expected: NativePromptOccurrence,
+        caller: AbortSignal,
+      ) {
+        if (!input.account || expected.parentSessionId !== undefined)
+          throw new PersonVmError('AUTHORIZATION_DENIED');
+        const entry = accountPrompts.get(accountPromptKey(expected));
+        if (!entry) return null;
+        const revoked = AbortSignal.any([signal, entry.stop.signal]);
+        await entry.observer.assertClaimed(
+          AbortSignal.any([caller, revoked]),
+          expected,
+        );
+        revoked.throwIfAborted();
+        return {
+          revoked,
+          register(attemptId: string, publish: PublishNativeMemoryCall) {
+            revoked.throwIfAborted();
+            if (entry.calls.has(attemptId))
+              throw new PersonVmError('AUTHORIZATION_DENIED');
+            entry.calls.set(attemptId, publish);
+          },
+        };
       },
       joinStaleProfilePrincipals() {
         return principals.close();

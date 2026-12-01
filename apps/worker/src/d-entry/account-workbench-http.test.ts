@@ -3,8 +3,8 @@ import { once } from 'node:events';
 import { createServer, request } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import type { RequestContext } from '@allrice/contracts';
+import { DataAccessError, type authenticateSession } from '@allrice/database';
 import { deferred } from '../../../../packages/d-entry-principal/test/host-fixture.js';
-import { DataAccessError } from '@allrice/database';
 import { WebSocket } from 'ws';
 import { previewRelease } from '../native-web/account-preview-release.js';
 import { expect, it, vi } from 'vitest';
@@ -34,6 +34,14 @@ async function fixture(t: {
   const bearer = 'Bearer fixture-original-web-session';
   const revoke = new AbortController();
   let cutover = true;
+  let mux: DEntryAccountDocument['mux'] = async ({ incoming }) => {
+    for await (const message of incoming) expect(message).toBeDefined();
+  };
+  const authenticate = vi.fn<typeof authenticateSession>(async (token) =>
+    token === bearer.slice(7)
+      ? original
+      : { ...original, sessionId: randomUUID() },
+  );
   const directory = {
     revision: 2,
     workspace: {
@@ -79,9 +87,7 @@ async function fixture(t: {
     bundle: async () => {
       throw Error('unexpected bundle');
     },
-    async mux({ incoming }) {
-      for await (const message of incoming) expect(message).toBeDefined();
-    },
+    mux: (input) => mux(input),
   };
   const owner: DEntryAccountWorkbenchOwner = {
     bootstrap: async () => {
@@ -93,10 +99,7 @@ async function fixture(t: {
     new AbortController().signal,
     {
       owner: () => owner,
-      authenticate: async (token) =>
-        token === bearer.slice(7)
-          ? original
-          : { ...original, sessionId: randomUUID() },
+      authenticate,
       assertOpen: async () => {
         if (!cutover) throw new DataAccessError('authorization_denied');
       },
@@ -159,6 +162,11 @@ async function fixture(t: {
     directory,
     revoke,
     rpc,
+    authenticate,
+    shutdown: () => route.close(),
+    setMux: (next: DEntryAccountDocument['mux']) => {
+      mux = next;
+    },
     uploadAttachment,
     upload,
     attachmentUrl,
@@ -243,6 +251,89 @@ it('retires only the admitted document under its original login', async (t) => {
   expect((await f.post('retire', body)).status).toBe(204);
   expect(f.retire).toHaveBeenCalledOnce();
   expect((await closed)[0]).toBe(4403);
+});
+
+it('writes observed follow frames on the real socket with no new login reads', async (t) => {
+  const f = await fixture(t);
+  let socket!: Parameters<DEntryAccountDocument['mux']>[0];
+  f.setMux(async (bridge) => {
+    socket = bridge;
+    for await (const message of bridge.incoming) expect(message).toBeDefined();
+  });
+  const peer = f.connect();
+  await once(peer, 'message');
+  await vi.waitFor(() => expect(socket).toBeDefined());
+  const reads = f.authenticate.mock.calls.length;
+  const observed = vi.fn();
+  const frame = JSON.stringify({ type: 'item', streamId: 'follow', value: 1 });
+  const received = once(peer, 'message');
+  await socket.send(frame, observed);
+  expect(String((await received)[0])).toBe(frame);
+  expect(observed).toHaveBeenCalledTimes(1);
+  expect(f.authenticate.mock.calls.length).toBe(reads);
+
+  const receivedAfterRevoke = vi.fn();
+  peer.on('message', receivedAfterRevoke);
+  observed.mockImplementation(() => {
+    throw Error('follow revoked');
+  });
+  await expect(socket.send(frame, observed)).rejects.toThrow('follow revoked');
+  const closed = once(peer, 'close');
+  peer.close();
+  await closed;
+  expect(receivedAfterRevoke).not.toHaveBeenCalled();
+});
+
+it('closes an idle carrier as signed out after its observed login is withdrawn', async (t) => {
+  const f = await fixture(t);
+  let socket!: Parameters<DEntryAccountDocument['mux']>[0];
+  f.setMux(async (bridge) => {
+    socket = bridge;
+    for await (const message of bridge.incoming) expect(message).toBeDefined();
+  });
+  const peer = f.connect();
+  await once(peer, 'message');
+  await vi.waitFor(() => expect(socket).toBeDefined());
+  f.authenticate.mockResolvedValue(null);
+  const closed = once(peer, 'close');
+  await expect(
+    socket.current(socket.signal, { observe: true }),
+  ).rejects.toMatchObject({
+    code: 'authentication_required',
+  });
+  expect(f.authenticate.mock.calls.at(-1)?.[3]).toEqual({
+    recordActivity: false,
+  });
+  expect((await closed)[0]).toBe(4401);
+});
+
+it('joins transport shutdown even if a signed-out peer has paused its close handshake', async (t) => {
+  const f = await fixture(t);
+  let socket!: Parameters<DEntryAccountDocument['mux']>[0];
+  f.setMux(async (bridge) => {
+    socket = bridge;
+    for await (const message of bridge.incoming) expect(message).toBeDefined();
+  });
+  const peer = f.connect();
+  await once(peer, 'message');
+  await vi.waitFor(() => expect(socket).toBeDefined());
+  peer.pause();
+  try {
+    f.authenticate.mockResolvedValue(null);
+    await expect(
+      socket.current(socket.signal, { observe: true }),
+    ).rejects.toMatchObject({
+      code: 'authentication_required',
+    });
+    await vi.waitFor(() =>
+      expect(f.setConnected.mock.calls).toEqual([[true], [false]]),
+    );
+    const startedAt = performance.now();
+    await f.shutdown();
+    expect(performance.now() - startedAt).toBeLessThan(1000);
+  } finally {
+    peer.terminate();
+  }
 });
 
 it('relays exact native upload bytes only for the admitted login and cutover', async (t) => {

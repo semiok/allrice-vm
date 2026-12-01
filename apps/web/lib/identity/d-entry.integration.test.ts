@@ -4450,6 +4450,7 @@ suite(
                   readAccountPreview: unexpectedOwnerOperation,
                   uploadAccountAttachment: unexpectedOwnerOperation,
                   observeAccountPrompt: unexpectedOwnerOperation,
+                  accountMemoryPrompt: unexpectedOwnerOperation,
                   readImmutableGraphFor: unexpectedOwnerOperation,
                   readImmutableBundleFor: unexpectedOwnerOperation,
                   readNativeRootWakeFor: unexpectedOwnerOperation,
