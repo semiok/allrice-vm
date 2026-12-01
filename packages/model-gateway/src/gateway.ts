@@ -731,7 +731,9 @@ export function createModelGateway(options: {
           performance.now() - terminalStartedAt >= terminalBudgetMs
         )
           throw new ModelGatewayError('AUTHORIZATION_DENIED');
-        await send(response, terminalReply, terminalSignal);
+        // Once written, join the original transport's backpressure. An
+        // authority deadline must not append a second terminal after a write.
+        await send(response, terminalReply, signal);
         response.end();
       } catch (error) {
         controller.abort(error);
