@@ -1,5 +1,6 @@
 import {
   AppearanceSchema,
+  DEntryPageRpcRequestSchema,
   type DEntryAccountHostKey,
   type DEntryIdentity,
   type RequestContext,
@@ -10,6 +11,7 @@ import {
 } from '@allrice/database';
 import type { DEntryPrincipalControlScope } from '@allrice/d-entry-principal/types';
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
+import { clientRequestSchema } from '@deepseek-ai/dsh-client-connection';
 import { z } from 'zod';
 
 export const accountThemeMutationArgs = z.strictObject({
@@ -23,6 +25,27 @@ export const accountThemeMutationArgs = z.strictObject({
   ]),
   expectedRevision: z.number().int().nonnegative().optional(),
 });
+
+export function joinsAccountPresentationWrite(request: {
+  endpoint: string;
+  envelope: string;
+}) {
+  if (request.endpoint === 'session/rename') return true;
+  if (request.endpoint !== 'settings/mutate') return false;
+  try {
+    const message = clientRequestSchema.parse(JSON.parse(request.envelope));
+    const { args } = DEntryPageRpcRequestSchema.shape.payload.parse(
+      message.payload,
+    );
+    return (
+      message.method === request.endpoint &&
+      accountThemeMutationArgs.safeParse(args).success
+    );
+  } catch {
+    // Invalid writes follow ordinary admission and its existing error path.
+    return false;
+  }
+}
 
 export const accountThemeInvalidationArgs = z.tuple([
   z.literal('ui-theme'),

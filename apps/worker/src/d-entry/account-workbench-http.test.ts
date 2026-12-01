@@ -226,54 +226,70 @@ it('uses the same account ID and exact original login for directory and native R
   ).toBe(404);
 });
 
-it('joins an admitted native rename after the client disconnects while retaining the document fence', async (t) => {
-  const f = await fixture(t);
-  const admitted = deferred<AbortSignal>();
-  const finish = deferred<void>();
-  const client = new AbortController();
-  f.rpc.mockImplementationOnce(async (_context, _request, signal) => {
-    admitted.resolve(signal);
-    await finish.promise;
-    signal.throwIfAborted();
-    return Response.json({ native: true });
-  });
-  const reply = f.post(
-    'rpc',
-    {
-      endpoint: 'session/rename',
-      envelope: JSON.stringify({
-        type: 'client-request',
-        method: 'session/rename',
-        rpcId: 'fixture-rename',
-        payload: {
-          args: { request: { sessionId: 'native-root', title: 'Title' } },
-        },
-      }),
+it.each([
+  {
+    endpoint: 'session/rename',
+    args: { request: { sessionId: 'native-root', title: 'Title' } },
+  },
+  {
+    endpoint: 'settings/mutate',
+    args: {
+      ns: 'ui-theme',
+      ops: [{ op: 'set', path: ['preference'], value: 'light' }],
     },
-    undefined,
-    client.signal,
-  );
-  const disconnected = expect(reply).rejects.toMatchObject({
-    name: 'AbortError',
-  });
-  try {
-    const write = await admitted.promise;
-    client.abort();
-    await disconnected;
-    await vi.waitFor(() => expect(f.responseClosed).toHaveBeenCalledOnce());
-    expect(write.aborted).toBe(false);
-    f.revoke.abort();
-    expect(write.aborted).toBe(true);
-  } finally {
-    finish.resolve();
-  }
-});
+  },
+])(
+  'joins an admitted $endpoint after the client disconnects while retaining the document fence',
+  async ({ endpoint, args }, t) => {
+    const f = await fixture(t);
+    const admitted = deferred<AbortSignal>();
+    const finish = deferred<void>();
+    const client = new AbortController();
+    f.rpc.mockImplementationOnce(async (_context, _request, signal) => {
+      admitted.resolve(signal);
+      await finish.promise;
+      signal.throwIfAborted();
+      return Response.json({ native: true });
+    });
+    const reply = f.post(
+      'rpc',
+      {
+        endpoint,
+        envelope: JSON.stringify({
+          type: 'client-request',
+          method: endpoint,
+          rpcId: 'fixture-write',
+          payload: { args },
+        }),
+      },
+      undefined,
+      client.signal,
+    );
+    const disconnected = expect(reply).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    try {
+      const write = await admitted.promise;
+      client.abort();
+      await disconnected;
+      await vi.waitFor(() => expect(f.responseClosed).toHaveBeenCalledOnce());
+      expect(write.aborted).toBe(false);
+      f.revoke.abort();
+      expect(write.aborted).toBe(true);
+    } finally {
+      finish.resolve();
+    }
+  },
+);
 
 it('publishes one directory on the account socket, rejects the second physical peer, and revokes the original', async (t) => {
   const f = await fixture(t);
   const first = f.connect();
   const [data] = await once(first, 'message');
   expect(data.toString()).toContain('allrice-account-v1 {"type":"directory"');
+  expect(f.authenticate.mock.calls.at(-1)?.[3]).toEqual({
+    recordActivity: false,
+  });
   const second = f.connect();
   await expect(once(second, 'open')).rejects.toThrow('404');
   expect(f.setConnected.mock.calls).toEqual([[true]]);

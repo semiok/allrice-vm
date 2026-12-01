@@ -17,7 +17,7 @@ vi.mock('@allrice/database', async (original) => ({
   readDEntryAccountDirectory: vi.fn(),
 }));
 
-it('retires the account document only after its admitted rename settles', async () => {
+async function fixture() {
   const root: DEntryAccountWorkbenchRoot = {
     threadId: randomUUID(),
     employeeInstanceId: randomUUID(),
@@ -58,7 +58,7 @@ it('retires the account document only after its admitted rename settles', async 
   vi.mocked(database.requireDEntryNativeIdentity).mockResolvedValueOnce(
     identity,
   );
-  vi.mocked(database.readDEntryAccountDirectory).mockResolvedValueOnce({
+  const directory = {
     roots: [root],
     workspace: {
       organizationId: root.organizationId,
@@ -67,7 +67,10 @@ it('retires the account document only after its admitted rename settles', async 
       employees: [],
       sessions: [],
     },
-  });
+  };
+  vi.mocked(database.readDEntryAccountDirectory).mockResolvedValueOnce(
+    directory,
+  );
   const jobId = randomUUID();
   type Runtime = Parameters<
     typeof createStageAAccountWorkbenchOwner
@@ -119,26 +122,102 @@ it('retires the account document only after its admitted rename settles', async 
       task: { prompt: unexpected },
     }),
   });
+  const { accountId } = await owner.bootstrap(context, root, lifetime);
+  const document = (await owner.lookup(accountId))!;
+  return {
+    owner,
+    accountId,
+    document,
+    context,
+    lifetime,
+    root,
+    reply,
+    rpc,
+    close,
+    directory,
+  };
+}
+
+it.each([
+  {
+    endpoint: 'session/rename',
+    args: { request: { sessionId: 'native-root', title: 'Renamed' } },
+  },
+  {
+    endpoint: 'settings/mutate',
+    args: {
+      ns: 'ui-theme',
+      ops: [{ op: 'set', path: ['preference'], value: 'light' }],
+    },
+  },
+])(
+  'retires the account document only after its admitted $endpoint settles',
+  async ({ endpoint, args }) => {
+    const { owner, accountId, document, context, lifetime, reply, rpc, close } =
+      await fixture();
+    try {
+      const request = {
+        accountId,
+        endpoint,
+        envelope: JSON.stringify({
+          type: 'client-request',
+          rpcId: 'fixture-write',
+          method: endpoint,
+          payload: { args },
+        }),
+      };
+      const written = document.rpc(context, request, document.revoked);
+      const retiring = document.retire!();
+      await Promise.resolve();
+      expect(await owner.lookup(accountId)).toBeUndefined();
+      expect(document.revoked.aborted).toBe(false);
+      expect(close).not.toHaveBeenCalled();
+      expect(() => document.rpc(context, request, lifetime)).toThrow();
+      expect(rpc).toHaveBeenCalledOnce();
+      const accepted = Response.json({ title: 'Renamed', seq: 7 });
+      reply.resolve(accepted);
+      await expect(written).resolves.toBe(accepted);
+      await retiring;
+      expect(document.revoked.aborted).toBe(true);
+      expect(close).toHaveBeenCalledOnce();
+    } finally {
+      reply.resolve(Response.json(null));
+      await owner.close();
+    }
+  },
+);
+
+it('does not give a delayed selection snapshot a newer revision than a later directory read', async () => {
+  const { owner, document, context, lifetime, root, directory } =
+    await fixture();
+  const started = deferred<void>();
+  const release = deferred<void>();
+  vi.mocked(database.openDEntryAccountThread).mockResolvedValueOnce(root);
+  vi.mocked(database.requireDEntryNativeIdentity).mockResolvedValueOnce({
+    ...root,
+    employeeRevision: 1,
+    employeeVersionId: randomUUID(),
+  });
+  vi.mocked(database.readDEntryAccountDirectory)
+    .mockImplementationOnce(async () => {
+      started.resolve();
+      await release.promise;
+      return directory;
+    })
+    .mockResolvedValueOnce(directory);
+  const selecting = document.select(
+    context,
+    { accountId: document.scope.accountId, selection: root },
+    lifetime,
+  );
   try {
-    const { accountId } = await owner.bootstrap(context, root, lifetime);
-    const document = (await owner.lookup(accountId))!;
-    const request = { accountId, endpoint: 'session/rename', envelope: '{}' };
-    const renamed = document.rpc(context, request, document.revoked);
-    const retiring = document.retire!();
-    await Promise.resolve();
-    expect(await owner.lookup(accountId)).toBeUndefined();
-    expect(document.revoked.aborted).toBe(false);
-    expect(close).not.toHaveBeenCalled();
-    expect(() => document.rpc(context, request, lifetime)).toThrow();
-    expect(rpc).toHaveBeenCalledOnce();
-    const accepted = Response.json({ title: 'Renamed', seq: 7 });
-    reply.resolve(accepted);
-    await expect(renamed).resolves.toBe(accepted);
-    await retiring;
-    expect(document.revoked.aborted).toBe(true);
-    expect(close).toHaveBeenCalledOnce();
+    await started.promise;
+    const updated = await document.directory(context, lifetime);
+    release.resolve();
+    expect((await selecting).directory.revision).toBeLessThan(updated.revision);
   } finally {
-    reply.resolve(Response.json(null));
+    release.resolve();
+    await Promise.allSettled([selecting]);
     await owner.close();
   }
 });

@@ -18,6 +18,7 @@ import {
   subscribeDEntryEmployeeArchive,
   writeDEntryAccountSessionMetadata,
 } from '@allrice/database';
+import { joinsAccountPresentationWrite } from '../native-web/account-presentation-rpc.js';
 import type { createStageAAccountPersonVm } from '../native-web/account-runtime.js';
 import type { createAccountTaskRuntime } from '../native-web/account-task-runtime.js';
 import type {
@@ -264,7 +265,9 @@ export function createStageAAccountWorkbenchOwner(input: {
             );
             await assertCurrent(next, signal);
             // Read by the newly authorized selection. Avoid returning a root
-            // for a later, concurrent change of focus.
+            // for a later, concurrent change of focus. Reserve the revision
+            // before reading so a later title refresh outranks this snapshot.
+            const mark = ++revision;
             const snapshot = await readDEntryAccountDirectory(
               next,
               chosen,
@@ -277,7 +280,7 @@ export function createStageAAccountWorkbenchOwner(input: {
             carrier.setSelection?.(root);
             return {
               threadId: chosen.threadId,
-              directory: { revision: ++revision, ...snapshot },
+              directory: { revision: mark, ...snapshot },
             };
           },
           changeSession(next, { selection, change }, signal) {
@@ -364,7 +367,7 @@ export function createStageAAccountWorkbenchOwner(input: {
             return trackWrite(operation);
           },
           rpc(next, request, signal) {
-            if (request.endpoint !== 'session/rename')
+            if (!joinsAccountPresentationWrite(request))
               return rpc(next, request, signal);
             if (retiring) throw denied();
             return trackWrite(rpc(next, request, signal));
@@ -375,7 +378,9 @@ export function createStageAAccountWorkbenchOwner(input: {
           bundle: (request, active) => carrier.bundle(request, active),
           async mux(request) {
             const publishDirectory = async () => {
-              const current = await request.current(request.signal);
+              const current = await request.current(request.signal, {
+                observe: true,
+              });
               await request.publish(await directory(current, request.signal));
             };
             const unsubscribe = await subscribeDEntryEmployeeArchive(
@@ -388,7 +393,9 @@ export function createStageAAccountWorkbenchOwner(input: {
             try {
               // A change between the upgrade snapshot and LISTEN is covered
               // by the first read after the subscription is live.
-              const current = await request.current(request.signal);
+              const current = await request.current(request.signal, {
+                observe: true,
+              });
               await request.publish(await directory(current, request.signal));
               await carrier.mux(request);
             } finally {

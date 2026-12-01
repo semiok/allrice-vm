@@ -39,6 +39,7 @@ import {
   sendDEntryHttpProblem,
 } from './http.js';
 import { DEntryNativeUnavailable } from './native-owner.js';
+import { joinsAccountPresentationWrite } from '../native-web/account-presentation-rpc.js';
 
 const prefix = '/internal/d-entry/account/';
 const organizationId = UuidSchema;
@@ -425,10 +426,10 @@ export function createDEntryAccountWorkbenchHandlers(
 
       const { organizationId, accountId } = inputs[operation].parse(body);
       const rpc = operation === 'rpc' ? inputs.rpc.parse(body) : undefined;
-      // Once a session mutation is admitted, join its original native write
-      // and projection even if the browser goes away.
+      // Join admitted session and appearance writes even if the browser leaves.
       const operationSignal =
-        operation === 'session-change' || rpc?.endpoint === 'session/rename'
+        operation === 'session-change' ||
+        (rpc && joinsAccountPresentationWrite(rpc))
           ? AbortSignal.any([service, AbortSignal.timeout(60_000)])
           : signal;
       signal.throwIfAborted();
@@ -657,7 +658,7 @@ export function createDEntryAccountWorkbenchHandlers(
         );
       }
       async function publish(value: DEntryAccountDirectory) {
-        const login = await current(active);
+        const login = await current(active, { observe: true });
         const directory = accountDirectorySchema.parse(value);
         assertDirectory(directory, scope, login.actor.id, admitted.vmId);
         await send(
