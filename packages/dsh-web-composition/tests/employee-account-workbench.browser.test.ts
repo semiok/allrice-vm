@@ -2011,6 +2011,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           );
           await page.getByRole('button', { name: /重新读取|Reload/ }).click();
           await visibleText(page, 'second-note.txt');
+          const filesTab = page.getByRole('tab', { name: /^文件/ });
+          await filesTab
+            .getByRole('button', { name: '关闭', exact: true })
+            .click();
+          await filesTab.waitFor({ state: 'hidden' });
           const attachment = page.waitForResponse(
             (reply) =>
               new URL(reply.url()).pathname ===
