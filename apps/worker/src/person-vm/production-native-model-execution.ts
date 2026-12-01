@@ -311,8 +311,12 @@ async function persistExecution(
           coalesce(max(sequence)+1,0),'step.started',${tx.json(invocation)}
         from allrice_run_events where run_id=${execution.runId}`;
     }
-    const observed = provenance.toolDelegation ? null : provenance.observation;
-    const humanObservation = observed?.human;
+    const observed = provenance.observation;
+    // A delegated input can still prove the actual model configuration.
+    // Its receipt cannot attest to a human statement or inherit one.
+    const humanObservation = provenance.toolDelegation
+      ? undefined
+      : observed?.human;
     const claimed = humanObservation?.occurrence;
     const adopted =
       claimed &&
@@ -378,7 +382,7 @@ async function persistExecution(
             },
             contributingRequestIds,
             !!event,
-            observed?.originalHuman,
+            provenance.toolDelegation ? undefined : observed?.originalHuman,
           )
         : null;
     active.throwIfAborted();
