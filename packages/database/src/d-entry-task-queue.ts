@@ -307,7 +307,8 @@ async function lockQuota(tx: TransactionSql, personId: string) {
 // After replacement, an unarmed old-VM reservation in this organization
 // can never write. Keep the record for the eventual Goal owner to reconcile.
 function countsAgainstQuota(tx: TransactionSql, host: DEntryTaskHost) {
-  return tx`not (source='goal' and state='reserved' and native_attempt_id is null
+  return tx`not (source='goal' and state='reserved'
+    and native_attempt_id is null and native_message_id is null and checkpoint is null
     and organization_id=${host.organizationId} and vm_id<>${host.vmId})`;
 }
 
@@ -868,7 +869,9 @@ export function createDEntryTaskQueue(
                 and not exists (select 1 from allrice_d_entry_task_queue incoming
                   where incoming.vm_id=q.vm_id and incoming.native_session_id=q.native_session_id
                     and (incoming.state in ${tx(active)}
-                      or (incoming.source<>'goal' and incoming.state='queued' and incoming.position<q.position)))
+                      or (incoming.state='queued' and incoming.position<q.position
+                        and (incoming.source<>'goal' or incoming.native_message_id is not null
+                          or incoming.checkpoint is not null))))
               order by q.dispatch_position limit 1
             ) returning *`;
           if (next) return claim(next);
@@ -1119,7 +1122,8 @@ export function createDEntryTaskQueue(
           { queued: number; active: number; uncertain: number }[]
         >`
           select (count(*) filter (where state='queued'
-              and (source<>'goal' or native_attempt_id is not null)))::integer as queued,
+              and (source<>'goal' or native_attempt_id is not null
+                or native_message_id is not null or checkpoint is not null)))::integer as queued,
             (count(*) filter (where state in ${tx(active)}))::integer as active,
             (count(*) filter (where state='uncertain'))::integer as uncertain
           from allrice_d_entry_task_queue where person_id=${host.personId}

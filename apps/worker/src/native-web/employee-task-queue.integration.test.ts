@@ -522,11 +522,18 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       active: 0,
       uncertain: 0,
     });
+    await isolated.db`update allrice_d_entry_task_queue
+      set native_message_id='goal-evidence', native_cursor=9 where id=${task.id}`;
+    expect(await f.queue.readHostActivity(f.initial)).toMatchObject({
+      queued: 1,
+    });
+    const scheduled = await f.submitScheduled(f.a);
+    expect(await f.queue.reserve(f.initial)).toBeNull();
+    await isolated.db`update allrice_d_entry_task_queue
+      set native_message_id=null, native_cursor=null where id=${task.id}`;
     await expect(f.queue.cancel(f.context, task.id)).rejects.toMatchObject({
       code: 'not_found',
     });
-    expect(await f.queue.reserve(f.initial)).toBeNull();
-    const scheduled = await f.submitScheduled(f.a);
     expect(await f.queue.reserve(f.initial)).toMatchObject({
       id: scheduled.id,
     });
