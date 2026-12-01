@@ -3,6 +3,7 @@ import {
   accountAttachmentBinary,
   accountAttachmentUploadPath,
   type EmployeeInstance,
+  type DEntrySelectionInput,
 } from '@allrice/contracts';
 import type { EmployeeAccountWorkbenchPort } from '../../../../packages/dsh-web-composition/src/employee-account-workbench';
 import type { AccountDocumentTransport } from './account-workbench-transport';
@@ -62,7 +63,8 @@ export function createAccountWorkbenchBrowser(
   let scheduleRead = 0;
   let restoreVisibility: (() => void) | undefined;
   let reconnectCheck: AbortController | undefined;
-  let serverThread = bootstrap.initial.threadId;
+  let serverThread: string | undefined = bootstrap.initial.threadId;
+  let catalogSelection: DEntrySelectionInput = bootstrap.initial;
   let catalogFocus:
     { stop: AbortController; acknowledged: Promise<void> } | undefined;
 
@@ -195,6 +197,28 @@ export function createAccountWorkbenchBrowser(
     catalogFocus = undefined;
     return selectThread(selection, options);
   };
+  function syncCatalogSelection() {
+    catalogFocus?.stop.abort();
+    const stop = new AbortController();
+    const acknowledged = selectThread(catalogSelection, {
+      create: false,
+      signal: stop.signal,
+    })
+      .then(
+        () => {},
+        (error: unknown) => {
+          if (catalogFocus?.stop === stop) serverThread = undefined;
+          throw error;
+        },
+      )
+      .finally(() => {
+        if (catalogFocus?.stop === stop) catalogFocus = undefined;
+      });
+    catalogFocus = { stop, acknowledged };
+    void acknowledged.catch(() => {});
+    return acknowledged;
+  }
+
   const workbench: EmployeeAccountWorkbenchPort = {
     ...directory,
     signal,
@@ -228,18 +252,9 @@ export function createAccountWorkbenchBrowser(
     onSelectionCommitted(selection, replace) {
       // Hot navigation can commit an already-open root without selectThread.
       // Keep the native Host-wide model catalog aligned to this document.
-      if (selection.threadId !== serverThread || catalogFocus) {
-        catalogFocus?.stop.abort();
-        const stop = new AbortController();
-        const acknowledged = selectThread(selection, {
-          create: false,
-          signal: stop.signal,
-        }).then(() => {
-          if (catalogFocus?.stop === stop) catalogFocus = undefined;
-        });
-        catalogFocus = { stop, acknowledged };
-        void acknowledged.catch(() => {});
-      }
+      catalogSelection = selection;
+      if (selection.threadId !== serverThread || catalogFocus)
+        void syncCatalogSelection();
       const url = new URL(location.href);
       url.search = new URLSearchParams(
         Object.entries(selection).filter(
@@ -330,8 +345,11 @@ export function createAccountWorkbenchBrowser(
         if (endpoint.data === 'schedule/catalog')
           return readScheduleCatalog(init.body, init.signal);
         const fields = { endpoint: endpoint.data, envelope: init.body };
-        if (endpoint.data === 'session/modelCatalog' && catalogFocus)
-          return catalogFocus.acknowledged.then(
+        if (
+          endpoint.data === 'session/modelCatalog' &&
+          (catalogFocus || catalogSelection.threadId !== serverThread)
+        )
+          return (catalogFocus?.acknowledged ?? syncCatalogSelection()).then(
             () => request('rpc', fields, init.signal),
             () => new Response(null, { status: 503 }),
           );

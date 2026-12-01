@@ -579,20 +579,9 @@ export function createProductionAccountCarrier(
       task: native.task,
       assertCurrent: native.assertCurrent,
       setSelection(next) {
-        const before = pinnedAccountModelRoute(
-          native.adapter,
-          selection.nativeSessionId,
-        );
-        const after = pinnedAccountModelRoute(
-          native.adapter,
-          next.nativeSessionId,
-        );
         const catalogChanged = Boolean(
           native.adapter?.accountModelSelection &&
-          (selection.employeeInstanceId !== next.employeeInstanceId ||
-            (before && after
-              ? !sameModelRoute(before, after)
-              : Boolean(before || after))),
+          selection.nativeSessionId !== next.nativeSessionId,
         );
         selection = next;
         for (const notify of selectionObservers) notify(catalogChanged);
