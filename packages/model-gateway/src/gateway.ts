@@ -358,7 +358,10 @@ export function createModelGateway(options: {
         NonNullable<ModelGatewayAuthority['openDelivery']>
       >;
       try {
-        ownedDelivery = options.authority.openDelivery?.(binding);
+        ownedDelivery = options.authority.openDelivery?.(
+          binding,
+          AbortSignal.any([hostSignal, controller.signal]),
+        );
         delivery =
           ownedDelivery?.signal ?? options.authority.deliverySignal?.(binding);
       } catch {

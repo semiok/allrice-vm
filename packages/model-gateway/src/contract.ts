@@ -79,7 +79,10 @@ export interface ModelGatewayAuthority {
   deliverySignal?(binding: ModelCallBinding): AbortSignal;
   /** A request-owned observation must join before the gateway releases its
    * admission. The scope's close stops observation without revoking success. */
-  openDelivery?(binding: ModelCallBinding):
+  openDelivery?(
+    binding: ModelCallBinding,
+    lifetime: AbortSignal,
+  ):
     | {
         readonly signal: AbortSignal;
         close(): Promise<void>;

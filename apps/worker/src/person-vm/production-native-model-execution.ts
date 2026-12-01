@@ -605,9 +605,9 @@ export function createProductionNativeModelExecution(
         if (!installed) return reject();
         return installed.deliverySignal(call);
       },
-      openDelivery(call) {
+      openDelivery(call, lifetime) {
         if (!installed) return reject();
-        return installed.openDelivery(call);
+        return installed.openDelivery(call, lifetime);
       },
       async assertDeliveryObserved(call, signal) {
         if (!installed) return reject();
@@ -2124,6 +2124,14 @@ export function createProductionNativeModelExecution(
             );
             final.throwIfAborted();
           }
+          const account = owned.account;
+          if (account?.loginSessionId) {
+            await requireCurrentWorkspaceWriteAuthority(
+              account.context,
+              account.identity.workspaceId,
+            );
+          }
+          active.throwIfAborted();
           return { owner: profile.owner, attempt, profile, owned, route };
         });
       }
@@ -3126,7 +3134,7 @@ export function createProductionNativeModelExecution(
             return reject();
           return entry.delivery;
         },
-        openDelivery(call) {
+        openDelivery(call, lifetime) {
           const entry = calls.get(call.native.callId);
           if (!entry?.account) return;
           if (
@@ -3136,9 +3144,13 @@ export function createProductionNativeModelExecution(
           )
             return reject();
           const stop = entry.observationStop;
+          const cancel = () => stop.abort(lifetime.reason);
+          lifetime.addEventListener('abort', cancel, { once: true });
+          if (lifetime.aborted) cancel();
           return {
             signal: entry.delivery,
             async close() {
+              lifetime.removeEventListener('abort', cancel);
               stop.abort();
               const authority = await entry.deliveryAuthority?.catch(
                 () => undefined,
@@ -3168,13 +3180,6 @@ export function createProductionNativeModelExecution(
                 account.loginSessionId,
                 active,
                 async (current) => {
-                  if (account.loginSessionId) {
-                    await requireCurrentWorkspaceWriteAuthority(
-                      account.context,
-                      account.identity.workspaceId,
-                    );
-                    current.throwIfAborted();
-                  }
                   await entry.scope.assertObserved(current);
                   await readAuthorizedCall(call, current);
                 },
