@@ -48,6 +48,7 @@ type PoolEvent = Readonly<{
     | 'stock-ready'
     | 'stock-retired'
     | 'stock-quarantined'
+    | 'claim-started'
     | 'claim-quarantined'
     | 'claim-bound';
   lane?: 'foreground' | 'admin';
@@ -305,6 +306,7 @@ export class PersonVmDiskPool {
       this.observe({ event: 'pool-empty', lane });
       return false;
     }
+    this.observe({ event: 'claim-started', lane });
     const { entry, slot } = binding;
     const finish = (state: 'bound' | 'claim-quarantined') =>
       this.inventory<boolean>(guard.signal, async (lock) => {
@@ -731,7 +733,8 @@ export class PersonVmDiskPool {
             await this.retireStock(
               retire,
               retire.entry.proof,
-              obsolete ? 'source-changed' : 'capacity-changed',
+              // Use the existing transition for stock excluded by the current policy.
+              'source-changed',
               fill,
               options,
               active,

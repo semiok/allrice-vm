@@ -41,7 +41,7 @@ export type DiskPoolRecord =
   | (DiskPoolStock & { state: 'ready'; proof: string })
   | (PreparedDiskPoolStock & {
       state: 'retiring' | 'retired';
-      reason: 'source-changed' | 'preparation-deferred' | 'capacity-changed';
+      reason: 'source-changed' | 'preparation-deferred';
     })
   | (DiskPoolClaim & { state: 'claiming' | 'bound' | 'claim-quarantined' })
   | (DiskPoolStock & {
@@ -236,9 +236,7 @@ function readRecord(value: unknown): DiskPoolRecord {
     case 'retired':
       if (
         validText(entry.proof, 4096) &&
-        ['source-changed', 'preparation-deferred', 'capacity-changed'].includes(
-          entry.reason,
-        )
+        ['source-changed', 'preparation-deferred'].includes(entry.reason)
       )
         return entry;
       break;
@@ -292,8 +290,7 @@ function follows(previous: DiskPoolRecord | null, entry: DiskPoolRecord) {
     return (
       entry.state === 'quarantined' ||
       (entry.state === 'retiring' &&
-        (entry.reason === 'source-changed' ||
-          entry.reason === 'capacity-changed') &&
+        entry.reason === 'source-changed' &&
         entry.proof === previous.proof) ||
       (entry.state === 'claiming' && entry.proof === previous.proof)
     );

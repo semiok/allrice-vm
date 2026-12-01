@@ -97,7 +97,7 @@ it('copies the sealed template into the exact account mount and reuses an unchan
 
 it('reuses only a current anonymous Work volume stamp after it is assigned', async () => {
   const f = await fixture();
-  const beforeWrite = vi.fn(async (_bytes: bigint) => {});
+  const beforeWrite = vi.fn<(bytes: bigint) => Promise<void>>(async () => {});
   const seed = await f.provisioner.seedAnonymous(
     f.binding.vmId,
     f.mount,

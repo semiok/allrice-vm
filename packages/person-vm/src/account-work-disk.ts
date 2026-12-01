@@ -122,6 +122,7 @@ async function readImage(
         if (!result.bytesWritten) invalid();
         written += result.bytesWritten;
       }
+      if (guard) await destination.sync();
     }
     offset += bytesRead;
   }
@@ -277,9 +278,13 @@ export function createAccountWorkDiskProvisioner(
           actual.dev !== before.directory.dev ||
           actual.size > BigInt(capacityBytes) ||
           actual.nlink !== (linked ? 2n : 1n) ||
+          // A bound, unchanged seed keeps its original template across releases.
           ((!seed ||
             staging ||
-            !isDeepStrictEqual(seedIdentity(actual, template.sha256), seed)) &&
+            !isDeepStrictEqual(
+              seedIdentity(actual, seed.templateSha256),
+              seed,
+            )) &&
             (await readImage(
               file,
               Number(actual.size),

@@ -531,13 +531,13 @@ export class MacosPersonVmDiskPool implements DiskPoolPlatform {
     const disk = warm(binding.vmId);
     const { image, manifest: receiptPath } = this.options.disk.poolFiles(disk);
     const receipt = await manifest(receiptPath);
-    if (!receipt?.poolClaimId || receipt.poolSource !== this.source) return;
+    if (!receipt?.poolClaimId) return;
     const claim = (await this.ledger.read(signal)).bound.get(binding.vmId);
     if (
       !claim ||
       !sameDiskPoolOwner(claim.intent.owner, binding) ||
       claim.intent.id !== receipt.poolClaimId ||
-      claim.source !== this.source ||
+      claim.source !== receipt.poolSource ||
       receipt.version !== 1 ||
       receipt.vmId !== binding.vmId
     )
