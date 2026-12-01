@@ -12,7 +12,7 @@ export async function openAccountStreamAuthority(
   caller: AbortSignal,
   verify: (signal: AbortSignal) => Promise<void>,
   lost?: (error: unknown) => void,
-  options?: { boundStartup: true },
+  options?: { boundStartup: true } | { pauseForRenewal: true },
 ) {
   const stop = new AbortController();
   const signal = AbortSignal.any([caller, stop.signal]);
@@ -21,12 +21,13 @@ export async function openAccountStreamAuthority(
     stop.abort(error);
     if (!caller.aborted) lost?.(error);
   };
-  const firstProof = options?.boundStartup
-    ? setTimeout(
-        () => invalidate(Error('D_ENTRY_FOLLOW_AUTHORITY_EXPIRED')),
-        deliveryLeaseMs,
-      )
-    : undefined;
+  const firstProof =
+    options && 'boundStartup' in options
+      ? setTimeout(
+          () => invalidate(Error('D_ENTRY_FOLLOW_AUTHORITY_EXPIRED')),
+          deliveryLeaseMs,
+        )
+      : undefined;
   firstProof?.unref();
   let changed: (() => void) | undefined;
   const subscription = await subscribeDEntryScopedChanges(
@@ -55,7 +56,13 @@ export async function openAccountStreamAuthority(
       },
       signal,
       verify,
-      { refreshMs: 650, expiresMs: deliveryLeaseMs, lost: invalidate },
+      {
+        refreshMs: 650,
+        expiresMs: deliveryLeaseMs,
+        allowPendingRenewal:
+          options && 'pauseForRenewal' in options ? true : undefined,
+        lost: invalidate,
+      },
     );
     return {
       ...authority,
