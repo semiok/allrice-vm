@@ -443,12 +443,21 @@ export function createModelGateway(options: {
       }
       let callId: string | undefined;
       let diagnosed = false;
+      type RequestStage =
+        | 'request-input'
+        | 'gateway-admission'
+        | 'memory-context'
+        | 'file-references'
+        | 'claim-call'
+        | 'provider-stream'
+        | 'terminal-delivery';
+      let requestStage: RequestStage = 'request-input';
       const reportFailure = (
         stage:
           | Parameters<ModelPredispatchFailure>[0]
           | 'delivery-authorization'
           | 'call-authorization'
-          | 'provider-stream',
+          | RequestStage,
         error: unknown,
       ) => {
         if (diagnosed) return;
@@ -542,6 +551,7 @@ export function createModelGateway(options: {
             String(MODEL_GATEWAY_CONTRACT_VERSION)
         )
           throw new ModelGatewayError('INVALID_INPUT');
+        requestStage = 'gateway-admission';
         const terminalReply = await runGatewayAdmission<StreamChunk>(
           options.admission,
           binding,
@@ -558,6 +568,7 @@ export function createModelGateway(options: {
             let operationFailure: unknown;
             let operationFailed = false;
             try {
+              requestStage = 'request-input';
               const received = await readInput(request, signal);
               const kind = binding.native.attemptKind;
               if (
@@ -567,6 +578,7 @@ export function createModelGateway(options: {
                 throw new ModelGatewayError('BINDING_INVALID');
               let trustedContext: string | undefined;
               if (options.readTrustedContext && !received.purpose) {
+                requestStage = 'memory-context';
                 await assertDelivery(signal, false);
                 trustedContext = await options.readTrustedContext(
                   binding,
@@ -575,6 +587,7 @@ export function createModelGateway(options: {
                 );
                 await assertDelivery(signal, false);
               }
+              requestStage = 'file-references';
               const references = received.purpose
                 ? undefined
                 : await options.prepareReferences?.(
@@ -604,11 +617,13 @@ export function createModelGateway(options: {
               const digest =
                 'sha256:' +
                 createHash('sha256').update(serialized).digest('hex');
+              requestStage = 'claim-call';
               const provider =
                 typeof options.provider === 'function'
                   ? options.provider(binding)
                   : options.provider;
               callId = await options.store.claimCall(binding, digest);
+              requestStage = 'provider-stream';
               const accountDispatch =
                 ownedDelivery || binding.provider === 'openai-codex'
                   ? options.authority.withAccountModelDispatch
@@ -826,6 +841,7 @@ export function createModelGateway(options: {
                 terminalReply = terminal;
               }
             } catch (error) {
+              reportFailure(requestStage, error);
               // Business failure is a value until actual shutdown has joined. A
               // normal upstream refusal must not leave an unknown admission item.
               operationFailure = error;
@@ -900,6 +916,7 @@ export function createModelGateway(options: {
         // Observation joined before admission released. Bound the fresh
         // terminal check so an earlier SQL fact cannot authorize a late frame
         // across a stalled Guest/route read.
+        requestStage = 'terminal-delivery';
         const terminalProofAgeMs = 950;
         const terminalSignal = ownedDelivery
           ? AbortSignal.any([signal, AbortSignal.timeout(3_000)])
@@ -923,6 +940,7 @@ export function createModelGateway(options: {
         await send(response, terminalReply, signal);
         response.end();
       } catch (error) {
+        reportFailure(requestStage, error);
         controller.abort(error);
         // Drain before any error response; a ledger failure supersedes an
         // apparently successful provider and keeps its unresolved DB lease.
