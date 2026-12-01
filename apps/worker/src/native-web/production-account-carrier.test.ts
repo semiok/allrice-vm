@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import type * as Database from '@allrice/database';
 import type {
   DEntryAccountDirectory,
   RequestContext,
@@ -14,7 +15,7 @@ const fixture = vi.hoisted(() => ({
   pin: vi.fn(),
 }));
 vi.mock('@allrice/database', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('@allrice/database')>()),
+  ...(await importOriginal<typeof Database>()),
   readDEntryAccountDirectory: fixture.directory,
   readDEntryEmployeeSessionOrigin: fixture.origin,
   requireDEntryAccountSessionChangeRoot: fixture.pin,

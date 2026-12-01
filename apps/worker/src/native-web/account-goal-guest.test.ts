@@ -88,12 +88,14 @@ async function fixture(
   ctx.provide('agentPresets', {
     composedPreset: () => preset,
   } as unknown as Context['agentPresets']);
+  const presetSchema = z.string().nullable();
   ctx.sessionProjections.register({
     key: 'agentPreset',
     stateVersion: 1,
-    stateSchema: z.string().nullable(),
+    stateSchema: presetSchema,
     init: (): string | null => preset,
     apply: (state) => state,
+    wire: { viewSchema: presetSchema, view: (state) => state },
   });
   const session = ctx.sessions.create(scope.nativeSessionId as SessionId, {
     meta: { cwd: binding.cwd, agentPreset: preset },

@@ -778,10 +778,13 @@ export function installAccountGoalGuest(
       } catch {
         return refuse();
       }
+      if (active.aborted || ctx.agents.get(agent.id) !== agent) return refuse();
+      const current = ctx.goals.get(agent);
       if (
-        active.aborted ||
-        ctx.agents.get(agent.id) !== agent ||
-        ctx.goals.get(agent)?.activation !== 'armed'
+        current?.activation !== 'armed' ||
+        current.id !== goal.id ||
+        current.revision !== goal.revision ||
+        current.roundsStarted !== goal.roundsStarted
       )
         return refuse();
       state.candidates.set(turn, {

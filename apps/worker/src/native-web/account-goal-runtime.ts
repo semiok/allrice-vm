@@ -10,7 +10,7 @@ import {
   type RequestContext,
 } from '@allrice/contracts';
 import {
-  createDEntryTaskQueue,
+  type createDEntryTaskQueue,
   DataAccessError,
   type DEntryGoalActivation,
 } from '@allrice/database';

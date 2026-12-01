@@ -8,6 +8,8 @@ import {
 import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
 import type { ModelCallBinding } from '@allrice/model-gateway';
 import { MessageId } from '@deepseek-ai/dsh-llm';
+import { LlmAttemptId } from '@deepseek-ai/dsh-llm/brand';
+import { SessionSeq } from '@deepseek-ai/dsh-session/types';
 import {
   authenticateSession,
   closeDEntryAuthorityFeeds,
@@ -387,8 +389,8 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
           } = current;
           return {
             kind: 'assistant',
-            id: current.nativeAttemptId,
-            cursor: current.nativeAttemptCursor,
+            id: LlmAttemptId(current.nativeAttemptId),
+            cursor: SessionSeq(current.nativeAttemptCursor),
             turn: nativeTurn,
             sourceTurn: nativeTurn,
             rootSessionId: scope.nativeSessionId,
