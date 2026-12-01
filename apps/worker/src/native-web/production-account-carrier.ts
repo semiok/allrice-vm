@@ -401,22 +401,19 @@ export function createProductionAccountCarrier(
       const codec =
         TYPERT_REMOTE.methods['session/modelCatalog'].result.create();
       const catalog = codec.parse(value);
-      if (!native.adapter?.accountModelSelection) return catalog;
-      const pin = pinnedAccountModelRoute(
-        native.adapter,
-        target.nativeSessionId,
-      );
+      const adapter = native.adapter;
+      if (!adapter?.accountModelSelection) return catalog;
+      const modelConnectionId = adapter.accountModelSelection.connectionId;
+      const pin = pinnedAccountModelRoute(adapter, target.nativeSessionId);
       const defaultRoute = pin ?? {
-        provider: native.adapter.provider,
-        model: native.adapter.model,
+        provider: adapter.provider,
+        model: adapter.model,
       };
       const canChoose = !pin;
       const choices = canChoose
         ? (await readDEntryAccountModelPool(target)).filter(
             ({ connectionId, efforts }) =>
-              efforts.length > 0 &&
-              connectionId ===
-                native.adapter.accountModelSelection!.connectionId,
+              efforts.length > 0 && connectionId === modelConnectionId,
           )
         : [];
       const groups = catalog.groups.flatMap((group) => {

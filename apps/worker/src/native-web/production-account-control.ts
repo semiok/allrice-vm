@@ -928,15 +928,7 @@ export function createProductionStageAAccountControl(input: {
           host,
           web,
           job,
-          adapter: {
-            ...adapter,
-            // An earlier retained Guest can still be adopted. Only a Guest
-            // that was launched with this control supports model sync.
-            ...(recovered.data.modelSelection &&
-              accountModelSelection && {
-                accountModelSelection,
-              }),
-          },
+          adapter,
           secret: recovered.data.secret,
           stop: new AbortController(),
           profiles: new Map(
