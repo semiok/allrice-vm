@@ -19,6 +19,7 @@ import {
   accountSelectionCookie,
   readAccountSelection,
 } from '../../../lib/d-entry/account-selection';
+import { primeAccountEntry } from '../../../lib/d-entry/account-workbench-http';
 import { getRequestContext } from '../../../lib/identity/session';
 import { EmployeeFirstStart } from './employee-first-start';
 import { EmployeeAccountUnavailable } from './employee-entry-status';
@@ -140,18 +141,26 @@ export default async function EmployeeNativeEntryPage({
             )
           ) {
             if (!entries.length && context.sessionId) {
-              if (await isDEntryFirstEmployee(context, workspaceId))
+              if (await isDEntryFirstEmployee(context, workspaceId)) {
+                const [startupAssets] = await Promise.all([
+                  readStartupProfileAssetUrls(undefined, 'account'),
+                  primeAccountEntry(
+                    { ...context, workspaceId },
+                    {
+                      workspaceId,
+                      phase: 'prepare',
+                    },
+                  ),
+                ]);
                 return (
                   <EmployeeAccountInitialSetup
                     organizationId={context.organizationId}
                     workspaceId={workspaceId}
                     sessionId={context.sessionId}
-                    startupAssets={await readStartupProfileAssetUrls(
-                      undefined,
-                      'account',
-                    )}
+                    startupAssets={startupAssets}
                   />
                 );
+              }
               selection = await findDEntryEmployee(context);
             }
             if (!selection)
@@ -209,10 +218,32 @@ export default async function EmployeeNativeEntryPage({
       );
     }
   }
+  const threadId = query.get('threadId');
+  const { organizationId, sessionId } = auth.context;
+  if (
+    !threadId ||
+    !sessionId ||
+    (auth.context.workspaceId &&
+      auth.context.workspaceId !== selection.data.workspaceId)
+  )
+    return <EmployeeAccountUnavailable status="denied" />;
+  const existing = { ...selection.data, threadId };
+  const [startupAssets] = await Promise.all([
+    readStartupProfileAssetUrls(undefined, 'account'),
+    primeAccountEntry(
+      { ...auth.context, workspaceId: existing.workspaceId },
+      {
+        selection: existing,
+      },
+    ),
+  ]);
   return (
     <EmployeeAccountOpening
       href={'/chatflow/4.0/account?' + query}
-      startupAssets={await readStartupProfileAssetUrls(undefined, 'account')}
+      selection={existing}
+      organizationId={organizationId}
+      sessionId={sessionId}
+      startupAssets={startupAssets}
     />
   );
 }

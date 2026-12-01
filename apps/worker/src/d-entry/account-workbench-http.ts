@@ -13,6 +13,8 @@ import {
   accountBundleSchema,
   accountDirectorySchema,
   accountFirstEntryRequest,
+  accountPreparationRequest,
+  accountPreparationResult,
   accountFirstEntryResult,
   accountFramePrefix,
   accountPromptMaxEnvelopeBytes,
@@ -32,6 +34,7 @@ import {
   assertDEntryCutoverOpen,
   DataAccessError,
 } from '@allrice/database';
+import { PersonVmError } from '@allrice/person-vm';
 import { parseRemoteStreamClientMessage } from '@deepseek-ai/dsh-api-gateway/stream-protocol';
 import { clientRequestSchema } from '@deepseek-ai/dsh-client-connection';
 import { D_ENTRY_PAGE_UPLINK_BYTES } from '@allrice/d-entry-principal/types';
@@ -60,6 +63,7 @@ const inputs = {
     selection: DEntrySelectionInputSchema,
   }),
   status: accountStatusSchema.extend({ organizationId }),
+  prepare: accountPreparationRequest.extend({ organizationId }),
   'first-entry': accountFirstEntryRequest.extend({ organizationId }),
   retire: accountStatusSchema.extend({ organizationId }),
   select: accountSelectSchema.extend({ organizationId }),
@@ -72,6 +76,18 @@ type Scope = z.infer<typeof accountSocketQuerySchema>;
 
 const unavailable = () => new DEntryNativeUnavailable();
 const denied = () => new DataAccessError('authorization_denied');
+export function accountNeedsPreparation(error: unknown) {
+  return (
+    error instanceof DEntryNativeUnavailable ||
+    (error instanceof PersonVmError &&
+      (error.code === 'LEASE_CONFLICT' ||
+        error.code === 'LEASE_LOST' ||
+        error.code === 'NOT_FOUND' ||
+        error.code === 'EGRESS_UNAVAILABLE' ||
+        error.code === 'RUNTIME_NOT_READY'))
+  );
+}
+
 type MaybeAsync<T> = T | Promise<T>;
 
 /** Host-owned document on one exact A3 generation. The native port supplies
@@ -131,6 +147,11 @@ export interface DEntryAccountDocument {
 }
 
 export interface DEntryAccountWorkbenchOwner {
+  prepare?(
+    context: RequestContext,
+    fields: z.infer<typeof accountPreparationRequest>,
+    signal: AbortSignal,
+  ): Promise<z.infer<typeof accountPreparationResult>>;
   firstEntry?(
     context: RequestContext,
     fields: z.infer<typeof accountFirstEntryRequest>,
@@ -181,8 +202,8 @@ function assertDirectory(
     throw denied();
 }
 
-function json(response: ServerResponse, value: unknown) {
-  response.writeHead(200, {
+function json(response: ServerResponse, value: unknown, status = 200) {
+  response.writeHead(status, {
     'content-type': 'application/json',
     'cache-control': 'private, no-store',
   });
@@ -430,6 +451,28 @@ export function createDEntryAccountWorkbenchHandlers(
         json(response, value);
         return true;
       }
+      if (operation === 'prepare') {
+        const { organizationId, ...fields } = inputs.prepare.parse(body);
+        const login = await context(
+          token,
+          organizationId,
+          fields.selection.workspaceId,
+          signal,
+        );
+        await dependencies.assertOpen();
+        if (!owner.prepare) throw unavailable();
+        const value = accountPreparationResult.parse(
+          await owner.prepare(login, fields, signal),
+        );
+        await context(
+          token,
+          organizationId,
+          fields.selection.workspaceId,
+          signal,
+        );
+        json(response, value);
+        return true;
+      }
       if (operation === 'bootstrap') {
         const { organizationId, selection } = inputs.bootstrap.parse(body);
         const login = await context(
@@ -439,39 +482,69 @@ export function createDEntryAccountWorkbenchHandlers(
           signal,
         );
         await dependencies.assertOpen();
-        const value = accountBootstrapSchema.parse(
-          await owner.bootstrap(login, selection, signal),
-        );
-        const admission = await enter(
-          owner,
-          token,
-          organizationId,
-          value.accountId,
-          signal,
-        );
-        const current = await admission.current(signal);
-        if (
-          value.initial.workspaceId !== selection.workspaceId ||
-          value.initial.workspaceId !== admission.document.scope.workspaceId ||
-          value.initial.employeeInstanceId !== selection.employeeInstanceId ||
-          (selection.threadId &&
-            value.initial.threadId !== selection.threadId) ||
-          value.vmId !== admission.document.vmId ||
-          !value.directory.roots.some(
-            (root) =>
-              root.threadId === value.initial.threadId &&
-              root.employeeInstanceId === selection.employeeInstanceId,
+        if (owner.prepare) {
+          const fields = accountPreparationRequest.parse({ selection });
+          const value = accountPreparationResult.parse(
+            await owner.prepare(login, fields, signal),
+          );
+          if (value.state !== 'ready') {
+            json(response, value, 202);
+            return true;
+          }
+        }
+        try {
+          const value = accountBootstrapSchema.parse(
+            await owner.bootstrap(login, selection, signal),
+          );
+          const admission = await enter(
+            owner,
+            token,
+            organizationId,
+            value.accountId,
+            signal,
+          );
+          const current = await admission.current(signal);
+          if (
+            value.initial.workspaceId !== selection.workspaceId ||
+            value.initial.workspaceId !==
+              admission.document.scope.workspaceId ||
+            value.initial.employeeInstanceId !== selection.employeeInstanceId ||
+            (selection.threadId &&
+              value.initial.threadId !== selection.threadId) ||
+            value.vmId !== admission.document.vmId ||
+            !value.directory.roots.some(
+              (root) =>
+                root.threadId === value.initial.threadId &&
+                root.employeeInstanceId === selection.employeeInstanceId,
+            )
           )
-        )
-          throw denied();
-        assertDirectory(
-          value.directory,
-          admission.document.scope,
-          current.actor.id,
-          value.vmId,
-        );
-        json(response, value);
-        return true;
+            throw denied();
+          assertDirectory(
+            value.directory,
+            admission.document.scope,
+            current.actor.id,
+            value.vmId,
+          );
+          json(response, value);
+          return true;
+        } catch (error) {
+          if (!owner.prepare || !accountNeedsPreparation(error)) throw error;
+          const fields = accountPreparationRequest.parse({ selection });
+          const next = accountPreparationResult.parse(
+            await owner.prepare(login, fields, signal),
+          );
+          if (next.state === 'ready') {
+            if (
+              !(error instanceof PersonVmError) ||
+              (error.code !== 'LEASE_LOST' && error.code !== 'LEASE_CONFLICT')
+            )
+              throw error;
+            // The previous generation lost the document while a replacement
+            // became ready. Let the next navigation acquire the current one.
+            json(response, { state: 'preparing' }, 202);
+          } else json(response, next, 202);
+          return true;
+        }
       }
 
       const { organizationId, accountId } = inputs[operation].parse(body);

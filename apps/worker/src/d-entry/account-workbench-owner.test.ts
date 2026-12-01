@@ -6,6 +6,7 @@ import type {
   RequestContext,
 } from '@allrice/contracts';
 import * as database from '@allrice/database';
+import { PersonVmError } from '@allrice/person-vm';
 import { expect, it, vi } from 'vitest';
 import { createStageAAccountWorkbenchOwner } from './account-workbench-owner.js';
 import { deferred } from './native-entry.fixture.js';
@@ -13,6 +14,7 @@ import { deferred } from './native-entry.fixture.js';
 vi.mock('@allrice/database', async (original) => ({
   ...(await original<typeof database>()),
   openDEntryAccountThread: vi.fn(),
+  isDEntryFirstEmployee: vi.fn(),
   requireDEntryNativeIdentity: vi.fn(),
   readDEntryAccountDirectory: vi.fn(),
 }));
@@ -75,12 +77,14 @@ async function fixture() {
   type Runtime = Parameters<
     typeof createStageAAccountWorkbenchOwner
   >[0]['runtime'];
+  const start = vi.fn<
+    (context: RequestContext, signal: AbortSignal) => Promise<void>
+  >(async () => {});
+  const resolve = vi.fn(async () => host);
   const runtime = {
     service: {
-      async start() {},
-      async resolve() {
-        return host;
-      },
+      start,
+      resolve,
       async assertCurrentBinding() {},
     },
     async runningControl() {
@@ -100,6 +104,7 @@ async function fixture() {
   const owner = createStageAAccountWorkbenchOwner({
     runtime,
     lifetime,
+    startFirstVm: start,
     openCarrier: async () => ({
       host,
       jobId,
@@ -135,8 +140,125 @@ async function fixture() {
     rpc,
     close,
     directory,
+    identity,
+    start,
+    resolve,
+    host,
   };
 }
+
+it('joins one admitted cold start across requests after the initiating browser disconnects', async () => {
+  const f = await fixture();
+  if (!f.owner.prepare) throw Error('Missing account preparation');
+  const selection = {
+    workspaceId: f.root.workspaceId,
+    employeeInstanceId: f.root.employeeInstanceId,
+    threadId: f.root.threadId,
+  };
+  const request = new AbortController();
+  const boot = deferred<void>();
+  f.start.mockReturnValueOnce(boot.promise);
+  f.resolve.mockRejectedValue(new PersonVmError('LEASE_CONFLICT'));
+  vi.mocked(database.requireDEntryNativeIdentity).mockResolvedValue(f.identity);
+  try {
+    await expect(
+      f.owner.prepare(f.context, { selection }, request.signal),
+    ).resolves.toEqual({ state: 'preparing' });
+    expect(f.start).toHaveBeenCalledTimes(1);
+    request.abort();
+    const [, startupSignal] = f.start.mock.calls[0]!;
+    expect(startupSignal.aborted).toBe(false);
+    const refreshedLogin = { ...f.context, sessionId: randomUUID() };
+    await expect(
+      f.owner.prepare(refreshedLogin, { selection }, f.lifetime),
+    ).resolves.toEqual({ state: 'preparing' });
+    expect(f.start).toHaveBeenCalledTimes(1);
+    expect(database.requireDEntryNativeIdentity).toHaveBeenCalledWith(
+      refreshedLogin,
+      selection,
+    );
+    vi.mocked(database.requireDEntryNativeIdentity).mockRejectedValueOnce(
+      new database.DataAccessError('authorization_denied'),
+    );
+    await expect(
+      f.owner.prepare(refreshedLogin, { selection }, f.lifetime),
+    ).rejects.toMatchObject({ code: 'authorization_denied' });
+    f.resolve.mockResolvedValue(f.host);
+    boot.resolve();
+    await expect(
+      f.owner.prepare(refreshedLogin, { selection }, f.lifetime),
+    ).resolves.toEqual({ state: 'ready' });
+    expect(f.start).toHaveBeenCalledTimes(1);
+  } finally {
+    boot.resolve();
+    vi.mocked(database.requireDEntryNativeIdentity).mockReset();
+    await f.owner.close();
+  }
+});
+
+it('keeps the wake demand after idle stop owns the VM lease and the page disconnects', async () => {
+  const f = await fixture();
+  if (!f.owner.prepare) throw Error('Missing account preparation');
+  const selection = {
+    workspaceId: f.root.workspaceId,
+    employeeInstanceId: f.root.employeeInstanceId,
+    threadId: f.root.threadId,
+  };
+  const request = new AbortController();
+  const restarted = deferred<void>();
+  f.resolve.mockRejectedValue(new PersonVmError('LEASE_CONFLICT'));
+  f.start.mockRejectedValueOnce(new PersonVmError('LEASE_CONFLICT'));
+  f.start.mockImplementationOnce(async (context, signal) => {
+    expect(context.sessionId).toBe(f.context.sessionId);
+    expect(signal.aborted).toBe(false);
+    restarted.resolve();
+  });
+  vi.mocked(database.requireDEntryNativeIdentity).mockResolvedValue(f.identity);
+  try {
+    await expect(
+      f.owner.prepare(f.context, { selection }, request.signal),
+    ).resolves.toEqual({ state: 'preparing' });
+    request.abort();
+    await restarted.promise;
+    expect(f.start).toHaveBeenCalledTimes(2);
+  } finally {
+    vi.mocked(database.requireDEntryNativeIdentity).mockReset();
+    await f.owner.close();
+  }
+});
+
+it('keeps a first-entry wake through an idle lease without waiting for a second request', async () => {
+  const f = await fixture();
+  if (!f.owner.firstEntry) throw Error('Missing first entry');
+  const request = new AbortController();
+  const resumed = deferred<void>();
+  f.start
+    .mockRejectedValueOnce(new PersonVmError('LEASE_CONFLICT'))
+    .mockImplementationOnce(async (context, signal) => {
+      expect(context.sessionId).toBe(f.context.sessionId);
+      expect(signal.aborted).toBe(false);
+      resumed.resolve();
+    });
+  vi.mocked(database.isDEntryFirstEmployee).mockResolvedValue(true);
+  try {
+    await expect(
+      f.owner.firstEntry(
+        f.context,
+        {
+          workspaceId: f.root.workspaceId,
+          phase: 'prepare',
+        },
+        request.signal,
+      ),
+    ).resolves.toEqual({ state: 'preparing' });
+    request.abort();
+    await resumed.promise;
+    expect(f.start).toHaveBeenCalledTimes(2);
+  } finally {
+    vi.mocked(database.isDEntryFirstEmployee).mockReset();
+    await f.owner.close();
+  }
+});
 
 it.each([
   {
