@@ -138,15 +138,26 @@ export function createProductionPersonVmSources(
                 send,
                 transaction,
               ) {
+                const workspaceId = call.context.workspaceId;
+                if (!workspaceId)
+                  throw new ModelGatewayError('AUTHORIZATION_DENIED');
+                const target = {
+                  threadId: call.allriceThreadRef,
+                  organizationId: call.vm.organizationId,
+                  personId: call.vm.personId,
+                  workspaceId,
+                  employeeInstanceId: call.employeeInstanceId,
+                };
                 const write = (
                   tx: Parameters<
                     typeof withDEntryAccountBrowserModelDispatch
-                  >[3] = transaction,
+                  >[4] = transaction,
                 ) =>
                   call.native.scheduledOnly
                     ? send(transaction)
                     : withDEntryAccountBrowserModelDispatch(
                         call.context,
+                        target,
                         signal,
                         () => send(transaction),
                         tx,
@@ -154,19 +165,11 @@ export function createProductionPersonVmSources(
                 if (call.provider !== 'openai-codex' || !accountModels)
                   return write();
                 if (
-                  transport?.codex?.connectionId !==
-                    accountModels.connectionId ||
-                  !call.context.workspaceId
+                  transport?.codex?.connectionId !== accountModels.connectionId
                 )
                   throw new ModelGatewayError('AUTHORIZATION_DENIED');
                 await withDEntryAccountModelPoolDispatch(
-                  {
-                    threadId: call.allriceThreadRef,
-                    organizationId: call.vm.organizationId,
-                    personId: call.vm.personId,
-                    workspaceId: call.context.workspaceId,
-                    employeeInstanceId: call.employeeInstanceId,
-                  },
+                  target,
                   {
                     connectionId: accountModels.connectionId,
                     model: call.model,

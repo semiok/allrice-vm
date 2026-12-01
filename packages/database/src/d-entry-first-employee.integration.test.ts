@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { expect, it, vi } from 'vitest';
 import * as database from './core/client.ts';
 import { createDEntryCutoverGateStore } from './d-entry-account-cutover.ts';
+import { withDEntryAccountBrowserModelDispatch } from './d-entry-account-model-selection.ts';
 import {
   createDEntryFirstEmployee,
   isDEntryFirstEmployee,
@@ -104,6 +105,48 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       expect(sessions).toEqual([
         { id: result.threadId, execution_generation: '4.0' },
       ]);
+      const target = { ...identity, workspaceId, ...result };
+      const firstWrite = vi.fn(async () => {});
+      const address = result.employeeInstanceId;
+      await withDEntryAccountBrowserModelDispatch(
+        one,
+        target,
+        signal,
+        async () => {
+          await expect(
+            db`select id from allrice_sessions where id=${one.sessionId} for update nowait`,
+          ).rejects.toMatchObject({ code: '55P03' });
+          await expect(
+            db`select a.id from allrice_employee_assignments a
+               join allrice_employee_instances i on i.assignment_id=a.id
+               where i.id=${address} for update of a nowait`,
+          ).rejects.toMatchObject({ code: '55P03' });
+          await firstWrite();
+        },
+      );
+      await db.begin(async (logout) => {
+        await logout`select id from allrice_sessions where id=${one.sessionId} for update`;
+        await expect(
+          withDEntryAccountBrowserModelDispatch(
+            one,
+            target,
+            signal,
+            firstWrite,
+          ),
+        ).rejects.toMatchObject({ code: '55P03' });
+      });
+      await revokeSession(logins[0]!.token);
+      await expect(
+        withDEntryAccountBrowserModelDispatch(one, target, signal, firstWrite),
+      ).rejects.toMatchObject({ code: 'authorization_denied' });
+      await db`update allrice_employee_assignments set active=false
+        where id=(select assignment_id from allrice_employee_instances where id=${address})`;
+      await expect(
+        withDEntryAccountBrowserModelDispatch(two, target, signal, firstWrite),
+      ).rejects.toMatchObject({ code: 'authorization_denied' });
+      expect(firstWrite).toHaveBeenCalledOnce();
+      await db`update allrice_employee_assignments set active=true
+        where id=(select assignment_id from allrice_employee_instances where id=${address})`;
       await db`update allrice_employee_instances set archived_at=now() where id=${result.employeeInstanceId}`;
       await expect(isDEntryFirstEmployee(two, workspaceId)).resolves.toBe(
         false,

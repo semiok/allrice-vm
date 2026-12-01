@@ -202,7 +202,7 @@ export function createMeteredTransport(options: {
     dispatch: (transaction?: Sql) => Promise<void>,
   ): Promise<void>;
   onPredispatchFailure?: ModelPredispatchFailure;
-  beforeModelWrite?(signal: AbortSignal): Promise<void>;
+  observeModelDelivery?(signal: AbortSignal): Promise<void>;
   activate(): Promise<void>;
 }) {
   const controller = new AbortController();
@@ -341,6 +341,10 @@ export function createMeteredTransport(options: {
             }
             if (!watch) throw new ModelGatewayError('LEDGER_UNAVAILABLE');
             registrationStage = 'watch-capacity';
+            // Real capacity waiting already follows native preparation. Keep
+            // this waiter revocable without timing preparation itself.
+            if (!refreshing)
+              await options.observeModelDelivery?.(requestSignal);
             await watch.wait();
           }
         } finally {
@@ -480,7 +484,8 @@ export function createMeteredTransport(options: {
             // after obtaining the socket. It writes neither headers nor body
             // while the first nonempty chunk is withheld.
             await waitForWire(nativeClose.headersReady, sending, requestSignal);
-            if (!refreshing) await options.beforeModelWrite?.(requestSignal);
+            if (!refreshing)
+              await options.observeModelDelivery?.(requestSignal);
             await options.withContextCurrent(
               requestSignal,
               authority,
@@ -529,7 +534,7 @@ export function createMeteredTransport(options: {
           response = await sending;
         } else {
           if (scheduled) throw new ModelGatewayError('UNSUPPORTED_UPSTREAM');
-          if (!refreshing) await options.beforeModelWrite?.(requestSignal);
+          if (!refreshing) await options.observeModelDelivery?.(requestSignal);
           requestSignal.throwIfAborted();
           authority?.assertCurrent();
           dispatched = true;

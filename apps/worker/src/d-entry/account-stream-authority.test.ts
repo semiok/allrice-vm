@@ -116,6 +116,34 @@ it('stops by 950 ms when a commit hint is missing and the renewal stalls', async
   }
 });
 
+it('aborts delivery when its first proof stalls and joins the read', async () => {
+  const f = fixture();
+  let finish!: () => void;
+  f.verify.mockImplementationOnce(
+    () =>
+      new Promise<void>((resolve) => {
+        finish = resolve;
+      }),
+  );
+  const opened = f.open();
+  let settled = false;
+  const result = opened.finally(() => {
+    settled = true;
+  });
+  void result.catch(() => {});
+  await vi.advanceTimersByTimeAsync(950);
+  try {
+    expect(f.lost).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ message: 'D_ENTRY_FOLLOW_AUTHORITY_EXPIRED' }),
+    );
+    expect(settled).toBe(false);
+  } finally {
+    finish();
+  }
+  await expect(result).rejects.toThrow('D_ENTRY_FOLLOW_AUTHORITY_EXPIRED');
+  expect(f.close).toHaveBeenCalled();
+});
+
 it('retires immediately on a disconnected commit feed', async () => {
   const f = fixture();
   const watch = await f.open();

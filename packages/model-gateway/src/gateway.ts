@@ -589,9 +589,9 @@ export function createModelGateway(options: {
                 assertCurrent,
                 activate,
                 onPredispatchFailure: reportFailure,
-                // Start the delivery lease once the attempt is admitted and
-                // the transport is ready for its first authorized write.
-                beforeModelWrite: ownedDelivery
+                // Observe the first actual capacity wait or the first write.
+                // Neither should charge the lease for native preparation.
+                observeModelDelivery: ownedDelivery
                   ? (active) => assertDelivery(active)
                   : undefined,
                 withScheduledDispatch: options.authority.withScheduledDispatch

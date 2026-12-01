@@ -49,6 +49,11 @@ export async function openFollowAuthority(
           dirty = false;
           signal.throwIfAborted();
           const observedAt = performance.now();
+          if (lease && validUntil === Infinity) {
+            validUntil = observedAt + lease.expiresMs;
+            expiry = setTimeout(() => lose(expired()), lease.expiresMs);
+            expiry.unref();
+          }
           await verify(signal);
           await observation.observeThroughCommit(signal);
           signal.throwIfAborted();

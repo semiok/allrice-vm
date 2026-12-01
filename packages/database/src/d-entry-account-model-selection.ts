@@ -244,9 +244,10 @@ export async function withDEntryAccountModelPoolDispatch(
   return withDedicatedCallerTransaction(getDatabase(), locked, signal);
 }
 
-/** Lock browser execution authority through the first provider write. */
+/** Pin browser, thread, and employee grants through the first provider write. */
 export async function withDEntryAccountBrowserModelDispatch(
   context: RequestContext,
+  target: ModelThread,
   signal: AbortSignal,
   send: () => Promise<void>,
   transaction?: Sql,
@@ -254,10 +255,30 @@ export async function withDEntryAccountBrowserModelDispatch(
   async function locked(tx: Sql) {
     if (
       !context.sessionId ||
-      !context.workspaceId ||
+      context.actor.type !== 'user' ||
+      context.actor.id !== target.personId ||
+      context.organizationId !== target.organizationId ||
+      context.workspaceId !== target.workspaceId ||
       !(await readContentPrincipal(context, tx, 'try_share'))?.writable
     )
       throw deny();
+    // Read the operative rows, so archive or unassignment either wins first
+    // or waits for the owned write. Refuse a contended gate without blocking.
+    const [thread] = await tx`
+      select t.id from allrice_chat_sessions t
+      join allrice_employee_assignments a on a.id=t.employee_assignment_id
+        and a.organization_id=t.organization_id and a.workspace_id=t.workspace_id
+        and a.user_id=t.owner_id and a.active
+      join allrice_employee_instances i on i.id=t.employee_instance_id
+        and i.assignment_id=a.id and i.organization_id=t.organization_id
+        and i.workspace_id=t.workspace_id and i.owner_id=t.owner_id
+        and i.archived_at is null
+      where t.id=${target.threadId} and t.organization_id=${target.organizationId}
+        and t.workspace_id=${target.workspaceId} and t.owner_id=${target.personId}
+        and t.employee_instance_id=${target.employeeInstanceId} and t.archived_at is null
+        and t.visibility='private' and t.execution_generation='4.0'
+      for share of t,a,i nowait`;
+    if (!thread) throw deny();
     signal.throwIfAborted();
     await send();
   }

@@ -414,6 +414,54 @@ it.each(['memory', 'browser login'] as const)(
   },
 );
 
+it('retires a capacity waiter on account revocation without needing a slot to open', async () => {
+  const upstream = await upstreamFixture();
+  cleanup.push(upstream.close);
+  const native = await nativeProviderFixture(upstream.url);
+  cleanup.push(native.close);
+  const store = new FixtureStore();
+  const start = vi.spyOn(store, 'tryStartAttempt').mockResolvedValue(false);
+  const observing = deferred();
+  const delivery = new AbortController();
+  const close = vi.fn(async () => {});
+  const f = await gatewayFixture({
+    provider: native.provider,
+    store,
+    authority: {
+      async assertCall(_binding, signal) {
+        signal.throwIfAborted();
+      },
+      openDelivery: () => ({ signal: delivery.signal, close }),
+      async assertDeliveryObserved() {
+        observing.resolve();
+      },
+      async authorizeUsage() {
+        throw Error('unexpected usage request');
+      },
+      async confirmOwnerStopped() {
+        throw Error('unexpected reconciliation request');
+      },
+    },
+  });
+  cleanup.push(f.close);
+  const stream = f.collect();
+  try {
+    await Promise.race([
+      observing.promise,
+      stream.then(() => {
+        throw Error('Capacity waiter ended before observing revocation');
+      }),
+    ]);
+    expect(start).toHaveBeenCalledOnce();
+  } finally {
+    delivery.abort(new ModelGatewayError('AUTHORIZATION_DENIED'));
+    await stream;
+  }
+  expect(upstream.requests).toHaveLength(0);
+  expect(store.rows.size).toBe(0);
+  expect(close).toHaveBeenCalledOnce();
+});
+
 it('releases the memory guard after a confirmed body write while upstream response is held', async () => {
   const upstream = await upstreamFixture({ hold: true });
   cleanup.push(() => upstream.close());
