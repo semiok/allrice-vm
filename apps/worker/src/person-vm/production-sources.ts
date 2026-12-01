@@ -138,7 +138,11 @@ export function createProductionPersonVmSources(
                 send,
                 transaction,
               ) {
-                const write = (tx = transaction) =>
+                const write = (
+                  tx: Parameters<
+                    typeof withDEntryAccountBrowserModelDispatch
+                  >[3] = transaction,
+                ) =>
                   call.native.scheduledOnly
                     ? send(transaction)
                     : withDEntryAccountBrowserModelDispatch(
