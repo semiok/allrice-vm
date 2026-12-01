@@ -517,7 +517,7 @@ export class FixedRepositoryGithub {
     if (
       !Array.isArray(row.jobs) ||
       !Number.isSafeInteger(row.total_count) ||
-      Number(row.total_count) < row.jobs.length ||
+      Number(row.total_count) !== row.jobs.length ||
       Number(row.total_count) >= 100
     )
       throw new RepositoryRemoteError('REPOSITORY_REMOTE_INVALID');

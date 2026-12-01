@@ -7,6 +7,17 @@ import {
 import { readRepositoryCiArtifact } from './ci-artifact.js';
 import type { RepositoryCiInspector } from './publisher.js';
 type ObjectRow = Record<string, unknown>;
+export const ciShardJobs = [
+  'pr-scope',
+  'tenant-workbench-browser / layout',
+  'tenant-workbench-browser / standalone',
+  'tenant-workbench-browser / mixed',
+  'tenant-workbench-browser / postgres',
+  'developer-bootstrap / setup',
+  'developer-bootstrap / dispatch',
+  'developer-bootstrap / schedules',
+  'developer-bootstrap / business',
+] as const;
 function row(value: unknown): ObjectRow {
   if (!value || typeof value !== 'object' || Array.isArray(value))
     throw Error('CI_REMOTE_IDENTITY');
@@ -83,17 +94,21 @@ export const inspectRepositoryCi: RepositoryCiInspector = async (
       observation.workflowRunId,
       observation.runAttempt,
     );
+    // Old releases have the four original jobs. Sharded releases still issue
+    // exactly four gate receipts and must also account for every shard.
+    const names = new Set(jobs.map((job) => job.name));
+    const auxiliary =
+      jobs.length === repositoryRequiredChecks.length ? [] : ciShardJobs;
+    const expected = [...repositoryRequiredChecks, ...auxiliary];
     if (
-      jobs.length !== 4 ||
-      new Set(jobs.map((j) => j.name)).size !== 4 ||
-      jobs.some(
-        (j) =>
-          !repositoryRequiredChecks.includes(
-            j.name as (typeof repositoryRequiredChecks)[number],
-          ),
-      )
+      jobs.length !== expected.length ||
+      names.size !== expected.length ||
+      expected.some((name) => !names.has(name))
     )
       return result();
+    const shardJobs = jobs.filter((job) =>
+      auxiliary.some((name) => name === job.name),
+    );
     observation.checks = repositoryRequiredChecks.map((name) => {
       const j = jobs.find((j) => j.name === name)!;
       return {
@@ -115,19 +130,22 @@ export const inspectRepositoryCi: RepositoryCiInspector = async (
     });
     if (
       run.status !== 'completed' ||
-      observation.checks.some((c) => c.conclusion === 'pending')
+      observation.checks.some((c) => c.conclusion === 'pending') ||
+      shardJobs.some((job) => job.status !== 'completed')
     ) {
       observation.state = 'pending';
       return result();
     }
     if (
       run.conclusion !== 'success' ||
-      observation.checks.some((c) => c.conclusion !== 'success')
+      observation.checks.some((c) => c.conclusion !== 'success') ||
+      shardJobs.some((job) => job.conclusion !== 'success')
     ) {
       observation.state = 'failed';
       return result();
     }
-    for (const job of jobs) {
+    for (const name of repositoryRequiredChecks) {
+      const job = jobs.find((job) => job.name === name)!;
       if (
         !Array.isArray(job.steps) ||
         !job.steps.some(

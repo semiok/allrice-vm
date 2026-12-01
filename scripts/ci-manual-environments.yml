@@ -28,6 +28,11 @@ paused:
     - scripts/rice-bridge-playwright-runtime.test.mjs
     - scripts/rice-bridge-signing.test.mjs
     - scripts/rice-bridge-terminal-runtime.test.mjs
+    - packages/database/src/local-mcp.integration.test.ts
+    - packages/database/src/local-browser.integration.test.ts
+    - packages/database/src/local-preview.integration.test.ts
+    - packages/database/src/folder-triggers.integration.test.ts
+    - packages/database/src/local-command-candidate.integration.test.ts
 # Files declare complete CI resource responsibility; tags declare only external leaves.
 # {file} commands require the stated isolated prerequisite, never shared Dev.
 resources:

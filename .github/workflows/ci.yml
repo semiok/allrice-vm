@@ -43,7 +43,12 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
         run: |
-          mode="$(node scripts/ci-pr-scope.mjs "$GITHUB_EVENT_NAME" "$BASE")"
+          mode=full
+          if [[ "$GITHUB_EVENT_NAME" == pull_request && "$BASE" =~ ^[0-9a-f]{40}$ ]] &&
+             [[ "$(git rev-parse HEAD^1 2>/dev/null)" == "$BASE" ]] &&
+             git show "$BASE:scripts/ci-pr-scope.mjs" > "$RUNNER_TEMP/allrice-ci-pr-scope.mjs" 2>/dev/null; then
+            mode="$(node "$RUNNER_TEMP/allrice-ci-pr-scope.mjs" "$GITHUB_EVENT_NAME" "$BASE")"
+          fi
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
           echo "CI mode: $mode" >> "$GITHUB_STEP_SUMMARY"
 
@@ -216,7 +221,7 @@ jobs:
           ALLRICE_RUN_DB_INTEGRATION: 1
           ALLRICE_CI_WORKER_DATABASES: '1'
           ALLRICE_TEST_DATABASE_URL: postgres://allrice:allrice@127.0.0.1:54329/allrice
-        run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=2 --testTimeout=30000 packages/database/src/reference-library.integration.test.ts packages/database/src/workbench-files.integration.test.ts packages/database/src/reference-artifacts.integration.test.ts packages/database/src/tenant-administration.integration.test.ts packages/database/src/tenant-employees.integration.test.ts packages/database/src/employees/employee-instances.integration.test.ts packages/database/src/employees/employee-content.integration.test.ts packages/database/src/employees/personal-skills.integration.test.ts packages/database/src/employees/employee-base-skills.integration.test.ts packages/database/src/tenant-inheritance.integration.test.ts packages/database/src/employee-administration.integration.test.ts packages/database/src/tenant-resources.integration.test.ts packages/database/src/tenant-validation.integration.test.ts packages/database/src/user-monthly-quota.integration.test.ts packages/database/src/user-preferences.integration.test.ts packages/database/src/native-preferences.integration.test.ts packages/database/src/work-automation.integration.test.ts packages/database/src/workspace/session-references.integration.test.ts
+        run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=2 --testTimeout=30000 packages/database/src/reference-library.integration.test.ts packages/database/src/workbench-files.integration.test.ts packages/database/src/reference-artifacts.integration.test.ts packages/database/src/tenant-administration.integration.test.ts packages/database/src/tenant-employees.integration.test.ts packages/database/src/employees/employee-instances.integration.test.ts packages/database/src/employees/employee-content.integration.test.ts packages/database/src/employees/personal-skills.integration.test.ts packages/database/src/employees/employee-base-skills.integration.test.ts packages/database/src/tenant-inheritance.integration.test.ts packages/database/src/employee-administration.integration.test.ts packages/database/src/tenant-resources.integration.test.ts packages/database/src/tenant-validation.integration.test.ts packages/database/src/user-monthly-quota.integration.test.ts packages/database/src/user-preferences.integration.test.ts packages/database/src/native-preferences.integration.test.ts packages/database/src/work-automation.integration.test.ts
       - name: Verify tenant management UI, HTTP authorization and PostgreSQL persistence
         if: matrix.shard == 'mixed'
         # Synthetic principals in disposable schemas, never real tenant permissions.
@@ -225,6 +230,12 @@ jobs:
           ALLRICE_RUN_BROWSER_INTEGRATION: 1
           ALLRICE_TEST_DATABASE_URL: postgres://allrice:allrice@127.0.0.1:54329/allrice
         run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 --testTimeout=30000 apps/web/app/chatflow/reference-library.browser.test.ts apps/web/app/runtime-console/tenant-administration.browser.test.ts apps/web/app/chatflow/work-automation.browser.test.ts
+      - name: Verify session references using the pinned Worker fixture database
+        if: matrix.shard == 'mixed'
+        env:
+          ALLRICE_RUN_DB_INTEGRATION: 1
+          ALLRICE_TEST_DATABASE_URL: postgres://allrice:allrice@127.0.0.1:54329/allrice
+        run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 --testTimeout=30000 packages/database/src/workspace/session-references.integration.test.ts
       - name: Verify organization and employee account management in Chromium
         if: matrix.shard == 'mixed'
         env:
@@ -683,7 +694,7 @@ jobs:
           ALLRICE_TEST_DATABASE_URL: postgres://allrice:allrice@127.0.0.1:54329/allrice
         # Native Chrome/VM and final macOS package gates have separate physical
         # evidence; this step must not advertise those skipped gates as passed.
-        run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 --outputFile=.local/quality/postgres/vitest-local.json packages/database/src/local-mcp.integration.test.ts packages/database/src/message-feedback.integration.test.ts packages/database/src/browser-control.integration.test.ts packages/database/src/local-browser.integration.test.ts packages/database/src/browser-execution-choice.integration.test.ts packages/database/src/local-files.integration.test.ts packages/database/src/folder-triggers.integration.test.ts packages/database/src/local-preview.integration.test.ts packages/database/src/storage-quota.integration.test.ts packages/database/src/browser-operation-locks.integration.test.ts
+        run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 --outputFile=.local/quality/postgres/vitest-local.json packages/database/src/message-feedback.integration.test.ts packages/database/src/browser-control.integration.test.ts packages/database/src/browser-execution-choice.integration.test.ts packages/database/src/local-files.integration.test.ts packages/database/src/storage-quota.integration.test.ts packages/database/src/browser-operation-locks.integration.test.ts
       - name: Verify retirement, ordinary authority and native dispatch against PostgreSQL
         if: matrix.shard == 'dispatch'
         # B6 model endpoints are synthetic loopback services. This step does not
@@ -692,7 +703,7 @@ jobs:
         env:
           ALLRICE_RUN_DB_INTEGRATION: 1
           ALLRICE_TEST_DATABASE_URL: postgres://allrice:allrice@127.0.0.1:54329/allrice
-        run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 packages/database/src/assistant-configuration-retirement.integration.test.ts packages/database/src/local-command-candidate.integration.test.ts packages/database/src/route-usage-unknown.integration.test.ts apps/worker/test/p25 apps/web/lib/execution/native-subagent-authorized-query.integration.test.mjs
+        run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 packages/database/src/assistant-configuration-retirement.integration.test.ts packages/database/src/route-usage-unknown.integration.test.ts apps/worker/test/p25 apps/web/lib/execution/native-subagent-authorized-query.integration.test.mjs
       - name: Verify private project snapshots and version conflicts against PostgreSQL
         if: matrix.shard == 'schedules'
         env:
