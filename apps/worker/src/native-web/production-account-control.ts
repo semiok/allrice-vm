@@ -227,6 +227,25 @@ export function createProductionStageAAccountControl(input: {
     signal.throwIfAborted();
   }
 
+  // A restarted Worker loses upload grants. The trusted Guest's finish
+  // receipt can still address only the corresponding attachment write.
+  function attachmentWriteId(
+    entry: Entry,
+    sessionId: string,
+    operationId: string,
+  ) {
+    const hex = createHmac('sha256', entry.secret)
+      .update(JSON.stringify(['attachment', sessionId, operationId]))
+      .digest('hex');
+    return [
+      hex.slice(0, 8),
+      hex.slice(8, 12),
+      '8' + hex.slice(13, 16),
+      'a' + hex.slice(17, 20),
+      hex.slice(20, 32),
+    ].join('-');
+  }
+
   function address({ host }: Entry, nativeSessionId: string) {
     return {
       organizationId: host.organizationId,
@@ -1432,25 +1451,25 @@ export function createProductionStageAAccountControl(input: {
           ) {
             const attachment = body.command === 'finish-attachment';
             const grant = uploads.get(body.args.operationId);
-            if (attachment && grant) {
-              if (grant.entry !== entry || grant.sessionId !== id)
+            if (attachment) {
+              if (grant && (grant.entry !== entry || grant.sessionId !== id))
                 throw denied();
-              grant.settling = true;
-              if (grant.begin) {
-                await Promise.allSettled([grant.begin]);
-                await getDatabase().begin((tx) =>
-                  finishDEntryA2Write(
-                    tx,
-                    entry.host,
-                    job.jobId,
-                    id,
-                    body.args.operationId,
-                    'possibly-committed',
-                  ),
-                );
+              if (grant) {
+                grant.settling = true;
+                if (grant.begin) await Promise.allSettled([grant.begin]);
               }
+              await getDatabase().begin((tx) =>
+                finishDEntryA2Write(
+                  tx,
+                  entry.host,
+                  job.jobId,
+                  id,
+                  attachmentWriteId(entry, id, body.args.operationId),
+                  'possibly-committed',
+                ),
+              );
               uploads.delete(body.args.operationId);
-            } else if (!attachment) {
+            } else {
               if (grant) throw denied();
               await getDatabase().begin((tx) =>
                 finishDEntryA2Write(
@@ -1495,14 +1514,15 @@ export function createProductionStageAAccountControl(input: {
                 upload.throwIfAborted();
                 if (grant.settling) throw denied();
                 if (register) {
-                  await lockDEntryA2AttachmentOperation(tx, operationId);
+                  const writeId = attachmentWriteId(entry, id, operationId);
+                  await lockDEntryA2AttachmentOperation(tx, writeId);
                   upload.throwIfAborted();
                   await recordDEntryA2Write(
                     tx,
                     entry.host,
                     job.jobId,
                     origin.session,
-                    operationId,
+                    writeId,
                   );
                 } else {
                   await assertDEntryA2WriteOpen(tx, origin.session);
