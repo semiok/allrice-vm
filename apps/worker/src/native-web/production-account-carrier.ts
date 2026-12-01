@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import {
   DEntryPageRpcRequestSchema,
+  sameDEntryEmployeeSessionTarget,
   type DEntryAccountDirectory,
   type RequestContext,
 } from '@allrice/contracts';
@@ -9,10 +10,13 @@ import type {
   DEntryScopeIssue,
 } from '@allrice/d-entry-principal/types';
 import {
+  assertDEntryAccountHostWriter,
   DataAccessError,
   readDEntryAccountDirectory,
   readDEntryEmployeeSessionOrigin,
+  readDEntryEmployeeSessionRoot,
   requireDEntryAccountSessionChangeRoot,
+  withDEntryEmployeeSessionAuthority,
   writeDEntryAccountSessionMetadata,
 } from '@allrice/database';
 import {
@@ -387,6 +391,7 @@ export function createProductionAccountCarrier(
       const proof = await pin(context, root, signal);
       return {
         proof,
+        target: found,
         nativeSessionId: found.nativeSessionId,
         rootNativeSessionId: root.nativeSessionId,
         parentNativeSessionId: found.parentNativeSessionId,
@@ -565,10 +570,11 @@ export function createProductionAccountCarrier(
             const args = jsonObject.parse(
               DEntryPageRpcRequestSchema.shape.payload.parse(payload).args,
             );
-            const facts = checked
-              ? (await authorize(context, checked.nativeSessionId, signal))
-                  .proof
-              : await pin(context, selection, signal);
+            const resource = checked
+              ? await authorize(context, checked.nativeSessionId, signal)
+              : undefined;
+            const facts =
+              resource?.proof ?? (await pin(context, selection, signal));
             return use(
               context,
               facts,
@@ -590,10 +596,64 @@ export function createProductionAccountCarrier(
                     await invocation(context, method, payload, 'http', active);
                     return encodeScopedResult(rpcId, result);
                   }
-                  const result = await scope.invokePage(
-                    { kind: 'page', scopeId, endpoint: method, args },
-                    active,
-                  );
+                  const invoke = (caller: AbortSignal) =>
+                    scope.invokePage(
+                      { kind: 'page', scopeId, endpoint: method, args },
+                      caller,
+                    );
+                  let result: Awaited<ReturnType<typeof invoke>>;
+                  if (method === 'session/selectModel') {
+                    if (!resource) throw denied();
+                    const { target, nativeSessionId } = resource;
+                    result = await withDEntryEmployeeSessionAuthority(
+                      context,
+                      native.host,
+                      target,
+                      active,
+                      async (tx, revision, locked) => {
+                        await assertDEntryAccountHostWriter(
+                          tx,
+                          native.host,
+                          true,
+                        );
+                        const current = await readDEntryEmployeeSessionRoot(
+                          tx,
+                          target,
+                        );
+                        if (
+                          current?.binding.nativeSessionId !==
+                            nativeSessionId ||
+                          !sameDEntryEmployeeSessionTarget(
+                            target,
+                            current.binding,
+                          ) ||
+                          revision.employeeRevision !==
+                            facts.identity.employeeRevision ||
+                          revision.employeeVersionId !==
+                            facts.identity.employeeVersionId
+                        )
+                          throw denied();
+                        locked.throwIfAborted();
+                        try {
+                          return await invoke(locked);
+                        } catch (error) {
+                          // An aborted HTTP fetch does not cancel rc.2's model
+                          // write. Keep the authorization transaction open until
+                          // the private Guest scope confirms it has joined.
+                          try {
+                            await scope.close();
+                          } catch {
+                            // Without the scope ACK the native owner must
+                            // retire its exact Job before serving further work.
+                            await native.owner.close();
+                          }
+                          throw error;
+                        }
+                      },
+                    );
+                  } else {
+                    result = await invoke(active);
+                  }
                   if (checked)
                     await invocation(context, method, payload, 'http', active);
                   const value =

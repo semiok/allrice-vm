@@ -13,10 +13,16 @@ import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { bootInjections } from '@deepseek-ai/dsh-client-modules';
 import {
-  authorizeAccountNativeRpc,
+  createProductionAccountCarrier,
   projectAccountCatalog,
 } from '../../../apps/worker/src/native-web/production-account-carrier';
 import { dEntryEmployeeAgentPresetId } from '@allrice/contracts';
+import type {
+  DEntryPageNativeCall,
+  DEntryPageNativeResult,
+  DEntryScopeIssue,
+} from '../../d-entry-principal/src/types';
+import * as releasedProfile from '../../../apps/worker/src/d-entry/released-profile';
 import {
   authenticateSession,
   claimDEntryEmployeeSessionRoot,
@@ -26,7 +32,6 @@ import {
   createDEntryTaskQueue,
   createEmployeeInstance,
   createSession,
-  DataAccessError,
   dEntryReleasePolicyKey,
   pinDEntryEmployeeSession,
   readDEntryEmployeeSessionOrigin,
@@ -855,6 +860,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         let databaseMock: { mockRestore(): void } | undefined;
         let taskRuntime:
           ReturnType<typeof createAccountTaskRuntime> | undefined;
+        let modelCarrier:
+          | Awaited<
+              ReturnType<ReturnType<typeof createProductionAccountCarrier>>
+            >
+          | undefined;
         const allowReconnect = Promise.withResolvers<void>();
         try {
           const { roots } = await vi.waitFor(
@@ -1084,6 +1094,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             });
           }
           const { threadId, employeeInstanceId } = directory.roots[0]!;
+          const jobId = randomUUID();
           const hostKey = {
             organizationId,
             personId: viewerId,
@@ -1097,7 +1108,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             values (${viewerId},${vmId},${organizationId},'running','warm',true,${hostKey.instanceId},1,'{}')`;
           await db`insert into allrice_d_entry_account_hosts
             (person_id,organization_id,vm_id,instance_id,lease_epoch,generation,phase,job_id,last_activity_at)
-            values (${viewerId},${organizationId},${vmId},${hostKey.instanceId},1,${hostKey.generation},'running',${randomUUID()},clock_timestamp())`;
+            values (${viewerId},${organizationId},${vmId},${hostKey.instanceId},1,${hostKey.generation},'running',${jobId},clock_timestamp())`;
           const gate = createDEntryCutoverGateStore(db);
           const plan = {
             cutoverId: randomUUID(),
@@ -1209,6 +1220,158 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           };
           const token = 'account_browser_fixture_session';
           const revoked = new AbortController();
+          let archiveBeforeModelWrite = false;
+          const selectModelCalls: DEntryPageNativeCall[] = [];
+          const interruptedSelection = {
+            dispatched: Promise.withResolvers<void>(),
+            joinStarted: Promise.withResolvers<void>(),
+            joined: Promise.withResolvers<void>(),
+          };
+          let interruptModelWrite = false;
+          async function expectLoginLocked() {
+            await expect(
+              db.begin(async (tx) => {
+                await tx`set local lock_timeout = '100ms'`;
+                await tx`update allrice_sessions set revoked_at=clock_timestamp()
+                where id=${context.sessionId} and user_id=${viewerId}`;
+              }),
+            ).rejects.toMatchObject({ code: '55P03' });
+          }
+          const sendNativeRpc = async (
+            call: DEntryPageNativeCall,
+            signal: AbortSignal,
+          ): Promise<DEntryPageNativeResult> => {
+            if (call.endpoint === 'session/selectModel') {
+              await expectLoginLocked();
+              selectModelCalls.push(call);
+            }
+            signal.throwIfAborted();
+            const rpcId = randomUUID();
+            const result = await page.request.post(
+              host.origin + '/api/' + call.endpoint,
+              {
+                data: {
+                  type: 'client-request',
+                  rpcId,
+                  method: call.endpoint,
+                  payload: { args: call.args },
+                },
+                headers: { origin: host.origin },
+              },
+            );
+            expect(result.status()).toBe(200);
+            const response = await result.json();
+            expect(response).toMatchObject({
+              type: 'server-response',
+              rpcId,
+              result: { ok: true },
+            });
+            return {
+              kind: 'page',
+              endpoint: call.endpoint,
+              value: response.result.value,
+              attachments: [],
+            };
+          };
+          type NativeOpen = Parameters<
+            typeof createProductionAccountCarrier
+          >[0];
+          // Use the actual carrier and database authority with the fixture's
+          // published artifact and authenticated rc.2 Guest transport.
+          const seal = vi
+            .spyOn(releasedProfile, 'readWorkerEmployeeWebSeal')
+            .mockResolvedValue({
+              directory: host.root,
+              manifestSha256: stamp,
+            });
+          const published = vi
+            .spyOn(releasedProfile, 'holdReleasedProfile')
+            .mockResolvedValue({
+              ...state.bootstrap.profile,
+              revoked: revoked.signal,
+              assertCurrent: async (signal) => signal.throwIfAborted(),
+              readReference: async () => {
+                throw Error('Unexpected fixture bundle read');
+              },
+              readStatic: async () => {
+                throw Error('Unexpected fixture asset read');
+              },
+            });
+          try {
+            modelCarrier = await createProductionAccountCarrier(
+              async () =>
+                ({
+                  host: hostKey,
+                  jobId,
+                  revoked: revoked.signal,
+                  assertCurrent: async (
+                    _context: typeof context,
+                    signal: AbortSignal,
+                  ) => signal.throwIfAborted(),
+                  task: runtime,
+                  owner: {
+                    acquirePrincipal(issue: DEntryScopeIssue) {
+                      let interrupted = false;
+                      const close = async () => {
+                        if (!interrupted) return;
+                        interruptedSelection.joinStarted.resolve();
+                        await interruptedSelection.joined.promise;
+                      };
+                      return {
+                        async run() {
+                          if (
+                            archiveBeforeModelWrite &&
+                            issue.root?.nativeSessionId ===
+                              pendingB.nativeSessionId
+                          ) {
+                            await db`update allrice_chat_sessions set archived_at=clock_timestamp() where id=${pendingB.threadId}`;
+                          }
+                          return {
+                            revoked: revoked.signal,
+                            async invokePage(
+                              call: DEntryPageNativeCall,
+                              signal: AbortSignal,
+                            ) {
+                              if (
+                                !interruptModelWrite ||
+                                call.endpoint !== 'session/selectModel'
+                              )
+                                return sendNativeRpc(call, signal);
+                              interrupted = true;
+                              interruptedSelection.dispatched.resolve();
+                              await new Promise<void>((_, reject) => {
+                                if (signal.aborted) reject(signal.reason);
+                                else
+                                  signal.addEventListener(
+                                    'abort',
+                                    () => reject(signal.reason),
+                                    { once: true },
+                                  );
+                              });
+                              throw Error(
+                                'Expected transport to end before Guest acknowledgement',
+                              );
+                            },
+                            close,
+                          };
+                        },
+                        close,
+                      };
+                    },
+                  },
+                }) as unknown as Awaited<ReturnType<NativeOpen>>,
+            )({
+              host: hostKey,
+              jobId,
+              context,
+              workspaceId,
+              signal: active,
+              initial: directory.roots[0]!,
+            });
+          } finally {
+            published.mockRestore();
+            seal.mockRestore();
+          }
           const accountDocument: DEntryAccountDocument = {
             scope: {
               accountId: state.bootstrap.accountId,
@@ -1232,32 +1395,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             },
             rpc: routeDEntryAccountWorkbenchRpc({
               task: runtime,
-              async rpc(_login, { endpoint, envelope }, signal) {
+              async rpc(login, input, signal) {
+                const { endpoint, envelope } = input;
                 if (
                   endpoint === 'session/modelCatalog' ||
                   endpoint === 'session/selectModel'
-                ) {
-                  const message = JSON.parse(envelope);
-                  expect(message.method).toBe(endpoint);
-                  await authorizeAccountNativeRpc(
-                    async (id) => {
-                      const root = directory.roots.find(
-                        ({ nativeSessionId }) => nativeSessionId === id,
-                      );
-                      if (!root)
-                        throw new DataAccessError('authorization_denied');
-                      return {
-                        nativeSessionId: id,
-                        rootNativeSessionId: root.nativeSessionId,
-                        parentNativeSessionId: null,
-                        bindingRef: root.threadId,
-                      };
-                    },
-                    endpoint,
-                    message.payload,
-                    signal,
-                  );
-                }
+                )
+                  return modelCarrier!.rpc(login, input, signal);
                 const result = await page.request.post(
                   host.origin + '/api/' + endpoint,
                   {
@@ -1367,17 +1511,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             {
               owner: () => owner,
               assertOpen: async () => {},
-              authenticate: async (presented) =>
+              authenticate: async (presented, options) =>
                 presented === token
-                  ? {
-                      requestId: randomUUID(),
-                      sessionId: state.loginSessionId,
-                      organizationId,
-                      workspaceId,
-                      actor: { type: 'user', id: viewerId },
-                      memberships: [],
-                      authenticatedAt: new Date().toISOString(),
-                    }
+                  ? authenticateSession(login.token, options)
                   : null,
             },
           );
@@ -1582,14 +1718,105 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             .getByRole('button', { name: /请选择模型|选择模型，当前/ })
             .click();
           await page.getByRole('menuitem', { name: /^模型/ }).click();
+          const selectedModelReply = page.waitForResponse((response) => {
+            if (
+              new URL(response.url()).pathname !== '/api/v1/d-entry/account/rpc'
+            )
+              return false;
+            return (
+              response.request().postDataJSON()?.endpoint ===
+              'session/selectModel'
+            );
+          });
           await page
             .getByRole('menuitemradio', { name: 'Alternate fixture model' })
             .click();
+          const changedModel = await selectedModelReply;
+          expect(changedModel.status()).toBe(200);
+          expect(await changedModel.json()).toMatchObject({
+            result: { ok: true },
+          });
           await page
             .getByRole('button', {
               name: /选择模型，当前 Alternate fixture model/,
             })
             .waitFor();
+          expect(selectModelCalls.map(({ args }) => args)).toEqual([
+            {
+              request: {
+                sessionId: roots[0]!.nativeSessionId,
+                provider: 'account-workbench-fixture',
+                model: 'alternate-model',
+              },
+            },
+          ]);
+          const changeModel = (sessionId: string, signal: AbortSignal) =>
+            modelCarrier!.rpc(
+              context,
+              {
+                accountId: state.bootstrap.accountId,
+                endpoint: 'session/selectModel',
+                envelope: JSON.stringify({
+                  type: 'client-request',
+                  rpcId: randomUUID(),
+                  method: 'session/selectModel',
+                  payload: {
+                    args: {
+                      request: {
+                        sessionId,
+                        provider: 'account-workbench-fixture',
+                        model: 'alternate-model',
+                      },
+                    },
+                  },
+                }),
+              },
+              signal,
+            );
+          archiveBeforeModelWrite = true;
+          try {
+            const contested = await changeModel(
+              pendingB.nativeSessionId,
+              active,
+            );
+            expect(await contested.json()).toMatchObject({
+              result: { ok: false },
+            });
+            const [archived] =
+              await db`select archived_at is not null as value from allrice_chat_sessions where id=${pendingB.threadId}`;
+            expect(archived?.value).toBe(true);
+            expect(selectModelCalls).toHaveLength(1);
+          } finally {
+            archiveBeforeModelWrite = false;
+            await db`update allrice_chat_sessions set archived_at=null where id=${pendingB.threadId}`;
+          }
+          interruptModelWrite = true;
+          const caller = new AbortController();
+          const cancelled = Error(
+            'Synthetic browser disconnected after dispatch',
+          );
+          const pending = changeModel(roots[0]!.nativeSessionId, caller.signal);
+          const terminal = pending.catch((error: unknown) => error);
+          try {
+            await Promise.race([
+              interruptedSelection.dispatched.promise,
+              terminal.then((error) => {
+                throw error;
+              }),
+            ]);
+            caller.abort(cancelled);
+            await Promise.race([
+              interruptedSelection.joinStarted.promise,
+              terminal.then(() => {
+                throw Error('Authority released before Guest scope joined');
+              }),
+            ]);
+            await expectLoginLocked();
+          } finally {
+            interruptedSelection.joined.resolve();
+            interruptModelWrite = false;
+          }
+          expect(await terminal).toBe(cancelled);
           await page
             .getByRole('treeitem', { name: /数据分析.*个工作/ })
             .click();
@@ -1734,6 +1961,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         } finally {
           allowReconnect.resolve();
           await browser?.close();
+          await modelCarrier?.close();
           await gateway?.close();
           await worker?.close();
           workerListener.closeAllConnections();
