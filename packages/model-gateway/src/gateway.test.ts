@@ -1652,3 +1652,68 @@ it('blocks a first model write when the account changes after the attempt is reg
     await response;
   }
 });
+
+it('rechecks before real content when an empty reasoning block comes first', async () => {
+  const upstream = await upstreamFixture();
+  cleanup.push(upstream.close);
+  const native = await nativeProviderFixture(upstream.url);
+  cleanup.push(native.close);
+  const release = deferred();
+  let revoked = false;
+  const f = await gatewayFixture({
+    provider: {
+      ...native.provider,
+      async *stream(...args) {
+        let framed = false;
+        for await (const chunk of native.provider.stream(...args)) {
+          if (!framed && chunk.type === 'text-delta') {
+            framed = true;
+            yield {
+              type: 'block-end',
+              index: 100,
+              block: { type: 'reasoning', text: '' },
+            };
+            await release.promise;
+          }
+          yield chunk;
+        }
+      },
+    },
+    authority: {
+      async assertCall(_binding, signal) {
+        signal.throwIfAborted();
+        if (revoked) throw new ModelGatewayError('AUTHORIZATION_DENIED');
+      },
+      openDelivery: () => ({
+        signal: new AbortController().signal,
+        async close() {},
+      }),
+      async assertDeliveryObserved() {},
+      async authorizeUsage() {
+        throw Error('unexpected usage request');
+      },
+      async confirmOwnerStopped() {
+        throw Error('unexpected reconciliation request');
+      },
+    },
+  });
+  cleanup.push(f.close);
+  try {
+    for await (const chunk of f.adapter.stream(f.input())) {
+      if (chunk.type === 'block-end' && chunk.index === 100) {
+        revoked = true;
+        release.resolve();
+      }
+      expect(chunk.type).not.toBe('text-delta');
+      if (chunk.type === 'finish')
+        expect(chunk.reason).toMatchObject({
+          kind: 'error',
+          failure: { code: 'AUTHORIZATION_DENIED' },
+        });
+    }
+    expect(revoked).toBe(true);
+    expect(upstream.requests).toHaveLength(1);
+  } finally {
+    release.resolve();
+  }
+});

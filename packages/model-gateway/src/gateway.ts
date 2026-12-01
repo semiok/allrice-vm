@@ -285,6 +285,24 @@ function diagnosticCode(error: unknown): string {
   return 'UNKNOWN';
 }
 
+function hasModelPayload(chunk: StreamChunk) {
+  switch (chunk.type) {
+    case 'block-start':
+    case 'usage':
+    case 'finish':
+      return false;
+    case 'text-delta':
+    case 'reasoning-delta':
+      return chunk.text.length > 0;
+    case 'block-end':
+      return chunk.block.type === 'text' || chunk.block.type === 'reasoning'
+        ? chunk.block.text.length > 0
+        : true;
+    default:
+      return true;
+  }
+}
+
 /** Inert until a trusted host explicitly creates and mounts it. */
 export function createModelGateway(options: {
   ownerId: string;
@@ -686,9 +704,7 @@ export function createModelGateway(options: {
                 if (
                   ownedDelivery &&
                   !deliveredPayload &&
-                  result.value.type !== 'block-start' &&
-                  result.value.type !== 'usage' &&
-                  result.value.type !== 'finish'
+                  hasModelPayload(result.value)
                 ) {
                   // A committed revocation can beat its notification to the
                   // first payload. Read live authority before using the lease.
