@@ -216,7 +216,7 @@ it('answers cold document and status requests without publishing the native docu
 
   f.freeze();
   const revoked = await f.post('prepare', { selection });
-  expect(revoked.status).toBe(403);
+  expect(revoked.status).toBe(404);
   expect(prepare).toHaveBeenCalledTimes(2);
 });
 

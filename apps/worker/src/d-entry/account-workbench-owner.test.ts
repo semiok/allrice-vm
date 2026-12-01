@@ -76,9 +76,9 @@ async function fixture() {
   type Runtime = Parameters<
     typeof createStageAAccountWorkbenchOwner
   >[0]['runtime'];
-  const start = vi.fn(
-    async (_context: RequestContext, _signal: AbortSignal) => {},
-  );
+  const start = vi.fn<
+    (context: RequestContext, signal: AbortSignal) => Promise<void>
+  >(async () => {});
   const resolve = vi.fn(async () => host);
   const runtime = {
     service: {
@@ -189,6 +189,37 @@ it('joins one admitted cold start across requests after the initiating browser d
     expect(f.start).toHaveBeenCalledTimes(1);
   } finally {
     boot.resolve();
+    vi.mocked(database.requireDEntryNativeIdentity).mockReset();
+    await f.owner.close();
+  }
+});
+
+it('keeps the wake demand after idle stop owns the VM lease and the page disconnects', async () => {
+  const f = await fixture();
+  if (!f.owner.prepare) throw Error('Missing account preparation');
+  const selection = {
+    workspaceId: f.root.workspaceId,
+    employeeInstanceId: f.root.employeeInstanceId,
+    threadId: f.root.threadId,
+  };
+  const request = new AbortController();
+  const restarted = deferred<void>();
+  f.resolve.mockRejectedValue(new PersonVmError('LEASE_CONFLICT'));
+  f.start.mockRejectedValueOnce(new PersonVmError('LEASE_CONFLICT'));
+  f.start.mockImplementationOnce(async (context, signal) => {
+    expect(context.sessionId).toBe(f.context.sessionId);
+    expect(signal.aborted).toBe(false);
+    restarted.resolve();
+  });
+  vi.mocked(database.requireDEntryNativeIdentity).mockResolvedValue(f.identity);
+  try {
+    await expect(
+      f.owner.prepare(f.context, { selection }, request.signal),
+    ).resolves.toEqual({ state: 'preparing' });
+    request.abort();
+    await restarted.promise;
+    expect(f.start).toHaveBeenCalledTimes(2);
+  } finally {
     vi.mocked(database.requireDEntryNativeIdentity).mockReset();
     await f.owner.close();
   }

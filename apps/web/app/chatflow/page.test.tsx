@@ -22,6 +22,7 @@ const entry = vi.hoisted(() => ({
   savedSelection: vi.fn(),
   assertSelection: vi.fn(),
   startup: vi.fn(),
+  prime: vi.fn(),
 }));
 vi.mock('@allrice/database', async (importOriginal) => ({
   ...(await importOriginal<typeof Database>()),
@@ -42,6 +43,9 @@ vi.mock('next/navigation', () => ({
 }));
 vi.mock('../../lib/identity/session', () => ({
   getRequestContext: entry.context,
+}));
+vi.mock('../../lib/d-entry/account-workbench-http', () => ({
+  primeAccountEntry: entry.prime,
 }));
 vi.mock('../../lib/d-entry/released-profile-assets', () => ({
   readStartupProfileAssetUrls: entry.startup,
@@ -179,6 +183,10 @@ describe('ChatFlow server local command capability', () => {
       sessionId: 'login',
       startupAssets: ['/sealed-account-entry'],
     });
+    expect(entry.prime).toHaveBeenCalledExactlyOnceWith(
+      { ...owner, workspaceId: 'writable' },
+      { workspaceId: 'writable', phase: 'prepare' },
+    );
     expect((await EmployeeNativeEntryPage(input)).type).toBe(
       EmployeeFirstStart,
     );
@@ -229,6 +237,10 @@ describe('ChatFlow server local command capability', () => {
     const restored = await EmployeeNativeEntryPage(input);
     expect(restored.props.href).toBe(
       '/chatflow/4.0/account?' + new URLSearchParams(selected),
+    );
+    expect(entry.prime).toHaveBeenCalledExactlyOnceWith(
+      { ...owner, workspaceId: selected.workspaceId },
+      { selection: selected },
     );
     expect(entry.savedSelection).toHaveBeenCalledWith(
       'allrice4-selection-organization-owner',

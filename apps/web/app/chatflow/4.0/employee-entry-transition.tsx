@@ -105,8 +105,12 @@ export function EmployeeAccountOpening({
           'x-allrice-expected-session-id': sessionId,
         },
         body: JSON.stringify({ selection, ...(retry && { retry: true }) }),
+      }).catch((error: unknown) => {
+        if (signal.aborted) throw error;
+        return undefined;
       });
       signal.throwIfAborted();
+      if (!response || response.status >= 500) return 'preparing';
       if (
         response.status === 401 ||
         response.status === 403 ||
@@ -125,8 +129,13 @@ export function EmployeeAccountOpening({
     }
     async function open() {
       warm();
+      const deadline = performance.now() + 310_000;
       let state = await prepare(attempt > 0);
-      for (let delay = 1000; state === 'preparing'; delay = 3000) {
+      for (
+        let delay = 1000;
+        state === 'preparing' && performance.now() < deadline;
+        delay = 3000
+      ) {
         await waitForPrewarmPoll(delay, signal);
         state = await prepare();
       }
@@ -199,7 +208,12 @@ export function EmployeeAccountInitialSetup({
           phase,
           ...fields,
         }),
+      }).catch((error: unknown) => {
+        if (signal.aborted || phase === 'create') throw error;
+        return undefined;
       });
+      if (!response || (phase === 'prepare' && response.status >= 500))
+        return { state: 'preparing' } as const;
       if (response.status === 401 || response.status === 403) {
         signal.throwIfAborted();
         window.location.replace(
@@ -214,8 +228,13 @@ export function EmployeeAccountInitialSetup({
     }
     async function setup() {
       warm();
+      const deadline = performance.now() + 310_000;
       let next = await request('prepare', attempt > 0 ? { retry: true } : {});
-      for (let delay = 1000; next.state === 'preparing'; delay = 3000) {
+      for (
+        let delay = 1000;
+        next.state === 'preparing' && performance.now() < deadline;
+        delay = 3000
+      ) {
         await waitForPrewarmPoll(delay, signal);
         next = await request('prepare');
       }

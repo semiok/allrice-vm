@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   sameDEntryAccountHost,
   type DEntryAccountBootstrap,
@@ -24,9 +25,10 @@ import { PersonVmError } from '@allrice/person-vm';
 import { joinsAccountPresentationWrite } from '../native-web/account-presentation-rpc.js';
 import type { createStageAAccountPersonVm } from '../native-web/account-runtime.js';
 import type { createAccountTaskRuntime } from '../native-web/account-task-runtime.js';
-import type {
-  DEntryAccountDocument,
-  DEntryAccountWorkbenchOwner,
+import {
+  accountNeedsPreparation,
+  type DEntryAccountDocument,
+  type DEntryAccountWorkbenchOwner,
 } from './account-workbench-http.js';
 import { DEntryNativeUnavailable } from './native-owner.js';
 import { nativeSessionActiveFailure } from './session-change.js';
@@ -105,25 +107,13 @@ export function createStageAAccountWorkbenchOwner(input: {
 
   const preparations = new Map<
     string,
-    { state: 'preparing' | 'failed'; login: string }
+    { state: 'preparing' | 'failed'; login: string; threadId: string }
   >();
 
   async function readyHost(context: RequestContext, signal: AbortSignal) {
     const binding = await runtime.service.resolve(context, signal);
     const control = await runtime.runningControl(binding, signal);
     return { binding, control };
-  }
-
-  function mayNeedStart(error: unknown) {
-    return (
-      error instanceof DEntryNativeUnavailable ||
-      (error instanceof PersonVmError &&
-        (error.code === 'LEASE_CONFLICT' ||
-          error.code === 'LEASE_LOST' ||
-          error.code === 'NOT_FOUND' ||
-          error.code === 'EGRESS_UNAVAILABLE' ||
-          error.code === 'RUNTIME_NOT_READY'))
-    );
   }
 
   async function firstHost(context: RequestContext, signal: AbortSignal) {
@@ -242,16 +232,21 @@ export function createStageAAccountWorkbenchOwner(input: {
         return { state: 'ready' };
       } catch (error) {
         caller.throwIfAborted();
-        if (!mayNeedStart(error)) throw error;
+        if (!accountNeedsPreparation(error)) throw error;
       }
       const prior = preparations.get(key);
       if (prior?.state === 'preparing') return { state: 'preparing' };
-      if (prior?.login === context.sessionId && !retry)
+      if (
+        prior?.login === context.sessionId &&
+        prior.threadId === selection.threadId &&
+        !retry
+      )
         return { state: 'failed' };
 
       const attempt: NonNullable<typeof prior> = {
         state: 'preparing',
         login: context.sessionId,
+        threadId: selection.threadId,
       };
       preparations.set(key, attempt);
       const start = input.startVm;
@@ -260,14 +255,26 @@ export function createStageAAccountWorkbenchOwner(input: {
       const boot = AbortSignal.any([lifetime, AbortSignal.timeout(300_000)]);
       const task = (async () => {
         try {
-          if (start) await start(context, identity, boot);
-          else await runtime.service.start(context, boot);
+          for (;;) {
+            boot.throwIfAborted();
+            try {
+              if (start) await start(context, identity, boot);
+              else await runtime.service.start(context, boot);
+              break;
+            } catch (error) {
+              if (
+                !(error instanceof PersonVmError) ||
+                error.code !== 'LEASE_CONFLICT'
+              )
+                throw error;
+              // An accepted wake can arrive while idle stop is joining. The
+              // demand survives that lease and does not need another HTTP poll.
+              await delay(1000, undefined, { signal: boot, ref: false });
+            }
+          }
           preparations.delete(key);
         } catch (error) {
-          if (
-            error instanceof PersonVmError &&
-            error.code === 'LEASE_CONFLICT'
-          ) {
+          if (lifetime.aborted) {
             preparations.delete(key);
             return;
           }

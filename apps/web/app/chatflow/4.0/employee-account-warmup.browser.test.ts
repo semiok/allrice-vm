@@ -122,6 +122,10 @@ suite('4.1 account entry cache warmup', () => {
           } else if (pathname === '/api/v1/d-entry/account/prepare') {
             ++prepareReads;
             expect(req.headers['x-allrice-expected-session-id']).toBe('login');
+            if (mode === 'existing' && prepareReads === 1) {
+              res.writeHead(503).end();
+              return;
+            }
             res.writeHead(200, { 'content-type': 'application/json' });
             res.end(
               JSON.stringify({ state: prepared ? 'ready' : 'preparing' }),

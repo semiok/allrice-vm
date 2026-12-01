@@ -32,6 +32,7 @@ import {
   assertDEntryCutoverOpen,
   DataAccessError,
 } from '@allrice/database';
+import { PersonVmError } from '@allrice/person-vm';
 import { parseRemoteStreamClientMessage } from '@deepseek-ai/dsh-api-gateway/stream-protocol';
 import { clientRequestSchema } from '@deepseek-ai/dsh-client-connection';
 import { D_ENTRY_PAGE_UPLINK_BYTES } from '@allrice/d-entry-principal/types';
@@ -67,6 +68,18 @@ type Scope = z.infer<typeof accountSocketQuerySchema>;
 
 const unavailable = () => new DEntryNativeUnavailable();
 const denied = () => new DataAccessError('authorization_denied');
+export function accountNeedsPreparation(error: unknown) {
+  return (
+    error instanceof DEntryNativeUnavailable ||
+    (error instanceof PersonVmError &&
+      (error.code === 'LEASE_CONFLICT' ||
+        error.code === 'LEASE_LOST' ||
+        error.code === 'NOT_FOUND' ||
+        error.code === 'EGRESS_UNAVAILABLE' ||
+        error.code === 'RUNTIME_NOT_READY'))
+  );
+}
+
 type MaybeAsync<T> = T | Promise<T>;
 
 /** Host-owned document on one exact A3 generation. The native port supplies
@@ -460,39 +473,51 @@ export function createDEntryAccountWorkbenchHandlers(
             return true;
           }
         }
-        const value = accountBootstrapSchema.parse(
-          await owner.bootstrap(login, selection, signal),
-        );
-        const admission = await enter(
-          owner,
-          token,
-          organizationId,
-          value.accountId,
-          signal,
-        );
-        const current = await admission.current(signal);
-        if (
-          value.initial.workspaceId !== selection.workspaceId ||
-          value.initial.workspaceId !== admission.document.scope.workspaceId ||
-          value.initial.employeeInstanceId !== selection.employeeInstanceId ||
-          (selection.threadId &&
-            value.initial.threadId !== selection.threadId) ||
-          value.vmId !== admission.document.vmId ||
-          !value.directory.roots.some(
-            (root) =>
-              root.threadId === value.initial.threadId &&
-              root.employeeInstanceId === selection.employeeInstanceId,
+        try {
+          const value = accountBootstrapSchema.parse(
+            await owner.bootstrap(login, selection, signal),
+          );
+          const admission = await enter(
+            owner,
+            token,
+            organizationId,
+            value.accountId,
+            signal,
+          );
+          const current = await admission.current(signal);
+          if (
+            value.initial.workspaceId !== selection.workspaceId ||
+            value.initial.workspaceId !==
+              admission.document.scope.workspaceId ||
+            value.initial.employeeInstanceId !== selection.employeeInstanceId ||
+            (selection.threadId &&
+              value.initial.threadId !== selection.threadId) ||
+            value.vmId !== admission.document.vmId ||
+            !value.directory.roots.some(
+              (root) =>
+                root.threadId === value.initial.threadId &&
+                root.employeeInstanceId === selection.employeeInstanceId,
+            )
           )
-        )
-          throw denied();
-        assertDirectory(
-          value.directory,
-          admission.document.scope,
-          current.actor.id,
-          value.vmId,
-        );
-        json(response, value);
-        return true;
+            throw denied();
+          assertDirectory(
+            value.directory,
+            admission.document.scope,
+            current.actor.id,
+            value.vmId,
+          );
+          json(response, value);
+          return true;
+        } catch (error) {
+          if (!owner.prepare || !accountNeedsPreparation(error)) throw error;
+          const fields = accountPreparationRequest.parse({ selection });
+          const next = accountPreparationResult.parse(
+            await owner.prepare(login, fields, signal),
+          );
+          if (next.state === 'ready') throw error;
+          json(response, next, 202);
+          return true;
+        }
       }
 
       const { organizationId, accountId } = inputs[operation].parse(body);

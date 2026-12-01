@@ -7,6 +7,7 @@ import {
   accountFirstEntryResult,
   accountPreparationRequest,
   accountPreparationResult,
+  type RequestContext,
 } from '@allrice/contracts';
 import { DataAccessError } from '@allrice/database';
 import { cookies } from 'next/headers';
@@ -93,6 +94,28 @@ export async function probeAccountWorkbench(request: Request) {
     return reply(new Response(null, { status: 204 }));
   } catch (error) {
     return reply(dEntryErrorResponse(error));
+  }
+}
+
+/** The admitted page gives the Worker a chance to claim startup before it
+ * hands the short observation loop to the browser. */
+export async function primeAccountEntry(
+  context: RequestContext,
+  fields:
+    | { workspaceId: string; phase: 'prepare' }
+    | z.infer<typeof accountPreparationRequest>,
+) {
+  const token = (await cookies()).get(sessionCookieName)?.value;
+  if (!token || !context.sessionId || context.actor.type !== 'user') return;
+  try {
+    const response = await requestAccountWorkbench(
+      { context, token, signal: AbortSignal.timeout(800) },
+      'phase' in fields ? 'first-entry' : 'prepare',
+      fields,
+    );
+    await response.body?.cancel();
+  } catch {
+    // The browser rechecks authorization and readiness on the same route.
   }
 }
 
@@ -268,6 +291,7 @@ function assertInitialScope(
 }
 
 export async function renderAccountWorkbenchDocument(request: Request) {
+  const budget = AbortSignal.timeout(4250);
   try {
     const destination = request.headers.get('sec-fetch-dest');
     if (destination && destination !== 'document')
@@ -281,8 +305,8 @@ export async function renderAccountWorkbenchDocument(request: Request) {
       input.context.workspaceId !== selection.workspaceId
     )
       throw new DataAccessError('authorization_denied');
-    if (!selection.threadId)
-      return reply(
+    const waiting = () =>
+      reply(
         new Response(null, {
           status: 307,
           headers: {
@@ -290,19 +314,33 @@ export async function renderAccountWorkbenchDocument(request: Request) {
           },
         }),
       );
-    const upstream = await requestAccountWorkbench(input, 'bootstrap', {
-      selection,
-    });
+    if (!selection.threadId) return waiting();
+
+    const checking = AbortSignal.timeout(1100);
+    const preparationSignal = AbortSignal.any([input.signal, checking]);
+    try {
+      const prepared = await readDEntryWorkerJson(
+        await requestAccountWorkbench(
+          { ...input, signal: preparationSignal },
+          'prepare',
+          { selection },
+        ),
+        accountPreparationResult.parse,
+      );
+      if (prepared.state !== 'ready') return waiting();
+    } catch (error) {
+      if (checking.aborted && !input.signal.aborted) return waiting();
+      throw error;
+    }
+    const signal = AbortSignal.any([input.signal, budget]);
+    const upstream = await requestAccountWorkbench(
+      { ...input, signal },
+      'bootstrap',
+      { selection },
+    );
     if (upstream.status === 202) {
       await readDEntryWorkerJson(upstream, accountPreparationResult.parse);
-      return reply(
-        new Response(null, {
-          status: 307,
-          headers: {
-            location: '/chatflow/4.0?' + new URLSearchParams(selection),
-          },
-        }),
-      );
+      return waiting();
     }
     const bootstrap = await readDEntryWorkerJson(
       upstream,
