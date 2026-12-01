@@ -371,45 +371,77 @@ export function readPromptOrigins(
   if (!start) return null;
   const inherited = new Map();
   const scheduled = [];
+  let goal;
   let delegated = false;
   let unclassified = false;
   for (let seq = start.seq + 1; seq <= cursor; seq++) {
     const event = events[seq];
     if (event.type === 'turn/end' || event.type === 'turn/start') return null;
     if (event.type !== 'user/message') continue;
-    if (event.data.source?.kind === 'schedule') {
+    const source = event.data.source;
+    if (source?.kind === 'goal') {
+      const { goalId, revision, round } = source;
+      const messageId = event.data.id;
+      if (
+        goal ||
+        typeof goalId !== 'string' ||
+        !goalId ||
+        typeof messageId !== 'string' ||
+        !messageId ||
+        !Number.isSafeInteger(revision) ||
+        revision < 1 ||
+        !Number.isSafeInteger(round) ||
+        round < 1
+      )
+        return null;
+      goal = {
+        goalId,
+        revision,
+        round,
+        messageId,
+        cursor: event.seq,
+        nativeTurn: turn,
+        nativeTurnStartSequence: start.seq,
+      };
+      continue;
+    }
+    if (goal && source?.kind === 'tool-goal' && source.form === 'notice')
+      continue;
+    if (source?.kind === 'schedule') {
       const delivery = readScheduledMessage(event.data);
       if (!delivery || scheduled.length === 64) return null;
       scheduled.push(delivery);
       continue;
     }
-    if (!nativeOriginInput(event.data.source)) {
-      const kind = event.data.source?.kind;
+    if (!nativeOriginInput(source)) {
+      const kind = source?.kind;
       unclassified ||= kind !== 'runtime-context' && kind !== 'time-context';
       continue;
     }
-    if (isNativeRpcPrompt(event.data.source)) {
+    if (isNativeRpcPrompt(source)) {
       const occurrence = readDirect(event, turn);
       if (!occurrence) return null;
       collectPrompt(prompts, occurrence);
       continue;
     }
-    const source = readDelegated(event, turn);
-    if (!source?.length) return null;
+    const claims = readDelegated(event, turn);
+    if (!claims?.length) return null;
     if (!prompts.size) delegated = true;
-    for (const occurrence of source) {
+    for (const occurrence of claims) {
       collectPrompt(inherited, occurrence);
       collectPrompt(prompts, occurrence);
     }
   }
   if (scheduled.length && (inherited.size || delegated || unclassified))
     return null;
+  if (goal && (prompts.size || scheduled.length || unclassified)) return null;
   return {
     turn,
     prompts: [...prompts.values()],
     delegated,
     inherited: [...inherited.values()],
     ...(scheduled.length > 0 && { scheduled }),
+    ...(goal && { goal }),
   };
 }
 
@@ -457,7 +489,7 @@ async function observePromptOrigins(
         nativePromptOccurrence(live, event.data, sourceTurn),
     );
     return origin &&
-      (origin.scheduled
+      (origin.scheduled || origin.goal
         ? isNativeOrdinaryRoot(header) &&
           root.id === id &&
           origin.prompts.length <= 64
@@ -467,7 +499,7 @@ async function observePromptOrigins(
           rootSessionId: root.id,
           delegated: !isNativeOrdinaryRoot(header) || origin.delegated,
           request:
-            purpose === 'assistant'
+            purpose === 'assistant' && !origin.goal
               ? observeOriginalRequest(observed, cursor, turn, origin)
               : null,
         }
@@ -2206,6 +2238,7 @@ export function applyNativeWebOwner(
                     sourceTurn: origin.turn,
                     prompts: origin.prompts,
                     ...(origin.scheduled && { scheduled: origin.scheduled }),
+                    ...(origin.goal && { goal: origin.goal }),
                     delegated: origin.delegated,
                     observation: origin.request && {
                       request: origin.request.request,

@@ -1,0 +1,1173 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import type {
+  DEntryAccountHostKey,
+  DEntryEmployeeSessionBinding,
+  DEntryGoalCloseReceipt,
+  DEntryGoalMutation,
+  DEntryGoalMutationReceipt,
+  DEntryGoalRoundReceipt,
+  DEntryGoalScope,
+} from '@allrice/contracts';
+import type * as LinuxAccount from '@allrice/person-vm/linux-account-guest';
+import type { Agent } from '@deepseek-ai/dsh-agent';
+import type {} from '@deepseek-ai/dsh-compaction';
+import type { Context } from '@deepseek-ai/cordis';
+import type {
+  CommandExecution,
+  CommandInvocation,
+  CommandResult,
+  parseCommand as parseNativeCommand,
+} from '@deepseek-ai/dsh-commands';
+import type {
+  CreateGoalRequest,
+  GoalBlockReason,
+  GoalRef,
+  GoalService,
+  GoalView,
+} from '@deepseek-ai/dsh-goal';
+import type { UserMessage } from '@deepseek-ai/dsh-llm';
+import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session/types';
+import { assertNativeEmployeeAgent } from './employee-session-native.js';
+
+const maxRounds = 16;
+const denied = () => Error('D_ENTRY_ACCOUNT_GOAL_NOT_ADMITTED');
+const guardInstalled = Symbol('accountGoalService');
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((accept, refuse) => {
+    resolve = accept;
+    reject = refuse;
+  });
+  return { promise, resolve, reject };
+}
+
+function hasPending(agent: Agent) {
+  return agent.inbox.nextStep.length > 0 || agent.inbox.nextTurn.length > 0;
+}
+
+type Permit = {
+  agent: Agent;
+  operation: 'create' | 'resume' | 'pause' | 'complete' | 'block';
+  args: CreateGoalRequest | GoalRef;
+  signal: AbortSignal;
+  used: boolean;
+  beforeWrite?: () => void;
+  afterWrite?: (value: GoalView) => void;
+};
+const permits = new AsyncLocalStorage<Permit>();
+const driverGoals = new WeakMap<Agent, () => GoalRef | undefined>();
+type CommandPlan =
+  | { kind: 'mutation'; mutation: DEntryGoalMutation }
+  | { kind: 'pause'; expected: GoalRef }
+  | { kind: 'native-result'; value: CommandResult };
+const captures = new AsyncLocalStorage<{
+  agent: Agent;
+  signal: AbortSignal;
+  stop: Error;
+  plan?: CommandPlan;
+}>();
+
+function withPermit<T>(permit: Omit<Permit, 'used'>, effect: () => T): T {
+  const exact = { ...permit, used: false };
+  try {
+    return permits.run(exact, effect);
+  } finally {
+    exact.used = true;
+  }
+}
+
+function withCommandPermit<T>(
+  permit: Omit<Permit, 'used'>,
+  effect: () => Promise<T>,
+) {
+  const exact = { ...permit, used: false };
+  return permits.run(exact, async () => {
+    try {
+      return await effect();
+    } finally {
+      exact.used = true;
+    }
+  });
+}
+
+function requirePermit(
+  agent: Agent,
+  operation: Permit['operation'],
+  args: Permit['args'],
+) {
+  const capture = captures.getStore();
+  if (capture?.agent === agent) {
+    capture.signal.throwIfAborted();
+    if (!capture.plan) {
+      if (operation === 'create' && 'objective' in args)
+        capture.plan = { kind: 'mutation', mutation: { operation, ...args } };
+      else if (operation === 'resume' && 'id' in args)
+        capture.plan = {
+          kind: 'mutation',
+          mutation: { operation, goalId: args.id, revision: args.revision },
+        };
+      else if (operation === 'pause' && 'id' in args)
+        capture.plan = { kind: 'pause', expected: args };
+    }
+    throw capture.stop;
+  }
+  const permit = permits.getStore();
+  const exact = permit?.args;
+  const sameArgs =
+    exact && 'objective' in exact && 'objective' in args
+      ? exact.objective === args.objective &&
+        (exact.maxGoalRounds ?? maxRounds) === (args.maxGoalRounds ?? maxRounds)
+      : isDeepStrictEqual(exact, args);
+  if (
+    !permit ||
+    permit.agent !== agent ||
+    permit.operation !== operation ||
+    permit.used ||
+    !sameArgs
+  )
+    throw denied();
+  permit.used = true;
+  permit.signal.throwIfAborted();
+  permit.beforeWrite?.();
+  return permit;
+}
+
+function validCap(cap: unknown): cap is number {
+  return (
+    typeof cap === 'number' &&
+    Number.isSafeInteger(cap) &&
+    cap >= 1 &&
+    cap <= maxRounds
+  );
+}
+
+export function guardAccountGoalService(
+  Native: typeof GoalService,
+): typeof GoalService {
+  return class AccountGoalService extends Native {
+    readonly [guardInstalled] = true;
+
+    override create(agent: Agent, request: CreateGoalRequest) {
+      const permit = requirePermit(agent, 'create', request);
+      const cap = request.maxGoalRounds ?? maxRounds;
+      if (!validCap(cap)) throw denied();
+      const value = super.create(agent, { ...request, maxGoalRounds: cap });
+      permit.afterWrite?.(value);
+      return value;
+    }
+
+    override resume(agent: Agent, ref: GoalRef) {
+      const permit = requirePermit(agent, 'resume', ref);
+      const goal = super.get(agent);
+      if (
+        goal?.id !== ref.id ||
+        goal.revision !== ref.revision ||
+        !validCap(goal.maxGoalRounds) ||
+        goal.roundsStarted >= goal.maxGoalRounds
+      )
+        throw denied();
+      const value = super.resume(agent, ref);
+      permit.afterWrite?.(value);
+      return value;
+    }
+
+    override pause(agent: Agent, ref: GoalRef) {
+      const permit = requirePermit(agent, 'pause', ref);
+      const value = super.pause(agent, ref);
+      permit.afterWrite?.(value);
+      return value;
+    }
+
+    override complete(agent: Agent, ref: GoalRef) {
+      requirePermit(agent, 'complete', ref);
+      return super.complete(agent, ref);
+    }
+
+    override block(agent: Agent, ref: GoalRef, reason: GoalBlockReason) {
+      // The sealed round driver has no public RPC for these native transitions.
+      // Model reports have a distinct native reason and require a separate grant.
+      if (
+        reason.code === 'round-limit' ||
+        reason.code === 'queue-failed' ||
+        reason.code === 'prompt-rejected'
+      ) {
+        const expected = driverGoals.get(agent)?.();
+        const goal = super.get(agent);
+        if (
+          !isDeepStrictEqual(expected, ref) ||
+          goal?.activation !== 'armed' ||
+          (reason.code === 'round-limit' &&
+            goal.roundsStarted < goal.maxGoalRounds)
+        )
+          throw denied();
+      } else requirePermit(agent, 'block', ref);
+      return super.block(agent, ref, reason);
+    }
+
+    override edit(): never {
+      throw denied();
+    }
+
+    override clear(): never {
+      throw denied();
+    }
+  };
+}
+
+type MutationRequest = {
+  scope: DEntryGoalScope;
+  mutation: DEntryGoalMutation;
+  line?: string;
+};
+type MutationResult = {
+  receipt: DEntryGoalMutationReceipt;
+  value: GoalView;
+  commandResult?: CommandExecution;
+};
+type CloseRequest = {
+  scope: DEntryGoalScope;
+  disposition: 'natural' | 'pause' | 'revoke';
+  expected?: GoalRef;
+  line?: string;
+};
+type CloseResult = {
+  receipt: DEntryGoalCloseReceipt;
+  value: GoalView | null;
+  commandResult?: CommandExecution;
+};
+type NativeAttempt = {
+  id: string;
+  nativeAttemptId: string;
+  cursor: number;
+  turn: number;
+  kind?: 'assistant' | 'compaction';
+};
+type ClaimedRound = { messageId: string; round: number };
+type Activation = {
+  scope: DEntryGoalScope;
+  stop: AbortController;
+  ready: ReturnType<typeof deferred<boolean>>;
+  candidates: Map<number, ClaimedRound>;
+  effects: Set<Promise<void>>;
+  effectFailure?: unknown;
+  agent?: Agent;
+  mutation?: DEntryGoalMutation;
+  line?: string;
+  mutationCursor?: number;
+  acceptedMutation?: DEntryGoalMutationReceipt;
+  activationView?: GoalView;
+  closeValue?: GoalView;
+  closeCommandResult?: CommandExecution;
+  start?: Promise<MutationResult>;
+  closing?: Promise<CloseResult>;
+  joined?: CloseResult;
+};
+type RunLinux = ReturnType<typeof LinuxAccount.createLinuxAccountGuest>['run'];
+type ReadSession = (
+  id: string,
+  signal: AbortSignal,
+) => Promise<{ binding: DEntryEmployeeSessionBinding } | null>;
+
+function nativeId(id: unknown): id is string {
+  return typeof id === 'string' && id.length > 0 && id.length <= 256;
+}
+
+function uuid(id: unknown): id is string {
+  return (
+    typeof id === 'string' &&
+    /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id)
+  );
+}
+
+function sameHost(left: DEntryAccountHostKey, right: DEntryAccountHostKey) {
+  return (
+    left?.generation === right.generation &&
+    left.instanceId === right.instanceId &&
+    left.leaseEpoch === right.leaseEpoch &&
+    left.organizationId === right.organizationId &&
+    left.personId === right.personId &&
+    left.vmId === right.vmId
+  );
+}
+
+function goalUuid(fields: readonly unknown[]) {
+  const bytes = createHash('sha256').update(JSON.stringify(fields)).digest();
+  bytes[6] = (bytes[6]! & 0x0f) | 0x80;
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+  const hex = bytes.subarray(0, 16).toString('hex');
+  return [
+    hex.slice(0, 8),
+    hex.slice(8, 12),
+    hex.slice(12, 16),
+    hex.slice(16, 20),
+    hex.slice(20),
+  ].join('-');
+}
+
+function contextInput(message: UserMessage) {
+  const kind: string = message.source.kind;
+  return kind === 'runtime-context' || kind === 'time-context';
+}
+
+function isWrapup(message: UserMessage) {
+  const source = message.source as { kind: string; form?: string };
+  return source.kind === 'tool-goal' && source.form === 'notice';
+}
+
+function sameRoundSource(
+  message: UserMessage,
+  goal: { goalId: string; revision: number },
+) {
+  const { source } = message;
+  return (
+    source.kind === 'goal' &&
+    source.goalId === goal.goalId &&
+    source.revision === goal.revision &&
+    validCap(source.round)
+  );
+}
+
+function mutationReceipt(
+  scope: DEntryGoalScope,
+  event: SessionEvent | undefined,
+  mutation: DEntryGoalMutation,
+): DEntryGoalMutationReceipt {
+  if (
+    event?.type !== 'goal/change' ||
+    event.data.operation !== mutation.operation ||
+    event.data.goal.phase !== 'active' ||
+    !validCap(event.data.goal.maxGoalRounds) ||
+    !validCap(event.data.roundsStarted + 1) ||
+    event.data.roundsStarted >= event.data.goal.maxGoalRounds
+  )
+    throw denied();
+  const { goal, roundsStarted } = event.data;
+  if (
+    mutation.operation === 'resume'
+      ? goal.id !== mutation.goalId || goal.revision !== mutation.revision + 1
+      : goal.objective !== mutation.objective.trim() ||
+        goal.maxGoalRounds !== (mutation.maxGoalRounds ?? maxRounds)
+  )
+    throw denied();
+  return {
+    scope,
+    operation: mutation.operation,
+    goalId: goal.id,
+    revision: goal.revision,
+    maxRounds: goal.maxGoalRounds,
+    nextRound: roundsStarted + 1,
+    mutationCursor: event.seq,
+    receiptId: goalUuid([
+      'd-entry-goal-mutation',
+      scope.executionId,
+      scope.attemptId,
+      event.seq,
+    ]),
+  };
+}
+
+function roundsInJournal(
+  state: Activation,
+  events: readonly SessionEvent[],
+  cursor = Infinity,
+) {
+  const result: {
+    receipt: DEntryGoalRoundReceipt;
+    mixed: boolean;
+    ended: boolean;
+  }[] = [];
+  const mutation = state.acceptedMutation;
+  if (!mutation) return result;
+  let start: Extract<SessionEvent, { type: 'turn/start' }> | undefined;
+  let current: (typeof result)[number] | undefined;
+  let mixed = false;
+  let nativeWrapup = false;
+  for (const event of events) {
+    if (event.seq <= mutation.mutationCursor) continue;
+    if (event.seq > cursor) break;
+    if (event.type === 'turn/start') {
+      if (start) throw denied();
+      start = event;
+      current = undefined;
+      mixed = false;
+      nativeWrapup = false;
+    } else if (event.type === 'turn/end') {
+      if (start?.data.turn !== event.data.turn) throw denied();
+      if (current) current.ended = true;
+      start = undefined;
+    } else if (
+      event.type === 'goal/change' &&
+      (event.data.operation === 'complete' ||
+        (event.data.operation === 'block' &&
+          event.data.goal.blockedReason?.code === 'model-reported')) &&
+      event.data.goal.id === mutation.goalId &&
+      event.data.goal.revision === mutation.revision + 1
+    ) {
+      nativeWrapup = current !== undefined;
+    } else if (event.type === 'user/message') {
+      const message = event.data;
+      const source = message.source;
+      if (source.kind !== 'goal') {
+        if (
+          start &&
+          !contextInput(message) &&
+          !(nativeWrapup && isWrapup(message))
+        ) {
+          mixed = true;
+          if (current) current.mixed = true;
+        }
+        continue;
+      }
+      const candidate = start && state.candidates.get(start.data.turn);
+      if (
+        !start ||
+        current ||
+        candidate?.messageId !== message.id ||
+        candidate.round !== source.round ||
+        !sameRoundSource(message, mutation) ||
+        source.round !== mutation.nextRound + result.length ||
+        source.round > mutation.maxRounds
+      )
+        throw denied();
+      const { goalId, revision, round } = source;
+      current = {
+        receipt: {
+          scope: state.scope,
+          goalId,
+          revision,
+          round,
+          messageId: message.id,
+          cursor: event.seq,
+          nativeTurn: start.data.turn,
+          nativeTurnStartSequence: start.seq,
+          receiptId: goalUuid([
+            'd-entry-goal-round',
+            state.scope.executionId,
+            state.scope.attemptId,
+            message.id,
+            event.seq,
+          ]),
+          runId: goalUuid([
+            'd-entry-goal',
+            state.scope.executionId,
+            state.scope.nativeSessionId,
+            goalId,
+            revision,
+            round,
+          ]),
+        },
+        mixed,
+        ended: false,
+      };
+      result.push(current);
+    }
+  }
+  return result;
+}
+
+/** The native driver owns continuation and the native journal owns each round.
+ * This port admits one exact A4 activation and attests its native effects. */
+export function installAccountGoalGuest(
+  ctx: Context,
+  input: {
+    host: DEntryAccountHostKey;
+    lifetime: AbortSignal;
+    readSession: ReadSession;
+    runLinux: RunLinux;
+    parseCommand: typeof parseNativeCommand;
+    authorize(request: MutationRequest, signal: AbortSignal): Promise<void>;
+    authorizeRound(scope: DEntryGoalScope, signal: AbortSignal): Promise<void>;
+    recordMutation(
+      receipt: DEntryGoalMutationReceipt,
+      signal: AbortSignal,
+    ): Promise<void>;
+  },
+) {
+  if (!(ctx.goals as GoalService & { [guardInstalled]?: true })[guardInstalled])
+    throw denied();
+  const activations = new Map<string, Activation>();
+  const attempts = new WeakMap<
+    Agent,
+    { id: string; turn: number; cursor: number }
+  >();
+
+  function requireScope(scope: DEntryGoalScope) {
+    if (
+      !scope ||
+      !sameHost(scope.host, input.host) ||
+      !nativeId(scope.nativeSessionId) ||
+      !uuid(scope.employeeInstanceId) ||
+      !uuid(scope.loginSessionId) ||
+      !uuid(scope.executionId) ||
+      !uuid(scope.attemptId)
+    )
+      throw denied();
+  }
+
+  function ownAgent(state: Activation) {
+    const agent = state.agent;
+    if (
+      !agent ||
+      ctx.agents.get(agent.id) !== agent ||
+      ctx.sessions.get(agent.id) !== agent.session
+    )
+      throw denied();
+    return agent;
+  }
+
+  function newActivation(scope: DEntryGoalScope): Activation {
+    const state: Activation = {
+      scope,
+      stop: new AbortController(),
+      ready: deferred(),
+      candidates: new Map(),
+      effects: new Set(),
+    };
+    activations.set(scope.nativeSessionId, state);
+    return state;
+  }
+
+  async function resolve(id: string, signal: AbortSignal, employeeId?: string) {
+    if (!nativeId(id)) throw denied();
+    const result = await input.readSession(id, signal);
+    const binding = result?.binding;
+    if (
+      !binding ||
+      binding.nativeSessionId !== id ||
+      binding.parentNativeSessionId !== null ||
+      binding.personId !== input.host.personId ||
+      binding.organizationId !== input.host.organizationId ||
+      binding.vmId !== input.host.vmId ||
+      (employeeId !== undefined && binding.employeeInstanceId !== employeeId)
+    )
+      throw denied();
+    signal.throwIfAborted();
+    const live = await ctx.sessionController.resolveAgent(id as SessionId);
+    signal.throwIfAborted();
+    if ('error' in live) throw live.error;
+    assertNativeEmployeeAgent(ctx, live.agent, binding);
+    return { agent: live.agent, binding };
+  }
+
+  async function durable(agent: Agent, from: number, signal: AbortSignal) {
+    const { session } = agent;
+    signal.throwIfAborted();
+    if (!(await ctx.sessions.flush(session))) throw denied();
+    signal.throwIfAborted();
+    const stored = await ctx.sessionPersistence.open(agent.id, 'read', {
+      signal,
+    });
+    try {
+      if (
+        !isDeepStrictEqual(stored.header, session.header) ||
+        stored.inheritedEventCount !== session.inheritedEventCount ||
+        from < stored.inheritedEventCount
+      )
+        throw denied();
+      const { events } = await stored.read(from, undefined, { signal });
+      if (events.some((event, index) => event.seq !== from + index))
+        throw denied();
+      return events;
+    } finally {
+      await stored.close();
+    }
+  }
+
+  function goalCommand(agent: Agent, line: string) {
+    if (typeof line !== 'string') throw denied();
+    const parsed = input.parseCommand(line);
+    const definition = parsed && ctx.commands.find(agent, parsed.name);
+    if (!parsed || definition?.definitionId !== '@deepseek-ai/dsh-command-goal')
+      throw denied();
+    return { definition, rawInput: parsed.rawInput };
+  }
+
+  async function planCommand(
+    { id, line }: { id: string; line: string },
+    signal: AbortSignal,
+  ): Promise<CommandPlan> {
+    const { agent } = await resolve(id, signal);
+    const { definition, rawInput } = goalCommand(agent, line);
+    const capture: NonNullable<ReturnType<typeof captures.getStore>> = {
+      agent,
+      signal,
+      stop: denied(),
+    };
+    try {
+      // The pinned Goal handler does not read commandId. Planning uses its
+      // public definition directly so command/run cannot be emitted here.
+      const value = await captures.run(capture, () =>
+        definition.handler({
+          agent,
+          rawInput,
+          commandId: 'allrice-goal-plan' as CommandInvocation['commandId'],
+          attachments: [],
+          signal,
+        }),
+      );
+      signal.throwIfAborted();
+      return { kind: 'native-result', value };
+    } catch (error) {
+      if (capture.plan && error === capture.stop) return capture.plan;
+      throw error;
+    }
+  }
+
+  async function executeCommand(
+    agent: Agent,
+    line: string,
+    signal: AbortSignal,
+    requireSuccess = true,
+  ) {
+    goalCommand(agent, line);
+    const command = await ctx.commands.execute(agent, line, [], signal);
+    if (!command || (requireSuccess && command.result.kind !== 'success'))
+      throw denied();
+    return command;
+  }
+
+  function family(agent: Agent | undefined) {
+    while (agent) {
+      const state = activations.get(agent.id);
+      if (state?.agent === agent && !state.joined) return state;
+      const parentId = agent.session.header.parentSession;
+      const parent = parentId && ctx.agents.get(parentId);
+      if (!parent || !ctx.agents.isOwnedBy(agent.id, parent)) break;
+      agent = parent;
+    }
+  }
+
+  // Keep actual namespace joins visible even when cancellation returns a
+  // failed tool result. A startup error only settles after Linux's join hook.
+  const runLinux: RunLinux = async (id, request, caller, joined) => {
+    const state = family(ctx.agents.get(id as SessionId));
+    if (!state) return input.runLinux(id, request, caller, joined);
+    const signal = AbortSignal.any([caller, state.stop.signal]);
+    signal.throwIfAborted();
+    const settlement = deferred<void>();
+    state.effects.add(settlement.promise);
+    void settlement.promise.then(
+      () => state.effects.delete(settlement.promise),
+      (error: unknown) => {
+        state.effectFailure = error;
+        state.effects.delete(settlement.promise);
+      },
+    );
+    try {
+      const execution = await input.runLinux(id, request, signal, async () => {
+        await joined?.();
+        settlement.resolve();
+      });
+      const done = execution.done.then(
+        (result) => {
+          settlement.resolve();
+          return result;
+        },
+        (error: unknown) => {
+          settlement.reject(error);
+          throw error;
+        },
+      );
+      void done.catch(() => {});
+      return { ...execution, done };
+    } catch (error) {
+      settlement.reject(error);
+      throw error;
+    }
+  };
+
+  const global = { global: true, prepend: true };
+  ctx.on(
+    'agent/created',
+    ({ agent }) => {
+      family(agent)?.stop.signal.throwIfAborted();
+      return undefined;
+    },
+    global,
+  );
+  ctx.on(
+    'agent/assistant-stream',
+    ({ agent, frame }) => {
+      if (activations.get(agent.id)?.agent !== agent) return;
+      if (frame.type === 'start')
+        attempts.set(agent, {
+          id: frame.attemptId,
+          turn: frame.turn,
+          cursor: agent.session.seq - 1,
+        });
+      else if (
+        frame.type === 'end' &&
+        attempts.get(agent)?.id === frame.attemptId
+      )
+        attempts.delete(agent);
+    },
+    global,
+  );
+  ctx.on(
+    'agent/pre-step',
+    async ({ agent, messages, turn, signal }, next) => {
+      const state = activations.get(agent.id);
+      const goals = messages.filter(({ source }) => source.kind === 'goal');
+      const [message] = goals;
+      if (!message && !state?.candidates.has(turn)) return next();
+      const refuse = () => {
+        // The waterfall has claimed these items already. Preserve unrelated
+        // native input for its own turn if it was raced into a Goal step.
+        for (const item of messages.toReversed()) {
+          if (
+            item.source.kind !== 'goal' &&
+            !contextInput(item) &&
+            !isWrapup(item) &&
+            !agent.inbox.nextStep.some(({ id }) => id === item.id) &&
+            !agent.inbox.nextTurn.some(({ id }) => id === item.id)
+          )
+            agent.inbox.prepend('next-turn', item);
+        }
+        return { kind: 'reject' } as const;
+      };
+      if (
+        state?.agent !== agent ||
+        state.stop.signal.aborted ||
+        !(await state.ready.promise) ||
+        state.stop.signal.aborted ||
+        signal.aborted
+      )
+        return refuse();
+      if (!message) {
+        return messages.every((item) => contextInput(item) || isWrapup(item))
+          ? next()
+          : refuse();
+      }
+      const admission = state.acceptedMutation;
+      const goal = ctx.goals.get(agent);
+      if (
+        !admission ||
+        goals.length !== 1 ||
+        messages.some((item) => item !== message && !contextInput(item)) ||
+        state.candidates.has(turn) ||
+        goal?.activation !== 'armed' ||
+        goal.id !== admission.goalId ||
+        goal.revision !== admission.revision ||
+        !sameRoundSource(message, admission) ||
+        message.source.kind !== 'goal' ||
+        message.source.round !== goal.roundsStarted + 1 ||
+        message.source.round > admission.maxRounds
+      )
+        return refuse();
+      const decision = await next();
+      if (decision.kind !== 'enter') return decision;
+      if (
+        decision.messages.filter((item) => item === message).length !== 1 ||
+        decision.messages.some(
+          (item) => item !== message && !contextInput(item),
+        )
+      )
+        return refuse();
+      const active = AbortSignal.any([
+        signal,
+        state.stop.signal,
+        input.lifetime,
+      ]);
+      try {
+        active.throwIfAborted();
+        await input.authorizeRound(state.scope, active);
+      } catch {
+        return refuse();
+      }
+      if (
+        active.aborted ||
+        ctx.agents.get(agent.id) !== agent ||
+        ctx.goals.get(agent)?.activation !== 'armed'
+      )
+        return refuse();
+      state.candidates.set(turn, {
+        messageId: message.id,
+        round: message.source.round,
+      });
+      return decision;
+    },
+    global,
+  );
+
+  async function confirmMutation(state: Activation, signal: AbortSignal) {
+    const agent = ownAgent(state);
+    const from = state.mutationCursor;
+    if (from === undefined || !state.mutation) throw denied();
+    const events = await durable(agent, from, signal);
+    const receipt = mutationReceipt(state.scope, events[0], state.mutation);
+    ownAgent(state);
+    if (!state.acceptedMutation) {
+      await input.recordMutation(receipt, signal);
+      state.acceptedMutation = receipt;
+    } else if (!isDeepStrictEqual(state.acceptedMutation, receipt))
+      throw denied();
+    return receipt;
+  }
+
+  function mutate(args: MutationRequest, caller: AbortSignal) {
+    const { scope, mutation, line } = args;
+    requireScope(scope);
+    if (
+      !mutation ||
+      (mutation.operation === 'create'
+        ? typeof mutation.objective !== 'string' ||
+          !mutation.objective.trim() ||
+          (mutation.maxGoalRounds !== undefined &&
+            !validCap(mutation.maxGoalRounds))
+        : mutation.operation !== 'resume' ||
+          !nativeId(mutation.goalId) ||
+          !Number.isSafeInteger(mutation.revision) ||
+          mutation.revision < 1)
+    )
+      throw denied();
+    const previous = activations.get(scope.nativeSessionId);
+    if (previous && isDeepStrictEqual(previous.scope, scope)) {
+      if (
+        previous.stop.signal.aborted ||
+        previous.line !== line ||
+        !isDeepStrictEqual(previous.mutation, mutation)
+      )
+        throw denied();
+      if (previous.start) return previous.start;
+      throw denied();
+    }
+    if (previous && !previous.joined) throw denied();
+    const state = newActivation(scope);
+    state.mutation = mutation;
+    state.line = line;
+    state.start = (async () => {
+      const signal = AbortSignal.any([
+        caller,
+        input.lifetime,
+        state.stop.signal,
+      ]);
+      try {
+        const { agent, binding } = await resolve(
+          scope.nativeSessionId,
+          signal,
+          scope.employeeInstanceId,
+        );
+        state.agent = agent;
+        await input.authorize({ scope, mutation }, signal);
+        signal.throwIfAborted();
+        assertNativeEmployeeAgent(ctx, agent, binding);
+        if (agent.status !== 'idle' || hasPending(agent)) throw denied();
+
+        // The original Agent is still exact after the awaited A4 check.
+        // Record the position before calling the one-shot native CAS.
+        let from: number | undefined;
+        let commandResult: CommandExecution | undefined;
+        const request =
+          mutation.operation === 'create'
+            ? {
+                objective: mutation.objective,
+                maxGoalRounds: mutation.maxGoalRounds ?? maxRounds,
+              }
+            : {
+                id: mutation.goalId as GoalRef['id'],
+                revision: mutation.revision,
+              };
+        const permit = {
+          agent,
+          operation: mutation.operation,
+          args: request,
+          signal,
+          beforeWrite() {
+            assertNativeEmployeeAgent(ctx, agent, binding);
+            if (agent.status !== 'idle' || hasPending(agent)) throw denied();
+            from = agent.session.seq;
+          },
+          afterWrite(value: GoalView) {
+            if (from === undefined) throw denied();
+            state.mutationCursor = from;
+            state.activationView = value;
+            driverGoals.set(agent, () =>
+              state.stop.signal.aborted
+                ? undefined
+                : { id: value.id, revision: value.revision },
+            );
+          },
+        };
+        try {
+          if (line !== undefined)
+            commandResult = await withCommandPermit(permit, () =>
+              executeCommand(agent, line, signal),
+            );
+          else
+            withPermit(permit, () =>
+              typeof request.objective === 'string'
+                ? ctx.goals.create(agent, request)
+                : ctx.goals.resume(agent, request),
+            );
+        } finally {
+          if (
+            from !== undefined &&
+            agent.session.snapshotEvents()[from]?.type === 'goal/change'
+          )
+            state.mutationCursor = from;
+        }
+        const value = state.activationView;
+        if (!value || state.mutationCursor === undefined) throw denied();
+
+        // An already-written mutation must still be reported if the caller or
+        // its login disappears while the native driver waits at pre-step.
+        const receipt = await confirmMutation(state, input.lifetime);
+        signal.throwIfAborted();
+        state.ready.resolve(true);
+        return { receipt, value, ...(commandResult && { commandResult }) };
+      } catch (error) {
+        const agent = state.agent;
+        if (
+          state.mutationCursor !== undefined &&
+          agent &&
+          ctx.agents.get(agent.id) === agent
+        )
+          ctx.goals.disarm(agent);
+        throw error;
+      } finally {
+        state.ready.resolve(false);
+      }
+    })();
+    return state.start;
+  }
+
+  async function readRound(wanted: NativeAttempt, caller: AbortSignal) {
+    if (
+      !nativeId(wanted.id) ||
+      !nativeId(wanted.nativeAttemptId) ||
+      !Number.isSafeInteger(wanted.cursor) ||
+      wanted.cursor < 0 ||
+      !Number.isSafeInteger(wanted.turn) ||
+      wanted.turn < 1 ||
+      (wanted.kind !== undefined &&
+        wanted.kind !== 'assistant' &&
+        wanted.kind !== 'compaction')
+    )
+      return null;
+    const state = activations.get(wanted.id);
+    if (!state?.acceptedMutation || state.stop.signal.aborted) return null;
+    const agent = ownAgent(state);
+    const signal = AbortSignal.any([caller, state.stop.signal, input.lifetime]);
+    const matches = () => {
+      if (wanted.kind === 'compaction') {
+        const bracket = agent.session
+          .snapshotEvents()
+          .findLast(
+            (event) =>
+              event.type === 'compaction/start' ||
+              event.type === 'compaction/end' ||
+              event.type === 'turn/end',
+          );
+        return (
+          bracket?.type === 'compaction/start' &&
+          bracket.seq === wanted.cursor &&
+          bracket.data.compactionId === wanted.nativeAttemptId &&
+          bracket.data.turn === wanted.turn
+        );
+      }
+      const frame = attempts.get(agent);
+      return (
+        frame?.id === wanted.nativeAttemptId &&
+        frame.cursor === wanted.cursor &&
+        frame.turn === wanted.turn
+      );
+    };
+    if (!matches()) return null;
+    const events = await durable(
+      agent,
+      state.acceptedMutation.mutationCursor,
+      signal,
+    );
+    signal.throwIfAborted();
+    if (!matches() || ownAgent(state) !== agent) return null;
+    const fact = roundsInJournal(state, events, wanted.cursor).at(-1);
+    return fact?.receipt.nativeTurn === wanted.turn &&
+      !fact.mixed &&
+      !fact.ended
+      ? { receipt: fact.receipt }
+      : null;
+  }
+
+  function pauseExpected(state: Activation, ref: GoalRef | undefined) {
+    const agent = ownAgent(state);
+    const goal = ctx.goals.get(agent);
+    if (
+      !ref ||
+      goal?.id !== ref.id ||
+      goal.revision !== ref.revision ||
+      goal.phase !== 'active' ||
+      state.activationView?.id !== goal.id
+    )
+      throw denied();
+    return { agent, ref };
+  }
+
+  function close(args: CloseRequest) {
+    const { scope, disposition, expected, line } = args;
+    requireScope(scope);
+    if (
+      disposition !== 'natural' &&
+      disposition !== 'pause' &&
+      disposition !== 'revoke'
+    )
+      throw denied();
+    let state = activations.get(scope.nativeSessionId);
+    if (state && !isDeepStrictEqual(state.scope, scope)) {
+      if (!state.joined) throw denied();
+      state = undefined;
+    }
+    if (!state) {
+      if (disposition === 'natural') return null;
+      if (disposition === 'pause') throw denied();
+      state = newActivation(scope);
+    }
+    if (state.joined) return state.joined;
+    if (state.closing) return state.closing;
+    if (disposition === 'natural' && !state.stop.signal.aborted) {
+      if (!state.agent || state.mutationCursor === undefined) return null;
+      const agent = ownAgent(state);
+      if (
+        agent.status !== 'idle' ||
+        hasPending(agent) ||
+        ctx.goals.get(agent)?.activation !== 'disarmed'
+      )
+        return null;
+    }
+    const pause =
+      disposition === 'pause' && !state.stop.signal.aborted
+        ? pauseExpected(state, expected)
+        : undefined;
+
+    // Publish the cutoff before waiting for an in-flight authorization,
+    // durability checkpoint, model stream or A2 namespace.
+    state.stop.abort(denied());
+    state.ready.resolve(false);
+    const retiring = state;
+    let children: Promise<void> | undefined;
+    if (retiring.agent && retiring.mutationCursor !== undefined) {
+      const agent = ownAgent(retiring);
+      driverGoals.delete(agent);
+      ctx.goals.disarm(agent);
+      for (const message of [...agent.inbox.nextStep, ...agent.inbox.nextTurn])
+        if (message.source.kind === 'goal') agent.inbox.remove(message.id);
+      if (disposition !== 'natural') {
+        agent.cancel({ kind: 'user' }, { keepInbox: true });
+        const subagents = ctx.get('subagents');
+        if (
+          subagents &&
+          ctx.agents
+            .list()
+            .some((child) => child !== agent && family(child) === retiring)
+        )
+          children = subagents.drainDescendants([agent]);
+        void children?.catch(() => {});
+      }
+    }
+    retiring.closing = (async () => {
+      if (pause) {
+        const { agent, ref } = pause;
+        const permit = {
+          agent,
+          operation: 'pause' as const,
+          args: ref,
+          signal: input.lifetime,
+          afterWrite(value: GoalView) {
+            retiring.closeValue = value;
+          },
+        };
+        if (line !== undefined)
+          retiring.closeCommandResult = await withCommandPermit(permit, () =>
+            executeCommand(agent, line, input.lifetime),
+          );
+        else withPermit(permit, () => ctx.goals.pause(agent, ref));
+      }
+      await retiring.start?.catch(() => {});
+      let receipts: DEntryGoalRoundReceipt[] = [];
+      if (retiring.mutationCursor !== undefined) {
+        const agent = ownAgent(retiring);
+        await Promise.all([agent.whenIdle(), children]);
+        const subagents = ctx.get('subagents');
+        await subagents?.waitForChildren(agent);
+        await Promise.all([...retiring.effects]);
+        if (
+          retiring.effectFailure ||
+          ownAgent(retiring) !== agent ||
+          agent.status !== 'idle' ||
+          ctx.goals.get(agent)?.activation !== 'disarmed' ||
+          ctx.agents
+            .list()
+            .some(
+              (child) =>
+                child !== agent &&
+                family(child) === retiring &&
+                child.status !== 'idle',
+            )
+        )
+          throw denied();
+        await confirmMutation(retiring, input.lifetime);
+        const events = await durable(
+          agent,
+          retiring.mutationCursor,
+          input.lifetime,
+        );
+        if (ownAgent(retiring) !== agent || agent.status !== 'idle')
+          throw denied();
+        const rounds = roundsInJournal(retiring, events);
+        if (rounds.some((round) => !round.ended)) throw denied();
+        receipts = rounds.map((round) => round.receipt);
+      }
+      const receipt: DEntryGoalCloseReceipt = {
+        scope,
+        mutation: retiring.acceptedMutation ?? null,
+        acceptance: receipts.length
+          ? { kind: 'accepted', receipts }
+          : { kind: 'none' },
+        join: {
+          receiptId: goalUuid([
+            'd-entry-goal-close',
+            scope.executionId,
+            scope.attemptId,
+          ]),
+          joined: true,
+        },
+      };
+      return (retiring.joined = {
+        receipt,
+        value: retiring.closeValue ?? null,
+        ...(retiring.closeCommandResult && {
+          commandResult: retiring.closeCommandResult,
+        }),
+      });
+    })().finally(() => {
+      retiring.closing = undefined;
+    });
+    return retiring.closing;
+  }
+
+  return {
+    runLinux,
+    mutate,
+    close,
+    readRound,
+    planCommand,
+    async readCommand(
+      request: { id: string; line: string },
+      signal: AbortSignal,
+    ) {
+      if ((await planCommand(request, signal)).kind !== 'native-result')
+        throw denied();
+      const { agent } = await resolve(request.id, signal);
+      // No mutation permit exists in this invocation if its native result
+      // changes between read-only planning and actual command dispatch.
+      return executeCommand(agent, request.line, signal, false);
+    },
+    async read(id: string, signal: AbortSignal) {
+      const { agent } = await resolve(id, signal);
+      return ctx.goals.get(agent) ?? null;
+    },
+  };
+}

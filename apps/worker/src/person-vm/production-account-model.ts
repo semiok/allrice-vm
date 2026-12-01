@@ -1,9 +1,11 @@
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { setTimeout as wait } from 'node:timers/promises';
 import {
+  DEntryGoalModelReceiptSchema,
   sameDEntryAccountHost,
   sameDEntryAccountVm,
   type DEntryAccountHostKey,
+  type DEntryGoalModelReceipt,
   type RequestContext,
 } from '@allrice/contracts';
 import {
@@ -32,6 +34,7 @@ import type { PersonVmBinding } from '@allrice/person-vm';
 import type { SessionAddress } from '@deepseek-ai/dsh-api-session-controller/types';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import type {
+  NativeGoalModelInput,
   NativeModelAttemptKind,
   NativeWebOwner,
 } from '../native-web/owner.js';
@@ -73,6 +76,16 @@ export type ProductionAccountModelOwner = NativeRunJournalOwners & {
       messageId: string,
       signal: AbortSignal,
     ): Promise<{ messageId: string; cursor: number } | null>;
+    readGoalAttempt?(
+      nativeSessionId: string,
+      fact: NativeGoalModelInput & {
+        kind: 'assistant' | 'compaction';
+        nativeAttemptId: string;
+        nativeAttemptCursor: number;
+        nativeInstanceId: string;
+      },
+      signal: AbortSignal,
+    ): Promise<DEntryGoalModelReceipt | null>;
   }>;
 };
 
@@ -113,7 +126,7 @@ export function createProductionAccountModel(
     kind: NativeModelAttemptKind,
     caller: AbortSignal,
   ) {
-    const { key, guest, sessions, readAcceptedMessage } =
+    const { key, guest, sessions, readAcceptedMessage, readGoalAttempt } =
       await owner.currentModel(binding, caller);
     if (
       !sameDEntryAccountVm(key, binding) ||
@@ -197,12 +210,14 @@ export function createProductionAccountModel(
       return denied();
 
     const messages = attempt.scheduled;
+    const goalInput = attempt.goal;
     // A root holds one A4 slot. The human anchor and every co-adopted
     // schedule must have current native receipts for this turn.
     if (
       (messages && (parent || kind === 'session-title')) ||
+      (goalInput && (messages || parent || attempt.prompts.length)) ||
       attempt.prompts.length > 1 ||
-      (!messages && attempt.prompts.length !== 1) ||
+      (!goalInput && !messages && attempt.prompts.length !== 1) ||
       (parent
         ? attempt.inheritedPromptIndexes[0] !== 0
         : attempt.inheritedPromptIndexes.length !== 0)
@@ -210,7 +225,8 @@ export function createProductionAccountModel(
       return denied();
     const prompted = attempt.prompts[0];
     const scheduled = messages?.[0];
-    const messageId = prompted?.messageId ?? scheduled?.messageId;
+    const messageId =
+      goalInput?.messageId ?? prompted?.messageId ?? scheduled?.messageId;
     if (
       !messageId ||
       (prompted &&
@@ -228,6 +244,42 @@ export function createProductionAccountModel(
           messageId,
         }
       : undefined;
+    let goal: DEntryGoalModelReceipt | undefined;
+    if (goalInput) {
+      if (kind === 'session-title' || !readGoalAttempt) return denied();
+      const fact = {
+        ...goalInput,
+        kind,
+        nativeAttemptId: attempt.id,
+        nativeAttemptCursor: attempt.cursor,
+        nativeInstanceId: guest.nativeInstanceId,
+      };
+      const proved = DEntryGoalModelReceiptSchema.safeParse(
+        await readGoalAttempt(session.nativeSessionId, fact, active),
+      );
+      if (!proved.success) return denied();
+      const receipt = proved.data;
+      if (
+        !sameDEntryAccountHost(receipt.scope.host, key) ||
+        receipt.scope.nativeSessionId !== session.nativeSessionId ||
+        receipt.scope.employeeInstanceId !== session.employeeInstanceId ||
+        receipt.goalId !== fact.goalId ||
+        receipt.revision !== fact.revision ||
+        receipt.round !== fact.round ||
+        receipt.messageId !== fact.messageId ||
+        receipt.cursor !== fact.cursor ||
+        receipt.nativeTurn !== fact.nativeTurn ||
+        receipt.nativeTurnStartSequence !== fact.nativeTurnStartSequence ||
+        receipt.nativeAttemptId !== fact.nativeAttemptId ||
+        receipt.nativeAttemptCursor !== fact.nativeAttemptCursor ||
+        receipt.nativeInstanceId !== fact.nativeInstanceId
+      )
+        return denied();
+      if (!(await queue.recordGoalModelAttempt(key, root.binding, receipt, active)))
+        return denied();
+      goal = receipt;
+      source = { kind: 'goal', receipt };
+    }
     let scheduleTurn: DEntryTaskScheduleTurn | undefined;
     if (messages) {
       await createDEntryEmployeeSessionGate(sessions).assertPreset(
@@ -283,26 +335,32 @@ export function createProductionAccountModel(
       );
     }
     const readAdmission = (tx?: BusinessTransaction) =>
-      queue.readModelAdmission(
-        key,
-        root.binding,
-        sourceKind,
-        messageId,
-        attempt.cursor,
-        tx,
-        scheduleTurn,
-      );
+      goal
+        ? queue.readGoalModelAdmission(key, root.binding, goal, tx)
+        : queue.readModelAdmission(
+            key,
+            root.binding,
+            sourceKind,
+            messageId,
+            attempt.cursor,
+            tx,
+            scheduleTurn,
+          );
     // The native turn can reach Llm before the A4 dispatch callback persists
     // its genuine acceptance. Wait only for that original receipt.
     const receiving = AbortSignal.any([active, AbortSignal.timeout(5_000)]);
     let task = await readAdmission();
-    while (!task && !scheduledOnly) {
+    while (!task && !scheduledOnly && !goal) {
       await wait(30, undefined, { signal: receiving, ref: false });
       await assertHostCurrent(receiving);
       task = await readAdmission();
     }
     if (
       !task ||
+      (goal &&
+        (task.id !== goal.scope.executionId ||
+          task.attempt?.attemptId !== goal.scope.attemptId ||
+          task.loginSessionId !== goal.scope.loginSessionId)) ||
       (prompted &&
         (task.requestId !== prompted.requestId || !task.loginSessionId))
     )
@@ -312,7 +370,7 @@ export function createProductionAccountModel(
       ? { ...selector, sessionId: task.loginSessionId }
       : selector;
     source ??= { kind: 'human', context };
-    let runId = task.id;
+    let runId = goal?.runId ?? task.id;
     if (parent && prompted) {
       // The authenticated child carries the exact inherited native input.
       // Only a persisted A5 parent Run that used that source may authorize it.
@@ -340,7 +398,7 @@ export function createProductionAccountModel(
         session.nativeSessionId,
         attempt.sourceTurn,
       ]);
-    } else if (task.attempt?.operation === 'resume') {
+    } else if (!goal && task.attempt?.operation === 'resume') {
       const [previous] =
         await getDatabase()`select run_id from allrice_d_entry_business_run_origins where run_id=${task.id}`;
       if (previous) source = { kind: 'resume', runId: task.id };
@@ -351,7 +409,9 @@ export function createProductionAccountModel(
         actor: selector.actor,
         organizationId: selector.organizationId,
         workspaceId: selector.workspaceId,
-        ...(source.kind === 'human' && { sessionId: context.sessionId }),
+        ...((source.kind === 'human' || source.kind === 'goal') && {
+          sessionId: context.sessionId,
+        }),
       },
       session.employeeInstanceId,
     );
@@ -420,11 +480,12 @@ export function createProductionAccountModel(
       loginSessionId: task.loginSessionId ?? undefined,
       session,
       rootNativeSessionId: root.binding.nativeSessionId,
-      requestId: prompted?.requestId ?? scheduled!.messageId,
+      requestId: prompted?.requestId ?? messageId,
       guest,
       attempt,
       messages,
       scheduleTurn,
+      goal,
       scheduledOnly: Boolean(scheduledOnly),
       address,
       assertHostCurrent,

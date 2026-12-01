@@ -11,6 +11,7 @@ import {
   accountPreviewMaxBytes,
   accountNativeProfileRestrictions,
   DEntrySelectionInputSchema,
+  D_ENTRY_GOAL_MAX_ROUNDS,
   type DEntryEmployeePresetSnapshot,
   type DEntryIdentity,
   type DEntryAccountHostKey,
@@ -59,6 +60,7 @@ export type NativeWebConfiguration = Readonly<{
     presets: readonly DEntryEmployeePresetSnapshot[];
     seal: { runtimeDigest: string; bwrapSha256: string };
     secret: string;
+    goalEnabled?: true;
   }>;
 }>;
 
@@ -292,6 +294,7 @@ export async function prepareNativeWebLaunch(
       },
     },
   ];
+  const goalEnabled = config.account?.goalEnabled === true;
   let accountEntry;
   if (config.account) {
     if (!modelAdapter) throw new PersonVmError('PROVIDER_FAILED');
@@ -321,6 +324,7 @@ export async function prepareNativeWebLaunch(
         plugins: standard.config.plugins,
         cliPath: config.cliPath,
         reverseOrigin: modelAdapter.origin,
+        ...(goalEnabled && { goalEnabled: true }),
         attachmentUploadMaxBytes: accountAttachmentMaxBytes,
         previewMaxBytes: accountPreviewMaxBytes,
         egressCapability: modelAdapter.capability,
@@ -474,6 +478,18 @@ export async function apply(ctx, { cliPath, ...selection }) {
                 },
               },
               ...(accountEntry ? [accountEntry] : []),
+              ...(goalEnabled
+                ? [
+                    {
+                      id: 'allrice-account-goal-service',
+                      name: 'file:///run/allrice-stage-a/account-goal-service.js',
+                      config: {
+                        cliPath: config.cliPath,
+                        defaultMaxGoalRounds: D_ENTRY_GOAL_MAX_ROUNDS,
+                      },
+                    },
+                  ]
+                : []),
             ],
           },
           ...(config.terminalEnabled === false
@@ -562,9 +578,12 @@ export async function apply(ctx, { cliPath, ...selection }) {
           { id: 'session-log-deepseek', disabled: true },
           { id: 'ui-settings-session-log', disabled: true },
           { id: 'goal', disabled: true },
-          { id: 'command-goal', disabled: true },
+          { id: 'command-goal', disabled: !goalEnabled },
           { id: 'tool-goal', disabled: true },
-          { id: 'goal-round-driver', disabled: true },
+          { id: 'goal-round-driver', disabled: !goalEnabled },
+          ...(goalEnabled
+            ? [{ id: 'allrice-readonly-goal', disabled: true }]
+            : []),
           { id: 'ui-goal', disabled: true },
         ]),
         mode: 0o600,

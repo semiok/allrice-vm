@@ -1,11 +1,16 @@
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import type { TransactionSql } from 'postgres';
 import {
+  DEntryGoalModelReceiptSchema,
   UuidSchema,
+  sameDEntryAccountVm,
   supportsEmployeeFileMentionText,
   type DEntryAccountHostKey,
   type DEntryEmployeeSessionAddress,
   type DEntryEmployeeSessionBinding,
+  type DEntryGoalModelReceipt,
+  type DEntryGoalRoundReceipt,
   type DEntryIdentity,
   type EmployeeFileMentionPin,
   type StorageObject,
@@ -28,6 +33,10 @@ import { assertDEntryAccountHostWriter } from './d-entry-account-host.ts';
 import { joinCallerSave } from './business-runtime/caller-transaction.ts';
 import type { DEntryHistoryRootPin } from './d-entry-native-root.ts';
 import { readDEntryReleasePolicy } from './d-entry-release-policy.ts';
+import {
+  dEntryGoalRoundFromModelReceipt,
+  readLockedDEntryGoalModelAdmission,
+} from './d-entry-task-queue.ts';
 import { getEmployeeInstance } from './employees/employee-instances.ts';
 import { lockEmployeeMemoryOrder } from './employee-memory-management.ts';
 import {
@@ -56,7 +65,8 @@ export type DEntryBusinessSource =
       parentRunId: string;
       inheritedRequestIds: readonly string[];
     }>
-  | Readonly<{ kind: 'schedule'; scheduleId: string; messageId: string }>;
+  | Readonly<{ kind: 'schedule'; scheduleId: string; messageId: string }>
+  | Readonly<{ kind: 'goal'; receipt: DEntryGoalModelReceipt }>;
 
 export type DEntryBusinessRequest = Readonly<{
   address: DEntryEmployeeSessionAddress;
@@ -127,7 +137,8 @@ type RunOrigin = {
         parentSessionId: string;
         inheritedRequestIds: readonly string[];
       }
-    | { kind: 'schedule'; scheduleId: string; messageId: string };
+    | { kind: 'schedule'; scheduleId: string; messageId: string }
+    | { kind: 'goal'; round: DEntryGoalRoundReceipt };
 };
 
 async function readRunOrigin(
@@ -332,12 +343,28 @@ export async function withDEntryBusinessAuthority<T>(
         return deny();
       if (source.kind === 'schedule-admission' && !source.occurrenceId)
         return deny();
+    } else if (source.kind === 'goal') {
+      const receipt = DEntryGoalModelReceiptSchema.parse(source.receipt);
+      if (!sameDEntryAccountVm(receipt.scope.host, host)) return deny();
+      await assertDEntryAccountHostWriter(tx, receipt.scope.host, true);
+      if (
+        !(await readLockedDEntryGoalModelAdmission(
+          tx,
+          receipt.scope.host,
+          session,
+          receipt,
+        ))
+      )
+        return deny();
     }
     const principal: ContentIdentity = {
       actor: { type: 'user', id: session.personId },
       organizationId: session.organizationId,
       workspaceId: session.workspaceId,
       ...(source.kind === 'human' && { sessionId: source.context.sessionId }),
+      ...(source.kind === 'goal' && {
+        sessionId: source.receipt.scope.loginSessionId,
+      }),
     };
     if (!(await readContentPrincipal(principal, tx, true))?.writable)
       return deny();
@@ -388,7 +415,8 @@ export async function withDEntryBusinessAuthority<T>(
     };
     if (source.kind === 'resume') {
       const old = await readRunOrigin(tx, source.runId, session, true);
-      if (!sameOrigin(origin, old.employee)) return deny();
+      if (old.source.kind === 'goal' || !sameOrigin(origin, old.employee))
+        return deny();
       const [ledger] = await tx<{ unsettled: boolean }[]>`
         select ${unsettledDEntryModelAttempts(
           tx,
@@ -409,7 +437,10 @@ export async function withDEntryBusinessAuthority<T>(
       );
       if (!parent) return deny();
       const old = await readRunOrigin(tx, source.parentRunId, session, false);
-      if (!sameOrigin({ ...origin, session: parent.binding }, old.employee))
+      if (
+        old.source.kind === 'goal' ||
+        !sameOrigin({ ...origin, session: parent.binding }, old.employee)
+      )
         return deny();
       if (!source.inheritedRequestIds.length) return deny();
       const [accepted] = await tx`
@@ -465,8 +496,16 @@ export async function recordDEntryBusinessRunOrigin(
             kind: 'human',
             loginSessionId: UuidSchema.parse(source.context.sessionId),
           }
-        : source,
+        : source.kind === 'goal'
+          ? {
+              kind: 'goal',
+              round: dEntryGoalRoundFromModelReceipt(source.receipt),
+            }
+          : source,
   } satisfies RunOrigin;
+  const round =
+    recorded.source.kind === 'goal' ? recorded.source.round : undefined;
+  if (round && round.runId !== runId) return deny();
   const [run] =
     await tx`select id from allrice_runs where id=${UuidSchema.parse(runId)}
     and organization_id=${session.organizationId} and workspace_id=${session.workspaceId}
@@ -474,7 +513,14 @@ export async function recordDEntryBusinessRunOrigin(
     and execution_spec->>'generation'='4.0' and execution_spec->>'threadId'=${session.threadId}
     and execution_spec->>'employeeInstanceId'=${session.employeeInstanceId}
     and execution_spec->>'vmId'=${session.vmId}
-    and execution_spec->>'rootSessionId'=${scope.origin.rootNativeSessionId} for share`;
+    and execution_spec->>'rootSessionId'=${scope.origin.rootNativeSessionId}
+    ${
+      round
+        ? tx`and execution_spec->>'source'='dsh-native-goal'
+      and execution_spec->'accountGoal'=${tx.json(round)}`
+        : tx``
+    }
+    for share`;
   if (!run) return deny();
   await tx`insert into allrice_d_entry_business_run_origins(run_id,origin)
     values (${runId},${tx.json(recorded)}) on conflict (run_id) do nothing`;
@@ -787,7 +833,7 @@ export async function assertDEntryBusinessRunOrigin(
   if (
     !sameOrigin(scope.origin, stored.employee) ||
     (source.kind === 'resume'
-      ? source.runId !== runId
+      ? source.runId !== runId || stored.source.kind === 'goal'
       : source.kind !== stored.source.kind) ||
     (source.kind === 'human' &&
       (stored.source.kind !== 'human' ||
@@ -801,7 +847,14 @@ export async function assertDEntryBusinessRunOrigin(
     (source.kind === 'schedule' &&
       (stored.source.kind !== 'schedule' ||
         source.scheduleId !== stored.source.scheduleId ||
-        source.messageId !== stored.source.messageId))
+        source.messageId !== stored.source.messageId)) ||
+    (source.kind === 'goal' &&
+      (stored.source.kind !== 'goal' ||
+        source.receipt.runId !== runId ||
+        !isDeepStrictEqual(
+          dEntryGoalRoundFromModelReceipt(source.receipt),
+          stored.source.round,
+        )))
   )
     return deny();
 }

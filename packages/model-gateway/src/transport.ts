@@ -190,7 +190,7 @@ export function createMeteredTransport(options: {
   provider: GatewayProvider;
   signal: AbortSignal;
   assertCurrent(signal: AbortSignal): Promise<void>;
-  withScheduledDispatch?(
+  withFirstWriteAuthority?(
     signal: AbortSignal,
     dispatch: (signal: AbortSignal) => Promise<void>,
     transaction?: Sql,
@@ -411,9 +411,10 @@ export function createMeteredTransport(options: {
         };
         const authority =
           await options.provider.assertDispatchCurrent?.(requestSignal);
-        const scheduled =
+        const requiresFirstWriteAuthority =
           classification.kind === 'model' &&
-          options.binding.native.scheduledMessageIds !== undefined;
+          (options.binding.native.scheduledMessageIds !== undefined ||
+            options.binding.native.goal !== undefined);
         const send = (init: RequestInit) =>
           // Disable redirects and hidden 421 replay. Each later SDK fetch
           // gets its own durable attempt.
@@ -424,7 +425,7 @@ export function createMeteredTransport(options: {
           );
         let response: Response;
         if (contextStop && options.withContextCurrent) {
-          // Memory dispatch requires the dedicated HTTP/1 Undici dispatcher.
+          // Authority held through the first write requires the owned HTTP/1 dispatcher.
           // Node's implicit dispatcher does not provide first-chunk proof.
           if (!options.provider.fetchOwned || !request.body)
             throw new ModelGatewayError('UNSUPPORTED_UPSTREAM');
@@ -492,10 +493,11 @@ export function createMeteredTransport(options: {
                     throw error;
                   }
                 };
-                if (!scheduled) return writeFirst(requestSignal);
-                if (!options.withScheduledDispatch)
+                if (!requiresFirstWriteAuthority)
+                  return writeFirst(requestSignal);
+                if (!options.withFirstWriteAuthority)
                   throw new ModelGatewayError('AUTHORIZATION_DENIED');
-                return options.withScheduledDispatch(
+                return options.withFirstWriteAuthority(
                   requestSignal,
                   writeFirst,
                   transaction,
@@ -516,7 +518,8 @@ export function createMeteredTransport(options: {
           }
           response = await sending;
         } else {
-          if (scheduled) throw new ModelGatewayError('UNSUPPORTED_UPSTREAM');
+          if (requiresFirstWriteAuthority)
+            throw new ModelGatewayError('UNSUPPORTED_UPSTREAM');
           requestSignal.throwIfAborted();
           authority?.assertCurrent();
           dispatched = true;

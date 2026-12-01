@@ -3,6 +3,7 @@ import { z } from 'zod';
 import type { TransactionSql } from 'postgres';
 import type { DEntryNativeDeliveryClaim } from './d-entry-native-delivery.ts';
 import {
+  DEntryGoalRoundReceiptSchema,
   RunStatusSchema,
   UuidSchema,
   hasDEntryPersonRelease,
@@ -49,6 +50,14 @@ const prompt = z.discriminatedUnion('source', [
       scheduledMessageIds: z.array(z.string().min(1).max(256)).min(1).max(64),
     })
     .strict(),
+  runSource
+    .extend({
+      source: z.literal('dsh-native-goal'),
+      loginSessionId: UuidSchema,
+      scheduledMessageIds: z.never().optional(),
+      accountGoal: DEntryGoalRoundReceiptSchema,
+    })
+    .strict(),
 ]);
 const attempt = z
   .object({
@@ -70,6 +79,7 @@ const attempt = z
       .max(64)
       .optional(),
     accountScheduleTurn: z.number().int().positive().optional(),
+    goalReceiptId: z.string().min(1).max(256).optional(),
     accountScheduleContributors: z
       .array(
         z
@@ -132,7 +142,7 @@ export async function readDEntryNativeExecution(
       where r.id=${runId} and r.organization_id=${context.organizationId}
         and r.workspace_id=${scope.workspaceId} and r.owner_id=${scope.userId}
         and r.execution_spec->>'generation'='4.0'
-        and r.execution_spec->>'source' in ('dsh-native-prompt','dsh-native-delegation','dsh-native-schedule')`;
+        and r.execution_spec->>'source' in ('dsh-native-prompt','dsh-native-delegation','dsh-native-schedule','dsh-native-goal')`;
     if (!row) throw new DataAccessError('not_found');
     return {
       state: String(row.state),
@@ -141,6 +151,13 @@ export async function readDEntryNativeExecution(
     };
   };
   const before = await query();
+  if (
+    before.prompt.source === 'dsh-native-goal' &&
+    (!assertAccountOrigin ||
+      before.prompt.accountGoal.runId !== runId ||
+      !matchesRunScope(before.prompt, before.attempt, true))
+  )
+    throw new DataAccessError('authorization_denied');
   if (assertAccountOrigin) {
     if (readScheduledPin) throw new DataAccessError('authorization_denied');
     await assertAccountOrigin(signal);
@@ -202,11 +219,13 @@ export async function readDEntryNativeRunSnapshot(
       and r.workspace_id=${workspaceId} and r.owner_id=${context.actor.id}
       and r.visibility='private'
       and r.execution_spec->>'generation'='4.0'
-      and r.execution_spec->>'source' in ('dsh-native-prompt','dsh-native-delegation','dsh-native-schedule')
+      and r.execution_spec->>'source' in ('dsh-native-prompt','dsh-native-delegation','dsh-native-schedule','dsh-native-goal')
   `;
   if (!row) return undefined;
   const source = prompt.parse(row.execution_spec);
   const { threadId, employeeInstanceId, employeeRelease } = source;
+  if (source.source === 'dsh-native-goal' && !row.account_attributed)
+    return undefined;
   if (row.account_attributed && !row.account_matches) return undefined;
   const selection = { workspaceId, threadId, employeeInstanceId };
   const current = await (
@@ -336,6 +355,32 @@ function matchesRunScope(
   )
     return false;
   const root = execution.sessionId === run.rootSessionId;
+  if (run.source === 'dsh-native-goal') {
+    const round = run.accountGoal;
+    return (
+      accountAttributed &&
+      root &&
+      execution.parentSessionId === null &&
+      execution.kind !== 'session-title' &&
+      execution.turn === round.nativeTurn &&
+      execution.cursor >= round.cursor &&
+      execution.goalReceiptId === round.receiptId &&
+      execution.contributingRequestIds.length === 1 &&
+      execution.scheduledMessageIds === undefined &&
+      !execution.recoveredAccount &&
+      !execution.accountDelegated &&
+      round.nativeTurnStartSequence < round.cursor &&
+      round.messageId === run.nativeRequestId &&
+      round.scope.nativeSessionId === run.rootSessionId &&
+      round.scope.employeeInstanceId === run.employeeInstanceId &&
+      round.scope.loginSessionId === run.loginSessionId &&
+      round.scope.host.personId === run.personId &&
+      round.scope.host.vmId === run.vmId &&
+      round.scope.host.instanceId === execution.vmInstanceId &&
+      round.scope.host.leaseEpoch === execution.leaseEpoch
+    );
+  }
+  if (execution.goalReceiptId !== undefined) return false;
   if (run.source !== 'dsh-native-delegation')
     return root && execution.parentSessionId === null;
   return (
@@ -561,7 +606,7 @@ export async function nextRetainedDEntryNativeRunJournalOwner(
     join allrice_runs r on r.organization_id=t.organization_id and r.workspace_id=t.workspace_id
       and r.owner_id=t.owner_id and r.state='running' and r.visibility='private'
       and r.execution_spec->>'generation'='4.0'
-      and r.execution_spec->>'source' in ('dsh-native-prompt','dsh-native-delegation','dsh-native-schedule')
+      and r.execution_spec->>'source' in ('dsh-native-prompt','dsh-native-delegation','dsh-native-schedule','dsh-native-goal')
       and r.execution_spec->>'employeeInstanceId'=i.id::text
       and r.execution_spec->>'employeeRelease'=i.employee_version_id::text
       and r.execution_spec->>'vmId'=v.vm_id::text
@@ -638,11 +683,11 @@ export async function listDEntryNativeRunCandidates(
         vmId: owner.vmId,
         employeeInstanceId: owner.employeeInstanceId,
       })}
-      and r.execution_spec->>'source' in ('dsh-native-prompt','dsh-native-delegation','dsh-native-schedule')
+      and r.execution_spec->>'source' in ('dsh-native-prompt','dsh-native-delegation','dsh-native-schedule','dsh-native-goal')
       and e.payload->>'source'='dsh-native-attempt'
       ${
         delivery
-          ? sql`and (r.execution_spec->>'source'<>'dsh-native-schedule' or b.run_id is not null)
+          ? sql`and (r.execution_spec->>'source' not in ('dsh-native-schedule','dsh-native-goal') or b.run_id is not null)
             and e.payload @> ${sql.json({
               kind: 'assistant',
               sessionId: delivery.sessionId,
@@ -665,6 +710,10 @@ export async function listDEntryNativeRunCandidates(
       !source.success ||
       !step.success ||
       source.data.personId !== row.owner_id ||
+      (source.data.source === 'dsh-native-goal' &&
+        (source.data.accountGoal.runId !== row.run_id ||
+          source.data.accountGoal.scope.host.organizationId !==
+            row.organization_id)) ||
       !(delivery
         ? isDeliveryAttempt(source.data, step.data, row.account_attributed)
         : matchesRunScope(source.data, step.data, row.account_attributed)) ||
@@ -717,16 +766,17 @@ async function checkCurrentRunJournal(
     !belongsToRetainedDisk(candidate.attempt, owner)
   )
     return false;
-  // A current local owner may close its own previously admitted scheduled
-  // Run after membership revocation. Retained disk reads keep their gate.
-  const localScheduleTerminal =
+  // A current local owner may settle a previously admitted native wake
+  // after membership revocation. Retained disk reads keep their gate.
+  const localWakeTerminal =
     terminal &&
     !leaseOwner &&
     (prompt.source === 'dsh-native-schedule' ||
+      prompt.source === 'dsh-native-goal' ||
       candidate.attempt.scheduledMessageIds) &&
     candidate.attempt.vmInstanceId === owner.vmInstanceId &&
     candidate.attempt.leaseEpoch === owner.leaseEpoch;
-  if ((lock || leaseOwner) && !localScheduleTerminal) {
+  if ((lock || leaseOwner) && !localWakeTerminal) {
     const [profile] = await sql`
       select i.id from (${retainedJournalProfile(sql, lock)}) i
       where i.id=${owner.employeeInstanceId}
@@ -838,6 +888,16 @@ export async function assertDEntryNativeDeliveryRun(
       and r.owner_id=${ownerId} and r.state='running' and r.visibility='private'
       and r.execution_spec=${tx.json(prompt)} and e.event_type='step.started'
       and e.payload=${tx.json(attempt)}
+      ${
+        prompt.source === 'dsh-native-goal'
+          ? tx`and exists (
+        select 1 from allrice_d_entry_business_run_origins b
+        where b.run_id=r.id and b.origin#>>'{source,kind}'='goal'
+          and b.origin#>'{source,round}'=${tx.json(prompt.accountGoal)}
+        for share
+      )`
+          : tx``
+      }
     for share of r,e`;
   if (!row) throw new DataAccessError('not_found');
   signal.throwIfAborted();
@@ -866,6 +926,8 @@ export async function publishDEntryNativeRunTerminal(
     candidate;
   if (
     candidate.prompt.personId !== ownerId ||
+    (candidate.prompt.source === 'dsh-native-goal' &&
+      candidate.prompt.accountGoal.runId !== runId) ||
     !matchesRunScope(
       candidate.prompt,
       candidate.attempt,

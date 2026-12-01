@@ -1,7 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { ServerResponse, type IncomingMessage } from 'node:http';
 import { Readable } from 'node:stream';
-import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
+import type {
+  DEntryEmployeeSessionBinding,
+  DEntryGoalCloseReceipt,
+  DEntryGoalMutationReceipt,
+  DEntryGoalRoundReceipt,
+} from '@allrice/contracts';
 import {
   authenticateSession,
   createChatSession,
@@ -18,12 +23,16 @@ import {
   createEmployeeInstance,
   createSession,
   DataAccessError,
+  dEntryGoalRunId,
   dEntryReleasePolicyKey,
+  finishDEntryA2Write,
+  recordDEntryA2Write,
   revokeSession,
   saveDEntryAccountModelSelection,
   withDEntryAccountModelPoolDispatch,
   writeDEntryAccountSessionMetadata,
   type DEntryTaskClaim,
+  type DEntryGoalActivation,
   type DEntryTaskHostAuthority,
   type DEntryTaskExecutionTransition,
 } from '@allrice/database';
@@ -358,6 +367,412 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       },
     };
   }
+
+  function goalRequest(requestId: string = randomUUID()) {
+    return {
+      requestId,
+      mutation: {
+        operation: 'create' as const,
+        objective: '逐条检查验收记录并报告差异',
+        maxGoalRounds: 2,
+      },
+    };
+  }
+
+  function goalMutation(
+    activation: DEntryGoalActivation,
+  ): DEntryGoalMutationReceipt {
+    return {
+      scope: activation.scope,
+      operation: 'create',
+      goalId: 'goal-' + randomUUID(),
+      revision: 1,
+      maxRounds: 2,
+      nextRound: 1,
+      receiptId: randomUUID(),
+      mutationCursor: 5,
+    };
+  }
+
+  function goalRound(
+    mutation: DEntryGoalMutationReceipt,
+    round: number,
+  ): DEntryGoalRoundReceipt {
+    const { scope, goalId, revision } = mutation;
+    const ref = { goalId, revision, round };
+    return {
+      ...ref,
+      scope,
+      receiptId: randomUUID(),
+      messageId: randomUUID(),
+      cursor: 10 * round + 2,
+      nativeTurn: round,
+      nativeTurnStartSequence: 10 * round,
+      runId: dEntryGoalRunId(scope, ref),
+    };
+  }
+
+  it('Goal arms one exact slot, binds native rounds and denies new attempts on an earlier round', async () => {
+    const f = await setup();
+    const { db } = isolated;
+    const host = f.initial;
+    const queue = createDEntryTaskQueue(db, f.hostStore);
+    await queue.configureAccount(host.personId, 1);
+    const submitted = goalRequest();
+    const reserve = () =>
+      queue.reserveGoal(host, f.context, f.a, submitted, signal);
+    const reserved = (await Promise.all([reserve(), reserve()])).filter(
+      (value) => value !== null,
+    );
+    expect(reserved).toHaveLength(1);
+    const activation = reserved[0]!;
+    expect(activation.scope.loginSessionId).toBe(f.context.sessionId);
+    expect(activation.scope.host).toEqual(host);
+    expect(activation.request).toEqual(submitted.mutation);
+    expect(activation.state).toBe('dispatching');
+    expect(
+      await queue.readGoalActivationCurrent(host, activation, signal),
+    ).toBe(true);
+    expect(
+      await queue.reserveGoal(host, f.context, f.b, goalRequest(), signal),
+    ).toBeNull();
+    expect((await queue.read(f.context)).tasks).toEqual([]);
+    expect(
+      await db`select stage from allrice_d_entry_account_execution_fences
+      where execution_id=${activation.scope.executionId}`,
+    ).toEqual([{ stage: 'dispatching' }]);
+
+    const mutation = goalMutation(activation);
+    const first = goalRound(mutation, 1);
+    const second = goalRound(mutation, 2);
+    expect(await queue.recordGoalRound(host, activation, first)).toBe(false);
+    expect(
+      await queue.recordGoalMutation(host, activation, {
+        ...mutation,
+        maxRounds: 3,
+      }),
+    ).toBe(false);
+    expect(await queue.recordGoalMutation(host, activation, mutation)).toBe(
+      true,
+    );
+    expect(await queue.recordGoalRound(host, activation, second)).toBe(false);
+    expect(await queue.recordGoalRound(host, activation, first)).toBe(true);
+
+    const nativeInstanceId = (await f.hostStore.read(host.personId))!.jobId!;
+    const attempt = {
+      ...first,
+      nativeAttemptId: randomUUID(),
+      nativeAttemptCursor: first.cursor,
+      nativeInstanceId,
+    };
+    expect(await queue.readGoalModelAdmission(host, f.a, attempt)).toBeNull();
+    expect(
+      await queue.recordGoalModelAttempt(
+        host,
+        f.a,
+        { ...attempt, nativeInstanceId: randomUUID() },
+        signal,
+      ),
+    ).toBe(false);
+    expect(await queue.recordGoalModelAttempt(host, f.a, attempt, signal)).toBe(
+      true,
+    );
+    expect((await queue.readGoalModelAdmission(host, f.a, attempt))?.id).toBe(
+      activation.scope.executionId,
+    );
+    expect(
+      await queue.readGoalModelAdmission(host, f.a, {
+        ...attempt,
+        nativeAttemptCursor: first.cursor + 1,
+      }),
+    ).toBeNull();
+
+    expect(await queue.recordGoalRound(host, activation, second)).toBe(true);
+    expect(
+      await queue.recordGoalModelAttempt(
+        host,
+        f.a,
+        { ...attempt, nativeAttemptId: randomUUID() },
+        signal,
+      ),
+    ).toBe(false);
+    expect(
+      await queue.recordGoalModelAttempt(
+        host,
+        f.a,
+        {
+          ...second,
+          nativeAttemptId: attempt.nativeAttemptId,
+          nativeAttemptCursor: second.cursor,
+          nativeInstanceId,
+        },
+        signal,
+      ),
+    ).toBe(false);
+    expect(
+      await queue.recordGoalModelAttempt(
+        host,
+        f.a,
+        {
+          ...second,
+          nativeAttemptId: randomUUID(),
+          nativeAttemptCursor: second.cursor,
+          nativeInstanceId,
+        },
+        signal,
+      ),
+    ).toBe(true);
+    expect(await queue.readHostActivity(host)).toEqual({
+      active: 1,
+      queued: 0,
+      uncertain: 0,
+    });
+    expect(
+      await db`select message_id,cursor from allrice_d_entry_account_execution_fences
+      where execution_id=${activation.scope.executionId}`,
+    ).toEqual([{ message_id: first.messageId, cursor: String(first.cursor) }]);
+
+    expect(await queue.fenceGoalClose(host, activation)).toBe(true);
+    expect(await queue.readGoalModelAdmission(host, f.a, attempt)).toBeNull();
+    const close: DEntryGoalCloseReceipt = {
+      scope: activation.scope,
+      mutation,
+      acceptance: { kind: 'accepted', receipts: [first, second] },
+      join: { receiptId: randomUUID(), joined: true },
+    };
+    expect(
+      await queue.settleGoal(host, activation, {
+        ...close,
+        acceptance: {
+          kind: 'accepted',
+          receipts: [{ ...first, receiptId: randomUUID() }, second],
+        },
+      }),
+    ).toBe('unverified');
+    expect(await queue.settleGoal(host, activation, close)).toBe('settled');
+    expect(await queue.settleGoal(host, activation, close)).toBe('settled');
+    expect(await reserve()).toBeNull();
+  });
+
+  it('Goal preserves an exact mutation receipt after login revocation and settles only explicit no-input join', async () => {
+    const f = await setup();
+    const host = f.initial;
+    const queue = createDEntryTaskQueue(isolated.db, f.hostStore);
+    const activation = (await queue.reserveGoal(
+      host,
+      f.context,
+      f.a,
+      goalRequest(),
+      signal,
+    ))!;
+    await queue.assertGoalActivationCurrent(host, activation, signal);
+    const mutation = goalMutation(activation);
+    await revokeSession(f.login.token);
+    expect(
+      await queue.readGoalActivationCurrent(host, activation, signal),
+    ).toBe(false);
+    await expect(
+      queue.assertGoalActivationCurrent(host, activation, signal),
+    ).rejects.toMatchObject({
+      code: 'authorization_denied',
+    });
+    expect(await queue.fenceGoalClose(host, activation)).toBe(true);
+    expect(await queue.recordGoalMutation(host, activation, mutation)).toBe(
+      true,
+    );
+    expect(
+      await queue.recordGoalRound(host, activation, goalRound(mutation, 1)),
+    ).toBe(false);
+    const close: DEntryGoalCloseReceipt = {
+      scope: activation.scope,
+      mutation,
+      acceptance: { kind: 'none' },
+      join: { receiptId: randomUUID(), joined: true },
+    };
+    expect(
+      await queue.settleGoal(host, activation, { ...close, mutation: null }),
+    ).toBe('unverified');
+    expect(await f.state(activation.scope.executionId)).toBe('uncertain');
+    expect(await queue.settleGoal(host, activation, close)).toBe('settled');
+    expect(
+      await isolated.db`select stage,message_id from allrice_d_entry_account_execution_fences
+      where execution_id=${activation.scope.executionId}`,
+    ).toEqual([{ stage: 'finished', message_id: null }]);
+
+    const login = await createSession(host.personId);
+    const current = (await authenticateSession(login.token, {
+      organizationId: host.organizationId,
+      workspaceId: f.a.workspaceId,
+    }))!;
+    const resumed = (await queue.reserveGoal(
+      host,
+      current,
+      f.a,
+      {
+        requestId: randomUUID(),
+        mutation: { operation: 'resume', goalId: mutation.goalId, revision: 1 },
+      },
+      signal,
+    ))!;
+    expect(
+      await queue.recordGoalMutation(host, resumed, {
+        ...mutation,
+        scope: resumed.scope,
+        operation: 'resume',
+      }),
+    ).toBe(false);
+    await queue.fenceGoalClose(host, resumed);
+    expect(
+      await queue.settleGoal(host, resumed, {
+        scope: resumed.scope,
+        mutation: null,
+        acceptance: { kind: 'none' },
+        join: { receiptId: randomUUID(), joined: true },
+      }),
+    ).toBe('settled');
+  });
+
+  it('Goal durably accounts for an input racing close and retains its slot until A2 and A5 are settled', async () => {
+    const f = await setup();
+    const { db } = isolated;
+    const host = f.initial;
+    const queue = createDEntryTaskQueue(db, f.hostStore);
+    const activation = (await queue.reserveGoal(
+      host,
+      f.context,
+      f.a,
+      goalRequest(),
+      signal,
+    ))!;
+    const mutation = goalMutation(activation);
+    const first = goalRound(mutation, 1);
+    const second = goalRound(mutation, 2);
+    await queue.recordGoalMutation(host, activation, mutation);
+    await queue.recordGoalRound(host, activation, first);
+    const jobId = (await f.hostStore.read(host.personId))!.jobId!;
+    const operationId = randomUUID();
+    await f.hostStore.withWriter(host, ({ tx }) =>
+      recordDEntryA2Write(tx, host, jobId, f.a, operationId),
+    );
+    await db`insert into allrice_runs (id,organization_id,workspace_id,owner_id,state,execution_spec)
+      values (${first.runId},${host.organizationId},${f.a.workspaceId},${host.personId},'running','{}')`;
+    await db`insert into allrice_d_entry_business_run_origins (run_id,origin)
+      values (${first.runId},${db.json({ employee: { session: f.a, rootNativeSessionId: f.a.nativeSessionId } })})`;
+    await queue.fenceGoalClose(host, activation);
+    expect(await queue.recordGoalRound(host, activation, second)).toBe(false);
+    const close: DEntryGoalCloseReceipt = {
+      scope: activation.scope,
+      mutation,
+      acceptance: { kind: 'accepted', receipts: [first, second] },
+      join: { receiptId: randomUUID(), joined: true },
+    };
+    expect(await queue.settleGoal(host, activation, close)).toBe('pending');
+    expect((await queue.listGoalActivations(host))[0]?.rounds).toEqual([
+      first,
+      second,
+    ]);
+    expect(await queue.settleRetiredGoals(host, signal)).toBe(0);
+    await db`update allrice_runs set state='succeeded' where id=${first.runId}`;
+    expect(await queue.settleRetiredGoals(host, signal)).toBe(0);
+    await db.begin((tx) =>
+      finishDEntryA2Write(tx, host, jobId, f.a.nativeSessionId, operationId),
+    );
+    expect(await queue.settleRetiredGoals(host, signal)).toBe(1);
+    expect(await queue.readHostActivity(host)).toEqual({
+      active: 0,
+      queued: 0,
+      uncertain: 0,
+    });
+    expect(await f.state(activation.scope.executionId)).toBe('failed');
+  });
+
+  it('Goal holds unknown predecessor work and uses exact A3 job join to settle without replay', async () => {
+    const unknown = await setup();
+    const { db } = isolated;
+    const unknownQueue = createDEntryTaskQueue(db, unknown.hostStore);
+    await unknownQueue.configureAccount(unknown.initial.personId, 1);
+    const uncertain = (await unknownQueue.reserveGoal(
+      unknown.initial,
+      unknown.context,
+      unknown.a,
+      goalRequest(),
+      signal,
+    ))!;
+    const later = await unknown.takeover(true);
+    expect(await unknownQueue.recoverNext(later)).toBeNull();
+    expect(await unknownQueue.settleRetiredGoals(later, signal)).toBe(0);
+    expect(
+      await unknownQueue.reserveGoal(
+        later,
+        unknown.context,
+        unknown.b,
+        goalRequest(),
+        signal,
+      ),
+    ).toBeNull();
+    expect(
+      (
+        await unknownQueue.listGoalActivations(later, {
+          previousGenerations: true,
+        })
+      )[0]?.scope,
+    ).toEqual(uncertain.scope);
+
+    const f = await setup();
+    const host = f.initial;
+    const queue = createDEntryTaskQueue(db, f.hostStore);
+    const original = (await queue.reserveGoal(
+      host,
+      f.context,
+      f.a,
+      goalRequest(),
+      signal,
+    ))!;
+    const jobId = (await f.hostStore.read(host.personId))!.jobId!;
+    const receiptId = randomUUID();
+    const proof = { kind: 'job-joined' as const, host, jobId, receiptId };
+    expect(
+      await f.hostStore.confirmStopped({ ...proof, jobId: randomUUID() }),
+    ).toBe(false);
+    expect(await f.hostStore.confirmStopped(proof)).toBe(true);
+    const successor = await f.hostStore.reserve(host);
+    expect(successor.kind).toBe('launch');
+    const key = successor.record.key;
+    await f.hostStore.registerJob(key, randomUUID());
+    const candidates = await f.hostStore.readRecoveryCandidates(key);
+    expect(candidates.map((candidate) => candidate.executionId)).toEqual([
+      original.scope.executionId,
+    ]);
+    await f.hostStore.recordRecovery(key, candidates[0]!, {
+      state: 'needs-reconciliation',
+    });
+    await f.hostStore.publishReady(key);
+    expect(await queue.recoverNext(key)).toBeNull();
+    expect(await queue.settleRetiredGoals(key, signal)).toBe(1);
+    expect(
+      await db`select generation,stage,recovery,recovery_generation from allrice_d_entry_account_execution_fences
+      where execution_id=${original.scope.executionId}`,
+    ).toEqual([
+      {
+        generation: host.generation,
+        stage: 'finished',
+        recovery: 'finished',
+        recovery_generation: key.generation,
+      },
+    ]);
+    expect(
+      await queue.reserveGoal(
+        key,
+        f.context,
+        f.a,
+        goalRequest(original.requestId),
+        signal,
+      ),
+    ).toBeNull();
+    expect(
+      await queue.reserveGoal(key, f.context, f.a, goalRequest(), signal),
+    ).not.toBeNull();
+  });
 
   it('keeps A4 capacity and the A3 fence until the original and delegated A5 effects settle', async () => {
     const f = await setup();

@@ -219,6 +219,7 @@ export * from './d-entry.ts';
 export * from './d-entry-employee-session.ts';
 export * from './d-entry-account-workbench.ts';
 export * from './d-entry-task-queue.ts';
+export * from './d-entry-goal.ts';
 export * from './host-history.ts';
 export {
   PlatformPersonVmPolicySchema,

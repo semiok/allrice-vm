@@ -1,5 +1,7 @@
 import { timingSafeEqual } from 'node:crypto';
+import { createRequire } from 'node:module';
 import { setTimeout as delay } from 'node:timers/promises';
+import { pathToFileURL } from 'node:url';
 import type {
   DEntryAccountHostKey,
   DEntryEmployeePresetSnapshot,
@@ -8,6 +10,7 @@ import type {
 import type * as LinuxAccount from '@allrice/person-vm/linux-account-guest';
 import type { Context } from '@deepseek-ai/cordis';
 import type { PresetDefinition } from '@deepseek-ai/dsh-agent-preset-registry';
+import type * as NativeCommands from '@deepseek-ai/dsh-commands';
 import type { SessionId } from '@deepseek-ai/dsh-session/types';
 import {
   accountEmployeePresetTools,
@@ -25,6 +28,7 @@ import {
 
 import { installAccountTerminalBroker } from './account-terminal-provider.js';
 import type AccountAttachmentStore from './account-attachment-store.js';
+import { installAccountGoalGuest } from './account-goal-guest.js';
 
 type WriteCommand =
   | 'begin-a2-write'
@@ -40,10 +44,13 @@ export const inject = [
   'agentPresets',
   'agents',
   'attachments',
+  'commands',
   'connection',
   'fileUploads',
+  'goals',
   'sandboxPolicy',
   'sessionController',
+  'sessionPersistence',
   'sessionProjections',
   'sessions',
   'shellEnv',
@@ -68,6 +75,7 @@ type Configuration = {
   egressCapability: string;
   secret: string;
   modelSelection?: true;
+  goalEnabled?: true;
 };
 
 type AccountModel = {
@@ -210,7 +218,14 @@ export async function apply(ctx: Context, config: Configuration) {
     throw Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE');
 
   function reverse(
-    command: 'read-session' | 'read-model' | 'register-child' | WriteCommand,
+    command:
+      | 'read-session'
+      | 'read-model'
+      | 'register-child'
+      | 'authorize-goal'
+      | 'authorize-goal-round'
+      | 'record-goal-mutation'
+      | WriteCommand,
     args: object,
     signal: AbortSignal,
   ) {
@@ -218,7 +233,8 @@ export async function apply(ctx: Context, config: Configuration) {
     const active =
       command === 'finish-a2-write' ||
       command === 'finish-attachment' ||
-      command === 'discard-terminal-a2-write'
+      command === 'discard-terminal-a2-write' ||
+      command === 'record-goal-mutation'
         ? signal
         : AbortSignal.any([signal, closing.signal]);
     active.throwIfAborted();
@@ -319,6 +335,46 @@ export async function apply(ctx: Context, config: Configuration) {
       return binding;
     },
   });
+  const goal = config.goalEnabled === true ? await enableGoal() : undefined;
+  async function enableGoal() {
+    const fromCli = createRequire(config.cliPath);
+    const commands: typeof NativeCommands = await import(
+      pathToFileURL(fromCli.resolve('@deepseek-ai/dsh-commands')).href
+    );
+    return installAccountGoalGuest(ctx, {
+      host,
+      lifetime: closing.signal,
+      readSession,
+      runLinux: guest.linux.run,
+      parseCommand: commands.parseCommand,
+      authorize(args, signal) {
+        return goalControl('authorize-goal', args, signal);
+      },
+      authorizeRound(scope, signal) {
+        return goalControl('authorize-goal-round', { scope }, signal);
+      },
+      recordMutation(receipt, signal) {
+        return goalControl(
+          'record-goal-mutation',
+          { scope: receipt.scope, receipt },
+          signal,
+        );
+      },
+    });
+  }
+  async function goalControl(
+    command: 'authorize-goal' | 'authorize-goal-round' | 'record-goal-mutation',
+    args: object,
+    caller: AbortSignal,
+  ) {
+    const signal = AbortSignal.any([caller, AbortSignal.timeout(3_000)]);
+    const response = await reverse(command, args, signal);
+    if (response.status !== 204) {
+      await response.body?.cancel();
+      throw Error('D_ENTRY_ACCOUNT_GOAL_NOT_ADMITTED');
+    }
+    signal.throwIfAborted();
+  }
   installAccountTerminalBroker(ctx, {
     guest: guest.linux,
     lifetime: closing.signal,
@@ -356,7 +412,7 @@ export async function apply(ctx: Context, config: Configuration) {
   const admitMemoryTools = await installAccountEmployeeTools(ctx, {
     modules: await loadAccountEmployeeToolModules(config.cliPath),
     plugins: config.plugins,
-    linux: guest.linux,
+    linux: goal ? { run: goal.runLinux } : guest.linux,
     writes: {
       register(id, operationId, signal) {
         return observeWrite('begin-a2-write', id, operationId, signal);
@@ -423,7 +479,16 @@ export async function apply(ctx: Context, config: Configuration) {
   }
 
   const commands = {
-    prove: async () => ({ host }),
+    prove: async () => ({ host, ...(goal && { goalEnabled: true }) }),
+    ...(goal && {
+      'goal-mutate': goal.mutate,
+      'goal-close': goal.close,
+      'goal-round': goal.readRound,
+      'goal-command-plan': goal.planCommand,
+      'goal-command-readonly': goal.readCommand,
+      'goal-read': ({ id }: { id: string }, signal: AbortSignal) =>
+        goal.read(id, signal),
+    }),
     'workspace-enroll': (args: AccountWorkspaceIdentity, signal: AbortSignal) =>
       guest.enrollEmployee(args, signal),
     workspace: (args: { id: string }, signal: AbortSignal) =>

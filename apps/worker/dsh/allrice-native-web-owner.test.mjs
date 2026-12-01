@@ -61,6 +61,70 @@ it('keeps the admitted prompt of a long turn and excludes queued and future inpu
   });
 });
 
+it('attributes each native Goal attempt to its own durable input and rejects mixed turns', () => {
+  const first = {
+    id: 'first-goal-message',
+    source: { kind: 'goal', goalId: 'goal-native', revision: 3, round: 1 },
+  };
+  const second = {
+    id: 'second-goal-message',
+    source: { ...first.source, round: 2 },
+  };
+  const notice = {
+    id: 'closing-context',
+    source: { kind: 'tool-goal', form: 'notice' },
+  };
+  const time = { id: 'time-message', source: { kind: 'time-context' } };
+  const schedule = {
+    id: 'scheduled-message',
+    source: { kind: 'schedule' },
+    content: [
+      {
+        type: 'text',
+        text: 'Schedule\nreminder\nreminders_json: [{"schedule_id":"schedule-native"}]',
+      },
+    ],
+  };
+  function attempt(...messages) {
+    const events = [
+      { type: 'turn/start', data: { turn: 1 } },
+      { type: 'user/message', data: first },
+      { type: 'turn/end', data: { turn: 1 } },
+      { type: 'turn/start', data: { turn: 2 } },
+      ...messages.map((data) => ({ type: 'user/message', data })),
+    ].map((event, seq) => ({ ...event, seq }));
+    return readPromptOrigins(
+      events,
+      events.length - 1,
+      2,
+      'assistant',
+      undefined,
+      0,
+      readDirect(promptRoot),
+    );
+  }
+  expect(attempt(time, second, notice)).toEqual({
+    turn: 2,
+    prompts: [],
+    delegated: false,
+    inherited: [],
+    goal: {
+      goalId: 'goal-native',
+      revision: 3,
+      round: 2,
+      messageId: 'second-goal-message',
+      cursor: 5,
+      nativeTurn: 2,
+      nativeTurnStartSequence: 3,
+    },
+  });
+  expect(attempt(userPrompt('human'))?.goal).toBeUndefined();
+  for (const mixed of [userPrompt('human'), schedule, first]) {
+    expect(attempt(mixed, second)).toBeNull();
+    expect(attempt(second, mixed)).toBeNull();
+  }
+});
+
 it('derives the first owned prompt on a native fork without assigning its seeded ancestor prompt', () => {
   const fork = {
     id: 'fork',

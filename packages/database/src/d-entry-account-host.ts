@@ -480,6 +480,24 @@ function executionWriter(
 
 export type DEntryAccountHostWriter = ReturnType<typeof executionWriter>;
 
+/** Only the provider's exact observed job join or physical stop may
+ * retire a Goal when the old Guest can no longer emit its normal close proof. */
+async function recordJoinedGoalHost(
+  tx: TransactionSql,
+  key: DEntryAccountHostKey,
+  receiptId: string,
+) {
+  const { generation, vmId, instanceId, leaseEpoch } = key;
+  await tx`update allrice_d_entry_task_queue
+    set input=input || ${tx.json({ retired: { generation, vmId, instanceId, leaseEpoch, receiptId } })},
+      updated_at=clock_timestamp()
+    where person_id=${key.personId} and organization_id=${key.organizationId}
+      and vm_id=${vmId} and claim_generation=${generation}
+      and claim_instance_id=${instanceId} and claim_epoch=${leaseEpoch}
+      and source='goal' and state in ('reserved','dispatching','running','recovering','uncertain')
+      and not (input ? 'retired')`;
+}
+
 export function createDEntryAccountHostStore(
   sql = getDatabase(),
   clock?: () => Date,
@@ -749,6 +767,7 @@ export function createDEntryAccountHostStore(
             and stop_freeze_owner=${freezeOwner}
           returning person_id`;
         if (!row) denied();
+        if (joined) await recordJoinedGoalHost(tx, key, joined.receiptId);
       });
     },
 
@@ -789,6 +808,8 @@ export function createDEntryAccountHostStore(
           return false;
         if (writeNamespacesStopped)
           await settleDEntryA2WritesAfterVmStop(tx, key, proof.receiptId);
+        if (writeNamespacesStopped || proof.kind === 'job-joined')
+          await recordJoinedGoalHost(tx, key, proof.receiptId);
         if (row.phase === 'stopped') return true;
         await tx`update allrice_d_entry_account_hosts set phase='stopped',
           stop_reason=${row.stopReason ?? 'crash'},stop_receipt=${proof.receiptId}

@@ -46,6 +46,8 @@ export type ModelCallBinding = ModelRouteKey &
       /** Host-attested native schedule message IDs for this root turn. */
       scheduledMessageIds?: readonly string[];
       scheduledOnly?: true;
+      /** Host-attested native Goal input for this exact model attempt. */
+      goal?: Readonly<{ messageId: string; receiptId: string }>;
     }>;
     executionGeneration: string;
     gatewayRelease: string;
@@ -74,6 +76,13 @@ export interface ModelGatewayAuthority {
   assertCall(binding: ModelCallBinding, signal: AbortSignal): Promise<void>;
   /** Holds scheduled authority only until the verified first upstream write. */
   withScheduledDispatch?(
+    binding: ModelCallBinding,
+    signal: AbortSignal,
+    dispatch: (signal: AbortSignal) => Promise<void>,
+    transaction?: Sql,
+  ): Promise<void>;
+  /** Hold this Goal round's current authority until the first upstream write. */
+  withGoalDispatch?(
     binding: ModelCallBinding,
     signal: AbortSignal,
     dispatch: (signal: AbortSignal) => Promise<void>,

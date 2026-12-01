@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import {
+  DEntryGoalMutationSchema,
   DEntryPageRpcRequestSchema,
   sameDEntryIdentity,
   type DEntryAccountDirectory,
@@ -25,6 +26,8 @@ import {
   REMOTE_EVENT_STREAM_PAYLOAD,
 } from '@deepseek-ai/dsh-api-gateway/stream-protocol';
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
+import { TYPERT_REMOTE as TYPERT_COMMANDS } from '@deepseek-ai/dsh-commands/remote';
+import { TYPERT_REMOTE as TYPERT_GOAL } from '@deepseek-ai/dsh-goal/remote';
 import { TYPERT_REMOTE as TYPERT_SCHEDULE } from '@deepseek-ai/dsh-schedule/remote';
 import { clientRequestSchema } from '@deepseek-ai/dsh-client-connection';
 import { isRemoteJsonValue } from '@deepseek-ai/dsh-typert-protocol';
@@ -95,6 +98,20 @@ const localeMutationArgs = z.strictObject({
   ]),
   expectedRevision: z.int().nonnegative().optional(),
 });
+const goalCommandPlan = z.discriminatedUnion('kind', [
+  z.strictObject({
+    kind: z.literal('mutation'),
+    mutation: DEntryGoalMutationSchema,
+  }),
+  z.strictObject({
+    kind: z.literal('pause'),
+    expected: z.strictObject({ id: z.string(), revision: z.int().positive() }),
+  }),
+  z.strictObject({
+    kind: z.literal('native-result'),
+    value: z.json().optional(),
+  }),
+]);
 const streamEndpoints = new Set([
   '$events',
   'session/control',
@@ -939,6 +956,157 @@ export function createProductionAccountCarrier(
               if (presentation) return presentation;
             }
             if (method !== request.endpoint) throw denied();
+            if (method === 'commands/execute') {
+              try {
+                const goals = native.goal;
+                if (!goals) throw denied();
+                const wire = TYPERT_COMMANDS.methods[method];
+                const { args } =
+                  DEntryPageRpcRequestSchema.shape.payload.parse(payload);
+                const { agentId, line, submittedAttachments } = wire
+                  .input({ strict: true })
+                  .create()
+                  .parse(args);
+                const currentRoot = selection;
+                const target = await authorize(context, agentId, signal);
+                if (
+                  submittedAttachments.length > 0 ||
+                  line.length > 4_096 ||
+                  target.rootNativeSessionId !== agentId ||
+                  currentRoot.nativeSessionId !== agentId ||
+                  selection !== currentRoot
+                )
+                  throw denied();
+                const plan = goalCommandPlan.parse(
+                  await goals.command(context, agentId, line, signal, 'plan'),
+                );
+                if (selection !== currentRoot) throw denied();
+                const result =
+                  plan.kind === 'native-result'
+                    ? await goals.command(
+                        context,
+                        agentId,
+                        line,
+                        signal,
+                        'readonly',
+                      )
+                    : plan.kind === 'pause'
+                      ? await goals.pause(
+                          context,
+                          agentId,
+                          plan.expected,
+                          signal,
+                          line,
+                        )
+                      : await goals.mutate(
+                          context,
+                          agentId,
+                          rpcId,
+                          plan.mutation,
+                          signal,
+                          line,
+                        );
+                await native.assertCurrent(context, signal);
+                if (selection !== currentRoot) throw denied();
+                const value = wire.result.create().parse(result);
+                return encodeResult(
+                  rpcId,
+                  value === undefined ? undefined : z.json().parse(value),
+                  [],
+                );
+              } catch (error) {
+                signal.throwIfAborted();
+                return Response.json({
+                  type: 'server-response',
+                  rpcId,
+                  result: { ok: false, error: pageRemoteFailure(error) },
+                });
+              }
+            }
+            if (
+              method === 'goals/get' ||
+              method === 'goals/create' ||
+              method === 'goals/resume' ||
+              method === 'goals/pause'
+            ) {
+              try {
+                const goals = native.goal;
+                if (!goals) throw denied();
+                const wire = TYPERT_GOAL.methods[method];
+                const { args } =
+                  DEntryPageRpcRequestSchema.shape.payload.parse(payload);
+                const requested = wire
+                  .input({ strict: true })
+                  .create()
+                  .parse(args);
+                const id = requested.agentId;
+                const currentRoot = selection;
+                const target = await authorize(context, id, signal);
+                if (
+                  target.rootNativeSessionId !== id ||
+                  currentRoot.nativeSessionId !== id ||
+                  selection !== currentRoot
+                )
+                  throw denied();
+                let result: unknown;
+                if (method === 'goals/get') {
+                  result = (await goals.get(context, id, signal)) ?? undefined;
+                } else if (method === 'goals/create') {
+                  const { request } = TYPERT_GOAL.methods[method]
+                    .input({ strict: true })
+                    .create()
+                    .parse(args);
+                  const goal = await goals.mutate(
+                    context,
+                    id,
+                    rpcId,
+                    DEntryGoalMutationSchema.parse({
+                      operation: 'create',
+                      ...request,
+                    }),
+                    signal,
+                  );
+                  const { id: goalId, revision } = z
+                    .object({ id: z.string(), revision: z.int().positive() })
+                    .parse(goal);
+                  result = { ref: { id: goalId, revision } };
+                } else {
+                  const { ref } = TYPERT_GOAL.methods[method]
+                    .input({ strict: true })
+                    .create()
+                    .parse(args);
+                  result =
+                    method === 'goals/pause'
+                      ? await goals.pause(context, id, ref, signal)
+                      : await goals.mutate(
+                          context,
+                          id,
+                          rpcId,
+                          DEntryGoalMutationSchema.parse({
+                            operation: 'resume',
+                            goalId: ref.id,
+                            revision: ref.revision,
+                          }),
+                          signal,
+                        );
+                }
+                await native.assertCurrent(context, signal);
+                if (selection !== currentRoot) throw denied();
+                const value = wire.result.create().parse(result);
+                return encodeResult(
+                  rpcId,
+                  value === undefined ? undefined : z.json().parse(value),
+                  [],
+                );
+              } catch (error) {
+                signal.throwIfAborted();
+                return Response.json({
+                  type: 'server-response',
+                  rpcId,
+                  result: { ok: false, error: pageRemoteFailure(error) },
+                });
+              }
+            }
             if (method === 'session/selectModel') {
               try {
                 const checked = await invocation(

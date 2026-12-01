@@ -1,0 +1,309 @@
+import { isDeepStrictEqual } from 'node:util';
+import {
+  DEntryGoalCloseReceiptSchema,
+  DEntryGoalMutationReceiptSchema,
+  DEntryGoalRoundReceiptSchema,
+  type DEntryAccountHostKey,
+  type DEntryEmployeeSessionBinding,
+  type DEntryGoalMutation,
+  type DEntryGoalScope,
+  type RequestContext,
+} from '@allrice/contracts';
+import {
+  createDEntryTaskQueue,
+  DataAccessError,
+  type DEntryGoalActivation,
+} from '@allrice/database';
+import type { JsonValue } from '@deepseek-ai/dsh-util-values';
+import { z } from 'zod';
+
+const denied = () => new DataAccessError('authorization_denied');
+type Queue = ReturnType<typeof createDEntryTaskQueue>;
+type GoalRef = Readonly<{ id: string; revision: number }>;
+type Close = 'natural' | 'pause' | 'revoke';
+type GoalResult = { value: JsonValue; commandResult?: JsonValue };
+type Invoke = (
+  command: string,
+  args: object,
+  signal: AbortSignal,
+) => Promise<unknown>;
+
+const mutationReply = z.strictObject({
+  receipt: DEntryGoalMutationReceiptSchema,
+  value: z.json(),
+  commandResult: z.json().optional(),
+});
+const closeReply = z.strictObject({
+  receipt: DEntryGoalCloseReceiptSchema,
+  value: z.json(),
+  commandResult: z.json().optional(),
+});
+const roundReply = z
+  .strictObject({ receipt: DEntryGoalRoundReceiptSchema })
+  .nullable();
+
+/** One orchestrator per A3 Host. Network calls never run inside an A3 writer
+ * callback. The durable reservation and native one-shot permit bracket writes
+ * even if the HTTP caller, Worker, or Guest disappears between the two. */
+export function createAccountGoalRuntime({
+  host,
+  queue,
+  invoke,
+  lifetime,
+}: {
+  host: DEntryAccountHostKey;
+  queue: Queue;
+  invoke: Invoke;
+  lifetime: AbortSignal;
+}) {
+  const closes = new Map<
+    string,
+    {
+      disposition: Close;
+      line?: string;
+      result: Promise<GoalResult | undefined>;
+    }
+  >();
+  const mutating = new Set<string>();
+
+  async function exact(scope: DEntryGoalScope, signal: AbortSignal) {
+    signal.throwIfAborted();
+    const activations = await queue.listGoalActivations(host, {
+      nativeSessionId: scope.nativeSessionId,
+    });
+    const activation = activations.find((row) =>
+      isDeepStrictEqual(row.scope, scope),
+    );
+    if (!activation) throw denied();
+    return activation;
+  }
+
+  async function close(
+    activation: DEntryGoalActivation,
+    disposition: Close,
+    signal: AbortSignal,
+    expected?: GoalRef,
+    line?: string,
+  ) {
+    const scope = activation.scope;
+    if (
+      expected &&
+      (activation.mutation?.goalId !== expected.id ||
+        activation.mutation.revision !== expected.revision)
+    )
+      throw denied();
+    const prior = closes.get(scope.executionId);
+    if (prior) {
+      if (disposition === 'natural') return prior.result;
+      const result = await prior.result.catch(() => undefined);
+      if (
+        result !== undefined &&
+        prior.disposition === disposition &&
+        prior.line === line
+      )
+        return result;
+    }
+    signal.throwIfAborted();
+    const closing = (async () => {
+      if (
+        disposition !== 'natural' &&
+        !(await queue.fenceGoalClose(host, activation))
+      )
+        throw denied();
+      const raw = await invoke(
+        'goal-close',
+        {
+          scope,
+          disposition,
+          ...(expected && { expected }),
+          ...(line && { line }),
+        },
+        signal,
+      );
+      if (raw === null && disposition === 'natural') return;
+      const { receipt, value, commandResult } = closeReply.parse(raw);
+      if (!isDeepStrictEqual(receipt.scope, scope)) throw denied();
+      // settleGoal persists positive evidence even while A5 is still
+      // settling; the observer will recheck that evidence without re-playing.
+      if ((await queue.settleGoal(host, activation, receipt)) === 'unverified')
+        throw denied();
+      return { value, commandResult };
+    })();
+    closes.set(scope.executionId, { disposition, line, result: closing });
+    try {
+      return await closing;
+    } finally {
+      if (closes.get(scope.executionId)?.result === closing)
+        closes.delete(scope.executionId);
+    }
+  }
+
+  return {
+    async mutate(
+      context: RequestContext,
+      binding: DEntryEmployeeSessionBinding,
+      requestId: string,
+      mutation: DEntryGoalMutation,
+      signal: AbortSignal,
+      line?: string,
+    ) {
+      const active = AbortSignal.any([signal, lifetime]);
+      const activation = await queue.reserveGoal(
+        host,
+        context,
+        binding,
+        { requestId, mutation },
+        active,
+      );
+      if (!activation) throw denied();
+      const { scope } = activation;
+      mutating.add(scope.executionId);
+      let result: z.infer<typeof mutationReply>;
+      try {
+        const raw = await invoke(
+          'goal-mutate',
+          { scope, mutation, ...(line && { line }) },
+          lifetime,
+        );
+        result = mutationReply.parse(raw);
+        if (
+          (line !== undefined && result.commandResult === undefined) ||
+          !isDeepStrictEqual(result.receipt.scope, scope) ||
+          !(await queue.recordGoalMutation(host, activation, result.receipt))
+        )
+          throw denied();
+      } catch (error) {
+        // Once the reservation commits a missing response is not evidence
+        // that the mutation failed. Try the original Guest's joined close.
+        if (!lifetime.aborted)
+          await close(activation, 'revoke', lifetime).catch(() => {});
+        throw error;
+      } finally {
+        mutating.delete(scope.executionId);
+      }
+      active.throwIfAborted();
+      return line === undefined ? result.value : result.commandResult;
+    },
+    async authorize(
+      scope: DEntryGoalScope,
+      mutation: DEntryGoalMutation,
+      signal: AbortSignal,
+    ) {
+      const row = await exact(scope, signal);
+      if (!isDeepStrictEqual(row.request, mutation)) throw denied();
+      await queue.assertGoalActivationCurrent(host, row, signal);
+    },
+    async authorizeRound(scope: DEntryGoalScope, signal: AbortSignal) {
+      const row = await exact(scope, signal);
+      if (
+        !row.mutation ||
+        !(await queue.readGoalActivationCurrent(host, row, signal))
+      )
+        throw denied();
+    },
+    async recordMutation(
+      scope: DEntryGoalScope,
+      receipt: z.infer<typeof DEntryGoalMutationReceiptSchema>,
+      signal: AbortSignal,
+    ) {
+      const row = await exact(scope, signal);
+      if (
+        !isDeepStrictEqual(receipt.scope, scope) ||
+        !(await queue.recordGoalMutation(host, row, receipt, signal))
+      )
+        throw denied();
+    },
+    async pause(
+      context: RequestContext,
+      binding: DEntryEmployeeSessionBinding,
+      expected: GoalRef,
+      signal: AbortSignal,
+      line?: string,
+    ) {
+      signal.throwIfAborted();
+      const [ticket] = await queue.listGoalActivations(host, {
+        nativeSessionId: binding.nativeSessionId,
+      });
+      if (
+        !ticket ||
+        ticket.scope.employeeInstanceId !== binding.employeeInstanceId ||
+        ticket.scope.loginSessionId !== context.sessionId ||
+        !(await queue.readGoalActivationCurrent(host, ticket, signal))
+      )
+        throw denied();
+      const result = await close(ticket, 'pause', lifetime, expected, line);
+      signal.throwIfAborted();
+      if (!result || (line !== undefined && result.commandResult === undefined))
+        throw denied();
+      return line === undefined ? result.value : result.commandResult;
+    },
+    async observe(signal: AbortSignal, enabled: boolean) {
+      await queue.settleRetiredGoals(host, signal);
+      const tasks = await queue.listGoalActivations(host);
+      await Promise.allSettled(
+        tasks.map(async (task) => {
+          signal.throwIfAborted();
+          const current =
+            enabled &&
+            (await queue.readGoalActivationCurrent(host, task, signal));
+          if (current && mutating.has(task.scope.executionId)) return;
+          await close(task, current ? 'natural' : 'revoke', signal);
+        }),
+      );
+      signal.throwIfAborted();
+    },
+    async readRound(
+      id: string,
+      attempt: {
+        kind: 'assistant' | 'compaction';
+        goalId: string;
+        revision: number;
+        round: number;
+        messageId: string;
+        cursor: number;
+        nativeTurn: number;
+        nativeTurnStartSequence: number;
+        nativeAttemptId: string;
+        nativeAttemptCursor: number;
+        nativeInstanceId: string;
+      },
+      signal: AbortSignal,
+    ) {
+      const reply = roundReply.parse(
+        await invoke(
+          'goal-round',
+          {
+            id,
+            kind: attempt.kind,
+            nativeAttemptId: attempt.nativeAttemptId,
+            cursor: attempt.nativeAttemptCursor,
+            turn: attempt.nativeTurn,
+          },
+          signal,
+        ),
+      );
+      if (!reply) return null;
+      const { receipt } = reply;
+      if (
+        receipt.scope.nativeSessionId !== id ||
+        receipt.goalId !== attempt.goalId ||
+        receipt.revision !== attempt.revision ||
+        receipt.round !== attempt.round ||
+        receipt.messageId !== attempt.messageId ||
+        receipt.cursor !== attempt.cursor ||
+        receipt.nativeTurn !== attempt.nativeTurn ||
+        receipt.nativeTurnStartSequence !== attempt.nativeTurnStartSequence
+      )
+        throw denied();
+      const ticket = await exact(receipt.scope, signal);
+      if (!(await queue.recordGoalRound(host, ticket, receipt, signal)))
+        throw denied();
+      return {
+        ...receipt,
+        nativeAttemptId: attempt.nativeAttemptId,
+        nativeAttemptCursor: attempt.nativeAttemptCursor,
+        nativeInstanceId: attempt.nativeInstanceId,
+      };
+    },
+  };
+}

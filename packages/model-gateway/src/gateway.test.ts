@@ -9,7 +9,7 @@ import {
 } from '@deepseek-ai/dsh-llm';
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm';
 import { ModelGatewayError } from './contract.ts';
-import type { GatewayProvider } from './contract.ts';
+import type { GatewayProvider, ModelGatewayAuthority } from './contract.ts';
 import { withGatewayAuthTransaction } from './transport.ts';
 import { createOwnedModelTransport } from './owned-transport.ts';
 import { DEEPSEEK_CHAT_URL, DEEPSEEK_RESPONSES_URL } from './deepseek-api.ts';
@@ -138,6 +138,61 @@ async function memoryProvider(endpoint: string) {
   cleanup.push(() => owner.close());
   return { ...native.provider, fetchOwned: owner.fetchOwned };
 }
+it.each([false, true])(
+  'holds the Goal receipt through the first provider write (fenced %s)',
+  async (fenced) => {
+    const upstream = await upstreamFixture();
+    cleanup.push(upstream.close);
+    const provider = await memoryProvider(upstream.url);
+    const store = new FixtureStore();
+    const binding = modelBinding();
+    const goal = {
+      messageId: 'native-goal-message',
+      receiptId: 'native-goal-receipt',
+    };
+    let active = true;
+    store.beforeStart = async () => {
+      active = !fenced;
+    };
+    const withGoalDispatch = vi.fn<
+      NonNullable<ModelGatewayAuthority['withGoalDispatch']>
+    >(async (selected, signal, dispatch) => {
+      expect(selected.native.goal).toEqual(goal);
+      if (!active) throw new ModelGatewayError('AUTHORIZATION_DENIED');
+      await dispatch(signal);
+    });
+    const withScheduledDispatch = vi.fn();
+    const f = await gatewayFixture({
+      provider,
+      store,
+      binding: { ...binding, native: { ...binding.native, goal } },
+      authority: {
+        async assertCall(_binding, signal) {
+          signal.throwIfAborted();
+        },
+        withGoalDispatch,
+        withScheduledDispatch,
+        async authorizeUsage(context) {
+          return {
+            personId: context.actor.id,
+            organizationId: context.organizationId,
+          };
+        },
+        async confirmOwnerStopped() {
+          throw new ModelGatewayError('AUTHORIZATION_DENIED');
+        },
+      },
+    });
+    cleanup.push(f.close);
+    await f.collect();
+    expect(withGoalDispatch).toHaveBeenCalledTimes(1);
+    expect(withScheduledDispatch).not.toHaveBeenCalled();
+    expect(upstream.requests).toHaveLength(fenced ? 0 : 1);
+    expect([...store.rows.values()]).toMatchObject([
+      { dispatchObserved: !fenced },
+    ]);
+  },
+);
 it('hashes the same trusted context that reaches the provider, and refuses stale context before claiming', async () => {
   const sent = vi.fn();
   const store = new FixtureStore();

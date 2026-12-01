@@ -42,6 +42,7 @@ export function createAccountTaskRuntime(input: {
   store: ReturnType<typeof createDEntryAccountHostStore>;
   ports: NativeTaskPorts;
   businessProof: AccountBusinessProof;
+  observeGoalWork?(signal: AbortSignal): Promise<void>;
   authorizePrompt(
     context: RequestContext,
     sessionId: string,
@@ -112,6 +113,29 @@ export function createAccountTaskRuntime(input: {
   })();
   void done.catch((error: unknown) => closing.abort(error));
 
+  const observeGoalWork = input.observeGoalWork;
+  const goalObservation = (async () => {
+    if (!observeGoalWork) return;
+    while (!lifetime.aborted) {
+      try {
+        await observeGoalWork(lifetime);
+      } catch (error) {
+        if (
+          !lifetime.aborted &&
+          !(error instanceof DEntryAccountHostFenceError)
+        )
+          throw error;
+      }
+      if (!lifetime.aborted)
+        await delay(1_000, undefined, { signal: lifetime, ref: false }).catch(
+          (error: unknown) => {
+            if (!lifetime.aborted) throw error;
+          },
+        );
+    }
+  })();
+  void goalObservation.catch((error: unknown) => closing.abort(error));
+
   function address(sessionId: string) {
     const { organizationId, personId, vmId } = input.host;
     return { organizationId, personId, vmId, nativeSessionId: sessionId };
@@ -124,7 +148,12 @@ export function createAccountTaskRuntime(input: {
     finish: dispatcher.finish,
     async close() {
       closing.abort();
-      await done;
+      const [dispatcher, goals] = await Promise.allSettled([
+        done,
+        goalObservation,
+      ]);
+      if (dispatcher.status === 'rejected') throw dispatcher.reason;
+      if (goals.status === 'rejected') throw goals.reason;
     },
     enqueueSchedule(
       sessionId: string,

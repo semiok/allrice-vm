@@ -490,6 +490,11 @@ export function createModelGateway(options: {
                 binding.provider === 'openai-codex'
                   ? options.authority.withAccountModelDispatch
                   : undefined;
+              const nativeDispatch = binding.native.goal
+                ? options.authority.withGoalDispatch?.bind(options.authority)
+                : options.authority.withScheduledDispatch?.bind(
+                    options.authority,
+                  );
               transport = createMeteredTransport({
                 ...options,
                 provider,
@@ -498,19 +503,15 @@ export function createModelGateway(options: {
                 signal,
                 assertCurrent,
                 activate,
-                withScheduledDispatch: options.authority.withScheduledDispatch
+                withFirstWriteAuthority: nativeDispatch
                   ? (active, dispatch, transaction) =>
-                      options.authority.withScheduledDispatch!(
-                        binding,
-                        active,
-                        dispatch,
-                        transaction,
-                      )
+                      nativeDispatch(binding, active, dispatch, transaction)
                   : undefined,
                 withContextCurrent:
                   trustedContext === undefined &&
                   !references &&
                   !binding.native.scheduledMessageIds &&
+                  !binding.native.goal &&
                   !accountDispatch
                     ? undefined
                     : async (active, authority, dispatch) => {

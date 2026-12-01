@@ -34,6 +34,7 @@ import type {
   DEntryScopeIssue,
 } from '@allrice/d-entry-principal/types';
 import {
+  DEntryGoalRoundReceiptSchema,
   UuidSchema,
   type DEntryIdentity,
   type RequestContext,
@@ -144,6 +145,18 @@ const scheduledMessages = z
   );
 
 export type NativeScheduledMessage = z.infer<typeof scheduledMessages>[number];
+
+const goalModelInput = DEntryGoalRoundReceiptSchema.pick({
+  goalId: true,
+  revision: true,
+  round: true,
+  messageId: true,
+  cursor: true,
+  nativeTurn: true,
+  nativeTurnStartSequence: true,
+});
+
+export type NativeGoalModelInput = z.infer<typeof goalModelInput>;
 
 const nativePrompts = z
   .array(NativePromptOccurrenceSchema)
@@ -2031,7 +2044,9 @@ export async function openNativeWebOwner(input: {
                     ? address.sessionId
                     : address.childSessionId,
                 purpose: kind,
-                ...(kind === 'assistant' && { nativeAttemptId: attempt.id }),
+                ...(kind !== 'session-title' && {
+                  nativeAttemptId: attempt.id,
+                }),
                 cursor: attempt.cursor,
                 turn: attempt.turn,
               }),
@@ -2044,6 +2059,7 @@ export async function openNativeWebOwner(input: {
               sourceTurn?: unknown;
               prompts?: unknown;
               scheduled?: unknown;
+              goal?: unknown;
               rootSessionId?: unknown;
               delegated?: unknown;
               inheritedPromptIndexes?: unknown;
@@ -2054,6 +2070,7 @@ export async function openNativeWebOwner(input: {
             const scheduled = scheduledMessages
               .optional()
               .safeParse(value?.scheduled);
+            const goal = goalModelInput.optional().safeParse(value?.goal);
             const inherited = z
               .array(z.number().int().nonnegative())
               .max(64)
@@ -2064,7 +2081,8 @@ export async function openNativeWebOwner(input: {
               !/^[A-Za-z0-9_-]{43}$/.test(value.recipient) ||
               Object.keys(value).length !==
                 (Object.hasOwn(value, 'observation') ? 8 : 7) +
-                  (Object.hasOwn(value, 'scheduled') ? 1 : 0) ||
+                  (Object.hasOwn(value, 'scheduled') ? 1 : 0) +
+                  (Object.hasOwn(value, 'goal') ? 1 : 0) ||
               !Number.isSafeInteger(value.sourceTurn) ||
               (attempt.turn !== null && value.sourceTurn !== attempt.turn) ||
               typeof value.rootSessionId !== 'string' ||
@@ -2076,7 +2094,15 @@ export async function openNativeWebOwner(input: {
               (address.kind === 'subagent' && !value.delegated) ||
               !prompts.success ||
               !scheduled.success ||
-              (scheduled.data
+              !goal.success ||
+              (goal.data &&
+                (scheduled.data !== undefined ||
+                  prompts.data.length !== 0 ||
+                  value.observation != null ||
+                  goal.data.nativeTurn !== attempt.turn ||
+                  goal.data.nativeTurnStartSequence >= goal.data.cursor ||
+                  goal.data.cursor > attempt.cursor)) ||
+              (scheduled.data || goal.data
                 ? kind === 'session-title' ||
                   address.kind !== 'session' ||
                   value.delegated
@@ -2094,7 +2120,7 @@ export async function openNativeWebOwner(input: {
             const references = new Set(inherited.data);
             if (
               references.size !== inherited.data.length ||
-              (scheduled.data && inherited.data.length !== 0) ||
+              ((scheduled.data || goal.data) && inherited.data.length !== 0) ||
               inherited.data.some((index) => index >= prompts.data.length) ||
               prompts.data.some((prompt, index) => {
                 if (references.has(index))
@@ -2112,7 +2138,11 @@ export async function openNativeWebOwner(input: {
               throw new PersonVmError('PROVIDER_FAILED');
             return {
               ...attempt,
-              id: kind === 'assistant' ? attempt.id : id.data,
+              id: kind === 'assistant' || goal.data ? attempt.id : id.data,
+              ...(goal.data && {
+                goal: goal.data,
+                ...(kind === 'compaction' && { managedAttemptId: id.data }),
+              }),
               recipient: value.recipient,
               sourceTurn: value.sourceTurn as number,
               rootSessionId: value.rootSessionId,
@@ -2224,6 +2254,8 @@ export async function openNativeWebOwner(input: {
           parentSessionId?: string | null;
           forkedFromNativeSessionId?: string;
           scheduledMessageIds?: readonly string[];
+          goal?: NativeGoalModelInput;
+          nativeAttemptId?: string;
         },
         assertCurrent: (active: AbortSignal) => Promise<void>,
         caller: AbortSignal,
