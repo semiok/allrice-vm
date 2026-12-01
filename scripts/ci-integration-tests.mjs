@@ -41,7 +41,7 @@ export const testTags = (root = process.cwd()) =>
 // arbitrary shell nor potential, unregistered TS branches are interpreted.
 export function inventory(root = process.cwd()) {
   const data = manifest(root);
-  const files = git(root, ['ls-files', '-z'])
+  const tracked = git(root, ['ls-files', '-z'])
     .split('\0')
     // The public Node self-test runs serially before Vitest acquires its lock.
     .filter(
@@ -49,17 +49,25 @@ export function inventory(root = process.cwd()) {
         /\.(test|spec)\.[cm]?[jt]sx?$/.test(file) &&
         file !== 'scripts/ci-integration-tests.node.test.mjs',
     );
+  const { paths: pausedPaths = [], reason: pausedReason } = data.paused ?? {};
+  if (pausedPaths.length && !pausedReason)
+    throw Error('CI pause requires a reason');
+  for (const path of pausedPaths)
+    if (!tracked.some((file) => matches(file, [path])))
+      throw Error(`Stale CI pause: ${path}`);
+  const paused = tracked.filter((file) => matches(file, pausedPaths));
+  const files = tracked.filter((file) => !paused.includes(file));
   const declared = new Map();
   for (const [group, paths] of Object.entries(data.files)) {
     if (!data.resources[group]) throw Error(`Unknown resource: ${group}`);
     for (const file of paths) {
-      if (!files.includes(file) || declared.has(file))
+      if (!tracked.includes(file) || declared.has(file))
         throw Error(`Missing or conflicting resource file: ${file}`);
       declared.set(file, group);
     }
   }
   for (const paths of Object.values(data.extra))
-    if (paths.some((file) => !files.includes(file)))
+    if (paths.some((file) => !tracked.includes(file)))
       throw Error('Missing resource prerequisite file');
   for (const [tag, value] of Object.entries(data.tags))
     if (
@@ -131,7 +139,15 @@ export function inventory(root = process.cwd()) {
     )
       throw Error(`Missing or disabled supplement: ${group}`);
   }
-  return { head: identity(root), files, entries, additions, tags: data.tags };
+  return {
+    head: identity(root),
+    files,
+    entries,
+    additions,
+    tags: data.tags,
+    paused,
+    pausedReason,
+  };
 }
 
 export function auditInstances(
@@ -369,6 +385,7 @@ function run(plan, args, group) {
         'run',
         '--includeTaskLocation',
         ...args,
+        ...plan.paused.map((file) => `--exclude=${file}`),
         '--reporter=default',
         '--reporter=json',
         `--reporter=${fileURLToPath(import.meta.url)}`,

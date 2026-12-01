@@ -69,6 +69,7 @@ function fixture(files, options = {}) {
       rules: { db: ['packages/database/'], browser: ['apps/web/'] },
       files: options.files ?? {},
       extra: options.extra ?? {},
+      paused: options.paused,
       tags: { ...tags, ...options.tags },
     }),
   );
@@ -111,6 +112,20 @@ function fixture(files, options = {}) {
   ]);
   return root;
 }
+
+it('lists paused files separately from every CI resource plan', () => {
+  const root = fixture(
+    { [db]: '', 'packages/database/src/other.integration.test.ts': '' },
+    { paused: { paths: [db], reason: 'A capability is temporarily paused' } },
+  );
+  const plan = inventory(root);
+  assert.deepEqual(plan.paused, [db]);
+  assert.ok(!plan.files.includes(db));
+  assert.ok(!plan.entries.some(({ file }) => file === db));
+  assert.deepEqual(plan.additions.db, [
+    'packages/database/src/other.integration.test.ts',
+  ]);
+});
 async function execute(root, group, args = [], env = {}, timeout = 20000) {
   const child = spawn(
     process.execPath,

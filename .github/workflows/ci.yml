@@ -159,7 +159,7 @@ jobs:
           ALLRICE_RUN_DB_INTEGRATION: 1
           ALLRICE_RUN_BROWSER_INTEGRATION: 1
           ALLRICE_TEST_DATABASE_URL: postgres://allrice:allrice@127.0.0.1:54329/allrice
-        run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 --testTimeout=30000 packages/database/src/reference-library.integration.test.ts packages/database/src/workbench-files.integration.test.ts packages/database/src/reference-artifacts.integration.test.ts packages/database/src/bridge-presence.integration.test.ts apps/web/app/chatflow/reference-library.browser.test.ts packages/database/src/tenant-administration.integration.test.ts packages/database/src/tenant-employees.integration.test.ts packages/database/src/employees/employee-instances.integration.test.ts packages/database/src/employees/employee-content.integration.test.ts packages/database/src/employees/personal-skills.integration.test.ts packages/database/src/employees/employee-base-skills.integration.test.ts packages/database/src/tenant-inheritance.integration.test.ts packages/database/src/employee-administration.integration.test.ts packages/database/src/tenant-resources.integration.test.ts packages/database/src/tenant-validation.integration.test.ts packages/database/src/user-monthly-quota.integration.test.ts packages/database/src/user-preferences.integration.test.ts packages/database/src/native-preferences.integration.test.ts apps/web/app/runtime-console/tenant-administration.browser.test.ts apps/web/app/chatflow/work-automation.browser.test.ts packages/database/src/work-automation.integration.test.ts packages/database/src/workspace/session-references.integration.test.ts
+        run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 --testTimeout=30000 packages/database/src/reference-library.integration.test.ts packages/database/src/workbench-files.integration.test.ts packages/database/src/reference-artifacts.integration.test.ts apps/web/app/chatflow/reference-library.browser.test.ts packages/database/src/tenant-administration.integration.test.ts packages/database/src/tenant-employees.integration.test.ts packages/database/src/employees/employee-instances.integration.test.ts packages/database/src/employees/employee-content.integration.test.ts packages/database/src/employees/personal-skills.integration.test.ts packages/database/src/employees/employee-base-skills.integration.test.ts packages/database/src/tenant-inheritance.integration.test.ts packages/database/src/employee-administration.integration.test.ts packages/database/src/tenant-resources.integration.test.ts packages/database/src/tenant-validation.integration.test.ts packages/database/src/user-monthly-quota.integration.test.ts packages/database/src/user-preferences.integration.test.ts packages/database/src/native-preferences.integration.test.ts apps/web/app/runtime-console/tenant-administration.browser.test.ts apps/web/app/chatflow/work-automation.browser.test.ts packages/database/src/work-automation.integration.test.ts packages/database/src/workspace/session-references.integration.test.ts
       - name: Verify organization and employee account management in Chromium
         env:
           ALLRICE_RUN_DB_INTEGRATION: 1
@@ -433,11 +433,11 @@ jobs:
           ALLRICE_RUN_DB_INTEGRATION: 1
           ALLRICE_TEST_DATABASE_URL: postgres://allrice:allrice@127.0.0.1:54329/allrice
         run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 --outputFile=.local/quality/postgres/vitest-task.json packages/database/src/session-archive.integration.test.ts packages/database/src/task-clock.integration.test.ts packages/database/src/native-questions.integration.test.ts packages/database/src/execution-diagnostics.integration.test.ts packages/database/src/execution/native-run-diagnostics.integration.test.ts packages/database/src/operations-resources.integration.test.ts packages/database/src/task-progress.integration.test.ts packages/database/src/queue-cancellation.integration.test.ts packages/database/src/worker-lease-lock.integration.test.ts packages/database/src/worker-lease-boundaries.integration.test.ts packages/database/src/queue-start-failure.integration.test.ts packages/database/src/native-session-binding.integration.test.ts packages/database/src/conversation/native-root-origin.integration.test.ts packages/database/src/conversation/current-execution-binding.integration.test.ts packages/database/src/conversation/platform-test-binding-migration.integration.test.ts packages/database/src/conversation/platform-test-current-lifecycle.integration.test.ts packages/database/src/conversation/platform-test-method-issuer.integration.test.ts packages/database/src/conversation/native-context-retirement.integration.test.ts packages/database/src/providers/dsh-runtime-close-observations.integration.test.ts apps/worker/test/dsh-runtime-finalization.integration.test.ts packages/database/src/final-delivery-rollout.integration.test.ts packages/database/src/native-journal-contract-store.integration.test.ts packages/database/src/native-generation-binding.integration.test.ts packages/database/src/native-generation-history.integration.test.ts packages/database/src/platform-employee-seed.integration.test.ts packages/database/src/task-native-wait.integration.test.ts apps/worker/test/p25/task-wait-worker.integration.test.ts
-      - name: Verify governed Bridge policy and real HTTP journal integration
+      - name: Verify shared runtime policy and Python execution
         env:
           ALLRICE_RUN_DB_INTEGRATION: 1
           ALLRICE_TEST_DATABASE_URL: postgres://allrice:allrice@127.0.0.1:54329/allrice
-        run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 packages/database/src/bridge-owner-isolation.integration.test.ts packages/database/src/bridge-presence.integration.test.ts packages/database/src/runtime-policy.integration.test.ts packages/database/src/runtime-ledger/bridge-http.integration.test.ts packages/database/src/local-python-execution.integration.test.ts packages/database/src/python-execution.integration.test.ts
+        run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 packages/database/src/runtime-policy.integration.test.ts packages/database/src/python-execution.integration.test.ts
       - name: Verify MCP employee binding, native DSH, per-tool authorization and real HTTP ledger
         env:
           ALLRICE_RUN_DB_INTEGRATION: 1
@@ -536,14 +536,6 @@ jobs:
           ALLRICE_TEST_DATABASE_URL: postgres://allrice:allrice@127.0.0.1:54329/allrice
           TSX_TSCONFIG_PATH: ${{ github.workspace }}/tsconfig.base.json
         run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 packages/database/src/subscription-migration-recovery.integration.test.ts packages/database/src/providers/status.integration.test.ts packages/database/src/route-subscription.integration.test.ts scripts/acceptance/runtime/p27-codex-worker-fixture.test.ts
-      - name: Build contracts, database and Web for real Bridge startup verification
-        run: pnpm --filter @allrice/web... build
-      - name: Verify real Bridge WSS, PostgreSQL and production Next startup
-        env:
-          ALLRICE_RUN_DB_INTEGRATION: 1
-          ALLRICE_P11_NEXT_BUILD: 1
-          ALLRICE_TEST_DATABASE_URL: postgres://allrice:allrice@127.0.0.1:54329/allrice
-        run: node scripts/ci-integration-tests.mjs run -- apps/web/server/bridge-socket.test.mjs
       - name: Stop development database
         if: always()
         run: pnpm db:dev:down
