@@ -343,7 +343,6 @@ export function nativeWebTransport(
         bounds.credential,
         bounds.streamBody,
       );
-      let upload: Promise<void> | undefined;
       call.on('error', fail);
       call.once('close', () => {
         void (async () => {
@@ -362,7 +361,7 @@ export function nativeWebTransport(
             });
         })();
       });
-      upload = send()?.catch((error: unknown) => {
+      const upload = send()?.catch((error: unknown) => {
         fail(error);
       });
     });
