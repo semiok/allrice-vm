@@ -40,6 +40,10 @@ it('requires the whole validate file inventory exactly once', () => {
   ].sort();
   assert.equal(validationShard(files[0]), 'native');
   assert.equal(validationShard(files[1]), 'native');
+  assert.equal(
+    validationShard('apps/worker/src/native-schedule-once.test.ts'),
+    'native',
+  );
   const receipts = {};
   for (const shard of validationShards) {
     const artifact = shardArtifact('validate', shard, 1);

@@ -14,7 +14,7 @@ export function validationShard(file) {
     /^(?:apps\/worker\/(?:dsh|test|src\/(?:d-entry|native-web))|packages\/(?:person-vm|d-entry-principal|dsh-native-history-source))\//.test(
       file,
     ) ||
-    /(?:[.-]native(?:[.-]|$)|\/dsh-[^/]*\.test\.)/.test(file)
+    /(?:[/.-]native(?:[.-]|$)|\/dsh-[^/]*\.test\.)/.test(file)
   )
     return 'native';
   const bucket = createHash('sha256').update(file).digest()[0] % 3;

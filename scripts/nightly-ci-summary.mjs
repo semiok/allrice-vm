@@ -26,7 +26,11 @@ const nightlyRepository = 'semiok/allrice-vm';
 const nightlyRepositoryId = 1469490636;
 const collectionGates = gates.filter((gate) => gate !== 'compose-smoke');
 const gateForShard = (name) =>
-  Object.keys(integrationShards).find((gate) => name.startsWith(gate + ' / '));
+  name === 'ci-build-inputs'
+    ? 'validate'
+    : Object.keys(integrationShards).find((gate) =>
+        name.startsWith(gate + ' / '),
+      );
 const save = (path, data) =>
   writeFileSync(path, JSON.stringify(data, null, 2) + '\n');
 const checksum = (bytes) =>
@@ -148,8 +152,7 @@ export function summarize({
       (item) =>
         (item === job ||
           gateForShard(item.name) === gate ||
-          (gate === 'validate' &&
-            ['pr-scope', 'ci-build-inputs'].includes(item.name))) &&
+          (gate === 'validate' && item.name === 'pr-scope')) &&
         item.run_attempt === 1 &&
         item.run_id === trigger.id &&
         item.head_sha === trigger.head_sha,

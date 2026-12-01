@@ -574,6 +574,13 @@ it.each([
             ? 'Build all workspace production packages'
             : nodeStep,
       );
+    const logJobId = mode === 'build-log' ? 75 : 0;
+    if (mode === 'build-log') {
+      const validate = data.jobs[0];
+      data.jobs.push({ ...validate, id: logJobId, name: 'ci-build-inputs' });
+      validate.conclusion = 'skipped';
+      validate.steps = [];
+    }
     writeFileSync(
       join(root, 'job.log'),
       mode === 'python-log'
@@ -666,7 +673,9 @@ it.each([
       );
       if (mode !== 'logs-api')
         expect(
-          readFileSync(join(root, '.local/nightly-ci/job-logs/0.log')),
+          readFileSync(
+            join(root, `.local/nightly-ci/job-logs/${logJobId}.log`),
+          ),
         ).toEqual(readFileSync(join(root, 'job.log')));
       else
         expect(result.evidenceProblems.join(' ')).toContain(
