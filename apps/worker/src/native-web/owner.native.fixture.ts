@@ -396,11 +396,11 @@ export async function setupNativeWebFixture(
        export const inject = ['tools', 'shellEnv', 'userQuestions'];
        export async function apply(ctx, config) {
          const modules = await loadAccountEmployeeToolModules(${JSON.stringify(cliPath)});
-         ctx.provide('allriceAccountWorkspaceScope', {
-           permits: (identity) => config.employees.some(({ employeeInstanceId, workspaceId }) =>
-             employeeInstanceId === identity.employeeInstanceId && workspaceId === identity.workspaceId),
-         });
          if (${isolated.nativeMemoryEnabled === true}) {
+           ctx.provide('allriceAccountWorkspaceScope', {
+             permits: (identity) => config.employees.some(({ employeeInstanceId, workspaceId }) =>
+               employeeInstanceId === identity.employeeInstanceId && workspaceId === identity.workspaceId),
+           });
            const lifetime = new AbortController();
            ctx.on('dispose', () => lifetime.abort());
            const admitMemoryTools = await installAccountEmployeeTools(ctx, {
@@ -417,6 +417,13 @@ export async function setupNativeWebFixture(
          await ctx.plugin(createAccountShellExecutor(modules.shell, new AsyncLocalStorage(), {
            async run() { throw Error('No Linux execution in the account startup fixture'); },
          }));
+         // Match the single enrolled fixture employee without Linux provisioning.
+         const employee = ${JSON.stringify(principalProfile)};
+         ctx.provide('allriceAccountWorkspaceScope', {
+           async permits(identity) {
+             return Object.entries(employee).every(([key, value]) => identity[key] === value);
+           },
+         });
          ctx.provide('allriceAccountGuestReady', true);
        }`,
       { mode: 0o600 },
