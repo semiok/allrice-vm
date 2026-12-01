@@ -1483,6 +1483,7 @@ export function createProductionStageAAccountControl(input: {
     const goalQueue = createDEntryTaskQueue(undefined, input.store, {
       requireCutover: true,
     });
+    let inspectPriorGoals = true;
     entry.tasks = createAccountTaskRuntime({
       host: entry.host,
       store: input.store,
@@ -1494,7 +1495,13 @@ export function createProductionStageAAccountControl(input: {
               signal,
               input.configuration.nativeGoalEnabled === true,
             );
-          else await goalQueue.settleRetiredGoals(entry.host, signal);
+          else if (inspectPriorGoals) {
+            await goalQueue.settleRetiredGoals(entry.host, signal);
+            const tasks = await goalQueue.listGoalActivations(entry.host, {
+              previousGenerations: true,
+            });
+            inspectPriorGoals = tasks.length > 0;
+          }
         } catch (error) {
           // Missing family-join evidence leaves A3/A4 fenced. The same
           // observer retries while this Host still serves the account.

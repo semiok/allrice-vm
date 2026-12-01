@@ -346,13 +346,13 @@ export async function withDEntryBusinessAuthority<T>(
     } else if (source.kind === 'goal') {
       const receipt = DEntryGoalModelReceiptSchema.parse(source.receipt);
       if (!sameDEntryAccountVm(receipt.scope.host, host)) return deny();
-      await assertDEntryAccountHostWriter(tx, receipt.scope.host, true);
       if (
         !(await readLockedDEntryGoalModelAdmission(
           tx,
           receipt.scope.host,
           session,
           receipt,
+          true,
         ))
       )
         return deny();

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
+import { Writable } from 'node:stream';
 import { pathToFileURL } from 'node:url';
 import type {
   DEntryEmployeeSessionBinding,
@@ -10,6 +11,7 @@ import AgentRegistry, { agentEvents, type Agent } from '@deepseek-ai/dsh-agent';
 import CommandRuntime, { parseCommand } from '@deepseek-ai/dsh-commands';
 import { GoalService } from '@deepseek-ai/dsh-goal';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
+import { LlmAttemptId } from '@deepseek-ai/dsh-llm/brand';
 import { createScope } from '@deepseek-ai/dsh-scope';
 import SessionStore, {
   SessionId,
@@ -85,12 +87,12 @@ async function fixture(
   };
   ctx.provide('agentPresets', {
     composedPreset: () => preset,
-  } as Context['agentPresets']);
+  } as unknown as Context['agentPresets']);
   ctx.sessionProjections.register({
     key: 'agentPreset',
     stateVersion: 1,
-    stateSchema: z.literal(preset),
-    init: () => preset,
+    stateSchema: z.string().nullable(),
+    init: (): string | null => preset,
     apply: (state) => state,
   });
   const session = ctx.sessions.create(scope.nativeSessionId as SessionId, {
@@ -112,7 +114,7 @@ async function fixture(
   await ctx.agents.register(agent);
   ctx.provide('sessionController', {
     resolveAgent: async () => ({ agent }),
-  } as Context['sessionController']);
+  } as unknown as Context['sessionController']);
 
   let stored: readonly SessionEvent[] = [];
   ctx.on('session/flush', (subject) => {
@@ -293,8 +295,10 @@ it('binds the round to its durable message and live native assistant attempt', a
       async () => ({ kind: 'enter', messages: [message] }),
     );
     expect(decision.kind).toBe('enter');
-    const input = session.append('user/message', message);
-    const nativeAttemptId = 'native-attempt-1';
+    const input = session.append('user/message', message, {
+      surfaceOp: 'append',
+    });
+    const nativeAttemptId = LlmAttemptId('native-attempt-1');
     native.emit('agent/assistant-stream', {
       frame: {
         type: 'start',
@@ -345,5 +349,123 @@ it('binds the round to its durable message and live native assistant attempt', a
     });
   } finally {
     await ctx.fiber.dispose();
+  }
+});
+
+it('does not adopt the first native round after the original login loses its grant', async () => {
+  const checking = gate();
+  const authorization = gate();
+  const f = await fixture({
+    async authorizeRound() {
+      checking.open();
+      await authorization.ready;
+      throw Error('original login revoked');
+    },
+  });
+  try {
+    const { value, receipt } = await f.guest.mutate(
+      {
+        scope: f.scope,
+        mutation: {
+          operation: 'create',
+          objective: 'Stop before accepting the first input',
+        },
+      },
+      f.signal,
+    );
+    f.session.append('turn/start', { turn: 1 });
+    const message = createUserMessage({
+      content: [{ type: 'text', text: 'Cannot be accepted after revocation' }],
+      source: {
+        kind: 'goal',
+        goalId: value.id,
+        revision: value.revision,
+        round: 1,
+      },
+    });
+    const decision = f.native.waterfall(
+      'agent/pre-step',
+      { messages: [message], turn: 1, step: 1, signal: f.signal },
+      async () => ({ kind: 'enter', messages: [message] }),
+    );
+    await checking.ready;
+    authorization.open();
+    expect(await decision).toEqual({ kind: 'reject' });
+    f.session.append('turn/end', { turn: 1, reason: { kind: 'blocked' } });
+    expect(
+      f.session.snapshotEvents().filter(({ type }) => type === 'user/message'),
+    ).toHaveLength(0);
+    expect(
+      await f.guest.close({ scope: f.scope, disposition: 'revoke' }),
+    ).toMatchObject({
+      receipt: {
+        mutation: receipt,
+        acceptance: { kind: 'none' },
+        join: { joined: true },
+      },
+    });
+  } finally {
+    authorization.open();
+    await f.ctx.fiber.dispose();
+  }
+});
+
+it('holds the Goal close receipt until its aborted A2 namespace joins', async () => {
+  const aborted = gate();
+  const namespaceJoined = gate();
+  const f = await fixture({
+    async runLinux(_id, _request, signal) {
+      signal.addEventListener('abort', aborted.open, { once: true });
+      const done = namespaceJoined.ready.then(() => ({
+        code: null,
+        signal: 'SIGKILL' as const,
+        revoked: true,
+      }));
+      return {
+        stdin: new Writable(),
+        stdout: (async function* () {})(),
+        stderr: (async function* () {})(),
+        done,
+        assertCurrent: async () => signal.throwIfAborted(),
+        cancelAndWait: async () => {
+          await done;
+        },
+      };
+    },
+  });
+  try {
+    await f.guest.mutate(
+      {
+        scope: f.scope,
+        mutation: {
+          operation: 'create',
+          objective: 'Join the original namespace',
+        },
+      },
+      f.signal,
+    );
+    const execution = await f.guest.runLinux(
+      f.agent.id,
+      { entry: 'shell', command: 'fixture pending namespace', readOnly: false },
+      f.signal,
+    );
+    let settled = false;
+    const close = Promise.resolve(
+      f.guest.close({
+        scope: f.scope,
+        disposition: 'revoke',
+      }),
+    ).then((result) => {
+      settled = true;
+      return result;
+    });
+    await aborted.ready;
+    expect(settled).toBe(false);
+    namespaceJoined.open();
+    await execution.done;
+    expect(await close).toMatchObject({ receipt: { join: { joined: true } } });
+  } finally {
+    namespaceJoined.open();
+    await f.ctx.fiber.dispose();
   }
 });

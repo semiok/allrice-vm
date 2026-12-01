@@ -488,6 +488,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     ).toBeNull();
 
     expect(await queue.recordGoalRound(host, activation, second)).toBe(true);
+    expect(await queue.readGoalModelAdmission(host, f.a, attempt)).toBeNull();
     expect(
       await queue.recordGoalModelAttempt(
         host,

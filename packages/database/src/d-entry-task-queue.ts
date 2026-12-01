@@ -595,16 +595,11 @@ async function readGoalModelRow(
   )
     return null;
   const { round, attempt } = splitGoalAttempt(receipt);
-  if (!evidence.rounds.some((accepted) => isDeepStrictEqual(accepted, round)))
-    return null;
+  if (!isDeepStrictEqual(evidence.rounds.at(-1), round)) return null;
   const recorded = evidence.modelAttempts.find(
     (entry) => entry.nativeAttemptId === attempt.nativeAttemptId,
   );
-  if (
-    recorded
-      ? !isDeepStrictEqual(recorded, attempt)
-      : !lockForRecord || !isDeepStrictEqual(evidence.rounds.at(-1), round)
-  )
+  if (recorded ? !isDeepStrictEqual(recorded, attempt) : !lockForRecord)
     return null;
   await assertGoalLogin(tx, host, binding, scope.loginSessionId);
   return { row, evidence, attempt, recorded };
@@ -698,13 +693,12 @@ async function settleGoalEvidence(
   const oldGeneration = scope.host.generation !== host.generation;
   const [fence] = await tx`update allrice_d_entry_account_execution_fences
     set stage=${release ? 'finished' : 'effect-unknown'},
-      message_id=${messageId}, cursor=${cursor},
+      message_id=${messageId}, cursor=${cursor}
       ${
         release && oldGeneration
-          ? tx`recovery='finished', recovery_generation=${host.generation}, recovery_cursor=null,`
+          ? tx`, recovery='finished', recovery_generation=${host.generation}, recovery_cursor=null`
           : tx``
       }
-      superseded_by=null
     where person_id=${root.personId} and organization_id=${root.organizationId}
       and vm_id=${root.vmId} and native_session_id=${root.nativeSessionId}
       and execution_id=${scope.executionId} and generation=${scope.host.generation}

@@ -275,7 +275,14 @@ export function createProductionAccountModel(
         receipt.nativeInstanceId !== fact.nativeInstanceId
       )
         return denied();
-      if (!(await queue.recordGoalModelAttempt(key, root.binding, receipt, active)))
+      if (
+        !(await queue.recordGoalModelAttempt(
+          key,
+          root.binding,
+          receipt,
+          active,
+        ))
+      )
         return denied();
       goal = receipt;
       source = { kind: 'goal', receipt };

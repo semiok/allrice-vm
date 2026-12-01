@@ -1,6 +1,35 @@
-import { describe, expect, it } from 'vitest';
-import type { DEntryAccountDirectory } from '@allrice/contracts';
-import { projectAccountCatalog } from './production-account-carrier.js';
+import { describe, expect, it, vi } from 'vitest';
+import type {
+  DEntryAccountDirectory,
+  RequestContext,
+} from '@allrice/contracts';
+import {
+  createProductionAccountCarrier,
+  projectAccountCatalog,
+} from './production-account-carrier.js';
+
+const fixture = vi.hoisted(() => ({
+  directory: vi.fn(),
+  origin: vi.fn(),
+  pin: vi.fn(),
+}));
+vi.mock('@allrice/database', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@allrice/database')>()),
+  readDEntryAccountDirectory: fixture.directory,
+  readDEntryEmployeeSessionOrigin: fixture.origin,
+  requireDEntryAccountSessionChangeRoot: fixture.pin,
+}));
+vi.mock('../d-entry/released-profile.js', () => ({
+  readWorkerEmployeeWebSeal: vi.fn(async () => ({
+    directory: '/fixture',
+    manifestSha256: 'a'.repeat(64),
+  })),
+  holdReleasedProfile: vi.fn(async () => ({
+    manifestSha256: 'a'.repeat(64),
+    graph: {},
+    injections: [],
+  })),
+}));
 
 const root = {
   organizationId: 'org',
@@ -148,5 +177,116 @@ describe('account browser directory', () => {
         allowed,
       ),
     ).toThrow();
+  });
+});
+
+describe('sealed account Goal RPC', () => {
+  async function open(enabled: boolean) {
+    const life = new AbortController();
+    const host = { ...root, generation: 'epoch' };
+    const get = vi.fn(async () => null);
+    const mutate = vi.fn(async () => ({ id: 'goal-1', revision: 1 }));
+    const command = vi.fn(async () => ({
+      kind: 'mutation',
+      mutation: { operation: 'create', objective: 'Check progress' },
+    }));
+    const pause = vi.fn();
+    const origin = { ...root, parentNativeSessionId: null };
+    fixture.directory.mockResolvedValue(allowed);
+    fixture.origin.mockResolvedValue({ binding: origin });
+    fixture.pin.mockResolvedValue({
+      rootNativeSessionId: root.nativeSessionId,
+    });
+    const native = {
+      host,
+      jobId: 'job-1',
+      assertCurrent: vi.fn(),
+      revoked: life.signal,
+      ...(enabled && { goal: { get, mutate, command, pause } }),
+    } as unknown as Awaited<
+      ReturnType<Parameters<typeof createProductionAccountCarrier>[0]>
+    >;
+    const context = {
+      actor: { type: 'user', id: root.personId },
+      organizationId: root.organizationId,
+      workspaceId: root.workspaceId,
+    } as RequestContext;
+    const carrier = await createProductionAccountCarrier(async () => native)({
+      host: native.host,
+      jobId: native.jobId,
+      context,
+      workspaceId: root.workspaceId,
+      initial: root,
+      signal: life.signal,
+    });
+    const rpc = async (method: string, args: object) => {
+      const response = await carrier.rpc(
+        context,
+        {
+          accountId: 'test-account',
+          endpoint: method,
+          envelope: JSON.stringify({
+            type: 'client-request',
+            rpcId: 'goal-rpc',
+            method,
+            payload: { args },
+          }),
+        },
+        life.signal,
+      );
+      return (await response.json()).result;
+    };
+    return { carrier, command, get, mutate, rpc };
+  }
+
+  it('keeps both native mutation entrances closed by default', async () => {
+    const { carrier, command, mutate, rpc } = await open(false);
+    try {
+      const agentId = root.nativeSessionId;
+      expect(
+        await rpc('goals/create', {
+          agentId,
+          request: { objective: 'Check progress' },
+        }),
+      ).toMatchObject({ ok: false });
+      expect(
+        await rpc('commands/execute', {
+          agentId,
+          line: '/goal Check progress',
+          submittedAttachments: [],
+        }),
+      ).toMatchObject({ ok: false });
+      expect(command).not.toHaveBeenCalled();
+      expect(mutate).not.toHaveBeenCalled();
+    } finally {
+      await carrier.close();
+    }
+  });
+
+  it('cannot grant a mutation for a nonselected root or a cap over 16', async () => {
+    const { carrier, get, mutate, rpc } = await open(true);
+    try {
+      const agentId = root.nativeSessionId;
+      expect(
+        await rpc('goals/create', {
+          agentId,
+          request: { objective: 'Check progress', maxGoalRounds: 17 },
+        }),
+      ).toMatchObject({ ok: false });
+      expect(await rpc('goals/get', { agentId: foreignId })).toMatchObject({
+        ok: false,
+      });
+      expect(get).not.toHaveBeenCalled();
+      expect(mutate).not.toHaveBeenCalled();
+      expect(
+        await rpc('goals/create', {
+          agentId,
+          request: { objective: 'Check progress', maxGoalRounds: 2 },
+        }),
+      ).toEqual({ ok: true, value: { ref: { id: 'goal-1', revision: 1 } } });
+      expect(mutate).toHaveBeenCalledOnce();
+    } finally {
+      await carrier.close();
+    }
   });
 });

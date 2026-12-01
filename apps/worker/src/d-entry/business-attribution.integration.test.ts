@@ -3,6 +3,7 @@ import {
   makeObjectKey,
   encodeEmployeeFileMention,
   type DEntryEmployeeSessionBinding,
+  type DEntryGoalModelReceipt,
 } from '@allrice/contracts';
 import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
 import type { ModelCallBinding } from '@allrice/model-gateway';
@@ -13,9 +14,12 @@ import {
   createChatSession,
   createDEntryAccountHostStore,
   createDEntryCutoverGateStore,
+  createDEntryTaskQueue,
   createEmployeeInstance,
   createSession,
   dEntryReleasePolicyKey,
+  dEntryGoalRoundFromModelReceipt,
+  dEntryGoalRunId,
   getRunForRead,
   assertDEntryNativeDeliveryRun,
   findDEntryNativeDelivery,
@@ -35,6 +39,10 @@ import {
 } from '../../../../packages/database/src/runtime.fixture.ts';
 import { createEmployeeSessionAuthority } from '../native-web/employee-session-authority.js';
 import { createProductionDEntryBusiness } from '../person-vm/production-dentry-business.js';
+import {
+  createProductionAccountModel,
+  type AccountNativeModelGuest,
+} from '../person-vm/production-account-model.js';
 import { createProductionFileMentionContext } from '../person-vm/production-file-mentions.js';
 import {
   createAccountScheduleRetirementOwner,
@@ -280,8 +288,264 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
       issue,
       seedMemory,
       child,
+      session,
     };
   }
+
+  it('issues A5 for the real A4 Goal receipt and keeps stable per-round Runs', async () => {
+    const f = await setup();
+    const host = { ...f.host, generation: randomUUID() };
+    const nativeInstanceId = 'native-goal-guest-job';
+    const store = createDEntryAccountHostStore(f.db, undefined, {
+      requireCutover: true,
+    });
+    const queue = createDEntryTaskQueue(f.db, store, { requireCutover: true });
+    const gate = createDEntryCutoverGateStore(f.db);
+    const plan = {
+      cutoverId: randomUUID(),
+      generation: '41',
+      fence: randomUUID(),
+      plan: 'a'.repeat(64),
+    };
+    const gateReceipt = 'b'.repeat(64);
+    await gate.freeze(plan);
+    await gate.openOnce(plan, gateReceipt, async () => gateReceipt);
+    try {
+      await f.db`insert into allrice_d_entry_account_hosts
+        (person_id,organization_id,vm_id,instance_id,lease_epoch,generation,phase,job_id,last_activity_at)
+        values (${host.personId},${host.organizationId},${host.vmId},${host.instanceId},${host.leaseEpoch},
+          ${host.generation},'running',${nativeInstanceId},clock_timestamp())`;
+      const activation = await queue.reserveGoal(
+        host,
+        f.context,
+        f.a.address,
+        {
+          requestId: randomUUID(),
+          mutation: {
+            operation: 'create',
+            objective: 'Check the retained workspace',
+            maxGoalRounds: 2,
+          },
+        },
+        signal,
+      );
+      if (!activation) throw Error('fixture_goal_not_reserved');
+      const { scope } = activation;
+      const mutation = {
+        scope,
+        operation: 'create' as const,
+        goalId: 'native-goal',
+        revision: 1,
+        maxRounds: 2,
+        nextRound: 1,
+        mutationCursor: 4,
+        receiptId: randomUUID(),
+      };
+      expect(await queue.recordGoalMutation(host, activation, mutation)).toBe(
+        true,
+      );
+      function modelAttempt(round: number): DEntryGoalModelReceipt {
+        const ref = {
+          goalId: mutation.goalId,
+          revision: mutation.revision,
+          round,
+        };
+        return {
+          ...ref,
+          scope,
+          nativeInstanceId,
+          nativeTurn: round,
+          nativeTurnStartSequence: 10 * round,
+          cursor: 10 * round + 1,
+          messageId: randomUUID(),
+          receiptId: randomUUID(),
+          nativeAttemptId: randomUUID(),
+          nativeAttemptCursor: 10 * round + 3,
+          runId: dEntryGoalRunId(scope, ref),
+        };
+      }
+      const first = modelAttempt(1);
+      const second = modelAttempt(2);
+      let current = first;
+      let fromGuest = first;
+      const provider = vi.fn(async () => {});
+      const recipient = 'a'.repeat(43);
+      const modelAdapterId = 'test-goal-adapter';
+      const guest: AccountNativeModelGuest = {
+        nativeInstanceId,
+        modelAdapterId,
+        revoked: signal,
+        async readNativeAttemptFor() {
+          const {
+            goalId,
+            revision,
+            round,
+            messageId,
+            cursor,
+            nativeTurn,
+            nativeTurnStartSequence,
+          } = current;
+          return {
+            kind: 'assistant',
+            id: current.nativeAttemptId,
+            cursor: current.nativeAttemptCursor,
+            turn: nativeTurn,
+            sourceTurn: nativeTurn,
+            rootSessionId: scope.nativeSessionId,
+            recipient,
+            prompts: [],
+            promptIds: [],
+            observation: null,
+            scheduled: undefined,
+            delegated: false,
+            inheritedPromptIndexes: [],
+            goal: {
+              goalId,
+              revision,
+              round,
+              messageId,
+              cursor,
+              nativeTurn,
+              nativeTurnStartSequence,
+            },
+          };
+        },
+        readScheduleCatalog: vi.fn(),
+        readScheduleDelivery: vi.fn(),
+        readManagedModelImageFor: vi.fn(),
+      };
+      const authorize = createProductionAccountModel({
+        runJournalOwners: () => [],
+        async currentModel() {
+          return {
+            key: host,
+            guest,
+            sessions: f.session,
+            async readAcceptedMessage() {
+              return null;
+            },
+            async readGoalAttempt() {
+              return fromGuest;
+            },
+          };
+        },
+      });
+      const admit = () =>
+        authorize(
+          host,
+          {
+            sessionId: scope.nativeSessionId,
+            adapterId: modelAdapterId,
+            recipient,
+          },
+          'assistant',
+          signal,
+        );
+      async function issue() {
+        const selection = await admit();
+        expect(selection.execution.runId).toBe(current.runId);
+        const proposed = f.call(f.a);
+        const bound = await selection.bind(
+          {
+            ...proposed,
+            context: selection.context,
+            execution: selection.execution,
+            native: {
+              ...proposed.native,
+              instanceId: nativeInstanceId,
+              profile: modelAdapterId,
+              attemptKind: 'assistant',
+              attemptId: current.nativeAttemptId,
+              attemptTurn: current.nativeTurn,
+              attemptCursor: current.nativeAttemptCursor,
+              goal: {
+                messageId: current.messageId,
+                receiptId: current.receiptId,
+              },
+            },
+          },
+          signal,
+        );
+        await bound.persist(signal, async (tx) => {
+          const spec = {
+            generation: '4.0',
+            source: 'dsh-native-goal',
+            threadId: f.a.address.threadId,
+            vmId: host.vmId,
+            personId: host.personId,
+            rootSessionId: scope.nativeSessionId,
+            adapterId: modelAdapterId,
+            loginSessionId: scope.loginSessionId,
+            nativeRequestId: current.messageId,
+            employeeInstanceId: scope.employeeInstanceId,
+            employeeRelease: selection.identity.employeeVersionId,
+            accountGoal: dEntryGoalRoundFromModelReceipt(current),
+          };
+          await tx`insert into allrice_runs (id,organization_id,workspace_id,owner_id,state,execution_spec)
+            values (${current.runId},${host.organizationId},${f.a.address.workspaceId},${host.personId},'running',${tx.json(spec)})
+            on conflict (id) do nothing`;
+        });
+        await bound.withDispatch(signal, provider);
+        return bound;
+      }
+      expect(
+        await queue.recordGoalRound(
+          host,
+          activation,
+          dEntryGoalRoundFromModelReceipt(first),
+        ),
+      ).toBe(true);
+      const firstCall = await issue();
+      current = fromGuest = {
+        ...first,
+        nativeAttemptCursor: first.nativeAttemptCursor + 1,
+        nativeAttemptId: randomUUID(),
+      };
+      const nextStep = await issue();
+      expect(nextStep.call.execution.runId).toBe(
+        firstCall.call.execution.runId,
+      );
+      expect(nextStep.call.execution.executionId).not.toBe(
+        firstCall.call.execution.executionId,
+      );
+
+      expect(
+        await queue.recordGoalRound(
+          host,
+          activation,
+          dEntryGoalRoundFromModelReceipt(second),
+        ),
+      ).toBe(true);
+      current = second;
+      await expect(admit()).rejects.toMatchObject({
+        code: 'AUTHORIZATION_DENIED',
+      });
+      await expect(firstCall.withDispatch(signal, provider)).rejects.toThrow();
+      fromGuest = second;
+      const secondCall = await issue();
+      expect(secondCall.call.execution.runId).not.toBe(
+        firstCall.call.execution.runId,
+      );
+      expect(await queue.fenceGoalClose(host, activation)).toBe(true);
+      await expect(secondCall.withDispatch(signal, provider)).rejects.toThrow();
+      expect(provider).toHaveBeenCalledTimes(3);
+      const origins = await f.db`select origin->'source' as source
+        from allrice_d_entry_business_run_origins where run_id in (${first.runId},${second.runId})`;
+      expect(origins).toHaveLength(2);
+      expect(origins).toEqual(
+        expect.arrayContaining(
+          [first, second].map((receipt) => ({
+            source: {
+              kind: 'goal',
+              round: dEntryGoalRoundFromModelReceipt(receipt),
+            },
+          })),
+        ),
+      );
+    } finally {
+      await f.db`delete from allrice_settings where scope_type='system' and key='d_entry_account_cutover'`;
+    }
+  }, 30_000);
 
   it(
     'interleaves two employees, and binds model admission, recovery, child, and schedule to the real origin',
