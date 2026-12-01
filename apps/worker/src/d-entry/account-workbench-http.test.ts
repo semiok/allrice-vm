@@ -12,7 +12,6 @@ import {
   type DEntryAccountDocument,
   type DEntryAccountWorkbenchOwner,
 } from './account-workbench-http.js';
-import { deferred } from './native-entry.fixture.js';
 
 async function fixture(t: {
   onTestFinished(callback: () => Promise<void>): void;
