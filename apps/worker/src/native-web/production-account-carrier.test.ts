@@ -74,6 +74,29 @@ describe('account browser directory', () => {
     ).toBeUndefined();
   });
 
+  it('rejects incomplete or extra facts in a Remote Event ready frame', () => {
+    const frame = {
+      type: 'ready',
+      clientId: 'remote-client',
+      host: { home: '/work' },
+    };
+    for (const invalid of [
+      { type: 'ready' },
+      { ...frame, clientId: '' },
+      { ...frame, host: { home: '/work', extra: 'wrong scope' } },
+      { ...frame, extra: 'wrong scope' },
+      JSON.parse(
+        '{"type":"ready","clientId":"client","host":{"home":"/work","__proto__":null}}',
+      ),
+      JSON.parse(
+        '{"type":"ready","clientId":"client","host":{"home":"/work"},"__proto__":null}',
+      ),
+    ])
+      expect(() =>
+        projectAccountCatalog('$events', invalid, allowed),
+      ).toThrow();
+  });
+
   it('does not deliver title, activity or grants for a withdrawn root', () => {
     const event = {
       type: 'emit',
