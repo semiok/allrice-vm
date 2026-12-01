@@ -63,6 +63,7 @@ const readSession = new Set([
 ]);
 const metadata = new Set([
   'session/list',
+  'session/modelCatalog',
   'settings/describe',
   'settings/read',
 ]);
@@ -536,6 +537,7 @@ export function createProductionAccountCarrier(
             }
             if (!readSession.has(method) && !metadata.has(method))
               throw denied();
+            if (method === 'session/modelCatalog') noArgs.parse(payload);
             const checked = readSession.has(method)
               ? await invocation(context, method, payload, 'http', signal)
               : undefined;
