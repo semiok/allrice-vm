@@ -28,6 +28,7 @@ import {
 } from './linux-employee-layout.ts';
 
 type View = 'shared' | 'capabilities';
+type ReadView = 'workspace' | 'account-employees' | View;
 type Files = 'native-file' | 'attachment' | 'delivery';
 
 /** Requests carry no employee identity, host path, environment or FDs. */
@@ -35,10 +36,10 @@ export type LinuxEmployeeRequest =
   | Readonly<{ entry: 'shell'; command: string; readOnly?: boolean }>
   | Readonly<{ entry: 'pty'; readOnly?: boolean }>
   | Readonly<{ entry: 'mcp'; path: string }>
-  | Readonly<{ entry: Files; view: 'workspace' | View; path: string }>
+  | Readonly<{ entry: Files; view: ReadView; path: string }>
   | Readonly<{
       entry: 'native-search';
-      view: 'workspace' | View;
+      view: ReadView;
       text: string;
     }>;
 
@@ -107,10 +108,12 @@ function boundedArg(value: string) {
   return value;
 }
 
-function viewRoot(view: 'workspace' | View, cwd: string) {
+function viewRoot(view: ReadView, cwd: string) {
   switch (view) {
     case 'workspace':
       return cwd;
+    case 'account-employees':
+      return LINUX_EMPLOYEE_GUEST.employees;
     case 'shared':
       return LINUX_EMPLOYEE_GUEST.shared;
     case 'capabilities':
@@ -718,6 +721,13 @@ export function createLinuxEmployeeIsolation(
     if (uncertain) denyLinuxEmployee('a preceding namespace did not join');
     // Snapshot untrusted values before consulting the trusted owner.
     const operation = checkedRequest(request);
+    const accountView = layout.previousAccountUid !== undefined;
+    if (
+      'view' in operation &&
+      operation.view === 'account-employees' &&
+      !accountView
+    )
+      denyLinuxEmployee('missing account workspace view');
     await waitForOperation(
       () => authority.assertCurrent(operation, admission),
       admission,
@@ -771,10 +781,8 @@ export function createLinuxEmployeeIsolation(
     const audit = workspace;
     const pinned = await waitForOperation(() => audit, signal);
     signal.throwIfAborted();
-    const { cwd, identity, artifact, runtime } = checkLinuxEmployeeSources(
-      layout,
-      sealed,
-    );
+    const { cwd, peers, identity, artifact, runtime } =
+      checkLinuxEmployeeSources(layout, sealed);
     if (pinned.identity !== identity)
       denyLinuxEmployee('workspace root changed during the lease');
     const { ready, execution } = withViewFiles(views, (mounts, fds, paths) => {
@@ -821,6 +829,9 @@ export function createLinuxEmployeeIsolation(
         LINUX_EMPLOYEE_GUEST.shared,
         '--dir',
         LINUX_EMPLOYEE_GUEST.capabilities,
+        // Only the fixed employee directory tree is shared. Never mount
+        // /work or the backing tree that contains the Host's private state.
+        ...peers.flatMap((peer) => ['--ro-bind', peer, peer]),
         write ? '--bind' : '--ro-bind',
         cwd,
         cwd,

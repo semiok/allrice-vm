@@ -8,6 +8,7 @@ import {
 } from './linux-employee-isolation.ts';
 import {
   employeeGuestDirectory,
+  linuxAccountWorkspaceUid,
   provisionLinuxEmployeeLayout,
 } from './linux-employee-layout.ts';
 
@@ -22,13 +23,20 @@ export function linuxAccountEmployeeLayout(employeeId: string) {
     throw Error('ACCOUNT_GUEST_EMPLOYEE_ID_INVALID');
   const uid =
     200_000 + (createHash('sha256').update(id).digest().readUInt32BE() >>> 2);
-  return { employeeId: id, uid };
+  return {
+    employeeId: id,
+    uid: linuxAccountWorkspaceUid,
+    previousAccountUid: uid,
+  };
 }
 
 /** Runs in the trusted Linux Guest boot path over the attached work volume. */
 export function provisionLinuxAccountGuest(employeeIds: readonly string[]) {
   const layouts = employeeIds.map(linuxAccountEmployeeLayout);
-  if (new Set(layouts.map(({ uid }) => uid)).size !== layouts.length)
+  if (
+    new Set(layouts.map(({ previousAccountUid }) => previousAccountUid))
+      .size !== layouts.length
+  )
     throw Error('ACCOUNT_GUEST_EMPLOYEE_UID_CONFLICT');
   for (const layout of layouts) provisionLinuxEmployeeLayout(layout);
 }

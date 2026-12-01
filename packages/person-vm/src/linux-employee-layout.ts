@@ -5,6 +5,7 @@ import {
   closeSync,
   constants,
   fstatSync,
+  fchownSync,
   chownSync,
   lstatSync,
   mkdirSync,
@@ -132,13 +133,29 @@ export function employeeGuestDirectory(employeeId: string) {
   return LINUX_EMPLOYEE_GUEST.employees + '/' + employeeId;
 }
 
+/** This UID is outside the legacy per-employee range. It never owns
+ * Host-private paths. Each writable mount still belongs to one workspace. */
+export const linuxAccountWorkspaceUid = 199_999;
+
 export type LinuxEmployeeLayout = Readonly<{
   employeeId: string;
-  /** Lease-stable, unique Guest identity from the trusted employee roster. */
   uid: number;
+  /** Shared account-only view and known previous owner for a retained workspace. */
+  previousAccountUid?: number;
 }>;
 
 function checkEmployeeUid(layout: LinuxEmployeeLayout) {
+  const previous = layout.previousAccountUid;
+  if (previous !== undefined) {
+    if (
+      layout.uid !== linuxAccountWorkspaceUid ||
+      !Number.isSafeInteger(previous) ||
+      previous < 200_000 ||
+      previous > 2_147_483_647
+    )
+      denyLinuxEmployee('invalid shared account workspace identity');
+    return;
+  }
   if (
     !Number.isSafeInteger(layout.uid) ||
     layout.uid < 200_000 ||
@@ -161,6 +178,7 @@ const { fstatSync, constants } = require('node:fs');
 const { lstat, open, opendir } = require('node:fs/promises');
 if (process.getuid() !== 0) process.exit(14);
 const uid = BigInt(process.argv[1]);
+const previous = process.argv[2] === undefined ? uid : BigInt(process.argv[2]);
 const device = fstatSync(3, { bigint: true }).dev;
 const flags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
 
@@ -172,7 +190,8 @@ async function visit(fd) {
     if (!Buffer.isBuffer(child.name)) return 13;
     const entry = Buffer.concat([prefix, child.name]);
     const item = await lstat(entry, { bigint: true });
-    if (item.dev !== device || item.uid !== uid) return 10;
+    if (item.dev !== device || (item.uid !== uid && item.uid !== previous)) return 10;
+    if (previous !== uid && item.gid !== item.uid) return 10;
     if (item.isDirectory()) {
       const directory = await open(entry, flags);
       try {
@@ -190,9 +209,11 @@ async function visit(fd) {
 // The private input pipe is held only by the supervisor. EOF or an input
 // failure retires this scanner even if the supervisor process dies.
 const parentLost = () => process.exit(14);
-process.stdin.on('end', parentLost);
-process.stdin.on('error', parentLost);
-process.stdin.resume();
+if (process.argv[3] !== 'once') {
+  process.stdin.on('end', parentLost);
+  process.stdin.on('error', parentLost);
+  process.stdin.resume();
+}
 function finish(code) {
   process.exitCode = code;
   process.stdin.destroy();
@@ -285,6 +306,78 @@ export async function pinLinuxEmployeeWorkspace(
   }
 }
 
+/** Runs during trusted workspace enrollment, before the A2 broker admits it.
+ * A partial conversion resumes with either exact owner. A rejected audit does
+ * not mutate the tree. The root is converted last as the completion marker. */
+function adoptAccountWorkspace(cwd: string, layout: LinuxEmployeeLayout) {
+  const previous = layout.previousAccountUid;
+  if (previous === undefined) return;
+  try {
+    const stat = lstatSync(cwd);
+    if (stat.uid !== previous) return;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw error;
+  }
+  requireDirectory(cwd, previous, 0o7077);
+  const root = openSync(
+    cwd,
+    constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
+  );
+  try {
+    // Reuse the isolated inode audit before any ownership change. The trusted
+    // account boot owns the entire volume while enrolling retained workspaces.
+    execFileSync(
+      LINUX_EMPLOYEE_GUEST.node,
+      [
+        '--max-old-space-size=64',
+        '-e',
+        auditWorkspace,
+        '--',
+        String(layout.uid),
+        String(previous),
+        'once',
+      ],
+      {
+        cwd: '/',
+        env: { NODE_ENV: 'production' },
+        stdio: ['ignore', 'ignore', 'pipe', root],
+        timeout: 15_000,
+      },
+    );
+    // Traversal and ownership changes stay below the same pinned root.
+    // find walks non-UTF-8 names natively and never follows nested symlinks.
+    execFileSync(
+      '/usr/bin/find',
+      [
+        '-H',
+        '/proc/self/fd/3',
+        '-xdev',
+        '-depth',
+        '-mindepth',
+        '1',
+        '-exec',
+        '/usr/bin/chown',
+        '-h',
+        '--from=' + previous + ':' + previous,
+        layout.uid + ':' + layout.uid,
+        '--',
+        '{}',
+        '+',
+      ],
+      {
+        cwd: '/',
+        env: { NODE_ENV: 'production' },
+        stdio: ['ignore', 'ignore', 'pipe', root],
+        timeout: 15_000,
+      },
+    );
+    fchownSync(root, layout.uid, layout.uid);
+  } finally {
+    closeSync(root);
+  }
+}
+
 /** Provision only under the person VM's exact work volume and root-owned
  * directories. Called by the trusted Guest bootstrap, outside the DSH tool
  * context. The volume and these paths are reserved for the 4.1 layout. */
@@ -352,6 +445,7 @@ export function provisionLinuxEmployeeLayout(layout: LinuxEmployeeLayout) {
   )
     denyLinuxEmployee('private mount provenance');
   checkEmployeeUid(layout);
+  adoptAccountWorkspace(cwd, layout);
   createDirectory(cwd, layout.uid, 0o700);
 }
 
@@ -428,6 +522,19 @@ export function checkLinuxEmployeeSources(
   requireDirectory(cwd, layout.uid, 0o7077);
   const workspace = lstatSync(cwd, { bigint: true });
   noLinuxEmployeeMountsBelow(mounts, LINUX_EMPLOYEE_GUEST.employees);
+  const peers: string[] = [];
+  if (layout.previousAccountUid !== undefined) {
+    for (const entry of readdirSync(LINUX_EMPLOYEE_GUEST.employees, {
+      withFileTypes: true,
+    })) {
+      if (!entry.isDirectory() || entry.name === layout.employeeId) continue;
+      const peer = employeeGuestDirectory(entry.name);
+      // Legacy (not yet enrolled) directories cannot be mounted by a peer.
+      if (lstatSync(peer).uid !== linuxAccountWorkspaceUid) continue;
+      requireDirectory(peer, linuxAccountWorkspaceUid, 0o7077);
+      peers.push(peer);
+    }
+  }
 
   if (
     ![seal.runtimeDigest, seal.bwrapSha256].every((value) =>
@@ -450,6 +557,7 @@ export function checkLinuxEmployeeSources(
     denyLinuxEmployee('unsealed bubblewrap mount');
   return {
     cwd,
+    peers,
     identity: workspace.dev + ':' + workspace.ino,
     artifact: root,
     runtime: linuxEmployeeRuntimeMounts(mounts),
