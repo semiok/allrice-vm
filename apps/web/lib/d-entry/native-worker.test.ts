@@ -90,10 +90,11 @@ describe('Web original-cookie to fixed Worker adapters', () => {
   ] as const)(
     'does not close the admitted Worker request when the $operation observer disconnects',
     async ({ operation, fields }) => {
-      const reply = Promise.withResolvers<Response>();
-      const fetch = vi
-        .fn<typeof globalThis.fetch>()
-        .mockReturnValue(reply.promise);
+      let sendReply!: (response: Response) => void;
+      const pending = new Promise<Response>((resolve) => {
+        sendReply = resolve;
+      });
+      const fetch = vi.fn<typeof globalThis.fetch>().mockReturnValue(pending);
       vi.stubGlobal('fetch', fetch);
       const observer = new AbortController();
       const seeing = requestAccountWorkbench(
@@ -108,9 +109,7 @@ describe('Web original-cookie to fixed Worker adapters', () => {
       await expect(seeing).rejects.toThrow();
       expect(transport?.aborted).toBe(false);
       const cancel = vi.fn();
-      reply.resolve(
-        new Response(new ReadableStream({ cancel }), { status: 200 }),
-      );
+      sendReply(new Response(new ReadableStream({ cancel }), { status: 200 }));
       await vi.waitFor(() => expect(cancel).toHaveBeenCalledTimes(1));
     },
   );
