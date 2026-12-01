@@ -14,6 +14,7 @@ import {
   type createDEntryAccountHostStore,
 } from '@allrice/database';
 import { DEntryTaskEnqueueSchema } from '@allrice/contracts';
+import { PersonVmError } from '@allrice/person-vm';
 import { clientRequestSchema } from '@deepseek-ai/dsh-client-connection';
 import { z } from 'zod';
 import { parseDEntryNativeInvocation } from '../d-entry/native-invocation.js';
@@ -31,7 +32,7 @@ const prompt = z.object({
 
 type NativeTaskPorts = Omit<
   Parameters<typeof createEmployeeTaskDispatcher>[0],
-  'host' | 'queue' | 'lifetime' | 'scheduleAuthority'
+  'host' | 'queue' | 'lifetime' | 'scheduleAuthority' | 'onUncertainDispatch'
 >;
 
 /** One dispatcher per authenticated A3 generation. The Guest supplies native
@@ -78,6 +79,17 @@ export function createAccountTaskRuntime(input: {
     host: input.host,
     lifetime,
     queue,
+    onUncertainDispatch(task, error) {
+      // The durable attempt still holds its slot. Keep the dispatcher alive
+      // to observe its receipt and process other eligible work.
+      console.warn('[person-vm] account task dispatch unconfirmed', {
+        executionId: task.id,
+        code:
+          error instanceof PersonVmError
+            ? error.code
+            : 'NATIVE_DISPATCH_FAILED',
+      });
+    },
   });
   const done = (async () => {
     try {
@@ -110,7 +122,7 @@ export function createAccountTaskRuntime(input: {
       if (!lifetime.aborted) throw error;
     }
   })();
-  void done.catch((error: unknown) => closing.abort(error));
+  const joined = done.catch((error: unknown) => closing.abort(error));
 
   function address(sessionId: string) {
     const { organizationId, personId, vmId } = input.host;
@@ -124,7 +136,9 @@ export function createAccountTaskRuntime(input: {
     finish: dispatcher.finish,
     async close() {
       closing.abort();
-      await done;
+      // The failed dispatcher stays revoked. Its outcome is not a pending
+      // operation, and the exact owner still joins its native resources.
+      await joined;
     },
     enqueueSchedule(
       sessionId: string,

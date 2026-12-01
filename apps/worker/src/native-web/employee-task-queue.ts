@@ -136,6 +136,7 @@ export function createEmployeeTaskDispatcher(input: {
   recoveryAuthority: DEntryTaskRecoveryAuthority;
   nativeInbox: DEntryTaskNativeInbox;
   readOrigin?: typeof readDEntryEmployeeSessionOrigin;
+  onUncertainDispatch?(task: DEntryTaskClaim, error: unknown): void;
 }) {
   const {
     host,
@@ -283,8 +284,13 @@ export function createEmployeeTaskDispatcher(input: {
       // Keep a durable dispatching marker if the database is unreachable.
       // Preserve the original error even if recording uncertainty also fails.
       try {
-        if (invoked || checkpoint) await queue.uncertain(host, armed);
-        else {
+        if (invoked || checkpoint) {
+          const recorded = await queue.uncertain(host, armed);
+          if (recorded && input.onUncertainDispatch && !signal.aborted) {
+            input.onUncertainDispatch(armed, error);
+            return true;
+          }
+        } else {
           const proof = { retryable: !isDenied(error), receiptId: null };
           // The frozen VM may reject the A3 writer until idle stop unwinds.
           // Persist the local no-call proof first, without releasing quota.
@@ -417,28 +423,33 @@ export function createEmployeeTaskDispatcher(input: {
           task.state === 'recovering' ||
           task.state === 'uncertain',
       );
-      await Promise.all(
-        observedAttempts.map(async (task) => {
-          const observed = await nativeInbox
-            .observe(task, active)
-            .catch((error: unknown) => {
-              if (active.aborted) throw error;
-              // The next observation can retry this read on the same generation.
-              return null;
-            });
-          if (observed?.kind !== 'succeeded' && observed?.kind !== 'failed')
-            return;
-          assertWitness(task, observed);
-          assertDEntryTaskNativeAcceptance(observed.acceptance);
-          await queue.terminal(
-            host,
-            task,
-            observed.kind,
-            observed.receiptId,
-            observed.acceptance,
-          );
-        }),
-      );
+      const observations = observedAttempts.map(async (task) => {
+        const observed = await nativeInbox
+          .observe(task, active)
+          .catch((error: unknown) => {
+            if (active.aborted) throw error;
+            // The next observation can retry this read on the same generation.
+            return null;
+          });
+        if (observed?.kind !== 'succeeded' && observed?.kind !== 'failed')
+          return;
+        assertWitness(task, observed);
+        assertDEntryTaskNativeAcceptance(observed.acceptance);
+        await queue.terminal(
+          host,
+          task,
+          observed.kind,
+          observed.receiptId,
+          observed.acceptance,
+        );
+      });
+      try {
+        await Promise.all(observations);
+      } catch (error) {
+        // Join sibling reads and settlements before reporting a failed loop.
+        await Promise.allSettled(observations);
+        throw error;
+      }
     },
     async recheckUncertain(executionId: string, signal: AbortSignal) {
       const active = AbortSignal.any([lifetime, signal]);

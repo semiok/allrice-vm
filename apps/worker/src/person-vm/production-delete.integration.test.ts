@@ -13,6 +13,7 @@ import {
   authenticateSession,
   closeDEntryAuthorityFeeds,
   createChatSession,
+  createDEntryAccountHostStore,
   createDEntryAuthorityFeed,
   createDedicatedDatabase,
   createEmployeeInstance,
@@ -47,6 +48,7 @@ import {
 } from './production-authority.js';
 import { createProductionCurrentPrewarm } from './production-prewarm.js';
 import { installAssignedDEntryNativeRuntime } from '../business-runtime/native-prewarm.js';
+import { createAccountTaskRuntime } from '../native-web/account-task-runtime.js';
 import { dEntryHttpDefaults } from '../d-entry/http.js';
 import {
   installDEntryNativeDataPort,
@@ -90,6 +92,7 @@ suite(
     let disconnectLeaseInPreflight = false;
     let leaseClient: ReturnType<typeof createDedicatedDatabase>;
     const nativeStates = new Map<string, 'running' | 'stopped' | 'absent'>();
+    const retireAccount = new Map<string, () => Promise<void>>();
     const attachments = new Map<string, string>();
     const releasedHomes = new Set<string>();
     const stopped = new AbortController();
@@ -237,8 +240,9 @@ suite(
               if (failRuntimeStart) throw Error('synthetic startup failure');
               await h.runtime.start(...args);
             },
-            async retireAfterNativeStop() {
+            async retireAfterNativeStop(binding) {
               if (revokeBeforeErase) await revokeSession(revokeBeforeErase);
+              await retireAccount.get(binding.vmId)?.();
             },
           },
           async authorizePlatformDeletion(context, signal, sql) {
@@ -1600,6 +1604,98 @@ suite(
         (await post(token, purge(third.json.confirmationId))).json.vm
           .diskRetained,
       ).toBe(false);
+    });
+    it('purges after an exact external stop even when the local account dispatcher had failed', async () => {
+      const owner = await createTarget();
+      const personId = owner.actor.id;
+      const { vmId } = await service.create(owner, signal());
+      const host = {
+        personId,
+        organizationId: owner.organizationId,
+        vmId,
+        instanceId: randomUUID(),
+        leaseEpoch: 1,
+        generation: randomUUID(),
+      };
+      await fixture.db`update person_virtual_machines
+        set phase='running',instance_id=${host.instanceId},native_created=true,
+          lease_epoch=${host.leaseEpoch} where vm_id=${vmId}`;
+      nativeStates.set(vmId, 'running');
+      const accountStore = createDEntryAccountHostStore(fixture.db);
+      const failure = Error('isolated account dispatcher failure');
+      vi.spyOn(accountStore, 'withWriter').mockRejectedValueOnce(failure);
+      const forbidden = async () => {
+        throw Error('unexpected native task');
+      };
+      const runtime = createAccountTaskRuntime({
+        host,
+        lifetime: stopped.signal,
+        store: accountStore,
+        authorizePrompt: forbidden,
+        businessProof: {
+          assertSource: forbidden,
+          assertBuiltinModule: forbidden,
+          assertScheduleAdmission: forbidden,
+        },
+        ports: {
+          sessionAuthority: { dispatch: forbidden },
+          sessionNative: {
+            ensurePreset: forbidden,
+            create: forbidden,
+            inspect: forbidden,
+            selectBlankPreset: forbidden,
+          },
+          recoveryAuthority: { withCurrent: forbidden },
+          nativeInbox: {
+            send: forbidden,
+            observe: forbidden,
+            resume: forbidden,
+          },
+        },
+      });
+      const retire = vi.fn(runtime.close);
+      retireAccount.set(vmId, retire);
+      const attached = () =>
+        [...attachments.values()].some((mount) => basename(mount) === vmId);
+      const review = { action: 'review', personId };
+      const purge = async () => {
+        const reviewed = await post(token, review);
+        expect(reviewed.status).toBe(200);
+        return post(token, {
+          action: 'purge-disk',
+          personId,
+          vmId,
+          confirmationId: reviewed.json.confirmationId,
+        });
+      };
+      try {
+        await expect(runtime.done).rejects.toBe(failure);
+        expect(runtime.revoked.reason).toBe(failure);
+        expect(await purge()).toEqual({
+          status: 409,
+          json: { error: 'ACTIVITY_UNKNOWN' },
+        });
+        expect(retire).not.toHaveBeenCalled();
+        expect(releasedHomes.has(vmId)).toBe(false);
+        expect(attached()).toBe(true);
+
+        nativeStates.set(vmId, 'stopped');
+        expect(await purge()).toMatchObject({
+          status: 200,
+          json: { vm: { phase: 'deleted', diskRetained: false } },
+        });
+        expect(retire).toHaveBeenCalledOnce();
+        expect(releasedHomes.has(vmId)).toBe(true);
+        expect(attached()).toBe(false);
+        expect(await store.read(personId)).toMatchObject({
+          phase: 'deleted',
+          diskRetained: false,
+          leaseOwner: null,
+        });
+      } finally {
+        retireAccount.delete(vmId);
+        await Promise.allSettled([runtime.close()]);
+      }
     });
     async function createTarget(role: 'admin' | 'member' = 'member') {
       const person = await ensureBootstrapPortalPrincipal({
