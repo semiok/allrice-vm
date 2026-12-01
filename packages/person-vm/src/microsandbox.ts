@@ -1,4 +1,5 @@
 import {
+  PERSON_VM_LAUNCH_MEMORY_MAX_MIB,
   PersonVmLaunchMemoryMiBSchema,
   PLATFORM_PERSON_VM_MEMORY_MAX_MIB,
   UuidSchema,
@@ -1025,7 +1026,14 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       if (
         !stat.isFile() ||
         (stat.mode & 0o777) !== 0o600 ||
-        stat.size !== Buffer.byteLength(expected)
+        stat.size >
+          Buffer.byteLength(
+            this.configurationBytes(
+              home,
+              target,
+              PERSON_VM_LAUNCH_MEMORY_MAX_MIB,
+            ),
+          )
       )
         throw new PersonVmError('PROVIDER_FAILED');
       const saved = await config.readFile('utf8');
@@ -1644,6 +1652,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     if (
       typeof memoryMiB !== 'number' ||
       !PersonVmLaunchMemoryMiBSchema.safeParse(memoryMiB).success ||
+      (memoryMiB > PLATFORM_PERSON_VM_MEMORY_MAX_MIB && !this.launch) ||
       typeof reserve !== 'function'
     )
       throw new PersonVmError('PROVIDER_FAILED');

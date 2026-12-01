@@ -557,11 +557,14 @@ export class PostgresPersonVmStore implements PersonVmStore {
     };
     signal?.addEventListener('abort', abort, { once: true });
     try {
-      const [row] = await sql`select exists (
-        select 1 from person_virtual_machines vm
-        where vm.instance_id is not null and not ${releasedVmCapacity(sql)}
-          and exists (select 1 ${expandedCapacityReservations(sql)})
-      ) as expanded`;
+      const [row] = await sql.begin(async (tx) => {
+        await tx`set local statement_timeout = '2s'`;
+        return tx`select exists (
+          select 1 from person_virtual_machines vm
+          where vm.instance_id is not null and not ${releasedVmCapacity(tx)}
+            and exists (select 1 ${expandedCapacityReservations(tx)})
+        ) as expanded`;
+      });
       if (typeof row?.expanded !== 'boolean')
         throw new PersonVmError('PROVIDER_FAILED');
       signal?.throwIfAborted();
