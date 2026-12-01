@@ -1,11 +1,11 @@
-import { useSyncExternalStore, type ComponentType } from 'react';
+import { useSyncExternalStore, type ReactNode } from 'react';
 import type { Context } from '@deepseek-ai/cordis';
-import type {
-  ConversationSessionHeaderInjected,
-  ConversationSessionHeaderSlotProps,
-  ConversationStore,
-} from '@deepseek-ai/dsh-client-ui-conversation/client';
+import type { ConversationHeaderActionOwnerProps } from '@deepseek-ai/dsh-client-ui-conversation/client';
 import type { StoredEntry } from '@deepseek-ai/dsh-client-ui-slots';
+import type {
+  TeamActionProps,
+  TeamActionInjected,
+} from '@deepseek-ai/dsh-experimental-client-ui-agent-team/client';
 import { Button } from '@deepseek-ai/dsh-client-ui-primitives';
 import type {
   EmployeeAccountSelection,
@@ -15,75 +15,16 @@ import type {
 const composer = 'conversation.input.left';
 const header = 'conversation.session.header.actions';
 
-const sessionHeader = 'conversation.session.header';
-const corner = 'conversation.session.header.corner';
-const headerChildren = {
-  'conversation.session.header.lineage': { kind: 'single', scope: 'session' },
-  [header]: { kind: 'list', scope: 'session' },
-  'conversation.session.header.utilities': { kind: 'list', scope: 'session' },
-  [corner]: { kind: 'single', scope: 'session' },
-} as const;
+export const antHeaderSlot = 'allrice.ant-collab.header';
 
-function installBlankTeamAction(ctx: Context) {
-  return ctx.slots.inject(sessionHeader, () => {
-    let original: StoredEntry | undefined;
-    let replacement: StoredEntry | undefined;
-    let remove: (() => void) | undefined;
-    let stopped = false;
-    function attach() {
-      if (stopped) return;
-      const entry = ctx.slots
-        .entries(sessionHeader)
-        .find((item) => item !== replacement);
-      if (entry === original) return;
-      original = entry;
-      remove?.();
-      remove = undefined;
-      replacement = undefined;
-      if (!entry?.store || !entry.inject || entry.locale !== 'conversation')
-        return;
-      const Native =
-        entry.component as ComponentType<ConversationSessionHeaderSlotProps>;
-      remove = ctx.slots.register(
-        {
-          name: sessionHeader,
-          priority: -100,
-          children: headerChildren,
-          locale: entry.locale,
-          store: entry.store as ConversationStore,
-          inject:
-            entry.inject as unknown as () => ConversationSessionHeaderInjected,
-        },
-        (props) => (
-          <Native
-            {...props}
-            renderSlot={(key, owner, opts) => {
-              const content = props.renderSlot(key, owner, opts);
-              // Stock rc.2 hides the title/actions row in empty conversations,
-              // while keeping the corner. Render only its own Team contribution.
-              if (!props.hideChrome || key !== corner) return content;
-              return (
-                <>
-                  {props.renderSlot(header, {}, { only: 'agent-team' })}
-                  {content}
-                </>
-              );
-            }}
-          />
-        ),
-      );
-      replacement = ctx.slots.entriesOfSlot(sessionHeader)[0];
-    }
-    const off = ctx.on('slots/changed', (key) => {
-      if (key === sessionHeader) queueMicrotask(attach);
-    });
-    queueMicrotask(attach);
-    return () => {
-      stopped = true;
-      off();
-      remove?.();
+declare module '@deepseek-ai/dsh-client-ui-slots' {
+  interface SlotMap {
+    [antHeaderSlot]: {
+      kind: 'single';
+      scope: 'session';
+      owner: ConversationHeaderActionOwnerProps;
     };
-  });
+  }
 }
 
 export function bindEmployeeAntCollab(
@@ -94,8 +35,7 @@ export function bindEmployeeAntCollab(
   let current: ReturnType<typeof selection.getSnapshot> = null;
   let state: Awaited<ReturnType<typeof readOrWrite>> | undefined;
   let busy = false;
-  let mask: (() => void) | undefined;
-  let headerMounted = false;
+  let updateTeam: (() => void) | undefined;
   const listeners = new Set<() => void>();
   const subscribe = (listener: () => void) => {
     listeners.add(listener);
@@ -111,19 +51,7 @@ export function bindEmployeeAntCollab(
     busy,
   };
   function publish() {
-    if (headerMounted) {
-      if (state?.enabled && !current?.signal.aborted) {
-        mask?.();
-        mask = undefined;
-      } else {
-        // Shadow the native Team entry by its own ID. All other native
-        // header actions, including the subagent counter, keep their slots.
-        mask ??= ctx.slots.register(
-          { name: header, id: 'agent-team', priority: -100 },
-          () => null,
-        );
-      }
-    }
+    updateTeam?.();
     snapshot = { root: current, state, busy };
     listeners.forEach((listener) => listener());
   }
@@ -173,14 +101,57 @@ export function bindEmployeeAntCollab(
   }
 
   const stop = selection.subscribe(refresh);
-  const stopBlankAction = installBlankTeamAction(ctx);
   const stopHeader = ctx.slots.inject(header, () => {
-    headerMounted = true;
-    publish();
+    // Move only the stock Team contribution to the corner slot. rc.2 renders
+    // the corner even when the rest of the actions row is absent in a blank
+    // session. The other native actions and their counters are untouched.
+    const unmask = ctx.slots.register(
+      { name: header, id: 'agent-team', priority: -100 },
+      () => null,
+    );
+    const stopTeam = ctx.slots.inject(antHeaderSlot, () => {
+      let original: StoredEntry | undefined;
+      let remove: (() => void) | undefined;
+      function synchronize() {
+        const entry =
+          state?.enabled && !current?.signal.aborted
+            ? ctx.slots
+                .entries(header)
+                .find(
+                  (item) =>
+                    item.options.id === 'agent-team' &&
+                    item.locale === 'agent-team',
+                )
+            : undefined;
+        if (entry === original) return;
+        original = entry;
+        remove?.();
+        remove = undefined;
+        if (!entry?.inject) return;
+        const Native = entry.component as (props: TeamActionProps) => ReactNode;
+        remove = ctx.slots.register(
+          {
+            name: antHeaderSlot,
+            locale: 'agent-team',
+            inject: entry.inject as unknown as () => TeamActionInjected,
+          },
+          Native,
+        );
+      }
+      updateTeam = synchronize;
+      const off = ctx.on('slots/changed', (key) => {
+        if (key === header) synchronize();
+      });
+      synchronize();
+      return () => {
+        updateTeam = undefined;
+        off();
+        remove?.();
+      };
+    });
     return () => {
-      headerMounted = false;
-      mask?.();
-      mask = undefined;
+      stopTeam();
+      unmask();
     };
   });
   const stopInput = ctx.slots.inject(composer, () =>
@@ -211,7 +182,6 @@ export function bindEmployeeAntCollab(
     current?.signal.removeEventListener('abort', refresh);
     current = null;
     stopInput();
-    stopBlankAction();
     stopHeader();
     listeners.clear();
   });

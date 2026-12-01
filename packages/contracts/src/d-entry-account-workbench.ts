@@ -26,6 +26,10 @@ export const accountNativeProfileRestrictions = Object.freeze([
     'cordis-client-runner',
     'ui-cordis',
   ].map((id) => Object.freeze({ id, disabled: true })),
+  // Keep the two stock controls for ordinary agents as Host defaults. Native
+  // Team tools can shadow them only in an enrolled Agent's own scope.
+  { id: 'tool-subagent-control', disabled: false },
+  { id: 'tool-subagent-list-agents', disabled: false },
   {
     insert: [
       { id: 'agent-team', name: '@deepseek-ai/dsh-experimental-agent-team' },

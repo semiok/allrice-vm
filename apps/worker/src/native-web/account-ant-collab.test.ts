@@ -137,6 +137,7 @@ describe('scoped native Ant Collaboration composition', () => {
         f.a,
         f.a,
         expect.any(AbortSignal),
+        'spawn_teammate',
       );
       await expect(
         f.service.set(f.a.id, { enabled: false, revision: 1 }),

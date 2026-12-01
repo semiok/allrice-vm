@@ -1,3 +1,4 @@
+import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { z as Zod } from 'zod';
 import { pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
@@ -56,6 +57,7 @@ export const inject = [
   'sessions',
   'shellEnv',
   'systemPrompt',
+  'subagents',
   'tools',
   'userQuestions',
   'workingDirectory',
@@ -407,6 +409,55 @@ export async function apply(ctx: Context, config: Configuration) {
     | undefined;
   let readAntBusy:
     ((lead?: string) => { busy: boolean; revision: number }) | undefined;
+  let readAntChildren: ((lead: string) => readonly SessionId[]) | undefined;
+  const families = new Map<string, Set<() => Promise<void>>>();
+  const pendingFamilyJoins = new Set<Promise<void>>();
+
+  async function finishFamily(lead: Agent, finish: () => Promise<void>) {
+    if (!readAntChildren) throw Error('ANT_COLLAB_JOIN_UNCONFIRMED');
+    if (!readAntChildren(lead.id).length) return finish();
+    const owned = families.get(lead.id);
+    if (owned) {
+      owned.add(finish);
+      return;
+    }
+    const receipts = new Set([finish]);
+    families.set(lead.id, receipts);
+    const join = (async () => {
+      let revokingAt: number | undefined;
+      try {
+        for (;;) {
+          if (!readAntChildren) throw Error('ANT_COLLAB_JOIN_UNCONFIRMED');
+          const children = readAntChildren(lead.id);
+          if (!children.length) break;
+          if (revokingAt === undefined) {
+            const allowed =
+              !closing.signal.aborted &&
+              (await readSession(lead.id, AbortSignal.timeout(700)).catch(
+                () => null,
+              ));
+            if (!allowed) revokingAt = performance.now();
+          }
+          if (revokingAt !== undefined) {
+            if (performance.now() - revokingAt > 4_000)
+              throw Error('ANT_COLLAB_JOIN_UNCONFIRMED');
+            for (const id of children) {
+              if (ctx.agents.get(lead.id) === lead && ctx.agents.get(id))
+                ctx.subagents.interrupt(id, { kind: 'ancestor', agent: lead });
+            }
+          }
+          await delay(250, undefined, { ref: false });
+        }
+      } finally {
+        families.delete(lead.id);
+      }
+      await Promise.allSettled([...receipts].map((complete) => complete()));
+    })();
+    pendingFamilyJoins.add(join);
+    void join
+      .catch(() => ctx.logger.warn('Native Team activation join unconfirmed'))
+      .finally(() => pendingFamilyJoins.delete(join));
+  }
   const ant = createAccountAntCollab(
     ctx,
     teamTools,
@@ -437,7 +488,7 @@ export async function apply(ctx: Context, config: Configuration) {
     },
     {
       signal: closing.signal,
-      async assertExecution(member, lead, signal) {
+      async assertExecution(member, lead, signal, name) {
         const proof = readAntOrigin?.(member.id);
         if (!proof || proof.rootSessionId !== lead.id)
           throw Error('ANT_COLLAB_ADMISSION_REFUSED');
@@ -471,7 +522,13 @@ export async function apply(ctx: Context, config: Configuration) {
           await response.body?.cancel();
           active.throwIfAborted();
           if (!response.ok) throw Error('ANT_COLLAB_ADMISSION_REFUSED');
-          return { signal: active, finish };
+          return {
+            signal: active,
+            finish:
+              name === 'spawn_teammate' || name === 'send_message'
+                ? () => finishFamily(lead, finish)
+                : finish,
+          };
         } catch (error) {
           await finish();
           throw error;
@@ -486,6 +543,7 @@ export async function apply(ctx: Context, config: Configuration) {
   ctx.effect(() => async () => {
     closing.abort();
     await ant.close();
+    await Promise.allSettled(pendingFamilyJoins);
     await preferences?.close();
   });
   const admitMemoryTools = await installAccountEmployeeTools(ctx, {
@@ -1048,13 +1106,16 @@ export async function apply(ctx: Context, config: Configuration) {
     setAntProof(
       read: NonNullable<typeof readAntOrigin>,
       busy: NonNullable<typeof readAntBusy>,
+      children: NonNullable<typeof readAntChildren>,
     ) {
       readAntOrigin = read;
       readAntBusy = busy;
+      readAntChildren = children;
       return () => {
         if (readAntOrigin === read) {
           readAntOrigin = undefined;
           readAntBusy = undefined;
+          readAntChildren = undefined;
         }
       };
     },

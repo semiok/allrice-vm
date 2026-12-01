@@ -17,6 +17,7 @@ type ToolAuthority = Readonly<{
     member: Agent,
     lead: Agent,
     signal: AbortSignal,
+    name: string,
   ): Promise<{ signal: AbortSignal; finish(): Promise<void> }>;
   signal: AbortSignal;
 }>;
@@ -206,13 +207,19 @@ function attachAntTools(
     },
     execute<T>(
       agent: Agent,
+      name: string,
       signal: AbortSignal,
       run: (active: AbortSignal) => Promise<T>,
     ) {
       const { root } = requireMember(agent);
       const verified = AbortSignal.any([scopeSignal, signal]);
       return dispatch(async () => {
-        const lease = await authority.assertExecution(agent, root, verified);
+        const lease = await authority.assertExecution(
+          agent,
+          root,
+          verified,
+          name,
+        );
         try {
           lease.signal.throwIfAborted();
           requireMember(agent);
@@ -365,7 +372,7 @@ export function createAccountAntCollab(
       const definition = scope?.definition(agent, name);
       if (!scope || !definition || ctx.tools.get(name, agent) !== definition)
         throw unavailable();
-      return scope.execute(agent, signal, (active) => {
+      return scope.execute(agent, name, signal, (active) => {
         if (
           scope.definition(agent, name) !== definition ||
           ctx.tools.get(name, agent) !== definition

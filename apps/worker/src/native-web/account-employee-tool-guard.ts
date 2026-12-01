@@ -41,9 +41,24 @@ export function accountEmployeePresetTools(
 ) {
   // The account composition mounts this audited subset once. A preset may
   // still provide context and other capabilities, but cannot shadow this set.
-  return plugins.filter(
+  const approved = plugins.filter(
     ({ name }) => !nativeTools.some(([pkg]) => name === pkg),
   );
+  type Group = PresetDefinition['plugins'][number];
+  function hostControls(rows: readonly Group[]): Group[] {
+    return rows
+      .filter(
+        ({ name }) =>
+          name !== '@deepseek-ai/dsh-tool-subagent-control' &&
+          name !== '@deepseek-ai/dsh-tool-subagent-control/list-agents',
+      )
+      .map((row) =>
+        row.name === 'cordis:group' && Array.isArray(row.config)
+          ? { ...row, config: hostControls(row.config) }
+          : row,
+      );
+  }
+  return hostControls(approved);
 }
 
 export type AccountEmployeeToolModules = {

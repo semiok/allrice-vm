@@ -1744,6 +1744,12 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
       cursor,
     };
   }
+  function antChildren(lead) {
+    return [...activations.values()]
+      .filter(({ team, parent }) => team && parent.id === lead)
+      .map(({ child }) => child.id);
+  }
+
   function antBusy(lead) {
     for (const activation of activations.values()) {
       if (
@@ -1763,6 +1769,7 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
     searchOrigin,
     antOrigin,
     antBusy,
+    antChildren,
   };
 }
 
@@ -2111,7 +2118,11 @@ export function applyNativeWebOwner(
           );
           const removeAntProof = ctx
             .get('allriceAccountGuestReady')
-            ?.setAntProof?.(delegations.antOrigin, delegations.antBusy);
+            ?.setAntProof?.(
+              delegations.antOrigin,
+              delegations.antBusy,
+              delegations.antChildren,
+            );
           if (removeAntProof) scope.effect(() => removeAntProof);
           let openSearch;
           if (modelAdapter.webSearchEnabled) {
