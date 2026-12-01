@@ -227,4 +227,27 @@ export const accountFrameSchema = z.discriminatedUnion('type', [
 ]);
 
 export type DEntryAccountBootstrap = z.infer<typeof accountBootstrapSchema>;
+export const accountFirstEntryRequest = z.strictObject({
+  workspaceId: UuidSchema,
+  phase: z.enum(['prepare', 'create']),
+  retry: z.literal(true).optional(),
+  proofId: UuidSchema.optional(),
+});
+export const accountFirstEntryResult = z.discriminatedUnion('state', [
+  z.strictObject({
+    state: z.enum(['preparing', 'existing', 'failed']),
+  }),
+  z.strictObject({
+    state: z.literal('ready'),
+    proofId: UuidSchema,
+  }),
+  z.strictObject({
+    state: z.literal('created'),
+    selection: z.strictObject({
+      workspaceId: UuidSchema,
+      employeeInstanceId: UuidSchema,
+      threadId: UuidSchema,
+    }),
+  }),
+]);
 export type DEntryAccountDirectory = z.infer<typeof accountDirectorySchema>;

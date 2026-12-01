@@ -3,6 +3,8 @@ import {
   UuidSchema,
   accountAttachmentBinary,
   accountAttachmentQuerySchema,
+  accountFirstEntryRequest,
+  accountFirstEntryResult,
 } from '@allrice/contracts';
 import { DataAccessError } from '@allrice/database';
 import { cookies } from 'next/headers';
@@ -28,6 +30,7 @@ import {
 import { exactProfileQuery } from './profile';
 import { DEntryDependencyUnavailable } from './release-policy';
 import { readReleasedProfileAssets } from './released-profile-assets';
+import { publicProfileModules } from './public-profile-warmup';
 import { dEntryErrorResponse } from './responses';
 
 async function currentAccountRequest(request: Request) {
@@ -100,6 +103,29 @@ export async function controlAccountWorkbench(
       throw new DataAccessError('authorization_denied');
     const input = await currentAccountRequest(request);
     switch (operation) {
+      case 'first-entry': {
+        const fields = accountFirstEntryRequest.parse(await request.json());
+        if (
+          request.headers.get('x-allrice-expected-session-id') !==
+          input.context.sessionId
+        )
+          throw new DataAccessError('authentication_required');
+        if (
+          input.context.workspaceId &&
+          input.context.workspaceId !== fields.workspaceId
+        )
+          throw new DataAccessError('authorization_denied');
+        const result = await readDEntryWorkerJson(
+          await requestAccountWorkbench(input, operation, fields),
+          accountFirstEntryResult.parse,
+        );
+        if (
+          result.state === 'created' &&
+          result.selection.workspaceId !== fields.workspaceId
+        )
+          throw new DataAccessError('authorization_denied');
+        return reply(Response.json(result));
+      }
       case 'attachment': {
         if (
           !request.body ||
@@ -271,8 +297,11 @@ export async function renderAccountWorkbenchDocument(request: Request) {
       .slice(0, -1)
       .map((path) => `<link rel="stylesheet" href="${assets.root}${path}">`)
       .join('');
+    const modules = publicProfileModules(assets.startup)
+      .map((url) => `<link rel="modulepreload" href="${url}">`)
+      .join('');
     request.signal.throwIfAborted();
-    const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>员工工作区</title>${styles}</head><body><div id="app" style="height:100%"></div><script type="application/json" id="allrice-account-bootstrap">${state}</script><script type="module" src="${assets.root}${required.at(-1)}"></script></body></html>`;
+    const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>员工工作区</title>${modules}${styles}</head><body><div id="app" style="height:100%"></div><script type="application/json" id="allrice-account-bootstrap">${state}</script><script type="module" src="${assets.root}${required.at(-1)}"></script></body></html>`;
     return reply(
       new Response(html, {
         headers: {

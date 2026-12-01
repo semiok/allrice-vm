@@ -118,6 +118,11 @@ beforeEach(() => {
   releasedAssets.mockReset().mockResolvedValue({
     root: '/_next/static/dsh-profile/' + stamp + '/',
     bundles: [],
+    startup: [
+      '/_next/static/dsh-profile/' + stamp + '/managed/chunk.js',
+      '/_next/static/dsh-profile/' + stamp + '/bundles/' + stamp + '.js',
+      '/api/v1/d-entry/account/bootstrap',
+    ],
     paths: new Set([
       'native/assets/index-BxpfOGf3.css',
       'native/assets/vendor-DV2921Zo.css',
@@ -175,6 +180,13 @@ it('requires the current login scope and sealed assets before publishing the top
   );
   const html = await response.text();
   expect(html).toContain('/managed/employee-account-entry.js');
+  expect(html).toContain(
+    '<link rel="modulepreload" href="/_next/static/dsh-profile/' +
+      stamp +
+      '/managed/chunk.js">',
+  );
+  expect(html).not.toContain('/bundles/');
+  expect(html).not.toContain('/api/v1/d-entry/account/bootstrap');
   expect(html).toContain('allrice-account-bootstrap');
   expect(html).not.toContain('<iframe');
   expect(html).not.toContain('<script>workspace title');

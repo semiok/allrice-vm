@@ -34,6 +34,7 @@ const paths = {
   'managed/employee-web-entry.css': '.entry {color: black}',
   'managed/employee-account-entry.js': 'export const accountRuntime = 1;',
   'managed/employee-account-entry.css': '.account {color: black}',
+  'managed/account-startup.js': 'export const accountDependency = 1;',
   'managed/chunk-startup.js': 'export const dependency = 1;',
   'managed/lazy-language.js': 'export const language = 1;',
   'managed/entry.js.map': '{"privateSource":true}',
@@ -71,6 +72,34 @@ async function fixture(op) {
           sha256: digest(contents),
         });
       }
+      const kernel = JSON.stringify({
+        outputs: {
+          '../fixture/managed/employee-web-entry.js': {
+            imports: [
+              {
+                path: '../fixture/managed/chunk-startup.js',
+                kind: 'import-statement',
+              },
+              {
+                path: '../fixture/managed/lazy-language.js',
+                kind: 'dynamic-import',
+              },
+            ],
+          },
+          '../fixture/managed/chunk-startup.js': { imports: [] },
+          '../fixture/managed/employee-account-entry.js': {
+            imports: [
+              {
+                path: '../fixture/managed/account-startup.js',
+                kind: 'import-statement',
+              },
+            ],
+          },
+          '../fixture/managed/account-startup.js': { imports: [] },
+          '../fixture/managed/lazy-language.js': { imports: [] },
+        },
+      });
+      await writeFile(join(root, source, 'kernel-inputs.json'), kernel);
       const manifest = JSON.stringify({
         status: 'code-artifacts-only',
         source: { head, dirty: false },
@@ -79,6 +108,13 @@ async function fixture(op) {
           profileRestrictions: [{ id: 'terminal-controller', disabled: true }],
         }),
         files,
+        diagnostics: [
+          {
+            path: 'kernel-inputs.json',
+            bytes: Buffer.byteLength(kernel),
+            sha256: digest(kernel),
+          },
+        ],
         profile: {
           graph: {
             entries: [{ id: moduleId, rev: 'single', url: singleReference }],
@@ -100,27 +136,6 @@ async function fixture(op) {
           ],
         },
       });
-      await writeFile(
-        join(root, source, 'kernel-inputs.json'),
-        JSON.stringify({
-          outputs: {
-            '../fixture/managed/employee-web-entry.js': {
-              imports: [
-                {
-                  path: '../fixture/managed/chunk-startup.js',
-                  kind: 'import-statement',
-                },
-                {
-                  path: '../fixture/managed/lazy-language.js',
-                  kind: 'dynamic-import',
-                },
-              ],
-            },
-            '../fixture/managed/chunk-startup.js': { imports: [] },
-            '../fixture/managed/lazy-language.js': { imports: [] },
-          },
-        }),
-      );
       await writeFile(join(root, source, 'artifact.json'), manifest);
       return digest(manifest);
     };
@@ -153,9 +168,41 @@ test('stages both sealed profiles without using the employee stamp for an accoun
     await expect(
       readReleasedProfileAssets(account, entrypoint),
     ).resolves.toBeUndefined();
+    const packet = 'bundles/' + digest(script('account', 'build')) + '.js';
+    expect(await readStartupProfileAssetUrls(entrypoint, 'account')).toEqual(
+      [
+        packet,
+        'managed/employee-account-entry.js',
+        'managed/account-startup.js',
+        'managed/employee-account-entry.css',
+        'native/assets/vendor-aaaaaaaa.css',
+      ].map((path) => '/_next/static/dsh-profile/' + account + '/' + path),
+    );
     expect(
       (await readdir(join(root, next, 'static/dsh-profile'))).sort(),
     ).toEqual([employee, account].sort());
+    const accountIndexPath = join(
+      root,
+      next,
+      'server/dsh-account-profile.json',
+    );
+    const accountIndex = JSON.parse(await readFile(accountIndexPath, 'utf8'));
+    await writeFile(
+      accountIndexPath,
+      JSON.stringify({
+        ...accountIndex,
+        startup: [packet, 'managed/employee-web-entry.js'],
+      }),
+    );
+    await expect(
+      readStartupProfileAssetUrls(entrypoint, 'account'),
+    ).resolves.toEqual([]);
+    await expect(
+      readReleasedProfileAssets(account, entrypoint, 'account'),
+    ).resolves.toMatchObject({
+      root: '/_next/static/dsh-profile/' + account + '/',
+      startup: [],
+    });
   });
 });
 test('stages sealed JS and CSS under immutable paths and changes the URL on new bytes', async () => {
@@ -177,6 +224,7 @@ test('stages sealed JS and CSS under immutable paths and changes the URL on new 
       ),
     ).toBe('test font payload');
     expect(await readdir(join(directory, 'managed'))).toEqual([
+      'account-startup.js',
       'chunk-startup.js',
       'employee-account-entry.css',
       'employee-account-entry.js',
@@ -301,5 +349,24 @@ test('refuses an aggregate that does not match the individually sealed registrat
     );
     expect(await readdir(join(root, next, 'static/dsh-profile'))).toEqual([]);
     expect(await readdir(join(root, next, 'server'))).toEqual([]);
+  });
+});
+
+test('rejects an altered startup graph even when its target assets are sealed', async () => {
+  await fixture(async (root, build) => {
+    await build('trusted');
+    const kernel = join(root, artifact, 'kernel-inputs.json');
+    const metadata = JSON.parse(await readFile(kernel, 'utf8'));
+    metadata.outputs['../fixture/managed/employee-web-entry.js'].imports = [
+      {
+        path: '../fixture/managed/account-startup.js',
+        kind: 'import-statement',
+      },
+    ];
+    await writeFile(kernel, JSON.stringify(metadata));
+    await expect(stageDshProfileAssets(root, head)).rejects.toThrow(
+      'Employee Web startup graph differs from the seal',
+    );
+    expect(await readdir(join(root, next, 'static/dsh-profile'))).toEqual([]);
   });
 });

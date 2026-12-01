@@ -2,6 +2,7 @@ import { sameDEntryAccountVm, sameDEntryIdentity } from '@allrice/contracts';
 import {
   assertDEntryCutoverAdmission,
   assertDEntryCutoverOpen,
+  isDEntryFirstEmployee,
   requireDEntryNativeIdentity,
   type DEntryAccountHostStore,
 } from '@allrice/database';
@@ -23,6 +24,7 @@ import {
 import type { createProductionPersonVmProviders } from './production-providers.js';
 import { createProductionAccountIdle } from './production-account-idle.js';
 import { createProductionCurrentPrewarm } from './production-prewarm.js';
+import type { createProductionPersonVmAuthority } from './production-authority.js';
 
 type Providers = Awaited<ReturnType<typeof createProductionPersonVmProviders>>;
 type VmOptions = Parameters<typeof createStageAAccountPersonVm>[0];
@@ -47,7 +49,11 @@ export function createProductionAccountWorkbench(input: {
     sampleIntervalMs: number;
     enabled(host: PersonVmBinding): boolean;
   };
-  authority: Parameters<typeof createProductionCurrentPrewarm>[0]['current'];
+  authority: Parameters<typeof createProductionCurrentPrewarm>[0]['current'] &
+    Pick<
+      ReturnType<typeof createProductionPersonVmAuthority>,
+      'withFirstAccount'
+    >;
 }) {
   const { native, disk, resolveLaunchProfile, memoryGuestPlan } =
     input.providers;
@@ -131,10 +137,48 @@ export function createProductionAccountWorkbench(input: {
       },
     },
   );
+  async function startRuntime(
+    context: Parameters<typeof runtime.service.start>[0],
+    signal: AbortSignal,
+    assertAuthority: (signal: AbortSignal) => Promise<void>,
+  ) {
+    const row = await input.vm.store.read(context.actor.id);
+    if (row && row.organizationId !== context.organizationId)
+      throw new PersonVmError('AUTHORIZATION_DENIED');
+    const restoreEgress = input.restoreEgress;
+    if (row?.phase === 'running' && row.instanceId && restoreEgress) {
+      const binding = { ...row, instanceId: row.instanceId };
+      const restore = () => restoreEgress(binding, signal);
+      if (input.vm.diskPool) await input.vm.diskPool.inForeground(restore);
+      else await restore();
+    }
+    if (!row || isUnfinishedPersonVmCreate(row)) {
+      signal.throwIfAborted();
+      await runtime.service.create(context, signal, {
+        vmId: row?.vmId ?? null,
+        instanceId: null,
+        leaseEpoch: (row?.leaseEpoch ?? 0) + 1,
+        deletionFence: row?.prewarmDeletionFence ?? null,
+        assertAuthority,
+      });
+    }
+    return runtime.service.start(context, signal);
+  }
   const workbench = createStageAAccountWorkbenchOwner({
     runtime,
     openCarrier: input.openCarrier,
     lifetime: input.lifetime,
+    async startFirstVm(context, signal) {
+      const workspaceId = context.workspaceId;
+      if (!workspaceId) throw new PersonVmError('AUTHORIZATION_DENIED');
+      const assertFirst = async (active: AbortSignal) => {
+        if (!(await isDEntryFirstEmployee(context, workspaceId, active)))
+          throw new PersonVmError('AUTHORIZATION_DENIED');
+      };
+      return input.authority.withFirstAccount(context, signal, () =>
+        startRuntime(context, signal, assertFirst),
+      );
+    },
     async startVm(context, identity, signal) {
       async function assertCurrentAccount(active: AbortSignal) {
         await assertDEntryCutoverOpen('account');
@@ -152,30 +196,7 @@ export function createProductionAccountWorkbench(input: {
           context,
           identity,
           signal,
-          async () => {
-            // Start requires a disk reservation. New accounts enter this
-            // operation before they have a VM row.
-            const row = await input.vm.store.read(identity.personId);
-            const restoreEgress = input.restoreEgress;
-            if (row?.phase === 'running' && row.instanceId && restoreEgress) {
-              const binding = { ...row, instanceId: row.instanceId };
-              const restore = () => restoreEgress(binding, signal);
-              if (input.vm.diskPool)
-                await input.vm.diskPool.inForeground(restore);
-              else await restore();
-            }
-            if (!row || isUnfinishedPersonVmCreate(row)) {
-              signal.throwIfAborted();
-              await runtime.service.create(context, signal, {
-                vmId: row?.vmId ?? null,
-                instanceId: null,
-                leaseEpoch: (row?.leaseEpoch ?? 0) + 1,
-                deletionFence: row?.prewarmDeletionFence ?? null,
-                assertAuthority: assertCurrentAccount,
-              });
-            }
-            return runtime.service.start(context, signal);
-          },
+          () => startRuntime(context, signal, assertCurrentAccount),
         );
       } catch (error) {
         if (

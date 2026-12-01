@@ -40,9 +40,9 @@ async function listFiles(root, prefix = '') {
 const managedEntry = 'managed/employee-web-entry.js';
 const nativeStartup = /^native\/assets\/(?:index|vendor)-[\w-]+\.css$/;
 
-function managedStartupImports(outputs) {
+function managedStartupImports(outputs, entryPath) {
   const entry = Object.keys(outputs).find((path) =>
-    path.endsWith('/' + managedEntry),
+    path.endsWith('/' + entryPath),
   );
   if (!entry) throw new Error('Missing Employee Web startup entry');
   const seen = new Set();
@@ -221,14 +221,24 @@ async function stageProfile(
         layout: await bundleLayout(batch, bytes),
       });
     }
-    const kernel = JSON.parse(
-      await readRegular(join(source, 'kernel-inputs.json')),
+    const kernelPath = 'kernel-inputs.json';
+    const kernelProof = manifest.diagnostics?.find(
+      ({ path }) => path === kernelPath,
     );
+    const kernelBytes = await readRegular(join(source, kernelPath));
+    if (
+      !kernelProof ||
+      kernelBytes.length !== kernelProof.bytes ||
+      digest(kernelBytes) !== kernelProof.sha256
+    )
+      throw new Error('Employee Web startup graph differs from the seal');
+    const kernel = JSON.parse(kernelBytes);
+    const startupEntry = account ? required[2] : managedEntry;
     const startup = [
       ...new Set([
         ...bundles.map(({ sha256 }) => 'bundles/' + sha256 + '.js'),
-        ...managedStartupImports(kernel.outputs),
-        required[1],
+        ...managedStartupImports(kernel.outputs, startupEntry),
+        account ? required[3] : required[1],
         ...paths.filter((path) => nativeStartup.test(path)),
       ]),
     ];

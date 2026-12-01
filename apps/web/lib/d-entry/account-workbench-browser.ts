@@ -36,6 +36,7 @@ import {
   scheduleManagerSignal,
 } from './schedule-directory';
 import './account-workbench-status.css';
+import { saveAccountSelection } from './account-selection';
 
 const controls = '/api/v1/d-entry/account/';
 type ReleasedAssets = {
@@ -288,6 +289,7 @@ export function createAccountWorkbenchBrowser(
     },
     onSelectionCommitted(selection, replace) {
       initialRestoration = false;
+      saveAccountSelection(organizationId, viewerId, selection);
       // Hot navigation can commit an already-open root without selectThread.
       // Keep the native Host-wide model catalog aligned to this document.
       catalogSelection = selection;
