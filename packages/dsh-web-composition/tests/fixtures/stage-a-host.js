@@ -72,10 +72,6 @@ class FixtureModel extends LlmAdapter {
 async function exercise(ctx, adapter, signal) {
   const workspacePath = join(cwd(), 'stage-a');
   await mkdir(workspacePath);
-  await writeFile(
-    join(workspacePath, 'contract-note.md'),
-    '# Stage A native document\n',
-  );
   const workspace = await ctx.workspaceRegistry.create(
     workspacePath,
     'Stage A workspace',
