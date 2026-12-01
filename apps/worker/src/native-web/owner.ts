@@ -1163,7 +1163,7 @@ export async function openNativeWebOwner(input: {
           operationId: string;
           name?: string | undefined;
         },
-        bytes: AsyncIterable<Uint8Array>,
+        bytes: Parameters<typeof transport.uploadAccountAttachment>[2],
         assertCurrent: (signal: AbortSignal) => Promise<void>,
         caller: AbortSignal,
       ) {

@@ -86,6 +86,8 @@ import {
   type AccountPreviewRequest,
 } from './account-workspace-preview.js';
 import { openNativeWebOwner, type NativeWebOwner } from './owner.js';
+import { accountGuestProviderProof } from './account-terminal-provider.js';
+import type { AccountAttachmentBody } from './attachment-diagnostics.js';
 import { waitForPromptFact } from './prompt-observation.js';
 
 import {
@@ -236,6 +238,8 @@ export function createProductionStageAAccountControl(input: {
       lifetime: AbortSignal;
       settling: boolean;
       begin?: Promise<void>;
+      published?: true;
+      finished?: true;
     }
   >();
   const previousOwners = new Map<string, Promise<void>>();
@@ -689,6 +693,15 @@ export function createProductionStageAAccountControl(input: {
       )
         throw unavailable();
       await exact();
+      if (
+        !('providers' in evidence) ||
+        evidence.providers !== accountGuestProviderProof
+      ) {
+        // An authenticated old Host can survive a Worker restart. Replace
+        // only its exact managed job and let A3 observe the positive join.
+        await job.cancelAndWait(active);
+        throw unavailable();
+      }
     } catch (error) {
       await owner.releaseUnpublishedAccountCarrier(host);
       throw error;
@@ -1708,6 +1721,7 @@ export function createProductionStageAAccountControl(input: {
                   'possibly-committed',
                 ),
               );
+              if (grant) grant.finished = true;
               uploads.delete(body.args.operationId);
             } else {
               if (grant) throw denied();
@@ -1775,6 +1789,7 @@ export function createProductionStageAAccountControl(input: {
             if (register) grant.begin = authorized;
             await authorized;
             await verify(upload);
+            if (!register) grant.published = true;
             response.writeHead(204).end();
             return;
           }
@@ -2292,11 +2307,13 @@ export function createProductionStageAAccountControl(input: {
         async uploadAttachment(
           context: RequestContext,
           request: { sessionId: string; name?: string | undefined },
-          body: AsyncIterable<Uint8Array>,
+          body: AccountAttachmentBody,
           signal: AbortSignal,
         ) {
           await assertCurrent(context, signal);
-          const operationId = randomUUID();
+          // The account HTTP route mints this ID after ignoring caller
+          // headers. The same ID follows the Guest's exact A2 write receipt.
+          const operationId = context.requestId;
           const grant: NonNullable<ReturnType<typeof uploads.get>> = {
             entry,
             context,
@@ -2306,13 +2323,16 @@ export function createProductionStageAAccountControl(input: {
           };
           uploads.set(operationId, grant);
           try {
-            return await owner.uploadAccountAttachment(
+            const receipt = await owner.uploadAccountAttachment(
               entry.secret,
               { ...request, operationId },
               body,
               (active) => assertCarrier(entry, owner, active),
               AbortSignal.any([signal, owner.revoked]),
             );
+            if (!grant.begin || !grant.published || !grant.finished)
+              throw unavailable();
+            return receipt;
           } finally {
             grant.settling = true;
             // Keep the grant until registration commits or fails. A receipt

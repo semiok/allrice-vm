@@ -3,6 +3,7 @@ import {
   UuidSchema,
   accountAttachmentBinary,
   accountAttachmentQuerySchema,
+  accountAttachmentRequestIdHeader,
   accountFirstEntryRequest,
   accountFirstEntryResult,
 } from '@allrice/contracts';
@@ -23,6 +24,7 @@ import {
   type AccountDirectory,
 } from './account-workbench-wire';
 import {
+  DEntryWorkerProblem,
   readDEntryWorkerJson,
   requestAccountAttachment,
   requestAccountWorkbench,
@@ -140,10 +142,16 @@ export async function controlAccountWorkbench(
           query,
           request.body,
         );
+        const requestId = upload.headers.get(accountAttachmentRequestIdHeader);
         return reply(
           new Response(upload.body, {
             status: upload.status,
-            headers: { 'content-type': 'application/json' },
+            headers: {
+              'content-type': 'application/json',
+              ...(requestId && {
+                [accountAttachmentRequestIdHeader]: requestId,
+              }),
+            },
           }),
         );
       }
@@ -221,7 +229,13 @@ export async function controlAccountWorkbench(
         return reply(new Response(null, { status: 404 }));
     }
   } catch (error) {
-    return reply(dEntryErrorResponse(error));
+    const response = reply(dEntryErrorResponse(error));
+    if (operation === 'attachment' && error instanceof DEntryWorkerProblem)
+      response.headers.set(
+        accountAttachmentRequestIdHeader,
+        error.problem.error.requestId,
+      );
+    return response;
   }
 }
 

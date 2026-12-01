@@ -21,6 +21,7 @@ import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
 import { stripVTControlCharacters } from 'node:util';
 import { expect, vi } from 'vitest';
+import { composeEntries } from '@deepseek-ai/dsh-app-boot';
 import {
   accountNativeProfileRestrictions,
   type DEntryIdentity,
@@ -47,6 +48,7 @@ import {
   type NativeWebModelAdapter,
 } from './launch.js';
 import { openNativeWebOwner } from './owner.js';
+import { nativeWebBundlePatches } from './search-tools.js';
 
 function launchOnTestHost({
   commandWithoutHost,
@@ -324,40 +326,56 @@ export async function setupNativeWebFixture(
       ) {
         const patch = JSON.parse(contents);
         if (isolated.accountHost) {
+          const moduleDirectory = join(dshHome, 'native-web', 'account-host');
+          const moduleUrl = (name: string) =>
+            pathToFileURL(join(moduleDirectory, name)).href;
+          for (const name of [
+            'package.json',
+            'account-guest-control.js',
+            'account-attachment-store.js',
+            'account-terminal-provider.js',
+            'attachment-diagnostics.js',
+            'linux-account-guest.js',
+          ]) {
+            expect(ownerLaunch.files).toContainEqual(
+              expect.objectContaining({
+                path: join(moduleDirectory, name),
+                mode: 0o600,
+              }),
+            );
+          }
+          // rc.2 skips mismatched names instead of replacing the package.
+          // Assert the effective launch, before changing it for macOS.
+          const composed = composeEntries([...nativeWebBundlePatches(), patch]);
+          for (const id of ['subprocess', 'attachment-local'])
+            expect(composed.find((entry) => entry.id === id)?.disabled).toBe(
+              true,
+            );
           // Replace the Linux-only Guest control module. Keep the restrictions
           // assembled by the production account launcher intact.
-          const entries: { id: string; name: string }[] = patch.flatMap(
-            ({ insert }: { insert?: { id: string; name: string }[] }) =>
-              insert ?? [],
+          type Entry = { id: string; name: string; config?: unknown };
+          const entries: Entry[] = patch.flatMap(
+            ({ insert }: { insert?: Entry[] }) => insert ?? [],
           );
           const control = entries.find(
             ({ id }) => id === 'allrice-account-guest-control',
           );
-          if (
-            control?.name !==
-            'file:///run/allrice-stage-a/account-guest-control.js'
-          )
+          if (control?.name !== moduleUrl('account-guest-control.js'))
             throw Error('Expected the production account Guest control module');
           control.name = pathToFileURL(managedShell).href;
-          const subprocess = patch.find(
-            ({ id }: { id?: string }) => id === 'subprocess',
+          const subprocess = entries.find(
+            ({ id }) => id === 'allrice-account-subprocess',
           );
-          if (
-            subprocess?.name !==
-            'file:///run/allrice-stage-a/account-terminal-provider.js'
-          )
+          if (subprocess?.name !== moduleUrl('account-terminal-provider.js'))
             throw Error(
               'Expected the A2 subprocess provider in a production account launch',
             );
           subprocess.name = '@deepseek-ai/dsh-subprocess-local';
           delete subprocess.config;
-          const attachments = patch.find(
-            ({ id }: { id?: string }) => id === 'attachment-local',
+          const attachments = entries.find(
+            ({ id }) => id === 'allrice-account-attachment-store',
           );
-          if (
-            attachments?.name !==
-            'file:///run/allrice-stage-a/account-attachment-store.js'
-          )
+          if (attachments?.name !== moduleUrl('account-attachment-store.js'))
             throw Error('Expected the account attachment store');
           attachments.name = new URL(
             '../../dist/native-web/account-attachment-store.js',
