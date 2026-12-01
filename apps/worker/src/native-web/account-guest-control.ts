@@ -534,6 +534,16 @@ export async function apply(ctx: Context, config: Configuration) {
             throw error;
         }
       }
+      if (
+        args &&
+        typeof args === 'object' &&
+        'operation' in args &&
+        args.operation === 'list'
+      )
+        return {
+          colleaguesUnavailable: true,
+          message: 'Could not read the colleague roster.',
+        };
       return {
         state: 'uncertain',
         message:

@@ -533,12 +533,13 @@ export async function readDEntryBusinessMemory(
   tx: TransactionSql,
   scope: DEntryBusinessScope,
   memoryId?: string,
+  includeDetails?: true,
 ) {
   await lockEmployeeMemoryOrder(tx, scope.memoryScope);
   return tx<
     { id: string; summary: string; details: string | null; revision: number }[]
   >`
-    select m.id,m.summary,${memoryId ? tx`m.details` : tx`null::text as details`},m.revision
+    select m.id,m.summary,${memoryId || includeDetails ? tx`m.details` : tx`null::text as details`},m.revision
     from allrice_memories m where ${personalMemoryIndexReadPredicate(tx, scope.memoryScope)}
       and m.summary is not null and (${memoryId ?? null}::uuid is null or m.id=${memoryId ?? null})
     order by m.updated_at desc,m.id limit 100 for share of m`;

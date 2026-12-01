@@ -1,5 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import {
+  memoryIndexPolicy,
+  renderMemoryDetailV2,
   renderMemoryIndexV2,
   type DEntryEmployeeSessionBinding,
 } from '@allrice/contracts';
@@ -452,10 +454,34 @@ export function createProductionDEntryBusiness(input: {
                 tx,
                 signal,
               );
-              const rows = await readDEntryBusinessMemory(tx, scope);
-              const index = renderMemoryIndexV2(
+              // A delegation may read the recipient's confirmed knowledge.
+              // It cannot get a tool receipt that attests to user-authored facts.
+              const delegated = request.source.kind === 'delegation';
+              const rows = await readDEntryBusinessMemory(
+                tx,
+                scope,
+                undefined,
+                delegated ? true : undefined,
+              );
+              let index = renderMemoryIndexV2(
                 rows.map(({ summary }) => ({ summary, hasDetails: false })),
               );
+              if (delegated) {
+                for (const [offset, row] of rows.entries()) {
+                  if (!row.details) continue;
+                  const detail =
+                    '\n' +
+                    renderMemoryDetailV2(offset + 1, {
+                      summary: row.summary,
+                      details: row.details,
+                    });
+                  if (
+                    Buffer.byteLength(index + detail) <=
+                    memoryIndexPolicy.maximumInitialBytes
+                  )
+                    index += detail;
+                }
+              }
               if (codex) await lockNativeMemoryCodexDispatch(tx, codex);
               return use(index, tx);
             },

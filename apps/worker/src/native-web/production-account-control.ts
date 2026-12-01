@@ -25,6 +25,7 @@ import {
   assertDEntryA2WriteOpen,
   assertDEntryAccountHostWriter,
   dEntryBusinessRootDigest,
+  dEntryDelegationDeliveryIds,
   finishDEntryA2Write,
   getDatabase,
   getEmployeeInstance,
@@ -396,24 +397,11 @@ export function createProductionStageAAccountControl(input: {
     )
       throw denied();
     const context = { ...issuer.context, workspaceId: target.workspaceId };
-    // Stable on the verified source Run and tool invocation, independent of
-    // the model-selected recipient. A conflicting replay cannot fork a thread.
-    const digest = createHash('sha256')
-      .update(
-        JSON.stringify(['allrice-delegation', issuer.proof.runId, callId]),
-      )
-      .digest();
-    const requestId = digest.toString('hex');
-    digest[6] = (digest[6]! & 0x0f) | 0x80;
-    digest[8] = (digest[8]! & 0x3f) | 0x80;
-    const hex = digest.toString('hex', 0, 16);
-    const operationId = [
-      hex.slice(0, 8),
-      hex.slice(8, 12),
-      hex.slice(12, 16),
-      hex.slice(16, 20),
-      hex.slice(20),
-    ].join('-');
+    const { requestId, operationId } = dEntryDelegationDeliveryIds(
+      issuer.proof.runId,
+      target.employeeInstanceId,
+      request.instructions,
+    );
     const selection = await openDEntryAccountThread(
       context,
       {
@@ -1581,7 +1569,7 @@ export function createProductionStageAAccountControl(input: {
         const attempt = task.attempt;
         if (
           task.source === 'delegation' &&
-          task.state === 'uncertain' &&
+          (task.state === 'uncertain' || task.state === 'dispatching') &&
           attempt?.operation === 'dispatch' &&
           !attempt.messageId &&
           attempt.generation === entry.host.generation &&

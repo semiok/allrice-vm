@@ -439,7 +439,8 @@ export function createEmployeeTaskDispatcher(input: {
         (task) =>
           task.state === 'running' ||
           task.state === 'recovering' ||
-          task.state === 'uncertain',
+          task.state === 'uncertain' ||
+          (task.source === 'delegation' && task.state === 'dispatching'),
       );
       await Promise.all(
         observedAttempts.map(async (task) => {
@@ -453,7 +454,7 @@ export function createEmployeeTaskDispatcher(input: {
           if (
             observed?.kind === 'accepted' &&
             task.source === 'delegation' &&
-            task.state === 'uncertain'
+            (task.state === 'uncertain' || task.state === 'dispatching')
           ) {
             assertWitness(task, observed);
             await queue.recoverDelegationAcceptance(host, task, observed);

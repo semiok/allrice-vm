@@ -1023,7 +1023,7 @@ export function createDEntryTaskQueue(
       const attempt = ticket.attempt;
       if (
         ticket.source !== 'delegation' ||
-        ticket.state !== 'uncertain' ||
+        (ticket.state !== 'uncertain' && ticket.state !== 'dispatching') ||
         attempt?.operation !== 'dispatch' ||
         attempt.messageId ||
         attempt.generation !== host.generation ||
@@ -1032,7 +1032,7 @@ export function createDEntryTaskQueue(
       )
         return false;
       return Boolean(
-        await change(host, ticket, ['uncertain'], 'running', {
+        await change(host, ticket, ['uncertain', 'dispatching'], 'running', {
           acceptance,
           receiptId: acceptance.receiptId,
           clearCheckpoint: true,

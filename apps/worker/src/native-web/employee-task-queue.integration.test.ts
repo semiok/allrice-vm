@@ -22,6 +22,7 @@ import {
   createSession,
   DataAccessError,
   dEntryReleasePolicyKey,
+  dEntryDelegationDeliveryIds,
   revokeSession,
   saveDEntryAccountModelSelection,
   withDEntryAccountModelPoolDispatch,
@@ -256,11 +257,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       lease = host,
       dispatch = sessionAuthority.dispatch,
       taskAuthority = fence,
+      taskQueue = createDEntryTaskQueue(db, taskAuthority),
     ) =>
       createEmployeeTaskDispatcher({
         host: lease,
         lifetime: signal,
-        queue: createDEntryTaskQueue(db, taskAuthority),
+        queue: taskQueue,
         sessionNative,
         sessionAuthority: { dispatch },
         nativeInbox: { send, observe, resume },
@@ -1782,8 +1784,14 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       nativeSessionId: f.a.nativeSessionId,
       callId: randomUUID(),
     };
+    const instructions = '独立处理第一项';
+    const ids = dEntryDelegationDeliveryIds(
+      issuer.runId,
+      f.b.employeeInstanceId,
+      instructions,
+    );
     const submit = {
-      requestId: randomUUID(),
+      requestId: ids.requestId,
       input: { delegation: issuer, request: { content: [] } },
     };
     // A queue receipt alone cannot authorize a tool invocation.
@@ -1806,7 +1814,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         workspaceId: f.b.workspaceId,
         employeeInstanceId: f.b.employeeInstanceId,
       },
-      randomUUID(),
+      ids.operationId,
       signal,
       async () => {},
     );
@@ -1839,6 +1847,19 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     expect(
       (await ordinaryDirectory()).sessions.some(({ id }) => id === b.threadId),
     ).toBe(false);
+    const retried = dEntryDelegationDeliveryIds(
+      issuer.runId,
+      f.b.employeeInstanceId,
+      '  ' + instructions,
+    );
+    expect(retried).toEqual(ids);
+    expect(
+      dEntryDelegationDeliveryIds(
+        issuer.runId,
+        f.b.employeeInstanceId,
+        '独立处理第二项',
+      ),
+    ).not.toEqual(ids);
     const target = await queue.enqueueDelegation(f.initial, b, submit, signal);
     expect(target.state).toBe('queued');
     expect(
@@ -1936,9 +1957,17 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       f.initial,
       f.sessionAuthority.dispatch,
       f.hostStore,
+      {
+        ...queue,
+        uncertain: vi
+          .fn()
+          .mockResolvedValueOnce(false)
+          .mockImplementation(queue.uncertain),
+      },
     );
     expect(await dispatcher.dispatchOne(signal)).toBe(true);
-    expect(await f.state(target.id)).toBe('uncertain');
+    // A temporary frozen writer could not mark the already joined send uncertain.
+    expect(await f.state(target.id)).toBe('dispatching');
     expect(await queue.reserve(f.initial)).toBeNull();
     if (!observed) throw Error('Missing exact native fixture receipt');
     f.observe.mockResolvedValueOnce(observed);

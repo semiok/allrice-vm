@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import {
   DEntryDelegationOriginSchema,
   type DEntryAccountHostKey,
@@ -9,6 +10,37 @@ import { readContentPrincipal } from './content-maintenance.ts';
 import { DataAccessError } from './data.ts';
 import { readDEntryEmployeeSessionOrigin } from './d-entry-employee-session.ts';
 import { getEmployeeInstance } from './employees/employee-instances.ts';
+
+/** Retries of one delivery can have different native call IDs. Both the
+ * queue key and provisional thread identify the same task in the source Run. */
+export function dEntryDelegationDeliveryIds(
+  runId: string,
+  employeeInstanceId: string,
+  instructions: string,
+) {
+  const digest = createHash('sha256')
+    .update(
+      JSON.stringify([
+        'allrice-delegation',
+        runId,
+        employeeInstanceId,
+        instructions.trim(),
+      ]),
+    )
+    .digest();
+  const requestId = digest.toString('hex');
+  digest[6] = (digest[6]! & 0x0f) | 0x80;
+  digest[8] = (digest[8]! & 0x3f) | 0x80;
+  const hex = digest.toString('hex', 0, 16);
+  const operationId = [
+    hex.slice(0, 8),
+    hex.slice(8, 12),
+    hex.slice(12, 16),
+    hex.slice(16, 20),
+    hex.slice(20),
+  ].join('-');
+  return { requestId, operationId };
+}
 
 /** Only a genuine human turn on the issuing generation can submit work. The
  * accepted task subsequently lives under the recipient and the original login. */

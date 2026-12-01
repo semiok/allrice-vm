@@ -445,7 +445,8 @@ export function bindEmployeeAccountWorkbench(
       bindEmployeeBrandMedia(native);
       const selection = { getSnapshot: getSelected, subscribe };
       native.provide('allriceEmployeeAccountSelection', selection);
-      if (port.readDelegation)
+      if (port.readDelegation) {
+        const seenDelegationThreads = new Set<string>();
         bindEmployeeDelegationCard(
           native,
           port.readDelegation,
@@ -462,13 +463,18 @@ export function bindEmployeeAccountWorkbench(
             getSnapshot: port.getDirectory,
             canShow(target) {
               const workspace = port.getDirectory()?.workspace;
-              return (
-                workspace?.workspaceId !== target.workspaceId ||
-                Boolean(employeeChoice(workspace, target.employeeInstanceId))
-              );
+              if (workspace?.workspaceId !== target.workspaceId) return true;
+              if (!employeeChoice(workspace, target.employeeInstanceId))
+                return false;
+              if (workspace.sessions.some(({ id }) => id === target.threadId)) {
+                seenDelegationThreads.add(target.threadId);
+                return true;
+              }
+              return !seenDelegationThreads.has(target.threadId);
             },
           },
         );
+      }
       if (port.loginSessionId) {
         bindEmployeeAccountPanels(native, port, selection);
         bindEmployeeAccountTaskQueue(native, port.loginSessionId, selection);
