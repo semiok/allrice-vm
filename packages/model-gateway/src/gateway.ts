@@ -447,6 +447,7 @@ export function createModelGateway(options: {
         stage:
           | Parameters<ModelPredispatchFailure>[0]
           | 'delivery-authorization'
+          | 'call-authorization'
           | 'provider-stream',
         error: unknown,
       ) => {
@@ -457,6 +458,7 @@ export function createModelGateway(options: {
             stage,
             code: diagnosticCode(error),
             ...(callId && { callId }),
+            ...(!callId && { nativeCallId: binding.native.callId }),
           });
         } catch {
           // A diagnostic must leave transport and admission cleanup reachable.
@@ -529,7 +531,10 @@ export function createModelGateway(options: {
         currentSignal.throwIfAborted();
       };
       try {
-        await assertCurrent(signal);
+        await assertCurrent(signal).catch((error: unknown) => {
+          reportFailure('call-authorization', error);
+          throw error;
+        });
         if (
           request.method !== 'POST' ||
           request.url !== '/v1/stream' ||
@@ -622,6 +627,8 @@ export function createModelGateway(options: {
                 observeModelDelivery: ownedDelivery
                   ? (active) => assertDelivery(active)
                   : undefined,
+                canDispatchModel:
+                  ownedDelivery?.canDispatch?.bind(ownedDelivery),
                 withScheduledDispatch: options.authority.withScheduledDispatch
                   ? (active, dispatch, transaction) =>
                       options.authority.withScheduledDispatch!(
@@ -800,6 +807,7 @@ export function createModelGateway(options: {
                   throw new ModelGatewayError('MISSING_UPSTREAM_TERMINAL');
                 if (last.usage.usageComplete && last.usage.cacheUsageKnown) {
                   const usage = last.usage;
+                  if (ownedDelivery) await assertDelivery(signal);
                   await send(
                     response,
                     {
@@ -892,17 +900,24 @@ export function createModelGateway(options: {
         // Observation joined before admission released. Bound the fresh
         // terminal check so an earlier SQL fact cannot authorize a late frame
         // across a stalled Guest/route read.
-        const terminalBudgetMs = 950;
-        const terminalStartedAt = performance.now();
+        const terminalProofAgeMs = 950;
         const terminalSignal = ownedDelivery
-          ? AbortSignal.any([signal, AbortSignal.timeout(terminalBudgetMs)])
+          ? AbortSignal.any([signal, AbortSignal.timeout(3_000)])
           : signal;
-        await assertCurrent(terminalSignal);
-        if (
-          ownedDelivery &&
-          performance.now() - terminalStartedAt >= terminalBudgetMs
-        )
-          throw new ModelGatewayError('AUTHORIZATION_DENIED');
+        try {
+          for (;;) {
+            const startedAt = performance.now();
+            await assertCurrent(terminalSignal);
+            if (
+              !ownedDelivery ||
+              performance.now() - startedAt < terminalProofAgeMs
+            )
+              break;
+          }
+        } catch (error) {
+          reportFailure('delivery-authorization', error);
+          throw error;
+        }
         // Once written, join the original transport's backpressure. An
         // authority deadline must not append a second terminal after a write.
         await send(response, terminalReply, signal);

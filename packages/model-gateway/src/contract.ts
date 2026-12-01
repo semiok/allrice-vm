@@ -100,6 +100,8 @@ export interface ModelGatewayAuthority {
   ):
     | {
         readonly signal: AbortSignal;
+        /** False holds the first wire body until a fresh delivery proof. */
+        canDispatch?(): boolean;
         close(): Promise<void>;
       }
     | undefined;

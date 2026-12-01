@@ -255,6 +255,7 @@ export async function withDEntryAccountFirstModelDispatch(
   signal: AbortSignal,
   send: () => Promise<void>,
   transaction?: Sql,
+  lockExecution?: (tx: Sql) => Promise<void>,
 ) {
   async function lockBrowser(tx: Sql, context: RequestContext) {
     if (
@@ -289,12 +290,17 @@ export async function withDEntryAccountFirstModelDispatch(
     if (!thread) throw deny();
   }
   async function locked(tx: Sql) {
+    if (lockExecution) {
+      await tx`select set_config('lock_timeout', '500ms', true),
+        set_config('statement_timeout', '1500ms', true)`;
+      await lockExecution(tx);
+    }
     if (context) await lockBrowser(tx, context);
     if (target.codex) await lockNativeMemoryCodexDispatch(tx, target.codex);
     signal.throwIfAborted();
     await send();
   }
-  if (!context && !target.codex) {
+  if (!context && !target.codex && !lockExecution) {
     signal.throwIfAborted();
     return send();
   }

@@ -12,6 +12,8 @@ export async function openFollowAuthority(
     refreshMs: number;
     expiresMs: number;
     allowPendingRenewal?: true;
+    /** Model proof can retry an aged read inside this bounded renewal. */
+    proofWaitMs?: number;
     lost(reason: unknown): void;
   },
 ) {
@@ -23,6 +25,7 @@ export async function openFollowAuthority(
   let validUntil = Infinity;
   let dirty = false;
   let revision = 0;
+  let changePending = false;
 
   function lose(error: unknown) {
     stop.abort(error);
@@ -45,23 +48,41 @@ export async function openFollowAuthority(
     if (pending) throw Error('D_ENTRY_FOLLOW_AUTHORITY_PENDING');
   }
 
+  // The first-wire transaction has its own locked grant checks. Never wait for
+  // another proof under those locks or let an expired or dirty grant write.
+  function canDispatch() {
+    signal.throwIfAborted();
+    return (
+      !changePending &&
+      validUntil !== Infinity &&
+      performance.now() < validUntil
+    );
+  }
+
   function scheduleCheck() {
     if (signal.aborted) return;
     revision++;
     dirty = true;
     if (pending) return;
     if (timer) clearTimeout(timer);
+    const modelDeadline =
+      lease?.proofWaitMs === undefined
+        ? undefined
+        : performance.now() + lease.proofWaitMs;
+    if (lease?.proofWaitMs !== undefined) armExpiry(lease.proofWaitMs);
     pending = Promise.resolve()
       .then(async () => {
         signal.throwIfAborted();
         const startedAt = performance.now();
-        if (startedAt >= validUntil) throw expired();
-        // Terminal bytes wait until all checks and commit markers agree.
+        if (startedAt >= (modelDeadline ?? validUntil)) throw expired();
+        // Bytes wait until all checks and commit markers agree.
         // Changes during a check share this budget, including repeated reads.
-        const renewalDeadline = lease?.allowPendingRenewal
-          ? startedAt + lease.expiresMs
-          : undefined;
-        if (renewalDeadline !== undefined)
+        const renewalDeadline =
+          modelDeadline ??
+          (lease?.allowPendingRenewal
+            ? startedAt + lease.expiresMs
+            : undefined);
+        if (modelDeadline === undefined && renewalDeadline !== undefined)
           armExpiry(renewalDeadline - startedAt);
         do {
           dirty = false;
@@ -77,13 +98,19 @@ export async function openFollowAuthority(
           if (lease) {
             const deadline = observedAt + lease.expiresMs;
             const now = performance.now();
-            if (now >= deadline || now >= (renewalDeadline ?? validUntil))
-              throw expired();
+            if (now >= (renewalDeadline ?? validUntil)) throw expired();
+            if (now >= deadline) {
+              if (lease.proofWaitMs === undefined) throw expired();
+              // The old proof must not cross a frame or the first-wire fence.
+              dirty = true;
+              continue;
+            }
             validUntil = deadline;
             if (renewalDeadline === undefined || !dirty)
               armExpiry(deadline - now);
           }
         } while (dirty);
+        changePending = false;
       })
       .catch((error: unknown) => {
         if (!signal.aborted) lose(error);
@@ -110,7 +137,10 @@ export async function openFollowAuthority(
       });
   }
 
-  const unsubscribe = observation.subscribe(scheduleCheck);
+  const unsubscribe = observation.subscribe(() => {
+    changePending = true;
+    scheduleCheck();
+  });
   async function settle() {
     while (pending) {
       signal.throwIfAborted();
@@ -136,6 +166,7 @@ export async function openFollowAuthority(
     return {
       signal,
       assertCurrent,
+      canDispatch,
       /** Synchronous steady state. Join a check only when observation is dirty. */
       pending: () => (pending ? settle() : undefined),
       /** Remembers changes even after the corresponding check has settled. */

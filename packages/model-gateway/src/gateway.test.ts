@@ -1344,8 +1344,85 @@ it('joins account observation before releasing gateway admission and reporting t
   }
 });
 
-it.each(['logout', 'stalled authority'] as const)(
-  'does not send a buffered success after admission finishes (%s)',
+it.each(['renewed', 'revoked'] as const)(
+  'waits for delivery authority after reading usage receipts (%s)',
+  async (result) => {
+    const upstream = await upstreamFixture();
+    cleanup.push(upstream.close);
+    const native = await nativeProviderFixture(upstream.url);
+    cleanup.push(native.close);
+    const store = new FixtureStore();
+    const attempts = store.attempts.bind(store);
+    const reading = deferred();
+    const releaseReceipt = deferred();
+    const checking = deferred();
+    const releaseProof = deferred();
+    let checkUsage = false;
+    vi.spyOn(store, 'attempts').mockImplementation(async (id) => {
+      reading.resolve();
+      await releaseReceipt.promise;
+      return attempts(id);
+    });
+    const f = await gatewayFixture({
+      store,
+      provider: native.provider,
+      authority: {
+        async assertCall(_binding, signal) {
+          signal.throwIfAborted();
+        },
+        openDelivery: () => ({
+          signal: new AbortController().signal,
+          async close() {},
+        }),
+        async assertDeliveryObserved(_binding, signal) {
+          if (checkUsage) {
+            checking.resolve();
+            await releaseProof.promise;
+            if (result === 'revoked')
+              throw new ModelGatewayError('AUTHORIZATION_DENIED');
+          }
+          signal.throwIfAborted();
+        },
+        async authorizeUsage() {
+          throw Error('unexpected usage request');
+        },
+        async confirmOwnerStopped() {
+          throw Error('unexpected reconciliation request');
+        },
+      },
+    });
+    cleanup.push(f.close);
+    const received: StreamChunk[] = [];
+    const stream = (async () => {
+      for await (const frame of f.adapter.stream(f.input()))
+        received.push(frame);
+    })();
+    try {
+      await reading.promise;
+      checkUsage = true;
+      releaseReceipt.resolve();
+      await Promise.race([
+        checking.promise,
+        stream.then(() => {
+          throw Error('Usage finished without a fresh delivery check');
+        }),
+      ]);
+      expect(received.some(({ type }) => type === 'usage')).toBe(false);
+      releaseProof.resolve();
+      await stream;
+      expect(received.filter(({ type }) => type === 'usage')).toHaveLength(
+        result === 'renewed' ? 1 : 0,
+      );
+    } finally {
+      releaseReceipt.resolve();
+      releaseProof.resolve();
+      await stream;
+    }
+  },
+);
+
+it.each(['logout', 'stalled authority', 'fresh second proof'] as const)(
+  'requires fresh authority for a buffered success after admission finishes (%s)',
   async (failure) => {
     const upstream = await upstreamFixture({ tools: true });
     cleanup.push(upstream.close);
@@ -1362,6 +1439,7 @@ it.each(['logout', 'stalled authority'] as const)(
     });
     const close = vi.fn(async () => {});
     let finishingCall = false;
+    let terminalReads = 0;
     const f = await gatewayFixture({
       provider: native.provider,
       admission,
@@ -1372,7 +1450,9 @@ it.each(['logout', 'stalled authority'] as const)(
           if (failure === 'logout')
             throw new ModelGatewayError('AUTHORIZATION_DENIED');
           // An authority read that ignores cancellation cannot authorize a late terminal.
-          await new Promise<void>((resolve) => setTimeout(resolve, 1_025));
+          terminalReads++;
+          if (failure === 'stalled authority' || terminalReads === 1)
+            await new Promise<void>((resolve) => setTimeout(resolve, 1_025));
         },
         openDelivery: () => ({ signal: new AbortController().signal, close }),
         async assertDeliveryObserved(_binding, signal) {
@@ -1397,6 +1477,14 @@ it.each(['logout', 'stalled authority'] as const)(
     }
     const events = await response;
     expect(events.some(({ type }) => type === 'tool-call-delta')).toBe(true);
+    if (failure === 'fresh second proof') {
+      expect(terminalReads).toBe(2);
+      expect(events.at(-1)).toMatchObject({
+        type: 'finish',
+        reason: { kind: 'tool-calls' },
+      });
+      return;
+    }
     expect(events.filter(({ type }) => type === 'finish')).toEqual([
       expect.objectContaining({
         reason: expect.objectContaining({
@@ -1652,6 +1740,98 @@ it('blocks a first model write when the account changes after the attempt is reg
     release.resolve();
     await response;
   }
+});
+
+it('joins the acquired socket when both first-write grants refuse the body', async () => {
+  const upstream = await upstreamFixture();
+  cleanup.push(upstream.close);
+  const native = await nativeProviderFixture(upstream.url);
+  cleanup.push(native.close);
+  const connect = buildConnector({ allowH2: false });
+  let closed = false;
+  const dispatcher = new Agent({
+    connect(options, callback) {
+      connect(options, (error, socket) => {
+        if (error) {
+          callback(error, null);
+          return;
+        }
+        socket!.once('close', () => {
+          closed = true;
+        });
+        callback(null, socket!);
+      });
+    },
+  });
+  cleanup.push(() => dispatcher.destroy());
+  const admission = new FixtureAdmission();
+  const finish = admission.finish.bind(admission);
+  const finished = vi
+    .spyOn(admission, 'finish')
+    .mockImplementation((permit) => {
+      expect(closed).toBe(true);
+      return finish(permit);
+    });
+  const store = new FixtureStore();
+  const finishAttempt = store.finishAttempt.bind(store);
+  vi.spyOn(store, 'finishAttempt').mockImplementation((receipt) => {
+    expect(closed).toBe(true);
+    return finishAttempt(receipt);
+  });
+  let grants = 0;
+  const f = await gatewayFixture({
+    admission,
+    store,
+    provider: {
+      ...native.provider,
+      requireTransportProof: true,
+      fetchOwned: (fetch, input, init) => {
+        const owned = { ...init, dispatcher };
+        return fetch(input, owned);
+      },
+    },
+    authority: {
+      async assertCall(_binding, signal) {
+        signal.throwIfAborted();
+      },
+      openDelivery: () => ({
+        signal: new AbortController().signal,
+        canDispatch: () => false,
+        async close() {},
+      }),
+      async assertDeliveryObserved(_binding, signal) {
+        signal.throwIfAborted();
+      },
+      async withAccountModelDispatch(
+        _binding,
+        _signal,
+        _route,
+        _effort,
+        write,
+      ) {
+        grants++;
+        await write();
+      },
+      async authorizeUsage() {
+        throw Error('Unexpected fixture usage request');
+      },
+      async confirmOwnerStopped() {
+        throw Error('Unexpected fixture reconciliation');
+      },
+    },
+  });
+  cleanup.push(f.close);
+  expect((await f.collect()).at(-1)).toMatchObject({
+    type: 'finish',
+    reason: { kind: 'error' },
+  });
+  expect(upstream.requests).toHaveLength(0);
+  expect(grants).toBe(2);
+  expect(finished).toHaveBeenCalledOnce();
+  expect(f.admission.records.size).toBe(0);
+  expect([...f.store.rows.values()]).toMatchObject([
+    { dispatchObserved: false, httpStatus: null, outcome: 'failed' },
+  ]);
 });
 
 it('rechecks after empty text, reasoning, and tool frames before model content', async () => {
