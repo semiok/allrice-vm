@@ -368,11 +368,12 @@ export function createProductionStageAAccountControl(input: {
     args: object,
     signal: AbortSignal,
     owner: NativeWebOwner,
+    assertCurrent = (active: AbortSignal) => assertExact(entry, active, true),
   ): Promise<unknown> {
     const raw = await owner.readAccountControl(
       entry.secret,
       JSON.stringify({ generation: entry.host.generation, command, args }),
-      (active) => assertExact(entry, active, true),
+      assertCurrent,
       AbortSignal.any([signal, owner.revoked]),
     );
     const active = nativeSessionActiveFailure.safeParse(raw);
@@ -384,15 +385,18 @@ export function createProductionStageAAccountControl(input: {
     return z.strictObject({ value: z.unknown() }).parse(raw).value;
   }
 
-  async function antBusy(
+  async function antActivity(
     entry: Entry,
     owner: NativeWebOwner,
     signal: AbortSignal,
     lead?: string,
+    assertCurrent?: (active: AbortSignal) => Promise<void>,
   ) {
     return z
-      .boolean()
-      .parse(await call(entry, 'ant-busy', { lead }, signal, owner));
+      .strictObject({ busy: z.boolean(), revision: z.int().nonnegative() })
+      .parse(
+        await call(entry, 'ant-busy', { lead }, signal, owner, assertCurrent),
+      );
   }
 
   function readInbox(
@@ -594,7 +598,8 @@ export function createProductionStageAAccountControl(input: {
           activeTurns: Number(work.has('turn') || work.has('goal')),
           activeJobs: Number(work.has('job') || work.has('schedule')),
           activeSubtasks: Number(
-            work.has('subagent') || (await antBusy(entry, owner, signal)),
+            work.has('subagent') ||
+              (await antActivity(entry, owner, signal)).busy,
           ),
           pendingApprovals: 0,
         };
@@ -1101,15 +1106,31 @@ export function createProductionStageAAccountControl(input: {
       };
       const offset = entry.activityOffset ?? 0;
       const revision = offset + owner.nativeActivityRevision();
+      const teamBefore = await antActivity(
+        entry,
+        owner,
+        signal,
+        undefined,
+        current,
+      );
       const activity = await owner.readNativeActivity(current, signal);
       const catalog = await owner.readScheduleCatalog(current, signal);
+      const teamAfter = await antActivity(
+        entry,
+        owner,
+        signal,
+        undefined,
+        current,
+      );
       signal.throwIfAborted();
       return {
         revision,
         quiet:
           activity.complete &&
           !activity.work.size &&
-          !(await antBusy(entry, owner, signal)) &&
+          !teamBefore.busy &&
+          !teamAfter.busy &&
+          teamBefore.revision === teamAfter.revision &&
           !catalog.some(({ status }) => status === 'active') &&
           entry.owner === owner &&
           offset + owner.nativeActivityRevision() === revision,
@@ -1376,15 +1397,29 @@ export function createProductionStageAAccountControl(input: {
         }
         // A root terminal record is insufficient while delegated native
         // descendants or PTY/jobs may still be running on its acceptance.
+        const teamBefore = await antActivity(
+          entry,
+          owner,
+          signal,
+          task.nativeSessionId,
+        );
+        if (teamBefore.busy) return { kind: 'unknown' };
         const activity = await owner.readNativeActivity(
           verify,
+          signal,
+          task.nativeSessionId,
+        );
+        const teamAfter = await antActivity(
+          entry,
+          owner,
           signal,
           task.nativeSessionId,
         );
         if (
           !activity.complete ||
           activity.work.size > 0 ||
-          (await antBusy(entry, owner, signal, task.nativeSessionId))
+          teamAfter.busy ||
+          teamBefore.revision !== teamAfter.revision
         )
           return { kind: 'unknown' };
         return {
@@ -1970,15 +2005,31 @@ export function createProductionStageAAccountControl(input: {
       return null;
     const ensure = (active: AbortSignal) =>
       assertExact(entry, AbortSignal.any([active, owner.revoked]), true);
+    const teamBefore = await antActivity(
+      entry,
+      owner,
+      signal,
+      prior.nativeSessionId,
+      ensure,
+    );
+    if (teamBefore.busy) return null;
     const native = await owner.readNativeActivity(
       ensure,
       signal,
       prior.nativeSessionId,
     );
+    const teamAfter = await antActivity(
+      entry,
+      owner,
+      signal,
+      prior.nativeSessionId,
+      ensure,
+    );
     if (
       !native.complete ||
       native.work.size ||
-      (await antBusy(entry, owner, signal, prior.nativeSessionId))
+      teamAfter.busy ||
+      teamBefore.revision !== teamAfter.revision
     )
       return null;
     // Terminal native state does not reconcile effects recorded elsewhere.

@@ -326,7 +326,7 @@ type ReadCurrent = (
 const renewAfterMs = 1_000;
 const authorityLeaseMs = 2_000;
 
-async function superviseShellAuthority(
+async function superviseToolAuthority(
   assertCurrent: () => Promise<void>,
   checkedAt: number,
   signal: AbortSignal,
@@ -404,7 +404,8 @@ export function installAccountEmployeeToolGuard(
     });
     try {
       const shell = exec.name === 'bash';
-      const read = shell
+      const observed = shell || access.ant;
+      const read = observed
         ? AbortSignal.any([signal, AbortSignal.timeout(authorityLeaseMs)])
         : signal;
       const checkedAt = performance.now();
@@ -426,11 +427,11 @@ export function installAccountEmployeeToolGuard(
       };
       const joined = new AbortController();
       let supervision: Promise<void> | undefined;
-      if (shell) {
+      if (observed) {
         if (performance.now() >= checkedAt + authorityLeaseMs)
           throw Error(unavailable);
         const watching = AbortSignal.any([active, joined.signal]);
-        supervision = superviseShellAuthority(
+        supervision = superviseToolAuthority(
           () => assertCurrent(watching),
           checkedAt,
           watching,
@@ -459,7 +460,7 @@ export function installAccountEmployeeToolGuard(
       }
       active.throwIfAborted();
       await assertCurrent(
-        shell
+        observed
           ? AbortSignal.any([active, AbortSignal.timeout(authorityLeaseMs)])
           : active,
       );

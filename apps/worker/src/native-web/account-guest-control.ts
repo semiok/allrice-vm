@@ -230,6 +230,7 @@ export async function apply(ctx: Context, config: Configuration) {
     // A2 joins still need to settle the original receipt during retirement.
     const active =
       command === 'finish-a2-write' ||
+      command === 'finish-ant-collab' ||
       command === 'finish-attachment' ||
       command === 'discard-terminal-a2-write'
         ? signal
@@ -404,7 +405,8 @@ export async function apply(ctx: Context, config: Configuration) {
         cursor: number;
       } | null)
     | undefined;
-  let readAntBusy: ((lead?: string) => boolean) | undefined;
+  let readAntBusy:
+    ((lead?: string) => { busy: boolean; revision: number }) | undefined;
   const ant = createAccountAntCollab(
     ctx,
     teamTools,
@@ -561,7 +563,8 @@ export async function apply(ctx: Context, config: Configuration) {
     'ant-busy': async (args: { lead?: string }) => {
       if (args.lead !== undefined && typeof args.lead !== 'string')
         throw Error('ANT_COLLAB_UNAVAILABLE');
-      return readAntBusy?.(args.lead) ?? true;
+      if (!readAntBusy) throw Error('ANT_COLLAB_UNAVAILABLE');
+      return readAntBusy(args.lead);
     },
     'read-ant-collab': async (args: { id: string }, signal: AbortSignal) => {
       if (typeof args.id !== 'string') throw Error('ANT_COLLAB_UNAVAILABLE');
@@ -570,6 +573,7 @@ export async function apply(ctx: Context, config: Configuration) {
         throw Error('ANT_COLLAB_UNAVAILABLE');
       await ant.restore(args.id);
       signal.throwIfAborted();
+      if (!preferences) throw Error('ANT_COLLAB_UNAVAILABLE');
       return ant.read(args.id);
     },
     'set-ant-collab': async (
@@ -578,7 +582,11 @@ export async function apply(ctx: Context, config: Configuration) {
     ) => {
       if (typeof args.id !== 'string') throw Error('ANT_COLLAB_UNAVAILABLE');
       const target = await readSession(args.id, signal);
-      if (!target || target.binding.parentNativeSessionId !== null)
+      if (
+        !preferences ||
+        !target ||
+        target.binding.parentNativeSessionId !== null
+      )
         throw Error('ANT_COLLAB_UNAVAILABLE');
       const state = z
         .strictObject({ enabled: z.boolean(), revision: z.int().nonnegative() })

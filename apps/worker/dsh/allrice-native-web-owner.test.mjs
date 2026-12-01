@@ -412,7 +412,7 @@ it('attributes a native Team relay that wakes its Lead to the original prompt', 
   f.teams.set(child, { role: 'teammate', root: lead });
   f.teamRelays.add(child.id + ':' + lead.id);
   f.emit('subagent/start', { id: child.id, runId: 'team', local: true });
-  expect(f.antBusy(lead.id)).toBe(true);
+  expect(f.antBusy(lead.id)).toMatchObject({ busy: true });
   f.append(lead, 'turn/end', { turn: 1 });
   f.append(lead, 'turn/start', { turn: 2 });
   f.input(lead, relay('team-wake', child), 2);
@@ -424,9 +424,9 @@ it('attributes a native Team relay that wakes its Lead to the original prompt', 
     teamRelay: true,
   });
   f.dispose(child);
-  expect(f.antBusy(lead.id)).toBe(true);
+  expect(f.antBusy(lead.id)).toMatchObject({ busy: true });
   f.emit('subagent/end', { id: child.id, runId: 'team', local: true });
-  expect(f.antBusy(lead.id)).toBe(false);
+  expect(f.antBusy(lead.id)).toEqual({ busy: false, revision: 2 });
 });
 
 it('allows a settlement notice only after its paired native activation ends', () => {

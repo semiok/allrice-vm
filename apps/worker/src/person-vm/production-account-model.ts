@@ -205,7 +205,7 @@ export function createProductionAccountModel(
       (teamRelay &&
         (parent ||
           messages ||
-          kind !== 'assistant' ||
+          kind === 'session-title' ||
           attempt.inheritedPromptIndexes[0] !== 0)) ||
       (messages && (parent || kind === 'session-title')) ||
       attempt.prompts.length > 1 ||
@@ -335,6 +335,7 @@ export function createProductionAccountModel(
           and e.payload->>'kind'='assistant' and e.payload->>'vmInstanceId'=${key.instanceId}
           and e.payload->>'nativeInstanceId'=${guest.nativeInstanceId}
           and e.payload->>'leaseEpoch'=${String(key.leaseEpoch)}
+          and (${parent !== root.binding.nativeSessionId} or e.run_id=${task.id})
           and e.payload->'contributingRequestIds' ? ${prompted.requestId}
           and origin.origin->'employee'->'session'->>'threadId'=${session.threadId}
           and origin.origin->'employee'->'session'->>'personId'=${key.personId} limit 2`;
@@ -436,6 +437,7 @@ export function createProductionAccountModel(
       messages,
       scheduleTurn,
       scheduledOnly: Boolean(scheduledOnly),
+      ...(teamRelay && { teamRootRelay: true as const }),
       address,
       assertHostCurrent,
       assertAdmission,

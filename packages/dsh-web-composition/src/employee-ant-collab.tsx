@@ -1,6 +1,11 @@
-import { useSyncExternalStore } from 'react';
+import { useSyncExternalStore, type ComponentType } from 'react';
 import type { Context } from '@deepseek-ai/cordis';
-import type {} from '@deepseek-ai/dsh-client-ui-conversation/client';
+import type {
+  ConversationSessionHeaderInjected,
+  ConversationSessionHeaderSlotProps,
+  ConversationStore,
+} from '@deepseek-ai/dsh-client-ui-conversation/client';
+import type { StoredEntry } from '@deepseek-ai/dsh-client-ui-slots';
 import { Button } from '@deepseek-ai/dsh-client-ui-primitives';
 import type {
   EmployeeAccountSelection,
@@ -9,6 +14,77 @@ import type {
 
 const composer = 'conversation.input.left';
 const header = 'conversation.session.header.actions';
+
+const sessionHeader = 'conversation.session.header';
+const corner = 'conversation.session.header.corner';
+const headerChildren = {
+  'conversation.session.header.lineage': { kind: 'single', scope: 'session' },
+  [header]: { kind: 'list', scope: 'session' },
+  'conversation.session.header.utilities': { kind: 'list', scope: 'session' },
+  [corner]: { kind: 'single', scope: 'session' },
+} as const;
+
+function installBlankTeamAction(ctx: Context) {
+  return ctx.slots.inject(sessionHeader, () => {
+    let original: StoredEntry | undefined;
+    let replacement: StoredEntry | undefined;
+    let remove: (() => void) | undefined;
+    let stopped = false;
+    function attach() {
+      if (stopped) return;
+      const entry = ctx.slots
+        .entries(sessionHeader)
+        .find((item) => item !== replacement);
+      if (entry === original) return;
+      original = entry;
+      remove?.();
+      remove = undefined;
+      replacement = undefined;
+      if (!entry?.store || !entry.inject || entry.locale !== 'conversation')
+        return;
+      const Native =
+        entry.component as ComponentType<ConversationSessionHeaderSlotProps>;
+      remove = ctx.slots.register(
+        {
+          name: sessionHeader,
+          priority: -100,
+          children: headerChildren,
+          locale: entry.locale,
+          store: entry.store as ConversationStore,
+          inject:
+            entry.inject as unknown as () => ConversationSessionHeaderInjected,
+        },
+        (props) => (
+          <Native
+            {...props}
+            renderSlot={(key, owner, opts) => {
+              const content = props.renderSlot(key, owner, opts);
+              // Stock rc.2 hides the title/actions row in empty conversations,
+              // while keeping the corner. Render only its own Team contribution.
+              if (!props.hideChrome || key !== corner) return content;
+              return (
+                <>
+                  {props.renderSlot(header, {}, { only: 'agent-team' })}
+                  {content}
+                </>
+              );
+            }}
+          />
+        ),
+      );
+      replacement = ctx.slots.entriesOfSlot(sessionHeader)[0];
+    }
+    const off = ctx.on('slots/changed', (key) => {
+      if (key === sessionHeader) queueMicrotask(attach);
+    });
+    queueMicrotask(attach);
+    return () => {
+      stopped = true;
+      off();
+      remove?.();
+    };
+  });
+}
 
 export function bindEmployeeAntCollab(
   ctx: Context,
@@ -97,6 +173,7 @@ export function bindEmployeeAntCollab(
   }
 
   const stop = selection.subscribe(refresh);
+  const stopBlankAction = installBlankTeamAction(ctx);
   const stopHeader = ctx.slots.inject(header, () => {
     headerMounted = true;
     publish();
@@ -134,6 +211,7 @@ export function bindEmployeeAntCollab(
     current?.signal.removeEventListener('abort', refresh);
     current = null;
     stopInput();
+    stopBlankAction();
     stopHeader();
     listeners.clear();
   });

@@ -1385,6 +1385,7 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
   const turns = new WeakMap();
   const inboxes = new WeakMap();
   const activations = new Map();
+  let antRevision = 0;
   const global = { global: true };
 
   function liveAgent(id) {
@@ -1489,12 +1490,15 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
       const parent = parentId && liveAgent(parentId);
       if (!parent || !scope.agents.isOwnedBy(id, parent)) return;
       const team = scope.get?.('agentTeams')?.tryMembership(child);
+      const teamMember =
+        team?.role === 'teammate' && original(team.root) === parent;
+      if (teamMember) antRevision++;
       activations.set(id, {
         runId,
         parent,
         child,
         inputs: [],
-        team: team?.role === 'teammate' && original(team.root) === parent,
+        team: teamMember,
       });
     },
     global,
@@ -1521,6 +1525,7 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
         notice.teamRelay = activation.team;
       }
       activations.delete(id);
+      if (activation.team) antRevision++;
     },
     global,
   );
@@ -1745,9 +1750,9 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
         activation.team &&
         (lead === undefined || activation.parent.id === lead)
       )
-        return true;
+        return { busy: true, revision: antRevision };
     }
-    return false;
+    return { busy: false, revision: antRevision };
   }
 
   return {

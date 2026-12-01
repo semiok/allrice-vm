@@ -2943,7 +2943,9 @@ export function createProductionNativeModelExecution(
                             recoveredOriginalRequestId,
                             accountSchedule: accountAdmission?.scheduleTurn,
                             ...((accountChild ||
-                              (accountAdmission && delegated)) && {
+                              (accountAdmission &&
+                                delegated &&
+                                !accountAdmission.teamRootRelay)) && {
                               accountDelegated: true,
                             }),
                           },

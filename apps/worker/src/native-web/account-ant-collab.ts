@@ -103,7 +103,7 @@ function attachAntTools(
     }
   }
   const access = {
-    tryMembership: member,
+    tryMembership: observeInstall,
     membership: requireMember,
     ...Object.fromEntries(
       operationNames.map((name) => [
@@ -143,7 +143,7 @@ function attachAntTools(
       signal.throwIfAborted();
       const recipient = team
         .listMembers(agent)
-        .find(({ name }) => name === request.target);
+        .find(({ name }) => name === request.target.trim());
       if (!recipient) throw unavailable();
       const proof = {
         sender: agent.id,
@@ -173,32 +173,29 @@ function attachAntTools(
     }
     return current;
   }
-  function before(agent: Agent) {
-    if (member(agent)) preceding.set(agent, collect(agent));
-  }
-  function after(agent: Agent) {
+  function recordInstalled(agent: Agent) {
     const old = preceding.get(agent);
-    if (!old) return;
+    if (!old || definitions.has(agent) || scopeSignal.aborted) return;
     const installed = collect(agent);
     for (const [name, definition] of installed) {
       if (old.get(name) === definition) installed.delete(name);
     }
     definitions.set(agent, installed);
   }
-  // The released plugin's agent/created listener runs between these observers.
-  const stopBefore = ctx.on('agent/created', ({ agent }) => {
-    before(agent);
-    return undefined;
-  });
-  for (const agent of ctx.agents.list()) before(agent);
+  function observeInstall(agent: Agent) {
+    const found = member(agent);
+    // The released tool plugin asks this exact scoped service just before it
+    // registers the agent's tools synchronously, including on agent/created.
+    if (found && !preceding.has(agent)) {
+      preceding.set(agent, collect(agent));
+      queueMicrotask(() => recordInstalled(agent));
+    }
+    return found;
+  }
   const unprovide = local.provide('agentTeams', access);
   const fiber = local.plugin(plugin, {});
   const ready = Promise.resolve(fiber).then(() => {
-    for (const agent of ctx.agents.list()) after(agent);
-  });
-  const stopAfter = ctx.on('agent/created', async ({ agent }) => {
-    await ready;
-    after(agent);
+    for (const agent of ctx.agents.list()) recordInstalled(agent);
   });
   let joined: Promise<void> | undefined;
   return {
@@ -228,8 +225,6 @@ function attachAntTools(
     close() {
       closing.abort();
       return (joined ??= (async () => {
-        stopBefore();
-        stopAfter();
         await Promise.allSettled(work);
         await fiber.dispose();
         await unprovide();

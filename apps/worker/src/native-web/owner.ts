@@ -2087,7 +2087,7 @@ export async function openNativeWebOwner(input: {
               (value.teamRootRelay !== undefined &&
                 (value.teamRootRelay !== true ||
                   address.kind !== 'session' ||
-                  kind !== 'assistant' ||
+                  kind === 'session-title' ||
                   scheduled.data !== undefined ||
                   inherited.data.length === 0)) ||
               (value.delegated &&
