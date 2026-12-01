@@ -101,6 +101,12 @@ jobs:
       - name: Build generated test dependencies
         if: steps.test-build-cache.outputs.cache-hit != 'true'
         run: pnpm build:test-sources
+      - name: Initialize the shared reference-search extension
+        if: matrix.shard == 'postgres'
+        env:
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+        # Owned-schema migration tests expect pg_trgm outside their search path.
+        run: docker exec "$POSTGRES_CONTAINER" psql -U allrice -d allrice -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public;'
       - name: Verify entry permit retirement with a sealed native profile
         if: matrix.shard == 'postgres'
         # The production profile seal requires the exact clean checkout.
