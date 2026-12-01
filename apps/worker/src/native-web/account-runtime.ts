@@ -203,6 +203,7 @@ export function createStageAAccountRuntime(input: {
   const lifetime = AbortSignal.any([input.lifetime, closing.signal]);
   const emptyPhysical = new Map<string, PersonVmBinding>();
   const firstStops = new Map<string, { task?: Promise<void> }>();
+  const firstCleanupPending = new Map<string, PersonVmBinding>();
   function ownsEmptyPhysical(binding: PersonVmBinding) {
     const tracked = emptyPhysical.get(binding.personId);
     return tracked !== undefined && sameDEntryAccountVm(tracked, binding);
@@ -224,20 +225,24 @@ export function createStageAAccountRuntime(input: {
       )
         return unavailable();
       firstStops.delete(host.generation);
+      firstCleanupPending.delete(host.personId);
     })();
     try {
       await existing.task;
     } catch (error) {
       existing.task = undefined;
+      watchFirstCleanup(host);
       throw error;
     }
   }
 
   async function stopEmptyPhysical(binding: PersonVmBinding) {
-    if (!ownsEmptyPhysical(binding) || !input.stopUnlaunchedFirstHost) return;
+    if (!ownsEmptyPhysical(binding) || !input.stopUnlaunchedFirstHost)
+      return false;
     const reserved = await store.reserve(binding);
-    if (reserved.kind === 'launch')
-      await stopReservedFirstHost(reserved.record.key);
+    if (reserved.kind !== 'launch') return false;
+    await stopReservedFirstHost(reserved.record.key);
+    return true;
   }
 
   function physicalScope(
@@ -536,6 +541,13 @@ export function createStageAAccountRuntime(input: {
 
   const watches = new Map<string, Promise<void>>();
   const starting = new Set<Promise<unknown>>();
+  function watchFirstCleanup(binding: PersonVmBinding) {
+    const report = input.onSupervisorError;
+    if (!report || lifetime.aborted) return;
+    firstCleanupPending.set(binding.personId, binding);
+    void watchAccount(binding.personId, report).catch(report);
+  }
+
   function watchAccount(personId: string, onError: (error: unknown) => void) {
     lifetime.throwIfAborted();
     const existing = watches.get(personId);
@@ -547,11 +559,12 @@ export function createStageAAccountRuntime(input: {
           if (
             !row ||
             !row.instanceId ||
-            row.phase !== 'running' ||
             !row.nativeCreated ||
             !row.diskRetained
-          )
+          ) {
+            firstCleanupPending.delete(personId);
             return null;
+          }
           const binding = {
             personId,
             vmId: row.vmId,
@@ -559,6 +572,23 @@ export function createStageAAccountRuntime(input: {
             instanceId: row.instanceId,
             leaseEpoch: row.leaseEpoch,
           };
+          const firstCleanup = firstCleanupPending.get(personId);
+          if (firstCleanup && !sameDEntryAccountVm(binding, firstCleanup))
+            firstCleanupPending.delete(personId);
+          else if (firstCleanup && !row.leaseOwner) {
+            const host = await store.read(personId);
+            if (
+              host?.jobId === null &&
+              sameDEntryAccountVm(host.key, binding) &&
+              firstStops.has(host.key.generation)
+            ) {
+              await stopReservedFirstHost(host.key);
+              return null;
+            }
+            if (row.phase === 'running' && (await stopEmptyPhysical(binding)))
+              return null;
+          }
+          if (row.phase !== 'running') return null;
           if (row.leaseOwner) {
             const stopped = await store.read(personId);
             if (
@@ -673,11 +703,17 @@ export function createStageAAccountRuntime(input: {
     async retireAfterAccountStartFailure(binding) {
       // A failure can arrive before acquire sees the foreground login.
       // Take the A3 launch reservation before touching the physical VM.
-      await stopEmptyPhysical(binding);
+      try {
+        await stopEmptyPhysical(binding);
+      } catch (error) {
+        watchFirstCleanup(binding);
+        throw error;
+      }
     },
     async retireAfterNativeStop(binding, signal) {
       await input.control.retireAfterPhysicalStop(binding, signal);
       if (ownsEmptyPhysical(binding)) emptyPhysical.delete(binding.personId);
+      firstCleanupPending.delete(binding.personId);
     },
     async assertScheduledReady(binding, signal) {
       const port = await runningControl(binding, signal);
