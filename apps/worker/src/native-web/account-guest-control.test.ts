@@ -11,8 +11,11 @@ import {
 import { requireAccountGuestProviders } from './production-account-control.js';
 
 it('joins a retained attachment-only Guest before replacing it for Team control', async () => {
-  const stopped = Promise.withResolvers<void>();
-  const stop = vi.fn(() => stopped.promise);
+  let confirmStop!: () => void;
+  const stopped = new Promise<void>((resolve) => {
+    confirmStop = resolve;
+  });
+  const stop = vi.fn(() => stopped);
   await expect(
     requireAccountGuestProviders(
       { providers: 'account-attachment-a2-terminal-team-v2' },
@@ -29,7 +32,7 @@ it('joins a retained attachment-only Guest before replacing it for Team control'
   await Promise.resolve();
   expect(stop).toHaveBeenCalledOnce();
   expect(settled).not.toHaveBeenCalled();
-  stopped.resolve();
+  confirmStop();
   await incompatible;
   expect(settled).toHaveBeenCalledWith(
     expect.objectContaining({ code: 'RUNTIME_NOT_READY' }),
