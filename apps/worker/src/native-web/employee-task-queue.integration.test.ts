@@ -2092,6 +2092,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             scoped: {
               accountModelSelection: { connectionId, reasoningEffort: 'high' },
               allowsAccountSelection: () => true,
+              accountModelPin: () => undefined,
+
               select: () => fallback,
               assertCurrent: async () => lifetime.signal,
               guestCatalog: vi.fn(),
