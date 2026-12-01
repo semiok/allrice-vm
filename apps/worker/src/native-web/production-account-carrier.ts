@@ -655,6 +655,7 @@ export function createProductionAccountCarrier(
                       .create()
                       .parse(args).request.sessionId
                   : undefined;
+            if (catalogTarget === '') throw denied();
             const facts = catalogTarget
               ? (await authorize(context, catalogTarget, signal)).proof
               : checked

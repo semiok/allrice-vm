@@ -1368,6 +1368,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             seal.mockRestore();
           }
           const explicitCreates: Array<(typeof directory.roots)[number]> = [];
+          let publishNewRoot:
+            ((row: { sessionId: string }) => Promise<void>) | undefined;
+          const localeRevisions: number[] = [];
           const accountDocument: DEntryAccountDocument = {
             scope: {
               accountId: state.bootstrap.accountId,
@@ -1437,6 +1440,23 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               });
               directory.roots.push(root);
               directory.revision++;
+              const catalog = z
+                .object({
+                  items: z.array(
+                    z
+                      .object({
+                        sessionId: z.string(),
+                      })
+                      .passthrough(),
+                  ),
+                })
+                .parse(await guestRpc('session/list', { _request: {} }));
+              const row = catalog.items.find(
+                ({ sessionId }) => sessionId === root.nativeSessionId,
+              );
+              if (!row || !publishNewRoot)
+                throw Error('Missing native root notification');
+              await publishNewRoot(row);
               explicitCreates.push(root);
               return { threadId, directory };
             },
@@ -1472,6 +1492,20 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 });
                 await once(native, 'open', { signal });
                 const eventStreams = new Set<string>();
+                publishNewRoot = async (row) => {
+                  for (const streamId of eventStreams)
+                    await send(
+                      JSON.stringify({
+                        type: 'item',
+                        streamId,
+                        value: {
+                          type: 'emit',
+                          event: 'api-session/added',
+                          args: [row],
+                        },
+                      }),
+                    );
+                };
                 const write = async () => {
                   for await (const frame of incoming) {
                     if (frame.type === 'open' && frame.endpoint === '$events')
@@ -1509,8 +1543,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                           projected: value,
                         });
                       }
-                      if (value !== undefined)
+                      if (value !== undefined) {
                         await send(JSON.stringify({ ...frame, value }));
+                        if (
+                          frame.value.event === 'settings/document-updated' &&
+                          frame.value.args[0] === 'locale'
+                        )
+                          localeRevisions.push(frame.value.args[1]);
+                      }
                     } else await send(text);
                   }
                 };
@@ -1760,7 +1800,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const recordReply = z.object({
             type: z.literal('server-response'),
             rpcId: z.string(),
-            result: z.object({ ok: z.boolean() }),
+            result: z.object({
+              ok: z.boolean(),
+              value: z.unknown().optional(),
+            }),
           });
           page.on('response', (response) => {
             if (!new URL(response.url()).pathname.endsWith('/account/rpc'))
@@ -1780,6 +1823,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   JSON.parse(envelope).payload.args.request,
                 );
               if (typeof endpoint !== 'string') return;
+              const request = JSON.parse(envelope);
               const call: (typeof calls)[number] = {
                 phase,
                 method: endpoint,
@@ -1794,8 +1838,16 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       const reply = recordReply.safeParse(value);
                       call.wireOk =
                         reply.success &&
-                        reply.data.rpcId === JSON.parse(envelope).rpcId &&
-                        reply.data.result.ok;
+                        reply.data.rpcId === request.rpcId &&
+                        reply.data.result.ok &&
+                        (endpoint !== 'session/create' ||
+                          z
+                            .object({
+                              sessionId: z.literal(
+                                request.payload.args.request.sessionId,
+                              ),
+                            })
+                            .safeParse(reply.data.result.value).success);
                     },
                     () => {
                       call.wireOk = false;
@@ -1928,6 +1980,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             requestModel('schedule/list', {
               request: { sessionId: randomUUID() },
             }),
+          ).rejects.toMatchObject({ code: 'authorization_denied' });
+          await expect(
+            requestModel('schedule/list', { request: { sessionId: '' } }),
           ).rejects.toMatchObject({ code: 'authorization_denied' });
           phase = 'settings';
           await page.getByRole('button', { name: '设置', exact: true }).click();
@@ -2124,6 +2179,36 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           phase = 'storage-denied';
           await page.reload();
           await editor(roots[1]!).waitFor();
+          const restore = await page.evaluate(
+            async ({ workspaceId }) => {
+              const transport = (
+                window as Window & {
+                  __DSH_TRANSPORT__?: {
+                    fetch(
+                      input: string,
+                      options: RequestInit,
+                    ): Promise<Response>;
+                  };
+                }
+              ).__DSH_TRANSPORT__;
+              if (!transport) throw Error('Missing account transport');
+              const reply = await transport.fetch('api/session/create', {
+                method: 'POST',
+                body: JSON.stringify({
+                  type: 'client-request',
+                  method: 'session/create',
+                  rpcId: crypto.randomUUID(),
+                  payload: { args: { request: { workspaceId } } },
+                }),
+              });
+              return (await reply.json()).result;
+            },
+            { workspaceId: roots[0]!.nativeWorkspaceId },
+          );
+          expect(restore).toMatchObject({
+            ok: true,
+            value: { sessionId: roots[1]!.nativeSessionId },
+          });
           const beforeNew = await guestSessions();
           expect(beforeNew).toEqual(originalGuestSessions);
           phase = 'explicit-new';
@@ -2160,6 +2245,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               method.startsWith('dynamicCordisRunner/'),
             ),
           ).toBe(false);
+          expect(localeRevisions.length).toBeGreaterThan(0);
           expect(calls).toEqual(
             expect.arrayContaining([
               expect.objectContaining({
