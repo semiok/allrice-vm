@@ -114,8 +114,30 @@ export const accountAttachmentQuerySchema = z.strictObject({
 });
 
 const accountUnaryMaxEnvelopeBytes = 1024 * 1024;
-// rc.2 encodes raster attachments inside the prompt, separate from file upload.
+export const accountPromptImageBytes = 5 * 1024 * 1024;
+// rc.2 puts raster images inline in this unary prompt envelope.
 export const accountPromptMaxEnvelopeBytes = 8 * 1024 * 1024;
+
+const inlineImagePrompt = z
+  .object({
+    type: z.literal('client-request'),
+    method: z.literal('session/prompt'),
+    payload: z
+      .object({
+        args: z
+          .object({
+            request: z
+              .object({
+                content: z.array(z.object({ type: z.string() }).passthrough()),
+              })
+              .passthrough(),
+          })
+          .passthrough(),
+      })
+      .passthrough(),
+  })
+  .passthrough();
+
 export const accountRpcSchema = z
   .strictObject({
     accountId: UuidSchema,
@@ -123,11 +145,32 @@ export const accountRpcSchema = z
     envelope: z.string().max(accountPromptMaxEnvelopeBytes),
   })
   .refine(({ endpoint, envelope }) => {
-    const limit =
-      endpoint === 'session/prompt'
-        ? accountPromptMaxEnvelopeBytes
-        : accountUnaryMaxEnvelopeBytes;
-    return new TextEncoder().encode(envelope).byteLength <= limit;
+    const utf8 = new TextEncoder();
+    const bytes = utf8.encode(envelope).byteLength;
+    if (bytes <= accountUnaryMaxEnvelopeBytes) return true;
+    if (endpoint !== 'session/prompt' || bytes > accountPromptMaxEnvelopeBytes)
+      return false;
+    let request: unknown;
+    try {
+      request = JSON.parse(envelope);
+    } catch {
+      return false;
+    }
+    const checked = inlineImagePrompt.safeParse(request);
+    if (!checked.success) return false;
+    let imageEncoding = 0;
+    for (const part of checked.data.payload.args.request.content) {
+      if (part.type !== 'image') continue;
+      if (typeof part.data !== 'string') return false;
+      // Leave room for wire metadata, but keep the original budget on
+      // everything other than the native data field.
+      imageEncoding += part.data.length;
+    }
+    return (
+      imageEncoding > 0 &&
+      imageEncoding <= Math.ceil((accountPromptImageBytes * 4) / 3) + 40 &&
+      bytes - imageEncoding <= accountUnaryMaxEnvelopeBytes
+    );
   });
 
 export const accountStatusSchema = accountSocketQuerySchema.omit({

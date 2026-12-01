@@ -7,6 +7,7 @@ import { composeEntries } from '@deepseek-ai/dsh-app-boot';
 import type { LlmResolvedModelInfo } from '@deepseek-ai/dsh-llm';
 import {
   accountAttachmentMaxBytes,
+  accountPromptImageBytes,
   accountNativeProfileRestrictions,
   DEntrySelectionInputSchema,
   type DEntryEmployeePresetSnapshot,
@@ -463,7 +464,11 @@ export function apply(ctx, config) {
                 {
                   id: 'attachment-local',
                   name: 'file:///run/allrice-stage-a/account-attachment-store.js',
-                  config: { dshHome: config.dshHome },
+                  config: {
+                    dshHome: config.dshHome,
+                    maxImageBytes: accountPromptImageBytes,
+                    maxMessageImageBytes: accountPromptImageBytes,
+                  },
                 },
               ]
             : []),
