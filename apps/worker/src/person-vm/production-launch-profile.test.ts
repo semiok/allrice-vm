@@ -5,6 +5,7 @@ import {
 } from '@allrice/person-vm';
 import {
   createLaunchProfileResolver,
+  sealedIndustryLaunchPolicy,
   selectLaunchImageCache,
 } from './production-launch-profile.js';
 
@@ -18,6 +19,43 @@ function profile(tag: string, memoryMiB: number): PersonVmLaunchProfile {
     readOnlyVolumes: [],
   };
 }
+
+it('uses sealed assignments before exposing an industry volume or memory tier', () => {
+  const platform = profile('1', 2048);
+  const configuration = {
+    artifacts: {
+      runtime: { role: 'env' as const, digest: 'a'.repeat(64) },
+      references: { role: 'data' as const, digest: 'b'.repeat(64) },
+    },
+    industries: {
+      science: { memoryMiB: 8192, artifacts: ['runtime', 'references'] },
+    },
+    organizations: {
+      approved: { industryId: 'science' },
+      expanded: { industryId: 'science', memoryMiB: 16384 },
+    },
+  };
+  const policy = sealedIndustryLaunchPolicy(platform, configuration);
+  expect(policy.maximumMemoryMiB).toBe(16384);
+  expect(policy.resolve('unlisted')).toEqual(platform);
+  expect(policy.resolve('approved')).toMatchObject({
+    memoryMiB: 8192,
+    readOnlyVolumes: [
+      { guestMount: '/opt/refdata/references', role: 'data' },
+      { guestMount: '/opt/science/runtime', role: 'env' },
+    ],
+  });
+  expect(policy.resolve('EXPANDED').memoryMiB).toBe(16384);
+  expect(() =>
+    sealedIndustryLaunchPolicy(platform, { ...configuration, artifacts: {} }),
+  ).toThrow('PERSON_VM_HOST_CONFIGURATION_UNAVAILABLE');
+  expect(() =>
+    sealedIndustryLaunchPolicy(platform, {
+      ...configuration,
+      organizations: { spoof: { industryId: 'unlisted' } },
+    }),
+  ).toThrow('PERSON_VM_HOST_CONFIGURATION_UNAVAILABLE');
+});
 
 it('uses explicit organization, industry or stage A platform policy in that order', () => {
   const platform = profile('1', 2048);

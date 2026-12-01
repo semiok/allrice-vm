@@ -371,6 +371,10 @@ async function receiptFixture() {
 }
 beforeEach(async () => {
   vi.clearAllMocks();
+  vi.spyOn(
+    PostgresPersonVmStore.prototype,
+    'hasUnreleasedExpandedCapacity',
+  ).mockResolvedValue(false);
   io.authority.mockReset();
   io.installation.mockReset();
   io.diskPreprovision.mockReset();

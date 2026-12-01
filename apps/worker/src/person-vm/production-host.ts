@@ -776,7 +776,11 @@ export function createProductionPersonVmHost(input: {
         lifetime,
         async ({ binding, memoryMiB }, signal) => {
           const store = capacityStore;
-          if (!store || providers?.platform.memoryMiB !== memoryMiB)
+          if (
+            !store ||
+            providers?.resolveLaunchProfile(binding.organizationId)
+              .memoryMiB !== memoryMiB
+          )
             throw new PersonVmError('RUNTIME_NOT_READY');
           const assertCurrent = async (
             request: { binding: PersonVmBinding; memoryMiB: number },
@@ -854,16 +858,19 @@ export function createProductionPersonVmHost(input: {
       const budget = providers.configuration.lifecycle.hostVmBudgetMiB;
       if (budget !== undefined && budget * 1024 ** 2 > totalmem())
         throw new PersonVmError('PROVIDER_FAILED');
-      // Existing VM rows do not record their launch cap. Charge the maximum
-      // supported guest size plus overhead through confirmed physical release.
-      const store =
+      const store = new PostgresPersonVmStore(
+        openSql,
+        undefined,
         budget === undefined
-          ? new PostgresPersonVmStore(openSql)
-          : new PostgresPersonVmStore(
-              openSql,
-              undefined,
-              Math.floor(budget / (4096 + 512)),
-            );
+          ? undefined
+          : {
+              budgetMiB: budget,
+              memoryMiB: (organizationId) =>
+                providers!.resolveLaunchProfile(organizationId).memoryMiB,
+            },
+      );
+      if (budget === undefined && (await store.hasUnreleasedExpandedCapacity()))
+        throw new PersonVmError('RUNTIME_NOT_READY');
       if (budget !== undefined) capacityStore = store;
       const employeeRuntime = createProductionEmployeeRuntime(
         providers.employeeRuntimeSettings,
