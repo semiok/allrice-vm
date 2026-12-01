@@ -2048,6 +2048,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             acquired: acquired.resolve,
             release: release.promise,
           };
+          const callsBeforeHeldTheme = sendNativeRpc.mock.calls.length;
           const blocked = modelCarrier!.rpc(
             { ...context, sessionId: appearanceLogin.id },
             {
@@ -2077,11 +2078,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             result: { ok: false },
           });
           expect(
-            sendNativeRpc.mock.calls.some(
-              ([call]) =>
-                call.endpoint === 'settings/mutate' &&
-                JSON.stringify(call.args).includes('"dark"'),
-            ),
+            sendNativeRpc.mock.calls
+              .slice(callsBeforeHeldTheme)
+              .some(
+                ([call]) =>
+                  call.endpoint === 'settings/mutate' &&
+                  JSON.stringify(call.args).includes('"dark"'),
+              ),
           ).toBe(false);
           revoked.abort();
           await page.waitForURL(

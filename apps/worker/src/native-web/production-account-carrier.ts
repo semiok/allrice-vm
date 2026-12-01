@@ -820,7 +820,9 @@ export function createProductionAccountCarrier(
                         const expected = selection;
                         const run = async () => {
                           if (selection !== expected || active.aborted) return;
-                          const context = await socket.current(active);
+                          const context = await socket.current(active, {
+                            observe: true,
+                          });
                           const current = await directory(context, active);
                           const publish = async (value: JsonValue) => {
                             if (selection !== expected || active.aborted)
@@ -1004,7 +1006,7 @@ export function createProductionAccountCarrier(
                         selectionObservers.delete(notify);
                         await refresh;
                       }
-                      await socket.current(active);
+                      await socket.current(active, { observe: true });
                       active.throwIfAborted();
                       await send({ type: 'end', streamId });
                     },
