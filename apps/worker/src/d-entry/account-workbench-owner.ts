@@ -18,6 +18,7 @@ import {
   subscribeDEntryEmployeeArchive,
   writeDEntryAccountSessionMetadata,
 } from '@allrice/database';
+import { joinsAccountPresentationWrite } from '../native-web/account-presentation-rpc.js';
 import type { createStageAAccountPersonVm } from '../native-web/account-runtime.js';
 import type { createAccountTaskRuntime } from '../native-web/account-task-runtime.js';
 import type {
@@ -133,6 +134,13 @@ export function createStageAAccountWorkbenchOwner(input: {
       let detachTimer: ReturnType<typeof setTimeout> | undefined;
       let retiring = false;
       const writes = new Set<Promise<unknown>>();
+      const rpc = routeDEntryAccountWorkbenchRpc(carrier);
+      function trackWrite<T>(operation: Promise<T>) {
+        writes.add(operation);
+        const settled = () => writes.delete(operation);
+        void operation.then(settled, settled);
+        return operation;
+      }
       function dispose() {
         clearTimeout(detachTimer);
         detachTimer = undefined;
@@ -257,7 +265,9 @@ export function createStageAAccountWorkbenchOwner(input: {
             );
             await assertCurrent(next, signal);
             // Read by the newly authorized selection. Avoid returning a root
-            // for a later, concurrent change of focus.
+            // for a later, concurrent change of focus. Reserve the revision
+            // before reading so a later title refresh outranks this snapshot.
+            const mark = ++revision;
             const snapshot = await readDEntryAccountDirectory(
               next,
               chosen,
@@ -270,7 +280,7 @@ export function createStageAAccountWorkbenchOwner(input: {
             carrier.setSelection?.(root);
             return {
               threadId: chosen.threadId,
-              directory: { revision: ++revision, ...snapshot },
+              directory: { revision: mark, ...snapshot },
             };
           },
           changeSession(next, { selection, change }, signal) {
@@ -354,30 +364,38 @@ export function createStageAAccountWorkbenchOwner(input: {
                 ? { state: 'active', activity: result.activity }
                 : { state: 'changed', session: await session() };
             })();
-            writes.add(operation);
-            const joined = () => writes.delete(operation);
-            void operation.then(joined, joined);
-            return operation;
+            return trackWrite(operation);
           },
-          rpc: routeDEntryAccountWorkbenchRpc(carrier),
+          rpc(next, request, signal) {
+            if (!joinsAccountPresentationWrite(request))
+              return rpc(next, request, signal);
+            if (retiring) throw denied();
+            return trackWrite(rpc(next, request, signal));
+          },
           ...(carrier.uploadAttachment && {
             uploadAttachment: carrier.uploadAttachment,
           }),
           bundle: (request, active) => carrier.bundle(request, active),
           async mux(request) {
+            const publishDirectory = async () => {
+              const current = await request.current(request.signal, {
+                observe: true,
+              });
+              await request.publish(await directory(current, request.signal));
+            };
             const unsubscribe = await subscribeDEntryEmployeeArchive(
               identity,
               async () => {},
               request.signal,
-              async () => {
-                const current = await request.current(request.signal);
-                await request.publish(await directory(current, request.signal));
-              },
+              publishDirectory,
+              publishDirectory,
             );
             try {
               // A change between the upgrade snapshot and LISTEN is covered
               // by the first read after the subscription is live.
-              const current = await request.current(request.signal);
+              const current = await request.current(request.signal, {
+                observe: true,
+              });
               await request.publish(await directory(current, request.signal));
               await carrier.mux(request);
             } finally {

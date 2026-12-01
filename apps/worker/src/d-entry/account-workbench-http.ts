@@ -39,6 +39,7 @@ import {
   sendDEntryHttpProblem,
 } from './http.js';
 import { DEntryNativeUnavailable } from './native-owner.js';
+import { joinsAccountPresentationWrite } from '../native-web/account-presentation-rpc.js';
 
 const prefix = '/internal/d-entry/account/';
 const organizationId = UuidSchema;
@@ -424,10 +425,11 @@ export function createDEntryAccountWorkbenchHandlers(
       }
 
       const { organizationId, accountId } = inputs[operation].parse(body);
-      // Once a session mutation is admitted, join its original native write
-      // and projection even if the browser goes away.
+      const rpc = operation === 'rpc' ? inputs.rpc.parse(body) : undefined;
+      // Join admitted session and appearance writes even if the browser leaves.
       const operationSignal =
-        operation === 'session-change'
+        operation === 'session-change' ||
+        (rpc && joinsAccountPresentationWrite(rpc))
           ? AbortSignal.any([service, AbortSignal.timeout(60_000)])
           : signal;
       signal.throwIfAborted();
@@ -492,8 +494,8 @@ export function createDEntryAccountWorkbenchHandlers(
         );
         await current(active);
         if (!response.destroyed) json(response, result);
-      } else if (operation === 'rpc') {
-        const { accountId, endpoint, envelope } = inputs.rpc.parse(body);
+      } else if (rpc) {
+        const { accountId, endpoint, envelope } = rpc;
         const input = { accountId, endpoint, envelope };
         const message = clientRequestSchema.parse(JSON.parse(input.envelope));
         if (message.method !== input.endpoint) throw denied();
@@ -509,6 +511,7 @@ export function createDEntryAccountWorkbenchHandlers(
           throw unavailable();
         const bytes = Buffer.from(await reply.arrayBuffer());
         await current(active);
+        if (response.destroyed) return true;
         response
           .writeHead(reply.status, {
             'content-type': contentType,
@@ -655,7 +658,7 @@ export function createDEntryAccountWorkbenchHandlers(
         );
       }
       async function publish(value: DEntryAccountDirectory) {
-        const login = await current(active);
+        const login = await current(active, { observe: true });
         const directory = accountDirectorySchema.parse(value);
         assertDirectory(directory, scope, login.actor.id, admitted.vmId);
         await send(
@@ -680,7 +683,8 @@ export function createDEntryAccountWorkbenchHandlers(
           incoming,
           publish,
           async send(frame, assertObserved) {
-            if (!assertObserved) await currentOrClose(active);
+            if (!assertObserved)
+              await currentOrClose(active, { observe: true });
             if (frame.startsWith(accountFramePrefix)) throw denied();
             active.throwIfAborted();
             if (dependencies.owner() !== owner) throw unavailable();
