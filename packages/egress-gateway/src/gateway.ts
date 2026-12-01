@@ -425,7 +425,12 @@ export function createEgressGateway(
       signal: AbortSignal,
     ): Promise<void>;
   } = {
-    prepare(bindingInput, preparation, signal, retained) {
+    prepare(
+      bindingInput,
+      preparation,
+      signal,
+      retained?: PersonVmEgressReceipt,
+    ) {
       const binding = Object.freeze({ ...bindingInput });
       const gatewayPorts = Object.freeze([...preparation.gatewayPorts]);
       const mount = preparation.mount;
