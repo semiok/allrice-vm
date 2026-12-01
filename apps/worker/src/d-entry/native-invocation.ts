@@ -12,11 +12,11 @@ type Resource = Readonly<{
   parentNativeSessionId: string | null;
   bindingRef: string;
 }>;
-type Authorize = (
+type Authorize<T extends Resource = Resource> = (
   nativeSessionId: string,
   effect: 'read' | 'write',
   signal: AbortSignal,
-) => Promise<Resource>;
+) => Promise<T>;
 
 // Source-owned semantics, not a method-name heuristic. rc.2 SessionController
 // index.ts:462–574: prompt/queue/cancel/rename/selectModel mutate; attachment,
@@ -99,8 +99,8 @@ export function parseDEntryNativeInvocation(
 }
 
 /** Returns forwardable bytes only after current resource authorization. */
-export async function authorizeDEntryNativeInvocation(
-  authorize: Authorize,
+export async function authorizeDEntryNativeInvocation<T extends Resource>(
+  authorize: Authorize<T>,
   endpoint: string,
   payload: unknown,
   carrier: 'http' | 'mux',

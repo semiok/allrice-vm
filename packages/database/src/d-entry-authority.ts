@@ -201,17 +201,18 @@ export async function watchPersonVmEntryAdmission(
   };
 }
 
-/** Hint only. The production owner compares its own exact catalog before
- * resetting the retained browser connection. */
-export async function subscribeDEntrySkillChanges(
+/** Filter commit hints to the active resource. Callers still verify the full
+ * authority before releasing data or adopting changes. */
+export async function subscribeDEntryScopedChanges(
   identity: Pick<
     DEntryIdentity,
     'organizationId' | 'workspaceId' | 'personId' | 'employeeInstanceId'
   >,
-  loginId: string,
+  loginId: string | undefined,
   signal: AbortSignal,
   changed: () => void,
   lost: (error: unknown) => void,
+  threadId?: DEntryIdentity['threadId'],
 ) {
   const [row] = await getDatabase()<
     { schema: string }[]
@@ -249,6 +250,12 @@ export async function subscribeDEntrySkillChanges(
           return;
         if (change.personId && change.personId !== identity.personId) return;
         if (
+          threadId &&
+          change.table === 'allrice_chat_sessions' &&
+          change.id !== threadId
+        )
+          return;
+        if (
           (change.table === 'allrice_employee_instances' ||
             change.table === 'allrice_employee_content_sets') &&
           change.id !== identity.employeeInstanceId
@@ -262,6 +269,8 @@ export async function subscribeDEntrySkillChanges(
   );
   return { close, throughCommit: feed.observeThroughCommit };
 }
+
+export const subscribeDEntrySkillChanges = subscribeDEntryScopedChanges;
 
 export async function closeDEntryAuthorityFeeds() {
   const results = await Promise.allSettled(

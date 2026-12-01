@@ -1,3 +1,4 @@
+import { openAccountStreamAuthority } from '../d-entry/account-stream-authority.js';
 import type {
   BusinessTransaction,
   NativeModelBusinessAdmission,
@@ -492,6 +493,7 @@ type Installed = Awaited<
     ModelGatewayAuthority['withScheduledDispatch']
   >;
   deliverySignal(call: ModelCallBinding): AbortSignal;
+  openDelivery: NonNullable<ModelGatewayAuthority['openDelivery']>;
   assertDeliveryObserved(
     call: ModelCallBinding,
     signal: AbortSignal,
@@ -603,6 +605,10 @@ export function createProductionNativeModelExecution(
         if (!installed) return reject();
         return installed.deliverySignal(call);
       },
+      openDelivery(call, lifetime) {
+        if (!installed) return reject();
+        return installed.openDelivery(call, lifetime);
+      },
       async assertDeliveryObserved(call, signal) {
         if (!installed) return reject();
         await installed.assertDeliveryObserved(call, signal);
@@ -660,6 +666,9 @@ export function createProductionNativeModelExecution(
           redeemed: boolean;
           route: AbortSignal;
           delivery?: AbortSignal;
+          deliveryStop?: AbortController;
+          observationStop?: AbortController;
+          deliveryAuthority?: ReturnType<typeof openAccountStreamAuthority>;
           persisted?: boolean;
           business?: NativeModelBusinessAdmission;
           account?: AccountAdmission;
@@ -2115,6 +2124,14 @@ export function createProductionNativeModelExecution(
             );
             final.throwIfAborted();
           }
+          const account = owned.account;
+          if (account?.loginSessionId) {
+            await requireCurrentWorkspaceWriteAuthority(
+              account.context,
+              account.identity.workspaceId,
+            );
+          }
+          active.throwIfAborted();
           return { owner: profile.owner, attempt, profile, owned, route };
         });
       }
@@ -3117,6 +3134,31 @@ export function createProductionNativeModelExecution(
             return reject();
           return entry.delivery;
         },
+        openDelivery(call, lifetime) {
+          const entry = calls.get(call.native.callId);
+          if (!entry?.account) return;
+          if (
+            !entry.delivery ||
+            !entry.observationStop ||
+            JSON.stringify(call) !== JSON.stringify(entry.call)
+          )
+            return reject();
+          const stop = entry.observationStop;
+          const cancel = () => stop.abort(lifetime.reason);
+          lifetime.addEventListener('abort', cancel, { once: true });
+          if (lifetime.aborted) cancel();
+          return {
+            signal: entry.delivery,
+            async close() {
+              lifetime.removeEventListener('abort', cancel);
+              stop.abort();
+              const authority = await entry.deliveryAuthority?.catch(
+                () => undefined,
+              );
+              await authority?.close();
+            },
+          };
+        },
         async assertDeliveryObserved(call, signal) {
           const entry = calls.get(call.native.callId);
           if (
@@ -3125,10 +3167,43 @@ export function createProductionNativeModelExecution(
           )
             return reject();
           entry.delivery.throwIfAborted();
+          if (entry.account) {
+            const account = entry.account;
+            const stop = entry.deliveryStop!;
+            const delivery = AbortSignal.any([
+              entry.delivery,
+              entry.observationStop!.signal,
+            ]);
+            entry.deliveryAuthority ??= run(delivery, async (active) => {
+              const authority = await openAccountStreamAuthority(
+                entry.scope.identity,
+                account.loginSessionId,
+                active,
+                async (current) => {
+                  await entry.scope.assertObserved(current);
+                  await readAuthorizedCall(call, current);
+                },
+                (reason) => stop.abort(reason),
+              );
+              if (active.aborted) {
+                await authority.close();
+                active.throwIfAborted();
+              }
+              return authority;
+            }).catch((error: unknown) => {
+              if (!delivery.aborted) stop.abort(error);
+              throw error;
+            });
+            const authority = await entry.deliveryAuthority;
+            let pending;
+            while ((pending = authority.pending())) await pending;
+            signal.throwIfAborted();
+            authority.assertCurrent();
+            return;
+          }
           await entry.scope.assertObserved(signal);
           // A human watcher does not observe removal of a coalesced reminder.
-          if (entry.account) await readAuthorizedCall(call, signal);
-          else if (entry.scheduled && !entry.scope.scheduled) {
+          if (entry.scheduled && !entry.scope.scheduled) {
             const profile = host.startup.catalog(
               call.vm,
               call.employeeInstanceId,
@@ -3207,11 +3282,16 @@ export function createProductionNativeModelExecution(
           signal.throwIfAborted();
           entry.redeemed = true;
           entry.revokedAt.removeEventListener('abort', entry.revoke);
+          if (entry.account) {
+            entry.deliveryStop = new AbortController();
+            entry.observationStop = new AbortController();
+          }
           const active = AbortSignal.any([
             live,
             entry.scope.revoked,
             entry.route,
             signal,
+            ...(entry.deliveryStop ? [entry.deliveryStop.signal] : []),
           ]);
           active.throwIfAborted();
           entry.delivery = active;
