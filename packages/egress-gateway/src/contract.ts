@@ -145,6 +145,18 @@ export interface EgressProvisioner {
     access: GuestEgressAccess,
     signal: AbortSignal,
   ): Promise<void>;
+  /** Reclaim the exact retained access file. No credential is issued or
+   * staged into the running Guest during this operation. */
+  readRetained?(
+    binding: PersonVmBinding,
+    mount: string,
+    origin: string,
+    signal: AbortSignal,
+  ): Promise<{
+    access: GuestEgressAccess;
+    claim(signal: AbortSignal): Promise<void>;
+    abandon(): void;
+  }>;
   /** Remove only this epoch's access; never remove a newer epoch. */
   remove(binding: PersonVmBinding, signal: AbortSignal): Promise<void>;
 }
