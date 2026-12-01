@@ -16,6 +16,7 @@ import {
   sameDEntryAccountVm,
   type DEntryAccountHostKey,
   type DEntryAccountHostStop,
+  type DEntryEmployeeSessionBinding,
   type DEntryIdentity,
   type RequestContext,
 } from '@allrice/contracts';
