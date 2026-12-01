@@ -3,7 +3,7 @@ import { NextRequest } from 'next/server';
 import type { RequestContext } from '@allrice/contracts';
 
 import {
-  authenticateSession,
+  readAuthenticatedSession,
   authenticatePlatformSession,
   DataAccessError,
   isPlatformAdmin,
@@ -56,6 +56,9 @@ export async function getRequestContext(
     cookieStore.get(sessionCookieName)?.value,
     cookieStore.get(portalSessionCookieName)?.value,
     target,
+    ['POST', 'PUT', 'PATCH', 'DELETE'].includes(request.method)
+      ? { auditTenantDenials: true }
+      : undefined,
   );
 }
 
@@ -64,6 +67,7 @@ async function authenticateRequest(
   token: string | undefined,
   portalToken: string | undefined,
   target?: RequestTarget,
+  audit?: { auditTenantDenials: true },
 ) {
   if (!token) return null;
   const host = headers.get('host');
@@ -81,13 +85,14 @@ async function authenticateRequest(
     const context =
       portal.kind === 'platform_admin'
         ? await authenticatePlatformSession(token)
-        : await authenticateSession(
+        : await readAuthenticatedSession(
             token,
             {
               organizationId: portalSession.organizationId,
               workspaceId: portalSession.workspaceId,
             },
             'employee',
+            audit,
           );
     if (
       context?.actor.type !== 'user' ||
@@ -101,7 +106,7 @@ async function authenticateRequest(
   const context =
     kind === 'platform_admin'
       ? await authenticatePlatformSession(token)
-      : await authenticateSession(
+      : await readAuthenticatedSession(
           token,
           {
             organizationId:
@@ -113,6 +118,7 @@ async function authenticateRequest(
               undefined,
           },
           kind === 'employee' ? 'employee' : undefined,
+          audit,
         );
   if (context && kind) {
     const admin = await isPlatformAdmin(context);

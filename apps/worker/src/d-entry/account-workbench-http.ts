@@ -311,8 +311,9 @@ export function createDEntryAccountWorkbenchHandlers(
     org: string,
     id: string,
     signal: AbortSignal,
+    options?: { observe: true },
   ) {
-    const login = await context(token, org, undefined, signal);
+    const login = await context(token, org, undefined, signal, options);
     const document = await owner.lookup(id);
     if (
       !document ||
@@ -743,6 +744,7 @@ export function createDEntryAccountWorkbenchHandlers(
         scope.organizationId,
         scope.accountId,
         signal,
+        { observe: true },
       );
       const { active } = admission;
       // The shared PostgreSQL listener can have been opened during a previous
@@ -755,7 +757,7 @@ export function createDEntryAccountWorkbenchHandlers(
         peers.has(scope.accountId)
       )
         throw denied();
-      const initial = await current(active);
+      const initial = await current(active, { observe: true });
       // The check above has yielded. Re-test at the synchronous upgrade edge.
       if (peers.has(scope.accountId)) throw denied();
       const admitted = document;

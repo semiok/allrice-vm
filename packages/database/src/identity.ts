@@ -422,7 +422,6 @@ export async function authenticatePlatformSession(
   if (!session) return null;
   const account = await getPlatformPortalAccount({ email: session.email });
   if (!account) return null;
-  await sql`update allrice_sessions set last_seen_at=now() where id=${session.id}`;
   return {
     requestId: randomUUID(),
     sessionId: session.id,
@@ -457,11 +456,15 @@ export async function changePassword(context: RequestContext, input: unknown) {
   });
 }
 
-export async function authenticateSession(
+type SessionTenant = { organizationId?: string; workspaceId?: string };
+
+/** Resolve a login without touching its activity timestamp. Read requests
+ * omit denial auditing as well, so resolving their scope never writes. */
+export async function readAuthenticatedSession(
   token: string,
-  tenant: { organizationId?: string; workspaceId?: string } = {},
+  tenant: SessionTenant = {},
   expectedAccountKind?: 'employee',
-  options?: { recordActivity: false },
+  options?: { auditTenantDenials: true },
 ): Promise<RequestContext | null> {
   const sql = getDatabase();
   const sessions = await sql<SessionRow[]>`
@@ -496,7 +499,7 @@ export async function authenticateSession(
     ? UuidSchema.safeParse(tenant.organizationId)
     : undefined;
   if (organizationId && !organizationId.success) {
-    if (memberships[0]) {
+    if (options?.auditTenantDenials && memberships[0]) {
       await recordAudit({
         organizationId: memberships[0].organization_id,
         workspaceId: null,
@@ -519,7 +522,7 @@ export async function authenticateSession(
       (membership) => membership.organization_id === selectedOrganization,
     )
   ) {
-    if (memberships[0]) {
+    if (options?.auditTenantDenials && memberships[0]) {
       await recordAudit({
         organizationId: memberships[0].organization_id,
         workspaceId: null,
@@ -538,17 +541,18 @@ export async function authenticateSession(
   if (tenant.workspaceId) {
     const workspaceId = UuidSchema.safeParse(tenant.workspaceId);
     if (!workspaceId.success) {
-      await recordAudit({
-        organizationId: selectedOrganization,
-        workspaceId: null,
-        actorId: session.user_id,
-        action: 'tenant_context.select',
-        resourceType: 'workspace',
-        resourceId: null,
-        decision: 'denied',
-        reason: 'invalid_workspace_id',
-        requestId: null,
-      });
+      if (options?.auditTenantDenials)
+        await recordAudit({
+          organizationId: selectedOrganization,
+          workspaceId: null,
+          actorId: session.user_id,
+          action: 'tenant_context.select',
+          resourceType: 'workspace',
+          resourceId: null,
+          decision: 'denied',
+          reason: 'invalid_workspace_id',
+          requestId: null,
+        });
       throw new IdentityError('tenant_context_invalid');
     }
     const workspaces = await sql<{ id: string }[]>`
@@ -564,32 +568,22 @@ export async function authenticateSession(
           membership.workspace_id === workspaceId.data),
     );
     if (!workspaces[0] || !permitted) {
-      await recordAudit({
-        organizationId: selectedOrganization,
-        workspaceId: null,
-        actorId: session.user_id,
-        action: 'tenant_context.select',
-        resourceType: 'workspace',
-        resourceId: workspaceId.data,
-        decision: 'denied',
-        reason: 'workspace_membership_missing',
-        requestId: null,
-      });
+      if (options?.auditTenantDenials)
+        await recordAudit({
+          organizationId: selectedOrganization,
+          workspaceId: null,
+          actorId: session.user_id,
+          action: 'tenant_context.select',
+          resourceType: 'workspace',
+          resourceId: workspaceId.data,
+          decision: 'denied',
+          reason: 'workspace_membership_missing',
+          requestId: null,
+        });
       throw new IdentityError('tenant_context_invalid');
     }
     selectedWorkspace = workspaceId.data;
   }
-  if (options?.recordActivity !== false)
-    // Presence is best effort. A live execution may hold a share lock on
-    // this login while awaiting a request authenticated on another connection.
-    await sql`
-      update allrice_sessions set last_seen_at = now()
-      where id = (
-        select id from allrice_sessions where id = ${session.id}
-          and revoked_at is null and expires_at > clock_timestamp()
-        for no key update skip locked
-      )
-    `;
   const contractMemberships: Membership[] = memberships.map((membership) => ({
     id: membership.id,
     userId: membership.user_id,
@@ -607,6 +601,35 @@ export async function authenticateSession(
     memberships: contractMemberships,
     authenticatedAt: session.created_at.toISOString(),
   };
+}
+
+/** Worker ingress can record activity. Observation and read requests use the
+ * same authorization checks without the activity write or denial audit. */
+export async function authenticateSession(
+  token: string,
+  tenant?: SessionTenant,
+  expectedAccountKind?: 'employee',
+  options?: { recordActivity: false },
+): Promise<RequestContext | null> {
+  const record = options?.recordActivity !== false;
+  const context = await readAuthenticatedSession(
+    token,
+    tenant,
+    expectedAccountKind,
+    record ? { auditTenantDenials: true } : undefined,
+  );
+  // An execution may hold a share lock on this login while awaiting another
+  // authenticated request. Activity recording must never wait for that lock.
+  if (context && record)
+    await getDatabase()`
+      update allrice_sessions set last_seen_at = now()
+      where id = (
+        select id from allrice_sessions where id = ${context.sessionId}
+          and revoked_at is null and expires_at > clock_timestamp()
+        for no key update skip locked
+      )
+    `;
+  return context;
 }
 
 export async function revokeSession(token: string) {

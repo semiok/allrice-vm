@@ -101,13 +101,17 @@ export async function currentDEntryRequest(
   token: string,
   input: z.infer<typeof DEntryNativeOwnerRequestSchema>,
   signal: AbortSignal,
+  options?: { recordActivity: false },
 ) {
   signal.throwIfAborted();
   await deps.assertLegacyCutover?.();
-  const context = await deps.authenticate(token, {
+  const tenant = {
     organizationId: input.organizationId,
     workspaceId: input.selection.workspaceId,
-  });
+  };
+  const context = options
+    ? await deps.authenticate(token, tenant, undefined, options)
+    : await deps.authenticate(token, tenant);
   if (!context) throw new DataAccessError('authentication_required');
   const identity = await deps.identity(context, input.selection);
   signal.throwIfAborted();
@@ -281,8 +285,12 @@ export function createDEntryHttpHandler(
       // Authenticate before buffering a native RPC's potentially large body.
       // The context used for authorization is resolved AGAIN with the parsed
       // tenant/selection; this first result never establishes that scope.
-      if (!(await deps.authenticate(token)))
-        throw new DataAccessError('authentication_required');
+      const options: { recordActivity: false } | undefined =
+        request.method === 'GET' ? { recordActivity: false } : undefined;
+      const login = options
+        ? await deps.authenticate(token, undefined, undefined, options)
+        : await deps.authenticate(token);
+      if (!login) throw new DataAccessError('authentication_required');
       signal.throwIfAborted();
       if (statusRequest) {
         const query = new URL(request.url!, 'http://worker.invalid')
@@ -301,6 +309,7 @@ export function createDEntryHttpHandler(
           token,
           input,
           signal,
+          options,
         );
         const method = request.method === 'DELETE' ? 'cancel' : 'read';
         const result = await prewarm[method](
