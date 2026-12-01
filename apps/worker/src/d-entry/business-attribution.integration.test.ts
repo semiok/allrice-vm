@@ -653,6 +653,25 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
         (await f.db`select state from allrice_runs where id=${second.runId}`)[0]
           ?.state,
       ).toBe('succeeded');
+      expect(await queue.settleRetiredGoals(successor.key, signal)).toBe(0);
+      const firstRetired = retired.find(
+        ({ candidate }) => candidate.runId === first.runId,
+      );
+      if (!firstRetired) throw Error('fixture_first_retired_goal_not_found');
+      expect(
+        await publishDEntryNativeRunTerminal(
+          firstRetired.candidate,
+          {
+            ...terminal,
+            turn: first.nativeTurn,
+            sequence: first.nativeAttemptCursor + 3,
+          },
+          signal,
+          { owner: firstRetired.owner, retiredGoalReader: reader },
+        ),
+      ).toBe(true);
+      expect(await queue.settleRetiredGoals(successor.key, signal)).toBe(1);
+      expect(await queue.settleRetiredGoals(successor.key, signal)).toBe(0);
     } finally {
       await f.db`delete from allrice_settings where scope_type='system' and key='d_entry_account_cutover'`;
     }
