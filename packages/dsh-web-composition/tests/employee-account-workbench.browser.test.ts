@@ -48,6 +48,7 @@ import { createDEntryNativeGateway } from '../../../apps/web/server/d-entry-nati
 import {
   createDEntryAccountWorkbenchHandlers,
   type DEntryAccountDocument,
+  type DEntryAccountWorkbenchOwner,
 } from '../../../apps/worker/src/d-entry/account-workbench-http';
 import { routeDEntryAccountWorkbenchRpc } from '../../../apps/worker/src/d-entry/account-workbench-owner';
 import { createAccountTaskRuntime } from '../../../apps/worker/src/native-web/account-task-runtime';
@@ -59,7 +60,6 @@ import {
   chooseAccountLightAppearance,
   expectAccountSurfaceLight,
   expectRenamedAccountSession,
-  renamedAccountSessionRow,
   renameAccountSessionFromConversation,
 } from './account-presentation.browser-cases';
 
@@ -1323,10 +1323,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             published.mockRestore();
             seal.mockRestore();
           }
-          const presentationEndpoints = new Set([
-            'settings/mutate',
-            'session/rename',
-          ]);
           const accountDocument: DEntryAccountDocument = {
             scope: {
               accountId: state.bootstrap.accountId,
@@ -1351,8 +1347,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             rpc: routeDEntryAccountWorkbenchRpc({
               task: runtime,
               async rpc(login, input, signal) {
-                if (presentationEndpoints.has(input.endpoint))
-                  return modelCarrier!.rpc(login, input, signal);
                 const { endpoint, envelope } = input;
                 if (endpoint === 'session/modelCatalog')
                   return modelCarrier!.rpc(login, input, signal);
@@ -1478,11 +1472,29 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               }
             },
           };
-          const owner = {
-            bootstrap: async () => ({ ...state.bootstrap, directory }),
+          const presentationDocument: DEntryAccountDocument = {
+            ...accountDocument,
+            rpc(login, input, signal) {
+              if (
+                input.endpoint === 'settings/mutate' ||
+                input.endpoint === 'session/rename'
+              )
+                return modelCarrier!.rpc(login, input, signal);
+              return accountDocument.rpc(login, input, signal);
+            },
+          };
+          const owner: DEntryAccountWorkbenchOwner = {
+            bootstrap: async (_login, selection) => ({
+              ...state.bootstrap,
+              initial: {
+                ...selection,
+                threadId: selection.threadId ?? threadId,
+              },
+              directory,
+            }),
             lookup: (id: string) =>
               id === accountDocument.scope.accountId
-                ? accountDocument
+                ? presentationDocument
                 : undefined,
           };
           worker = createDEntryAccountWorkbenchHandlers(
@@ -1563,10 +1575,19 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   .find((value) => value.startsWith('allrice_session='))
                   ?.slice('allrice_session='.length) ?? '';
               if (url.pathname === '/chatflow/4.0/account') {
+                const selected = directory.roots.find(
+                  (root) => root.threadId === url.searchParams.get('threadId'),
+                );
                 const opened = await workerPost(
                   'bootstrap',
                   {
-                    selection: state.bootstrap.initial,
+                    selection: selected
+                      ? {
+                          workspaceId: selected.workspaceId,
+                          employeeInstanceId: selected.employeeInstanceId,
+                          threadId: selected.threadId,
+                        }
+                      : state.bootstrap.initial,
                   },
                   session,
                 );
@@ -1743,7 +1764,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             .getByRole('treeitem', { name: /数据分析.*个工作/ })
             .click();
           await editor(roots[1]!).waitFor();
-          await expectAccountSurfaceLight(page);
           const queue = page.getByLabel('任务队列', { exact: true });
           await queue.getByText('排队中', { exact: true }).waitFor();
           await queue
@@ -1753,6 +1773,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const states = (id: string) =>
             db`select state from allrice_d_entry_task_queue where id=${id}`;
           expect(await states(queued.id)).toEqual([{ state: 'cancelled' }]);
+          await expectAccountSurfaceLight(page);
           await page.evaluate(() => history.back());
           await editor(roots[0]!).waitFor();
           await page.evaluate(() => history.forward());
@@ -1901,10 +1922,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await expect(
             db`select title from allrice_chat_sessions where id=${pendingB.threadId}`,
           ).resolves.toEqual([{ title: renamedTitle }]);
+          authorityStatus = 200;
+          holdReconnect = false;
           await page.reload();
-          await editor(roots[0]!).waitFor();
+          await editor(roots[1]!).waitFor();
           await expectAccountSurfaceLight(page);
-          await renamedAccountSessionRow(page, renamedTitle).click();
           await expectRenamedAccountSession(page, renamedTitle);
           revoked.abort();
           await page.waitForURL(

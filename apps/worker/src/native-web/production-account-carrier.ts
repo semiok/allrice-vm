@@ -476,6 +476,54 @@ export function createProductionAccountCarrier(
       }
     }
 
+    async function invokePresentation(
+      context: RequestContext,
+      { method, payload, rpcId }: ReturnType<typeof clientRequestSchema.parse>,
+      signal: AbortSignal,
+    ) {
+      const { args } = DEntryPageRpcRequestSchema.shape.payload.parse(payload);
+      const renaming = method === 'session/rename';
+      if (!renaming && args.ns !== 'ui-theme') return;
+      const theme = renaming ? undefined : accountThemeMutationArgs.parse(args);
+      const checked = renaming
+        ? await invocation(context, method, payload, 'http', signal)
+        : undefined;
+      const facts = checked
+        ? (await authorize(context, checked.nativeSessionId, signal)).proof
+        : await pin(context, selection, signal);
+      return use(context, facts, signal, async (scope, scopeId, active) => {
+        try {
+          const reply = theme
+            ? await scope.invokePage(
+                { kind: 'page', scopeId, endpoint: method, args: theme },
+                active,
+              )
+            : {
+                value: await renameAccountSession(
+                  context,
+                  native.host,
+                  facts,
+                  args,
+                  scope,
+                  scopeId,
+                  active,
+                ),
+                attachments: [],
+              };
+          await native.assertCurrent(context, active);
+          active.throwIfAborted();
+          return encodeResult(rpcId, reply.value, reply.attachments);
+        } catch (error) {
+          active.throwIfAborted();
+          return Response.json({
+            type: 'server-response',
+            rpcId,
+            result: { ok: false, error: pageRemoteFailure(error) },
+          });
+        }
+      });
+    }
+
     return {
       host: native.host,
       jobId: native.jobId,
@@ -513,6 +561,17 @@ export function createProductionAccountCarrier(
               JSON.parse(request.envelope),
             );
             const { method, payload, rpcId } = message;
+            if (
+              method === request.endpoint &&
+              (method === 'session/rename' || method === 'settings/mutate')
+            ) {
+              const presentation = await invokePresentation(
+                context,
+                message,
+                signal,
+              );
+              if (presentation) return presentation;
+            }
             if (method !== request.endpoint) throw denied();
             const schedule = scheduleEndpoints.find(
               (endpoint) => endpoint === method,
@@ -539,25 +598,15 @@ export function createProductionAccountCarrier(
                 ...result,
               });
             }
-            const renaming = method === 'session/rename';
-            const changingTheme = method === 'settings/mutate';
-            if (
-              !renaming &&
-              !changingTheme &&
-              !readSession.has(method) &&
-              !metadata.has(method)
-            )
+            if (!readSession.has(method) && !metadata.has(method))
               throw denied();
             if (method === 'session/modelCatalog') noArgs.parse(payload);
-            const checked =
-              renaming || readSession.has(method)
-                ? await invocation(context, method, payload, 'http', signal)
-                : undefined;
-            const parsed =
-              DEntryPageRpcRequestSchema.shape.payload.parse(payload).args;
-            const args = changingTheme
-              ? accountThemeMutationArgs.parse(parsed)
-              : jsonObject.parse(parsed);
+            const checked = readSession.has(method)
+              ? await invocation(context, method, payload, 'http', signal)
+              : undefined;
+            const args = jsonObject.parse(
+              DEntryPageRpcRequestSchema.shape.payload.parse(payload).args,
+            );
             const facts = checked
               ? (await authorize(context, checked.nativeSessionId, signal))
                   .proof
@@ -568,20 +617,6 @@ export function createProductionAccountCarrier(
               signal,
               async (scope, scopeId, active) => {
                 try {
-                  if (renaming) {
-                    const { title, seq } = await renameAccountSession(
-                      context,
-                      native.host,
-                      facts,
-                      args,
-                      scope,
-                      scopeId,
-                      active,
-                    );
-                    await native.assertCurrent(context, active);
-                    active.throwIfAborted();
-                    return encodeResult(rpcId, { title, seq }, []);
-                  }
                   if (method === 'session/attachment') {
                     const result = await scope.invoke(
                       {

@@ -70,5 +70,5 @@ export async function renameAccountSession(
   );
   signal.throwIfAborted();
   if (!reply) throw Error('Missing native rename acknowledgement');
-  return reply;
+  return { title: reply.title, seq: reply.seq };
 }
