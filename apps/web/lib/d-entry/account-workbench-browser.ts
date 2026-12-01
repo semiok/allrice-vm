@@ -2,7 +2,6 @@ import {
   DEntryPageUnarySchema,
   accountAttachmentBinary,
   accountAttachmentUploadPath,
-  type DEntrySelectionInput,
   type EmployeeInstance,
 } from '@allrice/contracts';
 import type { EmployeeAccountWorkbenchPort } from '../../../../packages/dsh-web-composition/src/employee-account-workbench';
@@ -62,7 +61,7 @@ export function createAccountWorkbenchBrowser(
   let socket: WebSocket | undefined;
   let closed: Promise<void> | undefined;
   let scheduleRead = 0;
-  let restoreSelection: DEntrySelectionInput = bootstrap.initial;
+  let initialRestoration = true;
   let restoreVisibility: (() => void) | undefined;
   let reconnectCheck: AbortController | undefined;
 
@@ -217,7 +216,7 @@ export function createAccountWorkbenchBrowser(
     },
     openThread,
     onSelectionCommitted(selection, replace) {
-      restoreSelection = selection;
+      initialRestoration = false;
       const url = new URL(location.href);
       url.search = new URLSearchParams(
         Object.entries(selection).filter(
@@ -293,6 +292,7 @@ export function createAccountWorkbenchBrowser(
   }
 
   function nameRestoredSession(envelope: string) {
+    if (!initialRestoration) return envelope;
     const candidate = dEntryNativeRequestEnvelope.safeParse(
       JSON.parse(envelope),
     );
@@ -311,7 +311,7 @@ export function createAccountWorkbenchBrowser(
     const root = findAccountWorkbenchRoot(
       directory.principal,
       directory.getDirectory(),
-      restoreSelection,
+      bootstrap.initial,
     );
     if (!root) return envelope;
     // rc.2 can ask for a new default blank when browser storage is absent.

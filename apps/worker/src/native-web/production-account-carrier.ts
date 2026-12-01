@@ -843,7 +843,7 @@ export function createProductionAccountCarrier(
                                 kind: 'page',
                                 scopeId,
                                 endpoint: 'session/list',
-                                args: { request: {} },
+                                args: { _request: {} },
                               },
                               active,
                             );

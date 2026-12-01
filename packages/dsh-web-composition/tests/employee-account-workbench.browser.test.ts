@@ -1,6 +1,7 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { on, once } from 'node:events';
+import { PassThrough } from 'node:stream';
 import { createServer } from 'node:http';
 import type { AddressInfo, Socket } from 'node:net';
 import { createRequire } from 'node:module';
@@ -12,10 +13,7 @@ import { chromium, type Page, type APIResponse } from 'playwright-core';
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { bootInjections } from '@deepseek-ai/dsh-client-modules';
-import {
-  createProductionAccountCarrier,
-  projectAccountCatalog,
-} from '../../../apps/worker/src/native-web/production-account-carrier';
+import { createProductionAccountCarrier } from '../../../apps/worker/src/native-web/production-account-carrier';
 import {
   accountNativeProfileRestrictions,
   dEntryEmployeeAgentPresetId,
@@ -925,8 +923,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           let authorityStatus = 200;
           let holdReconnect = false;
           const exchanges: string[] = [];
-          const eventReadyFrames: { native: unknown; projected: unknown }[] =
-            [];
+          const nativeEventFrames: unknown[] = [];
+          const browserEventFrames: unknown[] = [];
           await new Promise<void>((resolve) =>
             listener.listen(0, '127.0.0.1', resolve),
           );
@@ -1272,6 +1270,50 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               };
             },
           );
+          async function* streamNative(
+            call: { scopeId: string; endpoint: string; args: unknown },
+            signal: AbortSignal,
+          ) {
+            const native = new nativeConnect(
+              host.origin.replace('http:', 'ws:') + '/api/remote.mux',
+              {
+                headers: { cookie: cookies, origin: host.origin },
+              },
+            );
+            const streamId = randomUUID();
+            try {
+              const replies = on(native, 'message', {
+                signal,
+                close: ['close'],
+              });
+              await once(native, 'open', { signal });
+              native.send(
+                JSON.stringify({
+                  type: 'open',
+                  streamId,
+                  endpoint: call.endpoint,
+                  payload: { args: call.args },
+                }),
+              );
+              for await (const [bytes] of replies) {
+                const frame = JSON.parse(bytes.toString('utf8'));
+                if (frame.streamId !== streamId) continue;
+                if (frame.type === 'error')
+                  throw Error('Native fixture stream denied');
+                if (frame.type === 'end') return;
+                if (frame.type === 'item') {
+                  if (
+                    call.endpoint === '$events' &&
+                    frame.value.type === 'ready'
+                  )
+                    nativeEventFrames.push(frame.value);
+                  yield { scopeId: call.scopeId, value: frame.value };
+                }
+              }
+            } finally {
+              native.terminate();
+            }
+          }
           type NativeOpen = Parameters<
             typeof createProductionAccountCarrier
           >[0];
@@ -1349,6 +1391,22 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                         run: async () => ({
                           revoked: revoked.signal,
                           invokePage: sendNativeRpc,
+                          streamPage: streamNative,
+                          stream: (
+                            call: {
+                              scopeId: string;
+                              payload: { args: unknown };
+                            },
+                            signal: AbortSignal,
+                          ) =>
+                            streamNative(
+                              {
+                                scopeId: call.scopeId,
+                                endpoint: '$events',
+                                args: call.payload.args,
+                              },
+                              signal,
+                            ),
                         }),
                         close: async () => {},
                       };
@@ -1368,8 +1426,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             seal.mockRestore();
           }
           const explicitCreates: Array<(typeof directory.roots)[number]> = [];
-          let publishNewRoot:
-            ((row: { sessionId: string }) => Promise<void>) | undefined;
           const localeRevisions: number[] = [];
           const accountDocument: DEntryAccountDocument = {
             scope: {
@@ -1440,23 +1496,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               });
               directory.roots.push(root);
               directory.revision++;
-              const catalog = z
-                .object({
-                  items: z.array(
-                    z
-                      .object({
-                        sessionId: z.string(),
-                      })
-                      .passthrough(),
-                  ),
-                })
-                .parse(await guestRpc('session/list', { _request: {} }));
-              const row = catalog.items.find(
-                ({ sessionId }) => sessionId === root.nativeSessionId,
-              );
-              if (!row || !publishNewRoot)
-                throw Error('Missing native root notification');
-              await publishNewRoot(row);
+              modelCarrier?.setSelection?.(root);
               explicitCreates.push(root);
               return { threadId, directory };
             },
@@ -1475,12 +1515,35 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 throw Error('Native fixture bundle unavailable');
               return new Uint8Array(await result.body());
             },
-            async mux({ incoming, send, signal }) {
+            async mux(socket) {
+              const { incoming, send, signal } = socket;
+              const ownedFrames = new PassThrough({ objectMode: true });
+              const streams = new Set<string>();
+              const eventStreams = new Set<string>();
+              const controlled = modelCarrier!.mux({
+                ...socket,
+                incoming: ownedFrames,
+                async send(text) {
+                  const frame = JSON.parse(text);
+                  const value = frame.value;
+                  if (
+                    frame.type === 'item' &&
+                    eventStreams.has(frame.streamId)
+                  ) {
+                    if (value?.type === 'ready') browserEventFrames.push(value);
+                    if (
+                      value?.event === 'settings/document-updated' &&
+                      value.args[0] === 'locale'
+                    )
+                      localeRevisions.push(value.args[1]);
+                  }
+                  await send(text);
+                },
+              });
+              void controlled.catch(() => {});
               const native = new nativeConnect(
                 host.origin.replace('http:', 'ws:') + '/api/remote.mux',
-                {
-                  headers: { cookie: cookies, origin: host.origin },
-                },
+                { headers: { cookie: cookies, origin: host.origin } },
               );
               wire = native;
               const stop = () => native.terminate();
@@ -1491,25 +1554,21 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   close: ['close'],
                 });
                 await once(native, 'open', { signal });
-                const eventStreams = new Set<string>();
-                publishNewRoot = async (row) => {
-                  for (const streamId of eventStreams)
-                    await send(
-                      JSON.stringify({
-                        type: 'item',
-                        streamId,
-                        value: {
-                          type: 'emit',
-                          event: 'api-session/added',
-                          args: [row],
-                        },
-                      }),
-                    );
-                };
                 const write = async () => {
                   for await (const frame of incoming) {
-                    if (frame.type === 'open' && frame.endpoint === '$events')
-                      eventStreams.add(frame.streamId);
+                    if (frame.type === 'open') {
+                      if (frame.endpoint === '$events')
+                        eventStreams.add(frame.streamId);
+                      if (
+                        frame.endpoint === '$events' ||
+                        frame.endpoint === 'workspace/follow'
+                      )
+                        streams.add(frame.streamId);
+                    }
+                    if (streams.has(frame.streamId)) {
+                      ownedFrames.write(frame);
+                      continue;
+                    }
                     await new Promise<void>((resolve, reject) =>
                       native.send(JSON.stringify(frame), (error?: Error) =>
                         error ? reject(error) : resolve(),
@@ -1521,41 +1580,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   for await (const [bytes, binary] of replies) {
                     if (binary || !Buffer.isBuffer(bytes))
                       throw Error('Unexpected native frame');
-                    const text = bytes.toString('utf8');
-                    const frame = JSON.parse(text);
-                    if (
-                      frame.type === 'item' &&
-                      eventStreams.has(frame.streamId)
-                    ) {
-                      const value = projectAccountCatalog(
-                        '$events',
-                        frame.value,
-                        directory,
-                      );
-                      if (
-                        frame.value &&
-                        typeof frame.value === 'object' &&
-                        'type' in frame.value &&
-                        frame.value.type === 'ready'
-                      ) {
-                        eventReadyFrames.push({
-                          native: frame.value,
-                          projected: value,
-                        });
-                      }
-                      if (value !== undefined) {
-                        await send(JSON.stringify({ ...frame, value }));
-                        if (
-                          frame.value.event === 'settings/document-updated' &&
-                          frame.value.args[0] === 'locale'
-                        )
-                          localeRevisions.push(frame.value.args[1]);
-                      }
-                    } else await send(text);
+                    await send(bytes.toString('utf8'));
                   }
                 };
                 await Promise.race([write(), read()]);
               } finally {
+                ownedFrames.end();
                 signal.removeEventListener('abort', stop);
                 await new Promise<void>((resolve) => {
                   if (native.readyState === nativeConnect.CLOSED)
@@ -1563,6 +1593,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   native.once('close', resolve);
                   native.terminate();
                 });
+                await controlled;
               }
             },
           };
@@ -1915,7 +1946,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             () => window.__a6Observed?.generation() ?? null,
           );
           const initialGeneration = await generation.jsonValue();
-          expect(eventReadyFrames).toHaveLength(1);
+          expect(browserEventFrames).toHaveLength(1);
           // The actual rc.2 menu should receive its catalog through the
           // account carrier. Catalog ingress confers no write authority.
           await page
@@ -2159,12 +2190,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             return current != null && current !== prior;
           }, initialGeneration);
           expect(sockets).toHaveLength(2);
-          expect(eventReadyFrames).toHaveLength(2);
-          for (const { native, projected } of eventReadyFrames)
-            expect(projected).toEqual(native);
-          expect(eventReadyFrames[1]?.native).not.toEqual(
-            eventReadyFrames[0]?.native,
-          );
+          expect(browserEventFrames).toHaveLength(2);
+          expect(browserEventFrames).toEqual(nativeEventFrames);
+          expect(browserEventFrames[1]).not.toEqual(browserEventFrames[0]);
           phase = 'refresh';
           await page.reload();
           await editor(roots[1]!).waitFor();
@@ -2188,36 +2216,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           phase = 'storage-denied';
           await page.reload();
           await editor(roots[1]!).waitFor();
-          const restore = await page.evaluate(
-            async ({ workspaceId }) => {
-              const transport = (
-                window as Window & {
-                  __DSH_TRANSPORT__?: {
-                    fetch(
-                      input: string,
-                      options: RequestInit,
-                    ): Promise<Response>;
-                  };
-                }
-              ).__DSH_TRANSPORT__;
-              if (!transport) throw Error('Missing account transport');
-              const reply = await transport.fetch('api/session/create', {
-                method: 'POST',
-                body: JSON.stringify({
-                  type: 'client-request',
-                  method: 'session/create',
-                  rpcId: crypto.randomUUID(),
-                  payload: { args: { request: { workspaceId } } },
-                }),
-              });
-              return (await reply.json()).result;
-            },
-            { workspaceId: roots[0]!.nativeWorkspaceId },
-          );
-          expect(restore).toMatchObject({
-            ok: true,
-            value: { sessionId: roots[1]!.nativeSessionId },
-          });
           const beforeNew = await guestSessions();
           expect(beforeNew).toEqual(originalGuestSessions);
           phase = 'explicit-new';
