@@ -140,6 +140,12 @@ export interface StageAAccountControlPort {
 
 const accountHome = '/var/lib/allrice/host-private/dsh';
 
+class RetainedAccountJobUnavailable extends PersonVmError {
+  constructor(cause: PersonVmError) {
+    super('RUNTIME_NOT_READY', { cause });
+  }
+}
+
 function unavailable(): never {
   throw new PersonVmError('RUNTIME_NOT_READY');
 }
@@ -498,11 +504,8 @@ export function createStageAAccountRuntime(input: {
       await input.restoreEgress?.(key, signal);
       const attach = input.native.attachAccountGuestJob?.bind(input.native);
       if (attach) {
-        const retired = await input.control.recoverRetained?.(
-          key,
-          jobId,
-          signal,
-          async (active) => {
+        const retired = await input.control
+          .recoverRetained?.(key, jobId, signal, async (active) => {
             const retained = physicalScope(key, active);
             await input.native.attestAccountGuest(
               retained,
@@ -512,10 +515,35 @@ export function createStageAAccountRuntime(input: {
                 stage: 'host-start',
               },
             );
-            const job = await attach(retained, jobId, mount);
+            const job = await attach(retained, jobId, mount).catch(
+              (error: unknown) => {
+                if (
+                  error instanceof PersonVmError &&
+                  error.code === 'RUNTIME_NOT_READY'
+                )
+                  throw new RetainedAccountJobUnavailable(error);
+                throw error;
+              },
+            );
             return { scope: physicalScope(key, lifetime), mount, job };
-          },
-        );
+          })
+          .catch(async (error: unknown) => {
+            if (!(error instanceof RetainedAccountJobUnavailable)) throw error;
+            // An overlapping observer can join the job after our running
+            // sample and before attach. Only a second exact join proves it.
+            const refreshed = await input.native.inspectAccountGuestJob(
+              scope,
+              jobId,
+              mount,
+            );
+            if (!refreshed.joined) throw error;
+            return {
+              kind: 'job-joined',
+              host: key,
+              jobId,
+              receiptId: jobId,
+            } as const;
+          });
         if (retired) {
           signal.throwIfAborted();
           if (
