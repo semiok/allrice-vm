@@ -234,6 +234,8 @@ export async function openNativeWebOwner(input: {
   lifetime: AbortSignal;
   cleanupTimeoutMs: number;
   account?: true;
+  /** Reattach to an already acknowledged account Host without dispatching a job. */
+  retainedAccountJob?: true;
   startupPending?(): boolean;
   recordStartupFailure?(
     failure: NativeWebSetupFailure,
@@ -404,6 +406,7 @@ export async function openNativeWebOwner(input: {
     while (operations.size) await Promise.allSettled([...operations]);
   }
   let disconnected: Promise<void> | undefined;
+  let carrierReleased: Promise<void> | undefined;
   const lost = (reason: unknown = new PersonVmError('PROVIDER_FAILED')) => {
     if (disconnected) return;
     recordFailure(reason);
@@ -544,13 +547,29 @@ export async function openNativeWebOwner(input: {
     waitAbort.abort();
     return closing;
   }
+  function releaseCarrier() {
+    if (!closing) {
+      closing = Promise.resolve().then(async () => {
+        await joinHost();
+        // A replacement carrier must not inherit unconfirmed PTY ownership.
+        if (principals.holdsTerminal())
+          throw new PersonVmError('CLEANUP_INCOMPLETE');
+        input.lifetime.removeEventListener('abort', aborted);
+      });
+      ready = false;
+      principals.fence();
+    }
+    return closing;
+  }
   const aborted = () => {
     recordFailure(
       input.scope.signal.aborted
         ? input.scope.signal.reason
         : input.lifetime.reason,
     );
-    void close().catch(() => {});
+    void (
+      !startupComplete && input.retainedAccountJob ? releaseCarrier() : close()
+    ).catch(() => {});
   };
   input.lifetime.addEventListener('abort', aborted, { once: true });
   input.scope.signal.addEventListener('abort', aborted, { once: true });
@@ -2228,6 +2247,40 @@ export async function openNativeWebOwner(input: {
           }),
         );
       },
+      /** Replace only the lost local carrier. The original account job,
+       * its execution receipts, and any VM-level write namespace stay owned. */
+      async releaseLostAccountCarrier(current: PersonVmBinding) {
+        if (!input.account || !sameVmBinding(binding, current))
+          throw new PersonVmError('LEASE_LOST');
+        if (nativeJobExited || (!carrierReleased && (!disconnected || closing)))
+          throw new PersonVmError('RUNTIME_NOT_READY');
+        carrierReleased ??= releaseCarrier();
+        await carrierReleased;
+        if (nativeJobExited) throw new PersonVmError('RUNTIME_NOT_READY');
+      },
+      releasedAccountCarrier: () => carrierReleased !== undefined,
+      async releaseUnpublishedAccountCarrier(current: PersonVmBinding) {
+        if (!input.retainedAccountJob || !sameVmBinding(binding, current))
+          throw new PersonVmError('LEASE_LOST');
+        await releaseCarrier();
+      },
+      /** Trusted account supervisor has inspected and waited for this job. */
+      async retireAfterConfirmedJobExit(
+        current: PersonVmBinding,
+        jobId: string,
+        cleanup: AbortSignal,
+      ) {
+        if (
+          !input.account ||
+          job?.jobId !== jobId ||
+          !sameVmBinding(binding, current)
+        )
+          throw new PersonVmError('LEASE_LOST');
+        cleanup.throwIfAborted();
+        nativeJobExited = true;
+        await retireExitedOwner();
+        cleanup.throwIfAborted();
+      },
       /** The retained managed job itself supplies the successful wait. */
       retireAfterJobExit(current: PersonVmBinding) {
         if (!sameVmBinding(binding, current))
@@ -2259,7 +2312,8 @@ export async function openNativeWebOwner(input: {
   } catch (error) {
     recordFailure(error);
     try {
-      await close();
+      if (input.retainedAccountJob) await releaseCarrier();
+      else await close();
     } finally {
       input.lifetime.removeEventListener('abort', aborted);
     }
