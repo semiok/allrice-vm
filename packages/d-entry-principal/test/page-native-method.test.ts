@@ -122,6 +122,28 @@ it('admits native terminal methods with their ordinary stream uplink descriptor'
   ).toBe(attach);
 });
 
+it('keeps Goal reads available while refusing the generic mutation paths', () => {
+  function require(method: string) {
+    return requirePageNativeMethod(
+      { get: () => descriptor('goals', method) },
+      `goals/${method}`,
+      'unary',
+      {},
+      new Set(),
+    );
+  }
+  expect(require('get').method).toBe('get');
+  for (const method of [
+    'create',
+    'resume',
+    'edit',
+    'pause',
+    'complete',
+    'clear',
+  ])
+    expect(() => require(method)).toThrow('此操作由平台管理');
+});
+
 it('excludes the private AllRice registry and refuses managed operations before dispatch', () => {
   const privateMethod = descriptor('allricePrincipal', 'openScope', {
     id: '@allrice/d-entry-principal#allricePrincipal/openScope',

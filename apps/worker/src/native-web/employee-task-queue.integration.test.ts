@@ -628,6 +628,37 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     30_000,
   );
 
+  it('contends with a scheduled task for the last slot in the real quota transaction', async () => {
+    const f = await setup();
+    const queue = createDEntryTaskQueue(isolated.db, f.hostStore);
+    await queue.configureAccount(f.initial.personId, 1);
+    const schedule = await f.submitScheduled(f.b);
+    const [scheduled, goal] = await Promise.all([
+      queue.reserve(f.initial),
+      queue.reserveGoal(
+        f.initial,
+        f.context,
+        f.a,
+        { requestId: randomUUID(), input: {} },
+        signal,
+      ),
+    ]);
+    expect([scheduled, goal].filter(Boolean)).toHaveLength(1);
+    expect(await queue.readHostActivity(f.initial)).toMatchObject({
+      active: 1,
+    });
+    if (scheduled) {
+      expect(scheduled.id).toBe(schedule.id);
+      expect(await queue.unsent(f.initial, scheduled, false)).toBe(true);
+    } else {
+      expect(await f.state(schedule.id)).toBe('queued');
+      expect(await queue.fenceGoalClose(f.initial, goal!)).toBe(true);
+      expect(
+        await queue.finishGoalWithoutMessage(f.initial, goal!, 'never-called'),
+      ).toBe(true);
+    }
+  });
+
   it('returns excess unarmed reservations to the queue when the limit is lowered', async () => {
     const f = await setup();
     await f.queue.configureAccount(f.initial.personId, 2);

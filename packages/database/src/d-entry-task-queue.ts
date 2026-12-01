@@ -500,6 +500,7 @@ export function createDEntryTaskQueue(
       confirmExternalEffects?: true;
       postpone?: true;
       goalOnly?: true;
+      skipGoal?: true;
       goalMessage?: DEntryGoalMessage;
       noGoalMessage?: true;
     } = {},
@@ -514,6 +515,7 @@ export function createDEntryTaskQueue(
           and vm_id=${host.vmId} and claim_instance_id=${host.instanceId} and claim_epoch=${host.leaseEpoch}
           and claim_generation=${host.generation} and state in ${tx(from)}
           ${options.goalOnly ? tx`and source='goal'` : tx``}
+          ${options.skipGoal ? tx`and source<>'goal'` : tx``}
           ${options.noGoalMessage ? tx`and native_message_id is null` : tx``}
           ${
             options.goalMessage
@@ -1173,6 +1175,7 @@ export function createDEntryTaskQueue(
       const from = operation === 'dispatch' ? 'reserved' : 'recovering';
       const row = await change(host, ticket, [from], 'dispatching', {
         arm: operation,
+        skipGoal: true,
         checkpoint,
         notAcceptedReceiptId,
       });
@@ -1189,6 +1192,7 @@ export function createDEntryTaskQueue(
       return Boolean(
         await change(host, ticket, ['dispatching', 'recovering'], 'running', {
           acceptance,
+          skipGoal: true,
           receiptId: acceptance.receiptId,
           clearCheckpoint: true,
         }),
@@ -1227,6 +1231,7 @@ export function createDEntryTaskQueue(
           retry ? 'queued' : 'failed',
           {
             resetAttempt: retry ? true : undefined,
+            skipGoal: true,
             postpone: retry ? true : undefined,
             notAcceptedReceiptId,
           },

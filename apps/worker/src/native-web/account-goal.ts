@@ -162,6 +162,8 @@ export function createAccountGoalActivation(input: {
               current?.id !== parsed.ref.id ||
               current.revision !== parsed.ref.revision ||
               !roundLimit.safeParse(current.maxGoalRounds).success ||
+              !Number.isSafeInteger(current.roundsStarted) ||
+              current.roundsStarted < 0 ||
               current.roundsStarted >= current.maxGoalRounds
             )
               throw denied();
