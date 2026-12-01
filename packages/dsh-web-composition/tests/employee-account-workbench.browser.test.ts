@@ -1793,13 +1793,15 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   return send('{}', 'application/json', authorityStatus);
                 const input: Buffer[] = [];
                 for await (const chunk of request) input.push(chunk);
-                const result = await workerPost(
-                  operation,
-                  JSON.parse(Buffer.concat(input).toString('utf8')),
-                  session,
+                const fields = JSON.parse(
+                  Buffer.concat(input).toString('utf8'),
                 );
+                const result = await workerPost(operation, fields, session);
+                const bytes = Buffer.from(await result.arrayBuffer());
+                if (operation === 'rpc')
+                  recordRpc(fields, result.status, bytes);
                 return send(
-                  Buffer.from(await result.arrayBuffer()),
+                  bytes,
                   result.headers.get('content-type') ??
                     'application/octet-stream',
                   result.status,
@@ -1828,7 +1830,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             wireOk?: boolean;
             wireFailure?: string;
           }> = [];
-          const readReplies: Promise<void>[] = [];
           const recordReply = z.object({
             type: z.literal('server-response'),
             rpcId: z.string(),
@@ -1840,71 +1841,55 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 .optional(),
             }),
           });
-          page.on('response', (response) => {
-            if (!new URL(response.url()).pathname.endsWith('/account/rpc'))
-              return;
-            try {
-              const { endpoint, envelope } = response.request().postDataJSON();
-              let details: unknown;
-              if (endpoint === 'settings/mutate') {
-                const { ns, ops } = JSON.parse(envelope).payload.args;
-                details = {
-                  ns,
-                  paths: ops.map(({ path }: { path: string[] }) => path),
-                };
-              }
-              if (endpoint === 'session/create')
-                details = Object.keys(
-                  JSON.parse(envelope).payload.args.request,
-                );
-              if (typeof endpoint !== 'string') return;
-              const request = JSON.parse(envelope);
-              const call: (typeof calls)[number] = {
-                phase,
-                method: endpoint,
-                status: response.status(),
-                details,
+          function recordRpc(
+            { endpoint, envelope }: { endpoint: string; envelope: string },
+            status: number,
+            bytes: Buffer,
+          ) {
+            const request = JSON.parse(envelope);
+            let details: unknown;
+            if (endpoint === 'settings/mutate') {
+              const { ns, ops } = request.payload.args;
+              details = {
+                ns,
+                paths: ops.map(({ path }: { path: string[] }) => path),
               };
-              calls.push(call);
-              if (response.ok())
-                readReplies.push(
-                  response.json().then(
-                    (value) => {
-                      const reply = recordReply.safeParse(value);
-                      if (!reply.success) call.wireFailure = 'bad-envelope';
-                      else if (!reply.data.result.ok)
-                        call.wireFailure = reply.data.result.error?.code;
-                      call.wireOk =
-                        reply.success &&
-                        reply.data.rpcId === request.rpcId &&
-                        (reply.data.result.ok ||
-                          (endpoint === 'session/prompt' &&
-                            call.phase === 'switch' &&
-                            reply.data.result.error?.code ===
-                              'gateway/unavailable' &&
-                            reply.data.result.error.message ===
-                              'ENTRY_ACTION_UNAVAILABLE')) &&
-                        (endpoint !== 'session/create' ||
-                          z
-                            .object({
-                              sessionId: z.literal(
-                                request.payload.args.request.sessionId,
-                              ),
-                            })
-                            .safeParse(reply.data.result.value).success);
-                    },
-                    () => {
-                      call.wireOk = false;
-                      call.wireFailure =
-                        response.request().failure()?.errorText ??
-                        'body-unavailable';
-                    },
-                  ),
-                );
-            } catch {
-              errors.push('Malformed account RPC in browser acceptance');
             }
-          });
+            if (endpoint === 'session/create')
+              details = Object.keys(request.payload.args.request);
+            const call: (typeof calls)[number] = {
+              phase,
+              method: endpoint,
+              status,
+              details,
+            };
+            calls.push(call);
+            if (status !== 200) return;
+            // Read the exact bytes sent to Chromium. CDP may discard a body
+            // after a navigation even though this HTTP reply completed.
+            const reply = recordReply.safeParse(
+              JSON.parse(bytes.toString('utf8')),
+            );
+            if (!reply.success) call.wireFailure = 'bad-envelope';
+            else if (!reply.data.result.ok)
+              call.wireFailure = reply.data.result.error?.code;
+            call.wireOk =
+              reply.success &&
+              reply.data.rpcId === request.rpcId &&
+              (endpoint === 'session/prompt' && phase === 'switch'
+                ? !reply.data.result.ok &&
+                  reply.data.result.error?.code === 'gateway/unavailable' &&
+                  reply.data.result.error.message === 'ENTRY_ACTION_UNAVAILABLE'
+                : reply.data.result.ok) &&
+              (endpoint !== 'session/create' ||
+                z
+                  .object({
+                    sessionId: z.literal(
+                      request.payload.args.request.sessionId,
+                    ),
+                  })
+                  .safeParse(reply.data.result.value).success);
+          }
           page.on('pageerror', (error) => errors.push(error.message));
           page.on('console', (message) => {
             if (message.type() === 'error') consoleErrors.push(message.text());
@@ -2225,7 +2210,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await editor(roots[1]!).waitFor();
           const beforeNew = await guestSessions();
           expect(beforeNew).toEqual(originalGuestSessions);
-          await Promise.all(readReplies);
           phase = 'explicit-new';
           await page
             .getByRole('button', { name: /和 产品策划 开新会话/ })
@@ -2245,7 +2229,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           expect(await guestSessions()).toEqual(
             [...originalGuestSessions, created.nativeSessionId].sort(),
           );
-          await Promise.all(readReplies);
           expect(guestStatuses.filter(({ status }) => status !== 200)).toEqual(
             [],
           );
