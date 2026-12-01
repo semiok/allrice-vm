@@ -181,7 +181,7 @@ function addChild(f: Awaited<ReturnType<typeof fixture>>, parent: Agent) {
   const detach = f.ctx.agents.enter(child, parent);
   const id = child.id;
   const info = { id, runId: randomUUID(), local: true, provider: 'fixture' };
-  const carrier = scopeTarget({}, parent);
+  const carrier = scopeTarget({} as Context['subagents'], parent);
   f.ctx.emit(carrier, 'subagent/start', info as never);
   return {
     child,
