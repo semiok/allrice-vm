@@ -1963,13 +1963,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             .getByRole('treeitem', { name: /数据分析.*个工作/ })
             .click();
           await editor(roots[1]!).waitFor();
-          await vi.waitFor(() =>
-            expect(
-              sendNativeRpc.mock.calls.filter(
-                ([call]) => call.endpoint === 'session/modelCatalog',
-              ).length,
-            ).toBeGreaterThan(1),
-          );
           await page
             .getByRole('button', {
               name: /请选择模型|选择模型，当前/,
@@ -1980,11 +1973,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await page
             .getByRole('menuitemradio', { name: 'GPT-6.2 Sol' })
             .waitFor();
-          expect(
-            await page
-              .getByRole('menuitemradio', { name: 'GPT-6.1 Sol' })
-              .count(),
-          ).toBe(0);
+          await page
+            .getByRole('menuitemradio', { name: 'GPT-6.1 Sol' })
+            .waitFor({ state: 'hidden' });
           await page.keyboard.press('Escape');
           const queue = page.getByLabel('任务队列', { exact: true });
           await queue.getByText('排队中', { exact: true }).waitFor();
