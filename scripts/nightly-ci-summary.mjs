@@ -14,6 +14,8 @@ import {
   inspectShardCollections,
   shardArtifact,
   shardsForGate,
+  standaloneBrowserPartitionStep,
+  verifyStandalonePartitions,
 } from './ci-shard-evidence.mjs';
 
 export const gates = [
@@ -263,6 +265,21 @@ export function summarize({
         );
         for (const name of inspection.problems)
           problems.push(`${name}: original test batches missing`);
+        if (
+          gate === 'tenant-workbench-browser' &&
+          job?.steps?.some(
+            (step) => step.name === standaloneBrowserPartitionStep,
+          )
+        ) {
+          const inventory = collection?.files['inventory.json'];
+          try {
+            if (inventory?.head !== trigger.head_sha)
+              throw Error('Missing or mismatched standalone test inventory');
+            verifyStandalonePartitions(1, collection.files, inventory);
+          } catch (error) {
+            problems.push(`${gate}: ${error.message}`);
+          }
+        }
         batches = inspection.batchPaths.filter(
           (path) => collection?.files[path],
         );
@@ -427,10 +444,12 @@ export function readOriginal(artifact, directory, trigger, repositoryId) {
     .trim()
     .split('\n');
   const files = {};
-  for (const member of members.filter((name) =>
-    /(?:^|\/)(?:(?:receipt|batch|vitest|shard-(?:manifest|before|source))\.json|batch\.json\.instances\.json)$/.test(
-      name,
-    ),
+  for (const member of members.filter(
+    (name) =>
+      name === 'inventory.json' ||
+      /(?:^|\/)(?:(?:receipt|batch|vitest|shard-(?:manifest|before|source))\.json|batch\.json\.instances\.json)$/.test(
+        name,
+      ),
   )) {
     if (
       member.startsWith('/') ||

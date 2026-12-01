@@ -8,6 +8,8 @@ import {
   layoutPattern,
   layoutShards,
   postgresShard,
+  standaloneShard,
+  standaloneShards,
   validationShard,
   validationShards,
 } from './ci-test-partitions.mjs';
@@ -16,7 +18,7 @@ export const integrationShards = {
   validate: validationShards,
   'tenant-workbench-browser': [
     ...layoutShards,
-    'standalone',
+    ...standaloneShards,
     'mixed',
     'tenant-admin',
     'postgres',
@@ -30,6 +32,8 @@ export const integrationShards = {
     'business',
   ],
 };
+export const standaloneBrowserPartitionStep =
+  'Verify complete browser partitions including both standalone shards';
 const previousBrowserShards = [
   ...layoutShards,
   'standalone',
@@ -50,8 +54,12 @@ export function shardsForGate(gate, job) {
     return undefined;
   }
   if (gate === 'tenant-workbench-browser') {
-    if (names.includes('Verify complete browser and PostgreSQL partitions'))
+    if (names.includes(standaloneBrowserPartitionStep))
       return integrationShards[gate];
+    if (names.includes('Verify complete browser and PostgreSQL partitions'))
+      return integrationShards[gate]
+        .filter((shard) => shard !== 'standalone-b')
+        .map((shard) => (shard === 'standalone-a' ? 'standalone' : shard));
     if (names.includes('Verify complete browser partitions'))
       return previousBrowserShards;
     return originalBrowserShards;
@@ -227,23 +235,76 @@ export function verifyDatabasePartitions(gate, attempt, files, inventory) {
   }
 }
 
-export function verifyMixedPartitions(attempt, files, planned) {
+function verifyBrowserBatches(attempt, files, shard, planned) {
   const batches = batchesForShard(
     'tenant-workbench-browser',
-    'mixed',
+    shard,
     attempt,
     files,
   ).map((prefix) => files[prefix + 'batch.json']);
   if (
-    !Array.isArray(planned) ||
-    planned.length < 3 ||
     planned.some((batch) => !batch.length) ||
     batches.some((batch) => batch?.partial !== false) ||
     JSON.stringify(
       batches.map((batch) => JSON.stringify(batch.expected)).sort(),
     ) !== JSON.stringify(planned.map((batch) => JSON.stringify(batch)).sort())
   )
-    throw Error('Incomplete mixed browser batches');
+    throw Error('Incomplete ' + shard + ' browser batches');
+  return batches;
+}
+
+export function verifyMixedPartitions(attempt, files, planned) {
+  if (!Array.isArray(planned) || planned.length < 3)
+    throw Error('Missing mixed browser plan');
+  verifyBrowserBatches(attempt, files, 'mixed', planned);
+}
+
+export function verifyStandalonePartitions(attempt, files, inventory) {
+  if (!Array.isArray(inventory.standalone) || inventory.standalone.length !== 3)
+    throw Error('Missing standalone explicit browser plan');
+  for (const shard of standaloneShards) {
+    const expected = inventory.additions.browser.filter(
+      (file) => standaloneShard(file) === shard,
+    );
+    const planned =
+      shard === 'standalone-a'
+        ? [expected, ...inventory.standalone]
+        : [expected];
+    const batches = verifyBrowserBatches(attempt, files, shard, planned);
+    const collected = batches.filter((batch) => batch.group === 'browser');
+    if (
+      collected.length !== 1 ||
+      collected[0].shard !== shard ||
+      JSON.stringify(collected[0].expected) !== JSON.stringify(expected)
+    )
+      throw Error('Unexpected standalone browser assignment: ' + shard);
+    for (const path of batchesForShard(
+      'tenant-workbench-browser',
+      shard,
+      attempt,
+      files,
+    )) {
+      const batch = files[path + 'batch.json'];
+      const report = files[path + 'vitest.json'];
+      const prefix = batch.root + '/';
+      if (
+        typeof batch.root !== 'string' ||
+        !batch.root.startsWith('/') ||
+        report?.success !== true ||
+        !Array.isArray(report.testResults) ||
+        JSON.stringify(
+          report.testResults
+            .map((test) =>
+              typeof test?.name === 'string' && test.name.startsWith(prefix)
+                ? test.name.slice(prefix.length)
+                : null,
+            )
+            .sort(),
+        ) !== JSON.stringify(batch.expected)
+      )
+        throw Error('Mismatched standalone Vitest files: ' + path);
+    }
+  }
 }
 
 if (
@@ -331,6 +392,7 @@ if (
       if (gate === 'tenant-workbench-browser') {
         verifyLayoutPartitions(Number(attempt), files);
         verifyMixedPartitions(Number(attempt), files, inventory.mixed);
+        verifyStandalonePartitions(Number(attempt), files, inventory);
       }
       verifyDatabasePartitions(gate, Number(attempt), files, inventory);
     }

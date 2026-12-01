@@ -22,6 +22,7 @@ import {
   verifyDatabasePartitions,
   verifyLayoutPartitions,
   verifyMixedPartitions,
+  verifyStandalonePartitions,
   verifyValidationPartitions,
 } from './ci-shard-evidence.mjs';
 import {
@@ -29,6 +30,8 @@ import {
   layoutFile,
   layoutShards,
   postgresShard,
+  standaloneShard,
+  standaloneShards,
   validationShard,
   validationShards,
 } from './ci-test-partitions.mjs';
@@ -172,6 +175,67 @@ it('requires the mixed runner to retain both browser and database batches', () =
   assert.throws(
     () => verifyMixedPartitions(1, evidence, planned),
     /Incomplete mixed browser batches/,
+  );
+});
+
+it('requires both standalone partitions and all three original explicit batches', () => {
+  const plan = inventory();
+  const evidence = {};
+  for (const shard of standaloneShards) {
+    const prefix = shardArtifact('tenant-workbench-browser', shard, 1);
+    const automatic = plan.additions.browser.filter(
+      (file) => standaloneShard(file) === shard,
+    );
+    const batches =
+      shard === 'standalone-a' ? [automatic, ...plan.standalone] : [automatic];
+    evidence[prefix + '/shard-manifest.json'] = {
+      batches: batches.map((_, index) => `batch-${index}`),
+    };
+    batches.forEach((expected, index) => {
+      evidence[`${prefix}/batch-${index}/batch.json`] = {
+        expected,
+        root: '/checkout',
+        shard,
+        partial: false,
+        group: index === 0 ? 'browser' : null,
+      };
+      evidence[`${prefix}/batch-${index}/vitest.json`] = {
+        success: true,
+        testResults: expected.map((name) => ({ name: '/checkout/' + name })),
+      };
+    });
+  }
+  verifyStandalonePartitions(1, evidence, plan);
+  const b =
+    evidence[
+      'ci-shard-tenant-workbench-browser-standalone-b-1/batch-0/batch.json'
+    ];
+  b.shard = 'standalone-a';
+  assert.throws(
+    () => verifyStandalonePartitions(1, evidence, plan),
+    /Unexpected standalone browser assignment/,
+  );
+  b.shard = 'standalone-b';
+  const reportPath =
+    'ci-shard-tenant-workbench-browser-standalone-b-1/batch-0/vitest.json';
+  const original = evidence[reportPath];
+  evidence[reportPath] =
+    evidence[
+      'ci-shard-tenant-workbench-browser-standalone-a-1/batch-0/vitest.json'
+    ];
+  assert.throws(
+    () => verifyStandalonePartitions(1, evidence, plan),
+    /Mismatched standalone Vitest files/,
+  );
+  evidence[reportPath] = original;
+  const a =
+    evidence[
+      'ci-shard-tenant-workbench-browser-standalone-a-1/shard-manifest.json'
+    ];
+  a.batches.pop();
+  assert.throws(
+    () => verifyStandalonePartitions(1, evidence, plan),
+    /Incomplete standalone-a browser batches/,
   );
 });
 

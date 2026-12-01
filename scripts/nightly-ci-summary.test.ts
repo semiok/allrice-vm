@@ -14,8 +14,17 @@ import { afterEach, expect, it } from 'vitest';
 import { parse } from 'yaml';
 import { qualityRegressionScenarios } from '../packages/database/src/platform-quality-scenarios.js';
 import { inventory } from './ci-integration-tests.mjs';
-import { integrationShards, shardArtifact } from './ci-shard-evidence.mjs';
-import { validationShard } from './ci-test-partitions.mjs';
+import {
+  integrationShards,
+  shardArtifact,
+  shardsForGate,
+  standaloneBrowserPartitionStep,
+} from './ci-shard-evidence.mjs';
+import {
+  standaloneShard,
+  standaloneShards,
+  validationShard,
+} from './ci-test-partitions.mjs';
 import { gates, summarize } from './nightly-ci-summary.mjs';
 
 const sha = 'a'.repeat(40);
@@ -145,8 +154,7 @@ it('requires separately archived evidence from every exact-head shard', () => {
         .steps.push({
           name: {
             validate: 'Verify complete validate partitions',
-            'tenant-workbench-browser':
-              'Verify complete browser and PostgreSQL partitions',
+            'tenant-workbench-browser': standaloneBrowserPartitionStep,
             'developer-bootstrap': 'Verify complete bootstrap partitions',
           }[gate]!,
           number: 1,
@@ -186,6 +194,71 @@ it('requires separately archived evidence from every exact-head shard', () => {
       );
     }
     if (gate === 'tenant-workbench-browser') {
+      const plan = {
+        head: sha,
+        additions: {
+          browser: [
+            'apps/web/app/chatflow/brand-media.browser.test.ts',
+            'apps/web/app/chatflow/field-focus.browser.test.ts',
+          ],
+        },
+        standalone: [
+          ['carrier.test.ts'],
+          ['credentials.test.ts'],
+          ['history.test.ts'],
+        ],
+      };
+      Object.assign(collection.files, { 'inventory.json': plan });
+      expect(summarize(data).evidenceProblems).toContain(
+        `${gate}: Incomplete standalone-a browser batches`,
+      );
+      for (const shard of standaloneShards) {
+        const artifact = shardArtifact(gate, shard, 1);
+        const automatic = plan.additions.browser.filter(
+          (file) => standaloneShard(file) === shard,
+        );
+        const expected =
+          shard === 'standalone-a'
+            ? [automatic, ...plan.standalone]
+            : [automatic];
+        Object.assign(collection.files, {
+          [artifact + '/shard-manifest.json']: {
+            head: sha,
+            batches: expected.map((_, index) => `explicit-${123 + index}`),
+          },
+        });
+        expected.forEach((paths, index) => {
+          const prefix = artifact + `/explicit-${123 + index}/`;
+          Object.assign(
+            collection.files,
+            Object.fromEntries(
+              files.map(([path, value]) => [
+                prefix + path.split('/').at(-1),
+                value,
+              ]),
+            ),
+            {
+              [prefix + 'batch.json']: {
+                head: sha,
+                expected: paths,
+                root: '/checkout',
+                partial: false,
+                shard,
+                group: index === 0 ? 'browser' : null,
+              },
+              [prefix + 'vitest.json']: {
+                success: true,
+                testResults: paths.map((path) => ({
+                  name: '/checkout/' + path,
+                  assertionResults: [
+                    { fullName: 'suite case', status: 'passed' },
+                  ],
+                })),
+              },
+            },
+          );
+        });
+      }
       expect(summarize(data)).toMatchObject({
         status: 'failure',
         evidenceComplete: false,
@@ -756,7 +829,7 @@ it('schedules the four gates with all test shards and preserves push/PR baseline
   ]);
   expect(
     workflow.jobs['tenant-workbench-priority'].strategy.matrix.shard,
-  ).toEqual(['standalone', 'postgres', 'postgres-b']);
+  ).toEqual(['standalone-a', 'standalone-b', 'postgres', 'postgres-b']);
   expect(
     workflow.jobs['developer-bootstrap-priority'].strategy.matrix.shard,
   ).toEqual(['dispatch', 'dispatch-b', 'schedules']);
@@ -818,6 +891,23 @@ it('runs the evidence verifier only after every prerequisite succeeded', () => {
     expect(result.status).toBe(0);
     expect(result.stdout.trim()).toBe('verifier');
   }
+});
+
+it('keeps the original one-standalone topology readable in nightly evidence', () => {
+  const gate = 'tenant-workbench-browser';
+  expect(
+    shardsForGate(gate, {
+      steps: [{ name: 'Verify complete browser and PostgreSQL partitions' }],
+    }),
+  ).toEqual([
+    'layout-a',
+    'layout-b',
+    'standalone',
+    'mixed',
+    'tenant-admin',
+    'postgres',
+    'postgres-b',
+  ]);
 });
 
 it('keeps the quality registry and public Host fixtures on the native shard', () => {

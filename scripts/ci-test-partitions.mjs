@@ -52,6 +52,22 @@ export function postgresShard(file) {
   return postgresSecond.has(file) ? 'postgres-b' : 'postgres';
 }
 
+export const standaloneShards = ['standalone-a', 'standalone-b'];
+// The six longest files accounted for 1,098 of 2,130 test seconds in
+// GitHub run 46613048884. A also runs the original short explicit batches.
+const standaloneSecond = new Set([
+  'packages/dsh-web-composition/tests/employee-panels.browser.test.ts',
+  'apps/web/app/chatflow/employee-scene-host.browser.test.ts',
+  'apps/web/app/chatflow/brand-media.browser.test.ts',
+  'apps/web/app/chatflow/native-subagent-directory.browser.test.ts',
+  'packages/dsh-web-composition/tests/employee-plugin-carrier.browser.test.ts',
+  'apps/web/app/chatflow/employee-archive.browser.test.ts',
+]);
+
+export function standaloneShard(file) {
+  return standaloneSecond.has(file) ? 'standalone-b' : 'standalone-a';
+}
+
 export const layoutFile =
   'apps/web/app/chatflow/workbench-layout.browser.test.ts';
 export const layoutShards = ['layout-a', 'layout-b'];

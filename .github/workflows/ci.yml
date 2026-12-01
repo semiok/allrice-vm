@@ -63,7 +63,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [standalone, postgres, postgres-b]
+        shard: [standalone-a, standalone-b, postgres, postgres-b]
     services: &browser-services
       postgres:
         image: pgvector/pgvector:pg17
@@ -82,7 +82,7 @@ jobs:
         uses: ./.github/actions/restore-build-inputs
         with:
           node-version: ${{ needs.ci-build-inputs.outputs.node-version }}
-          store: ${{ matrix.shard == 'standalone' || matrix.shard == 'mixed' }}
+          store: ${{ startsWith(matrix.shard, 'standalone-') || matrix.shard == 'mixed' }}
       - name: Capture actual shard source
         id: shard-source
         run: node scripts/acceptance/platform/repository-ci.mjs capture --output=.local/integration-collection/shard-before.json
@@ -179,7 +179,7 @@ jobs:
           ALLRICE_RUN_BRAND_CONTENT_BROWSER: 1
         run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 --testTimeout=30000 apps/web/app/chatflow/brand-content-panel.test.tsx
       - name: Make the pinned sidebar and approved rev2 panel sources available
-        if: matrix.shard == 'standalone'
+        if: startsWith(matrix.shard, 'standalone-')
         run: |
           pinned_sidebar=d8f6ed3fa01bdd6e5d72e55702eb703e5e670d00
           pinned_panels=4c2e1069e087e645365100850756afe742c35e3d
@@ -189,9 +189,10 @@ jobs:
             git cat-file -e "$pinned_source:apps/web/app/layout.tsx"
           done
           git cat-file -e "$pinned_panels:apps/web/app/chatflow/enterprise-materials-panel.tsx"
-      - name: Collect remaining standalone browser integration tests
-        if: matrix.shard == 'standalone'
-        env:
+      - name: Verify the pinned production Chrome is available
+        if: startsWith(matrix.shard, 'standalone-')
+        env: &standalone-browser-env
+          ALLRICE_CI_SHARD: ${{ matrix.shard }}
           ALLRICE_RUN_BROWSER_INTEGRATION: 1
           ALLRICE_RUN_BRAND_CONTENT_BROWSER: 1
           ALLRICE_TEST_STATIC_BROWSER: 1
@@ -200,15 +201,21 @@ jobs:
         run: |
           test -x "$ALLRICE_MANAGED_BROWSER_EXECUTABLE"
           "$ALLRICE_MANAGED_BROWSER_EXECUTABLE" --version
-          node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 --testTimeout=30000 apps/worker/src/d-entry/principal-page-carrier.browser.test.ts
-          node scripts/ci-integration-tests.mjs run browser -- --maxWorkers=2 --testTimeout=30000
+      - name: Verify the standalone page carrier in Chromium
+        if: matrix.shard == 'standalone-a'
+        env: *standalone-browser-env
+        run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 --testTimeout=30000 apps/worker/src/d-entry/principal-page-carrier.browser.test.ts
+      - name: Collect remaining standalone browser integration tests
+        if: startsWith(matrix.shard, 'standalone-')
+        env: *standalone-browser-env
+        run: node scripts/ci-integration-tests.mjs run browser -- --maxWorkers=2 --testTimeout=30000
       - name: Verify private repository credential write reconciliation
-        if: matrix.shard == 'standalone'
+        if: matrix.shard == 'standalone-a'
         env:
           ALLRICE_RUN_BROWSER_INTEGRATION: 1
         run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 apps/web/app/runtime-console/platform-repository-credential.browser.test.ts apps/web/app/runtime-console/platform-maintenance.browser.test.ts apps/web/app/runtime-console/platform-maintenance-github-bot.browser.test.ts apps/web/app/runtime-console/platform-maintenance-report-actions.browser.test.ts
       - name: Verify diagnosis-only historical results without repository writes
-        if: matrix.shard == 'standalone'
+        if: matrix.shard == 'standalone-a'
         env:
           ALLRICE_RUN_BROWSER_INTEGRATION: 1
         run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 apps/web/app/runtime-console/platform-report-only.browser.test.ts
@@ -380,7 +387,7 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 14
-      - name: Verify complete browser and PostgreSQL partitions
+      - name: Verify complete browser partitions including both standalone shards
         env:
           RESULT: ${{ needs.tenant-workbench-shards.result }}
           PRIORITY: ${{ needs.tenant-workbench-priority.result }}
