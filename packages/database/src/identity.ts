@@ -580,8 +580,15 @@ export async function authenticateSession(
     selectedWorkspace = workspaceId.data;
   }
   if (options?.recordActivity !== false)
+    // Presence is best effort. A live execution may hold a share lock on
+    // this login while awaiting a request authenticated on another connection.
     await sql`
-      update allrice_sessions set last_seen_at = now() where id = ${session.id}
+      update allrice_sessions set last_seen_at = now()
+      where id = (
+        select id from allrice_sessions where id = ${session.id}
+          and revoked_at is null and expires_at > clock_timestamp()
+        for no key update skip locked
+      )
     `;
   const contractMemberships: Membership[] = memberships.map((membership) => ({
     id: membership.id,
