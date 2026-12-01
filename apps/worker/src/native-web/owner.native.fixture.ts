@@ -380,11 +380,11 @@ export async function setupNativeWebFixture(
        export const inject = ['tools', 'shellEnv', 'userQuestions'];
        export async function apply(ctx, config) {
          const modules = await loadAccountEmployeeToolModules(${JSON.stringify(cliPath)});
-         ctx.provide('allriceAccountWorkspaceScope', {
-           permits: (identity) => config.employees.some(({ employeeInstanceId, workspaceId }) =>
-             employeeInstanceId === identity.employeeInstanceId && workspaceId === identity.workspaceId),
-         });
          if (${isolated.nativeMemoryEnabled === true}) {
+           ctx.provide('allriceAccountWorkspaceScope', {
+             permits: (identity) => config.employees.some(({ employeeInstanceId, workspaceId }) =>
+               employeeInstanceId === identity.employeeInstanceId && workspaceId === identity.workspaceId),
+           });
            const lifetime = new AbortController();
            ctx.on('dispose', () => lifetime.abort());
            const admitMemoryTools = await installAccountEmployeeTools(ctx, {

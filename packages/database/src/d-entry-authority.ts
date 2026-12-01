@@ -303,15 +303,15 @@ export async function subscribeDEntryEmployeeArchive(
   changed: (employeeInstanceId: string | null) => Promise<void>,
   signal: AbortSignal,
   rosterChanged?: () => void | Promise<void>,
+  titleChanged?: () => void | Promise<void>,
 ) {
   const pending = new Set<Promise<void>>();
   let unsubscribe: (() => void) | undefined;
   let retry: NodeJS.Timeout | undefined;
   let closing = false;
   const stopped = () => closing || signal.aborted;
-  const notifyDirectory = () => {
-    const notified = rosterChanged?.();
-    if (notified) tracked(() => notified);
+  const notify = (callback?: () => void | Promise<void>) => {
+    if (callback) tracked(async () => callback());
   };
   function tracked(run: () => Promise<void>) {
     const operation = Promise.resolve().then(run);
@@ -350,7 +350,7 @@ export async function subscribeDEntryEmployeeArchive(
               change.organizationId === scope.organizationId &&
               change.personId === scope.personId)
           )
-            notifyDirectory();
+            notify(rosterChanged);
           if (
             change.table === 'allrice_employee_instances' &&
             change.organizationId === scope.organizationId &&
@@ -367,7 +367,7 @@ export async function subscribeDEntryEmployeeArchive(
             change.organizationId === scope.organizationId &&
             change.personId === scope.personId
           )
-            notifyDirectory();
+            notify(titleChanged);
         },
         lost: recover,
       },

@@ -374,14 +374,16 @@ export function createStageAAccountWorkbenchOwner(input: {
           }),
           bundle: (request, active) => carrier.bundle(request, active),
           async mux(request) {
+            const publishDirectory = async () => {
+              const current = await request.current(request.signal);
+              await request.publish(await directory(current, request.signal));
+            };
             const unsubscribe = await subscribeDEntryEmployeeArchive(
               identity,
               async () => {},
               request.signal,
-              async () => {
-                const current = await request.current(request.signal);
-                await request.publish(await directory(current, request.signal));
-              },
+              publishDirectory,
+              publishDirectory,
             );
             try {
               // A change between the upgrade snapshot and LISTEN is covered

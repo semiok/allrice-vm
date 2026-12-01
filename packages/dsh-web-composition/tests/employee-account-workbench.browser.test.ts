@@ -1416,29 +1416,31 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               return new Uint8Array(await result.body());
             },
             async mux({ incoming, send, signal, publish }) {
+              const publishDirectory = async () => {
+                const titles = await db<{ id: string; title: string }[]>`
+                  select id, title from allrice_chat_sessions
+                  where id in ${db(directory.roots.map((root) => root.threadId))}
+                `;
+                const sessions = directory.workspace.sessions.map(
+                  (session) => ({
+                    ...session,
+                    title:
+                      titles.find(({ id }) => id === session.id)?.title ??
+                      session.title,
+                  }),
+                );
+                directory.workspace.sessions = sessions;
+                await publish({
+                  ...directory,
+                  revision: ++directory.revision,
+                });
+              };
               const unsubscribe = await subscribeDEntryEmployeeArchive(
                 { organizationId, personId: viewerId },
                 async () => {},
                 signal,
-                async () => {
-                  const titles = await db<{ id: string; title: string }[]>`
-                    select id, title from allrice_chat_sessions
-                    where id in ${db(directory.roots.map((root) => root.threadId))}
-                  `;
-                  const sessions = directory.workspace.sessions.map(
-                    (session) => ({
-                      ...session,
-                      title:
-                        titles.find(({ id }) => id === session.id)?.title ??
-                        session.title,
-                    }),
-                  );
-                  directory.workspace.sessions = sessions;
-                  await publish({
-                    ...directory,
-                    revision: ++directory.revision,
-                  });
-                },
+                publishDirectory,
+                publishDirectory,
               );
               const native = new nativeConnect(
                 host.origin.replace('http:', 'ws:') + '/api/remote.mux',
