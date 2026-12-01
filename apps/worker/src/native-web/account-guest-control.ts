@@ -23,6 +23,7 @@ import {
   type PendingAccountRecovery,
 } from './account-pending-recovery.js';
 
+import { installAccountTerminalBroker } from './account-terminal-provider.js';
 import type AccountAttachmentStore from './account-attachment-store.js';
 
 type WriteCommand =
@@ -276,6 +277,31 @@ export async function apply(ctx: Context, config: Configuration) {
       const binding = (await response.json()) as DEntryEmployeeSessionBinding;
       signal.throwIfAborted();
       return binding;
+    },
+  });
+  installAccountTerminalBroker(ctx, {
+    guest: guest.linux,
+    lifetime: closing.signal,
+    async authorize(id, cwd, signal) {
+      const origin = await readSession(id, signal);
+      const agent = ctx.agents.get(id as SessionId);
+      if (
+        !origin ||
+        !agent ||
+        origin.binding.parentNativeSessionId !== null ||
+        origin.binding.cwd !== cwd
+      )
+        throw Error('D_ENTRY_ACCOUNT_TERMINAL_DENIED');
+      assertNativeEmployeeAgent(ctx, agent, origin.binding);
+    },
+    register(id, operationId, signal) {
+      return observeWrite('begin-a2-write', id, operationId, signal);
+    },
+    finish(id, operationId) {
+      return submitAccountWriteReceipt(
+        (signal) => observeWrite('finish-a2-write', id, operationId, signal),
+        closing.signal,
+      );
     },
   });
   await installAccountEmployeeTools(ctx, {

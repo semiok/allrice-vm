@@ -5,6 +5,7 @@ import {
   type RequestContext,
 } from '@allrice/contracts';
 import type {
+  DEntryPageInput,
   DEntryPrincipalControlScope,
   DEntryScopeIssue,
 } from '@allrice/d-entry-principal/types';
@@ -13,6 +14,7 @@ import {
   readDEntryAccountDirectory,
   readDEntryEmployeeSessionOrigin,
   requireDEntryAccountSessionChangeRoot,
+  watchDEntryIdentityAuthority,
   writeDEntryAccountSessionMetadata,
 } from '@allrice/database';
 import {
@@ -43,6 +45,11 @@ import { scheduleEndpoints } from '../d-entry/schedules.js';
 import { readProductionAccountSchedule } from './production-account-schedules.js';
 import type { createProductionStageAAccountControl } from './production-account-control.js';
 
+import {
+  accountTerminalInput,
+  accountTerminalRequest,
+  isAccountTerminalEndpoint,
+} from './account-terminal-rpc.js';
 import { accountDirectoryRequest } from './account-workspace-sidebar.js';
 
 const denied = () => new DataAccessError('authorization_denied');
@@ -241,6 +248,10 @@ export function createProductionAccountCarrier(
     typeof createProductionStageAAccountControl
   >['openNativeDocument'],
 ): OpenAccountNativeCarrier {
+  const terminalScopes = new Map<
+    string,
+    Promise<{ scope: DEntryPrincipalControlScope; scopeId: string }>
+  >();
   return async (input) => {
     const native = await openNativeDocument(input);
     const closing = new AbortController();
@@ -373,6 +384,110 @@ export function createProductionAccountCarrier(
         parentNativeSessionId: found.parentNativeSessionId,
         bindingRef: proof.rootOriginDigest,
       };
+    }
+
+    async function authorizeTerminal(
+      context: RequestContext,
+      id: string,
+      signal: AbortSignal,
+    ) {
+      const target = await authorize(context, id, signal);
+      if (target.nativeSessionId !== target.rootNativeSessionId) throw denied();
+      await native.assertCurrent(context, signal);
+      return target;
+    }
+
+    function terminalScope(
+      context: RequestContext,
+      target: Awaited<ReturnType<typeof authorizeTerminal>>,
+    ) {
+      const { proof } = target;
+      const key = JSON.stringify([
+        native.host.generation,
+        context.sessionId,
+        target.nativeSessionId,
+        target.bindingRef,
+      ]);
+      const existing = terminalScopes.get(key);
+      if (existing) return existing;
+      let fresh = false;
+      const opening = Promise.resolve().then(async () => {
+        const authority = await watchDEntryIdentityAuthority(
+          context,
+          {
+            workspaceId: proof.identity.workspaceId,
+            employeeInstanceId: proof.identity.employeeInstanceId,
+            ...(proof.identity.threadId && {
+              threadId: proof.identity.threadId,
+            }),
+          },
+          proof.identity,
+          native.revoked,
+        );
+        fresh = true;
+        const scopeId = randomUUID();
+        const issue: DEntryScopeIssue = {
+          scopeId,
+          access: 'page',
+          terminalOwner: true,
+          identity: proof.identity,
+          root: {
+            nativeSessionId: proof.rootNativeSessionId,
+            rootOriginDigest: proof.rootOriginDigest,
+            rootBindingRef: proof.rootBindingRef,
+          },
+        };
+        let activity:
+          ReturnType<typeof native.owner.acquirePrincipal> | undefined;
+        let scope: DEntryPrincipalControlScope | undefined;
+        let closing: Promise<void> | undefined;
+        function close() {
+          return (closing ??= (async () => {
+            authority.revoked.removeEventListener('abort', lost);
+            scope?.revoked.removeEventListener('abort', lost);
+            const settled = await Promise.allSettled([
+              activity?.close(),
+              authority.close(),
+            ]);
+            if (settled.some(({ status }) => status === 'rejected'))
+              throw Error('D_ENTRY_ACCOUNT_TERMINAL_JOIN_UNKNOWN');
+            if (terminalScopes.get(key) === opening) terminalScopes.delete(key);
+          })());
+        }
+        function lost() {
+          void close().catch(() => {
+            console.error(
+              '[d-entry-terminal] D_ENTRY_ACCOUNT_TERMINAL_JOIN_UNKNOWN',
+            );
+          });
+        }
+        try {
+          authority.revoked.throwIfAborted();
+          activity = native.owner.acquirePrincipal(
+            issue,
+            authority.revoked,
+            context,
+          );
+          scope = await activity.run(authority.revoked);
+          authority.revoked.addEventListener('abort', lost, { once: true });
+          scope.revoked.addEventListener('abort', lost, { once: true });
+          authority.revoked.throwIfAborted();
+          scope.revoked.throwIfAborted();
+          return { scope, scopeId };
+        } catch (error) {
+          await close();
+          throw error;
+        }
+      });
+      terminalScopes.set(key, opening);
+      void opening.catch(() => {
+        if (
+          terminalScopes.get(key) === opening &&
+          (!fresh || native.revoked.aborted)
+        )
+          terminalScopes.delete(key);
+      });
+      return opening;
     }
 
     async function synchronizeTitle(
@@ -542,6 +657,52 @@ export function createProductionAccountCarrier(
             );
             const { method, payload, rpcId } = message;
             if (method !== request.endpoint) throw denied();
+            if (isAccountTerminalEndpoint(method)) {
+              try {
+                const { args, sessionId } = accountTerminalRequest(
+                  method,
+                  payload,
+                  false,
+                );
+                const target = await authorizeTerminal(
+                  context,
+                  sessionId,
+                  signal,
+                );
+                const invoke = async (
+                  scope: DEntryPrincipalControlScope,
+                  scopeId: string,
+                  active: AbortSignal,
+                ) => {
+                  await authorizeTerminal(context, sessionId, active);
+                  const result = await scope.invokePage(
+                    { kind: 'page', scopeId, endpoint: method, args },
+                    active,
+                  );
+                  await authorizeTerminal(context, sessionId, active);
+                  return encodeResult(rpcId, result.value, result.attachments);
+                };
+                if (method === 'terminal/create') {
+                  const { scope, scopeId } = await terminalScope(
+                    context,
+                    target,
+                  );
+                  return await invoke(
+                    scope,
+                    scopeId,
+                    AbortSignal.any([signal, scope.revoked]),
+                  );
+                }
+                return await use(context, target.proof, signal, invoke);
+              } catch (error) {
+                signal.throwIfAborted();
+                return Response.json({
+                  type: 'server-response',
+                  rpcId,
+                  result: { ok: false, error: pageRemoteFailure(error) },
+                });
+              }
+            }
             if (method === 'workspaceFiles/list') {
               const {
                 args: { workspaceFileScopeId, path },
@@ -676,23 +837,116 @@ export function createProductionAccountCarrier(
             ]);
             const streams = new Map<
               string,
-              { stop: AbortController; joined: Promise<void> }
+              {
+                stop: AbortController;
+                joined: Promise<void>;
+                input?: (frame: DEntryPageInput) => Promise<void>;
+                terminalUplink?: boolean;
+              }
             >();
             const send = (value: unknown) => socket.send(JSON.stringify(value));
             try {
               for await (const frame of socket.incoming) {
                 signal.throwIfAborted();
                 if (frame.type !== 'open') {
-                  if (frame.type === 'item') throw denied();
-                  if (frame.type === 'cancel')
-                    streams.get(frame.streamId)?.stop.abort();
+                  const stream = streams.get(frame.streamId);
+                  if (frame.type === 'cancel') stream?.stop.abort();
+                  else if (frame.type === 'item' && !stream?.terminalUplink)
+                    throw denied();
+                  else if (stream?.terminalUplink) {
+                    if (!stream.input) {
+                      stream.stop.abort();
+                      continue;
+                    }
+                    try {
+                      await stream.input(
+                        frame.type === 'end'
+                          ? { type: 'input-end' }
+                          : {
+                              type: 'input',
+                              value: accountTerminalInput(frame.value),
+                            },
+                      );
+                    } catch (error) {
+                      stream.stop.abort(error);
+                    }
+                  }
                   continue;
                 }
                 const { streamId, endpoint, payload } = frame;
                 if (streams.has(streamId) || streams.size >= 64) throw denied();
                 const streamStop = new AbortController();
                 const child = AbortSignal.any([signal, streamStop.signal]);
+                const record: {
+                  stop: AbortController;
+                  joined: Promise<void>;
+                  input?: (frame: DEntryPageInput) => Promise<void>;
+                  terminalUplink: boolean;
+                } = {
+                  stop: streamStop,
+                  joined: Promise.resolve(),
+                  terminalUplink: endpoint === 'terminal/attach',
+                };
                 const joined = (async () => {
+                  if (isAccountTerminalEndpoint(endpoint)) {
+                    const { args, sessionId } = accountTerminalRequest(
+                      endpoint,
+                      payload,
+                      true,
+                    );
+                    const context = await socket.current(child);
+                    const target = await authorizeTerminal(
+                      context,
+                      sessionId,
+                      child,
+                    );
+                    await use(
+                      context,
+                      target.proof,
+                      child,
+                      async (scope, scopeId, active) => {
+                        const stream = scope.streamPage(
+                          { kind: 'page', scopeId, endpoint, args },
+                          active,
+                        );
+                        if (record.terminalUplink) {
+                          record.input = async (frame) => {
+                            const login = await socket.current(active);
+                            const next = await authorizeTerminal(
+                              login,
+                              sessionId,
+                              active,
+                            );
+                            if (next.bindingRef !== target.bindingRef)
+                              throw denied();
+                            active.throwIfAborted();
+                            stream.send(frame);
+                          };
+                        }
+                        for await (const item of stream) {
+                          const login = await socket.current(active);
+                          const next = await authorizeTerminal(
+                            login,
+                            sessionId,
+                            active,
+                          );
+                          if (
+                            item.scopeId !== scopeId ||
+                            next.bindingRef !== target.bindingRef
+                          )
+                            throw denied();
+                          active.throwIfAborted();
+                          await send({
+                            type: 'item',
+                            streamId,
+                            value: item.value,
+                          });
+                        }
+                      },
+                    );
+                    await send({ type: 'end', streamId });
+                    return;
+                  }
                   if (endpoint === 'workspaceFiles/changes') {
                     // rc.2 falls back to its initial listing and manual
                     // refresh when the execution provider has no watch seam.
@@ -945,7 +1199,8 @@ export function createProductionAccountCarrier(
                       error: pageRemoteFailure(error),
                     });
                 });
-                streams.set(streamId, { stop: streamStop, joined });
+                record.joined = joined;
+                streams.set(streamId, record);
                 const done = () => streams.delete(streamId);
                 void joined.then(done, (error: unknown) => {
                   done();

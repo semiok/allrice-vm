@@ -1,6 +1,6 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
-import { on, once } from 'node:events';
+import { EventEmitter, on, once } from 'node:events';
 import { createServer } from 'node:http';
 import type { AddressInfo, Socket } from 'node:net';
 import { createRequire } from 'node:module';
@@ -18,6 +18,7 @@ import {
 } from '../../../apps/worker/src/native-web/production-account-carrier';
 import { dEntryEmployeeAgentPresetId } from '@allrice/contracts';
 import type {
+  DEntryPageInput,
   DEntryPageNativeCall,
   DEntryPageNativeResult,
 } from '../../d-entry-principal/src/types';
@@ -75,6 +76,7 @@ declare global {
       setTheme(mode: 'light' | 'dark'): void;
       openMain(): void;
       openFiles(): void;
+      openTerminal(): void;
       cancelNavigation(): void;
       inspect(): unknown;
       generation(): number | null;
@@ -919,6 +921,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           let authorityStatus = 200;
           let holdReconnect = false;
           const exchanges: string[] = [];
+          let terminalOutput = '';
           const eventReadyFrames: { native: unknown; projected: unknown }[] =
             [];
           await new Promise<void>((resolve) =>
@@ -1353,6 +1356,76 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                         run: async () => ({
                           revoked: revoked.signal,
                           invokePage: sendNativeRpc,
+                          streamPage(
+                            call: DEntryPageNativeCall,
+                            signal: AbortSignal,
+                          ) {
+                            const native = new nativeConnect(
+                              host.origin.replace('http:', 'ws:') +
+                                '/api/remote.mux',
+                              {
+                                headers: {
+                                  cookie: cookies,
+                                  origin: host.origin,
+                                },
+                              },
+                            );
+                            const streamId = randomUUID();
+                            return {
+                              send(command: DEntryPageInput) {
+                                native.send(
+                                  JSON.stringify(
+                                    command.type === 'input-end'
+                                      ? { type: 'end', streamId }
+                                      : {
+                                          type: 'item',
+                                          streamId,
+                                          value: command.value,
+                                        },
+                                  ),
+                                );
+                              },
+                              async *[Symbol.asyncIterator]() {
+                                const stop = () => native.terminate();
+                                signal.addEventListener('abort', stop, {
+                                  once: true,
+                                });
+                                try {
+                                  signal.throwIfAborted();
+                                  const replies = on(native, 'message', {
+                                    signal,
+                                    close: ['close'],
+                                  });
+                                  await once(native, 'open', { signal });
+                                  native.send(
+                                    JSON.stringify({
+                                      type: 'open',
+                                      streamId,
+                                      endpoint: call.endpoint,
+                                      payload: { args: call.args },
+                                    }),
+                                  );
+                                  for await (const [raw] of replies) {
+                                    const frame = JSON.parse(raw.toString());
+                                    if (frame.streamId !== streamId) continue;
+                                    if (frame.type === 'end') return;
+                                    if (frame.type === 'error')
+                                      throw frame.error;
+                                    if (frame.type !== 'item') continue;
+                                    if (typeof frame.value?.data === 'string')
+                                      terminalOutput += frame.value.data;
+                                    yield {
+                                      scopeId: call.scopeId,
+                                      value: frame.value,
+                                    };
+                                  }
+                                } finally {
+                                  signal.removeEventListener('abort', stop);
+                                  native.terminate();
+                                }
+                              },
+                            };
+                          },
                         }),
                         close: async () => {},
                       };
@@ -1398,7 +1471,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 const { endpoint, envelope } = input;
                 if (
                   endpoint === 'session/modelCatalog' ||
-                  endpoint === 'workspaceFiles/list'
+                  endpoint === 'workspaceFiles/list' ||
+                  endpoint.startsWith('terminal/')
                 )
                   return modelCarrier!.rpc(login, input, signal);
                 const result = await page.request.post(
@@ -1445,8 +1519,36 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 });
                 await once(native, 'open', { signal });
                 const eventStreams = new Set<string>();
+                const terminalFrames = (async function* () {
+                  for await (const [frame] of on(terminalBus, 'frame', {
+                    signal,
+                    close: ['closed'],
+                  }))
+                    yield frame;
+                })();
+                const terminalBus = new EventEmitter();
+                const terminalStreams = new Set<string>();
+                const runTerminal = modelCarrier!.mux({
+                  signal,
+                  current,
+                  publish,
+                  incoming: terminalFrames,
+                  send,
+                });
+                void runTerminal.catch(() => {});
+                await Promise.resolve();
                 const write = async () => {
                   for await (const frame of incoming) {
+                    if (
+                      frame.type === 'open' &&
+                      frame.endpoint.startsWith('terminal/')
+                    )
+                      terminalStreams.add(frame.streamId);
+                    if (terminalStreams.has(frame.streamId)) {
+                      terminalBus.emit('frame', frame);
+                      continue;
+                    }
+
                     if (frame.type === 'open' && frame.endpoint === '$events')
                       eventStreams.add(frame.streamId);
                     if (
@@ -1526,7 +1628,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     } else await send(text);
                   }
                 };
-                await Promise.race([write(), read()]);
+                try {
+                  await Promise.race([write(), read(), runTerminal]);
+                } finally {
+                  terminalBus.emit('closed');
+                  await Promise.allSettled([runTerminal]);
+                }
               } finally {
                 signal.removeEventListener('abort', stop);
                 await new Promise<void>((resolve) => {
@@ -1784,6 +1891,20 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           );
           await page.getByRole('button', { name: /重新读取|Reload/ }).click();
           await visibleText(page, 'second-note.txt');
+          await editor(roots[0]!).focus();
+          await page.evaluate(() => window.__a6Observed!.openTerminal());
+          const terminal = page.locator('.xterm-helper-textarea');
+          await terminal.waitFor({ state: 'attached' });
+          await terminal.focus();
+          await page.keyboard.type("ls; printf 'TERMINAL_%s\\n' APPLIED");
+          await page.keyboard.press('Enter');
+          await vi.waitFor(
+            () => expect(terminalOutput).toMatch(/TERMINAL_APPLIED/),
+            { timeout: 5000 },
+          );
+          await page.keyboard.type('exit');
+          await page.keyboard.press('Enter');
+
           const attachment = page.waitForResponse(
             (reply) =>
               new URL(reply.url()).pathname ===

@@ -492,6 +492,8 @@ async function joinNamespace(fd: number) {
 }
 
 export type LinuxEmployeeExecution = Readonly<{
+  /** The confirmed namespace leader, available once start returns. */
+  pid?: number;
   stdin: Writable;
   stdout: AsyncIterable<Buffer>;
   stderr: AsyncIterable<Buffer>;
@@ -518,6 +520,7 @@ function connectExecution(
   assertCurrent: () => Promise<void>,
 ) {
   let namespace: number | undefined;
+  let namespacePid: number | undefined;
   let spawnError: Error | undefined;
   child.on('error', (error) => {
     spawnError = error;
@@ -579,6 +582,7 @@ function connectExecution(
     AbortSignal.timeout(bootMs),
   ).then((pid) => {
     namespace = pinNamespace(pid, child.pid);
+    namespacePid = pid;
     if (stopTimer) terminate();
   });
   void ready.catch(() => undefined);
@@ -723,6 +727,11 @@ function connectExecution(
     return resizeFlight;
   }
   const execution: LinuxEmployeeExecution = Object.freeze({
+    get pid() {
+      if (namespacePid === undefined)
+        denyLinuxEmployee('namespace leader was not confirmed');
+      return namespacePid;
+    },
     stdin: input,
     stdout: output(stdout as Readable),
     stderr: output(stderr as Readable),
@@ -904,7 +913,7 @@ export function createLinuxEmployeeIsolation(
         'C',
         '--setenv',
         'TERM',
-        'dumb',
+        operation.entry === 'pty' ? 'xterm-256color' : 'dumb',
         ...runtime,
         '--dev',
         '/dev',

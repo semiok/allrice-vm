@@ -101,10 +101,9 @@ it(
     expect(ids).toContain('@deepseek-ai/dsh-client-ui-attachment');
     expect(ids).toContain('@deepseek-ai/dsh-client-file-upload');
     expect(ids).toContain('@deepseek-ai/dsh-client-ui-sidebar-files');
+    expect(ids).toContain('@deepseek-ai/dsh-client-ui-sidebar-terminal');
     for (const suffix of [
-      'client-ui-sidebar-terminal',
       'client-ui-sidebar-documentpreview',
-      'api-terminal-controller',
       'client-ui-settings-session-log',
     ])
       expect(ids).not.toContain('@deepseek-ai/dsh-' + suffix);
