@@ -142,7 +142,12 @@ function fixture(useOpenAi = false) {
     close: codexClose,
   };
   if (useOpenAi) io.openai.mockResolvedValue(runtime);
-  else io.codex.mockResolvedValue(runtime);
+  else
+    io.codex.mockResolvedValue({
+      ...runtime,
+      connectionId: randomUUID(),
+      reasoningEffort: 'high',
+    });
   const entryClose = vi.fn(async () => {});
   io.entry.mockReturnValue({ close: entryClose, readiness: vi.fn() });
   const bindModelCall = vi.fn();

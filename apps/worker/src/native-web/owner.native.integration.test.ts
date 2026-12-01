@@ -291,6 +291,22 @@ it.skipIf(!cli)(
     });
     const signal = AbortSignal.timeout(15000);
     expect(f.owner.controlReady()).toBe(true);
+    expect(await f.owner.readModelCatalogFor(f.context, signal)).toMatchObject({
+      ok: true,
+      value: {
+        default: { provider: 'openai-codex', model: 'fixture-codex' },
+        groups: expect.arrayContaining([
+          {
+            id: 'openai-codex',
+            name: expect.any(String),
+            models: expect.arrayContaining([
+              expect.objectContaining({ id: 'fixture-codex' }),
+              expect.objectContaining({ id: 'fixture-alternative' }),
+            ]),
+          },
+        ]),
+      },
+    });
     const graph = z
       .object({ entries: z.array(z.object({ id: z.string() })) })
       .parse(await f.owner.readImmutableGraphFor(f.context, signal));

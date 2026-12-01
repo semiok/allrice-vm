@@ -3,6 +3,7 @@ import {
   accountAttachmentBinary,
   accountAttachmentUploadPath,
   type EmployeeInstance,
+  type DEntrySelectionInput,
 } from '@allrice/contracts';
 import type { EmployeeAccountWorkbenchPort } from '../../../../packages/dsh-web-composition/src/employee-account-workbench';
 import type { AccountDocumentTransport } from './account-workbench-transport';
@@ -64,6 +65,10 @@ export function createAccountWorkbenchBrowser(
   let initialRestoration = true;
   let restoreVisibility: (() => void) | undefined;
   let reconnectCheck: AbortController | undefined;
+  let serverThread: string | undefined = bootstrap.initial.threadId;
+  let catalogSelection: DEntrySelectionInput = bootstrap.initial;
+  let catalogFocus:
+    { stop: AbortController; acknowledged: Promise<void> } | undefined;
 
   function cancel(reason?: 'sign-in' | 'denied' | 'renew') {
     if (signal.aborted) return;
@@ -165,7 +170,7 @@ export function createAccountWorkbenchBrowser(
     }
   }
 
-  const openThread: EmployeeAccountWorkbenchPort['openThread'] = async (
+  const selectThread: EmployeeAccountWorkbenchPort['openThread'] = async (
     selection,
     options,
   ) => {
@@ -181,10 +186,41 @@ export function createAccountWorkbenchBrowser(
     if (!reply.ok) throw Error('Session unavailable');
     const receipt = accountSelectReceiptSchema.parse(await reply.json());
     signal.throwIfAborted();
-    directory.publish(receipt.directory);
     options.signal.throwIfAborted();
+    serverThread = receipt.threadId;
+    directory.publish(receipt.directory);
     return receipt.threadId;
   };
+  const openThread: EmployeeAccountWorkbenchPort['openThread'] = (
+    selection,
+    options,
+  ) => {
+    catalogFocus?.stop.abort();
+    catalogFocus = undefined;
+    return selectThread(selection, options);
+  };
+  function syncCatalogSelection() {
+    catalogFocus?.stop.abort();
+    const stop = new AbortController();
+    const acknowledged = selectThread(catalogSelection, {
+      create: false,
+      signal: stop.signal,
+    })
+      .then(
+        () => {},
+        (error: unknown) => {
+          if (catalogFocus?.stop === stop) serverThread = undefined;
+          throw error;
+        },
+      )
+      .finally(() => {
+        if (catalogFocus?.stop === stop) catalogFocus = undefined;
+      });
+    catalogFocus = { stop, acknowledged };
+    void acknowledged.catch(() => {});
+    return acknowledged;
+  }
+
   const workbench: EmployeeAccountWorkbenchPort = {
     ...directory,
     signal,
@@ -217,6 +253,11 @@ export function createAccountWorkbenchBrowser(
     openThread,
     onSelectionCommitted(selection, replace) {
       initialRestoration = false;
+      // Hot navigation can commit an already-open root without selectThread.
+      // Keep the native Host-wide model catalog aligned to this document.
+      catalogSelection = selection;
+      if (selection.threadId !== serverThread || catalogFocus)
+        void syncCatalogSelection();
       const url = new URL(location.href);
       url.search = new URLSearchParams(
         Object.entries(selection).filter(
@@ -346,17 +387,22 @@ export function createAccountWorkbenchBrowser(
           return Promise.resolve(new Response(null, { status: 403 }));
         if (endpoint.data === 'schedule/catalog')
           return readScheduleCatalog(init.body, init.signal);
-        return request(
-          'rpc',
-          {
-            endpoint: endpoint.data,
-            envelope:
-              endpoint.data === 'session/create'
-                ? nameRestoredSession(init.body)
-                : init.body,
-          },
-          init.signal,
-        );
+        const fields = {
+          endpoint: endpoint.data,
+          envelope:
+            endpoint.data === 'session/create'
+              ? nameRestoredSession(init.body)
+              : init.body,
+        };
+        if (
+          endpoint.data === 'session/modelCatalog' &&
+          (catalogFocus || catalogSelection.threadId !== serverThread)
+        )
+          return (catalogFocus?.acknowledged ?? syncCatalogSelection()).then(
+            () => request('rpc', fields, init.signal),
+            () => new Response(null, { status: 503 }),
+          );
+        return request('rpc', fields, init.signal);
       },
       createWebSocket(input) {
         signal.throwIfAborted();
