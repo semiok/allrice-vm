@@ -499,6 +499,9 @@ suite(
                       jobs: p.ci.checks.map((c) => ({
                         id: c.id,
                         name: c.name,
+                        run_id: run.id,
+                        run_attempt: run.run_attempt,
+                        head_sha: run.head_sha,
                         status: 'completed',
                         conclusion: 'success',
                         steps: [
