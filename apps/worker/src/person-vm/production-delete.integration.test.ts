@@ -1618,7 +1618,7 @@ suite(
         generation: randomUUID(),
       };
       await fixture.db`update person_virtual_machines
-        set phase='running',instance_id=${host.instanceId},native_created=true,
+        set phase='failed',instance_id=${host.instanceId},native_created=true,
           lease_epoch=${host.leaseEpoch} where vm_id=${vmId}`;
       nativeStates.set(vmId, 'running');
       const accountStore = createDEntryAccountHostStore(fixture.db);
