@@ -57,5 +57,5 @@ export async function readStageAAccountGuestFiles(): Promise<
 
 export const provisionStageAAccountGuest = `
   import { provisionLinuxAccountGuest } from '${stageAArtifactRoot}/linux-account-guest.js';
-  provisionLinuxAccountGuest(JSON.parse(process.argv[1]));
+  await provisionLinuxAccountGuest(JSON.parse(process.argv[1]));
 `;

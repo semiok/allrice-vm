@@ -1,10 +1,16 @@
 import { randomUUID } from 'node:crypto';
+import { PassThrough } from 'node:stream';
 import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
 import { expect, it, vi } from 'vitest';
 import { createLinuxAccountGuest } from './linux-account-guest.ts';
-import { createLinuxEmployeeIsolation } from './linux-employee-isolation.ts';
+import {
+  createLinuxEmployeeIsolation,
+  type LinuxEmployeeExecution,
+} from './linux-employee-isolation.ts';
+import { enrolledLinuxAccountEmployeeIds } from './linux-employee-layout.ts';
 
 vi.mock('./linux-employee-isolation.ts', { spy: true });
+vi.mock('./linux-employee-layout.ts', { spy: true });
 
 it('rejects Stage A access to peer artifacts before opening an employee execution view', async () => {
   const signal = new AbortController().signal;
@@ -38,7 +44,7 @@ it('rejects Stage A access to peer artifacts before opening an employee executio
   await guest.close();
 });
 
-function writeFixture() {
+function writeFixture(peers: string[] = []) {
   const lifetime = new AbortController().signal;
   const host = {
     personId: randomUUID(),
@@ -68,6 +74,7 @@ function writeFixture() {
   const readSession = vi.fn(async () => ({
     binding,
     revoked: lifetime,
+    peerEmployeeIds: [...peers],
   }));
   const guest = createLinuxAccountGuest({
     binding: host,
@@ -134,3 +141,58 @@ it.each([true, false])(
     }
   },
 );
+
+it('retires the actual namespace when a mounted peer leaves current authority', async () => {
+  const peer = randomUUID();
+  const unauthorized = randomUUID();
+  const peers = [peer, unauthorized];
+  const f = writeFixture(peers);
+  vi.mocked(enrolledLinuxAccountEmployeeIds).mockReturnValueOnce([peer]);
+  type Exit = Awaited<LinuxEmployeeExecution['done']>;
+  let complete!: (exit: Exit) => void;
+  const done = new Promise<Exit>((resolve) => {
+    complete = resolve;
+  });
+  const closing = vi.fn(async () => {});
+  vi.mocked(createLinuxEmployeeIsolation).mockImplementationOnce(
+    ({ revoked, peerEmployeeIds }) => {
+      expect(peerEmployeeIds).toEqual([peer]);
+      const start = vi.fn(async () => {
+        revoked.addEventListener(
+          'abort',
+          () => {
+            complete({ code: null, signal: 'SIGKILL', revoked: true });
+          },
+          { once: true },
+        );
+        return {
+          stdin: new PassThrough(),
+          stdout: new PassThrough(),
+          stderr: new PassThrough(),
+          done,
+          async assertCurrent() {
+            revoked.throwIfAborted();
+          },
+          async cancelAndWait() {
+            await done;
+          },
+        };
+      });
+      return { binding: f.host, close: closing, start };
+    },
+  );
+  try {
+    const active = await f.guest.run(f.session, f.request, f.signal);
+    expect(f.readSession).toHaveBeenCalledWith(f.session, expect.anything(), [
+      peer,
+    ]);
+    peers.splice(0, 1);
+    await expect(active.done).resolves.toMatchObject({
+      revoked: true,
+      signal: 'SIGKILL',
+    });
+    expect(closing).toHaveBeenCalledOnce();
+  } finally {
+    await f.guest.close();
+  }
+});

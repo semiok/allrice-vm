@@ -85,7 +85,10 @@ const reverseRequest = z.discriminatedUnion('command', [
   z.strictObject({
     command: z.literal('read-session'),
     generation: z.uuid(),
-    args: z.strictObject({ id: nativeId }),
+    args: z.strictObject({
+      id: nativeId,
+      peers: z.array(z.uuid()).optional(),
+    }),
   }),
   z.strictObject({
     command: z.literal('register-child'),
@@ -1095,10 +1098,26 @@ export function createProductionStageAAccountControl(input: {
             response.writeHead(204).end();
             return;
           }
-          if (body.command === 'read-session')
-            await getDatabase().begin((tx) =>
-              assertDEntryA2WriteOpen(tx, value),
-            );
+          if (body.command === 'read-session') {
+            const peerEmployeeIds = await getDatabase().begin(async (tx) => {
+              await assertDEntryA2WriteOpen(tx, value);
+              const requested = [...new Set(body.args.peers)];
+              const peers = await Promise.all(
+                requested
+                  .filter((id) => id !== value.employeeInstanceId)
+                  .map((id) =>
+                    readCurrentPersonVmWakeEmployee(tx, entry.host, id),
+                  ),
+              );
+              return peers.flatMap((peer) =>
+                peer ? [peer.employeeInstanceId] : [],
+              );
+            });
+            await verify(active);
+            response.writeHead(200, { 'content-type': 'application/json' });
+            response.end(JSON.stringify({ binding: value, peerEmployeeIds }));
+            return;
+          }
           if (body.command === 'register-child') {
             // The Guest registration request comes from agent/created, but
             // the independently persisted native ancestry still has to agree.

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
 import type { PersonVmBinding } from './contract.ts';
 import {
@@ -8,6 +9,8 @@ import {
 } from './linux-employee-isolation.ts';
 import {
   employeeGuestDirectory,
+  enrolledLinuxAccountEmployeeIds,
+  linuxAccountWorkspaceUid,
   provisionLinuxEmployeeLayout,
 } from './linux-employee-layout.ts';
 
@@ -22,25 +25,38 @@ export function linuxAccountEmployeeLayout(employeeId: string) {
     throw Error('ACCOUNT_GUEST_EMPLOYEE_ID_INVALID');
   const uid =
     200_000 + (createHash('sha256').update(id).digest().readUInt32BE() >>> 2);
-  return { employeeId: id, uid };
+  return {
+    employeeId: id,
+    uid: linuxAccountWorkspaceUid,
+    previousAccountUid: uid,
+  };
 }
 
 /** Runs in the trusted Linux Guest boot path over the attached work volume. */
-export function provisionLinuxAccountGuest(employeeIds: readonly string[]) {
+export async function provisionLinuxAccountGuest(
+  employeeIds: readonly string[],
+  signal?: AbortSignal,
+) {
   const layouts = employeeIds.map(linuxAccountEmployeeLayout);
-  if (new Set(layouts.map(({ uid }) => uid)).size !== layouts.length)
+  if (
+    new Set(layouts.map(({ previousAccountUid }) => previousAccountUid))
+      .size !== layouts.length
+  )
     throw Error('ACCOUNT_GUEST_EMPLOYEE_UID_CONFLICT');
-  for (const layout of layouts) provisionLinuxEmployeeLayout(layout);
+  for (const layout of layouts)
+    await provisionLinuxEmployeeLayout(layout, signal);
 }
 
 type CurrentSession = Readonly<{
   binding: DEntryEmployeeSessionBinding;
   revoked: AbortSignal;
+  peerEmployeeIds?: readonly string[];
 }>;
 type AccountGuestAuthority = Readonly<{
   readSession(
     sessionId: string,
     signal: AbortSignal,
+    peerEmployeeIds?: readonly string[],
   ): Promise<CurrentSession | null>;
   readCapabilityViews(
     origin: DEntryEmployeeSessionBinding,
@@ -87,11 +103,17 @@ export function createLinuxAccountGuest(input: {
     ) {
       const signal = AbortSignal.any([input.lifetime, closing.signal, caller]);
       let worker: ReturnType<typeof createLinuxEmployeeIsolation> | undefined;
+      const peersLost = new AbortController();
+      const stopWatching = new AbortController();
+      let supervision: Promise<void> | undefined;
       try {
         signal.throwIfAborted();
         if ('view' in request && request.view === 'shared')
           throw Error('ACCOUNT_GUEST_SESSION_DENIED');
-        const current = await input.authority.readSession(sessionId, signal);
+        const enrolled = new Set(enrolledLinuxAccountEmployeeIds());
+        const current = await input.authority.readSession(sessionId, signal, [
+          ...enrolled,
+        ]);
         if (
           !current ||
           current.revoked.aborted ||
@@ -100,28 +122,44 @@ export function createLinuxAccountGuest(input: {
         )
           throw Error('ACCOUNT_GUEST_SESSION_DENIED');
         const origin = current.binding;
-        signal.throwIfAborted();
+        const peers = Object.freeze(
+          (current.peerEmployeeIds ?? []).filter(
+            (id) => enrolled.has(id) && id !== origin.employeeInstanceId,
+          ),
+        );
+        const access = AbortSignal.any([
+          signal,
+          current.revoked,
+          peersLost.signal,
+        ]);
+        access.throwIfAborted();
+        async function assertCurrent(active: AbortSignal) {
+          const live = await input.authority.readSession(
+            sessionId,
+            active,
+            peers,
+          );
+          active.throwIfAborted();
+          if (
+            !live ||
+            live.revoked.aborted ||
+            !scopeMatches(input.binding, live.binding) ||
+            live.binding.nativeSessionId !== sessionId ||
+            live.binding.employeeInstanceId !== origin.employeeInstanceId ||
+            live.binding.threadId !== origin.threadId ||
+            live.binding.preset.agentPreset !== origin.preset.agentPreset ||
+            peers.some((id) => !live.peerEmployeeIds?.includes(id))
+          )
+            throw Error('ACCOUNT_GUEST_SESSION_DENIED');
+        }
         const admitted = createLinuxEmployeeIsolation(
           {
             binding: input.binding,
             layout: linuxAccountEmployeeLayout(origin.employeeInstanceId),
-            revoked: AbortSignal.any([
-              input.lifetime,
-              closing.signal,
-              current.revoked,
-            ]),
-            async assertCurrent(_request, active) {
-              const live = await input.authority.readSession(sessionId, active);
-              if (
-                !live ||
-                live.revoked.aborted ||
-                !scopeMatches(input.binding, live.binding) ||
-                live.binding.nativeSessionId !== sessionId ||
-                live.binding.employeeInstanceId !== origin.employeeInstanceId ||
-                live.binding.threadId !== origin.threadId ||
-                live.binding.preset.agentPreset !== origin.preset.agentPreset
-              )
-                throw Error('ACCOUNT_GUEST_SESSION_DENIED');
+            peerEmployeeIds: peers,
+            revoked: access,
+            assertCurrent(_request, active) {
+              return assertCurrent(active);
             },
             async readViews(operation, active) {
               const snapshots = await input.authority.readCapabilityViews(
@@ -139,9 +177,28 @@ export function createLinuxAccountGuest(input: {
         );
         worker = admitted;
         workers.add(admitted);
-        const execution = await admitted.start(request, signal);
-        // Report completion only after A2 also releases the pinned directory.
-        const done = execution.done.finally(() => release(admitted));
+        const execution = await admitted.start(request, access);
+        if (peers.length) {
+          const watch = AbortSignal.any([access, stopWatching.signal]);
+          supervision = (async () => {
+            try {
+              while (!watch.aborted) {
+                await delay(1_000, undefined, { signal: watch, ref: false });
+                await assertCurrent(
+                  AbortSignal.any([watch, AbortSignal.timeout(1_000)]),
+                );
+              }
+            } catch (cause) {
+              if (!watch.aborted) peersLost.abort(cause);
+            }
+          })();
+        }
+        // Report completion only after the lease watch and pinned directory join.
+        const done = execution.done.finally(async () => {
+          stopWatching.abort();
+          await supervision;
+          await release(admitted);
+        });
         void done.catch(() => {});
         return { ...execution, done };
       } catch (error) {
