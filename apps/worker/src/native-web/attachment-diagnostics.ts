@@ -14,6 +14,17 @@ export function attachmentErrorType(error: unknown): string {
   // Never log error messages or arbitrary codes. rc.2 storage errors may
   // contain the filename, internal path or serialized request details.
   const code = 'code' in error ? error.code : undefined;
+  if (
+    code === 'session/attachment-invalid' &&
+    'details' in error &&
+    error.details &&
+    typeof error.details === 'object' &&
+    'reason' in error.details &&
+    (error.details.reason === 'ATTACHMENT_CORRUPT' ||
+      error.details.reason === 'ATTACHMENT_WRITE_FAILED' ||
+      error.details.reason === 'ATTACHMENT_FILES_UNSUPPORTED')
+  )
+    return error.details.reason;
   switch (code) {
     case 'EACCES':
     case 'ECONNREFUSED':
@@ -56,3 +67,6 @@ export function logAccountAttachment(
   if (errorType) console.warn('[d-entry-account-attachment]', fields);
   else console.info('[d-entry-account-attachment]', fields);
 }
+export type AccountAttachmentBody = (
+  signal: AbortSignal,
+) => AsyncIterable<Uint8Array>;

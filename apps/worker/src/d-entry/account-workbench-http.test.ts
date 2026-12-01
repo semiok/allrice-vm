@@ -7,6 +7,7 @@ import { DataAccessError, type authenticateSession } from '@allrice/database';
 import { deferred } from '../../../../packages/d-entry-principal/test/host-fixture.js';
 import { WebSocket } from 'ws';
 import { previewRelease } from '../native-web/account-preview-release.js';
+import { AccountAttachmentFailure } from '../native-web/attachment-diagnostics.js';
 import { expect, it, vi } from 'vitest';
 import {
   createDEntryAccountWorkbenchHandlers,
@@ -60,7 +61,8 @@ async function fixture(t: {
     NonNullable<DEntryAccountDocument['uploadAttachment']>
   >(async (_context, request, body) => {
     const chunks: Uint8Array[] = [];
-    for await (const bytes of body) chunks.push(bytes);
+    for await (const bytes of body(new AbortController().signal))
+      chunks.push(bytes);
     return {
       ok: true,
       sessionId: request.sessionId,
@@ -450,6 +452,42 @@ it('reuses the server-minted attachment request ID in the response and Worker co
   });
 });
 
+it('sends a definitive upload rejection while the browser still has to send bytes', async (t) => {
+  const f = await fixture(t);
+  f.uploadAttachment.mockImplementationOnce(
+    async (_context, _request, body) => {
+      const cutoff = new AbortController();
+      const source = body(cutoff.signal)[Symbol.asyncIterator]();
+      expect(await source.next()).toMatchObject({
+        value: Buffer.from('first'),
+      });
+      const waiting = source.next();
+      cutoff.abort();
+      await expect(waiting).rejects.toMatchObject({ name: 'AbortError' });
+      throw new AccountAttachmentFailure('guest-http', 404);
+    },
+  );
+  const sending = request(f.attachmentUrl(randomUUID()), {
+    method: 'POST',
+    headers: {
+      authorization: f.bearer,
+      'content-type': 'application/octet-stream',
+    },
+  });
+  t.onTestFinished(async () => {
+    sending.destroy();
+  });
+  const response = once(sending, 'response', {
+    signal: AbortSignal.timeout(2000),
+  });
+  sending.write('first');
+  const [reply] = await response;
+  expect(reply.statusCode).toBe(404);
+  expect(reply.headers['connection']).toBe('close');
+  reply.resume();
+  await once(reply, 'end');
+});
+
 it('joins a stalled upload when access to its document is withdrawn', async (t) => {
   const f = await fixture(t);
   const read = deferred<void>();
@@ -457,7 +495,7 @@ it('joins a stalled upload when access to its document is withdrawn', async (t) 
   f.uploadAttachment.mockImplementationOnce(
     async (_context, _request, body) => {
       try {
-        for await (const chunk of body) {
+        for await (const chunk of body(new AbortController().signal)) {
           expect(chunk).toEqual(Buffer.from('first'));
           read.resolve();
         }

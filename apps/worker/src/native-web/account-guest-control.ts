@@ -23,7 +23,11 @@ import {
   type PendingAccountRecovery,
 } from './account-pending-recovery.js';
 
-import { installAccountTerminalBroker } from './account-terminal-provider.js';
+import {
+  accountGuestProviderProof,
+  hasAccountTerminalProvider,
+  installAccountTerminalBroker,
+} from './account-terminal-provider.js';
 import type AccountAttachmentStore from './account-attachment-store.js';
 import {
   AccountAttachmentFailure,
@@ -52,6 +56,7 @@ export const inject = [
   'sessionProjections',
   'sessions',
   'shellEnv',
+  'subprocess',
   'systemPrompt',
   'tools',
   'userQuestions',
@@ -214,8 +219,11 @@ export async function apply(ctx: Context, config: Configuration) {
   if (!/^[0-9a-f]{64}$/.test(secret))
     throw Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE');
   const attachments = ctx.attachments as AccountAttachmentStore;
-  if (typeof attachments.publish !== 'function')
-    throw Error('D_ENTRY_ACCOUNT_ATTACHMENT_PROVIDER_UNAVAILABLE');
+  if (
+    typeof attachments.publish !== 'function' ||
+    !hasAccountTerminalProvider(ctx)
+  )
+    throw Error('D_ENTRY_ACCOUNT_GUEST_PROVIDER_UNAVAILABLE');
 
   function reverse(
     command: 'read-session' | 'read-model' | 'register-child' | WriteCommand,
@@ -431,7 +439,15 @@ export async function apply(ctx: Context, config: Configuration) {
   }
 
   const commands = {
-    prove: async () => ({ host }),
+    prove: async () => ({
+      host,
+      providers:
+        hasAccountTerminalProvider(ctx) &&
+        typeof (ctx.attachments as AccountAttachmentStore).publish ===
+          'function'
+          ? accountGuestProviderProof
+          : null,
+    }),
     'workspace-enroll': (args: AccountWorkspaceIdentity, signal: AbortSignal) =>
       guest.enrollEmployee(args, signal),
     workspace: (args: { id: string }, signal: AbortSignal) =>

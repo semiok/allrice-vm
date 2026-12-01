@@ -22,6 +22,7 @@ import {
   type AccountDirectory,
 } from './account-workbench-wire';
 import {
+  DEntryWorkerProblem,
   readDEntryWorkerJson,
   requestAccountAttachment,
   requestAccountWorkbench,
@@ -202,7 +203,13 @@ export async function controlAccountWorkbench(
         return reply(new Response(null, { status: 404 }));
     }
   } catch (error) {
-    return reply(dEntryErrorResponse(error));
+    const response = reply(dEntryErrorResponse(error));
+    if (operation === 'attachment' && error instanceof DEntryWorkerProblem)
+      response.headers.set(
+        accountAttachmentRequestIdHeader,
+        error.problem.error.requestId,
+      );
+    return response;
   }
 }
 

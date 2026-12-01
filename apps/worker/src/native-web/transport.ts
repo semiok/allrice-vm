@@ -10,6 +10,7 @@ import { Readable, type Duplex } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import {
   accountAttachmentBinary,
+  accountAttachmentMaxBytes,
   accountPreviewMaxBytes,
 } from '@allrice/contracts';
 import WebSocket from 'ws';
@@ -22,7 +23,9 @@ import {
   AccountAttachmentFailure,
   attachmentErrorType,
   logAccountAttachment,
+  type AccountAttachmentBody,
 } from './attachment-diagnostics.js';
+import { z } from 'zod';
 
 export const nativeIndexByteLimit = 1024 * 1024;
 // Interactive reads keep the public catalog budget, including session previews.
@@ -31,6 +34,17 @@ export const nativeFullSessionCatalogByteLimit = bufferLimits.MAX_LENGTH;
 const nativeActivityHistoryByteLimit = 8 * 1024 * 1024;
 // Match the rc.2 HTTP bridge body budget for interactive schedule replies.
 export const nativePageRpcByteLimit = 300 * 1024 * 1024;
+const accountAttachmentReceipt = z.strictObject({
+  ok: z.literal(true),
+  value: z.strictObject({
+    receiptId: z.uuid(),
+    file: z.strictObject({
+      attachmentId: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+      name: z.string().min(1).max(255),
+      bytes: z.int().nonnegative().max(accountAttachmentMaxBytes),
+    }),
+  }),
+});
 const nativeUnaryByteLimits: Partial<Record<NativeOwnedUnary, number>> = {
   'session/create': 16 * 1024,
   'session/list': nativeActivityHistoryByteLimit,
@@ -410,7 +424,7 @@ export function nativeWebTransport(
         operationId: string;
         name?: string | undefined;
       },
-      body: AsyncIterable<Uint8Array>,
+      body: AccountAttachmentBody,
       caller: AbortSignal,
     ) {
       if (!cookie) {
@@ -428,16 +442,18 @@ export function nativeWebTransport(
         operationId: input.operationId,
         ...(input.name !== undefined && { name: input.name }),
       }).toString();
+      const intake = new AbortController();
       const { data } = await readOwned(url, caller, {
         maxBytes: 16 * 1024,
         credential: 'api',
-        streamBody: body,
+        streamBody: body(intake.signal),
         headers: {
           'content-type': accountAttachmentBinary,
           'x-allrice-account-control': secret,
         },
         accepts: ({ statusCode }) => statusCode === 200,
         transferFailure(error, status) {
+          intake.abort();
           const rejected = status !== undefined && status !== 200;
           logAccountAttachment(
             input.operationId,
@@ -454,7 +470,9 @@ export function nativeWebTransport(
         },
       });
       try {
-        const value = JSON.parse(data.toString('utf8')) as unknown;
+        const value = accountAttachmentReceipt.parse(
+          JSON.parse(data.toString('utf8')),
+        );
         logAccountAttachment(input.operationId, 'worker-guest', 200);
         return value;
       } catch {

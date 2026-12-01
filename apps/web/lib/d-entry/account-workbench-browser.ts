@@ -500,25 +500,29 @@ export function createAccountWorkbenchBrowser(
     },
     uploadAttachment(path, init) {
       const [target, query, ...extra] = path.split('?');
+      const body = init.body;
+      const streaming = body instanceof ReadableStream;
       if (
         target !== accountAttachmentUploadPath ||
         !query ||
         extra.length ||
         init.method !== 'POST' ||
-        !(init.body instanceof Blob)
+        !(body instanceof Blob || streaming)
       )
         return Promise.resolve(new Response(null, { status: 403 }));
       const params = new URLSearchParams(query);
       params.append('accountId', accountId);
-      return fetch(controls + 'attachment?' + params.toString(), {
+      const upload: RequestInit & { duplex?: 'half' } = {
         method: 'POST',
         credentials: 'same-origin',
         cache: 'no-store',
         redirect: 'error',
         headers: { ...headers, 'content-type': accountAttachmentBinary },
-        body: init.body,
+        body,
+        ...(streaming && { duplex: 'half' }),
         signal: init.signal ? AbortSignal.any([signal, init.signal]) : signal,
-      });
+      };
+      return fetch(controls + 'attachment?' + params.toString(), upload);
     },
     bootstrap(active) {
       active.throwIfAborted();

@@ -47,6 +47,7 @@ import {
   AccountAttachmentFailure,
   attachmentErrorType,
   logAccountAttachment,
+  type AccountAttachmentBody,
 } from '../native-web/attachment-diagnostics.js';
 
 const prefix = '/internal/d-entry/account/';
@@ -105,7 +106,7 @@ export interface DEntryAccountDocument {
   uploadAttachment?(
     context: RequestContext,
     request: z.infer<typeof accountAttachmentQuerySchema>,
-    body: AsyncIterable<Uint8Array>,
+    body: AccountAttachmentBody,
     signal: AbortSignal,
   ): Promise<unknown>;
   bundle(
@@ -198,24 +199,24 @@ async function readBody(
 }
 
 async function* attachmentBody(request: IncomingMessage, signal: AbortSignal) {
-  const cancel = () => {
-    if (!request.complete) request.destroy();
-  };
   signal.throwIfAborted();
-  signal.addEventListener('abort', cancel, { once: true });
-  try {
-    let size = 0;
-    for await (const chunk of request.iterator({ destroyOnReturn: false })) {
-      signal.throwIfAborted();
-      const bytes = Buffer.from(chunk as Uint8Array);
-      size += bytes.length;
-      if (size > accountAttachmentMaxBytes)
-        throw new AccountAttachmentFailure('byte-limit', 413);
-      yield bytes;
-    }
-  } finally {
-    signal.removeEventListener('abort', cancel);
+  if (request.readableEnded && request.complete) return;
+  let size = 0;
+  // Interrupt a blocked read without destroying the incoming HTTP socket.
+  // It still has to carry any definitive rejection back to Web.
+  for await (const [chunk] of on(request, 'data', {
+    close: ['end', 'close'],
+    highWaterMark: 1,
+    signal,
+  })) {
+    signal.throwIfAborted();
+    const bytes = Buffer.from(chunk as Uint8Array);
+    size += bytes.length;
+    if (size > accountAttachmentMaxBytes)
+      throw new AccountAttachmentFailure('byte-limit', 413);
+    yield bytes;
   }
+  if (!request.complete) throw new AccountAttachmentFailure('transport');
 }
 
 export function createDEntryAccountWorkbenchHandlers(
@@ -373,15 +374,21 @@ export function createDEntryAccountWorkbenchHandlers(
         );
         const login = await current(active);
         if (!document.uploadAttachment) throw denied();
-        const receipt = await document.uploadAttachment(
-          { ...login, requestId: attachmentRequestId },
-          fields,
-          attachmentBody(request, active),
-          active,
-        );
-        await current(active);
-        logAccountAttachment(attachmentRequestId, 'worker-http', 200);
-        json(response, receipt);
+        active.addEventListener('abort', cancelBody, { once: true });
+        try {
+          const receipt = await document.uploadAttachment(
+            { ...login, requestId: attachmentRequestId },
+            fields,
+            (intake) =>
+              attachmentBody(request, AbortSignal.any([active, intake])),
+            active,
+          );
+          await current(active);
+          logAccountAttachment(attachmentRequestId, 'worker-http', 200);
+          json(response, receipt);
+        } finally {
+          active.removeEventListener('abort', cancelBody);
+        }
         return true;
       }
       const body = await readBody(
@@ -561,6 +568,8 @@ export function createDEntryAccountWorkbenchHandlers(
       if (!attachmentRequestId) {
         sendDEntryHttpProblem(response, error);
       } else {
+        if (!request.complete && !response.headersSent)
+          response.setHeader('connection', 'close');
         logAccountAttachment(
           attachmentRequestId,
           'worker-http',
