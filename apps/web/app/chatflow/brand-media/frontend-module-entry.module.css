@@ -31,3 +31,9 @@
   gap: 8px;
   padding-top: 14px;
 }
+
+@media (max-width: 700px) {
+  .header {
+    gap: 6px;
+  }
+}
