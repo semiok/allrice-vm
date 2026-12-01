@@ -107,6 +107,17 @@ export function summarize({
   const shardedRun = jobs.some(
     (job) => job.name === 'pr-scope' || gateForShard(job.name),
   );
+  if (shardedRun) {
+    const scope = jobs.filter((job) => job.name === 'pr-scope');
+    if (
+      scope.length !== 1 ||
+      scope[0].run_id !== trigger.id ||
+      scope[0].run_attempt !== 1 ||
+      scope[0].head_sha !== trigger.head_sha ||
+      scope[0].conclusion !== 'success'
+    )
+      problems.push('pr-scope: missing or unsuccessful original job');
+  }
   const results = gates.map((gate) => {
     const matches = jobs.filter(
       (job) => job.name === gate && job.run_attempt === 1,
@@ -186,7 +197,8 @@ export function summarize({
         for (const name of missingShardCollections(
           gate,
           1,
-          Object.keys(collection?.files ?? {}),
+          collection?.files ?? {},
+          trigger.head_sha,
         ))
           problems.push(`${name}: original test batches missing`);
       }
@@ -350,7 +362,7 @@ export function readOriginal(artifact, directory, trigger, repositoryId) {
     .split('\n');
   const files = {};
   for (const member of members.filter((name) =>
-    /(?:^|\/)(?:(?:receipt|batch|vitest)\.json|batch\.json\.instances\.json)$/.test(
+    /(?:^|\/)(?:(?:receipt|batch|vitest|shard-manifest)\.json|batch\.json\.instances\.json)$/.test(
       name,
     ),
   )) {

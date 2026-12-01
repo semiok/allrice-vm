@@ -124,6 +124,7 @@ it('reports success only for the original four successful jobs and complete exac
 
 it('requires separately archived evidence from every exact-head shard', () => {
   const data = fixture();
+  data.jobs.push({ ...data.jobs[0]!, name: 'pr-scope', id: 99 });
   for (const [gate, shards] of Object.entries(integrationShards)) {
     const collection = data.originals.find(
       (original) => original.name === `integration-collection-${gate}-1`,
@@ -136,8 +137,15 @@ it('requires separately archived evidence from every exact-head shard', () => {
         name: gate + ' / ' + shard,
       });
       if (shard === 'layout') continue;
+      const artifact = shardArtifact(gate, shard, 1);
       Object.assign(
         collection.files,
+        {
+          [artifact + '/shard-manifest.json']: {
+            head: sha,
+            batches: ['explicit-123'],
+          },
+        },
         Object.fromEntries(
           files.map(([path, value]) => [
             shardArtifact(gate, shard, 1) + '/' + path,
@@ -151,11 +159,17 @@ it('requires separately archived evidence from every exact-head shard', () => {
         status: 'failure',
         evidenceComplete: false,
         evidenceProblems: expect.arrayContaining([
-          'ci-shard-tenant-workbench-browser-layout-1: original test batches missing',
+          'ci-shard-tenant-workbench-browser-layout-1/shard-manifest.json: original test batches missing',
         ]),
       });
       Object.assign(
         collection.files,
+        {
+          'ci-shard-tenant-workbench-browser-layout-1/shard-manifest.json': {
+            head: sha,
+            batches: ['explicit-123', 'explicit-456'],
+          },
+        },
         Object.fromEntries(
           files.map(([path, value]) => [
             shardArtifact(gate, 'layout', 1) + '/' + path,
@@ -163,6 +177,19 @@ it('requires separately archived evidence from every exact-head shard', () => {
           ]),
         ),
       );
+      expect(summarize(data)).toMatchObject({
+        status: 'failure',
+        evidenceComplete: false,
+        evidenceProblems: expect.arrayContaining([
+          'ci-shard-tenant-workbench-browser-layout-1/explicit-456/vitest.json: original test batches missing',
+        ]),
+      });
+      Object.assign(collection.files, {
+        'ci-shard-tenant-workbench-browser-layout-1/shard-manifest.json': {
+          head: sha,
+          batches: ['explicit-123'],
+        },
+      });
     }
   }
   expect(summarize(data)).toMatchObject({

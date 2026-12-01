@@ -88,6 +88,9 @@ async function fixture() {
   const jobs = repositoryRequiredChecks.map((name, i) => ({
     id: 200 + i,
     name: String(name),
+    run_id: run.id,
+    run_attempt: run.run_attempt,
+    head_sha: head,
     status: 'completed',
     conclusion: 'success',
     steps: [
@@ -214,6 +217,7 @@ describe('original CI identity and complete build receipts', () => {
     async (status, expected) => {
       const f = await fixture();
       const shards = ciShardJobs.map((name, index) => ({
+        ...f.jobs[0]!,
         id: 300 + index,
         name,
         status: 'completed',
@@ -229,6 +233,14 @@ describe('original CI identity and complete build receipts', () => {
       expect(outcome.evidence).toHaveLength(expected === 'passed' ? 4 : 0);
     },
   );
+  it('rejects a four-job-only response for a sharded gate', async () => {
+    const f = await fixture();
+    f.jobs[2]!.steps.push({
+      name: 'Require successful integration shards',
+      conclusion: 'success',
+    });
+    expect((await f.inspect()).observation).toMatchObject({ state: 'unknown' });
+  });
   it('binds all four original gates and the actual merge checkout independently of an empty API PR list', async () => {
     const f = await fixture();
     expect(await readRepositoryCiArtifact(f.archives[0]!)).toMatchObject({

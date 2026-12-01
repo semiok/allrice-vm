@@ -283,6 +283,7 @@ jobs:
         run: |
           node scripts/acceptance/platform/repository-ci.mjs capture --output=.local/integration-collection/shard-source.json
           cmp .local/repository-ci/shard-source.json .local/integration-collection/shard-source.json
+          node scripts/ci-shard-evidence.mjs record
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -696,7 +697,7 @@ jobs:
           ALLRICE_TEST_DATABASE_URL: postgres://allrice:allrice@127.0.0.1:54329/allrice
         # Native Chrome/VM and final macOS package gates have separate physical
         # evidence; this step must not advertise those skipped gates as passed.
-        run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 --outputFile=.local/quality/postgres/vitest-local.json packages/database/src/message-feedback.integration.test.ts packages/database/src/browser-control.integration.test.ts packages/database/src/browser-execution-choice.integration.test.ts packages/database/src/local-files.integration.test.ts packages/database/src/storage-quota.integration.test.ts packages/database/src/browser-operation-locks.integration.test.ts
+        run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 --outputFile=.local/quality/postgres/vitest-local.json packages/database/src/message-feedback.integration.test.ts packages/database/src/browser-control.integration.test.ts packages/database/src/local-browser.integration.test.ts packages/database/src/browser-execution-choice.integration.test.ts packages/database/src/local-files.integration.test.ts packages/database/src/storage-quota.integration.test.ts packages/database/src/browser-operation-locks.integration.test.ts
       - name: Verify retirement, ordinary authority and native dispatch against PostgreSQL
         if: matrix.shard == 'dispatch'
         # B6 model endpoints are synthetic loopback services. This step does not
@@ -749,6 +750,7 @@ jobs:
         run: |
           node scripts/acceptance/platform/repository-ci.mjs capture --output=.local/integration-collection/shard-source.json
           cmp .local/repository-ci/shard-source.json .local/integration-collection/shard-source.json
+          node scripts/ci-shard-evidence.mjs record
       - uses: actions/upload-artifact@v4
         if: always()
         with:

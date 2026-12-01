@@ -384,7 +384,7 @@ function run(plan, args, group) {
     platform: process.platform,
     arch: process.arch,
     partial: args.some((arg) =>
-      /^(?:-t|--testNamePattern|--testTagsFilter)(?:=|$)/.test(arg),
+      /^(?:-t|--testNamePattern|--tagsFilter)(?:=|$)/.test(arg),
     ),
   };
   save(path, batch);
@@ -409,7 +409,7 @@ function run(plan, args, group) {
         '--includeTaskLocation',
         ...args,
         ...plan.pausedGlobs.map((pattern) => `--exclude=${pattern}`),
-        ...(plan.pausedTag ? [`--testTagsFilter=!${plan.pausedTag}`] : []),
+        ...(plan.pausedTag ? [`--tagsFilter=!${plan.pausedTag}`] : []),
         '--reporter=default',
         '--reporter=json',
         `--reporter=${fileURLToPath(import.meta.url)}`,

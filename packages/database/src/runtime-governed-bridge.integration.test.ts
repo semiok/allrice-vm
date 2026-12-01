@@ -1760,7 +1760,7 @@ suite('B1 production Bridge authority assembly / real PostgreSQL', () => {
     'cancel',
   ] as const)(
     'P08 real message → Worker → approval → HTTP Bridge / files / recovery: %s',
-    { tags: ['paused:rice-bridge'] },
+    { tags: ['paused:rice-bridge'], timeout: 45_000 },
     async (scenario) => {
       vi.stubEnv('ALLRICE_CHANGESET_ENABLED', '1');
       const manifest = riceManifest();
@@ -2320,7 +2320,6 @@ suite('B1 production Bridge authority assembly / real PostgreSQL', () => {
         await new Promise<void>((r) => server.close(() => r()));
       }
     },
-    45000,
   );
   async function queuedFixture() {
     const f = await artifactFixture(riceManifest());
@@ -4286,7 +4285,7 @@ suite('B1 production Bridge authority assembly / real PostgreSQL', () => {
   });
   it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
     'P09-c real Chrome narrow service card keeps one input intent, recovers lost ACK and distinguishes stop intent from evidence',
-    { tags: ['paused:rice-bridge'] },
+    { tags: ['paused:rice-bridge'], timeout: 60_000 },
     async () => {
       const f = await serviceFixture(60000);
       const request = {
@@ -4482,7 +4481,6 @@ suite('B1 production Bridge authority assembly / real PostgreSQL', () => {
         await new Promise<void>((resolve) => server.close(() => resolve()));
       }
     },
-    60000,
   );
   it.skipIf(!process.env.ALLRICE_LOCAL_DOCKER_TEST_SOCKET)(
     'P09-c actual HTTP Bridge VM service preserves output across lost ACK before targeted stop evidence',

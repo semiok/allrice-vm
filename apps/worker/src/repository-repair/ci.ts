@@ -97,13 +97,29 @@ export const inspectRepositoryCi: RepositoryCiInspector = async (
     // Old releases have the four original jobs. Sharded releases still issue
     // exactly four gate receipts and must also account for every shard.
     const names = new Set(jobs.map((job) => job.name));
-    const auxiliary =
-      jobs.length === repositoryRequiredChecks.length ? [] : ciShardJobs;
+    const sharded =
+      jobs.length !== repositoryRequiredChecks.length ||
+      jobs.some(
+        (job) =>
+          Array.isArray(job.steps) &&
+          job.steps.some(
+            (step) =>
+              row(step).name === 'Require successful integration shards',
+          ),
+      );
+    const auxiliary = sharded ? ciShardJobs : [];
     const expected = [...repositoryRequiredChecks, ...auxiliary];
     if (
       jobs.length !== expected.length ||
       names.size !== expected.length ||
-      expected.some((name) => !names.has(name))
+      expected.some((name) => !names.has(name)) ||
+      new Set(jobs.map((job) => number(job.id))).size !== expected.length ||
+      jobs.some(
+        (job) =>
+          job.run_id !== observation.workflowRunId ||
+          job.run_attempt !== observation.runAttempt ||
+          job.head_sha !== metadata.commit,
+      )
     )
       return result();
     const shardJobs = jobs.filter((job) =>
