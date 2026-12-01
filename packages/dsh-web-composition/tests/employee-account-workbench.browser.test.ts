@@ -12,6 +12,7 @@ import { chromium, type Page, type APIResponse } from 'playwright-core';
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { bootInjections } from '@deepseek-ai/dsh-client-modules';
+import { projectAccountCatalog } from '../../../apps/worker/src/native-web/production-account-carrier';
 import { dEntryEmployeeAgentPresetId } from '@allrice/contracts';
 import {
   authenticateSession,
@@ -904,6 +905,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           let authorityStatus = 200;
           let holdReconnect = false;
           const exchanges: string[] = [];
+          const eventReadyFrames: unknown[] = [];
           await new Promise<void>((resolve) =>
             listener.listen(0, '127.0.0.1', resolve),
           );
@@ -1268,19 +1270,44 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   close: ['close'],
                 });
                 await once(native, 'open', { signal });
+                const eventStreams = new Set<string>();
                 const write = async () => {
-                  for await (const frame of incoming)
+                  for await (const frame of incoming) {
+                    if (frame.type === 'open' && frame.endpoint === '$events')
+                      eventStreams.add(frame.streamId);
                     await new Promise<void>((resolve, reject) =>
                       native.send(JSON.stringify(frame), (error?: Error) =>
                         error ? reject(error) : resolve(),
                       ),
                     );
+                  }
                 };
                 const read = async () => {
-                  for await (const [frame, binary] of replies) {
-                    if (binary || !Buffer.isBuffer(frame))
+                  for await (const [bytes, binary] of replies) {
+                    if (binary || !Buffer.isBuffer(bytes))
                       throw Error('Unexpected native frame');
-                    await send(frame.toString('utf8'));
+                    const text = bytes.toString('utf8');
+                    const frame = JSON.parse(text);
+                    if (
+                      frame.type === 'item' &&
+                      eventStreams.has(frame.streamId)
+                    ) {
+                      const value = projectAccountCatalog(
+                        '$events',
+                        frame.value,
+                        directory,
+                      );
+                      if (
+                        frame.value &&
+                        typeof frame.value === 'object' &&
+                        'type' in frame.value &&
+                        frame.value.type === 'ready'
+                      ) {
+                        eventReadyFrames.push(value);
+                      }
+                      if (value !== undefined)
+                        await send(JSON.stringify({ ...frame, value }));
+                    } else await send(text);
                   }
                 };
                 await Promise.race([write(), read()]);
@@ -1512,6 +1539,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 { cause },
               );
             });
+          expect(eventReadyFrames).toHaveLength(1);
           await page
             .getByRole('treeitem', { name: /数据分析.*个工作/ })
             .click();
@@ -1637,6 +1665,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           });
           await editor(roots[1]!).waitFor();
           expect(sockets).toHaveLength(2);
+          expect(eventReadyFrames).toHaveLength(2);
+          expect(eventReadyFrames[1]).not.toEqual(eventReadyFrames[0]);
           revoked.abort();
           await page.waitForURL(
             (url) => url.searchParams.get('openError') === 'denied',
