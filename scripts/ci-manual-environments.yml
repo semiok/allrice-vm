@@ -2,6 +2,7 @@
 # Keep the resources below for local and physical verification.
 paused:
   reason: Bridge 待重写，暂停全部 CI
+  tag: paused:rice-bridge
   paths:
     - apps/rice-bridge/
     - apps/web/app/api/v1/bridge/
@@ -9,7 +10,6 @@ paused:
     - apps/web/app/chatflow/bridge-refresh.test.ts
     - apps/web/app/chatflow/bridge-releases.test.tsx
     - apps/web/app/chatflow/bridge-view.test.tsx
-    - apps/web/server/bridge-socket.test.mjs
     - apps/worker/src/tool-broker/handlers/local-bridge-result.test.ts
     - packages/contracts/src/bridge-human-terminal.test.ts
     - packages/contracts/src/bridge.test.ts
@@ -20,7 +20,6 @@ paused:
     - packages/database/src/bridge-receipts.test.ts
     - packages/database/src/desktop-bridge.integration.test.ts
     - packages/database/src/local-python-execution.integration.test.ts
-    - packages/database/src/runtime-governed-bridge.integration.test.ts
     - packages/database/src/runtime-ledger/bridge-http.integration.test.ts
     - scripts/rice-bridge-app-target.test.mjs
     - scripts/rice-bridge-pdf-guardian.test.mjs

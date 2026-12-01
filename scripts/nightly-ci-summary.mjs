@@ -116,7 +116,9 @@ export function summarize({
       problems.push(`${gate}: missing or mismatched original job`);
     const gateJobs = jobs.filter(
       (item) =>
-        (item === job || gateForShard(item.name) === gate) &&
+        (item === job ||
+          gateForShard(item.name) === gate ||
+          (gate === 'validate' && item.name === 'pr-scope')) &&
         item.run_attempt === 1 &&
         item.run_id === trigger.id &&
         item.head_sha === trigger.head_sha,
@@ -407,7 +409,9 @@ export function main() {
     });
     for (const job of data.jobs.filter(
       (item) =>
-        (gates.includes(item.name) || gateForShard(item.name)) &&
+        (gates.includes(item.name) ||
+          gateForShard(item.name) ||
+          item.name === 'pr-scope') &&
         item.run_id === trigger.id &&
         item.run_attempt === 1 &&
         item.head_sha === trigger.head_sha &&

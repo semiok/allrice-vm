@@ -15,6 +15,8 @@ it('identifies Markdown and standalone monitor changes without treating CI or ru
     'scripts/ci-integration-tests.mjs',
     'examples/workflow-skills/brand-content/SKILL.md',
     'docs/application.ts',
+    'docs/runbooks/m1-database.md',
+    'docs/architecture/allrice-2.0/p28-handoff-index.md',
     'packages/database/migrations/0265_test.sql',
   ])
     expect(classifyPaths(['docs/a.md', path])).toBe('full');

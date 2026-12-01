@@ -84,6 +84,8 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
+      - name: Capture actual shard source
+        run: node scripts/acceptance/platform/repository-ci.mjs capture --output=.local/repository-ci/shard-source.json
       - run: pnpm install --frozen-lockfile
       - name: Cache exact test dependency outputs
         id: test-build-cache
@@ -206,6 +208,13 @@ jobs:
         run: |
           pnpm --filter @allrice/web... build
           node scripts/ci-integration-tests.mjs run browser+db -- --maxWorkers=1
+      - name: Verify production Next HTTP-only startup
+        if: matrix.shard == 'mixed'
+        env:
+          ALLRICE_RUN_DB_INTEGRATION: 1
+          ALLRICE_P11_NEXT_BUILD: 1
+          ALLRICE_TEST_DATABASE_URL: postgres://allrice:allrice@127.0.0.1:54329/allrice
+        run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 apps/web/server/bridge-socket.test.mjs
       - name: Clone PostgreSQL worker databases
         if: matrix.shard == 'mixed'
         env:
@@ -270,6 +279,10 @@ jobs:
           ALLRICE_RUN_BROWSER_INTEGRATION: 1
           ALLRICE_TEST_DATABASE_URL: postgres://allrice:allrice@127.0.0.1:54329/allrice
         run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 tests/integration/platform-quality-delivery.integration.test.ts -t 'one available file|pending and failed'
+      - name: Verify actual shard source after tests
+        run: |
+          node scripts/acceptance/platform/repository-ci.mjs capture --output=.local/integration-collection/shard-source.json
+          cmp .local/repository-ci/shard-source.json .local/integration-collection/shard-source.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -286,6 +299,9 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
       - name: Capture actual checked-out repository identity
         run: node scripts/acceptance/platform/repository-ci.mjs capture --output=.local/repository-ci/source.json
       - name: Download original shard evidence
@@ -347,7 +363,6 @@ jobs:
         with:
           version: 10.33.3
       - uses: actions/setup-node@v4
-        id: ci-node
         with:
           node-version: 22
           cache: pnpm
@@ -404,20 +419,6 @@ jobs:
           printf '%s\n' 'Source status at native evidence capture'
           git status --porcelain=v1 --untracked-files=all
           pnpm exec tsx scripts/acceptance/platform/quality-scenarios.ts capture --group=native --output=.local/quality/native/capture.json
-      - name: Cache exact test dependency outputs
-        if: needs.pr-scope.outputs.mode == 'full'
-        id: test-build-cache
-        uses: actions/cache@v4
-        with:
-          path: |
-            apps/worker/dist
-            packages/*/dist
-            packages/d-entry-principal/lib
-            packages/dsh-native-history-source/lib
-          key: test-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.ci-node.outputs.node-version }}-${{ github.sha }}-${{ hashFiles('pnpm-lock.yaml') }}
-      - name: Build generated test dependencies
-        if: needs.pr-scope.outputs.mode == 'full' && steps.test-build-cache.outputs.cache-hit != 'true'
-        run: pnpm build:test-sources
       - name: Run existing tests and retain their original evidence
         if: needs.pr-scope.outputs.mode == 'full'
         id: native-tests
@@ -425,6 +426,7 @@ jobs:
           ALLRICE_NATIVE_ONCE_PROBE_MODULE_BASE: ${{ github.workspace }}/apps/worker/package.json
           TSX_TSCONFIG_PATH: ${{ github.workspace }}/tsconfig.base.json
         run: |
+          pnpm build:test-sources
           node --test --test-concurrency=1 scripts/ci-integration-tests.node.test.mjs
           node scripts/ci-integration-tests.mjs run native -- --maxWorkers=2 --outputFile=.local/quality/native/vitest-native.json
       - name: Collect deterministic scenario evidence without rerunning tests
@@ -487,6 +489,8 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
+      - name: Capture actual shard source
+        run: node scripts/acceptance/platform/repository-ci.mjs capture --output=.local/repository-ci/shard-source.json
       - run: pnpm install --frozen-lockfile
       - name: Cache exact test dependency outputs
         id: test-build-cache
@@ -741,6 +745,10 @@ jobs:
       - name: Stop development database
         if: always()
         run: pnpm db:dev:down
+      - name: Verify actual shard source after tests
+        run: |
+          node scripts/acceptance/platform/repository-ci.mjs capture --output=.local/integration-collection/shard-source.json
+          cmp .local/repository-ci/shard-source.json .local/integration-collection/shard-source.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -757,6 +765,9 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
       - name: Capture actual checked-out repository identity
         run: node scripts/acceptance/platform/repository-ci.mjs capture --output=.local/repository-ci/source.json
       - name: Download original shard evidence

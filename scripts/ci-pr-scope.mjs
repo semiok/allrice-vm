@@ -19,7 +19,9 @@ export function classifyPaths(paths) {
     paths.some(
       (path) =>
         !rootDocs.has(path) &&
-        !/^docs\/.+\.md$/.test(path) &&
+        !/^docs\/(?!runbooks\/|architecture\/allrice-2\.0\/).+\.md$/.test(
+          path,
+        ) &&
         !maintenanceScripts.has(path),
     )
   )

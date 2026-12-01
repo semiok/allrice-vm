@@ -195,6 +195,37 @@ async function execute(root, group, args = [], env = {}, timeout = 20000) {
   }
 }
 
+it('pauses Bridge-tagged leaves and preserves shared coverage in the same file', async () => {
+  const root = fixture(
+    {
+      [db]: [
+        "import { it } from 'vitest';",
+        "it('Bridge transfer', { tags: ['paused:rice-bridge'] }, () => { throw Error('paused test executed'); });",
+        "it('shared runtime', () => {});",
+      ].join('\n'),
+    },
+    { paused: { tag: 'paused:rice-bridge', reason: 'Scoped Bridge pause' } },
+  );
+  const result = await execute(root, 'db', [], {
+    ALLRICE_RUN_DB_INTEGRATION: '1',
+  });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const [receipt] = receipts(root);
+  assert.deepEqual(receipt.counts, {
+    passed: 1,
+    failed: 0,
+    skipped: 1,
+    pending: 0,
+  });
+  const { instances } = JSON.parse(
+    readFileSync(join(receipt.directory, 'batch.json.instances.json'), 'utf8'),
+  );
+  assert.deepEqual(instances.map(({ disposition }) => disposition).sort(), [
+    'executed',
+    'paused',
+  ]);
+});
+
 function receipts(root) {
   const base = join(root, '.local/integration-collection');
   return readdirSync(base).map((name) => {

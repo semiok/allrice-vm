@@ -34,6 +34,16 @@ if (
   const missing = missingShardCollections(gate, Number(attempt), paths);
   if (missing.length)
     throw Error('Missing CI shard originals: ' + missing.join(', '));
+  const source = readFileSync('.local/repository-ci/source.json', 'utf8');
+  for (const shard of integrationShards[gate]) {
+    const artifact = shardArtifact(gate, shard, attempt);
+    const proof = readFileSync(
+      join(root, artifact, 'shard-source.json'),
+      'utf8',
+    );
+    if (proof !== source)
+      throw Error('Mismatched CI shard source: ' + artifact);
+  }
   const head = execFileSync('git', ['rev-parse', 'HEAD'], {
     encoding: 'utf8',
   }).trim();
