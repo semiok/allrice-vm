@@ -523,7 +523,7 @@ it(
                   escalated: escalated.isError,
                   goal: {
                     command: Boolean(ctx.commands.find(agent, 'goal')),
-                    tools: ['get_goal', 'create_goal', 'update_goal'].filter(name => ctx.tools.get(name, agent)),
+                    tools: ['get_goal', 'create_goal', 'update_goal'].filter(name => agent.ctx.tools.get(name, agent)),
                     readable: ctx.goals.get(agent) === undefined,
                   },
                 };

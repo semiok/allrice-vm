@@ -492,7 +492,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       set source=${source},login_session_id=${session}
       where id=${task.id} returning id`;
     const sessionId = f.context.sessionId!;
-    await expect(update('unsupported', sessionId)).rejects.toMatchObject({
+    await expect(update('unsupported', null)).rejects.toMatchObject({
       code: '23514',
       constraint_name: 'allrice_d_entry_task_queue_source_check',
     });
