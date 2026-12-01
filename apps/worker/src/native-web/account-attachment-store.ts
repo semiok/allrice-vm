@@ -17,6 +17,16 @@ const { LocalAttachmentStore } = (await import(
   pathToFileURL(base.resolve('@deepseek-ai/dsh-attachment-local')).href
 )) as { LocalAttachmentStore: typeof AttachmentStore };
 
+async function statIfPresent(path: string) {
+  try {
+    return await lstat(path);
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT')
+      return null;
+    throw error;
+  }
+}
+
 export default class AccountAttachmentStore extends LocalAttachmentStore {
   override fileHostPath(ref: FileAttachmentRef) {
     const path = relative(this.root, super.fileHostPath(ref));
@@ -78,11 +88,11 @@ export default class AccountAttachmentStore extends LocalAttachmentStore {
 
   async readReceipt(sessionId: string, receiptId: string) {
     const target = this.receiptPath(sessionId, receiptId);
-    const root = await lstat(dirname(target), { throwIfNoEntry: false });
+    const root = await statIfPresent(dirname(target));
     if (!root) return null;
     if (!root.isDirectory() || root.uid !== 0 || root.mode & 0o7077)
       throw Error('D_ENTRY_ATTACHMENT_RECEIPT_DENIED');
-    const original = await lstat(target, { throwIfNoEntry: false });
+    const original = await statIfPresent(target);
     if (!original) return null;
     const handle = await open(
       target,
