@@ -90,6 +90,7 @@ jobs:
         with:
           node-version: ${{ needs.ci-build-inputs.outputs.node-version }}
           web: ${{ matrix.shard == 'mixed' }}
+          store: ${{ matrix.shard == 'standalone' || matrix.shard == 'mixed' }}
       - name: Capture actual shard source
         id: shard-source
         run: node scripts/acceptance/platform/repository-ci.mjs capture --output=.local/integration-collection/shard-before.json
@@ -401,6 +402,15 @@ jobs:
           retention-days: 2
       - uses: actions/upload-artifact@v4
         with:
+          name: ci-build-store-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/allrice-ci-inputs/store.tar.zst
+            ${{ runner.temp }}/allrice-ci-inputs/store.sha256
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 2
+      - uses: actions/upload-artifact@v4
+        with:
           name: ci-build-receipt-${{ github.run_attempt }}
           path: .local/repository-ci/build.json
           include-hidden-files: true
@@ -457,7 +467,7 @@ jobs:
       - run: pnpm dsh-ui:verify
       - run: pnpm format:check
       - run: pnpm lint
-      - run: pnpm typecheck
+      - run: pnpm typecheck:prepared
         if: needs.pr-scope.outputs.mode == 'full'
       # MET-220 R1: no new regex or keyword match on the user's Chinese wording outside
       # the baseline, and the baseline holds nothing its base commit's did not.
@@ -513,6 +523,7 @@ jobs:
         uses: ./.github/actions/restore-build-inputs
         with:
           node-version: ${{ needs.ci-build-inputs.outputs.node-version }}
+          store: 'true'
       - name: Capture actual shard source
         id: shard-source
         run: node scripts/acceptance/platform/repository-ci.mjs capture --output=.local/integration-collection/shard-before.json
@@ -654,6 +665,7 @@ jobs:
         uses: ./.github/actions/restore-build-inputs
         with:
           node-version: ${{ needs.ci-build-inputs.outputs.node-version }}
+          store: ${{ matrix.shard == 'setup' || matrix.shard == 'dispatch' }}
       - name: Capture actual shard source
         id: shard-source
         run: node scripts/acceptance/platform/repository-ci.mjs capture --output=.local/integration-collection/shard-before.json
