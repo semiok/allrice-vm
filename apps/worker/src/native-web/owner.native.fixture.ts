@@ -21,7 +21,11 @@ import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
 import { stripVTControlCharacters } from 'node:util';
 import { expect, vi } from 'vitest';
-import type { DEntryIdentity, RequestContext } from '@allrice/contracts';
+import {
+  accountNativeProfileRestrictions,
+  type DEntryIdentity,
+  type RequestContext,
+} from '@allrice/contracts';
 import { readReleasedGuestProfile } from '../d-entry/released-profile.js';
 import {
   PersonVmError,
@@ -36,7 +40,6 @@ import {
 } from '../../../../packages/person-vm/src/native-web-auth.ts';
 import { runCommand } from '../../../../packages/person-vm/src/process.ts';
 import {
-  accountNativeProfileRestrictions,
   dEntryNativePublicUrl,
   prepareNativeWebLaunch,
   type NativeWebLaunch,
@@ -204,7 +207,13 @@ export async function setupNativeWebFixture(
   const head = execFileSync('git', ['rev-parse', 'HEAD'], {
     encoding: 'utf8',
   }).trim();
-  await producer.prepareEmployeeWebServiceArtifact(release, head);
+  await producer.prepareEmployeeWebServiceArtifact(
+    release,
+    head,
+    undefined,
+    !isolated?.accountRestrictions,
+    isolated?.accountRestrictions ? accountNativeProfileRestrictions : [],
+  );
   const artifact = await readFile(join(release, 'artifact.json'));
   const seal = Object.freeze({
     directory: release,

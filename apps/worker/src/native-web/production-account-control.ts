@@ -533,7 +533,7 @@ export function createProductionStageAAccountControl(input: {
       const secret = randomBytes(32).toString('hex');
       const adapter = await input.prepareGuestModelAdapter(host, signal);
       const profile = await readReleasedGuestProfile(
-        await readWorkerEmployeeWebSeal(signal),
+        await readWorkerEmployeeWebSeal(signal, 'account'),
         signal,
       );
       const launch = nativeWebLaunchOnGuest(

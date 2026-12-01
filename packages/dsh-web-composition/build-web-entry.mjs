@@ -110,6 +110,7 @@ export async function buildEmployeeWebArtifact(
   outputDirectory,
   linuxCapture,
   terminalEnabled = true,
+  profileRestrictions = [],
 ) {
   outputDirectory = resolve(outputDirectory);
   await mkdir(dirname(outputDirectory), { recursive: true });
@@ -193,7 +194,11 @@ export async function buildEmployeeWebArtifact(
   );
   await mkdir(join(outputDirectory, 'plugins'), { recursive: true });
   if (linuxCapture) {
-    await linuxCapture.collect(outputDirectory, guestInputs);
+    await linuxCapture.collect(
+      outputDirectory,
+      guestInputs,
+      profileRestrictions,
+    );
   } else {
     const state = await mkdtemp(join(outputDirectory, '.build-state-'));
     const dshHome = join(state, 'dsh');
@@ -209,6 +214,7 @@ export async function buildEmployeeWebArtifact(
           outputDirectory,
           dshHome,
           String(terminalEnabled),
+          JSON.stringify(profileRestrictions),
         ],
         {
           cwd: join(state, 'work'),
@@ -264,6 +270,7 @@ export async function buildEmployeeWebArtifact(
     // Full-profile bundle graph and the managed entry are separate proof items.
     profile,
     terminalEnabled,
+    ...(profileRestrictions.length && { profileRestrictions }),
     ...(linuxCapture ? { profileRuntime: linuxCapture.identity } : {}),
     managedEntry: 'managed/employee-web-entry.js',
     closure: {
@@ -294,6 +301,7 @@ export async function prepareEmployeeWebServiceArtifact(
   head,
   linuxCapture,
   terminalEnabled = true,
+  profileRestrictions = [],
 ) {
   let current;
   try {
@@ -307,6 +315,10 @@ export async function prepareEmployeeWebServiceArtifact(
       throw Error('Employee Web artifact belongs to another source');
     if (
       existing.terminalEnabled !== terminalEnabled ||
+      !isDeepStrictEqual(
+        existing.profileRestrictions ?? [],
+        profileRestrictions,
+      ) ||
       !isDeepStrictEqual(existing.profileRuntime, linuxCapture?.identity)
     )
       throw Error('Employee Web artifact belongs to another runtime');
@@ -320,6 +332,7 @@ export async function prepareEmployeeWebServiceArtifact(
       built,
       linuxCapture,
       terminalEnabled,
+      profileRestrictions,
     );
     if (manifest.source.head !== head || manifest.source.dirty)
       throw Error('Employee Web artifact requires the fixed service source');
@@ -485,6 +498,7 @@ if (
       resolutionAnchor: import.meta.url,
       host: '127.0.0.1',
       terminalEnabled: process.argv[5] !== 'false',
+      profileRestrictions: JSON.parse(process.argv[6] ?? '[]'),
     });
   } else {
     const directory = process.argv[2] ?? join(packageRoot, 'dist/web-entry');
