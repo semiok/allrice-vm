@@ -5,7 +5,7 @@ import type {
   RequestContext,
 } from '@allrice/contracts';
 import type { DEntryPrincipalControlScope } from '@allrice/d-entry-principal/types';
-import { writeDEntryAccountSessionMetadata } from '@allrice/database';
+import * as database from '@allrice/database';
 import { expect, it, vi } from 'vitest';
 import { deferred } from '../d-entry/native-entry.fixture.js';
 import {
@@ -14,7 +14,7 @@ import {
 } from './account-presentation-rpc.js';
 
 vi.mock('@allrice/database', async (original) => ({
-  ...(await original<typeof import('@allrice/database')>()),
+  ...(await original<typeof database>()),
   writeDEntryAccountSessionMetadata: vi.fn(),
 }));
 
@@ -90,7 +90,7 @@ it('joins native rename and commits its accepted title before acknowledging the 
     attachments: [],
   });
   const fence = vi.fn(async () => {});
-  vi.mocked(writeDEntryAccountSessionMetadata).mockImplementationOnce(
+  vi.mocked(database.writeDEntryAccountSessionMetadata).mockImplementationOnce(
     async (_ctx, _target, _host, change, signal, write) => {
       expect(change).toEqual({ title: receipt.title });
       expect(await write('native-root', signal, fence)).toEqual({
@@ -132,7 +132,7 @@ it('refuses a different native session before dispatch and refuses an uncommitte
     value: { title: 'New title', seq: 17 },
     attachments: [],
   });
-  vi.mocked(writeDEntryAccountSessionMetadata).mockImplementationOnce(
+  vi.mocked(database.writeDEntryAccountSessionMetadata).mockImplementationOnce(
     async (_ctx, _target, _host, _change, signal, write) => {
       await write('native-root', signal, async () => {});
       throw Error('SQL commit lost');

@@ -47,13 +47,19 @@ export async function chooseAccountLightAppearance(page: Page) {
   await settings.waitFor({ state: 'hidden' });
 }
 
+export function renamedAccountSessionRow(page: Page, title: string) {
+  return page
+    .getByRole('treeitem')
+    .filter({ has: page.getByText(title, { exact: true }) });
+}
+
 export function expectRenamedAccountSession(page: Page, title: string) {
   return Promise.all([
     page
       .getByRole('navigation', { name: '会话层级', exact: true })
       .getByText(title, { exact: true })
       .waitFor(),
-    page.getByRole('treeitem', { name: title, exact: true }).waitFor(),
+    renamedAccountSessionRow(page, title).waitFor(),
   ]);
 }
 

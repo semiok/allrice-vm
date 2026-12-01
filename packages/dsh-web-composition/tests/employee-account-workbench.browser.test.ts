@@ -25,6 +25,7 @@ import * as releasedProfile from '../../../apps/worker/src/d-entry/released-prof
 import {
   authenticateSession,
   claimDEntryEmployeeSessionRoot,
+  closeDEntryAuthorityFeeds,
   createChatSession,
   createDEntryAccountHostStore,
   createDEntryCutoverGateStore,
@@ -58,6 +59,7 @@ import {
   chooseAccountLightAppearance,
   expectAccountSurfaceLight,
   expectRenamedAccountSession,
+  renamedAccountSessionRow,
   renameAccountSessionFromConversation,
 } from './account-presentation.browser-cases';
 
@@ -978,6 +980,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           isolated = await createRuntimeFixtureDatabase({
             ownSchemaOnly: true,
           });
+          vi.stubEnv('DATABASE_URL', process.env.ALLRICE_TEST_DATABASE_URL);
           const db = isolated.db;
           databaseMock = vi.spyOn(database, 'getDatabase').mockReturnValue(db);
           const tenant = await createRunAuthorityFixture(db, {
@@ -1901,9 +1904,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await page.reload();
           await editor(roots[0]!).waitFor();
           await expectAccountSurfaceLight(page);
-          await page
-            .getByRole('treeitem', { name: renamedTitle, exact: true })
-            .click();
+          await renamedAccountSessionRow(page, renamedTitle).click();
           await expectRenamedAccountSession(page, renamedTitle);
           revoked.abort();
           await page.waitForURL(
@@ -1933,8 +1934,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             try {
               await taskRuntime?.close();
             } finally {
-              databaseMock?.mockRestore();
-              await isolated?.close();
+              try {
+                await closeDEntryAuthorityFeeds();
+              } finally {
+                vi.unstubAllEnvs();
+                databaseMock?.mockRestore();
+                await isolated?.close();
+              }
             }
           }
         }
