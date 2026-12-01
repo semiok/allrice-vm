@@ -82,6 +82,7 @@ export type NativeWebModelAdapter = Readonly<{
   provider: string;
   model: string;
   modelInfo: LlmResolvedModelInfo;
+  accountModelSelection?: Readonly<{ connectionId: string }>;
   scoped?: Readonly<{
     rules: readonly ScopedModelRule[];
     compaction?: ModelRouteKey;
@@ -320,6 +321,7 @@ export async function prepareNativeWebLaunch(
         reverseOrigin: modelAdapter.origin,
         attachmentUploadMaxBytes: accountAttachmentMaxBytes,
         egressCapability: modelAdapter.capability,
+        ...(modelAdapter.accountModelSelection && { modelSelection: true }),
       },
     };
   }
@@ -379,6 +381,7 @@ export function apply(ctx, config) {
     },
     observeManagedSearchCalls,
     selectScopedModel,
+    ${config.account ? "readAccountModel: ctx.get('allriceAccountGuestReady')?.readModel," : ''}
   });
 }
 `,

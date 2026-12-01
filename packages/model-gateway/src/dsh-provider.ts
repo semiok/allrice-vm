@@ -78,6 +78,9 @@ export function createDshGatewayProvider(
       if (
         binding.provider !== route.provider ||
         binding.model !== route.model ||
+        (binding.accountModelSelection !== undefined &&
+          binding.accountModelSelection.reasoningEffort !==
+            input.reasoningEffort) ||
         route.transport !== 'sse'
       )
         throw new ModelGatewayError('BINDING_INVALID');

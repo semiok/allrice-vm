@@ -49,6 +49,11 @@ export type ModelCallBinding = ModelRouteKey &
     }>;
     executionGeneration: string;
     gatewayRelease: string;
+    /** Assigned by the account Host from a committed employee selection. */
+    accountModelSelection?: Readonly<{
+      connectionId: string;
+      reasoningEffort: 'low' | 'medium' | 'high' | 'xhigh';
+    }>;
   }>;
 
 /** Trusted routing input for issuance. A future resolver can apply a session

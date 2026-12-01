@@ -63,6 +63,13 @@ type Configuration = {
   attachmentUploadMaxBytes: number;
   egressCapability: string;
   secret: string;
+  modelSelection?: true;
+};
+
+type AccountModel = {
+  provider: 'openai-codex';
+  model: string;
+  reasoningEffort: string;
 };
 
 type Facts = Readonly<{
@@ -193,7 +200,7 @@ export async function apply(ctx: Context, config: Configuration) {
     throw Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE');
 
   function reverse(
-    command: 'read-session' | 'register-child' | WriteCommand,
+    command: 'read-session' | 'read-model' | 'register-child' | WriteCommand,
     args: object,
     signal: AbortSignal,
   ) {
@@ -214,6 +221,20 @@ export async function apply(ctx: Context, config: Configuration) {
       },
       body: JSON.stringify({ generation: host.generation, command, args }),
     });
+  }
+
+  async function readModel(id: string, signal?: AbortSignal) {
+    const deadline = AbortSignal.timeout(3_000);
+    const active = signal ? AbortSignal.any([signal, deadline]) : deadline;
+    const response = await reverse('read-model', { id }, active);
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+    }
+    const selected = (await response.json()) as AccountModel | null;
+    active.throwIfAborted();
+    closing.signal.throwIfAborted();
+    return selected;
   }
 
   async function readSession(
@@ -629,6 +650,9 @@ export async function apply(ctx: Context, config: Configuration) {
       }
     },
   });
-  ctx.provide('allriceAccountGuestReady', { admitMemoryTools });
+  ctx.provide('allriceAccountGuestReady', {
+    admitMemoryTools,
+    ...(config.modelSelection && { readModel }),
+  });
   ctx.effect(() => () => closing.abort());
 }

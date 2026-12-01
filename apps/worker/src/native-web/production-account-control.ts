@@ -5,6 +5,10 @@ import {
   randomUUID,
   timingSafeEqual,
 } from 'node:crypto';
+import {
+  accountModelSelectionEnabled,
+  readAccountModelSelection,
+} from './account-model-selection.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   DEntryEmployeeSessionBindingSchema,
@@ -100,6 +104,11 @@ const reverseRequest = z.discriminatedUnion('command', [
     }),
   }),
   z.strictObject({
+    command: z.literal('read-model'),
+    generation: z.uuid(),
+    args: z.strictObject({ id: nativeId }),
+  }),
+  z.strictObject({
     command: z.literal('register-child'),
     generation: z.uuid(),
     args: z.strictObject({ parent: nativeId, id: nativeId }),
@@ -140,6 +149,7 @@ type Entry = {
   host: DEntryAccountHostKey;
   secret: string;
   launch: NativeWebLaunch;
+  adapter: NativeWebModelAdapter;
   web: WebGuest;
   stop: AbortController;
   profiles: Map<string, EmployeeProfile>;
@@ -823,6 +833,7 @@ export function createProductionStageAAccountControl(input: {
         host,
         web,
         launch,
+        adapter,
         secret,
         stop: new AbortController(),
         profiles: new Map(
@@ -1537,6 +1548,20 @@ export function createProductionStageAAccountControl(input: {
           const latest = await currentOrigin(entry, id);
           if (!latest) throw denied();
           let value = latest.binding;
+          if (body.command === 'read-model') {
+            const option = entry.adapter.accountModelSelection;
+            const selected =
+              option &&
+              value.parentNativeSessionId === null &&
+              accountModelSelectionEnabled(entry.adapter, value.nativeSessionId)
+                ? ((await readAccountModelSelection(value, option.connectionId))
+                    ?.selected ?? null)
+                : null;
+            await verify(active);
+            response.writeHead(200, { 'content-type': 'application/json' });
+            response.end(JSON.stringify(selected));
+            return;
+          }
           if (body.command === 'begin-a2-write') {
             if (uploads.has(body.args.operationId)) throw denied();
             await input.store.withWriter(entry.host, ({ tx }) =>
@@ -1799,6 +1824,7 @@ export function createProductionStageAAccountControl(input: {
         jobId: args.jobId,
         binding: entry.host,
         owner,
+        adapter: entry.adapter,
         revoked: guest.revoked,
         sessions: guest.sessions,
         employeeWorkspace: guest.employeeWorkspace,

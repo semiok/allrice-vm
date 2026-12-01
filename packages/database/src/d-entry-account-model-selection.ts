@@ -1,0 +1,173 @@
+import {
+  PLATFORM_WORK_MODELS,
+  PlatformModelConfigurationSchema,
+  sameDEntryEmployeeSessionTarget,
+  type DEntryAccountHostKey,
+  type DEntryEmployeeSessionBinding,
+  type RequestContext,
+} from '@allrice/contracts';
+import type { TransactionSql } from 'postgres';
+import { z } from 'zod';
+import { getDatabase } from './core/client.ts';
+import { DataAccessError } from './data.ts';
+import { assertDEntryAccountHostWriter } from './d-entry-account-host.ts';
+import {
+  readDEntryEmployeeSessionRoot,
+  withDEntryEmployeeSessionAuthority,
+} from './d-entry-employee-session.ts';
+
+const effort = PlatformModelConfigurationSchema.shape.reasoningEffort;
+const model = z.enum(PLATFORM_WORK_MODELS);
+type Sql = ReturnType<typeof getDatabase> | TransactionSql;
+
+export const DEntryAccountModelChoiceSchema = z.strictObject({
+  provider: z.literal('openai-codex'),
+  model,
+  reasoningEffort: effort,
+});
+export type DEntryAccountModelChoice = z.infer<
+  typeof DEntryAccountModelChoiceSchema
+>;
+
+/** Same platform connection as the 4.0 work model. Only ready, enabled pool
+ * rows on this connection can be picked. Archive-only models stay excluded. */
+export async function readDEntryAccountModelPool(
+  sql: Sql = getDatabase(),
+  lock = false,
+) {
+  const rows = await sql<
+    {
+      connection_id: string;
+      model: string;
+      default_effort: unknown;
+      efforts: unknown;
+    }[]
+  >`
+    select c.id as connection_id,m.model,m.reasoning_efforts as efforts,
+      m.default_reasoning_effort as default_effort
+    from allrice_platform_model_settings p
+    join allrice_model_connections c on c.id::text=p.configuration->>'connectionId'
+    join allrice_model_providers v on v.id=c.provider_id
+    join allrice_model_catalog_entries m on m.provider_id=v.id
+    where p.singleton and c.scope='platform' and c.status='ready'
+      and c.credential_reference='deployment:codex-default' and c.base_url is null
+      and v.enabled and v.provider_key in ('codex','openai-codex')
+      and v.auth_mode='chatgpt_subscription' and m.enabled
+      and m.model=any(${[...PLATFORM_WORK_MODELS]}::text[])
+      and exists (select 1 from allrice_codex_subscriptions where enabled
+        ${lock ? sql`for share` : sql``})
+    ${lock ? sql`for share of p,c,v,m` : sql``}`;
+  return rows.map((row) => {
+    const efforts = z.array(z.string()).parse(row.efforts);
+    const available = effort.options.filter((value) => efforts.includes(value));
+    const preferred = effort.safeParse(row.default_effort);
+    return {
+      connectionId: row.connection_id,
+      provider: 'openai-codex' as const,
+      model: model.parse(row.model),
+      efforts: available,
+      defaultEffort:
+        preferred.success && available.includes(preferred.data)
+          ? preferred.data
+          : available[0],
+    };
+  });
+}
+
+export async function readDEntryAccountModelSelection(
+  target: Pick<
+    DEntryEmployeeSessionBinding,
+    | 'threadId'
+    | 'organizationId'
+    | 'personId'
+    | 'workspaceId'
+    | 'employeeInstanceId'
+  >,
+  sql: Sql = getDatabase(),
+) {
+  const [row] = await sql<
+    { connection_id: string; model: string; effort: string; revision: number }[]
+  >`
+    select m.connection_id,m.model,m.effort,m.revision
+    from allrice_d_entry_account_model_selections m
+    join allrice_chat_sessions t on t.id=m.thread_id
+    where t.id=${target.threadId} and t.organization_id=${target.organizationId}
+      and t.owner_id=${target.personId} and t.workspace_id=${target.workspaceId}
+      and t.employee_instance_id=${target.employeeInstanceId} and t.archived_at is null
+      and t.visibility='private' and t.execution_generation='4.0'`;
+  if (!row) return null;
+  const selected = DEntryAccountModelChoiceSchema.safeParse({
+    provider: 'openai-codex',
+    model: row.model,
+    reasoningEffort: row.effort,
+  });
+  return selected.success
+    ? {
+        selected: selected.data,
+        connectionId: row.connection_id,
+        revision: row.revision,
+      }
+    : null;
+}
+
+export async function saveDEntryAccountModelSelection(
+  context: RequestContext,
+  host: DEntryAccountHostKey,
+  target: DEntryEmployeeSessionBinding,
+  connectionId: string,
+  requested: { provider: string; model: string; reasoningEffort?: string },
+  signal: AbortSignal,
+) {
+  const deny = () => new DataAccessError('authorization_denied');
+  if (target.parentNativeSessionId !== null) throw deny();
+  return withDEntryEmployeeSessionAuthority(
+    context,
+    host,
+    target,
+    signal,
+    async (tx, _, active) => {
+      await assertDEntryAccountHostWriter(tx, host, true);
+      const root = await readDEntryEmployeeSessionRoot(tx, target);
+      if (
+        !root ||
+        root.binding.nativeSessionId !== target.nativeSessionId ||
+        !sameDEntryEmployeeSessionTarget(root.binding, target)
+      )
+        throw deny();
+      const route = (await readDEntryAccountModelPool(tx, true)).find(
+        (entry) =>
+          entry.connectionId === connectionId &&
+          entry.provider === requested.provider &&
+          entry.model === requested.model,
+      );
+      const requestedEffort = effort.safeParse(
+        requested.reasoningEffort ?? route?.defaultEffort,
+      );
+      if (
+        !route ||
+        !requestedEffort.success ||
+        !route.efforts.includes(requestedEffort.data)
+      )
+        throw deny();
+      const selected = {
+        provider: route.provider,
+        model: route.model,
+        reasoningEffort: requestedEffort.data,
+      };
+      active.throwIfAborted();
+      const [row] = await tx<{ revision: number }[]>`
+      insert into allrice_d_entry_account_model_selections (thread_id,connection_id,model,effort,revision)
+        values (${target.threadId},${route.connectionId},${selected.model},${selected.reasoningEffort},1)
+      on conflict (thread_id) do update set connection_id=excluded.connection_id,model=excluded.model,
+        effort=excluded.effort,revision=allrice_d_entry_account_model_selections.revision+1
+      returning revision`;
+      active.throwIfAborted();
+      if (!row) throw deny();
+      return {
+        selected,
+        connectionId: route.connectionId,
+        revision: row.revision,
+      };
+    },
+  );
+}

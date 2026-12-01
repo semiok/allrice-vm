@@ -59,7 +59,12 @@ export interface ProductionNativeModelExecution {
       confirmTransportStopped: ModelRuntime['confirmTransportStopped'];
       scoped?: Pick<
         ProductionModelRouting,
-        'select' | 'assertCurrent' | 'guestCatalog' | 'applies'
+        | 'select'
+        | 'assertCurrent'
+        | 'guestCatalog'
+        | 'applies'
+        | 'accountModelSelection'
+        | 'allowsAccountSelection'
       >;
       bindReference(call: ModelCallBinding, signal: AbortSignal): void;
       issueCall: CallReferences['issue'];
@@ -111,6 +116,7 @@ export function createProductionPersonVmSources(
             throw new ModelGatewayError('AUTHORIZATION_DENIED');
           return native.readModelImage(...args);
         },
+        host.account !== undefined,
       );
       const modelRuntime = routing.fallback;
       const modelLifetime = routing.scoped ? lifetime : modelRuntime.revoked;
@@ -122,10 +128,7 @@ export function createProductionPersonVmSources(
           startup,
           modelAuthority: authority,
           accountHost: host.account !== undefined,
-          modelRoute: routing.scoped
-            ? (call) =>
-                sameModelRoute(call, routing.select(call.vm, call.native))
-            : modelRuntime.route,
+          modelRoute: routing.matches,
           lifetime,
         });
         const provider = createHostSearchProvider(process.env.DEEPSEEK_API_KEY);

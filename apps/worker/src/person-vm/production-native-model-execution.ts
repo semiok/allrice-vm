@@ -4,6 +4,7 @@ import type {
   NativeModelBusinessAdmission,
 } from './production-dentry-business.js';
 import { createProductionAccountModel } from './production-account-model.js';
+import { readAccountModelSelection } from '../native-web/account-model-selection.js';
 import type { NativeWebModelAdapter } from '../native-web/launch.js';
 import { createProductionFileMentionContext } from './production-file-mentions.js';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
@@ -1007,6 +1008,9 @@ export function createProductionNativeModelExecution(
         return {
           ...access,
           ...(scoped ? { scoped } : {}),
+          ...(input.scoped?.accountModelSelection && {
+            accountModelSelection: input.scoped.accountModelSelection,
+          }),
           provider: input.route.provider,
           model: input.route.model,
           ...modelMetadata,
@@ -2449,8 +2453,18 @@ export function createProductionNativeModelExecution(
                   ...(scheduledOnly && { scheduledOnly: true as const }),
                 }),
               };
+              const option = input.scoped?.accountModelSelection;
+              const preference =
+                option && input.scoped?.allowsAccountSelection(binding, native)
+                  ? await readAccountModelSelection(
+                      session,
+                      option.connectionId,
+                    )
+                  : null;
               const route =
-                input.scoped?.select(binding, native) ?? input.route;
+                preference?.selected ??
+                input.scoped?.select(binding, native) ??
+                input.route;
               if (!sameModelRoute(wanted, route)) return reject();
               matched = {
                 scope: {
@@ -2487,6 +2501,12 @@ export function createProductionNativeModelExecution(
                     host.providers.applicationBuild.manifestDigest,
                   provider: route.provider,
                   model: route.model,
+                  ...(preference && {
+                    accountModelSelection: {
+                      connectionId: preference.connectionId,
+                      reasoningEffort: preference.selected.reasoningEffort,
+                    },
+                  }),
                 },
                 address,
                 sourceTurn: attempt.sourceTurn!,

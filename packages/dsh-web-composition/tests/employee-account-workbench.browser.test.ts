@@ -6,6 +6,7 @@ import type { AddressInfo, Socket } from 'node:net';
 import { createRequire } from 'node:module';
 import { basename, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
+import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { chromium, type Page, type APIResponse } from 'playwright-core';
@@ -34,6 +35,7 @@ import {
   dEntryReleasePolicyKey,
   pinDEntryEmployeeSession,
   readDEntryEmployeeSessionOrigin,
+  readPlatformModelSettings,
 } from '../../database/src/index';
 import * as database from '../../database/src/core/client';
 import { createRunAuthorityFixture } from '../../database/src/run-authority.fixture';
@@ -835,8 +837,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 {
                   id: 'agent-default-model',
                   config: {
-                    provider: 'account-workbench-fixture',
-                    model: 'workbench-model',
+                    provider: 'openai-codex',
+                    model: 'gpt-6.2-sol',
                   },
                 },
               ],
@@ -973,6 +975,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           });
           const db = isolated.db;
           databaseMock = vi.spyOn(database, 'getDatabase').mockReturnValue(db);
+          const {
+            configuration: { connectionId },
+          } = await readPlatformModelSettings(db);
+          await db`update allrice_model_connections set status='ready' where id=${connectionId}`;
+          await db`update allrice_model_catalog_entries set enabled=false where model='gpt-6-luna'`;
           const tenant = await createRunAuthorityFixture(db, {
             configure: false,
           });
@@ -1253,6 +1260,46 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               };
             },
           );
+          // Bridge the production model projection onto the pinned rc.2 Host's
+          // real control baseline. Other streams keep the existing A8 fixture.
+          async function* streamControl(
+            call: { scopeId: string; endpoint: string; args: unknown },
+            signal: AbortSignal,
+          ) {
+            const native = new nativeConnect(
+              host.origin.replace('http:', 'ws:') + '/api/remote.mux',
+              {
+                headers: { cookie: cookies, origin: host.origin },
+              },
+            );
+            const streamId = randomUUID();
+            try {
+              const replies = on(native, 'message', {
+                signal,
+                close: ['close'],
+              });
+              await once(native, 'open', { signal });
+              native.send(
+                JSON.stringify({
+                  type: 'open',
+                  streamId,
+                  endpoint: call.endpoint,
+                  payload: { args: call.args },
+                }),
+              );
+              for await (const [bytes] of replies) {
+                const frame = JSON.parse(bytes.toString('utf8'));
+                if (frame.streamId !== streamId) continue;
+                if (frame.type === 'error')
+                  throw Error('Fixture control denied');
+                if (frame.type === 'end') return;
+                if (frame.type === 'item')
+                  yield { scopeId: call.scopeId, value: frame.value };
+              }
+            } finally {
+              native.terminate();
+            }
+          }
           type NativeOpen = Parameters<
             typeof createProductionAccountCarrier
           >[0];
@@ -1282,6 +1329,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               async () =>
                 ({
                   host: hostKey,
+                  adapter: {
+                    provider: 'openai-codex',
+                    model: 'gpt-6.2-sol',
+                    accountModelSelection: { connectionId },
+                  },
                   jobId,
                   revoked: revoked.signal,
                   assertCurrent: async (
@@ -1330,6 +1382,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                         run: async () => ({
                           revoked: revoked.signal,
                           invokePage: sendNativeRpc,
+                          streamPage: streamControl,
                         }),
                         close: async () => {},
                       };
@@ -1367,13 +1420,17 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   (!selection.threadId || root.threadId === selection.threadId),
               );
               if (!target) throw Error('Missing fixture session');
+              modelCarrier?.setSelection?.(target);
               return { threadId: target.threadId, directory };
             },
             rpc: routeDEntryAccountWorkbenchRpc({
               task: runtime,
               async rpc(login, input, signal) {
                 const { endpoint, envelope } = input;
-                if (endpoint === 'session/modelCatalog')
+                if (
+                  endpoint === 'session/modelCatalog' ||
+                  endpoint === 'session/selectModel'
+                )
                   return modelCarrier!.rpc(login, input, signal);
                 const result = await page.request.post(
                   host.origin + '/api/' + endpoint,
@@ -1402,7 +1459,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 throw Error('Native fixture bundle unavailable');
               return new Uint8Array(await result.body());
             },
-            async mux({ incoming, send, signal }) {
+            async mux(socket) {
+              const { incoming, send, signal } = socket;
+              const control = new PassThrough({ objectMode: true });
+              const controlled = modelCarrier!.mux({
+                ...socket,
+                incoming: control,
+              });
+              void controlled.catch(() => {});
               const native = new nativeConnect(
                 host.origin.replace('http:', 'ws:') + '/api/remote.mux',
                 {
@@ -1419,8 +1483,18 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 });
                 await once(native, 'open', { signal });
                 const eventStreams = new Set<string>();
+                const controlStreams = new Set<string>();
                 const write = async () => {
                   for await (const frame of incoming) {
+                    if (
+                      frame.type === 'open' &&
+                      frame.endpoint === 'session/control'
+                    )
+                      controlStreams.add(frame.streamId);
+                    if (controlStreams.has(frame.streamId)) {
+                      control.write(frame);
+                      continue;
+                    }
                     if (frame.type === 'open' && frame.endpoint === '$events')
                       eventStreams.add(frame.streamId);
                     await new Promise<void>((resolve, reject) =>
@@ -1463,6 +1537,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 };
                 await Promise.race([write(), read()]);
               } finally {
+                control.end();
+                await controlled;
                 signal.removeEventListener('abort', stop);
                 await new Promise<void>((resolve) => {
                   if (native.readyState === nativeConnect.CLOSED)
@@ -1731,16 +1807,28 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           );
           const initialGeneration = await generation.jsonValue();
           expect(eventReadyFrames).toHaveLength(1);
-          // The actual rc.2 menu should receive its catalog through the
-          // account carrier. Catalog ingress confers no write authority.
+          // Exercise the stock rc.2 menu, request codec and control store.
           await page
             .getByRole('button', { name: /请选择模型|选择模型，当前/ })
             .click();
           await page.getByRole('menuitem', { name: /^模型/ }).click();
           await page
-            .getByRole('menuitemradio', { name: 'Workbench fixture' })
+            .getByRole('menuitemradio', { name: 'GPT-6.2 Sol' })
             .waitFor();
-          await page.keyboard.press('Escape');
+          expect(
+            await page
+              .getByRole('menuitemradio', { name: 'GPT-6 Luna' })
+              .count(),
+          ).toBe(0);
+          await page
+            .getByRole('menuitemradio', { name: 'GPT-6.1 Sol' })
+            .click();
+          await page
+            .getByRole('button', { name: /选择模型，当前.*GPT-6\.1 Sol/ })
+            .waitFor();
+          expect(
+            await db`select thread_id,model from allrice_d_entry_account_model_selections`,
+          ).toEqual([{ thread_id: threadId, model: 'gpt-6.1-sol' }]);
           expect(
             sendNativeRpc.mock.calls.some(
               ([call]) =>
@@ -1767,15 +1855,16 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await expect(
             requestModel('session/modelCatalog', { unexpected: true }),
           ).rejects.toThrow();
-          await expect(
-            requestModel('session/selectModel', {
-              request: {
-                sessionId: roots[0]!.nativeSessionId,
-                provider: 'account-workbench-fixture',
-                model: 'workbench-model',
-              },
-            }),
-          ).rejects.toMatchObject({ code: 'authorization_denied' });
+          const rejected = await requestModel('session/selectModel', {
+            request: {
+              sessionId: roots[0]!.nativeSessionId,
+              provider: 'openai-codex',
+              model: 'gpt-6-luna',
+            },
+          });
+          expect(await rejected.json()).toMatchObject({
+            result: { ok: false },
+          });
           expect(sendNativeRpc).toHaveBeenCalledTimes(catalogCalls);
           await page
             .getByRole('treeitem', { name: /数据分析.*个工作/ })
@@ -1792,6 +1881,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           expect(await states(queued.id)).toEqual([{ state: 'cancelled' }]);
           await page.evaluate(() => history.back());
           await editor(roots[0]!).waitFor();
+          await page
+            .getByRole('button', { name: /选择模型，当前.*GPT-6\.1 Sol/ })
+            .waitFor();
           await page.evaluate(() => history.forward());
           await editor(roots[1]!).waitFor();
           await editor(roots[1]!).fill('请整理这周的数据。');
@@ -1912,6 +2004,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           expect(eventReadyFrames[1]?.native).not.toEqual(
             eventReadyFrames[0]?.native,
           );
+          await page
+            .getByRole('treeitem', { name: /产品策划.*个工作/ })
+            .click();
+          await editor(roots[0]!).waitFor();
+          await page
+            .getByRole('button', { name: /选择模型，当前.*GPT-6\.1 Sol/ })
+            .waitFor();
           revoked.abort();
           await page.waitForURL(
             (url) => url.searchParams.get('openError') === 'denied',
