@@ -1932,6 +1932,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           }
           const artifacts = process.env.ALLRICE_COMPOSITION_TEST_ARTIFACT_DIR;
           if (artifacts) {
+            const viewport = page.viewportSize()!;
             for (const width of [1440, 390]) {
               await page.setViewportSize({
                 width,
@@ -1962,6 +1963,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 });
               }
             }
+            await page.setViewportSize(viewport);
           }
           expect(wire).toBeDefined();
           await page.evaluate(() => {
