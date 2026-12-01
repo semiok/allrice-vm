@@ -905,7 +905,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           let authorityStatus = 200;
           let holdReconnect = false;
           const exchanges: string[] = [];
-          const eventReadyFrames: unknown[] = [];
+          const eventReadyFrames: { native: unknown; projected: unknown }[] =
+            [];
           await new Promise<void>((resolve) =>
             listener.listen(0, '127.0.0.1', resolve),
           );
@@ -1303,7 +1304,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                         'type' in frame.value &&
                         frame.value.type === 'ready'
                       ) {
-                        eventReadyFrames.push(value);
+                        eventReadyFrames.push({
+                          native: frame.value,
+                          projected: value,
+                        });
                       }
                       if (value !== undefined)
                         await send(JSON.stringify({ ...frame, value }));
@@ -1666,7 +1670,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await editor(roots[1]!).waitFor();
           expect(sockets).toHaveLength(2);
           expect(eventReadyFrames).toHaveLength(2);
-          expect(eventReadyFrames[1]).not.toEqual(eventReadyFrames[0]);
+          for (const { native, projected } of eventReadyFrames)
+            expect(projected).toEqual(native);
+          expect(eventReadyFrames[1]?.native).not.toEqual(
+            eventReadyFrames[0]?.native,
+          );
           revoked.abort();
           await page.waitForURL(
             (url) => url.searchParams.get('openError') === 'denied',

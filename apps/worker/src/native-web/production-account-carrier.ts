@@ -15,7 +15,10 @@ import {
   requireDEntryAccountSessionChangeRoot,
   writeDEntryAccountSessionMetadata,
 } from '@allrice/database';
-import { REMOTE_EVENT_STREAM_PAYLOAD } from '@deepseek-ai/dsh-api-gateway/stream-protocol';
+import {
+  isRemoteEventClientId,
+  REMOTE_EVENT_STREAM_PAYLOAD,
+} from '@deepseek-ai/dsh-api-gateway/stream-protocol';
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
 import { clientRequestSchema } from '@deepseek-ai/dsh-client-connection';
 import { isRemoteJsonValue } from '@deepseek-ai/dsh-typert-protocol';
@@ -45,6 +48,11 @@ const jsonObject = z.record(z.string(), z.json());
 const jsonRows = z.array(jsonObject);
 const ids = z.array(z.string());
 const noArgs = z.strictObject({ args: z.strictObject({}) });
+const eventReady = z.strictObject({
+  type: z.literal('ready'),
+  clientId: z.string().refine(isRemoteEventClientId),
+  host: z.strictObject({ home: z.string() }),
+});
 const streamEndpoints = new Set([
   '$events',
   'session/control',
@@ -187,7 +195,7 @@ export function projectAccountCatalog(
     throw denied();
   }
   if (endpoint === '$events') {
-    if (frame.type === 'ready') return { type: 'ready' };
+    if (frame.type === 'ready') return eventReady.parse(frame);
     if (
       frame.type !== 'emit' ||
       typeof frame.event !== 'string' ||
