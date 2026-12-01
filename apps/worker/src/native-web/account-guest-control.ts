@@ -216,13 +216,30 @@ export async function apply(ctx: Context, config: Configuration) {
     });
   }
 
-  async function readSession(id: string, signal: AbortSignal) {
-    const response = await reverse('read-session', { id }, signal);
+  async function readSession(
+    id: string,
+    signal: AbortSignal,
+    peers?: readonly string[],
+  ) {
+    const response = await reverse('read-session', { id, peers }, signal);
     if (response.status === 404) return null;
     if (!response.ok) throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
-    const binding = (await response.json()) as DEntryEmployeeSessionBinding;
+    const { binding, peerEmployeeIds } = (await response.json()) as {
+      binding?: DEntryEmployeeSessionBinding;
+      peerEmployeeIds?: unknown;
+    };
     signal.throwIfAborted();
-    return { binding, revoked: closing.signal };
+    if (
+      binding?.nativeSessionId !== id ||
+      !Array.isArray(peerEmployeeIds) ||
+      !peerEmployeeIds.every(
+        (peer: unknown) =>
+          typeof peer === 'string' &&
+          /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(peer),
+      )
+    )
+      throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+    return { binding, peerEmployeeIds, revoked: closing.signal };
   }
 
   async function observeWrite(
