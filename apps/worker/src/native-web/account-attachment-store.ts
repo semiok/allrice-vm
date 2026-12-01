@@ -1,6 +1,7 @@
+import { constants } from 'node:fs';
 import { createRequire } from 'node:module';
 import { lstat, mkdir, mkdtemp, open, rename, rm } from 'node:fs/promises';
-import { dirname, isAbsolute, join, relative } from 'node:path';
+import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { FileAttachmentRef } from '@deepseek-ai/dsh-attachment';
 import type { LocalAttachmentStore as AttachmentStore } from '@deepseek-ai/dsh-attachment-local';
@@ -26,16 +27,34 @@ export default class AccountAttachmentStore extends LocalAttachmentStore {
   private async publish(ref: FileAttachmentRef, signal?: AbortSignal) {
     const target = this.fileHostPath(ref);
     const parent = dirname(target);
-    // Root-owned publication only. The writable employee trees are never a
-    // source or destination here. Returns no caller-controlled full path.
-    await mkdir(parent, { mode: 0o755, recursive: true });
-    const directory = await lstat(publication);
-    if (
-      !directory.isDirectory() ||
-      directory.uid !== 0 ||
-      directory.mode & 0o7022
-    )
+    // The worker uses /work's sealed volume. Each ancestor must be a
+    // directory on that exact volume and writable only by Guest root.
+    const work = await lstat('/work');
+    if (!work.isDirectory() || work.uid !== 0 || work.mode & 0o7022)
       throw Error('D_ENTRY_ATTACHMENT_PUBLICATION_DENIED');
+    const directories = ['/work'];
+    for (const segment of relative('/work', parent).split(sep)) {
+      const destination = join(directories.at(-1)!, segment);
+      try {
+        await mkdir(destination, { mode: 0o755 });
+      } catch (error) {
+        if (
+          !(error instanceof Error) ||
+          !('code' in error) ||
+          error.code !== 'EEXIST'
+        )
+          throw error;
+      }
+      const directory = await lstat(destination);
+      if (
+        !directory.isDirectory() ||
+        directory.uid !== 0 ||
+        directory.dev !== work.dev ||
+        directory.mode & 0o7022
+      )
+        throw Error('D_ENTRY_ATTACHMENT_PUBLICATION_DENIED');
+      directories.push(destination);
+    }
     const scratch = await mkdtemp(join(parent, '.upload-'));
     try {
       const staged = join(scratch, 'data');
@@ -51,11 +70,16 @@ export default class AccountAttachmentStore extends LocalAttachmentStore {
       }
       signal?.throwIfAborted();
       await rename(staged, target);
-      const destination = await open(parent, 'r');
-      try {
-        await destination.sync();
-      } finally {
-        await destination.close();
+      for (const path of directories.reverse()) {
+        const destination = await open(
+          path,
+          constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_DIRECTORY,
+        );
+        try {
+          await destination.sync();
+        } finally {
+          await destination.close();
+        }
       }
       return ref;
     } finally {

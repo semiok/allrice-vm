@@ -113,11 +113,22 @@ export const accountAttachmentQuerySchema = z.strictObject({
   name: z.string().max(255).optional(),
 });
 
-export const accountRpcSchema = z.strictObject({
-  accountId: UuidSchema,
-  endpoint: DEntryPageUnarySchema,
-  envelope: z.string().max(1024 * 1024),
-});
+const accountUnaryMaxEnvelopeBytes = 1024 * 1024;
+// rc.2 encodes raster attachments inside the prompt, separate from file upload.
+export const accountPromptMaxEnvelopeBytes = 8 * 1024 * 1024;
+export const accountRpcSchema = z
+  .strictObject({
+    accountId: UuidSchema,
+    endpoint: DEntryPageUnarySchema,
+    envelope: z.string().max(accountPromptMaxEnvelopeBytes),
+  })
+  .refine(({ endpoint, envelope }) => {
+    const limit =
+      endpoint === 'session/prompt'
+        ? accountPromptMaxEnvelopeBytes
+        : accountUnaryMaxEnvelopeBytes;
+    return new TextEncoder().encode(envelope).byteLength <= limit;
+  });
 
 export const accountStatusSchema = accountSocketQuerySchema.omit({
   organizationId: true,

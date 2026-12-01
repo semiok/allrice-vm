@@ -16,6 +16,7 @@ const { LlmAdapter } = await import(
 export const inject = [
   'agentPresets',
   'agents',
+  'attachments',
   'sessions',
   'workspaceRegistry',
   'sessionController',
@@ -60,7 +61,41 @@ class FixtureModel extends LlmAdapter {
       ),
       tools: tools.map(({ name }) => name),
     });
-    const text = 'stage-a-contract-reply';
+    let text = 'stage-a-contract-reply';
+    const content = messages.flatMap((message) => message.content);
+    if (
+      content.some(
+        (part) =>
+          part.type === 'text' &&
+          part.text === 'Stage A conversation attachment',
+      )
+    ) {
+      const seen = content.some(
+        (part) =>
+          part.type === 'text' &&
+          part.text.includes('stage-a-upload.txt') &&
+          part.text.includes('verbatim read-only copy'),
+      );
+      if (!seen || !content.some(({ type }) => type === 'image'))
+        throw Error('Native model input lost an attachment');
+      const { events } = await this.ctx.sessionController.inspect(
+        this.attachmentSession,
+      );
+      const accepted = events.findLast(
+        (event) => event.type === 'user/message',
+      );
+      const file = accepted?.data.content.find((part) => part.type === 'file');
+      if (!file || file.attachment.name !== 'stage-a-upload.txt')
+        throw Error('Native journal lost its immutable file reference');
+      const chunks = [];
+      for await (const bytes of this.ctx.attachments.readFileStream(
+        file.attachment,
+      ))
+        chunks.push(bytes);
+      if (Buffer.concat(chunks).toString() !== 'Stage A upload bytes')
+        throw Error('Native attachment bytes diverged');
+      text = 'stage-a-attachment-proof';
+    }
     yield { type: 'block-start', index: 0, blockType: 'text' };
     yield { type: 'text-delta', index: 0, text };
     yield { type: 'block-end', index: 0, block: { type: 'text', text } };
@@ -94,6 +129,7 @@ async function exercise(ctx, adapter, signal) {
   const create = (agentPreset) =>
     ctx.sessionController.create({ workspaceId: workspace.id, agentPreset });
   const a = await create('a0-employee-v1');
+  adapter.attachmentSession = a.sessionId;
   const standard = await ctx.sessionController.create({
     workspaceId: workspace.id,
     sessionId: a.sessionId,
@@ -315,6 +351,7 @@ async function exercise(ctx, adapter, signal) {
 export function apply(ctx) {
   ctx.effect(() => {
     const adapter = new FixtureModel();
+    adapter.ctx = ctx;
     const remove = ctx.llm.registerAdapter([provider], adapter);
     const stop = new AbortController();
     const signal = AbortSignal.any([stop.signal, AbortSignal.timeout(40_000)]);

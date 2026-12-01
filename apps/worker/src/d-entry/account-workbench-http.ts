@@ -11,6 +11,7 @@ import {
   accountBundleSchema,
   accountDirectorySchema,
   accountFramePrefix,
+  accountPromptMaxEnvelopeBytes,
   accountRpcSchema,
   accountSelectReceiptSchema,
   accountSelectSchema,
@@ -49,7 +50,7 @@ const inputs = {
   status: accountStatusSchema.extend({ organizationId }),
   retire: accountStatusSchema.extend({ organizationId }),
   select: accountSelectSchema.extend({ organizationId }),
-  rpc: accountRpcSchema.extend({ organizationId }),
+  rpc: accountRpcSchema.safeExtend({ organizationId }),
   'session-change': accountSessionChangeSchema,
   bundle: accountBundleSchema.extend({ organizationId }),
 };
@@ -185,13 +186,22 @@ async function readBody(
 }
 
 async function* attachmentBody(request: IncomingMessage, signal: AbortSignal) {
-  let size = 0;
-  for await (const chunk of request.iterator({ destroyOnReturn: false })) {
-    signal.throwIfAborted();
-    const bytes = Buffer.from(chunk as Uint8Array);
-    size += bytes.length;
-    if (size > accountAttachmentMaxBytes) throw denied();
-    yield bytes;
+  const cancel = () => {
+    if (!request.complete) request.destroy();
+  };
+  signal.throwIfAborted();
+  signal.addEventListener('abort', cancel, { once: true });
+  try {
+    let size = 0;
+    for await (const chunk of request.iterator({ destroyOnReturn: false })) {
+      signal.throwIfAborted();
+      const bytes = Buffer.from(chunk as Uint8Array);
+      size += bytes.length;
+      if (size > accountAttachmentMaxBytes) throw denied();
+      yield bytes;
+    }
+  } finally {
+    signal.removeEventListener('abort', cancel);
   }
 }
 
@@ -322,18 +332,21 @@ export function createDEntryAccountWorkbenchHandlers(
         const params = Object.fromEntries(url.searchParams);
         if (url.searchParams.size !== Object.keys(params).length)
           throw denied();
-        const { organizationId, accountId, ...fields } =
-          accountAttachmentQuerySchema
-            .extend({ organizationId, accountId: UuidSchema })
-            .parse(params);
+        const {
+          organizationId: organization,
+          accountId,
+          ...fields
+        } = accountAttachmentQuerySchema
+          .extend({ organizationId, accountId: UuidSchema })
+          .parse(params);
         const owner = dependencies.owner();
         if (!owner) throw unavailable();
         const { document, active, current } = await enter(
           owner,
           token,
-          organizationId,
+          organization,
           accountId,
-          signal,
+          AbortSignal.any([signal, AbortSignal.timeout(120_000)]),
         );
         const login = await current(active);
         if (!document.uploadAttachment) throw denied();
@@ -349,7 +362,9 @@ export function createDEntryAccountWorkbenchHandlers(
       }
       const body = await readBody(
         request,
-        operation === 'rpc' ? 2 * 1024 * 1024 : 16384 + 4096,
+        operation === 'rpc'
+          ? 2 * accountPromptMaxEnvelopeBytes + 4096
+          : 16384 + 4096,
         signal,
       );
       const owner = dependencies.owner();

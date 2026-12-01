@@ -250,11 +250,21 @@ suite('MET-299 Stage A public native upgrade contract', () => {
                 '/api/session/uploadFileBinary' &&
               response.request().method() === 'POST',
           );
-          await page.locator('input[type="file"]').setInputFiles({
-            name: 'stage-a-upload.txt',
-            mimeType: 'text/plain',
-            buffer: Buffer.from('Stage A upload bytes'),
-          });
+          await page.locator('input[type="file"]').setInputFiles([
+            {
+              name: 'stage-a-upload.txt',
+              mimeType: 'text/plain',
+              buffer: Buffer.from('Stage A upload bytes'),
+            },
+            {
+              name: 'stage-a-pixel.png',
+              mimeType: 'image/png',
+              buffer: Buffer.from(
+                'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4zcQOAAMAAQU0Nk5JAAAAAElFTkSuQmCC',
+                'base64',
+              ),
+            },
+          ]);
           // rc.2 closes the upload Worker after it consumes the receipt itself.
           // Assert the status here and exercise the actual receipt by sending.
           expect((await uploaded).status()).toBe(200);
@@ -271,7 +281,32 @@ suite('MET-299 Stage A public native upgrade contract', () => {
           await page
             .getByText('Stage A conversation attachment', { exact: true })
             .waitFor();
-          expect(carriers).toEqual(['/api/remote.mux']);
+          await page
+            .getByText('stage-a-attachment-proof', { exact: true })
+            .waitFor();
+          await page.reload();
+          await page.waitForFunction(
+            (id) => window.__allriceStageAContract?.hasSession(id),
+            passed.original.sessionId,
+          );
+          await page.evaluate(
+            (id) => window.__allriceStageAContract!.openSession(id),
+            passed.original.sessionId,
+          );
+          await page
+            .getByText('stage-a-attachment-proof', { exact: true })
+            .waitFor();
+          await page
+            .getByText('stage-a-upload.txt', { exact: true })
+            .first()
+            .waitFor();
+          await page.waitForFunction(() =>
+            [...document.images].some(
+              (image) =>
+                image.alt === 'stage-a-pixel.png' && image.naturalWidth === 1,
+            ),
+          );
+          expect(carriers).toEqual(['/api/remote.mux', '/api/remote.mux']);
           expect(page.frames()).toHaveLength(1);
         } finally {
           await browser.close();

@@ -109,8 +109,16 @@ export async function controlAccountWorkbench(
         const query = accountAttachmentQuerySchema
           .extend({ accountId: UuidSchema })
           .parse(exactProfileQuery(request.url));
+        const upload = await requestAccountAttachment(
+          input,
+          query,
+          request.body,
+        );
         return reply(
-          await requestAccountAttachment(input, query, request.body),
+          new Response(upload.body, {
+            status: upload.status,
+            headers: { 'content-type': 'application/json' },
+          }),
         );
       }
       case 'retire': {
