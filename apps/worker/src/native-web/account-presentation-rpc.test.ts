@@ -7,6 +7,7 @@ import type {
 import type { DEntryPrincipalControlScope } from '@allrice/d-entry-principal/types';
 import { writeDEntryAccountSessionMetadata } from '@allrice/database';
 import { expect, it, vi } from 'vitest';
+import { deferred } from '../d-entry/native-entry.fixture.js';
 import {
   accountThemeUpdateArgs,
   renameAccountSession,
@@ -80,8 +81,8 @@ function fixture() {
 it('joins native rename and commits its accepted title before acknowledging the native sequence', async () => {
   const f = fixture();
   const receipt = { title: 'New title', seq: 17 };
-  const nativeFinished = Promise.withResolvers<void>();
-  const commit = Promise.withResolvers<void>();
+  const nativeFinished = deferred<void>();
+  const commit = deferred<void>();
   f.invokePage.mockResolvedValueOnce({
     kind: 'page',
     endpoint: 'session/rename',
