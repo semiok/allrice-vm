@@ -569,7 +569,7 @@ export function createProductionAccountCarrier(
               async (scope, scopeId, active) => {
                 try {
                   if (renaming) {
-                    const title = await renameAccountSession(
+                    const { title, seq } = await renameAccountSession(
                       context,
                       native.host,
                       facts,
@@ -580,7 +580,7 @@ export function createProductionAccountCarrier(
                     );
                     await native.assertCurrent(context, active);
                     active.throwIfAborted();
-                    return encodeResult(rpcId, title, []);
+                    return encodeResult(rpcId, { title, seq }, []);
                   }
                   if (method === 'session/attachment') {
                     const result = await scope.invoke(
