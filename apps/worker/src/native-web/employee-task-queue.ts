@@ -149,6 +149,7 @@ export function createEmployeeTaskDispatcher(input: {
   } = input;
   const readOrigin = input.readOrigin ?? readDEntryEmployeeSessionOrigin;
   const gate = createDEntryEmployeeSessionGate(input.sessionNative);
+  const unofferedArms = new Map<string, DEntryTaskClaim>();
 
   async function guardedSend(
     task: DEntryTaskClaim,
@@ -257,13 +258,33 @@ export function createEmployeeTaskDispatcher(input: {
     checkpoint?: DEntryTaskCheckpoint,
     notAcceptedReceiptId?: string,
   ): Promise<boolean> {
-    const armed = await queue.arm(
-      host,
-      task,
-      checkpoint ? 'resume' : 'dispatch',
-      checkpoint,
-      notAcceptedReceiptId,
-    );
+    const armed = await queue
+      .arm(
+        host,
+        task,
+        checkpoint ? 'resume' : 'dispatch',
+        checkpoint,
+        notAcceptedReceiptId,
+      )
+      .catch((error: unknown) => {
+        // The write may have committed without its PG reply. No native call
+        // follows this error. Retain the original claim for an exact CAS.
+        if (!checkpoint)
+          unofferedArms.set(task.id, {
+            ...task,
+            attempt: {
+              attemptId: task.claimId,
+              operation: 'dispatch',
+              instanceId: host.instanceId,
+              leaseEpoch: host.leaseEpoch,
+              generation: host.generation,
+              receiptId: null,
+              messageId: null,
+              cursor: null,
+            },
+          });
+        throw error;
+      });
     if (!armed) return false;
     let invoked = false;
     try {
@@ -405,6 +426,25 @@ export function createEmployeeTaskDispatcher(input: {
     async dispatchOne(signal: AbortSignal) {
       const active = AbortSignal.any([lifetime, signal]);
       active.throwIfAborted();
+      for (const [id, ticket] of unofferedArms) {
+        const recorded = await queue.noteNoAcceptance(host, ticket, {
+          retryable: true,
+          receiptId: null,
+        });
+        if (!recorded) {
+          // A missing CAS can mean rollback, another generation, or a
+          // temporarily frozen writer. Only discard after a current read.
+          const same = (await queue.readActiveAttempts(host)).find(
+            (row) =>
+              row.id === id &&
+              row.claimId === ticket.claimId &&
+              row.attempt?.attemptId === ticket.claimId,
+          );
+          if (same && !same.noAcceptance && !same.attempt?.messageId)
+            return false;
+        }
+        unofferedArms.delete(id);
+      }
       const unaccepted = await queue.readUnacceptedDispatch(host);
       if (unaccepted?.noAcceptance)
         return settleUnacceptedDispatch(unaccepted, unaccepted.noAcceptance);

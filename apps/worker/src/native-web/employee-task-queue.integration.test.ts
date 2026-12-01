@@ -259,7 +259,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       createEmployeeTaskDispatcher({
         host: lease,
         lifetime: signal,
-        queue: createDEntryTaskQueue(db, fence),
+        queue,
         sessionNative,
         sessionAuthority: { dispatch },
         nativeInbox: { send, observe, resume },
@@ -817,6 +817,34 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       b.queue.reserve(b.initial),
     ]);
     expect(rows.map((row) => row?.id)).toEqual([original.id, other.id]);
+  }, 30_000);
+
+  it('reclaims an exact dispatch arm after its PG commit reply is lost before any native call', async () => {
+    const f = await setup();
+    await f.queue.configureAccount(f.initial.personId, 1);
+    const ticket = await f.prompt(f.a);
+    const worker = f.worker();
+    const arm = f.queue.arm.bind(f.queue);
+    vi.spyOn(f.queue, 'arm').mockImplementationOnce(async (...args) => {
+      expect(await arm(...args)).not.toBeNull();
+      throw Object.assign(Error('lost arm commit reply'), {
+        code: 'CONNECTION_CLOSED',
+      });
+    });
+
+    await expect(worker.dispatchOne(signal)).rejects.toMatchObject({
+      code: 'CONNECTION_CLOSED',
+    });
+    expect(await f.state(ticket.id)).toBe('dispatching');
+    expect(f.send).not.toHaveBeenCalled();
+    await expect(worker.dispatchOne(signal)).resolves.toBe(true);
+    expect(await f.state(ticket.id)).toBe('queued');
+    expect(f.send).not.toHaveBeenCalled();
+    await isolated.db`update allrice_d_entry_task_queue set eligible_at=clock_timestamp()
+      where id=${ticket.id}`;
+    await expect(worker.dispatchOne(signal)).resolves.toBe(true);
+    expect(f.send).toHaveBeenCalledOnce();
+    expect(await f.state(ticket.id)).toBe('running');
   }, 30_000);
 
   it('keeps watching other eligible work after recording an unconfirmed dispatch', async () => {
