@@ -9,11 +9,17 @@ import {
   mkdtempSync,
   realpathSync,
   renameSync,
+  rmdirSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  accountVolumeManifest,
+  accountVolumeManifestName,
+  checkAccountArtifactRoot,
+} from './prepare-account-launch.mjs';
 
 const MiB = 1024 ** 2;
 const source = fileURLToPath(
@@ -41,6 +47,7 @@ export async function buildAccountVolumes(output, workMiB) {
       'Account volume artifacts require Linux/arm64 and 512–4096 MiB',
     );
   const root = resolve(output);
+  checkAccountArtifactRoot(root);
   if (realpathSync(dirname(root)) !== dirname(root))
     throw Error(
       'Account volume publication needs a canonical parent directory',
@@ -57,7 +64,8 @@ export async function buildAccountVolumes(output, workMiB) {
     const run = (executable, args) =>
       execFileSync(executable, args, {
         env,
-        stdio: ['ignore', 'ignore', 'inherit'],
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'inherit'],
       });
     const probeContents = join(scratch, 'probe');
     mkdirSync(probeContents, { mode: 0o700 });
@@ -93,11 +101,27 @@ export async function buildAccountVolumes(output, workMiB) {
         '-L',
         label,
         '-E',
-        'root_owner=0:0,root_perms=' + perms + ',lazy_itable_init=0',
+        'root_owner=0:0,lazy_itable_init=0',
         ...(contents ? ['-d', contents] : []),
         path,
         String(size / 4096),
       ]);
+      // The guest release builder's e2fsprogs predates mke2fs root_perms.
+      // debugfs commands can fail without a nonzero exit, so read it back.
+      run('debugfs', ['-w', '-R', `set_inode_field / mode 004${perms}`, path]);
+      const inode = run('debugfs', ['-R', 'stat /', path]);
+      if (
+        !inode
+          .split('\n')
+          .some(
+            (line) =>
+              line.startsWith('Inode: 2 ') &&
+              line.includes('Type: directory') &&
+              line.includes('Mode:  ' + perms),
+          ) ||
+        !/^User:\s+0\s+Group:\s+0\b/m.test(inode)
+      )
+        throw Error('Account volume root inode verification failed');
       run('e2fsck', ['-f', '-n', path]);
       chmodSync(path, 0o444);
     }
@@ -108,15 +132,26 @@ export async function buildAccountVolumes(output, workMiB) {
     const probeDirectory = join(stage, '.mount-probe', probeSha256);
     mkdirSync(probeDirectory, { recursive: true, mode: 0o700 });
     renameSync(probeImage, join(probeDirectory, 'volume.ext4'));
-    // Refuse an occupied target. Publish only the checked images, from the
-    // same filesystem. A failure leaves no seal receipt for partial content.
+    const manifest =
+      JSON.stringify(accountVolumeManifest(workMiB, probeSha256, workSha256)) +
+      '\n';
+    const manifestPath = join(stage, accountVolumeManifestName);
+    writeFileSync(manifestPath, manifest, { mode: 0o444 });
+    chmodSync(manifestPath, 0o444);
+    // Reserve the name exclusively and replace only our own empty directory.
+    // Both images and their manifest become visible in one rename.
     mkdirSync(root, { mode: 0o700 });
-    renameSync(join(stage, '.mount-probe'), join(root, '.mount-probe'));
-    renameSync(work, join(root, 'empty-work.ext4'));
+    try {
+      renameSync(stage, root);
+    } catch (error) {
+      rmdirSync(root);
+      throw error;
+    }
     return {
       artifactRoot: root,
       probeSha256,
       workTemplate: { path: join(root, 'empty-work.ext4'), sha256: workSha256 },
+      manifestSha256: createHash('sha256').update(manifest).digest('hex'),
     };
   } finally {
     rmSync(scratch, { recursive: true, force: true });
