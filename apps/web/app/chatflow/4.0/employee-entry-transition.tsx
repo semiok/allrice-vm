@@ -87,7 +87,7 @@ export function EmployeeAccountOpening({
   return (
     <EmployeeEntryTransition>
       <EntryStatus
-        status="warming"
+        status="account-preparing"
         settled={false}
         retry={() => location.reload()}
       />

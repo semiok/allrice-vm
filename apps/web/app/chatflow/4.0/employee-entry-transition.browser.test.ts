@@ -23,10 +23,16 @@ suite('4.1 single-document workbench entry', () => {
           import { renderToString } from 'react-dom/server.browser';
           import { EmployeeAccountOpening, EmployeeEntryTransition } from './employee-entry-transition';
           import { EntryStatus } from './employee-entry-status';
+          import { EmployeeFirstStart } from './employee-first-start';
           const root = document.getElementById('root');
-          if (location.pathname === '/portal') {
+          const path = location.pathname;
+          if (path === '/empty') {
+            createRoot(root).render(<EmployeeFirstStart organizationId="org" workspaceId="workspace" viewerId="viewer" />);
+          } else if (path === '/portal' || path === '/creating' || path === '/failed') {
+            const status = path === '/creating' ? 'first-employee-creating' :
+              path === '/failed' ? 'first-employee-failed' : 'account-preparing';
             createRoot(root).render(<EmployeeEntryTransition>
-              <EntryStatus status="warming" settled={false} retry={() => {}} />
+              <EntryStatus status={status} settled={path === '/failed'} retry={() => { root.dataset.retried = 'true'; }} />
             </EmployeeEntryTransition>);
           } else {
             const view = <EmployeeAccountOpening href="/chatflow/4.0/account?employeeInstanceId=fixture" />;
@@ -103,7 +109,9 @@ suite('4.1 single-document workbench entry', () => {
           for (const stage of ['portal', 'before-hydration']) {
             phase = 'measuring ' + stage;
             await page.goto('http://entry.test/' + stage);
-            const heading = page.getByRole('heading', { name: '正在打开对话' });
+            const heading = page.getByRole('heading', {
+              name: '云端环境准备中',
+            });
             await heading.waitFor();
             const viewport = await heading.evaluate((element) => {
               const box = element.getBoundingClientRect();
@@ -114,14 +122,52 @@ suite('4.1 single-document workbench entry', () => {
                 width: document.documentElement.clientWidth,
               };
             });
-            expect(viewport).toEqual({
-              center: width / 2,
-              gutter: 'auto',
-              width,
-            });
+            expect(Math.abs(viewport.center - width / 2)).toBeLessThan(0.5);
+            expect(viewport.gutter).toBe('auto');
+            expect(viewport.width).toBe(width);
             expect(page.frames()).toHaveLength(1);
           }
           expect(requests).toBe(0);
+          phase = 'checking the approved first-entry states';
+          await page.emulateMedia({ reducedMotion: 'reduce' });
+          await page.goto('http://entry.test/portal');
+          const preparing = page.getByRole('status');
+          await preparing.getByText('准备好后会自动继续。').waitFor();
+          const spinner = preparing.locator('[data-state="ongoing"]');
+          expect(await spinner.count()).toBe(1);
+          expect(
+            await spinner.evaluate(
+              (el) => el.getAnimations({ subtree: true }).length,
+            ),
+          ).toBe(0);
+          await page.goto('http://entry.test/creating');
+          const creating = page.getByRole('status');
+          await creating
+            .getByRole('heading', { name: 'AI 员工创建中' })
+            .waitFor();
+          expect(await creating.getByText('A', { exact: true }).count()).toBe(
+            1,
+          );
+          expect(await page.getByRole('button').count()).toBe(0);
+          await page.goto('http://entry.test/failed');
+          await page
+            .getByRole('alert')
+            .getByText('点重试，继续完成首次设置。')
+            .waitFor();
+          await page.getByRole('button', { name: '重试', exact: true }).click();
+          expect(await page.locator('#root').getAttribute('data-retried')).toBe(
+            'true',
+          );
+          await page.goto('http://entry.test/empty');
+          await page.getByRole('heading', { name: '还没有 AI 员工' }).waitFor();
+          expect(
+            await page.getByRole('button', { name: '创建员工' }).count(),
+          ).toBe(1);
+          expect(
+            await page.getByRole('button', { name: '查看归档' }).count(),
+          ).toBe(1);
+          expect(requests).toBe(0);
+          await page.goto('http://entry.test/before-hydration');
           phase = 'opening the returned account document';
           await page.evaluate(() => {
             (

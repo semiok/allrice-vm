@@ -63,8 +63,8 @@ export function EmployeeFirstStart({
         aria-hidden={open || starting || undefined}
       >
         <section>
-          <h1>新建你的第一个员工</h1>
-          <p>给员工起个名字，建好后就能打开工作台。</p>
+          <h1>还没有 AI 员工</h1>
+          <p>创建员工后，就可以开始对话。</p>
           <div className={archiveStyles.newWorkActions}>
             <Button
               ref={createButton}
@@ -130,7 +130,7 @@ export function EmployeeFirstStart({
       {starting && (
         <EmployeeEntryTransition>
           <EntryStatus
-            status="warming"
+            status="account-preparing"
             settled={false}
             retry={() => location.reload()}
           />

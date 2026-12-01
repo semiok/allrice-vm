@@ -2,10 +2,15 @@
 
 import { useLayoutEffect, useRef } from 'react';
 import { Button, StateDot } from '@deepseek-ai/dsh-client-ui-primitives';
+import { employeeAccentStyle } from '../employee-navigation';
+import profileStyles from '../employee-profile-form.module.css';
 import styles from './employee-native-page.module.css';
 
 export type EmployeeEntryStatus =
   | 'warming'
+  | 'account-preparing'
+  | 'first-employee-creating'
+  | 'first-employee-failed'
   | 'accepted'
   | 'starting'
   | 'restarting'
@@ -25,6 +30,15 @@ export type EmployeeEntryStatus =
 
 const messages = {
   warming: ['正在打开对话', '马上就好。'],
+  'account-preparing': ['云端环境准备中', '准备好后会自动继续。'],
+  'first-employee-creating': [
+    'AI 员工创建中',
+    '正在创建第一段对话，完成后会自动打开。',
+  ],
+  'first-employee-failed': [
+    '暂时无法创建 AI 员工',
+    '点重试，继续完成首次设置。',
+  ],
   accepted: ['正在准备你的工作台', '准备好会自动打开对话。'],
   starting: ['正在启动工作台', '第一次启动需要一两分钟，留在这页就行。'],
   'waiting-for-capacity': [
@@ -80,16 +94,19 @@ export function EntryStatus({
     'opening',
   ].includes(status);
   const failedOpening = status === 'failed' || status === 'asset-timeout';
+  const failedCreation = status === 'first-employee-failed';
   const resumable =
     status === 'cancelled' ||
     status === 'restart-confirmation' ||
-    failedOpening;
+    failedOpening ||
+    failedCreation;
   const canReturn =
     status === 'failed' ||
     status === 'selection-unavailable' ||
     status === 'denied';
   const attention =
     failedOpening ||
+    failedCreation ||
     [
       'selection-unavailable',
       'sign-in',
@@ -102,6 +119,21 @@ export function EntryStatus({
       <section>
         <div role={attention ? 'alert' : 'status'} aria-atomic="true">
           {starting && <StateDot state="ongoing" size={28} />}
+          {status === 'account-preparing' && (
+            <div className={styles.setupIndicator}>
+              <StateDot state="ongoing" size={28} />
+            </div>
+          )}
+          {status === 'first-employee-creating' && (
+            <div className={styles.setupIndicator} aria-hidden="true">
+              <span
+                className={`${profileStyles.avatar} ${styles.setupAvatar}`}
+                style={employeeAccentStyle('AI 员工', 'blue')}
+              >
+                A
+              </span>
+            </div>
+          )}
           <h1>{title}</h1>
           <p>
             {status === 'waiting-for-capacity' &&

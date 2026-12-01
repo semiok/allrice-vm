@@ -23,6 +23,20 @@
   color: var(--ar-text-secondary);
 }
 
+.setupIndicator {
+  display: grid;
+  place-items: center;
+  height: 36px;
+  margin-block-end: var(--ar-space-4, 16px);
+}
+
+.setupIndicator .setupAvatar {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  font: var(--ar-font-heading);
+}
+
 .status .action {
   margin-top: 16px;
 }
