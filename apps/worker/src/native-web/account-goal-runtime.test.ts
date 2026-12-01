@@ -174,3 +174,69 @@ it('keeps a live Goal whose mutation arrived after the observer read the ticket'
   expect(queue.fenceGoalClose).toHaveBeenCalledWith(host, row, undefined, true);
   expect(invoke).not.toHaveBeenCalled();
 });
+
+it.each([undefined, '/goal pause'])(
+  'reads the concurrent native terminal without acknowledging a pause command (%s)',
+  async (line) => {
+    const { life, queue, invoke, runtime, row } = fixture();
+    const expected = { id: 'exact-goal', revision: 1 };
+    const mutation = {
+      scope: row.scope,
+      operation: 'create',
+      receiptId: 'mutation',
+      goalId: expected.id,
+      revision: expected.revision,
+      maxRounds: 2,
+      nextRound: 1,
+      mutationCursor: 4,
+    } as const;
+    const ticket = { ...row, mutation };
+    queue.listGoalActivations.mockResolvedValue([ticket]);
+    const reply = Promise.withResolvers<unknown>();
+    const observing = Promise.withResolvers<void>();
+    invoke.mockImplementation(async () => {
+      observing.resolve();
+      return reply.promise;
+    });
+
+    const observe = runtime.observe(life.signal, true);
+    await observing.promise;
+    const checkedPause = Promise.withResolvers<void>();
+    queue.readGoalActivationCurrent.mockImplementationOnce(async () => {
+      checkedPause.resolve();
+      return true;
+    });
+    const value = {
+      ...expected,
+      revision: 2,
+      phase: 'blocked',
+      activation: 'disarmed',
+    };
+    const pause = runtime.pause(
+      { sessionId: row.scope.loginSessionId } as RequestContext,
+      {
+        nativeSessionId: row.scope.nativeSessionId,
+        employeeInstanceId: row.scope.employeeInstanceId,
+      } as DEntryEmployeeSessionBinding,
+      expected,
+      life.signal,
+      line,
+    );
+    const result = line
+      ? expect(pause).rejects.toThrow()
+      : expect(pause).resolves.toEqual(value);
+    await checkedPause.promise;
+    reply.resolve({
+      receipt: {
+        scope: row.scope,
+        mutation,
+        acceptance: { kind: 'none' },
+        join: { receiptId: 'joined', joined: true },
+      },
+      value,
+    });
+    await Promise.all([result, observe]);
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(queue.fenceGoalClose).not.toHaveBeenCalled();
+  },
+);

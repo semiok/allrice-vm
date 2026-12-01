@@ -11,6 +11,7 @@ import type * as LinuxAccount from '@allrice/person-vm/linux-account-guest';
 import type { Context } from '@deepseek-ai/cordis';
 import type { PresetDefinition } from '@deepseek-ai/dsh-agent-preset-registry';
 import type * as NativeCommands from '@deepseek-ai/dsh-commands';
+import type * as NativeScope from '@deepseek-ai/dsh-scope';
 import type { SessionId } from '@deepseek-ai/dsh-session/types';
 import {
   accountEmployeePresetTools,
@@ -337,9 +338,22 @@ export async function apply(ctx: Context, config: Configuration) {
   });
   const goal = config.goalEnabled === true ? await enableGoal() : undefined;
   async function enableGoal() {
+    // rc.2 cannot prove disposal of an external child rolled back before it
+    // publishes its lifecycle events. The sealed account profile uses only
+    // continuable in-process providers for Goal families.
+    const subagents = ctx.get('subagents');
+    if (
+      subagents
+        ?.list()
+        .some((name) => !subagents.getProvider(name)?.prepareContinuable)
+    )
+      throw Error('D_ENTRY_ACCOUNT_GOAL_NOT_ADMITTED');
     const fromCli = createRequire(config.cliPath);
     const commands: typeof NativeCommands = await import(
       pathToFileURL(fromCli.resolve('@deepseek-ai/dsh-commands')).href
+    );
+    const scope: typeof NativeScope = await import(
+      pathToFileURL(fromCli.resolve('@deepseek-ai/dsh-scope')).href
     );
     return installAccountGoalGuest(ctx, {
       host,
@@ -347,6 +361,7 @@ export async function apply(ctx: Context, config: Configuration) {
       readSession,
       runLinux: guest.linux.run,
       parseCommand: commands.parseCommand,
+      carrierKeyOf: scope.carrierKeyOf,
       authorize(args, signal) {
         return goalControl('authorize-goal', args, signal);
       },

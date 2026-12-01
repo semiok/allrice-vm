@@ -599,6 +599,10 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
         });
       await store.publishReady(successor.key);
 
+      // Archive revokes execution, but the original retained-disk journal
+      // still has the only authority to finish the existing attributed Runs.
+      await f.db`update allrice_chat_sessions set archived_at=clock_timestamp()
+        where id=${f.a.address.threadId}`;
       const { candidates: retired } =
         await listDEntryRetiredGoalRunCandidates();
       const original = retired.find(

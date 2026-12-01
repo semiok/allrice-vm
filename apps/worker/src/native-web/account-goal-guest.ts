@@ -28,7 +28,7 @@ import type {
   GoalView,
 } from '@deepseek-ai/dsh-goal';
 import type { UserMessage } from '@deepseek-ai/dsh-llm';
-import { carrierKeyOf } from '@deepseek-ai/dsh-scope';
+import type { carrierKeyOf } from '@deepseek-ai/dsh-scope';
 import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session/types';
 import { assertNativeEmployeeAgent } from './employee-session-native.js';
 
@@ -492,6 +492,7 @@ export function installAccountGoalGuest(
     readSession: ReadSession;
     runLinux: RunLinux;
     parseCommand: typeof parseNativeCommand;
+    carrierKeyOf: typeof carrierKeyOf;
     authorize(request: MutationRequest, signal: AbortSignal): Promise<void>;
     authorizeRound(scope: DEntryGoalScope, signal: AbortSignal): Promise<void>;
     recordMutation(
@@ -732,7 +733,7 @@ export function installAccountGoalGuest(
     function ({ id, runId, local }) {
       // The native SDK uses the same carrier to recover the actual delegating
       // Agent, including external runs which have no Agent in the registry.
-      const parent = carrierKeyOf(this) as Agent | undefined;
+      const parent = input.carrierKeyOf(this) as Agent | undefined;
       if (!parent || ctx.agents.get(parent.id) !== parent) return;
       const activation = family(parent);
       if (local) activation?.childRegistrations.delete(id);
@@ -744,7 +745,11 @@ export function installAccountGoalGuest(
     'subagent/end',
     function ({ id, runId, stopReason }) {
       const child = childRuns.get(runId);
-      if (!child || child.id !== id || child.parent !== carrierKeyOf(this))
+      if (
+        !child ||
+        child.id !== id ||
+        child.parent !== input.carrierKeyOf(this)
+      )
         return;
       childRuns.delete(runId);
       // rc.2 uses error for handle teardown failure as well as execution

@@ -2941,7 +2941,24 @@ export class PersonVmService
         }
         // Revocation fences business admission, not cleanup of the exact
         // physical owner already selected under this same exclusive lease.
-        await this.cleanup(row, { ...lease, guard }, 'stop', stopNative);
+        await this.cleanup(
+          row,
+          { ...lease, guard },
+          'stop',
+          stopNative,
+          stopNative
+            ? undefined
+            : {
+                // Preserve the physical join even if the VM row advances
+                // before the account Host records retirement. This audit
+                // does not release the previous capacity charge.
+                audit: {
+                  requestId: randomUUID(),
+                  action: 'stop.owner-joined',
+                  result: 'succeeded',
+                },
+              },
+        );
       },
     );
   }

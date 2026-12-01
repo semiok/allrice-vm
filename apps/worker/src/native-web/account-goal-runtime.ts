@@ -41,6 +41,21 @@ const closeReply = z.strictObject({
 const roundReply = z
   .strictObject({ receipt: DEntryGoalRoundReceiptSchema })
   .nullable();
+const closedGoalValue = z.object({
+  id: z.string(),
+  revision: z.number().int().positive(),
+  activation: z.literal('disarmed'),
+  phase: z.enum(['paused', 'complete', 'blocked']),
+});
+
+function matchesPauseSuccessor(value: JsonValue, expected: GoalRef) {
+  const parsed = closedGoalValue.safeParse(value);
+  return parsed.success &&
+    parsed.data.id === expected.id &&
+    parsed.data.revision === expected.revision + 1
+    ? parsed.data.phase
+    : undefined;
+}
 
 /** One orchestrator per A3 Host. Network calls never run inside an A3 writer
  * callback. The durable reservation and native one-shot permit bracket writes
@@ -103,6 +118,16 @@ export function createAccountGoalRuntime({
       if (disposition !== 'revoke' || prior.disposition !== 'natural') {
         const result = await prior.result.catch(() => undefined);
         if (
+          result &&
+          prior.disposition === 'natural' &&
+          disposition === 'pause' &&
+          expected
+        ) {
+          const phase = matchesPauseSuccessor(result.value, expected);
+          if (phase === 'complete' || phase === 'blocked')
+            return { value: result.value };
+        }
+        if (
           result !== undefined &&
           prior.disposition === disposition &&
           prior.line === line
@@ -139,17 +164,7 @@ export function createAccountGoalRuntime({
       if (raw === null && disposition === 'natural') return;
       const { receipt, value, commandResult } = closeReply.parse(raw);
       if (!isDeepStrictEqual(receipt.scope, scope)) throw denied();
-      if (
-        pause &&
-        !z
-          .object({
-            id: z.literal(pause.expected.id),
-            revision: z.literal(pause.expected.revision + 1),
-            activation: z.literal('disarmed'),
-            phase: z.enum(['paused', 'complete', 'blocked']),
-          })
-          .safeParse(value).success
-      )
+      if (pause && !matchesPauseSuccessor(value, pause.expected))
         throw denied();
       // settleGoal persists positive evidence even while A5 is still
       // settling; the observer will recheck that evidence without re-playing.

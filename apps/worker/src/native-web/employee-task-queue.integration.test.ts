@@ -804,7 +804,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             (vm_id,person_id,organization_id,lease_epoch,request_id,action,result)
             values (${host.vmId},${host.personId},
               ${evidence === 'exact' ? host.organizationId : randomUUID()},
-              ${host.leaseEpoch},${auditId},'stop','succeeded')`;
+              ${host.leaseEpoch},${auditId},'stop.owner-joined','succeeded')`;
         }
       });
       const proof = {

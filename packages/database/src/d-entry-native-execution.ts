@@ -699,7 +699,7 @@ function retiredGoalRunRows(sql: JournalSql) {
     where r.state='running' and r.visibility='private' and r.execution_spec->>'generation'='4.0'
       and r.execution_spec->>'source'='dsh-native-goal' and e.payload->>'source'='dsh-native-attempt'
       and v.phase='running' and v.disk_retained and v.native_created and v.lease_owner is null
-      and t.archived_at is null and ${accountRunRootScope(sql, true)}
+      and ${accountRunRootScope(sql, true)}
   `;
 }
 

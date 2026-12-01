@@ -140,7 +140,7 @@ function terminalVmStopAudit(sql: ISql, key: DEntryAccountHostKey) {
   return sql`select request_id from person_vm_audit
     where vm_id=${key.vmId} and person_id=${key.personId} and organization_id=${key.organizationId}
       and lease_epoch=${key.leaseEpoch} and result='succeeded'
-      and action in ('stop','stop.upgrade','capacity.release')
+      and action in ('stop','stop.upgrade','stop.owner-joined','capacity.release')
     order by id desc limit 1`;
 }
 

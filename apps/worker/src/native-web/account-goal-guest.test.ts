@@ -12,7 +12,7 @@ import CommandRuntime, { parseCommand } from '@deepseek-ai/dsh-commands';
 import { GoalService } from '@deepseek-ai/dsh-goal';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { LlmAttemptId } from '@deepseek-ai/dsh-llm/brand';
-import { createScope, scopeTarget } from '@deepseek-ai/dsh-scope';
+import { carrierKeyOf, createScope, scopeTarget } from '@deepseek-ai/dsh-scope';
 import SessionStore, {
   SessionId,
   type SessionEvent,
@@ -144,6 +144,7 @@ async function fixture(
       throw Error('unexpected Linux operation');
     },
     parseCommand,
+    carrierKeyOf,
     authorize: async () => {},
     authorizeRound: async () => {},
     recordMutation: async () => {},
