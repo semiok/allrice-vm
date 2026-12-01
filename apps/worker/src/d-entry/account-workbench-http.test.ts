@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { createServer } from 'node:http';
+import { createServer, request } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import type { RequestContext } from '@allrice/contracts';
 import { DataAccessError } from '@allrice/database';
@@ -125,21 +125,21 @@ async function fixture(t: {
       }),
     });
   }
-  function upload(sessionId: string, authorization = bearer) {
+  function attachmentUrl(sessionId: string) {
     const query = new URLSearchParams({
       organizationId: scope.organizationId,
       accountId: scope.accountId,
       sessionId,
       name: 'fixture.bin',
     });
-    return fetch(
-      'http://' + host + '/internal/d-entry/account/attachment?' + query,
-      {
-        method: 'POST',
-        headers: { authorization, 'content-type': 'application/octet-stream' },
-        body: Uint8Array.from([0, 255, 1, 2]),
-      },
-    );
+    return 'http://' + host + '/internal/d-entry/account/attachment?' + query;
+  }
+  function upload(sessionId: string, authorization = bearer) {
+    return fetch(attachmentUrl(sessionId), {
+      method: 'POST',
+      headers: { authorization, 'content-type': 'application/octet-stream' },
+      body: Uint8Array.from([0, 255, 1, 2]),
+    });
   }
 
   function connect() {
@@ -159,6 +159,8 @@ async function fixture(t: {
     rpc,
     uploadAttachment,
     upload,
+    attachmentUrl,
+    bearer,
     post,
     connect,
     setConnected,
@@ -255,4 +257,51 @@ it('relays exact native upload bytes only for the admitted login and cutover', a
   f.freeze();
   expect((await f.upload(sessionId)).status).toBe(404);
   expect(f.uploadAttachment).toHaveBeenCalledOnce();
+});
+
+it('joins a stalled upload when access to its document is withdrawn', async (t) => {
+  const f = await fixture(t);
+  const read = Promise.withResolvers<void>();
+  const joined = Promise.withResolvers<void>();
+  f.uploadAttachment.mockImplementationOnce(
+    async (_context, _request, body) => {
+      try {
+        for await (const chunk of body) {
+          expect(chunk).toEqual(Buffer.from('first'));
+          read.resolve();
+        }
+      } finally {
+        joined.resolve();
+      }
+    },
+  );
+  const interrupted = Promise.withResolvers<Error>();
+  const sending = request(f.attachmentUrl(randomUUID()), {
+    method: 'POST',
+    headers: {
+      authorization: f.bearer,
+      'content-type': 'application/octet-stream',
+    },
+  });
+  t.onTestFinished(async () => {
+    sending.destroy();
+  });
+  sending.on('error', interrupted.resolve);
+  sending.write('first');
+  await read.promise;
+  f.revoke.abort();
+  expect(await interrupted.promise).toMatchObject({ code: 'ECONNRESET' });
+  await joined.promise;
+});
+
+it('admits large prompt envelopes while keeping the ordinary RPC budget', async (t) => {
+  const f = await fixture(t);
+  const envelope = JSON.stringify({ content: 'x'.repeat(2 * 1024 * 1024) });
+  expect(
+    (await f.post('rpc', { endpoint: 'session/prompt', envelope })).status,
+  ).toBe(200);
+  expect(
+    (await f.post('rpc', { endpoint: 'session/page', envelope })).status,
+  ).toBe(400);
+  expect(f.rpc).toHaveBeenCalledOnce();
 });
