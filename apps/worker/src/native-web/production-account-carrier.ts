@@ -257,6 +257,8 @@ export function createProductionAccountCarrier(
       scopeId: string;
       operations: number;
       revision: number;
+      owned: Set<string>;
+      sweep(signal: AbortSignal): Promise<void>;
       close(): Promise<void>;
     }>
   >();
@@ -456,8 +458,10 @@ export function createProductionAccountCarrier(
           ReturnType<typeof native.owner.acquirePrincipal> | undefined;
         let scope: DEntryPrincipalControlScope | undefined;
         let closing: Promise<void> | undefined;
+        let timer: ReturnType<typeof setInterval> | undefined;
         function close() {
           return (closing ??= (async () => {
+            if (timer) clearInterval(timer);
             authority.revoked.removeEventListener('abort', lost);
             scope?.revoked.removeEventListener('abort', lost);
             const settled = await Promise.allSettled([
@@ -488,7 +492,65 @@ export function createProductionAccountCarrier(
           scope.revoked.addEventListener('abort', lost, { once: true });
           authority.revoked.throwIfAborted();
           scope.revoked.throwIfAborted();
-          return { scope, scopeId, operations: 0, revision: 0, close };
+          const live = scope;
+          const record = {
+            scope: live,
+            scopeId,
+            operations: 0,
+            revision: 0,
+            owned: new Set<string>(),
+            async sweep(signal: AbortSignal) {
+              if (record.operations || closing || signal.aborted) return;
+              const revision = record.revision;
+              try {
+                const listed = await live.invokePage(
+                  {
+                    kind: 'page',
+                    scopeId,
+                    endpoint: 'terminal/list',
+                    args: { sessionId: target.nativeSessionId },
+                  },
+                  signal,
+                );
+                const ids = new Set(
+                  z
+                    .array(z.object({ id: z.string() }))
+                    .parse(listed.value)
+                    .map(({ id }) => id),
+                );
+                if (
+                  record.operations ||
+                  record.revision !== revision ||
+                  closing
+                )
+                  return;
+                for (const id of record.owned)
+                  if (!ids.has(id)) record.owned.delete(id);
+                if (!record.owned.size) await close();
+              } catch {
+                if (!signal.aborted)
+                  console.warn(
+                    '[d-entry-terminal] account terminal inventory unavailable',
+                  );
+              }
+            },
+            close,
+          };
+          let sweep: Promise<void> | undefined;
+          timer = setInterval(() => {
+            sweep ??= record
+              .sweep(
+                AbortSignal.any([
+                  authority.revoked,
+                  live.revoked,
+                  AbortSignal.timeout(5_000),
+                ]),
+              )
+              .finally(() => {
+                sweep = undefined;
+              });
+          }, 30_000).unref();
+          return record;
         } catch (error) {
           await close();
           throw error;
@@ -674,7 +736,7 @@ export function createProductionAccountCarrier(
             if (method !== request.endpoint) throw denied();
             if (isAccountTerminalEndpoint(method)) {
               try {
-                const { args, sessionId } = accountTerminalRequest(
+                const { args, sessionId, terminalId } = accountTerminalRequest(
                   method,
                   payload,
                   false,
@@ -709,39 +771,16 @@ export function createProductionAccountCarrier(
                   const active = AbortSignal.any([signal, scope.revoked]);
                   record.operations++;
                   record.revision++;
+                  if (method === 'terminal/create' && terminalId)
+                    record.owned.add(terminalId);
                   try {
-                    return await invoke(scope, scopeId, active);
+                    const result = await invoke(scope, scopeId, active);
+                    if (method === 'terminal/close' && terminalId)
+                      record.owned.delete(terminalId);
+                    return result;
                   } finally {
                     record.operations--;
-                    if (!record.operations && !active.aborted) {
-                      const revision = record.revision;
-                      try {
-                        const listed = await scope.invokePage(
-                          {
-                            kind: 'page',
-                            scopeId,
-                            endpoint: 'terminal/list',
-                            args: { sessionId },
-                          },
-                          active,
-                        );
-                        if (
-                          Array.isArray(listed.value) &&
-                          !listed.value.length &&
-                          record.operations === 0 &&
-                          record.revision === revision
-                        ) {
-                          // Close marks the scope closed synchronously before
-                          // joining native resources. No new input is admitted.
-                          await record.close();
-                        }
-                      } catch {
-                        if (!active.aborted)
-                          console.warn(
-                            '[d-entry-terminal] account terminal inventory unavailable',
-                          );
-                      }
-                    }
+                    await record.sweep(active);
                   }
                 }
                 return await use(context, target.proof, signal, invoke);
@@ -895,6 +934,7 @@ export function createProductionAccountCarrier(
                 terminalUplink?: boolean;
               }
             >();
+            const retiredTerminals = new Set<string>();
             const send = (value: unknown, assertObserved?: () => void) =>
               socket.send(JSON.stringify(value), assertObserved);
             try {
@@ -902,6 +942,7 @@ export function createProductionAccountCarrier(
                 signal.throwIfAborted();
                 if (frame.type !== 'open') {
                   const stream = streams.get(frame.streamId);
+                  if (!stream && retiredTerminals.has(frame.streamId)) continue;
                   if (frame.type === 'cancel') stream?.stop.abort();
                   else if (frame.type === 'item' && !stream?.terminalUplink)
                     throw denied();
@@ -926,7 +967,12 @@ export function createProductionAccountCarrier(
                   continue;
                 }
                 const { streamId, endpoint, payload } = frame;
-                if (streams.has(streamId) || streams.size >= 64) throw denied();
+                if (
+                  streams.has(streamId) ||
+                  retiredTerminals.has(streamId) ||
+                  streams.size >= 64
+                )
+                  throw denied();
                 const streamStop = new AbortController();
                 const child = AbortSignal.any([signal, streamStop.signal]);
                 const record: {
@@ -934,6 +980,7 @@ export function createProductionAccountCarrier(
                   joined: Promise<void>;
                   input?: (frame: DEntryPageInput) => Promise<void>;
                   terminalUplink: boolean;
+                  reportLoss?: boolean;
                 } = {
                   stop: streamStop,
                   joined: Promise.resolve(),
@@ -973,7 +1020,10 @@ export function createProductionAccountCarrier(
                             if (next.bindingRef !== target.bindingRef)
                               throw denied();
                           },
-                          (error) => streamStop.abort(error),
+                          (error) => {
+                            record.reportLoss = true;
+                            streamStop.abort(error);
+                          },
                         );
                         try {
                           const stream = scope.streamPage(
@@ -1316,16 +1366,27 @@ export function createProductionAccountCarrier(
                     },
                   ).finally(() => authority?.close());
                 })().catch(async (error: unknown) => {
-                  if (!child.aborted)
+                  if (!child.aborted || (record.reportLoss && !signal.aborted))
                     await send({
                       type: 'error',
                       streamId,
-                      error: pageRemoteFailure(error),
+                      error: pageRemoteFailure(
+                        record.reportLoss ? denied() : error,
+                      ),
                     });
                 });
                 record.joined = joined;
                 streams.set(streamId, record);
-                const done = () => streams.delete(streamId);
+                const done = () => {
+                  streams.delete(streamId);
+                  if (record.terminalUplink) {
+                    retiredTerminals.add(streamId);
+                    if (retiredTerminals.size > 256)
+                      retiredTerminals.delete(
+                        retiredTerminals.values().next().value!,
+                      );
+                  }
+                };
                 void joined.then(done, (error: unknown) => {
                   done();
                   stop.abort(error);

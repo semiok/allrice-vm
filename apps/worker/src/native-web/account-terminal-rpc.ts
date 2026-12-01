@@ -32,7 +32,15 @@ export function accountTerminalRequest(
     .parse(envelope.args);
   const sessionId = 'agentId' in args ? args.agentId : args.sessionId;
   if (!sessionId || sessionId.length > 256) throw denied();
-  return { args, sessionId };
+  const terminalId =
+    endpoint === 'terminal/create'
+      ? z
+          .object({ request: z.object({ id: z.string().min(1).max(128) }) })
+          .parse(args).request.id
+      : endpoint === 'terminal/close'
+        ? z.object({ id: z.string().min(1).max(128) }).parse(args).id
+        : undefined;
+  return { args, sessionId, terminalId };
 }
 
 const input = z.discriminatedUnion('type', [
