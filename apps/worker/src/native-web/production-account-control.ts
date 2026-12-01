@@ -917,20 +917,23 @@ export function createProductionStageAAccountControl(input: {
         const roster = await getDatabase().begin((tx) =>
           readCurrentPersonVmWakeRoster(tx, host, active),
         );
-        const adapter = await input.prepareGuestModelAdapter(host, active);
-        if (
-          !roster ||
-          entries.has(host.personId) ||
-          Boolean(adapter.accountModelSelection) !==
-            Boolean(recovered.data.modelSelection)
-        )
-          throw unavailable();
+        const { accountModelSelection, ...adapter } =
+          await input.prepareGuestModelAdapter(host, active);
+        if (!roster || entries.has(host.personId)) throw unavailable();
         const entry: Entry = {
           unpublished: true,
           host,
           web,
           job,
-          adapter,
+          adapter: {
+            ...adapter,
+            // An earlier retained Guest can still be adopted. Only a Guest
+            // that was launched with this control supports model sync.
+            ...(recovered.data.modelSelection &&
+              accountModelSelection && {
+                accountModelSelection,
+              }),
+          },
           secret: recovered.data.secret,
           stop: new AbortController(),
           profiles: new Map(
