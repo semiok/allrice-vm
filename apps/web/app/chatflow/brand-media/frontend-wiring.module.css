@@ -114,31 +114,6 @@
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-/* Approved in-capability picker card and bottom actions. */
-.picker {
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-  min-height: 100%;
-}
-.selectionCard {
-  display: grid;
-  grid-template-columns: 1fr;
-  gap: 4px;
-  padding: 14px;
-  border: 1px solid var(--dsw-alias-border-l4);
-  border-radius: 12px;
-}
-.selectionCard p {
-  margin: 0 0 0 24px;
-}
-.pickerFooter {
-  margin-top: auto;
-  display: flex;
-  justify-content: flex-end;
-  gap: 8px;
-  padding-top: 14px;
-}
 /* Approved Monday-Sunday natural week rows. */
 .calendar {
   border-top: 1px solid var(--dsw-alias-border-l4);

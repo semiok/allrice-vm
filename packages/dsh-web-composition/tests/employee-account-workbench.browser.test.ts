@@ -65,6 +65,26 @@ import {
 } from './fixtures/account-brand-media-browser';
 
 import { brandMediaRelease } from '@allrice/contracts';
+import { AsyncLocalStorage } from 'node:async_hooks';
+
+// Substitute only Next's request-local Cookie transport. The Web routes use
+// the real authentication adapter, opaque session token and PostgreSQL rows.
+const browserCookie = vi.hoisted(() => ({
+  get: (): string | undefined => undefined,
+}));
+vi.mock('next/headers', () => ({
+  async cookies() {
+    return {
+      get(name: string) {
+        const value = browserCookie.get();
+        if (name === 'allrice_session' && value) return { value };
+        return undefined;
+      },
+    };
+  },
+}));
+const accountCookie = new AsyncLocalStorage<string>();
+browserCookie.get = () => accountCookie.getStore();
 
 declare global {
   interface Window {
@@ -1668,11 +1688,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 );
               }
               if (
-                await serveAccountBrandMedia(
-                  url,
-                  request,
-                  response,
+                await accountCookie.run(
                   session === token ? login.token : '',
+                  () => serveAccountBrandMedia(url, request, response),
                 )
               )
                 return;

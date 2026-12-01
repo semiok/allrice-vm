@@ -27,7 +27,6 @@ import {
 } from '@allrice/contracts';
 import {
   DataAccessError,
-  addEmployeeInstanceModule,
   createChatSession,
   createEmployeeInstance,
   ensureDEntryNativeRoot,

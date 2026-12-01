@@ -1,10 +1,9 @@
-import { AsyncLocalStorage } from 'node:async_hooks';
 import { readFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { Locator, Page } from 'playwright-core';
-import { expect, vi } from 'vitest';
+import { expect } from 'vitest';
 import {
   GET as readModules,
   POST as addModule,
@@ -21,32 +20,12 @@ import { POST as upload } from '../../../../apps/web/app/api/v1/d-entry/panels/[
 import { GET as preview } from '../../../../apps/web/app/api/v1/workbench/files/[id]/preview/route';
 import { GET as download } from '../../../../apps/web/app/api/v1/workbench/files/[id]/download/route';
 
-// Substitute only Next's request-local Cookie transport. The Web routes use
-// the real authentication adapter, opaque session token and PostgreSQL rows.
-const browserCookie = vi.hoisted(() => ({
-  get: (): string | undefined => undefined,
-}));
-vi.mock('next/headers', () => ({
-  async cookies() {
-    return {
-      get(name: string) {
-        const value = browserCookie.get();
-        if (name === 'allrice_session' && value) return { value };
-        return undefined;
-      },
-    };
-  },
-}));
-const accountCookie = new AsyncLocalStorage<string>();
-browserCookie.get = () => accountCookie.getStore();
-
 // The account harness forwards these same-origin requests to the actual Web
 // routes. A directly connected rc.2 Guest never receives the business request.
 export async function serveAccountBrandMedia(
   url: URL,
   incoming: IncomingMessage,
   outgoing: ServerResponse,
-  cookie: string,
 ) {
   const panel =
     /^\/api\/v1\/d-entry\/panels\/([^/]+)\/(modules|brand-media(?:\/workspace(?:\/(?:context|events|files))?)?)$/.exec(
@@ -77,7 +56,7 @@ export async function serveAccountBrandMedia(
     body: chunks.length ? Buffer.concat(chunks) : undefined,
     signal: active.signal,
   });
-  const response = await accountCookie.run(cookie, () => {
+  const dispatch = () => {
     if (panel) {
       const route = {
         params: Promise.resolve({ panelEmployeeInstanceId: panel[1]! }),
@@ -106,7 +85,8 @@ export async function serveAccountBrandMedia(
     const route = { params: Promise.resolve({ id: (catalog ?? file)![1]! }) };
     if (catalog) return readCatalog(request, route);
     return (file![2] === 'preview' ? preview : download)(request, route);
-  });
+  };
+  const response = await dispatch();
   if (active.signal.aborted) {
     await response.body?.cancel();
     return true;

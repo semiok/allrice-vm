@@ -2,8 +2,9 @@ import type { Context } from '@deepseek-ai/cordis';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   BrandMediaPluginPicker,
-  useBrandMediaEntry,
-} from '../../../apps/web/app/chatflow/brand-media/frontend-wiring';
+  createBrandMediaModuleClient,
+  useBrandMediaModuleEntry,
+} from '../../../apps/web/app/chatflow/brand-media/frontend-module-entry';
 import { useEmployeeCapabilitiesPluginLayer } from '../../../apps/web/app/chatflow/employee-capabilities-panel';
 import { useCapabilityEscape } from '../../../apps/web/app/chatflow/use-capability-escape';
 import { EmployeePluginSection } from '../../../apps/web/app/chatflow/employee-capability-presentation';
@@ -365,7 +366,13 @@ function AccountBrandMediaPicker({
     () => AbortSignal.any([selection.signal, active]),
     [selection.signal, active],
   );
-  const controller = useBrandMediaEntry(scope, lifetime, close);
+  const client = useMemo(() => createBrandMediaModuleClient(scope), [scope]);
+  const controller = useBrandMediaModuleEntry(
+    threadId,
+    client,
+    lifetime,
+    close,
+  );
   const picker = useRef<HTMLElement>(null);
   useCapabilityEscape(picker, true, () => {
     if (!controller.busy) close();
