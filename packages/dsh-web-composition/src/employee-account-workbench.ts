@@ -449,20 +449,12 @@ export function bindEmployeeAccountWorkbench(
         bindEmployeeDelegationCard(
           native,
           port.readDelegation,
-          (target) => {
-            if (
-              port.getDirectory()?.workspace.workspaceId === target.workspaceId
-            )
+          ({ workspaceId, employeeInstanceId, threadId }) => {
+            const target = { workspaceId, employeeInstanceId, threadId };
+            if (port.getDirectory()?.workspace.workspaceId === workspaceId)
               select(target, false);
             else
-              location.assign(
-                '/chatflow/4.0?' +
-                  new URLSearchParams({
-                    workspaceId: target.workspaceId,
-                    employeeInstanceId: target.employeeInstanceId,
-                    threadId: target.threadId,
-                  }),
-              );
+              location.assign('/chatflow/4.0?' + new URLSearchParams(target));
           },
           active,
         );
