@@ -834,6 +834,35 @@ suite(
       ).toEqual([]);
     });
 
+    it('classifies a disk-pool SQL close failure as unconfirmed cleanup', async () => {
+      const failure = Error('disk-pool connection close acknowledgement lost');
+      const io = new PostgresPersonVmStore(() => {
+        const sql = openWorker();
+        const close = sql.end.bind(sql);
+        sql.end = async (options) => {
+          await close(options);
+          throw failure;
+        };
+        return sql;
+      });
+      const namespace = randomUUID();
+      await expect(
+        io
+          .diskPoolLocks(namespace)
+          .withLock('fill', signal(), async (lease) => {
+            await lease.assertOwned();
+          }),
+      ).rejects.toMatchObject({
+        code: 'CLEANUP_INCOMPLETE',
+        cause: { errors: [failure] },
+      });
+      await expect(
+        store
+          .diskPoolLocks(namespace)
+          .withLock('fill', signal(), async () => 'acquired'),
+      ).resolves.toBe('acquired');
+    });
+
     it.each(['join', 'cancel'] as const)(
       'a first workbench can %s the exact offline preparation across dedicated PG sessions',
       async (scenario) => {

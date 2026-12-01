@@ -1114,6 +1114,30 @@ it('preserves a reservation through a lost fill SQL connection and does not star
   );
 });
 
+it.each([false, true])(
+  'preserves exact attach cancellation after stock retirement, detach fails=%s',
+  async (detachFails) => {
+    const f = await fixture();
+    const stop = new AbortController();
+    const reason = Error('synthetic attach cancelled');
+    f.platform.unsafeMount = detachFails;
+    const mount = f.platform.mountDisk.bind(f.platform);
+    vi.spyOn(f.platform, 'mountDisk').mockImplementationOnce(async (ref) => {
+      await mount(ref);
+      stop.abort(reason);
+      throw new PersonVmError('PROVIDER_FAILED', { cause: reason });
+    });
+    const work = f.pool.refill(stop.signal);
+    if (detachFails) {
+      await expect(work).rejects.toMatchObject({ code: 'CLEANUP_INCOMPLETE' });
+      expect(f.platform.destroyed).toHaveLength(0);
+    } else {
+      await expect(work).rejects.toBe(reason);
+      expect(f.platform.destroyed).toHaveLength(1);
+    }
+  },
+);
+
 it('joins an aborted fill to real detach and reports an unconfirmed detach as a durable maintenance problem', async () => {
   const f = await fixture();
   const entered = gate(),

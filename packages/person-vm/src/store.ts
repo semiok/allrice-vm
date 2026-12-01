@@ -589,15 +589,33 @@ export class PostgresPersonVmStore implements PersonVmStore {
           active.throwIfAborted();
           return result;
         } finally {
+          const errors: unknown[] = [];
           try {
-            if (locked && !session.connectionFailure)
-              await session.query(
+            if (locked && !session.connectionFailure) {
+              const [released] = await session.query(
                 () =>
-                  sql`select pg_advisory_unlock(hashtextextended(${key},0))`,
+                  sql`select pg_advisory_unlock(hashtextextended(${key},0)) as unlocked`,
               );
-          } finally {
-            await session.end();
+              if (released?.unlocked !== true)
+                throw Error(
+                  'Physical disk-pool lock release was not confirmed',
+                );
+            }
+          } catch (error) {
+            errors.push(error);
           }
+          try {
+            await session.end();
+          } catch (error) {
+            errors.push(error);
+          }
+          if (errors.length)
+            throw new PersonVmError('CLEANUP_INCOMPLETE', {
+              cause: new AggregateError(
+                errors,
+                'Physical disk-pool lock cleanup failed',
+              ),
+            });
         }
       },
     };

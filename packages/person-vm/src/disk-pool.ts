@@ -579,6 +579,7 @@ export class PersonVmDiskPool {
         this.capacityDeferred(error.capacity);
       const yielding = error instanceof DiskPoolForegroundDeferred;
       let confirmedYield = yielding && !mayHaveStorage;
+      let cancelledAndRetired = false;
       let first = error;
       if (!fill.ownerSignal.aborted) {
         const canRetire =
@@ -612,6 +613,11 @@ export class PersonVmDiskPool {
               fill.ownerSignal,
             );
             confirmedYield = yielding;
+            cancelledAndRetired =
+              active.aborted &&
+              error instanceof PersonVmError &&
+              error.code === 'PROVIDER_FAILED' &&
+              error.cause === active.reason;
           } else {
             await this.advanceStock(
               reservation,
@@ -639,7 +645,7 @@ export class PersonVmDiskPool {
         (first instanceof PersonVmError && first.code === 'CLEANUP_INCOMPLETE')
       )
         incomplete(first);
-      if (active.aborted) throw first;
+      if (active.aborted) throw cancelledAndRetired ? active.reason : first;
       this.observe({
         event: yielding ? 'foreground-deferred' : 'fill-deferred',
       });

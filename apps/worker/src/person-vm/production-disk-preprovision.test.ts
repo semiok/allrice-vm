@@ -4,7 +4,10 @@ import {
   PersonVmError,
   type PersonVmDiskPreparationTarget,
 } from '@allrice/person-vm';
-import { startProductionDiskPreprovision } from './production-disk-preprovision.js';
+import {
+  startProductionAccountDiskPoolRefill,
+  startProductionDiskPreprovision,
+} from './production-disk-preprovision.js';
 
 type Input = Parameters<typeof startProductionDiskPreprovision>[0];
 type Feed = ReturnType<Input['openFeed']>;
@@ -23,6 +26,73 @@ function latch() {
   });
   return { promise, resolve };
 }
+
+it('joins the active anonymous refill before confirming pause or close', async () => {
+  const hold = latch();
+  let active: AbortSignal | undefined;
+  const refill = vi.fn(async (signal: AbortSignal) => {
+    active = signal;
+    await hold.promise;
+  });
+  const owner = startProductionAccountDiskPoolRefill({
+    lifetime: new AbortController().signal,
+    refill,
+    observe: vi.fn(),
+  });
+  try {
+    expect(refill).toHaveBeenCalledOnce();
+    const paused = vi.fn();
+    const pausing = owner.pause(new AbortController().signal).then(paused);
+    const settled = vi.fn();
+    const closing = owner.close().then(settled);
+    expect(active?.aborted).toBe(true);
+    await Promise.resolve();
+    expect(paused).not.toHaveBeenCalled();
+    expect(settled).not.toHaveBeenCalled();
+    hold.resolve();
+    await Promise.all([pausing, closing]);
+    expect(paused).toHaveBeenCalledOnce();
+    expect(settled).toHaveBeenCalledOnce();
+  } finally {
+    hold.resolve();
+    await owner.close();
+  }
+});
+
+it('does not restart refill after an unconfirmed account pool cleanup', async () => {
+  const failure = new PersonVmError('CLEANUP_INCOMPLETE');
+  const refill = vi.fn(async () => {
+    throw failure;
+  });
+  const observe = vi.fn();
+  const owner = startProductionAccountDiskPoolRefill({
+    lifetime: new AbortController().signal,
+    refill,
+    observe,
+  });
+  await expect(owner.close()).rejects.toBe(failure);
+  expect(refill).toHaveBeenCalledOnce();
+  expect(observe).toHaveBeenCalledExactlyOnceWith('cleanup-incomplete');
+});
+
+it('preserves an independent pool-lock error after host close cancels the refill', async () => {
+  const hold = latch();
+  const failure = Error('pool SQL session failed to close');
+  const observe = vi.fn();
+  const owner = startProductionAccountDiskPoolRefill({
+    lifetime: new AbortController().signal,
+    async refill() {
+      await hold.promise;
+      throw failure;
+    },
+    observe,
+  });
+  const closing = owner.close();
+  hold.resolve();
+  await expect(closing).rejects.toBe(failure);
+  await expect(owner.pause(new AbortController().signal)).rejects.toBe(failure);
+  expect(observe).toHaveBeenCalledExactlyOnceWith('cleanup-incomplete');
+});
 
 function target(personId: string): PersonVmDiskPreparationTarget {
   return {

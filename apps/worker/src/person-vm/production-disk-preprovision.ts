@@ -1,3 +1,4 @@
+import { addAbortListener } from 'node:events';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { sameDEntryIdentity } from '@allrice/contracts';
 import type {
@@ -64,6 +65,89 @@ function vmError<Code extends PersonVmError['code']>(
   code: Code,
 ): error is PersonVmError & { code: Code } {
   return error instanceof PersonVmError && error.code === code;
+}
+
+/** Stock for the first account open is anonymous. Refill needs no employee
+ * roster, personal lease, or authority LISTEN connection. */
+export function startProductionAccountDiskPoolRefill(input: {
+  lifetime: AbortSignal;
+  refill(signal: AbortSignal): Promise<void>;
+  observe(event: 'prepare-failed' | 'cleanup-incomplete'): void;
+}) {
+  const stop = new AbortController();
+  const signal = AbortSignal.any([input.lifetime, stop.signal]);
+  let paused = false;
+  let current: Promise<void> | undefined;
+  let failedClose: { error: unknown } | undefined;
+  async function refill() {
+    try {
+      await input.refill(signal);
+    } catch (error) {
+      if (
+        signal.aborted &&
+        (error === signal.reason ||
+          (error instanceof Error &&
+            error.name === 'AbortError' &&
+            error.cause === signal.reason))
+      )
+        return;
+      if (signal.aborted || vmError(error, 'CLEANUP_INCOMPLETE')) {
+        failedClose = { error };
+        throw error;
+      }
+      input.observe('prepare-failed');
+    }
+  }
+  const work = (async () => {
+    while (!signal.aborted) {
+      if (!paused) {
+        current = refill();
+        try {
+          await current;
+        } finally {
+          current = undefined;
+        }
+      }
+      if (!signal.aborted)
+        await sleep(scanMs, undefined, { signal, ref: false }).catch(
+          (error: unknown) => {
+            if (!signal.aborted) throw error;
+          },
+        );
+    }
+  })();
+  void work.catch(() => input.observe('cleanup-incomplete'));
+  return {
+    async pause(wait: AbortSignal) {
+      wait.throwIfAborted();
+      paused = true;
+      if (failedClose) throw failedClose.error;
+      if (!current) return;
+      const refill = current;
+      await new Promise<void>((resolve, reject) => {
+        const abort = addAbortListener(wait, () => reject(wait.reason));
+        const finish = () => abort[Symbol.dispose]();
+        void refill.then(
+          () => {
+            finish();
+            resolve();
+          },
+          (error: unknown) => {
+            finish();
+            reject(error);
+          },
+        );
+      });
+      wait.throwIfAborted();
+    },
+    resume() {
+      paused = false;
+    },
+    close() {
+      stop.abort();
+      return work;
+    },
+  };
 }
 
 /** The Host owns this scanner. Its only mutating dependency is the offline
