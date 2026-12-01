@@ -34,6 +34,34 @@ type NativeTaskPorts = Omit<
   'host' | 'queue' | 'lifetime' | 'scheduleAuthority'
 >;
 
+export function retryableAccountQueueConnection(error: unknown): boolean {
+  if (
+    error instanceof AggregateError &&
+    error.message === 'D_ENTRY_TASK_SETTLEMENT_FAILED'
+  )
+    return retryableAccountQueueConnection(error.errors[1]);
+  if (
+    !(error instanceof Error) ||
+    !('code' in error) ||
+    typeof error.code !== 'string'
+  )
+    return false;
+  return (
+    error.code.startsWith('08') ||
+    [
+      '57P01',
+      '57P02',
+      '57P03',
+      'CONNECTION_CLOSED',
+      'CONNECT_TIMEOUT',
+      'ECONNRESET',
+      'ECONNREFUSED',
+      'EPIPE',
+      'ETIMEDOUT',
+    ].includes(error.code)
+  );
+}
+
 /** One dispatcher per authenticated A3 generation. The Guest supplies native
  * evidence and inbox operations. A5 uses the same writer for Run attribution. */
 export function createAccountTaskRuntime(input: {
@@ -80,6 +108,7 @@ export function createAccountTaskRuntime(input: {
     queue,
   });
   const done = (async () => {
+    let connectionBackoff = 200;
     try {
       while (!lifetime.aborted) {
         try {
@@ -90,7 +119,18 @@ export function createAccountTaskRuntime(input: {
             await dispatcher.observeRunning(lifetime);
             await delay(200, undefined, { signal: lifetime, ref: false });
           }
+          connectionBackoff = 200;
         } catch (error) {
+          // The A3/A4 attempt survives a connection failure. Keep this
+          // generation's observer available to read the durable native ACK.
+          if (retryableAccountQueueConnection(error)) {
+            await delay(connectionBackoff, undefined, {
+              signal: lifetime,
+              ref: false,
+            });
+            connectionBackoff = Math.min(connectionBackoff * 2, 5_000);
+            continue;
+          }
           // An idle inspection owns the physical lease before dispatch. It
           // can withdraw without retiring this native generation.
           if (error instanceof DEntryAccountHostFenceError) {

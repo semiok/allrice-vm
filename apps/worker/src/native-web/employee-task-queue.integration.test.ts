@@ -50,7 +50,10 @@ import {
 } from '../person-vm/production-account-model.js';
 import { createProductionPersonVmAuthority } from '../person-vm/production-authority.js';
 import { createProductionNativeModelExecution } from '../person-vm/production-native-model-execution.js';
-import { createAccountTaskRuntime } from './account-task-runtime.js';
+import {
+  createAccountTaskRuntime,
+  retryableAccountQueueConnection,
+} from './account-task-runtime.js';
 import { createEmployeeSessionAuthority } from './employee-session-authority.js';
 import {
   createEmployeeTaskDispatcher,
@@ -1974,12 +1977,19 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         ...queue,
         uncertain: vi
           .fn()
-          .mockResolvedValueOnce(false)
+          .mockRejectedValueOnce(
+            Object.assign(Error('fixture PostgreSQL connection lost'), {
+              code: 'CONNECTION_CLOSED',
+            }),
+          )
           .mockImplementation(queue.uncertain),
       },
     );
-    expect(await dispatcher.dispatchOne(signal)).toBe(true);
-    // A temporary frozen writer could not mark the already joined send uncertain.
+    const interrupted = await dispatcher
+      .dispatchOne(signal)
+      .catch((error: unknown) => error);
+    expect(retryableAccountQueueConnection(interrupted)).toBe(true);
+    expect(retryableAccountQueueConnection(Error('bad receipt'))).toBe(false);
     expect(await f.state(target.id)).toBe('dispatching');
     expect(await queue.reserve(f.initial)).toBeNull();
     if (!observed) throw Error('Missing exact native fixture receipt');

@@ -196,6 +196,7 @@ async function persistExecution(
     moduleConfigRevisionRef?: string;
     recoveredOriginalRequestId?: string;
     accountDelegated?: true;
+    toolDelegation?: boolean;
     accountSchedule?: DEntryTaskScheduleTurn;
   },
   signal: AbortSignal,
@@ -310,7 +311,7 @@ async function persistExecution(
           coalesce(max(sequence)+1,0),'step.started',${tx.json(invocation)}
         from allrice_run_events where run_id=${execution.runId}`;
     }
-    const observed = provenance.observation;
+    const observed = provenance.toolDelegation ? null : provenance.observation;
     const humanObservation = observed?.human;
     const claimed = humanObservation?.occurrence;
     const adopted =
@@ -2942,6 +2943,7 @@ export function createProductionNativeModelExecution(
                                 : undefined,
                             recoveredOriginalRequestId,
                             accountSchedule: accountAdmission?.scheduleTurn,
+                            toolDelegation: accountAdmission?.toolDelegation,
                             ...((accountChild ||
                               (accountAdmission && delegated)) && {
                               accountDelegated: true,

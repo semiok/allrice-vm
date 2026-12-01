@@ -446,6 +446,7 @@ export function createProductionAccountModel(
       messages,
       scheduleTurn,
       scheduledOnly: Boolean(scheduledOnly),
+      toolDelegation: task.source === 'delegation',
       address,
       assertHostCurrent,
       assertAdmission,

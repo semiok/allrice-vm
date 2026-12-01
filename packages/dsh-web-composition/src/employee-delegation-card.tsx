@@ -45,8 +45,13 @@ export function bindEmployeeDelegationCard(
       async function refresh() {
         if (active.aborted) return;
         try {
+          const before = directory.getSnapshot();
           const current = await read(id, active);
           if (active.aborted || current.id !== id) return;
+          if (before !== directory.getSnapshot()) {
+            timer = window.setTimeout(refresh, 0);
+            return;
+          }
           setStatus(current);
           setFailed(false);
           retry = 1500;
@@ -81,8 +86,10 @@ export function bindEmployeeDelegationCard(
             size="sm"
             onClick={async () => {
               try {
+                const before = directory.getSnapshot();
                 const target = await read(id, lifetime);
                 if (
+                  before === directory.getSnapshot() &&
                   !lifetime.aborted &&
                   target.id === id &&
                   directory.canShow(target)
