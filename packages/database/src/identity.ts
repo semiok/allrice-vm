@@ -610,9 +610,7 @@ export async function revokeSession(token: string) {
   `;
 }
 
-/** Browser execution authority is current identity state, never the membership
- * snapshot in a previously authenticated RequestContext. History remains a read. */
-export async function requireCurrentWorkspaceWriteAuthority(
+async function readCurrentWorkspaceWriters(
   context: RequestContext,
   workspaceIdInput: string,
 ) {
@@ -622,15 +620,52 @@ export async function requireCurrentWorkspaceWriteAuthority(
     (context.workspaceId !== null && context.workspaceId !== workspaceId)
   )
     throw new IdentityError('authorization_denied');
-  const [current] = await getDatabase()`
-    select s.id from allrice_sessions s
+  const memberships = await getDatabase()<
+    (MembershipRow & { authenticated_at: Date })[]
+  >`select m.id, m.user_id, m.organization_id, m.workspace_id, m.role, m.active,
+      s.created_at as authenticated_at
+    from allrice_sessions s
     join allrice_users u on u.id=s.user_id and u.status='active'
     join allrice_organizations o on o.id=${context.organizationId} and o.archived_at is null
     join allrice_workspaces w on w.id=${workspaceId} and w.organization_id=o.id and w.archived_at is null
+    join allrice_memberships m on m.user_id=u.id and m.organization_id=o.id
+      and m.active and m.role in ('admin','member')
+      and (m.workspace_id is null or m.workspace_id=w.id)
     where s.id=${UuidSchema.parse(context.sessionId)} and s.user_id=${context.actor.id}
       and s.revoked_at is null and s.expires_at>clock_timestamp()
-      and exists(select 1 from allrice_memberships m where m.user_id=u.id
-        and m.organization_id=o.id and m.active and m.role in ('admin','member')
-        and (m.workspace_id is null or m.workspace_id=w.id))`;
+    order by m.id`;
+  const [current] = memberships;
   if (!current) throw new IdentityError('authorization_denied');
+  return { workspaceId, current, memberships };
+}
+
+/** Browser execution authority is current identity state, never the membership
+ * snapshot in a previously authenticated RequestContext. History remains a read. */
+export async function requireCurrentWorkspaceWriteAuthority(
+  context: RequestContext,
+  workspaceIdInput: string,
+) {
+  await readCurrentWorkspaceWriters(context, workspaceIdInput);
+}
+
+/** A durable account task carries a login ID, never a membership snapshot. */
+export async function readCurrentWorkspaceWriteContext(
+  context: RequestContext,
+  workspaceIdInput: string,
+): Promise<RequestContext> {
+  const { workspaceId, current, memberships } =
+    await readCurrentWorkspaceWriters(context, workspaceIdInput);
+  return {
+    ...context,
+    workspaceId,
+    authenticatedAt: current.authenticated_at.toISOString(),
+    memberships: memberships.map((membership) => ({
+      id: membership.id,
+      userId: membership.user_id,
+      organizationId: membership.organization_id,
+      workspaceId: membership.workspace_id,
+      role: membership.role,
+      active: membership.active,
+    })),
+  };
 }

@@ -13,6 +13,7 @@ import {
   createDEntryTaskQueue,
   getDatabase,
   getEmployeeInstance,
+  readCurrentWorkspaceWriteContext,
   readDEntryEmployeeSessionOrigin,
   readDEntryEmployeeSessionRoot,
   withDEntryBusinessAuthority,
@@ -335,7 +336,10 @@ export function createProductionAccountModel(
       return denied();
 
     const context = task.loginSessionId
-      ? { ...selector, sessionId: task.loginSessionId }
+      ? await readCurrentWorkspaceWriteContext(
+          { ...selector, sessionId: task.loginSessionId },
+          session.workspaceId,
+        )
       : selector;
     source ??= { kind: 'human', context };
     let runId =

@@ -1613,6 +1613,54 @@ it.each([
   },
 );
 
+it.each(['memory-context', 'file-references', 'claim-call'] as const)(
+  'logs a redacted %s failure before a provider attempt',
+  async (stage) => {
+    const secret = 'private fixture text';
+    const failure = Object.assign(Error(secret), {
+      name: 'PostgresError',
+      code: '40001',
+    });
+    const fail = async () => {
+      throw failure;
+    };
+    const store = new FixtureStore();
+    if (stage === 'claim-call')
+      vi.spyOn(store, 'claimCall').mockRejectedValueOnce(failure);
+    const logged = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const binding = modelBinding();
+      const f = await gatewayFixture({
+        nextBinding: () => binding,
+        provider: {
+          classify: () => null,
+          async *stream() {
+            yield nativeFailure('Unexpected provider dispatch');
+          },
+        },
+        store,
+        ...(stage === 'memory-context' && { readTrustedContext: fail }),
+        ...(stage === 'file-references' && { prepareReferences: fail }),
+      });
+      cleanup.push(f.close);
+      const chunks = await f.collect();
+      expect(chunks.at(-1)).toMatchObject({
+        type: 'finish',
+        reason: { kind: 'error', failure: { code: 'PROVIDER_FAILED' } },
+      });
+      expect(store.calls.size).toBe(0);
+      expect(store.rows.size).toBe(0);
+      expect(logged).toHaveBeenCalledExactlyOnceWith(
+        '[model-gateway] request checkpoint failed',
+        { stage, code: '40001', nativeCallId: binding.native.callId },
+      );
+      expect(JSON.stringify(chunks)).not.toContain(secret);
+    } finally {
+      logged.mockRestore();
+    }
+  },
+);
+
 it('does not start a delivery proof while the Host is still preparing the first Codex request', async () => {
   const upstream = await upstreamFixture();
   cleanup.push(upstream.close);
