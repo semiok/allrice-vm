@@ -779,8 +779,10 @@ export function createLinuxEmployeeIsolation(
     );
     if (pinned.identity !== identity)
       denyLinuxEmployee('workspace root changed during the lease');
-    const attachments =
-      authority.accountAttachments && linuxAccountAttachmentView();
+    const attachments = authority.accountAttachments
+      ? await waitForOperation(linuxAccountAttachmentView, signal)
+      : undefined;
+    signal.throwIfAborted();
     const { ready, execution } = withViewFiles(views, (mounts, fds, paths) => {
       const write =
         (operation.entry === 'shell' || operation.entry === 'pty') &&

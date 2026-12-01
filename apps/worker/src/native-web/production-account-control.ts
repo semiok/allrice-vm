@@ -15,6 +15,7 @@ import {
   finishDEntryA2Write,
   getDatabase,
   hasUnsettledDEntryRootEffects,
+  lockDEntryA2AttachmentOperation,
   pinDEntryEmployeeSession,
   readContentPrincipal,
   readCurrentPersonVmWakeEmployee,
@@ -824,24 +825,32 @@ export function createProductionStageAAccountControl(input: {
           ];
           // Native staged receipts are one-use and live-Session scoped. Loss
           // during queueing requires a fresh upload. No prompt was dispatched.
-          let staged = false;
-          if (receipts.length <= 32) {
-            try {
+          let staged = true;
+          let retryable = false;
+          try {
+            // Bound each control request without limiting the native prompt
+            // to one batch of attachments.
+            for (let offset = 0; offset < receipts.length; offset += 32) {
               staged = z
                 .boolean()
                 .parse(
                   await call(
                     entry,
                     'has-attachment-receipts',
-                    { id: binding.nativeSessionId, receipts },
+                    {
+                      id: binding.nativeSessionId,
+                      receipts: receipts.slice(offset, offset + 32),
+                    },
                     signal,
                   ),
                 );
-            } catch {
-              // This read-only check cannot have offered the input to DSH.
-              // Settle the exact attempt as unsent instead of keeping quota.
-              staged = false;
+              if (!staged) break;
             }
+          } catch {
+            // The read cannot have offered anything to the native inbox.
+            // Preserve the ticket for the existing A4 delayed retry.
+            staged = false;
+            retryable = true;
           }
           if (!staged) {
             return {
@@ -849,7 +858,7 @@ export function createProductionStageAAccountControl(input: {
               executionId: task.id,
               attemptId: task.attempt.attemptId,
               receiptId: randomUUID(),
-              retryable: false,
+              retryable,
             };
           }
         }
@@ -1157,10 +1166,8 @@ export function createProductionStageAAccountControl(input: {
               if (grant.entry !== entry || grant.sessionId !== id)
                 throw denied();
               grant.settling = true;
-              const [begin] = await Promise.allSettled(
-                grant.begin ? [grant.begin] : [],
-              );
-              if (begin?.status === 'fulfilled') {
+              if (grant.begin) {
+                await Promise.allSettled([grant.begin]);
                 await getDatabase().begin((tx) =>
                   finishDEntryA2Write(
                     tx,
@@ -1168,6 +1175,7 @@ export function createProductionStageAAccountControl(input: {
                     job.jobId,
                     id,
                     body.args.operationId,
+                    'possibly-committed',
                   ),
                 );
               }
@@ -1217,6 +1225,8 @@ export function createProductionStageAAccountControl(input: {
                 upload.throwIfAborted();
                 if (grant.settling) throw denied();
                 if (register) {
+                  await lockDEntryA2AttachmentOperation(tx, operationId);
+                  upload.throwIfAborted();
                   await recordDEntryA2Write(
                     tx,
                     entry.host,
@@ -1527,10 +1537,8 @@ export function createProductionStageAAccountControl(input: {
             grant.settling = true;
             // Keep the grant until registration commits or fails. A receipt
             // can race the original caller losing its HTTP connection.
-            const [begin] = await Promise.allSettled(
-              grant.begin ? [grant.begin] : [],
-            );
-            if (begin?.status !== 'fulfilled') uploads.delete(operationId);
+            if (grant.begin) await Promise.allSettled([grant.begin]);
+            else uploads.delete(operationId);
           }
         },
         task: taskRuntime(entry, guest, owner),
