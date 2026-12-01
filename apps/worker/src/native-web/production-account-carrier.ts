@@ -38,6 +38,7 @@ import {
   encodeResult,
   encodeScopedResult,
 } from '../d-entry/principal-page-rpc.js';
+import { terminalCreateUnallocated } from '../d-entry/principal-control.js';
 import { pageRemoteFailure } from '../d-entry/principal-profile-mux.js';
 import {
   holdReleasedProfile,
@@ -771,13 +772,23 @@ export function createProductionAccountCarrier(
                   const active = AbortSignal.any([signal, scope.revoked]);
                   record.operations++;
                   record.revision++;
-                  if (method === 'terminal/create' && terminalId)
-                    record.owned.add(terminalId);
+                  const creating = method === 'terminal/create' && terminalId;
+                  const previouslyOwned =
+                    creating && record.owned.has(creating);
+                  if (creating) record.owned.add(creating);
                   try {
                     const result = await invoke(scope, scopeId, active);
+                    if (creating) record.owned.add(creating);
                     if (method === 'terminal/close' && terminalId)
                       record.owned.delete(terminalId);
                     return result;
+                  } catch (error) {
+                    if (creating) {
+                      if (terminalCreateUnallocated(pageRemoteFailure(error))) {
+                        if (!previouslyOwned) record.owned.delete(creating);
+                      } else record.owned.add(creating);
+                    }
+                    throw error;
                   } finally {
                     record.operations--;
                     await record.sweep(active);
