@@ -179,7 +179,7 @@ export function createLinuxAccountGuest(input: {
         worker = admitted;
         workers.add(admitted);
         const execution = await admitted.start(request, access);
-        if (peers.length) {
+        if (peers.length || request.entry === 'pty') {
           const watch = AbortSignal.any([access, stopWatching.signal]);
           supervision = (async () => {
             try {

@@ -62,6 +62,28 @@ type TerminalHold = {
 type TerminalCreateSettlement =
   'possibly-allocated' | 'unallocated' | 'unconfirmed';
 
+export function terminalCreateUnallocated(
+  error: { code?: unknown; details?: unknown } | null | undefined,
+) {
+  const code = error?.code;
+  const details = error?.details;
+  if (code === 'terminal/limit-reached' || code === 'gateway/arguments-invalid')
+    return true;
+  if (!details || typeof details !== 'object') return false;
+  return (
+    (code === 'gateway/lookup-not-found' &&
+      'endpoint' in details &&
+      details.endpoint === 'terminal/create' &&
+      'field' in details &&
+      details.field === 'agentId') ||
+    (code === 'remote-access/denied' &&
+      'action' in details &&
+      details.action === 'terminal/create' &&
+      'reason' in details &&
+      details.reason === 'method-unavailable')
+  );
+}
+
 function nativeTerminalIdentity(
   call: DEntryPageNativeCall,
 ): TerminalIdentity | undefined {
@@ -778,16 +800,7 @@ export function createDEntryPrincipalControl(
                   ].invoke(root.remote, { call }, invocationSignal);
                   if (!result.ok) {
                     const code = String(result.error?.code);
-                    if (
-                      code === 'terminal/limit-reached' ||
-                      code === 'gateway/arguments-invalid' ||
-                      (result.error?.code === 'gateway/lookup-not-found' &&
-                        result.error.details?.endpoint === 'terminal/create' &&
-                        result.error.details?.field === 'agentId') ||
-                      (result.error?.code === 'remote-access/denied' &&
-                        result.error.details?.action === 'terminal/create' &&
-                        result.error.details?.reason === 'method-unavailable')
-                    )
+                    if (terminalCreateUnallocated(result.error))
                       terminalSettlement = 'unallocated';
                     // rc.2 can reject a tombstoned identity after native
                     // allocation. Its settled reply permits an inventory

@@ -60,6 +60,13 @@ window.__ModuleLoader__.load({
             if (!target) throw Error('Could not resolve visible Session');
             ctx.sidebarRight.openTabFromTarget('files', target);
           },
+          openTerminal() {
+            const target = ctx.sidebarRight.commandTarget(
+              document.activeElement,
+            );
+            if (!target) throw Error('Could not resolve visible Session');
+            ctx.sidebarRight.openTabFromTarget('terminal', target);
+          },
           cancelNavigation: () => {
             ctx.layout.beginNavigation();
           },

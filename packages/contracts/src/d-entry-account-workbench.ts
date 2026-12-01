@@ -18,8 +18,6 @@ export const accountPreviewMaxBytes = 32 * 1024 * 1024;
 export const accountNativeProfileRestrictions = Object.freeze(
   [
     'bash-sandbox',
-    'terminal-controller',
-    'ui-sidebar-terminal',
     'workspace-changes',
     'file-reference-local',
     'office-to-pdf',
