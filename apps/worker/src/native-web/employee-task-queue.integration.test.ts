@@ -251,11 +251,15 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       acceptance(task),
     );
     const scheduled = new Map<string, string>();
-    const worker = (lease = host, dispatch = sessionAuthority.dispatch) =>
+    const worker = (
+      lease = host,
+      dispatch = sessionAuthority.dispatch,
+      taskAuthority = fence,
+    ) =>
       createEmployeeTaskDispatcher({
         host: lease,
         lifetime: signal,
-        queue: createDEntryTaskQueue(db, fence),
+        queue: createDEntryTaskQueue(db, taskAuthority),
         sessionNative,
         sessionAuthority: { dispatch },
         nativeInbox: { send, observe, resume },
@@ -1920,13 +1924,18 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         'Native joined the original dispatch but the receipt was lost',
       );
     });
-    const dispatcher = f.worker();
+    const dispatcher = f.worker(
+      f.initial,
+      f.sessionAuthority.dispatch,
+      f.hostStore,
+    );
     expect(await dispatcher.dispatchOne(signal)).toBe(true);
     expect(await f.state(target.id)).toBe('uncertain');
     expect(await queue.reserve(f.initial)).toBeNull();
     if (!observed) throw Error('Missing exact native fixture receipt');
     f.observe.mockResolvedValueOnce(observed);
     await dispatcher.observeRunning(signal);
+    expect(await f.state(target.id)).toBe('running');
     const child = {
       armed: (await queue.readActiveAttempts(f.initial)).find(
         ({ id }) => id === target.id,
