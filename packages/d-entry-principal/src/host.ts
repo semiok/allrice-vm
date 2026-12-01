@@ -224,6 +224,8 @@ function assertContribution(
     throw Error('PRINCIPAL_METADATA_INVALID');
 }
 const followCatalogIntervalMs = 5000;
+const accountFollowCatalogIntervalMs = 650;
+const accountFollowCatalogMaxAgeMs = 950;
 
 function followAddress(args: unknown) {
   try {
@@ -577,7 +579,7 @@ class Scope implements Projection {
       }
     }
   }
-  private scheduleFollowRead() {
+  private scheduleFollowRead(since = performance.now()) {
     if (
       this.followTimer ||
       this.followRead ||
@@ -585,18 +587,27 @@ class Scope implements Projection {
       this.abort.signal.aborted
     )
       return;
+    const account = !!this.ctx.get('allriceAccountWorkspaceScope');
+    const delay = account
+      ? Math.max(0, since + accountFollowCatalogIntervalMs - performance.now())
+      : followCatalogIntervalMs;
     this.followTimer = setTimeout(() => {
       this.followTimer = undefined;
       const signal = this.abort.signal;
       const generation = this.refreshGeneration;
+      const startedAt = performance.now();
       this.followRead = this.track(
         this.readInOrder(signal, async () => {
           const { items } = await this.ctx.sessionController.list({}, signal);
           signal.throwIfAborted();
-          if (generation === this.refreshGeneration)
+          if (generation === this.refreshGeneration) {
+            const fresh =
+              !account ||
+              performance.now() - startedAt < accountFollowCatalogMaxAgeMs;
             this.verifyFollows(
-              new Map(items.map((row) => [row.sessionId, row])),
+              new Map(fresh ? items.map((row) => [row.sessionId, row]) : []),
             );
+          }
         })
           .catch(() => {
             if (generation === this.refreshGeneration)
@@ -604,10 +615,10 @@ class Scope implements Projection {
           })
           .finally(() => {
             this.followRead = undefined;
-            this.scheduleFollowRead();
+            this.scheduleFollowRead(startedAt);
           }),
       );
-    }, followCatalogIntervalMs);
+    }, delay);
     this.followTimer.unref();
   }
   pendingFollowRead() {
