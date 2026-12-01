@@ -1832,6 +1832,7 @@ export function createProductionStageAAccountControl(input: {
               'list-workspace-files',
               { id: rootSessionId, path: relative },
               signal,
+              owner,
             ),
           );
           if (
