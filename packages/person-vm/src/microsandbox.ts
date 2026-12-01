@@ -28,6 +28,7 @@ import {
   bootstrapMicrosandbox,
   microsandboxPreparedLauncher,
   microsandboxWebProbes,
+  microsandboxJobControl,
   stageAccountWebFiles,
   readMicrosandboxJobExit,
   readMicrosandboxJobInspection,
@@ -72,6 +73,7 @@ import type {
   PersonVmGuestCommand,
   PersonVmGuestLaunchDispatch,
   PersonVmMemoryGuestPlan,
+  PersonVmManagedJob,
   PersonVmStartingScope,
 } from './guest-bootstrap.ts';
 import {
@@ -84,6 +86,39 @@ import {
   type PersonVmWebEndpointReceipt,
   type PersonVmWebRoster,
 } from './web-endpoints.ts';
+
+// Only the proven Host process can have written this file inside the account
+// private volume. Extract the session credentials in the Guest; do not return
+// the profile, employee instructions, or any unrelated provider settings.
+const READ_RETAINED_ACCOUNT_CONTROL = `
+  const fs = require('node:fs');
+  const path = '/var/lib/allrice/host-private/dsh/native-web/owner.patch.json';
+  const file = fs.openSync(path, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  try {
+    const stat = fs.fstatSync(file);
+    if (!stat.isFile() || stat.uid !== process.getuid() || stat.nlink !== 1 ||
+        (stat.mode & 0o7777) !== 0o600 || stat.size > 16 * 1024 * 1024)
+      process.exit(1);
+    const root = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const inserts = root.flatMap(patch => patch.insert ?? []);
+    const one = id => {
+      const matches = inserts.filter(entry => entry.id === id);
+      if (matches.length !== 1) process.exit(1);
+      return matches[0].config;
+    };
+    const control = one('allrice-account-guest-control');
+    const owner = one('allrice-native-web-owner');
+    process.stdout.write(JSON.stringify({
+      host: control.host,
+      secret: control.secret,
+      nonce: owner.nonce,
+      modelAdapterId: owner.modelAdapter?.id,
+      origin: owner.baseUrl,
+    }));
+  } catch {
+    process.exitCode = 1;
+  } finally { fs.closeSync(file); }
+`;
 
 // v0.7.16 client/ipc.rs uses 12 SHA-256 bytes (24 hex chars) for the
 // canonical directory; Darwin sys/un.h has sun_path[104], including NUL.
@@ -1940,6 +1975,35 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     return {
       receipt,
       ...microsandboxWebProbes(options),
+      async readRetainedControl(active: AbortSignal): Promise<unknown> {
+        await scope.assertCurrent();
+        const value = await options
+          .command(
+            [
+              'exec',
+              name,
+              '--no-stdin',
+              '--no-tty',
+              '--timeout',
+              '5s',
+              '--',
+              'node',
+              '-e',
+              READ_RETAINED_ACCOUNT_CONTROL,
+            ],
+            active,
+          )
+          .catch(() => {
+            throw new PersonVmError('RUNTIME_NOT_READY');
+          });
+        await scope.assertCurrent();
+        if (value.length > 2048) throw new PersonVmError('PROVIDER_FAILED');
+        try {
+          return JSON.parse(value);
+        } catch {
+          throw new PersonVmError('PROVIDER_FAILED');
+        }
+      },
       stage: (files: PersonVmMemoryGuestPlan['files']) =>
         stageAccountWebFiles({
           ...options,
@@ -1999,6 +2063,56 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       throw new PersonVmError('ACTIVITY_UNKNOWN');
     await scope.assertCurrent();
     return paths;
+  }
+
+  /** Recover the handle of the exact retained account Host job. */
+  async attachAccountGuestJob(
+    scope: PersonVmStartingScope,
+    jobId: string,
+    attachedMount: string,
+  ): Promise<PersonVmManagedJob> {
+    const state = await this.inspectAccountGuestJob(
+      scope,
+      jobId,
+      attachedMount,
+    );
+    if (state.job.state !== 'running')
+      throw new PersonVmError('RUNTIME_NOT_READY');
+    const paths = await this.accountPaths(scope, attachedMount);
+    const control = microsandboxJobControl({
+      name: this.name(scope.binding, paths),
+      cleanupTimeoutMs: this.options.jobCleanupTimeoutMs ?? 10_000,
+      command: (args, active, nonzero) =>
+        this.runWithPaths(paths, args, active, nonzero),
+    });
+    await scope.assertCurrent();
+    return Object.freeze({
+      binding: scope.binding,
+      jobId,
+      wait: (signal: AbortSignal) => control.nativeWait(jobId, signal),
+      observeExit: (signal: AbortSignal, connectionLost: AbortSignal) =>
+        control.observeExit(jobId, signal, connectionLost),
+      cancelAndWait: async (signal: AbortSignal) => {
+        const inspected = readMicrosandboxJobInspection(
+          await this.runWithPaths(
+            paths,
+            [
+              'inspect',
+              this.name(scope.binding, paths),
+              '--job',
+              jobId,
+              '--format',
+              'json',
+            ],
+            signal,
+          ),
+          jobId,
+        );
+        if (inspected.runtimeBootId !== state.job.runtimeBootId)
+          throw new PersonVmError('LEASE_LOST');
+        return control.cancelAndWait(jobId, signal);
+      },
+    });
   }
 
   /** Observe only a durably acknowledged managed job. No new exec and no

@@ -306,6 +306,41 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
     expect(await store.confirmStopped(exited(key))).toBe(false);
   }, 20_000);
 
+  it('recovers a joined account Host exit without launching or retiring another account', async () => {
+    const store = createDEntryAccountHostStore(fixture.db);
+    const vm = await makeVm();
+    const other = await makeVm(vm.organizationId);
+    const { port, jobs } = stubProcess();
+    const restarted = createAccountHostSupervisor({
+      store,
+      process: port,
+      lifetime: signal(),
+    });
+    const first = await restarted.acquire(vm, signal());
+    const unaffected = await restarted.acquire(other, signal());
+    if (first.kind !== 'ready' || unaffected.kind !== 'ready')
+      throw Error('missing Host');
+    jobs.set(first.host.generation, {
+      kind: 'stopped',
+      proof: exited(first.host),
+    });
+    const [after, same] = await Promise.all([
+      restarted.reconcile(vm, signal()),
+      restarted.reconcile(other, signal()),
+    ]);
+    expect(after).toMatchObject({ kind: 'ready', host: vm });
+    expect(after).not.toEqual(first);
+    expect(same).toEqual(unaffected);
+    expect(
+      port.launch.mock.calls.filter(
+        ([host]) => host.personId === other.personId,
+      ),
+    ).toHaveLength(1);
+    await expect(
+      store.withWriter(unaffected.host, async () => true),
+    ).resolves.toBe(true);
+  }, 20_000);
+
   it('reports the replacement when a demand wins between retirement and the reconciliation read', async () => {
     const store = createDEntryAccountHostStore(fixture.db);
     const vm = await makeVm();

@@ -81,7 +81,8 @@ export type StageAAccountGuestControl = Readonly<{
 type Native = Pick<
   MicrosandboxPersonVm,
   'attestAccountGuest' | 'launchPreparedAccountGuest' | 'inspectAccountGuestJob'
->;
+> &
+  Partial<Pick<MicrosandboxPersonVm, 'attachAccountGuestJob'>>;
 
 /** Private account control, owned by final A8 startup. A socket Upgrade,
  * browser input, or a response from an employee tool cannot implement this. */
@@ -106,6 +107,16 @@ export interface StageAAccountControlPort {
     job: PersonVmManagedJob,
     signal: AbortSignal,
   ): void;
+  recoverRetained?(
+    host: DEntryAccountHostKey,
+    jobId: string,
+    signal: AbortSignal,
+    read: () => Promise<{
+      scope: PersonVmStartingScope;
+      mount: string;
+      job: PersonVmManagedJob;
+    }>,
+  ): Promise<void>;
   get(
     host: DEntryAccountHostKey,
     jobId: string,
@@ -151,6 +162,7 @@ export function createStageAAccountRuntime(input: {
   ) => Promise<(DEntryAccountHostStop & { kind: 'vm-stopped' }) | null>;
   /** A4/A5 supply the joined native and business admission facts. */
   recover?: DEntryAccountHostProcessPort['recover'];
+  restoreEgress?(binding: PersonVmBinding, signal: AbortSignal): Promise<void>;
   withIdleFence?: DEntryAccountHostProcessPort['withIdleFence'];
 }) {
   const requireCutover = input.requireCutover ?? !input.accountStore;
@@ -223,6 +235,7 @@ export function createStageAAccountRuntime(input: {
 
   const process: DEntryAccountHostProcessPort = {
     async launch(host, signal) {
+      await input.restoreEgress?.(host, signal);
       const scope = physicalScope(host, signal);
       let acknowledged: string | null = null;
       const checkLaunch = async () => {
@@ -301,6 +314,7 @@ export function createStageAAccountRuntime(input: {
         return { kind: 'stopped', proof: stopped };
       }
       if (!jobId) return { kind: 'waiting' };
+      if (record.phase === 'running') await input.restoreEgress?.(key, signal);
       let idle: { stopId: string; freezeOwner: string } | undefined;
       if (record.phase === 'stopping') {
         const { stopId, stopFreezeOwner } = record;
@@ -360,6 +374,25 @@ export function createStageAAccountRuntime(input: {
       }
       if (proof) return { kind: 'stopped', proof };
       if (result.job.state !== 'running') return { kind: 'waiting' };
+      if (record.phase === 'running' && input.native.attachAccountGuestJob) {
+        await input.control.recoverRetained?.(key, jobId, signal, async () => {
+          const retained = physicalScope(key, lifetime);
+          await input.native.attestAccountGuest(
+            retained,
+            input.resolveLaunchProfile(key.organizationId),
+            {
+              attachedMount: mount,
+              stage: 'host-start',
+            },
+          );
+          const job = await input.native.attachAccountGuestJob!(
+            retained,
+            jobId,
+            mount,
+          );
+          return { scope: retained, mount, job };
+        });
+      }
       return (await exactControl(key, jobId, signal))
         ? { kind: 'ready', host: key, jobId }
         : { kind: 'waiting' };

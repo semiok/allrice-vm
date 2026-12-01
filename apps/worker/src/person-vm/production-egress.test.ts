@@ -156,6 +156,40 @@ it('stages a private epoch proxy file with a credential separate from the manage
   await readHttp();
 });
 
+it('reclaims the exact running VM gateway after Worker loss without rotating Guest credentials', async () => {
+  const previous = await prepare(gateway(installation, true));
+  const retainedPath = await installedFile();
+  const retained = await fs.readFile(retainedPath);
+  await previous.value.revoke(previous.receipt, 'stop', signal());
+  // The original process is gone. Restore the exact file left by a crash;
+  // its normal revocation would have removed it.
+  await fs.writeFile(retainedPath, retained, { mode: 0o600 });
+  const nextOwner = createProductionEgressInstallation(f.loaded, signal());
+  cleanup.push(() => nextOwner.close());
+  const next = gateway(nextOwner, true);
+  await expect(
+    next.restore(previous.receipt, mount, signal()),
+  ).resolves.toEqual(previous.receipt);
+  cleanup.push(() => next.revoke(previous.receipt, 'stop', signal()));
+  expect(await fs.readFile(retainedPath)).toEqual(retained);
+  const original = JSON.parse(retained.toString()).access;
+  await expect(nextOwner.readAccess(binding, signal())).resolves.toEqual({
+    origin: original.origin,
+    capability: original.capability,
+  });
+  const plan = await nextOwner.memoryGuestPlan(binding, signal());
+  expect(
+    plan.files.find(({ path }) => path === plan.env.ALLRICE_PUBLIC_PROXY_CONFIG)
+      ?.contents,
+  ).toContain(original.publicProxyUrl);
+  await readHttp();
+  const other = { ...binding, personId: randomUUID(), vmId: randomUUID() };
+  await expect(
+    next.restore({ ...previous.receipt, binding: other }, mount, signal()),
+  ).rejects.toBeDefined();
+  await readHttp();
+});
+
 it.each([2048, 3072])('stages bind0 and %i MiB', async (memoryMiB) => {
   const { configuration, platform } = f.loaded;
   const platformPhysicalBytes = memoryMiB * 1024 ** 2;

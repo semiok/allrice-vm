@@ -9,10 +9,12 @@ import {
   type FileHandle,
 } from 'node:fs/promises';
 import { dirname, join, posix } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { EgressError, type EgressProvisioner } from '@allrice/egress-gateway';
 import type { PersonVmBinding, PersonVmRuntimePort } from '@allrice/person-vm';
 import { createVmMemoryGuestPlan } from '@allrice/vm-memory/guest-plan';
 import { z } from 'zod';
+import { assertExclusiveGatewayListener } from './production-upgrade-fence.js';
 import type { readVerifiedProductionPersonVmInputs } from './production-artifacts.js';
 
 type Loaded = Awaited<ReturnType<typeof readVerifiedProductionPersonVmInputs>>;
@@ -243,6 +245,113 @@ export function createProductionEgressInstallation(
         },
         entry,
       );
+    },
+    async readRetained(binding, mount, origin, signal) {
+      const key = keyOf(binding);
+      check(signal);
+      const directory = join(mount, '.allrice-egress');
+      const path = join(directory, hash(key) + '.json');
+      const directoryIdentity = await lstat(directory);
+      if (
+        !directoryIdentity.isDirectory() ||
+        directoryIdentity.uid !== process.getuid?.() ||
+        (directoryIdentity.mode & 0o7777) !== 0o700 ||
+        (await realpath(directory)) !== directory
+      )
+        throw unavailable();
+
+      const read = async (signal: AbortSignal) => {
+        check(signal);
+        const file = await open(
+          path,
+          constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+        );
+        return finish(file, signal, async () => {
+          const identity = await file.stat();
+          if (
+            !identity.isFile() ||
+            identity.uid !== process.getuid?.() ||
+            identity.nlink !== 1 ||
+            (identity.mode & 0o7777) !== 0o600 ||
+            identity.size > 4096 ||
+            !same(directoryIdentity, await lstat(directory)) ||
+            !same(identity, await lstat(path))
+          )
+            throw unavailable();
+          const contents = await file.readFile();
+          if (contents.byteLength !== identity.size) throw unavailable();
+          return { identity, contents };
+        });
+      };
+      const first = await read(signal);
+      let stored: unknown;
+      try {
+        stored = JSON.parse(first.contents.toString('utf8'));
+      } catch {
+        throw unavailable();
+      }
+      const parsed = accessSchema
+        .extend({ binding: z.unknown(), release: z.unknown() })
+        .safeParse(stored);
+      if (
+        !parsed.success ||
+        !isDeepStrictEqual(parsed.data.binding, binding) ||
+        !isDeepStrictEqual(parsed.data.release, loaded.applicationBuild)
+      )
+        throw unavailable();
+      const { access } = parsed.data;
+      if (
+        access.origin !== origin ||
+        !/^[A-Za-z0-9_-]{43}$/.test(access.capability)
+      )
+        throw unavailable();
+      if (access.publicProxyUrl !== undefined) {
+        const proxy = URL.parse(access.publicProxyUrl);
+        if (
+          !proxy ||
+          proxy.origin !== origin ||
+          proxy.username !== 'vm-proxy' ||
+          !/^[A-Za-z0-9_-]{43}$/.test(proxy.password) ||
+          proxy.pathname !== '/' ||
+          proxy.search ||
+          proxy.hash
+        )
+          throw unavailable();
+      }
+      const entry: Entry = {
+        key,
+        binding,
+        abort: new AbortController(),
+        pending: new Set(),
+        path,
+        directoryIdentity,
+        identity: first.identity,
+        contents: first.contents,
+        created: true,
+        ready: true,
+      };
+      return {
+        access,
+        async claim(active) {
+          const address = new URL(access.origin);
+          await assertExclusiveGatewayListener(
+            Number(address.port || 80),
+            active,
+          );
+          const actual = await read(active);
+          if (
+            entries.has(key) ||
+            !same(actual.identity, first.identity) ||
+            !actual.contents.equals(first.contents)
+          )
+            throw unavailable();
+          check(active);
+          entries.set(key, entry);
+        },
+        abandon() {
+          if (entries.get(key) === entry) entries.delete(key);
+        },
+      };
     },
     async remove(binding, signal) {
       const entry = entries.get(keyOf(binding));

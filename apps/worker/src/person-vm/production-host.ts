@@ -11,6 +11,7 @@ import {
   type ProductionNativeMemorySource,
 } from './production-native-memory.js';
 import {
+  assertDEntryCutoverOpen,
   confirmDEntryEmployeeArchive,
   createDedicatedDatabase,
   createDEntryAccountHostStore,
@@ -1031,6 +1032,60 @@ export function createProductionPersonVmHost(input: {
         },
         ...providers.configuration.lifecycle,
       } satisfies ConstructorParameters<typeof PersonVmService>[0];
+      async function restoreAccountEgress(
+        binding: PersonVmBinding,
+        signal: AbortSignal,
+      ) {
+        if (ownsRunningBinding(binding)) return;
+        await assertDEntryCutoverOpen('account');
+        await store.withLease(
+          binding.personId,
+          {
+            now: () => new Date(),
+            ttlMs: providers!.configuration.lifecycle.leaseTtlMs,
+          },
+          async (lease) => {
+            const active = AbortSignal.any([signal, lifetime, lease.signal]);
+            await lease.guard();
+            const row = lease.row;
+            if (
+              !row?.instanceId ||
+              !sameVmBinding({ ...row, instanceId: row.instanceId }, binding) ||
+              row.phase !== 'running' ||
+              !row.nativeCreated ||
+              !row.diskRetained ||
+              !row.egressReceipt
+            )
+              throw new PersonVmError('LEASE_LOST');
+            if (ownsRunningBinding(binding)) return;
+            await assertNoPreviousWorker(diskRoot, active);
+            const native = providers!.native;
+            const mount = await providers!.disk.verifyAttachedMount(
+              { vmId: binding.vmId, tier: row.diskTier },
+              active,
+            );
+            if (
+              !mount ||
+              (await native.readAttachedStatus(binding, mount, active, {
+                requireUnambiguousName: true,
+              })) !== 'running'
+            )
+              throw new PersonVmError('ACTIVITY_UNKNOWN');
+            await assertDEntryCutoverOpen('account');
+            await lease.guard();
+            const restored = await requireGateway().restore(
+              row.egressReceipt,
+              mount,
+              active,
+            );
+            receipts.add(restored);
+            ownedVms.set(binding.personId, {
+              binding: Object.freeze({ ...binding }),
+              stopNative: true,
+            });
+          },
+        );
+      }
       if (input.account) {
         const accountStore = createDEntryAccountHostStore(
           trustedDatabase,
@@ -1055,6 +1110,7 @@ export function createProductionPersonVmHost(input: {
           store: accountStore,
           control: accountControl.control,
           recover: accountControl.recover,
+          restoreEgress: restoreAccountEgress,
           ...(providers.configuration.lifecycle.idleStopEnabled === true && {
             idle: {
               idleMs: providers.platform.idleMs,

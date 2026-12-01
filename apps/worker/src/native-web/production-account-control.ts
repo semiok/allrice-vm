@@ -137,6 +137,8 @@ type Entry = {
   profiles: Map<string, EmployeeProfile>;
   job?: PersonVmManagedJob;
   opening?: Promise<void>;
+  reattaching?: Promise<void>;
+  nextAttachAt?: number;
   failure?: unknown;
   owner?: NativeWebOwner;
   guest?: StageAAccountGuestControl;
@@ -174,6 +176,7 @@ export function createProductionStageAAccountControl(input: {
       begin?: Promise<void>;
     }
   >();
+  const previousOwners = new Map<string, Promise<void>>();
 
   async function assertPhysical(binding: PersonVmBinding, signal: AbortSignal) {
     signal.throwIfAborted();
@@ -265,8 +268,8 @@ export function createProductionStageAAccountControl(input: {
     command: string,
     args: object,
     signal: AbortSignal,
+    owner = entry.owner,
   ): Promise<unknown> {
-    const owner = entry.owner;
     if (!owner) throw unavailable();
     const raw = await owner.readAccountControl(
       entry.secret,
@@ -509,21 +512,154 @@ export function createProductionStageAAccountControl(input: {
     return guest;
   }
 
+  async function openControl(
+    entry: Entry,
+    job: PersonVmManagedJob,
+    active: AbortSignal,
+    retained = false,
+  ) {
+    const host = entry.host;
+    const exact = () => assertExact(entry, active, true);
+    const owner = await openNativeWebOwner({
+      account: true,
+      ...(retained && { retainedAccountJob: true }),
+      scope: {
+        binding: host,
+        signal: active,
+        assertCurrent: exact,
+        async launch(_command, _dispatch, own) {
+          await exact();
+          own?.(job);
+          return job;
+        },
+        readNativeWebGuestAddress: entry.web.readNativeWebGuestAddress,
+        readNativeWebAuth: entry.web.readNativeWebAuth,
+      },
+      launch: entry.launch,
+      vm: {
+        async assertCurrentBinding(context, binding, current) {
+          if (
+            !sameDEntryAccountVm(binding, host) ||
+            context.organizationId !== host.organizationId ||
+            context.actor.type !== 'user' ||
+            context.actor.id !== host.personId
+          )
+            throw denied();
+          await assertExact(entry, current);
+        },
+      },
+      cleanupTimeoutMs: input.configuration.cleanupTimeoutMs,
+      lifetime: AbortSignal.any([input.lifetime, entry.stop.signal]),
+    });
+    if (!retained) entry.owner = owner;
+    try {
+      const evidence = await call(entry, 'prove', {}, active, owner);
+      if (
+        !evidence ||
+        typeof evidence !== 'object' ||
+        !('host' in evidence) ||
+        !sameDEntryAccountHost(host, evidence.host as DEntryAccountHostKey)
+      )
+        throw unavailable();
+      await exact();
+    } catch (error) {
+      if (retained) await owner.releaseUnpublishedAccountCarrier(host);
+      throw error;
+    }
+    entry.owner = owner;
+    entry.guest = guestControl(entry, job, owner);
+    entry.model = {
+      key: host,
+      guest: owner,
+      sessions: entry.guest.sessions,
+      async readAcceptedMessage(id, messageId, signal) {
+        if (!(await currentOrigin(entry, id))) throw denied();
+        return readInbox(entry, id, { messageId, source: 'schedule' }, signal);
+      },
+    };
+  }
+
+  function requestReattachment(entry: Entry, job: PersonVmManagedJob) {
+    if (entry.reattaching || Date.now() < (entry.nextAttachAt ?? 0)) return;
+    const oldOwner = entry.owner;
+    if (
+      !oldOwner ||
+      !entry.guest?.revoked?.aborted ||
+      oldOwner.jobExited.aborted
+    )
+      return;
+    const active = AbortSignal.any([
+      input.lifetime,
+      entry.stop.signal,
+      AbortSignal.timeout(input.configuration.startupTimeoutMs),
+    ]);
+    const attempt = Promise.resolve().then(async () => {
+      await assertExact(entry, active);
+      await entry.tasks?.close();
+      await oldOwner.releaseLostAccountCarrier(entry.host);
+      await assertExact(entry, active);
+      entry.tasks = undefined;
+      await openControl(entry, job, active, true);
+    });
+    entry.reattaching = attempt;
+    void attempt
+      .catch((error: unknown) => {
+        if (
+          error instanceof PersonVmError &&
+          error.code === 'CLEANUP_INCOMPLETE'
+        )
+          entry.failure = error;
+        entry.nextAttachAt = Date.now() + 1_000;
+        console.warn(
+          '[person-vm] account Host carrier reattachment unconfirmed',
+        );
+      })
+      .finally(() => {
+        if (entry.reattaching === attempt) entry.reattaching = undefined;
+      });
+  }
+
   async function retire(
     entry: Entry,
-    reason: 'job-ended' | 'vm-stopped',
+    reason: 'shutdown' | 'job-joined' | 'vm-stopped',
     signal: AbortSignal,
   ) {
     if (!entry.retiring) {
       entry.retiring = (async () => {
         entry.stop.abort();
         await entry.opening;
+        await Promise.allSettled([entry.reattaching]);
         const owner = entry.owner;
         const settled = await Promise.allSettled([
           entry.tasks?.close(),
-          reason === 'vm-stopped'
-            ? owner?.retireAfterNativeStop(entry.host, signal)
-            : owner?.close(),
+          (async () => {
+            if (!owner) return;
+            if (reason === 'vm-stopped')
+              return owner.retireAfterNativeStop(entry.host, signal);
+            if (reason === 'job-joined' && entry.job)
+              return owner.retireAfterConfirmedJobExit(
+                entry.host,
+                entry.job.jobId,
+                signal,
+              );
+            if (owner.releasedAccountCarrier() && entry.job) {
+              await entry.job.cancelAndWait(signal);
+              return owner.retireAfterConfirmedJobExit(
+                entry.host,
+                entry.job.jobId,
+                signal,
+              );
+            }
+            const joined = owner.retireAfterJobExit(entry.host);
+            if (joined) return joined;
+            try {
+              await owner.close();
+            } catch (cause) {
+              const exitedDuringClose = owner.retireAfterJobExit(entry.host);
+              if (!exitedDuringClose) throw cause;
+              await exitedDuringClose;
+            }
+          })(),
         ]);
         const failures = settled.flatMap((result) =>
           result.status === 'rejected' ? [result.reason] : [],
@@ -536,7 +672,14 @@ export function createProductionStageAAccountControl(input: {
           if (grant.entry === entry) uploads.delete(id);
       })();
     }
-    await entry.retiring;
+    const retiring = entry.retiring;
+    try {
+      await retiring;
+    } catch (error) {
+      // Keep custody, but let a subsequent exact job/VM proof retry the join.
+      if (entry.retiring === retiring) entry.retiring = undefined;
+      throw error;
+    }
   }
 
   const control: StageAAccountControlPort = {
@@ -647,65 +790,107 @@ export function createProductionStageAAccountControl(input: {
         input.lifetime,
         entry.stop.signal,
       ]);
-      entry.opening = (async () => {
-        const exact = () => assertExact(entry, active, true);
-        entry.owner = await openNativeWebOwner({
-          account: true,
-          scope: {
-            binding: host,
-            signal: active,
-            assertCurrent: exact,
-            async launch(_command, _dispatch, own) {
-              await exact();
-              own?.(job);
-              return job;
-            },
-            readNativeWebGuestAddress: entry.web.readNativeWebGuestAddress,
-            readNativeWebAuth: entry.web.readNativeWebAuth,
-          },
-          launch: entry.launch,
-          vm: {
-            async assertCurrentBinding(context, binding, current) {
-              if (
-                !sameDEntryAccountVm(binding, host) ||
-                context.organizationId !== host.organizationId ||
-                context.actor.type !== 'user' ||
-                context.actor.id !== host.personId
-              )
-                throw denied();
-              await assertExact(entry, current);
-            },
-          },
-          cleanupTimeoutMs: input.configuration.cleanupTimeoutMs,
-          lifetime: AbortSignal.any([input.lifetime, entry.stop.signal]),
-        });
-        const evidence = await call(entry, 'prove', {}, active);
+      entry.opening = openControl(entry, job, active).catch(
+        (error: unknown) => {
+          entry.failure = error;
+        },
+      );
+    },
+    async recoverRetained(host, jobId, signal, read) {
+      if (entries.has(host.personId)) return;
+      const pending = previousOwners.get(host.personId);
+      if (pending) return pending;
+      const active = AbortSignal.any([
+        signal,
+        input.lifetime,
+        AbortSignal.timeout(input.configuration.startupTimeoutMs),
+      ]);
+      const recover = (async () => {
+        const { scope, mount, job } = await read();
+        if (!sameDEntryAccountVm(job.binding, host) || job.jobId !== jobId)
+          throw unavailable();
+        const web = await input.native.openAccountWebGuest(scope, mount);
+        const port = web.receipt.slots?.[0] ?? web.receipt.endpoints[0];
+        if (!port) throw unavailable();
+        const origin = `http://127.0.0.1:${port.hostPort}/`;
+        const recovered = z
+          .strictObject({
+            host: z.strictObject({
+              personId: z.uuid(),
+              organizationId: z.uuid(),
+              vmId: z.uuid(),
+              instanceId: z.uuid(),
+              leaseEpoch: z.number().int().nonnegative(),
+              generation: z.uuid(),
+            }),
+            secret: z.string().regex(/^[0-9a-f]{64}$/),
+            nonce: z.uuid(),
+            modelAdapterId: z.string().regex(/^[0-9a-f]{64}$/),
+            origin: z.literal(origin),
+          })
+          .safeParse(await web.readRetainedControl(active));
         if (
-          !evidence ||
-          typeof evidence !== 'object' ||
-          !('host' in evidence) ||
-          !sameDEntryAccountHost(host, evidence.host as DEntryAccountHostKey)
+          !recovered.success ||
+          !sameDEntryAccountHost(host, recovered.data.host)
         )
           throw unavailable();
-        const owner = entry.owner;
-        entry.guest = guestControl(entry, job, owner);
-        entry.model = {
-          key: host,
-          guest: owner,
-          sessions: entry.guest.sessions,
-          async readAcceptedMessage(id, messageId, signal) {
-            if (!(await currentOrigin(entry, id))) throw denied();
-            return readInbox(
-              entry,
-              id,
-              { messageId, source: 'schedule' },
-              signal,
-            );
+        const roster = await getDatabase().begin((tx) =>
+          readCurrentPersonVmWakeRoster(tx, host, active),
+        );
+        if (!roster || entries.has(host.personId)) throw unavailable();
+        const entry: Entry = {
+          host,
+          web,
+          job,
+          secret: recovered.data.secret,
+          stop: new AbortController(),
+          profiles: new Map(
+            roster.entries.map((profile) => [
+              profile.employeeInstanceId,
+              profile,
+            ]),
+          ),
+          launch: {
+            binding: host,
+            auth: {
+              dshHome: home,
+              nonce: recovered.data.nonce,
+              modelAdapterId: recovered.data.modelAdapterId,
+              origin,
+              timeoutMs: input.configuration.startupTimeoutMs,
+            },
+            command: {
+              executable: 'node',
+              args: [input.configuration.cliPath],
+              workdir: home,
+            },
+            files: [],
           },
         };
-      })().catch((error: unknown) => {
-        entry.failure = error;
-      });
+        active.throwIfAborted();
+        entries.set(host.personId, entry);
+        const opening = openControl(entry, job, active, true);
+        entry.opening = opening.catch((error: unknown) => {
+          if (
+            entries.get(host.personId) === entry &&
+            !entry.stop.signal.aborted &&
+            !(
+              error instanceof PersonVmError &&
+              error.code === 'CLEANUP_INCOMPLETE'
+            )
+          )
+            entries.delete(host.personId);
+          else entry.failure = error;
+        });
+        await opening;
+      })();
+      previousOwners.set(host.personId, recover);
+      try {
+        await recover;
+      } finally {
+        if (previousOwners.get(host.personId) === recover)
+          previousOwners.delete(host.personId);
+      }
     },
     async get(host, jobId, signal) {
       const entry = entries.get(host.personId);
@@ -716,7 +901,11 @@ export function createProductionStageAAccountControl(input: {
       )
         return null;
       if (entry.failure) throw entry.failure;
-      if (!entry.guest || entry.guest.revoked?.aborted) return null;
+      if (entry.guest?.revoked?.aborted) {
+        if (!entry.stop.signal.aborted) requestReattachment(entry, entry.job);
+        return null;
+      }
+      if (!entry.guest) return null;
       await assertExact(entry, signal, true);
       return entry.guest;
     },
@@ -779,7 +968,7 @@ export function createProductionStageAAccountControl(input: {
         sameDEntryAccountHost(host, entry.host) &&
         entry.job?.jobId === jobId
       )
-        await retire(entry, 'job-ended', signal);
+        await retire(entry, 'job-joined', signal);
     },
     async retireAfterPhysicalStop(binding, signal) {
       const entry = entries.get(binding.personId);
@@ -1466,10 +1655,11 @@ export function createProductionStageAAccountControl(input: {
     runJournalOwners,
     recover,
     async close() {
+      await Promise.allSettled([...previousOwners.values()]);
       const cleanup = AbortSignal.timeout(input.configuration.cleanupTimeoutMs);
       const settled = await Promise.allSettled(
         [...entries.values()].map((entry) =>
-          retire(entry, 'job-ended', cleanup),
+          retire(entry, 'shutdown', cleanup),
         ),
       );
       const failures = settled.flatMap((result) =>
