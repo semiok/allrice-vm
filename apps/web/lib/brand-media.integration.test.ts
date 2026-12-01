@@ -124,6 +124,7 @@ import * as imageDownloadHttp from '../app/api/v1/workbench/files/[id]/download/
 import * as workbenchFileHttp from '../app/api/v1/workbench/files/[id]/route';
 import * as catalog from '../app/api/v1/employee-instances/[id]/modules/route';
 import * as business from '../app/api/v1/employee-instances/[id]/brand-media/route';
+import { POST as accountControl } from '../app/api/v1/d-entry/account/[operation]/route';
 import * as nativeBusiness from '../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/workspace/route';
 import * as nativeContext from '../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/workspace/context/route';
 import * as nativeEvents from '../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/workspace/events/route';
@@ -2007,6 +2008,17 @@ suite(
         denied.headers.set('x-allrice-workspace-id', randomUUID());
         expect(
           (await catalog.GET(denied, params(a.scope.instanceId))).status,
+        ).toBe(403);
+        const status = new Request(
+          'https://example.test/api/v1/d-entry/account/status',
+          { method: 'POST', headers: denied.headers },
+        );
+        expect(
+          (
+            await accountControl(status, {
+              params: Promise.resolve({ operation: 'status' }),
+            })
+          ).status,
         ).toBe(403);
         reader.expectNoRowLocks();
         expect(reader.transactions).toHaveLength(6);

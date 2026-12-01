@@ -458,9 +458,7 @@ export async function changePassword(context: RequestContext, input: unknown) {
 
 type SessionTenant = { organizationId?: string; workspaceId?: string };
 
-/** Resolve a login without touching its activity timestamp. Read requests
- * omit denial auditing as well, so resolving their scope never writes. */
-export async function readAuthenticatedSession(
+async function resolveSessionContext(
   token: string,
   tenant: SessionTenant = {},
   expectedAccountKind?: 'employee',
@@ -603,6 +601,16 @@ export async function readAuthenticatedSession(
   };
 }
 
+/** A snapshot of the original login and current scope, including on denied
+ * requests. HTTP read paths and stream reauthorization use this contract. */
+export function readAuthenticatedSession(
+  token: string,
+  tenant?: SessionTenant,
+  expectedAccountKind?: 'employee',
+): Promise<RequestContext | null> {
+  return resolveSessionContext(token, tenant, expectedAccountKind);
+}
+
 /** Authentication is a read by default, including when a read is forwarded
  * over an internal POST. Actual mutation paths may opt into activity. */
 export async function authenticateSession(
@@ -612,7 +620,7 @@ export async function authenticateSession(
   options?: { recordActivity: boolean },
 ): Promise<RequestContext | null> {
   const record = options?.recordActivity === true;
-  const context = await readAuthenticatedSession(
+  const context = await resolveSessionContext(
     token,
     tenant,
     expectedAccountKind,
