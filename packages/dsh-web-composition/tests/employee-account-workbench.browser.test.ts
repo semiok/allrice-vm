@@ -27,8 +27,8 @@ import * as releasedProfile from '../../../apps/worker/src/d-entry/released-prof
 import {
   authenticateSession,
   claimDEntryEmployeeSessionRoot,
-  createChatSession,
   closeDEntryAuthorityFeeds,
+  createChatSession,
   createDEntryAccountHostStore,
   createDEntryCutoverGateStore,
   createDEntryTaskQueue,
@@ -36,7 +36,9 @@ import {
   createSession,
   dEntryReleasePolicyKey,
   pinDEntryEmployeeSession,
+  readDEntryAccountDirectory,
   readDEntryEmployeeSessionOrigin,
+  subscribeDEntryEmployeeArchive,
 } from '../../database/src/index';
 import * as database from '../../database/src/core/client';
 import { createRunAuthorityFixture } from '../../database/src/run-authority.fixture';
@@ -53,6 +55,7 @@ import { createDEntryNativeGateway } from '../../../apps/web/server/d-entry-nati
 import {
   createDEntryAccountWorkbenchHandlers,
   type DEntryAccountDocument,
+  type DEntryAccountWorkbenchOwner,
 } from '../../../apps/worker/src/d-entry/account-workbench-http';
 import { routeDEntryAccountWorkbenchRpc } from '../../../apps/worker/src/d-entry/account-workbench-owner';
 import { createAccountTaskRuntime } from '../../../apps/worker/src/native-web/account-task-runtime';
@@ -60,6 +63,13 @@ import { employeeWebKernelOptions } from '../build-web-entry.mjs';
 import type { startEmployeeAccountWebEntry } from '../src/employee-account-entry';
 import type { EmployeeAccountWorkbenchPort } from '../src/employee-account-workbench';
 import { startInstalledProfile } from './installed-profile';
+import {
+  accountReply,
+  chooseAccountLightAppearance,
+  expectAccountSurfaceLight,
+  expectRenamedAccountSession,
+  renameAccountSessionFromConversation,
+} from './account-presentation.browser-cases';
 import { createBrowserArtifacts } from './browser-artifacts';
 import {
   exerciseAccountBrandMedia,
@@ -1268,6 +1278,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           };
           const token = 'account_browser_fixture_session';
           const revoked = new AbortController();
+          const heldAppearance: {
+            current?: {
+              loginId: string;
+              acquired: () => void;
+              release: Promise<void>;
+            };
+          } = {};
           const guestStatuses: { method: string; status: number }[] = [];
           async function guestRpc(method: string, args: object) {
             const rpcId = randomUUID();
@@ -1452,99 +1469,111 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   },
 
                   owner: {
-                    acquirePrincipal() {
+                    acquirePrincipal(
+                      _issue: unknown,
+                      _signal: AbortSignal,
+                      login: typeof context,
+                    ) {
+                      const hold =
+                        heldAppearance.current?.loginId === login.sessionId
+                          ? heldAppearance.current
+                          : undefined;
                       return {
-                        run: async () => ({
-                          revoked: revoked.signal,
-                          invokePage: sendNativeRpc,
-                          streamPage(
-                            call: DEntryPageNativeCall,
-                            signal: AbortSignal,
-                          ) {
-                            if (call.endpoint !== 'terminal/attach')
-                              return streamNative(call, signal);
-                            const native = new nativeConnect(
-                              host.origin.replace('http:', 'ws:') +
-                                '/api/remote.mux',
-                              {
-                                headers: {
-                                  cookie: cookies,
-                                  origin: host.origin,
+                        run: async () => {
+                          hold?.acquired();
+                          await hold?.release;
+                          return {
+                            revoked: revoked.signal,
+                            invokePage: sendNativeRpc,
+                            streamPage(
+                              call: DEntryPageNativeCall,
+                              signal: AbortSignal,
+                            ) {
+                              if (call.endpoint !== 'terminal/attach')
+                                return streamNative(call, signal);
+                              const native = new nativeConnect(
+                                host.origin.replace('http:', 'ws:') +
+                                  '/api/remote.mux',
+                                {
+                                  headers: {
+                                    cookie: cookies,
+                                    origin: host.origin,
+                                  },
                                 },
-                              },
-                            );
-                            const streamId = randomUUID();
-                            return {
-                              send(command: DEntryPageInput) {
-                                native.send(
-                                  JSON.stringify(
-                                    command.type === 'input-end'
-                                      ? { type: 'end', streamId }
-                                      : {
-                                          type: 'item',
-                                          streamId,
-                                          value: command.value,
-                                        },
-                                  ),
-                                );
-                              },
-                              async *[Symbol.asyncIterator]() {
-                                const stop = () => native.terminate();
-                                signal.addEventListener('abort', stop, {
-                                  once: true,
-                                });
-                                try {
-                                  signal.throwIfAborted();
-                                  const replies = on(native, 'message', {
-                                    signal,
-                                    close: ['close'],
-                                  });
-                                  await once(native, 'open', { signal });
+                              );
+                              const streamId = randomUUID();
+                              return {
+                                send(command: DEntryPageInput) {
                                   native.send(
-                                    JSON.stringify({
-                                      type: 'open',
-                                      streamId,
-                                      endpoint: call.endpoint,
-                                      payload: { args: call.args },
-                                    }),
+                                    JSON.stringify(
+                                      command.type === 'input-end'
+                                        ? { type: 'end', streamId }
+                                        : {
+                                            type: 'item',
+                                            streamId,
+                                            value: command.value,
+                                          },
+                                    ),
                                   );
-                                  for await (const [raw] of replies) {
-                                    const frame = JSON.parse(raw.toString());
-                                    if (frame.streamId !== streamId) continue;
-                                    if (frame.type === 'end') return;
-                                    if (frame.type === 'error')
-                                      throw frame.error;
-                                    if (frame.type !== 'item') continue;
-                                    if (typeof frame.value?.data === 'string')
-                                      terminalOutput += frame.value.data;
-                                    yield {
-                                      scopeId: call.scopeId,
-                                      value: frame.value,
-                                    };
+                                },
+                                async *[Symbol.asyncIterator]() {
+                                  const stop = () => native.terminate();
+                                  signal.addEventListener('abort', stop, {
+                                    once: true,
+                                  });
+                                  try {
+                                    signal.throwIfAborted();
+                                    const replies = on(native, 'message', {
+                                      signal,
+                                      close: ['close'],
+                                    });
+                                    await once(native, 'open', { signal });
+                                    native.send(
+                                      JSON.stringify({
+                                        type: 'open',
+                                        streamId,
+                                        endpoint: call.endpoint,
+                                        payload: { args: call.args },
+                                      }),
+                                    );
+                                    for await (const [raw] of replies) {
+                                      const frame = JSON.parse(raw.toString());
+                                      if (frame.streamId !== streamId) continue;
+                                      if (frame.type === 'end') return;
+                                      if (frame.type === 'error')
+                                        throw frame.error;
+                                      if (frame.type !== 'item') continue;
+                                      if (typeof frame.value?.data === 'string')
+                                        terminalOutput += frame.value.data;
+                                      yield {
+                                        scopeId: call.scopeId,
+                                        value: frame.value,
+                                      };
+                                    }
+                                  } finally {
+                                    signal.removeEventListener('abort', stop);
+                                    native.terminate();
                                   }
-                                } finally {
-                                  signal.removeEventListener('abort', stop);
-                                  native.terminate();
-                                }
-                              },
-                            };
-                          },
-                          stream: (
-                            call: {
-                              scopeId: string;
-                              payload: { args: unknown };
+                                },
+                              };
                             },
-                            signal: AbortSignal,
-                          ) =>
-                            streamNative(
-                              {
-                                scopeId: call.scopeId,
-                                endpoint: '$events',
-                                args: call.payload.args,
+                            stream: (
+                              call: {
+                                scopeId: string;
+                                payload: { args: unknown };
                               },
-                              signal,
-                            ),
-                        }),
+                              signal: AbortSignal,
+                            ) =>
+                              streamNative(
+                                {
+                                  scopeId: call.scopeId,
+                                  endpoint: '$events',
+                                  args: call.payload.args,
+                                },
+                                signal,
+                              ),
+                          };
+                        },
                         close: async () => {},
                       };
                     },
@@ -1583,7 +1612,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   (!selection.threadId || root.threadId === selection.threadId),
               );
               if (!target) throw Error('Missing fixture session');
-              if (!operationId) return { threadId: target.threadId, directory };
+              if (!operationId) {
+                modelCarrier!.setSelection?.(target);
+                return { threadId: target.threadId, directory };
+              }
               const source = await readDEntryEmployeeSessionOrigin(target);
               if (!source) throw Error('Missing fixture root binding');
               const created = z.object({ sessionId: z.string() }).parse(
@@ -1653,7 +1685,33 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               return new Uint8Array(await result.body());
             },
             async mux(socket) {
-              const { incoming, send, signal } = socket;
+              const { incoming, send, signal, publish } = socket;
+              const publishDirectory = async () => {
+                const titles = await db<{ id: string; title: string }[]>`
+                  select id, title from allrice_chat_sessions
+                  where id in ${db(directory.roots.map((root) => root.threadId))}
+                `;
+                const sessions = directory.workspace.sessions.map(
+                  (session) => ({
+                    ...session,
+                    title:
+                      titles.find(({ id }) => id === session.id)?.title ??
+                      session.title,
+                  }),
+                );
+                directory.workspace.sessions = sessions;
+                await publish({
+                  ...directory,
+                  revision: ++directory.revision,
+                });
+              };
+              const unsubscribe = await subscribeDEntryEmployeeArchive(
+                { organizationId, personId: viewerId },
+                async () => {},
+                signal,
+                publishDirectory,
+                publishDirectory,
+              );
               const ownedFrames = new PassThrough({ objectMode: true });
               const streams = new Set<string>();
               const eventStreams = new Set<string>();
@@ -1740,18 +1798,33 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   native.once('close', resolve);
                   native.terminate();
                 });
-                await controlled;
+                try {
+                  await controlled;
+                } finally {
+                  await unsubscribe();
+                }
               }
             },
           };
-          const owner = {
-            bootstrap: async (
-              _context: unknown,
-              selection: typeof state.bootstrap.initial,
-            ) => ({
-              ...state.bootstrap,
-              initial: selection,
-            }),
+          const owner: DEntryAccountWorkbenchOwner = {
+            bootstrap: async (login, selection, signal) => {
+              const initial = {
+                ...selection,
+                threadId: selection.threadId ?? threadId,
+              };
+              const snapshot = await readDEntryAccountDirectory(
+                login,
+                initial,
+                vmId,
+                signal,
+                { allowArchivedAnchor: true },
+              );
+              return {
+                ...state.bootstrap,
+                initial,
+                directory: { ...snapshot, revision: directory.revision },
+              };
+            },
             lookup: (id: string) =>
               id === accountDocument.scope.accountId
                 ? accountDocument
@@ -2149,6 +2222,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           );
           const initialGeneration = await generation.jsonValue();
           expect(browserEventFrames).toHaveLength(1);
+          await chooseAccountLightAppearance(page);
           // The actual rc.2 menu should receive its catalog through the
           // account carrier. Catalog ingress confers no write authority.
           await page
@@ -2276,6 +2350,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const states = (id: string) =>
             db`select state from allrice_d_entry_task_queue where id=${id}`;
           expect(await states(queued.id)).toEqual([{ state: 'cancelled' }]);
+          await expectAccountSurfaceLight(page);
           await page.evaluate(() => history.back());
           await editor(roots[0]!).waitFor();
           await page.evaluate(() => history.forward());
@@ -2324,15 +2399,18 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           }
           const artifacts = process.env.ALLRICE_COMPOSITION_TEST_ARTIFACT_DIR;
           if (artifacts) {
+            const viewport = page.viewportSize()!;
             for (const width of [1440, 390]) {
               await page.setViewportSize({
                 width,
                 height: width === 1440 ? 900 : 844,
               });
-              for (const theme of ['light', 'dark'] as const) {
-                await page.evaluate(
-                  (theme) => window.__a6Observed!.setTheme(theme),
-                  theme,
+              for (const theme of ['dark', 'light'] as const) {
+                await accountReply(page, 'settings/mutate', () =>
+                  page.evaluate(
+                    (theme) => window.__a6Observed!.setTheme(theme),
+                    theme,
+                  ),
                 );
                 await page.waitForFunction(
                   (theme) =>
@@ -2352,6 +2430,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 });
               }
             }
+            await page.setViewportSize(viewport);
           }
           const label = process.env.ALLRICE_RUN_PLUGIN_ARTIFACTS;
           const brandArtifacts = label
@@ -2501,9 +2580,39 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           expect(browserEventFrames).toHaveLength(2);
           expect(browserEventFrames).toEqual(nativeEventFrames);
           expect(browserEventFrames[1]).not.toEqual(browserEventFrames[0]);
+          await expectAccountSurfaceLight(page);
+          // Give the conversation a genuine rc.2 turn before using the
+          // native rename shortcut, which is disabled on blank sessions.
+          await writeFile(join(host.root, 'fixture-plugin', 'release-b'), '');
+          await sendNativeRpc(
+            {
+              kind: 'page',
+              scopeId: 'seed-conversation',
+              endpoint: 'session/prompt',
+              args: {
+                request: {
+                  sessionId: pendingB.nativeSessionId,
+                  requestId: randomUUID(),
+                  mode: 'queue',
+                  content: [{ type: 'text', text: '已开始的会话' }],
+                },
+              },
+            },
+            active,
+          );
+          await page.getByText(/A6-b-complete/).waitFor();
+          const renamedTitle = '账号工作台改名验收';
+          await renameAccountSessionFromConversation(page, renamedTitle);
+          await expect(
+            db`select title from allrice_chat_sessions where id=${pendingB.threadId}`,
+          ).resolves.toEqual([{ title: renamedTitle }]);
+          authorityStatus = 200;
+          holdReconnect = false;
           phase = 'refresh';
           await page.reload();
           await editor(roots[1]!).waitFor();
+          await expectAccountSurfaceLight(page);
+          await expectRenamedAccountSession(page, renamedTitle);
           expect(
             await db`select count(*)::int as roots from allrice_d_entry_employee_sessions where person_id=${viewerId}`,
           ).toEqual([{ roots: 2 }]);
@@ -2612,6 +2721,57 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               }),
             ]),
           );
+          const appearanceLogin = await createSession(viewerId);
+          const acquired = Promise.withResolvers<void>();
+          const release = Promise.withResolvers<void>();
+          heldAppearance.current = {
+            loginId: appearanceLogin.id,
+            acquired: acquired.resolve,
+            release: release.promise,
+          };
+          const callsBeforeHeldTheme = sendNativeRpc.mock.calls.length;
+          const blocked = modelCarrier!.rpc(
+            { ...context, sessionId: appearanceLogin.id },
+            {
+              accountId: state.bootstrap.accountId,
+              endpoint: 'settings/mutate',
+              envelope: JSON.stringify({
+                type: 'client-request',
+                rpcId: randomUUID(),
+                method: 'settings/mutate',
+                payload: {
+                  args: {
+                    ns: 'ui-theme',
+                    ops: [{ op: 'set', path: ['preference'], value: 'dark' }],
+                  },
+                },
+              }),
+            },
+            active,
+          );
+          try {
+            await Promise.race([
+              acquired.promise,
+              blocked.then(() => {
+                throw Error('Theme write completed before the revocation gate');
+              }),
+            ]);
+            await db`update allrice_sessions set revoked_at=now() where id=${appearanceLogin.id}`;
+          } finally {
+            release.resolve();
+          }
+          expect(await (await blocked).json()).toMatchObject({
+            result: { ok: false },
+          });
+          expect(
+            sendNativeRpc.mock.calls
+              .slice(callsBeforeHeldTheme)
+              .some(
+                ([call]) =>
+                  call.endpoint === 'settings/mutate' &&
+                  JSON.stringify(call.args).includes('"dark"'),
+              ),
+          ).toBe(false);
           revoked.abort();
           await page.waitForURL(
             (url) => url.searchParams.get('openError') === 'denied',
@@ -2644,11 +2804,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             try {
               await taskRuntime?.close();
             } finally {
-              await closeDEntryAuthorityFeeds();
-              vi.unstubAllEnvs();
-              storageMock?.mockRestore();
-              databaseMock?.mockRestore();
-              await isolated?.close();
+              try {
+                await closeDEntryAuthorityFeeds();
+              } finally {
+                vi.unstubAllEnvs();
+                storageMock?.mockRestore();
+                databaseMock?.mockRestore();
+                await isolated?.close();
+              }
             }
           }
         }
