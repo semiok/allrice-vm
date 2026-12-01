@@ -699,6 +699,7 @@ async function checkFailedStartupCleanup(
   const lostCustody = new PersonVmError('LEASE_LOST');
   let rejectCustodyAfterLaunch = false;
   let probeAcknowledged = false;
+  const cleanupCalls: { args: string[]; diskHeld: boolean }[] = [];
   const f = await library();
   const launch = await f.resolve(f.selected, signal);
   const home = join(f.dir, 'owned-vm');
@@ -825,11 +826,12 @@ async function checkFailedStartupCleanup(
           probeAcknowledged = true;
           return 'job-owned-vm';
         case 'kill':
-          expect(diskHeld).toBe(true);
-          expect(args).toEqual(['kill', name, '--job', 'job-owned-vm']);
+          cleanupCalls.push({ args: [...args], diskHeld });
           return '';
         case 'wait':
-          if (checkAccount) {
+          if (rejectCustodyAfterLaunch)
+            cleanupCalls.push({ args: [...args], diskHeld });
+          else if (checkAccount) {
             expect(diskHeld).toBe(true);
             expect(args[args.indexOf('--job') + 1]).toBe('job-owned-vm');
           }
@@ -891,6 +893,13 @@ async function checkFailedStartupCleanup(
       ),
     ).rejects.toBe(lostCustody);
     expect(seen.slice(-3)).toEqual(['exec', 'kill', 'wait']);
+    expect(cleanupCalls).toEqual([
+      { args: ['kill', name, '--job', 'job-owned-vm'], diskHeld: true },
+      {
+        args: ['wait', name, '--job', 'job-owned-vm', '--format', 'json'],
+        diskHeld: true,
+      },
+    ]);
     expect(seen).not.toContain('logs');
 
     seen.length = 0;
