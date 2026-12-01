@@ -1273,9 +1273,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           };
           const token = 'account_browser_fixture_session';
           const revoked = new AbortController();
-          let heldAppearance:
-            | { loginId: string; acquired: () => void; release: Promise<void> }
-            | undefined;
+          const heldAppearance: {
+            current?: {
+              loginId: string;
+              acquired: () => void;
+              release: Promise<void>;
+            };
+          } = {};
           const guestStatuses: { method: string; status: number }[] = [];
           async function guestRpc(method: string, args: object) {
             const rpcId = randomUUID();
@@ -1444,8 +1448,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       login: typeof context,
                     ) {
                       const hold =
-                        heldAppearance?.loginId === login.sessionId
-                          ? heldAppearance
+                        heldAppearance.current?.loginId === login.sessionId
+                          ? heldAppearance.current
                           : undefined;
                       return {
                         run: async () => {
@@ -2556,7 +2560,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const appearanceLogin = await createSession(viewerId);
           const acquired = Promise.withResolvers<void>();
           const release = Promise.withResolvers<void>();
-          heldAppearance = {
+          heldAppearance.current = {
             loginId: appearanceLogin.id,
             acquired: acquired.resolve,
             release: release.promise,
@@ -2582,7 +2586,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             active,
           );
           try {
-            await acquired.promise;
+            await Promise.race([
+              acquired.promise,
+              blocked.then(() => {
+                throw Error('Theme write completed before the revocation gate');
+              }),
+            ]);
             await db`update allrice_sessions set revoked_at=now() where id=${appearanceLogin.id}`;
           } finally {
             release.resolve();
