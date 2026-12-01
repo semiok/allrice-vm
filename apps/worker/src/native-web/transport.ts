@@ -6,7 +6,9 @@ import {
   type IncomingHttpHeaders,
   type IncomingMessage,
 } from 'node:http';
-import type { Duplex } from 'node:stream';
+import { Readable, type Duplex } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { accountAttachmentBinary } from '@allrice/contracts';
 import WebSocket from 'ws';
 import type {
   ConnectionWebSocket,
@@ -133,6 +135,7 @@ export function nativeWebTransport(
     receive: (response: IncomingMessage) => void,
     connectionPool = agent,
     credential: 'api' | 'index' | 'none' = 'api',
+    streamBody?: AsyncIterable<Uint8Array>,
   ) {
     const url = target(input);
     const headers = new Headers(init.headers);
@@ -164,7 +167,13 @@ export function nativeWebTransport(
       receive,
     );
     requestJoin(call);
-    return { call, send: () => call.end(body) };
+    return {
+      call,
+      send: () =>
+        streamBody
+          ? pipeline(Readable.from(streamBody), call, { signal: callSignal })
+          : void call.end(body),
+    };
   }
   const requestResponse = (
     input: Parameters<RpcFetch>[0],
@@ -236,6 +245,7 @@ export function nativeWebTransport(
       credential: 'none' | 'index' | 'api';
       accepts(response: IncomingMessage): boolean;
       body?: string;
+      streamBody?: AsyncIterable<Uint8Array>;
       headers?: Readonly<Record<string, string>>;
       onChunk?(chunk: Buffer): void;
     },
@@ -279,7 +289,8 @@ export function nativeWebTransport(
       const { call, send } = prepareRequest(
         input,
         {
-          method: bounds.body === undefined ? 'GET' : 'POST',
+          method:
+            bounds.body === undefined && !bounds.streamBody ? 'GET' : 'POST',
           headers: {
             connection: 'close',
             ...bounds.headers,
@@ -330,10 +341,12 @@ export function nativeWebTransport(
         },
         connection,
         bounds.credential,
+        bounds.streamBody,
       );
       call.on('error', fail);
       call.once('close', () => {
         void (async () => {
+          await upload;
           await physicalClose;
           if (active.aborted || !complete) fail();
           // Preserve the actual socket join. An explicit local teardown can
@@ -348,7 +361,9 @@ export function nativeWebTransport(
             });
         })();
       });
-      send();
+      const upload = send()?.catch((error: unknown) => {
+        fail(error);
+      });
     });
   }
   async function readExact(
@@ -371,6 +386,35 @@ export function nativeWebTransport(
   return {
     fetch,
     readExact,
+    async uploadAccountAttachment(
+      secret: string,
+      input: {
+        sessionId: string;
+        operationId: string;
+        name?: string | undefined;
+      },
+      body: AsyncIterable<Uint8Array>,
+      caller: AbortSignal,
+    ) {
+      if (!cookie) throw new PersonVmError('PROVIDER_FAILED');
+      const url = new URL('api/allrice-account/attachment', origin);
+      url.search = new URLSearchParams({
+        sessionId: input.sessionId,
+        operationId: input.operationId,
+        ...(input.name !== undefined && { name: input.name }),
+      }).toString();
+      const { data } = await readOwned(url, caller, {
+        maxBytes: 16 * 1024,
+        credential: 'api',
+        streamBody: body,
+        headers: {
+          'content-type': accountAttachmentBinary,
+          'x-allrice-account-control': secret,
+        },
+        accepts: ({ statusCode }) => statusCode === 200,
+      });
+      return JSON.parse(data.toString('utf8')) as unknown;
+    },
     async readAccountControl(
       secret: string,
       body: string,

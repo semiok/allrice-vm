@@ -156,6 +156,7 @@ export function createLinuxAccountGuest(input: {
           {
             binding: input.binding,
             layout: linuxAccountEmployeeLayout(origin.employeeInstanceId),
+            accountAttachments: true,
             peerEmployeeIds: peers,
             revoked: access,
             assertCurrent(_request, active) {

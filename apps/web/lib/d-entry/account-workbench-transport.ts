@@ -6,6 +6,10 @@ import type { nativeProfileDocument } from './profile-browser';
  * startup restoration, RPCs, and all logical streams through A1. */
 export interface AccountDocumentTransport {
   readonly transport: ReturnType<typeof nativeProfileDocument>['transport'];
+  readonly uploadAttachment?: (
+    path: string,
+    init: RequestInit,
+  ) => Promise<Response>;
   bootstrap(
     signal: AbortSignal,
   ): Promise<readonly z.infer<typeof DEntryProfileInjectionSchema>[]>;
