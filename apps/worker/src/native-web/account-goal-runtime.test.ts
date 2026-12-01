@@ -68,7 +68,7 @@ function fixture() {
 it('closes a dispatched reservation after a Worker dies before it reaches the Guest', async () => {
   const { host, life, queue, invoke, runtime, row, proof } = fixture();
   await runtime.observe(life.signal, true);
-  expect(queue.fenceGoalClose).toHaveBeenCalledWith(host, row, undefined);
+  expect(queue.fenceGoalClose).toHaveBeenCalledWith(host, row, undefined, true);
   expect(invoke).toHaveBeenCalledWith(
     'goal-close',
     { scope: row.scope, disposition: 'revoke' },
@@ -141,10 +141,15 @@ it.each([false, true])(
 
     await runtime.observe(life.signal, false);
 
-    expect(queue.fenceGoalClose).toHaveBeenCalledWith(host, ticket, {
-      expected,
-      line,
-    });
+    expect(queue.fenceGoalClose).toHaveBeenCalledWith(
+      host,
+      ticket,
+      {
+        expected,
+        line,
+      },
+      false,
+    );
     expect(invoke).toHaveBeenCalledWith(
       'goal-close',
       { scope: ticket.scope, disposition: 'pause', expected, line },
@@ -160,3 +165,11 @@ it.each([false, true])(
     else expect(queue.settleGoal).not.toHaveBeenCalled();
   },
 );
+
+it('keeps a live Goal whose mutation arrived after the observer read the ticket', async () => {
+  const { host, life, queue, invoke, runtime, row } = fixture();
+  queue.fenceGoalClose.mockResolvedValue(false);
+  await runtime.observe(life.signal, true);
+  expect(queue.fenceGoalClose).toHaveBeenCalledWith(host, row, undefined, true);
+  expect(invoke).not.toHaveBeenCalled();
+});

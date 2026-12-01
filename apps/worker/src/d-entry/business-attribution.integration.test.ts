@@ -348,6 +348,9 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
       expect(await queue.recordGoalMutation(host, activation, mutation)).toBe(
         true,
       );
+      expect(
+        await queue.fenceGoalClose(host, activation, undefined, true),
+      ).toBe(false);
       function modelAttempt(round: number): DEntryGoalModelReceipt {
         const ref = {
           goalId: mutation.goalId,

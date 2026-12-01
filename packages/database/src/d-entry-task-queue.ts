@@ -1235,6 +1235,7 @@ export function createDEntryTaskQueue(
       host: DEntryTaskHost,
       activation: DEntryGoalActivation,
       pause?: Omit<DEntryGoalPauseIntent, 'scope'>,
+      requireMissingMutation = false,
     ) {
       const { scope } = activation;
       if (!sameDEntryAccountHost(host, scope.host)) return false;
@@ -1245,6 +1246,8 @@ export function createDEntryTaskQueue(
           const row = await lockGoal(tx, scope);
           if (!row) return false;
           const evidence = goalEvidence.safeParse(row.input.goal).data;
+          if (requireMissingMutation && (!evidence || evidence.mutation))
+            return false;
           if (evidence?.pause) return isDeepStrictEqual(evidence.pause, intent);
           if (row.state === 'uncertain') return !intent;
           if (intent) {

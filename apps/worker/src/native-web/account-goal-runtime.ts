@@ -86,6 +86,7 @@ export function createAccountGoalRuntime({
     signal: AbortSignal,
     expected?: GoalRef,
     line?: string,
+    requireMissingMutation = false,
   ) {
     const scope = activation.scope;
     if (
@@ -117,7 +118,12 @@ export function createAccountGoalRuntime({
           : undefined;
       if (
         disposition !== 'natural' &&
-        !(await queue.fenceGoalClose(host, activation, pause))
+        !(await queue.fenceGoalClose(
+          host,
+          activation,
+          pause,
+          requireMissingMutation,
+        ))
       )
         throw denied();
       const raw = await invoke(
@@ -307,6 +313,9 @@ export function createAccountGoalRuntime({
             task,
             current && task.mutation ? 'natural' : 'revoke',
             signal,
+            undefined,
+            undefined,
+            current && !task.mutation,
           );
         }),
       );
