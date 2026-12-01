@@ -20,9 +20,15 @@ type TerminalBroker = {
   discard(id: string, operationId: string): Promise<void>;
 };
 const brokers = new WeakMap<Context, TerminalBroker>();
+const providers = new WeakSet<Context>();
 const denied = () => Error('D_ENTRY_ACCOUNT_TERMINAL_DENIED');
 
 export const name = 'allrice-account-subprocess';
+export const accountGuestProviderProof = 'account-attachment-a2-terminal-v1';
+
+export function hasAccountTerminalProvider(ctx: Context) {
+  return providers.has(ctx.root);
+}
 
 export function installAccountTerminalBroker(
   ctx: Context,
@@ -162,6 +168,14 @@ export async function apply(ctx: Context, config: { cliPath: string }) {
   };
   await ctx.plugin(
     class AccountSubprocess extends LocalSubprocessRuntime {
+      constructor(scope: Context) {
+        super(scope);
+        providers.add(scope.root);
+        scope.effect(() => () => {
+          providers.delete(scope.root);
+        });
+      }
+
       override spawnTerminal = async (spec: SubprocessTerminalSpawnSpec) => {
         const broker = brokers.get(ctx.root);
         if (!broker) throw denied();

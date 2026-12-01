@@ -52,6 +52,7 @@ import {
   dEntryNativePrewarmPort,
   type DEntryNativePrewarmPort,
 } from './native-prewarm.js';
+import { AccountAttachmentFailure } from '../native-web/attachment-diagnostics.js';
 
 export const dEntryRpcRequestSchema = DEntryNativeResourceRequestSchema.omit({
   nativeSessionId: true,
@@ -114,6 +115,17 @@ export async function currentDEntryRequest(
 }
 
 export function dEntryHttpProblem(error: unknown) {
+  if (error instanceof AccountAttachmentFailure) {
+    switch (error.status) {
+      case 400:
+      case 413:
+        return { status: error.status, code: 'VALIDATION_FAILED' as const };
+      case 404:
+        return { status: 404, code: 'RESOURCE_NOT_FOUND' as const };
+      case 409:
+        return { status: 409, code: 'CONFLICT' as const };
+    }
+  }
   const code =
     error && typeof error === 'object' && 'code' in error
       ? error.code
@@ -136,6 +148,7 @@ export function dEntryHttpProblem(error: unknown) {
 export function sendDEntryHttpProblem(
   response: ServerResponse,
   error: unknown,
+  requestId = randomUUID(),
 ) {
   if (response.destroyed || response.writableEnded) return;
   if (response.headersSent) {
@@ -152,7 +165,7 @@ export function sendDEntryHttpProblem(
       error: {
         code: problem.code,
         message: 'The selected entry is not available',
-        requestId: randomUUID(),
+        requestId,
         retryable: false,
       },
     }),

@@ -23,8 +23,17 @@ import {
   type PendingAccountRecovery,
 } from './account-pending-recovery.js';
 
-import { installAccountTerminalBroker } from './account-terminal-provider.js';
+import {
+  accountGuestProviderProof,
+  hasAccountTerminalProvider,
+  installAccountTerminalBroker,
+} from './account-terminal-provider.js';
 import type AccountAttachmentStore from './account-attachment-store.js';
+import {
+  AccountAttachmentFailure,
+  attachmentErrorType,
+  logAccountAttachment,
+} from './attachment-diagnostics.js';
 
 type WriteCommand =
   | 'begin-a2-write'
@@ -47,6 +56,7 @@ export const inject = [
   'sessionProjections',
   'sessions',
   'shellEnv',
+  'subprocess',
   'systemPrompt',
   'tools',
   'userQuestions',
@@ -202,12 +212,18 @@ export async function submitAccountWriteReceipt(
 }
 
 export async function apply(ctx: Context, config: Configuration) {
-  const linuxHome = '/run/allrice-stage-a/linux-account-guest.js';
+  const linuxHome = new URL('./linux-account-guest.js', import.meta.url).href;
   const linux: typeof LinuxAccount = await import(linuxHome);
   const closing = new AbortController();
   const { host, secret, reverseOrigin, egressCapability } = config;
   if (!/^[0-9a-f]{64}$/.test(secret))
     throw Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE');
+  const attachments = ctx.attachments as AccountAttachmentStore;
+  if (
+    typeof attachments.publish !== 'function' ||
+    !hasAccountTerminalProvider(ctx)
+  )
+    throw Error('D_ENTRY_ACCOUNT_GUEST_PROVIDER_UNAVAILABLE');
 
   function reverse(
     command: 'read-session' | 'read-model' | 'register-child' | WriteCommand,
@@ -423,7 +439,15 @@ export async function apply(ctx: Context, config: Configuration) {
   }
 
   const commands = {
-    prove: async () => ({ host }),
+    prove: async () => ({
+      host,
+      providers:
+        hasAccountTerminalProvider(ctx) &&
+        typeof (ctx.attachments as AccountAttachmentStore).publish ===
+          'function'
+          ? accountGuestProviderProof
+          : null,
+    }),
     'workspace-enroll': (args: AccountWorkspaceIdentity, signal: AbortSignal) =>
       guest.enrollEmployee(args, signal),
     workspace: (args: { id: string }, signal: AbortSignal) =>
@@ -807,10 +831,20 @@ export async function apply(ctx: Context, config: Configuration) {
         !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/.test(operationId)
       )
         return new Response(null, { status: 400 });
+      const requestId = operationId;
       const signal = AbortSignal.any([request.signal, closing.signal]);
-      const origin = await readSession(id, signal);
+      function reply(status: number, stage: string, errorType: string) {
+        logAccountAttachment(requestId, stage, status, errorType);
+        return new Response(null, { status });
+      }
+      let origin: Awaited<ReturnType<typeof readSession>>;
+      try {
+        origin = await readSession(id, signal);
+      } catch (error) {
+        return reply(503, 'guest-admission', attachmentErrorType(error));
+      }
       if (!origin || origin.binding.parentNativeSessionId !== null)
-        return new Response(null, { status: 404 });
+        return reply(404, 'guest-admission', 'session-denied');
       async function* chunks(body: ReadableStream<Uint8Array>) {
         const reader = body.getReader();
         let bytes = 0;
@@ -826,7 +860,7 @@ export async function apply(ctx: Context, config: Configuration) {
             if (piece.done) return;
             bytes += piece.value.length;
             if (bytes > config.attachmentUploadMaxBytes)
-              throw Error('D_ENTRY_ATTACHMENT_SIZE_EXCEEDED');
+              throw new AccountAttachmentFailure('byte-limit', 413);
             yield piece.value;
           }
         } finally {
@@ -835,41 +869,82 @@ export async function apply(ctx: Context, config: Configuration) {
         }
       }
       if (uploading.has(operationId))
-        return new Response(null, { status: 409 });
+        return reply(409, 'guest-admission', 'duplicate-operation');
       uploading.add(operationId);
+      async function observeAttachmentWrite(
+        command:
+          'begin-attachment' | 'publish-attachment' | 'finish-attachment',
+        active: AbortSignal,
+      ) {
+        const response = await reverse(
+          command,
+          { id, operationId: requestId },
+          active,
+        );
+        logAccountAttachment(
+          requestId,
+          command,
+          response.status,
+          response.status !== 204 ? 'write-authority-unconfirmed' : undefined,
+        );
+        await response.body?.cancel();
+        if (response.status !== 204)
+          throw new AccountAttachmentFailure('guest-http', response.status);
+      }
+      logAccountAttachment(operationId, 'guest-admission', undefined);
+      let stage = 'begin-attachment';
+      let outcome: Response;
       try {
-        await observeWrite('begin-attachment', id, operationId, signal);
+        await observeAttachmentWrite('begin-attachment', signal);
+        stage = 'guest-native-upload';
         const value = await ctx.fileUploads.uploadStream({
           sessionId: id as SessionId,
           data: chunks(request.body),
           signal,
           ...(name === null ? {} : { name }),
         });
+        stage = 'guest-publish';
         const current = await readSession(id, signal);
         if (
           !current ||
           current.binding.employeeInstanceId !==
             origin.binding.employeeInstanceId
         )
-          return new Response(null, { status: 404 });
-        const attachments = ctx.attachments as AccountAttachmentStore;
-        await attachments.publish(
-          value.file,
-          () => observeWrite('publish-attachment', id, operationId, signal),
-          signal,
-        );
-        return Response.json({ ok: true, value });
-      } finally {
-        try {
-          await submitAccountWriteReceipt(
-            (active) =>
-              observeWrite('finish-attachment', id, operationId, active),
-            closing.signal,
+          outcome = reply(404, stage, 'session-denied');
+        else {
+          await attachments.publish(
+            value.file,
+            () => observeAttachmentWrite('publish-attachment', signal),
+            signal,
           );
-        } finally {
-          uploading.delete(operationId);
+          outcome = Response.json({ ok: true, value });
         }
+      } catch (error) {
+        const errorType = attachmentErrorType(error);
+        const status =
+          error instanceof AccountAttachmentFailure &&
+          (error.status === 404 || error.status === 409 || error.status === 413)
+            ? error.status
+            : errorType === 'session/not-found'
+              ? 404
+              : errorType === 'session/attachment-invalid'
+                ? 400
+                : 503;
+        outcome = reply(status, stage, errorType);
       }
+      try {
+        await submitAccountWriteReceipt(
+          (active) => observeAttachmentWrite('finish-attachment', active),
+          closing.signal,
+        );
+      } catch (error) {
+        const failed = reply(503, 'guest-join', attachmentErrorType(error));
+        if (outcome.ok) outcome = failed;
+      } finally {
+        uploading.delete(operationId);
+      }
+      if (outcome.ok) logAccountAttachment(operationId, 'guest-response', 200);
+      return outcome;
     },
   });
   ctx.provide('allriceAccountGuestReady', {
