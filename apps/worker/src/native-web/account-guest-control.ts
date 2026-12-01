@@ -438,6 +438,49 @@ export async function apply(ctx: Context, config: Configuration) {
       return { messageId, cursor: args.cursor };
     },
 
+    'list-workspace-files': async (
+      { id, path }: { id: string; path: string },
+      signal: AbortSignal,
+    ) => {
+      if (
+        typeof id !== 'string' ||
+        !id ||
+        id.length > 256 ||
+        typeof path !== 'string'
+      )
+        throw Error('D_ENTRY_ACCOUNT_FILE_SCOPE_DENIED');
+      const session = await readSession(id, signal);
+      if (!session || session.binding.parentNativeSessionId !== null)
+        throw Error('D_ENTRY_ACCOUNT_FILE_SCOPE_DENIED');
+      const execution = await guest.linux.run(
+        id,
+        { entry: 'native-list', path },
+        signal,
+      );
+      execution.stdin.end();
+      const chunks: Uint8Array[] = [];
+      const collect = async () => {
+        for await (const chunk of execution.stdout)
+          chunks.push(chunk as Uint8Array);
+      };
+      const drainDiagnostics = async () => {
+        for await (const chunk of execution.stderr) void chunk;
+      };
+      const [exit, output, diagnostics] = await Promise.allSettled([
+        execution.done,
+        collect(),
+        drainDiagnostics(),
+      ]);
+      signal.throwIfAborted();
+      if (exit.status === 'rejected') throw exit.reason;
+      if (
+        exit.value.code !== 0 ||
+        output.status !== 'fulfilled' ||
+        diagnostics.status !== 'fulfilled'
+      )
+        throw Error('D_ENTRY_ACCOUNT_FILE_SCOPE_DENIED');
+      return JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown;
+    },
     'has-attachment-receipts': async (
       { id, receipts }: { id: string; receipts: string[] },
       signal: AbortSignal,

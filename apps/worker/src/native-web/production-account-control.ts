@@ -76,6 +76,11 @@ import {
 import { openNativeWebOwner, type NativeWebOwner } from './owner.js';
 import { waitForPromptFact } from './prompt-observation.js';
 
+import {
+  accountDirectoryReply,
+  accountDirectoryPath,
+} from './account-workspace-sidebar.js';
+
 const home = '/var/lib/allrice/host-private/dsh';
 const denied = () => new DataAccessError('authorization_denied');
 const unavailable = () => new PersonVmError('RUNTIME_NOT_READY');
@@ -278,7 +283,7 @@ export function createProductionStageAAccountControl(input: {
     return employee?.workspaceId === row.workspaceId ? origin : null;
   }
 
-  function withAttachmentAuthority<T>(
+  function withAccountSessionAuthority<T>(
     entry: Entry,
     context: RequestContext,
     sessionId: string,
@@ -1504,7 +1509,7 @@ export function createProductionStageAAccountControl(input: {
               if (!grant.begin) throw denied();
               await grant.begin;
             }
-            const authorized = withAttachmentAuthority(
+            const authorized = withAccountSessionAuthority(
               entry,
               grant.context,
               id,
@@ -1802,13 +1807,49 @@ export function createProductionStageAAccountControl(input: {
         revoked: guest.revoked,
         sessions: guest.sessions,
         employeeWorkspace: guest.employeeWorkspace,
+        async listWorkspaceDirectory(
+          context: RequestContext,
+          rootSessionId: string,
+          path: string,
+          signal: AbortSignal,
+        ) {
+          await assertCurrent(context, signal);
+          const authorizePath = () =>
+            withAccountSessionAuthority(
+              entry,
+              context,
+              rootSessionId,
+              signal,
+              async ({ origin }, tx) => {
+                await assertDEntryA2WriteOpen(tx, origin.session);
+                return accountDirectoryPath(origin.session.cwd, path);
+              },
+            );
+          const relative = await authorizePath();
+          const listing = accountDirectoryReply.parse(
+            await call(
+              entry,
+              'list-workspace-files',
+              { id: rootSessionId, path: relative },
+              signal,
+              owner,
+            ),
+          );
+          if (
+            ('path' in listing && listing.path !== relative) ||
+            (await authorizePath()) !== relative
+          )
+            throw denied();
+          await assertCurrent(context, signal);
+          return listing;
+        },
         async assertAttachmentAccess(
           context: RequestContext,
           rootSessionId: string,
           signal: AbortSignal,
         ) {
           await assertCurrent(context, signal);
-          await withAttachmentAuthority(
+          await withAccountSessionAuthority(
             entry,
             context,
             rootSessionId,

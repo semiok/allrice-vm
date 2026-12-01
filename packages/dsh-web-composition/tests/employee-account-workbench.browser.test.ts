@@ -107,6 +107,7 @@ declare global {
       selections: { threadId: string; at: number }[];
       setTheme(mode: 'light' | 'dark'): void;
       openMain(): void;
+      openFiles(): void;
       cancelNavigation(): void;
       inspect(): unknown;
       generation(): number | null;
@@ -960,6 +961,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const exchanges: string[] = [];
           const nativeEventFrames: unknown[] = [];
           const browserEventFrames: unknown[] = [];
+          const directoryWatchErrors: string[] = [];
           await new Promise<void>((resolve) =>
             listener.listen(0, '127.0.0.1', resolve),
           );
@@ -1389,6 +1391,28 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     signal: AbortSignal,
                   ) => signal.throwIfAborted(),
                   task: runtime,
+                  async listWorkspaceDirectory(
+                    _login: typeof context,
+                    id: string,
+                    path: string,
+                    signal: AbortSignal,
+                  ) {
+                    signal.throwIfAborted();
+                    const row = roots.find(
+                      ({ nativeSessionId }) => nativeSessionId === id,
+                    );
+                    if (!row) throw Error('Unexpected file listing root');
+                    const result = await sendNativeRpc(
+                      {
+                        kind: 'page',
+                        scopeId: randomUUID(),
+                        endpoint: 'workspaceFiles/list',
+                        args: { workspaceFileScopeId: id, path },
+                      },
+                      signal,
+                    );
+                    return result.value;
+                  },
                   async assertAttachmentAccess(
                     _login: typeof context,
                     id: string,
@@ -1559,12 +1583,18 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               const ownedFrames = new PassThrough({ objectMode: true });
               const streams = new Set<string>();
               const eventStreams = new Set<string>();
+              const directoryWatchStreams = new Set<string>();
               const controlled = modelCarrier!.mux({
                 ...socket,
                 incoming: ownedFrames,
                 async send(text) {
                   const frame = JSON.parse(text);
                   const value = frame.value;
+                  if (
+                    frame.type === 'error' &&
+                    directoryWatchStreams.has(frame.streamId)
+                  )
+                    directoryWatchErrors.push(frame.error.code);
                   if (
                     frame.type === 'item' &&
                     eventStreams.has(frame.streamId)
@@ -1598,9 +1628,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     if (frame.type === 'open') {
                       if (frame.endpoint === '$events')
                         eventStreams.add(frame.streamId);
+                      if (frame.endpoint === 'workspaceFiles/changes')
+                        directoryWatchStreams.add(frame.streamId);
                       if (
                         frame.endpoint === '$events' ||
-                        frame.endpoint === 'workspace/follow'
+                        frame.endpoint === 'workspace/follow' ||
+                        frame.endpoint === 'workspaceFiles/changes'
                       )
                         streams.add(frame.streamId);
                     }
@@ -1958,6 +1991,31 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 { cause },
               );
             });
+          await editor(roots[0]!).focus();
+          await page.evaluate(() => window.__a6Observed!.openFiles());
+          await visibleText(page, 'a-workspace-note.txt');
+          await vi.waitFor(() =>
+            expect(directoryWatchErrors).toContain(
+              'workspace-file/watch-unsupported',
+            ),
+          );
+          expect(
+            await page
+              .getByText('b-workspace-note.txt', { exact: true })
+              .count(),
+          ).toBe(0);
+          const files = join(host.root, 'fixture-plugin', 'employee-a');
+          await writeFile(
+            join(files, 'second-note.txt'),
+            'File added after the first list',
+          );
+          await page.getByRole('button', { name: /重新读取|Reload/ }).click();
+          await visibleText(page, 'second-note.txt');
+          const filesTab = page.getByRole('tab', { name: /^文件/ });
+          await filesTab
+            .getByRole('button', { name: '关闭', exact: true })
+            .click();
+          await filesTab.waitFor({ state: 'hidden' });
           const attachment = page.waitForResponse(
             (reply) =>
               new URL(reply.url()).pathname ===
