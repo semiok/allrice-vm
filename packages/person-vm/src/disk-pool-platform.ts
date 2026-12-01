@@ -22,14 +22,16 @@ export type DiskPoolCapacity = Readonly<{
 }>;
 
 export class DiskPoolBudgetExceeded extends Error {
+  readonly fixed: boolean;
   constructor(
     readonly capacity?: Pick<
       DiskPoolCapacity,
       'availableBytes' | 'allocatedBytes'
     >,
-    options?: ErrorOptions,
+    options?: ErrorOptions & { fixed?: boolean },
   ) {
     super('PERSON_VM_DISK_POOL_BUDGET_EXCEEDED', options);
+    this.fixed = options?.fixed ?? false;
   }
 }
 export class DiskPoolForegroundDeferred extends Error {

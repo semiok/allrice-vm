@@ -584,13 +584,16 @@ export class PersonVmDiskPool {
       const allocated = after.allocatedBytesByRef.get(entry.ref);
       if (allocated === undefined) incomplete();
       if (allocated > reserveBytes || after.availableBytes < minimumFreeBytes)
-        throw new DiskPoolBudgetExceeded(after);
+        throw new DiskPoolBudgetExceeded(after, {
+          fixed: allocated > reserveBytes,
+        });
     } catch (error) {
       if (error instanceof DiskPoolBudgetExceeded)
         this.capacityDeferred(error.capacity);
       const yielding = error instanceof DiskPoolForegroundDeferred;
       let confirmedYield = yielding && !mayHaveStorage;
       let cancelledAndRetired = false;
+      let retired = false;
       let first = error;
       if (!fill.ownerSignal.aborted) {
         const canRetire =
@@ -623,6 +626,7 @@ export class PersonVmDiskPool {
               options,
               fill.ownerSignal,
             );
+            retired = true;
             confirmedYield = yielding;
             cancelledAndRetired =
               active.aborted &&
@@ -660,7 +664,9 @@ export class PersonVmDiskPool {
       this.observe({
         event: yielding ? 'foreground-deferred' : 'fill-deferred',
       });
-      return false;
+      return retired && error instanceof DiskPoolBudgetExceeded && error.fixed
+        ? ('settled' as const)
+        : ('retry' as const);
     }
     // Once publication is attempted, a lost acknowledgement can already
     // have admitted the disk. No failure path here may delete it.
@@ -672,7 +678,7 @@ export class PersonVmDiskPool {
       fill.ownerSignal,
     );
     this.observe({ event: 'stock-ready' });
-    return true;
+    return 'continue' as const;
   }
 
   async refill(signal: AbortSignal): Promise<DiskPoolRefill> {
@@ -817,14 +823,12 @@ export class PersonVmDiskPool {
           throw error;
         });
         if (reservation)
-          return (await this.prepareStock(
+          return this.prepareStock(
             reservation,
             fill,
             options,
             foregroundStarting,
-          ))
-            ? 'continue'
-            : 'retry';
+          );
         return this.foreground ? delayed() : 'retry';
       },
     );

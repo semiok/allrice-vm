@@ -1304,6 +1304,18 @@ it('finishes an elected idle retirement when shutdown arrives after its durable 
   });
 });
 
+it('parks after an impossible per-disk budget only after exact retirement', async () => {
+  const f = await fixture();
+  f.platform.onSeed = async () => {
+    throw new DiskPoolBudgetExceeded(undefined, { fixed: true });
+  };
+  expect(await f.pool.refill(signal())).toBe('settled');
+  expect(f.platform.destroyed).toHaveLength(1);
+  expect((await f.ledger.read(signal())).slots[0]?.entry?.state).toBe(
+    'retired',
+  );
+});
+
 it.each(['ENOSPC', 'EDQUOT'] as const)(
   'releases a capacity-failed %s write only after actual offline retirement',
   async (code) => {

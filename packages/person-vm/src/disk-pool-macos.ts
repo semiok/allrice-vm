@@ -408,15 +408,14 @@ export class MacosPersonVmDiskPool implements DiskPoolPlatform {
       // prior guest fsync in the backing allocation before the next write.
       const growth =
         roundBytes(chunk, sparseImageBandBytes) + sparseImageBandBytes;
-      if (
+      const fixed =
         allocatedBytes + growth > reserveBytes ||
-        availableBytes < minimumFreeBytes + growth ||
-        guest.bavail * bsize < chunk + bsize
-      )
-        throw new PublicImageCacheBudgetExceeded({
-          availableBytes,
-          allocatedBytes,
-        });
+        guest.bavail * bsize < chunk + bsize;
+      if (fixed || availableBytes < minimumFreeBytes + growth)
+        throw new DiskPoolBudgetExceeded(
+          { availableBytes, allocatedBytes },
+          { fixed },
+        );
       if (checkpoint) await checkpoint();
       return reserveBytes - allocatedBytes;
     };
@@ -447,7 +446,10 @@ export class MacosPersonVmDiskPool implements DiskPoolPlatform {
       });
     } catch (error) {
       if (error instanceof PublicImageCacheBudgetExceeded)
-        throw new DiskPoolBudgetExceeded(error.capacity, { cause: error });
+        throw new DiskPoolBudgetExceeded(error.capacity, {
+          cause: error,
+          fixed: error.cause === undefined,
+        });
       if (isCapacityWriteError(error))
         throw new DiskPoolBudgetExceeded(undefined, { cause: error });
       throw error;
