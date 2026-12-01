@@ -15,7 +15,10 @@ export async function openAccountStreamAuthority(
   caller: AbortSignal,
   verify: (signal: AbortSignal) => Promise<void>,
   lost?: (error: unknown) => void,
-  options?: { modelDelivery: true },
+  options?:
+    | { boundStartup: true }
+    | { pauseForRenewal: true }
+    | { modelDelivery: true },
 ) {
   const stop = new AbortController();
   const signal = AbortSignal.any([caller, stop.signal]);
@@ -26,12 +29,17 @@ export async function openAccountStreamAuthority(
   };
   const expireStartup = () =>
     invalidate(Error('D_ENTRY_FOLLOW_AUTHORITY_EXPIRED'));
-  const startupDeadlineAt = options?.modelDelivery
-    ? performance.now() + modelProofWaitMs
-    : Infinity;
-  const startupDeadline = options?.modelDelivery
-    ? setTimeout(expireStartup, modelProofWaitMs)
-    : undefined;
+  const proofWaitMs =
+    options && 'modelDelivery' in options ? modelProofWaitMs : undefined;
+  const startupWaitMs =
+    proofWaitMs ??
+    (options && 'boundStartup' in options ? deliveryLeaseMs : undefined);
+  const startupDeadlineAt =
+    startupWaitMs === undefined ? Infinity : performance.now() + startupWaitMs;
+  const startupDeadline =
+    startupWaitMs === undefined
+      ? undefined
+      : setTimeout(expireStartup, startupWaitMs);
   startupDeadline?.unref();
   let changed: (() => void) | undefined;
   const subscription = await subscribeDEntryScopedChanges(
@@ -64,7 +72,12 @@ export async function openAccountStreamAuthority(
       {
         refreshMs: 650,
         expiresMs: deliveryLeaseMs,
-        ...(options?.modelDelivery && { proofWaitMs: modelProofWaitMs }),
+        allowPendingRenewal:
+          options &&
+          ('pauseForRenewal' in options || 'modelDelivery' in options)
+            ? true
+            : undefined,
+        proofWaitMs,
         lost: invalidate,
       },
     );

@@ -11,7 +11,8 @@ export async function openFollowAuthority(
   lease?: {
     refreshMs: number;
     expiresMs: number;
-    /** Model delivery can wait behind an in-flight proof with output fenced. */
+    allowPendingRenewal?: true;
+    /** Model proof can retry an aged read inside this bounded renewal. */
     proofWaitMs?: number;
     lost(reason: unknown): void;
   },
@@ -31,15 +32,20 @@ export async function openFollowAuthority(
     if (!caller.aborted) lease?.lost(error);
   }
   const expired = () => Error('D_ENTRY_FOLLOW_AUTHORITY_EXPIRED');
-  const pendingProof = () => Error('D_ENTRY_FOLLOW_AUTHORITY_PENDING');
+  function armExpiry(remaining: number) {
+    if (expiry) clearTimeout(expiry);
+    expiry = setTimeout(() => lose(expired()), remaining);
+    expiry.unref();
+  }
   function assertCurrent() {
     signal.throwIfAborted();
-    if (pending && lease?.proofWaitMs !== undefined) throw pendingProof();
+    if (pending && lease?.allowPendingRenewal)
+      throw Error('D_ENTRY_FOLLOW_AUTHORITY_PENDING');
     if (performance.now() >= validUntil) {
       lose(expired());
       signal.throwIfAborted();
     }
-    if (pending) throw pendingProof();
+    if (pending) throw Error('D_ENTRY_FOLLOW_AUTHORITY_PENDING');
   }
 
   // The first-wire transaction has its own locked grant checks. Never wait for
@@ -53,31 +59,38 @@ export async function openFollowAuthority(
     );
   }
 
-  function expireAfter(ms: number) {
-    if (expiry) clearTimeout(expiry);
-    expiry = setTimeout(() => lose(expired()), ms);
-    expiry.unref();
-  }
-
   function scheduleCheck() {
     if (signal.aborted) return;
     revision++;
     dirty = true;
     if (pending) return;
     if (timer) clearTimeout(timer);
-    const proofWaitMs = lease?.proofWaitMs;
-    const waitUntil =
-      proofWaitMs === undefined ? Infinity : performance.now() + proofWaitMs;
-    if (proofWaitMs !== undefined) expireAfter(proofWaitMs);
+    const modelDeadline =
+      lease?.proofWaitMs === undefined
+        ? undefined
+        : performance.now() + lease.proofWaitMs;
+    if (lease?.proofWaitMs !== undefined) armExpiry(lease.proofWaitMs);
     pending = Promise.resolve()
       .then(async () => {
+        signal.throwIfAborted();
+        const startedAt = performance.now();
+        if (startedAt >= (modelDeadline ?? validUntil)) throw expired();
+        // Bytes wait until all checks and commit markers agree.
+        // Changes during a check share this budget, including repeated reads.
+        const renewalDeadline =
+          modelDeadline ??
+          (lease?.allowPendingRenewal
+            ? startedAt + lease.expiresMs
+            : undefined);
+        if (modelDeadline === undefined && renewalDeadline !== undefined)
+          armExpiry(renewalDeadline - startedAt);
         do {
           dirty = false;
           signal.throwIfAborted();
           const observedAt = performance.now();
-          if (lease && proofWaitMs === undefined && validUntil === Infinity) {
+          if (lease && validUntil === Infinity) {
             validUntil = observedAt + lease.expiresMs;
-            expireAfter(lease.expiresMs);
+            if (renewalDeadline === undefined) armExpiry(lease.expiresMs);
           }
           await verify(signal);
           await observation.observeThroughCommit(signal);
@@ -85,24 +98,18 @@ export async function openFollowAuthority(
           if (lease) {
             const deadline = observedAt + lease.expiresMs;
             const now = performance.now();
-            if (now >= waitUntil) throw expired();
-            if (proofWaitMs !== undefined && deadline <= now) {
-              // A slow read may already be stale. Read again while output is
-              // fenced, within the same bounded wait for proof.
+            if (now >= (renewalDeadline ?? validUntil)) throw expired();
+            if (now >= deadline) {
+              if (lease.proofWaitMs === undefined) throw expired();
+              // The old proof must not cross a frame or the first-wire fence.
               dirty = true;
               continue;
             }
-            if (
-              deadline <= now ||
-              (proofWaitMs === undefined && now >= validUntil)
-            )
-              throw expired();
             validUntil = deadline;
-            if (proofWaitMs === undefined) expireAfter(deadline - now);
+            if (renewalDeadline === undefined || !dirty)
+              armExpiry(deadline - now);
           }
         } while (dirty);
-        if (proofWaitMs !== undefined)
-          expireAfter(Math.max(0, validUntil - performance.now()));
         changePending = false;
       })
       .catch((error: unknown) => {
