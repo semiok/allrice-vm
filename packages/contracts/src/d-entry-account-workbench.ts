@@ -106,6 +106,8 @@ export const accountSocketQuerySchema = z.strictObject({
 
 export const accountAttachmentUploadPath = 'api/session/uploadFileBinary';
 export const accountAttachmentBinary = 'application/octet-stream';
+export const accountAttachmentRequestIdHeader =
+  'x-allrice-attachment-request-id';
 export const accountAttachmentMaxBytes = 50 * 1024 * 1024;
 export const accountAttachmentQuerySchema = z.strictObject({
   sessionId: z.string().min(1).max(256),

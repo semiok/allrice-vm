@@ -10,6 +10,7 @@ import { Readable, type Duplex } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import {
   accountAttachmentBinary,
+  accountAttachmentMaxBytes,
   accountPreviewMaxBytes,
 } from '@allrice/contracts';
 import WebSocket from 'ws';
@@ -18,6 +19,13 @@ import type {
   RpcFetch,
 } from '@deepseek-ai/dsh-client-connection/client';
 import { PersonVmError } from '@allrice/person-vm';
+import {
+  AccountAttachmentFailure,
+  attachmentErrorType,
+  logAccountAttachment,
+  type AccountAttachmentBody,
+} from './attachment-diagnostics.js';
+import { z } from 'zod';
 
 export const nativeIndexByteLimit = 1024 * 1024;
 // Interactive reads keep the public catalog budget, including session previews.
@@ -26,6 +34,17 @@ export const nativeFullSessionCatalogByteLimit = bufferLimits.MAX_LENGTH;
 const nativeActivityHistoryByteLimit = 8 * 1024 * 1024;
 // Match the rc.2 HTTP bridge body budget for interactive schedule replies.
 export const nativePageRpcByteLimit = 300 * 1024 * 1024;
+const accountAttachmentReceipt = z.strictObject({
+  ok: z.literal(true),
+  value: z.strictObject({
+    receiptId: z.uuid(),
+    file: z.strictObject({
+      attachmentId: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+      name: z.string().min(1).max(255),
+      bytes: z.int().nonnegative().max(accountAttachmentMaxBytes),
+    }),
+  }),
+});
 const nativeUnaryByteLimits: Partial<Record<NativeOwnedUnary, number>> = {
   'session/create': 16 * 1024,
   'session/list': nativeActivityHistoryByteLimit,
@@ -255,6 +274,7 @@ export function nativeWebTransport(
       streamBody?: AsyncIterable<Uint8Array>;
       headers?: Readonly<Record<string, string>>;
       onChunk?(chunk: Buffer): void;
+      transferFailure?(error: unknown, status?: number): Error;
     },
   ): Promise<{ data: Buffer; headers: IncomingHttpHeaders }> {
     const active = AbortSignal.any([signal, caller]);
@@ -278,9 +298,13 @@ export function nativeWebTransport(
       });
       const fail = (error?: unknown) => {
         if (failure) return failure.audit;
+        const transferFailure = bounds.transferFailure?.(
+          active.aborted ? active.reason : error,
+          responseStatus,
+        );
         const reason = active.aborted
           ? active.reason
-          : new PersonVmError('PROVIDER_FAILED');
+          : (transferFailure ?? new PersonVmError('PROVIDER_FAILED'));
         const audit = observe(active.aborted ? reason : error, responseStatus);
         failure = { reason, audit: audit || undefined };
         return audit;
@@ -400,27 +424,66 @@ export function nativeWebTransport(
         operationId: string;
         name?: string | undefined;
       },
-      body: AsyncIterable<Uint8Array>,
+      body: AccountAttachmentBody,
       caller: AbortSignal,
     ) {
-      if (!cookie) throw new PersonVmError('PROVIDER_FAILED');
+      if (!cookie) {
+        logAccountAttachment(
+          input.operationId,
+          'worker-guest',
+          undefined,
+          'missing-native-cookie',
+        );
+        throw new AccountAttachmentFailure('transport');
+      }
       const url = new URL('api/allrice-account/attachment', origin);
       url.search = new URLSearchParams({
         sessionId: input.sessionId,
         operationId: input.operationId,
         ...(input.name !== undefined && { name: input.name }),
       }).toString();
+      const intake = new AbortController();
       const { data } = await readOwned(url, caller, {
         maxBytes: 16 * 1024,
         credential: 'api',
-        streamBody: body,
+        streamBody: body(intake.signal),
         headers: {
           'content-type': accountAttachmentBinary,
           'x-allrice-account-control': secret,
         },
         accepts: ({ statusCode }) => statusCode === 200,
+        transferFailure(error, status) {
+          intake.abort();
+          const rejected = status !== undefined && status !== 200;
+          logAccountAttachment(
+            input.operationId,
+            'worker-guest',
+            status,
+            rejected ? 'guest-http' : attachmentErrorType(error),
+          );
+          return error instanceof AccountAttachmentFailure
+            ? error
+            : new AccountAttachmentFailure(
+                rejected ? 'guest-http' : 'transport',
+                status,
+              );
+        },
       });
-      return JSON.parse(data.toString('utf8')) as unknown;
+      try {
+        const value = accountAttachmentReceipt.parse(
+          JSON.parse(data.toString('utf8')),
+        );
+        logAccountAttachment(input.operationId, 'worker-guest', 200);
+        return value;
+      } catch {
+        logAccountAttachment(
+          input.operationId,
+          'worker-guest',
+          200,
+          'invalid-receipt',
+        );
+        throw new AccountAttachmentFailure('invalid-receipt');
+      }
     },
     async readAccountPreview(
       secret: string,
