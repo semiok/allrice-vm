@@ -262,6 +262,7 @@ function fixture(claimed = () => true) {
     teams,
     teamRelays,
     antBusy: delegations.antBusy,
+    drainAntChildren: delegations.drainAntChildren,
     agent,
     append,
     claimed: delegations.claimed,
@@ -403,9 +404,9 @@ it.each(['team', 'ordinary'])(
   },
 );
 
-it.each(['completed', 'error', 'missing-disposal'])(
+it.each(['completed', 'model-error', 'ambiguous-error', 'missing-disposal'])(
   'attributes a native Team relay that wakes its Lead to the original prompt and tracks %s teardown',
-  (stopReason) => {
+  (outcome) => {
     const f = fixture();
     const lead = f.agent('lead');
     f.openRoot(lead, 1, 'origin');
@@ -425,18 +426,57 @@ it.each(['completed', 'error', 'missing-disposal'])(
       inherited: ['origin'],
       teamRelay: true,
     });
-    if (stopReason !== 'missing-disposal') f.dispose(child);
+    if (outcome !== 'missing-disposal') f.dispose(child);
     expect(f.antBusy(lead.id)).toMatchObject({ busy: true });
     f.emit('subagent/end', {
       id: child.id,
       runId: 'team',
       local: true,
-      stopReason,
+      stopReason: outcome.endsWith('-error') ? 'error' : 'completed',
+      ...(outcome === 'model-error' && {
+        lastAssistantMessage: [{ type: 'text', text: 'partial model output' }],
+      }),
     });
     expect(f.antBusy(lead.id)).toEqual({
-      busy: stopReason === 'missing-disposal',
+      busy: outcome === 'missing-disposal' || outcome === 'ambiguous-error',
       revision: 2,
     });
+  },
+);
+
+it.each([true, false])(
+  'uses the exact native drain result (success=%s) to settle an ambiguous child end',
+  async (success) => {
+    const f = fixture();
+    const lead = f.agent('lead');
+    const child = f.createChild(lead, 'teammate');
+    f.teams.set(child, { role: 'teammate', root: lead });
+    f.emit('subagent/start', { id: child.id, runId: 'team', local: true });
+    const native = Promise.withResolvers();
+    const draining = f.drainAntChildren(lead.id, (ids) => {
+      expect(ids).toEqual([child.id]);
+      return native.promise;
+    });
+    f.dispose(child);
+    f.emit('subagent/end', {
+      id: child.id,
+      runId: 'team',
+      local: true,
+      stopReason: 'error',
+    });
+    expect(f.antBusy(lead.id).busy).toBe(true);
+    if (success) {
+      native.resolve();
+      await draining;
+    } else {
+      native.reject(Error('native teardown failed'));
+      await expect(draining).rejects.toThrow('native teardown failed');
+      await f.drainAntChildren(lead.id, () => {
+        throw Error('no exact activation');
+      });
+    }
+    expect(f.antBusy(lead.id).busy).toBe(!success);
+    expect(f.antBusy('other').busy).toBe(false);
   },
 );
 

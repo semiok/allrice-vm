@@ -1386,7 +1386,8 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
   const inboxes = new WeakMap();
   const activations = new Map();
   let antRevision = 0;
-  const unconfirmedAntOwners = new Set();
+  const unconfirmedAntRuns = new Map();
+  const antDrainingOwners = new Set();
   const global = { global: true };
 
   function liveAgent(id) {
@@ -1516,7 +1517,7 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
   );
   scope.on(
     'subagent/end',
-    ({ id, runId, local }) => {
+    ({ id, runId, local, stopReason, lastAssistantMessage }) => {
       const activation = activations.get(id);
       if (!local || activation?.runId !== runId) return;
       const { notice, parent, child } = activation;
@@ -1528,10 +1529,15 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
       activations.delete(id);
       if (activation.team) {
         antRevision++;
-        // A model error can settle normally. Require the matching native
-        // Agent disposal as well as the terminal activation edge.
-        if (!activation.disposed || liveAgent(id) === child)
-          unconfirmedAntOwners.add(parent.id);
+        // rc.2 also removes the Agent on failed teardown. Its infrastructure
+        // failure edge always carries an empty output, so keep that error
+        // shape outstanding unless the exact native drain confirmed release.
+        if (
+          !activation.disposed ||
+          liveAgent(id) === child ||
+          (stopReason === 'error' && !lastAssistantMessage?.length)
+        )
+          unconfirmedAntRuns.set(runId, parent.id);
       }
     },
     global,
@@ -1757,11 +1763,39 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
       .map(({ child }) => child.id);
   }
 
+  async function drainAntChildren(lead, drain) {
+    if (antDrainingOwners.has(lead)) throw Error('ANT_COLLAB_JOIN_UNCONFIRMED');
+    const exact = [...activations.values()].filter(
+      ({ team, parent }) => team && parent.id === lead,
+    );
+    if (!exact.length) return;
+    antDrainingOwners.add(lead);
+    antRevision++;
+    try {
+      await drain(exact.map(({ child }) => child.id));
+      for (const activation of exact) {
+        if (
+          activation.disposed &&
+          activations.get(activation.child.id) !== activation &&
+          liveAgent(activation.child.id) !== activation.child
+        )
+          unconfirmedAntRuns.delete(activation.runId);
+      }
+    } catch (error) {
+      for (const { runId } of exact) unconfirmedAntRuns.set(runId, lead);
+      throw error;
+    } finally {
+      antDrainingOwners.delete(lead);
+      antRevision++;
+    }
+  }
+
   function antBusy(lead) {
     if (
       lead === undefined
-        ? unconfirmedAntOwners.size > 0
-        : unconfirmedAntOwners.has(lead)
+        ? antDrainingOwners.size > 0 || unconfirmedAntRuns.size > 0
+        : antDrainingOwners.has(lead) ||
+          [...unconfirmedAntRuns.values()].includes(lead)
     )
       return { busy: true, revision: antRevision };
     for (const activation of activations.values()) {
@@ -1783,6 +1817,7 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
     antOrigin,
     antBusy,
     antChildren,
+    drainAntChildren,
   };
 }
 
@@ -2135,6 +2170,7 @@ export function applyNativeWebOwner(
               delegations.antOrigin,
               delegations.antBusy,
               delegations.antChildren,
+              delegations.drainAntChildren,
             );
           if (removeAntProof) scope.effect(() => removeAntProof);
           let openSearch;

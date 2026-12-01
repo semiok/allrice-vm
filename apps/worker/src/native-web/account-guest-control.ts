@@ -410,6 +410,12 @@ export async function apply(ctx: Context, config: Configuration) {
   let readAntBusy:
     ((lead?: string) => { busy: boolean; revision: number }) | undefined;
   let readAntChildren: ((lead: string) => readonly SessionId[]) | undefined;
+  let drainAntChildren:
+    | ((
+        lead: string,
+        drain: (ids: readonly SessionId[]) => Promise<void>,
+      ) => Promise<void>)
+    | undefined;
   const families = new Map<string, Set<() => Promise<void>>>();
   const pendingFamilyJoins = new Set<Promise<void>>();
 
@@ -431,7 +437,7 @@ export async function apply(ctx: Context, config: Configuration) {
       let withdrawing = false;
       try {
         for (;;) {
-          if (!readAntChildren || !readAntBusy)
+          if (!readAntChildren || !readAntBusy || !drainAntChildren)
             throw Error('ANT_COLLAB_JOIN_UNCONFIRMED');
           const children = readAntChildren(lead.id);
           if (!children.length) {
@@ -450,7 +456,9 @@ export async function apply(ctx: Context, config: Configuration) {
           if (withdrawing) {
             // Rejection cannot settle a receipt, even if the native
             // registry stops showing the activation afterward.
-            await ctx.subagents.drainChildren(lead, children);
+            await drainAntChildren(lead.id, (ids) =>
+              ctx.subagents.drainChildren(lead, ids),
+            );
           }
           await delay(250, undefined, { ref: false });
         }
@@ -1113,15 +1121,18 @@ export async function apply(ctx: Context, config: Configuration) {
       read: NonNullable<typeof readAntOrigin>,
       busy: NonNullable<typeof readAntBusy>,
       children: NonNullable<typeof readAntChildren>,
+      drain: NonNullable<typeof drainAntChildren>,
     ) {
       readAntOrigin = read;
       readAntBusy = busy;
       readAntChildren = children;
+      drainAntChildren = drain;
       return () => {
         if (readAntOrigin === read) {
           readAntOrigin = undefined;
           readAntBusy = undefined;
           readAntChildren = undefined;
+          drainAntChildren = undefined;
         }
       };
     },
