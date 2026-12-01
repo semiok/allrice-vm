@@ -173,6 +173,7 @@ const configuration = z
                 platform: z.literal('macos'),
                 minimumFreeBytes: positive,
                 reserveBytes: positive,
+                targetReadyDisks: z.number().int().min(1).max(3).optional(),
               })
               .strict(),
           ])

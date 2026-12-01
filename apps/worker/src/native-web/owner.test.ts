@@ -326,9 +326,10 @@ it('stage实际native Host插件/patch，独立员工HOME并保原生no-open CLI
   const patch = a.files.find((file) => file.path.endsWith('/owner.patch.json'));
   if (!patch) throw Error('actual native owner patch missing');
   const entries = JSON.parse(patch.contents);
-  const permissionIds = new Set(managedPermissions.map(({ id }) => id));
   expect(
-    entries.filter(({ id }: { id?: string }) => permissionIds.has(id ?? '')),
+    entries.filter(({ id }: { id?: string }) =>
+      managedPermissions.some((permission) => permission.id === id),
+    ),
   ).toEqual(managedPermissions);
   expect(entries).toEqual(
     expect.arrayContaining([
