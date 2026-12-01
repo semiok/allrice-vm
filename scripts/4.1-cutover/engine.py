@@ -303,7 +303,13 @@ def _resume(plan, store, control, journal, approval, inject, clock):
         if not equal(receipts["initialize"], layout):
             raise Blocked("prepared generation changed after initialization")
         expected = verified(plan, fence, layout, receipts["drain"], disposition)
-        if not equal(control.audit_new(plan, fence, receipts["survey"]), expected):
+        observed = control.audit_new(plan, fence, receipts["survey"])
+        if plan.control_digest is not None:
+            evidence = observed.get("controlEvidence")
+            if not isinstance(evidence, str) or not re.fullmatch(r"[a-f0-9]{64}", evidence):
+                raise Blocked("real candidate activation evidence is missing")
+            expected["controlEvidence"] = evidence
+        if not equal(observed, expected):
             raise Blocked("new writer or storage roots could not be sealed")
         if not equal(store.verify_empty_generation(plan, marker()), layout):
             raise Blocked("prepared generation changed during the readiness audit")

@@ -19,9 +19,17 @@ class Postgres:
     def __init__(self, options, cutover_id):
         self.options = options
         self.archive = "allrice_a8_" + cutover_id.replace("-", "")
+        self.parked_source = self.archive + "_source"
+        self.legacy, self.candidate = options["legacy"], options["candidate"]
+        self.publish = options.get("publishLegacyName", False)
         for name in ("legacy", "candidate", "operator", "runtime"):
             identifier(options[name])
-        if len({"postgres", self.archive, options["legacy"], options["candidate"]}) != 4:
+        for name in ("legacyOid", "candidateOid"):
+            if not re.fullmatch(r"[1-9][0-9]{0,9}", options[name]):
+                raise Blocked("invalid PostgreSQL database OID")
+        if type(self.publish) is not bool:
+            raise Blocked("invalid name publication policy")
+        if len({"postgres", self.archive, self.parked_source, options["legacy"], options["candidate"]}) != 5:
             raise Blocked("legacy, candidate and archive databases must be separate")
         if options["operator"] == options["runtime"]:
             raise Blocked("candidate runtime requires an independent PostgreSQL role")
@@ -58,43 +66,101 @@ class Postgres:
     def query(self, sql, database="postgres"):
         return self.run("psql", ["-X", "-qAt", "-v", "ON_ERROR_STOP=1"], database=database, sql=sql)
 
+    def resolve_names(self):
+        o = self.options
+        namespaces = json.loads(self.query(f"""
+            select json_build_array(
+              (select datname from pg_database where oid={o["legacyOid"]}::oid),
+              (select datname from pg_database where oid={o["candidateOid"]}::oid)
+            );
+        """))
+        original = [o["legacy"], o["candidate"]]
+        published = [self.parked_source, o["legacy"]]
+        if namespaces != original and not (self.publish and namespaces == published):
+            raise Blocked("cutover PostgreSQL identities no longer occupy their sealed names")
+        self.legacy, self.candidate = namespaces
+
+    def connection(self):
+        return {**self.options, "candidate": self.candidate}
+
+    def publish_names(self):
+        self.require_legacy_closed()
+        if not self.publish or self.legacy == self.parked_source:
+            return
+        source, candidate = identifier(self.legacy), identifier(self.candidate)
+        parked = identifier(self.parked_source)
+        # ALTER DATABASE RENAME refuses a connected source. Both names change
+        # in one catalog transaction and the original database stays closed.
+        self.query(f"""
+            begin;
+            alter database {source} rename to {parked};
+            alter database {candidate} rename to {source};
+            commit;
+        """)
+        self.require_legacy_closed()
+        if self.legacy != self.parked_source:
+            raise Blocked("candidate database name publication was not confirmed")
+
     def inspect(self):
         o = self.options
         return json.loads(self.query(f"""
             select json_build_object(
               'cluster', (select system_identifier::text from pg_control_system()),
-              'legacyOid', (select oid::text from pg_database where datname='{o["legacy"]}'),
-              'candidateOid', (select oid::text from pg_database where datname='{o["candidate"]}'),
-              'legacyAcceptsConnections', (select datallowconn from pg_database where datname='{o["legacy"]}'),
-              'legacySessions', (select count(*) from pg_stat_activity where datname='{o["legacy"]}'),
-              'legacyPrepared', (select count(*) from pg_prepared_xacts where database='{o["legacy"]}'),
+              'legacyOid', (select oid::text from pg_database where datname='{self.legacy}'),
+              'candidateOid', (select oid::text from pg_database where datname='{self.candidate}'),
+              'legacyAcceptsConnections', (select datallowconn from pg_database where datname='{self.legacy}'),
+              'legacySessions', (select count(*) from pg_stat_activity where datname='{self.legacy}'),
+              'legacyPrepared', (select count(*) from pg_prepared_xacts where database='{self.legacy}'),
+              'operatorSuperuser', (select rolsuper from pg_roles where rolname=current_user),
+              'runtimeOwnsLegacy', pg_has_role('{o["runtime"]}',
+                (select datdba from pg_database where datname='{self.legacy}'),'member'),
               'runtimeCurrent', exists(select from pg_roles where rolname='{o["runtime"]}' and rolcanlogin),
               'runtimePrivileged', exists(select from pg_roles where
                 (rolsuper or rolcreaterole or rolcreatedb or rolreplication or rolbypassrls
                   or rolname in ('pg_read_server_files','pg_write_server_files','pg_execute_server_program'))
                 and pg_has_role('{o["runtime"]}',oid,'member')),
-              'candidateOwner', (select pg_get_userbyid(datdba) from pg_database where datname='{o["candidate"]}'),
-              'runtimeCanConnect', has_database_privilege('{o["runtime"]}','{o["candidate"]}','connect'),
-              'runtimeCanCreate', has_database_privilege('{o["runtime"]}','{o["candidate"]}','create')
+              'candidateOwner', (select pg_get_userbyid(datdba) from pg_database where datname='{self.candidate}'),
+              'runtimeCanConnect', has_database_privilege('{o["runtime"]}','{self.candidate}','connect'),
+              'unexpectedLogins', (select count(*) from pg_roles
+                where rolcanlogin and not rolsuper and rolname<>'{o["runtime"]}'
+                  and has_database_privilege(oid,'{self.candidate}','connect')),
+              'runtimeCanCreate', has_database_privilege('{o["runtime"]}','{self.candidate}','create')
             );
         """))
 
     def require_identity(self):
+        self.resolve_names()
         result = self.inspect()
         for name in ("cluster", "legacyOid", "candidateOid"):
             if self.options[name] != result[name]:
                 raise Blocked("PostgreSQL cluster or database identity changed")
         if (
-            not result["runtimeCurrent"] or result["runtimePrivileged"]
+            not result["operatorSuperuser"] or not result["runtimeCurrent"]
+            or result["runtimeOwnsLegacy"] or result["runtimePrivileged"]
             or not result["runtimeCanConnect"] or result["runtimeCanCreate"]
+            or result["unexpectedLogins"]
             or result["candidateOwner"] != self.options["operator"]
         ):
             raise Blocked("candidate runtime PostgreSQL role is not isolated")
+        role = self.options["runtime"]
+        rights = json.loads(self.query(f"""
+            select json_build_object(
+              'read',has_table_privilege('{role}',c.oid,'select'),
+              'write',has_table_privilege('{role}',c.oid,'insert,update,delete,truncate,trigger'),
+              'owner',pg_has_role('{role}',c.relowner,'member'),
+              'schemaOwner',pg_has_role('{role}',n.nspowner,'member'),
+              'schemaCreate',has_schema_privilege('{role}',n.oid,'create')
+            ) from pg_class c join pg_namespace n on n.oid=c.relnamespace
+            where n.nspname='public' and c.relname='allrice_d_entry_cutover_gate';
+        """, self.candidate))
+        if rights != {"read": True, "write": False, "owner": False,
+                      "schemaOwner": False, "schemaCreate": False}:
+            raise Blocked("candidate runtime could modify operator-only cutover state")
         return result
 
     def freeze_legacy(self):
         self.require_identity()
-        self.query(f'alter database {identifier(self.options["legacy"])} allow_connections false;')
+        self.query(f'alter database {identifier(self.legacy)} allow_connections false;')
         if self.require_identity()["legacyAcceptsConnections"]:
             raise Blocked("old database connection fence did not commit")
 
@@ -131,7 +197,7 @@ class Postgres:
             if store.read("pg-archive.json") is not None:
                 raise Blocked("previously archived database is missing")
             self.query(f"""
-                create database {archive} with template {identifier(self.options["legacy"])}
+                create database {archive} with template {identifier(self.legacy)}
                   owner {identifier(self.options["operator"])}
                   allow_connections false connection limit 0;
             """)
@@ -173,7 +239,8 @@ class Postgres:
               'schedules', (select count(*) from allrice_automation_runs where status='running')
                 + (select count(*) from person_vm_scheduled_wakes
                    where state in ('claimed','ready','unknown') and revoked_at is null),
-              'vms', (select coalesce(json_agg(vm_id::text order by vm_id), '[]'::json)
+              'vms', (select coalesce(json_agg(json_build_object('id',vm_id::text,'tier',disk_tier)
+                      order by vm_id), '[]'::json)
                       from person_virtual_machines where disk_retained)
             );
         """, self.archive))

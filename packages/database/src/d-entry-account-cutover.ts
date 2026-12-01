@@ -8,7 +8,6 @@ import {
 } from './business-runtime/caller-transaction.ts';
 import { DataAccessError } from './data.ts';
 
-const key = 'd_entry_account_cutover';
 const lockClass = 0x41524943;
 const lockObject = 0x04010001;
 const sha = z.string().regex(/^[a-f0-9]{64}$/);
@@ -42,7 +41,7 @@ function deny(): never {
 
 async function read(tx: Sql | TransactionSql) {
   const [row] = await tx<{ value: unknown }[]>`
-    select value from allrice_settings where scope_type='system' and scope_id is null and key=${key}`;
+    select value from allrice_d_entry_cutover_gate where singleton`;
   return row ? durable.parse(row.value) : null;
 }
 
@@ -66,17 +65,33 @@ function matches(
 
 /** Shared lock is held to write/dispatch commit. Refuse immediately while the
  * operator holds the exclusive lock so nested admission cannot deadlock it. */
+async function lockedRead(tx: Sql | TransactionSql) {
+  const [lease] = await tx<{ locked: boolean }[]>`
+    select pg_try_advisory_xact_lock_shared(${lockClass}::int,${lockObject}::int) locked`;
+  if (!lease?.locked) return deny();
+  return read(tx);
+}
+
 async function assertLane(
   tx: Sql | TransactionSql,
   lane: 'legacy' | 'account',
 ) {
-  const [lease] = await tx<{ locked: boolean }[]>`
-    select pg_try_advisory_xact_lock_shared(${lockClass}::int,${lockObject}::int) locked`;
-  if (!lease?.locked) return deny();
-  const current = await read(tx);
+  const current = await lockedRead(tx);
   if (lane === 'legacy' ? current !== null : current?.state !== 'new-open')
     return deny();
   return current;
+}
+
+function assertPilot(
+  current: z.infer<typeof durable> | null,
+  account?: Account,
+) {
+  if (
+    current?.account &&
+    (current.account.personId !== account?.personId ||
+      current.account.organizationId !== account?.organizationId)
+  )
+    return deny();
 }
 
 export async function assertDEntryCutoverAdmission(
@@ -85,13 +100,19 @@ export async function assertDEntryCutoverAdmission(
   account?: Account,
 ) {
   const current = await assertLane(tx, lane);
-  if (
-    current?.account &&
-    (current.account.personId !== account?.personId ||
-      current.account.organizationId !== account?.organizationId)
-  )
-    return deny();
+  assertPilot(current, account);
   return current;
+}
+
+/** Shared identity read for paths which must resolve before selecting the
+ * legacy or account Host. Reads during a freeze fail closed in both lanes. */
+export async function assertDEntryCurrentIdentity(
+  tx: TransactionSql,
+  account: Account,
+) {
+  const current = await lockedRead(tx);
+  if (current?.state === 'frozen') return deny();
+  assertPilot(current, account);
 }
 
 export async function assertDEntryCutoverOpen(
@@ -225,8 +246,7 @@ export function createDEntryCutoverGateStore(db = getDatabase()) {
           return deny();
         }
         const gate = { ...sealed, state: 'frozen' as const };
-        await tx`insert into allrice_settings (scope_type,key,value)
-          values ('system',${key},${tx.json(gate)})`;
+        await tx`insert into allrice_d_entry_cutover_gate(value) values(${tx.json(gate)})`;
         return gate;
       });
     },
@@ -252,8 +272,7 @@ export function createDEntryCutoverGateStore(db = getDatabase()) {
           state: 'new-open' as const,
           activation: receipt,
         };
-        await tx`update allrice_settings set value=${tx.json(gate)}
-          where scope_type='system' and scope_id is null and key=${key}`;
+        await tx`update allrice_d_entry_cutover_gate set value=${tx.json(gate)} where singleton`;
         return gate;
       });
     },

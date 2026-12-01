@@ -25,6 +25,7 @@ import { readDEntryReleasePolicy } from './d-entry-release-policy.ts';
 import { getDatabase } from './core/client.ts';
 import { readContentPrincipal } from './content-maintenance.ts';
 import {
+  assertDEntryCurrentIdentity,
   assertDEntryCutoverAdmission,
   readDEntryCutoverState,
 } from './d-entry-account-cutover.ts';
@@ -103,7 +104,10 @@ export async function requireDEntryNativeIdentity(
   input: unknown,
 ) {
   const identity = await resolveDEntryIdentity(context, input, 'execute');
-  const policy = await readDEntryReleasePolicy();
+  const policy = await getDatabase().begin(async (sql) => {
+    await assertDEntryCurrentIdentity(sql, identity);
+    return readDEntryReleasePolicy(sql);
+  });
   if (
     selectDEntryGeneration(policy, identity) !== '4.0' ||
     (identity.threadId &&

@@ -21,7 +21,7 @@ from engine import Plan, drained, exclusive_storage, frozen, old_open, opened, r
 from postgres_control import Postgres
 from storage import (
     Blocked, GUEST_LAYOUT, LAYOUT, LocalStorage, digest, directory, equal,
-    inventory, read_json, rename_exclusive, under,
+    identity, inventory, read_json, rename_exclusive, under,
 )
 
 
@@ -66,10 +66,10 @@ def checksum(filename):
     return sha.hexdigest()
 
 
-def command(argv, *, env=ENV, timeout=30):
+def command(argv, *, env=ENV, timeout=30, data=None):
     try:
         return subprocess.run(
-            argv, env=env, timeout=timeout, check=True, capture_output=True,
+            argv, env=env, timeout=timeout, check=True, capture_output=True, input=data,
         ).stdout
     except (OSError, subprocess.SubprocessError):
         raise Blocked("host inspection failed: " + Path(argv[0]).name) from None
@@ -83,13 +83,13 @@ def disjoint(paths):
 
 def checked_config(config):
     require(set(config) == {
-        "plan", "base", "node", "postgres", "pilot", "legacySources",
+        "plan", "base", "node", "postgres", "pilot", "legacySources", "legacyRelease",
         "handover", "candidate", "probe",
     }, "invalid cutover manifest")
     require(set(config["plan"]) == {"environment", "cutover_id", "old_generation",
                                     "new_generation", "retain_until"},
             "production cutover accepts archive only")
-    require(set(config["postgres"]) == {"bin", "socket", "port", "operator", "runtime",
+    require(set(config["postgres"]) - {"publishLegacyName"} == {"bin", "socket", "port", "operator", "runtime",
                                         "legacy", "candidate", "cluster", "legacyOid", "candidateOid"},
             "invalid PostgreSQL manifest fields")
     require(set(config["pilot"]) == {"username", "personId", "organizationId"},
@@ -101,10 +101,17 @@ def checked_config(config):
     require(set(config["legacySources"]) >= {"disks", "keys"} and all(
         re.fullmatch(r"[a-z][a-z0-9-]{0,63}", name) for name in config["legacySources"]
     ), "legacy disk and key roots are required")
-    require(set(config["candidate"]) == {"diskRoot", "keyRoot", "config", "sha256"},
+    require(set(config["legacyRelease"]) == {"releaseRoot", "sourceSha", "config", "sha256"},
+            "invalid legacy release manifest")
+    require(set(config["candidate"]) == {"diskRoot", "keyRoot", "releaseRoot", "sourceSha", "config", "sha256"},
             "invalid candidate manifest")
     require(set(config["probe"]) == {"binary", "home", "config", "name", "mounts"},
             "invalid probe manifest")
+    for release in (config["legacyRelease"], config["candidate"]):
+        root = path(release["releaseRoot"])
+        require(re.fullmatch(r"[a-f0-9]{40}", release["sourceSha"])
+                and path(release["config"]) == root / ".local/person-vm-host.json",
+                "Host configuration does not belong to the fixed Worker release")
     for name in ("node", "base", "handover"):
         path(config[name])
     return config
@@ -191,7 +198,7 @@ class OperatorControl:
     def gate(self, operation, *, activation=None, audit=None):
         request = {
             "operation": operation,
-            "connection": self.config["postgres"],
+            "connection": self.postgres.connection(),
             "scope": self.scope,
             "identity": {"username": self.pilot["username"]},
             "activation": activation,
@@ -234,9 +241,25 @@ class OperatorControl:
         # while these paths are assigned to the cutover.
         require(plan == self.plan, "operator is bound to another cutover")
         self.postgres.require_identity()
+        # Close a split freeze even if its original archive window has since
+        # expired. Only the exact existing plan may complete its fence.
+        pending = self.gate("read")
+        if (pending and pending["state"] == "frozen"
+                and all(pending.get(name) == value for name, value in self.scope.items())
+                and self.postgres.require_identity()["legacyAcceptsConnections"]):
+            self.require_handover(plan)
+            self.postgres.freeze_legacy()
         yield
 
     def storage_namespace(self, plan, locations):
+        require(sys.platform == "darwin", "production cutover requires the APFS Host")
+        legacy = self.config["legacyRelease"]
+        old_host = path(legacy["config"])
+        require(checksum(old_host) == legacy["sha256"], "legacy Host configuration seal changed")
+        old_disk = private_document(str(old_host))["disk"]
+        require(all(old_disk[field] == str(self.store.sources[name])
+                    for name, field in (("disks", "root"), ("keys", "keyRoot"))),
+                "archive sources are not the old Worker's disk and key roots")
         config = self.config["candidate"]
         roots = [path(config[name]) for name in ("diskRoot", "keyRoot")]
         disjoint([Path(self.store.base), *self.store.sources.values(), *roots])
@@ -272,14 +295,13 @@ class OperatorControl:
                 "disposable Guest is not using the published mount probe")
         # APFS attachments may have outlived the Worker. Read the authoritative
         # image inventory before admitting copies of either original tree.
-        if sys.platform == "darwin":
-            images = plistlib.loads(command(["/usr/bin/hdiutil", "info", "-plist"]))["images"]
-            for image in images:
-                for field in ("image-path", "shadow-path"):
-                    if image.get(field):
-                        source = str(Path(image[field]).resolve())
-                        require(not any(under(source, str(root)) for root in self.store.sources.values()),
-                                "old personal image is still attached")
+        images = plistlib.loads(command(["/usr/bin/hdiutil", "info", "-plist"]))["images"]
+        for image in images:
+            attached = [image.get("image-path"), image.get("shadow-path")]
+            attached.extend(entity.get("mount-point") for entity in image.get("system-entities", []))
+            for source in (str(Path(item).resolve()) for item in attached if item):
+                require(not any(under(str(root), source) for root in self.store.sources.values()),
+                        "old personal image is still attached")
         return exclusive_storage(plan, locations)
 
     def read(self):
@@ -341,7 +363,30 @@ class OperatorControl:
         self.postgres.require_legacy_closed()
         archive = self.postgres.archive_database(self.store, plan)
         vms = self.postgres.require_execution_join()
-        require(vms == sorted(handover["retainedVmIds"]), "old personal disk census changed")
+        require([row["id"] for row in vms] == sorted(handover["retainedVmIds"]),
+                "old personal disk census changed")
+        disks, keys = (self.store.sources[name] for name in ("disks", "keys"))
+        for vm in vms:
+            identifier = checked_uuid(vm["id"])
+            tier = vm["tier"]
+            require(tier in ("warm", "cold"), "unknown old personal disk tier")
+            image = path(disks / tier / (identifier + ".sparseimage"))
+            other_tier = "cold" if tier == "warm" else "warm"
+            require(not os.path.lexists(disks / other_tier / image.name),
+                    "old personal disk identity is ambiguous")
+            key = path(keys / (identifier + ".key"))
+            metadata = path(disks / "manifests" / (identifier + ".json"))
+            for file in (image, key, metadata):
+                info = file.stat()
+                require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                        and stat.S_IMODE(info.st_mode) == 0o600,
+                        "legacy personal disk, key or receipt is not sealed")
+            require(key.stat().st_size == 96, "old personal key file is incomplete")
+            disk = image.stat()
+            receipt = private_document(str(metadata))
+            require(receipt == {"version": 1, "vmId": identifier,
+                                "device": str(disk.st_dev), "inode": str(disk.st_ino)},
+                    "old personal disk identity differs from its provider receipt")
         writers = digest({
             "handover": handover, "archive": archive["oid"], "legacy": self.config["postgres"]["legacyOid"],
         })
@@ -356,6 +401,12 @@ class OperatorControl:
         require(file.parent == Path(self.store.base) / "control",
                 "approval must reside in the private cutover control directory")
         return private_document(str(file))
+
+    def proof(self, value, timeout=60):
+        return json.loads(command(
+            [self.config["node"], ROOT / "proof.mjs"],
+            data=json.dumps(value).encode(), timeout=timeout,
+        ))
 
     def prove_guest(self):
         probe = self.config["probe"]
@@ -379,6 +430,19 @@ class OperatorControl:
                 and work[0]["options"] == {"readonly": False, "nodev": True, "nosuid": True, "noexec": False}
                 and all(row["options"]["readonly"] for row in expected if row["guest"] != "/work"),
                 "cutover Guest lacks the single exact A2 work disk")
+        mount_report = command([
+            binary, "exec", name, "--no-stdin", "--no-tty", "--workdir", "/", "--",
+            "/opt/allrice/readonly-volume-probe/mount-proof", *[row["guest"] for row in expected], "/",
+        ], env=env).decode()
+        require(self.proof({
+            "report": mount_report,
+            "mounts": [
+                {**{key: row[key] for key in ("host", "guest", "type")},
+                 "dataOnly": row["options"]["noexec"],
+                 **({"writableWork": True} if row["guest"] == "/work" else {})}
+                for row in expected
+            ],
+        }) == {"verified": True}, "native Guest mount proof rejected")
         targets = list(GUEST_LAYOUT)
         payload = command([
             binary, "exec", name, "--no-stdin", "--no-tty", "--workdir", "/", "--", "/bin/sh", "-ec",
@@ -396,6 +460,7 @@ class OperatorControl:
                 and private[0][3] == "/.allrice-host-private"
                 and not any(row[4].startswith("/work/") for row in entries),
                 "Guest mount table does not prove the isolated A2 work view")
+        return digest({"mounted": expected, "report": mount_report, "layout": guest})
 
     def audit_new(self, plan, fence, survey):
         self.storage_namespace(plan, survey["locations"])
@@ -405,10 +470,19 @@ class OperatorControl:
                         for root in (candidate["diskRoot"], candidate["keyRoot"], sockets)),
                 "candidate personal disks, keys or native owners were allocated before admission")
         retired = self.drain(plan, fence)
-        self.prove_guest()
+        guest = self.prove_guest()
+        releases = [self.proof(self.config[name], timeout=180) for name in ("legacyRelease", "candidate")]
+        roots = {}
+        for role, filename in (("disks", candidate["diskRoot"]),
+                               ("keys", candidate["keyRoot"]), ("sockets", sockets)):
+            with directory(path(filename)) as fd:
+                roots[role] = {"path": filename, **identity(os.fstat(fd))}
         marker = {"plan": plan.key, "generation": plan.new_generation, "fence": fence}
         layout = self.store.verify_empty_generation(plan, marker)
-        return verified(plan, fence, layout, retired, self.store.verify_disposition(plan, survey))
+        return {
+            **verified(plan, fence, layout, retired, self.store.verify_disposition(plan, survey)),
+            "controlEvidence": digest({"guest": guest, "releases": releases, "candidateRoots": roots}),
+        }
 
     def open_once(self, plan, fence, survey, activation):
         def final_proof():
@@ -431,7 +505,13 @@ def main():
             return 0
         pg = Postgres(config["postgres"], plan.cutover_id)
         store = ArchiveStorage(config, pg)
-        result = run_cutover(plan, store, OperatorControl(config, plan, store, pg), args.approval)
+        control = OperatorControl(config, plan, store, pg)
+        result = run_cutover(plan, store, control, args.approval)
+        if result["status"] == "complete":
+            with store.locked(), control.exclusive(plan):
+                require(equal(control.read(), result["receipt"]), "activation changed before name publication")
+                pg.publish_names()
+            result["database"] = {"candidate": pg.candidate, "archivedSource": pg.legacy}
         print(json.dumps({**result, "pilot": config["pilot"]}))
         return 0 if result["status"] == "complete" else 3
     except Blocked as error:

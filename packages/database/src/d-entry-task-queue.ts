@@ -18,7 +18,10 @@ import { readContentPrincipal } from './content-maintenance.ts';
 import { getDatabase } from './core/client.ts';
 import { assertDEntryAccountHostWriter } from './d-entry-account-host.ts';
 import { hasUnsettledDEntryRootEffects } from './d-entry-business-authority.ts';
-import { assertDEntryCutoverAdmission } from './d-entry-account-cutover.ts';
+import {
+  assertDEntryCurrentIdentity,
+  assertDEntryCutoverAdmission,
+} from './d-entry-account-cutover.ts';
 import { readDEntryEmployeeSessionOrigin } from './d-entry-employee-session.ts';
 import { DataAccessError } from './data.ts';
 import { getEmployeeInstance } from './employees/employee-instances.ts';
@@ -1109,6 +1112,10 @@ export function createDEntryTaskQueue(
         cursor === undefined ? '0' : DEntryTaskQueueCursorSchema.parse(cursor);
       const thread = threadId === undefined ? null : UuidSchema.parse(threadId);
       return transaction(async (tx) => {
+        await assertDEntryCurrentIdentity(tx, {
+          organizationId: context.organizationId,
+          personId: context.actor.id,
+        });
         let access = context;
         if (!context.workspaceId) {
           // An account can read across workspace-only memberships. Select a
@@ -1183,6 +1190,10 @@ export function createDEntryTaskQueue(
       if (!context.sessionId || context.actor.type !== 'user') return deny();
       const taskId = UuidSchema.parse(id);
       return transaction(async (tx) => {
+        await assertDEntryCurrentIdentity(tx, {
+          organizationId: context.organizationId,
+          personId: context.actor.id,
+        });
         const [target] = await tx<
           { workspace_id: string }[]
         >`select workspace_id

@@ -883,7 +883,7 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
       revoked.abort();
       await owner.close();
       await closeDEntryAuthorityFeeds();
-      await f.db`delete from allrice_settings where scope_type='system' and key='d_entry_account_cutover'`;
+      await f.db`delete from allrice_d_entry_cutover_gate where singleton`;
     }
   }, 15_000);
 
