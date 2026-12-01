@@ -893,6 +893,7 @@ export function createProductionStageAAccountControl(input: {
             secret: z.string().regex(/^[0-9a-f]{64}$/),
             nonce: z.uuid(),
             modelAdapterId: z.string().regex(/^[0-9a-f]{64}$/),
+            modelSelection: z.literal(true).optional(),
             origin: z.literal(origin),
           })
           .safeParse(await web.readRetainedControl(active));
@@ -916,12 +917,20 @@ export function createProductionStageAAccountControl(input: {
         const roster = await getDatabase().begin((tx) =>
           readCurrentPersonVmWakeRoster(tx, host, active),
         );
-        if (!roster || entries.has(host.personId)) throw unavailable();
+        const adapter = await input.prepareGuestModelAdapter(host, active);
+        if (
+          !roster ||
+          entries.has(host.personId) ||
+          Boolean(adapter.accountModelSelection) !==
+            Boolean(recovered.data.modelSelection)
+        )
+          throw unavailable();
         const entry: Entry = {
           unpublished: true,
           host,
           web,
           job,
+          adapter,
           secret: recovered.data.secret,
           stop: new AbortController(),
           profiles: new Map(
