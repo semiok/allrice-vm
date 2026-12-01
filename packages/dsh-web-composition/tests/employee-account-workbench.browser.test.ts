@@ -105,6 +105,7 @@ declare global {
   interface Window {
     __a6Sockets: WebSocket[];
     __a6Admission: EmployeeAccountWorkbenchPort;
+    __a6AdvanceDelegation(): void;
     __a6Revoke(): void;
     __a6RevokeEmployee(employee: 'a' | 'b'): void;
     __a6RevokeReference(employee: 'a' | 'b'): void;
@@ -352,7 +353,8 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
               ),
             };
             window.__a6Revoke = () => controller.abort();
-            let delegationReads = 0;
+            let delegationStage = 0;
+            window.__a6AdvanceDelegation = () => delegationStage++;
             window.__a6Admission = {
               principal: { organizationId: org, personId: person, vmId: vm },
               signal: controller.signal,
@@ -367,19 +369,18 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
               async readDelegation(id) {
                 if (id !== '55555555-5555-4555-8555-555555555555')
                   throw Error('Unexpected native delegation receipt');
-                delegationReads++;
                 return {
                   id,
                   workspaceId,
                   employeeInstanceId: 'b',
                   threadId: 'thread-b',
                   state:
-                    delegationReads === 1
+                    delegationStage === 0
                       ? 'queued'
-                      : delegationReads === 2
+                      : delegationStage === 1
                         ? 'running'
                         : 'succeeded',
-                  ...(delegationReads >= 3 && {
+                  ...(delegationStage >= 2 && {
                     result: '同事完成了独立会话中的任务',
                   }),
                 };
@@ -734,8 +735,30 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
             .waitFor();
           expect(await modelRequests()).toEqual(['a', 'b', 'b']);
           await send(a.nativeSessionId, '把这一项委派给同事');
-          await page.getByText('已受理，排队中', { exact: true }).waitFor();
+          const pendingDelegation = page.getByText('已受理，排队中', {
+            exact: true,
+          });
+          await pendingDelegation.waitFor({ state: 'attached' });
+          await page
+            .getByText('同事已受理这项委派。', { exact: true })
+            .waitFor();
+          const turn = page
+            .getByRole('button', { name: /^已完成，用时/ })
+            .last();
+          if ((await turn.getAttribute('aria-expanded')) === 'false')
+            await turn.click();
+          const step = page
+            .locator('[data-step-process]')
+            .filter({ has: pendingDelegation });
+          if ((await step.count()) && !(await pendingDelegation.isVisible())) {
+            const group = step.getByRole('button').first();
+            if ((await group.getAttribute('aria-expanded')) === 'false')
+              await group.click();
+          }
+          await pendingDelegation.waitFor();
+          await page.evaluate(() => window.__a6AdvanceDelegation());
           await page.getByText('同事处理中', { exact: true }).waitFor();
+          await page.evaluate(() => window.__a6AdvanceDelegation());
           await page
             .getByText('同事完成了独立会话中的任务', { exact: true })
             .waitFor();

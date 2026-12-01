@@ -92,6 +92,18 @@ export function apply(ctx) {
         yield { type: 'finish', reason: { kind: 'tool-calls' } };
         return;
       }
+      if (
+        request.messages.at(-1)?.role === 'tool' &&
+        request.messages.at(-1)?.toolCallId === 'fixture-delegation-call'
+      ) {
+        const text = '同事已受理这项委派。';
+        yield { type: 'block-start', index: 0, blockType: 'text' };
+        yield { type: 'text-delta', index: 0, text };
+        yield { type: 'block-end', index: 0, block: { type: 'text', text } };
+        yield { type: 'usage', usage: { inputTokens: 3, outputTokens: 4 } };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+        return;
+      }
       const first = 'A6-' + employee + '-start';
       yield { type: 'block-start', index: 0, blockType: 'text' };
       yield { type: 'text-delta', index: 0, text: first };

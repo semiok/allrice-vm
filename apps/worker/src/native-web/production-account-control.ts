@@ -23,6 +23,7 @@ import {
 import {
   DataAccessError,
   assertDEntryA2WriteOpen,
+  assertDEntryAccountHostWriter,
   dEntryBusinessRootDigest,
   finishDEntryA2Write,
   getDatabase,
@@ -363,7 +364,8 @@ export function createProductionStageAAccountControl(input: {
   ) {
     const { host, guest, owner } = entry;
     if (!guest?.enrollEmployee || !owner) throw unavailable();
-    const issuer = await input.store.withWriter(host, async ({ tx }) => {
+    const issuer = await getDatabase().begin(async (tx) => {
+      await assertDEntryAccountHostWriter(tx, host, true);
       const [running] = await tx<{ id: string }[]>`
         select id from allrice_d_entry_task_queue
         where person_id=${host.personId} and organization_id=${host.organizationId}
@@ -489,7 +491,8 @@ export function createProductionStageAAccountControl(input: {
   ) {
     const { host } = entry;
     async function read() {
-      return input.store.withWriter(host, async ({ tx }) => {
+      return getDatabase().begin(async (tx) => {
+        await assertDEntryAccountHostWriter(tx, host, true);
         const [row] = await tx<
           {
             id: string;
