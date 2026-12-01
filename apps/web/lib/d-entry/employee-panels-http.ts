@@ -92,8 +92,8 @@ export function createEmployeePanelsHandlers(
     ) =>
     async (request: Request, input: PanelRoute) => {
       try {
+        const authenticate = bindContext?.(request);
         const params = await input.params;
-        const authenticate = await bindContext?.(request);
         const scope = await requireEmployeePanelsContext(
           request,
           params.panelEmployeeInstanceId,

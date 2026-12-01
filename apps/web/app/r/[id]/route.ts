@@ -31,7 +31,7 @@ export async function GET(
     const { id } = await route.params;
     const revisionId = decodeReferenceShortId(id);
     if (!revisionId) throw new DataAccessError('not_found');
-    const authenticate = await bindRequestContext(request);
+    const authenticate = bindRequestContext(request);
     const signedIn = await authenticate();
     if (!signedIn)
       return redirect('/login', new URLSearchParams({ next: '/r/' + id }));

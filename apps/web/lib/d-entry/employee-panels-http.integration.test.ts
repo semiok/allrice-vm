@@ -1449,26 +1449,22 @@ suite(
           file.objectId +
           '/download?workspaceId=' +
           p.selection.workspaceId,
-        { signal: signal() },
+        {
+          headers: { cookie: 'allrice_session=' + p.login.token },
+          signal: signal(),
+        },
       );
       const readCookie = cookieBridge.read;
       cookieBridge.read = () => {
-        const cookie = cookieScope.getStore();
-        if (cookie === undefined)
-          throw Error('cookies called outside the request scope');
-        return cookie;
+        throw Error('Download accessed ambient cookies');
       };
       try {
-        const response = await cookieScope.run(
-          'allrice_session=' + p.login.token,
-          () =>
-            handlers.downloadDeliverable(request, {
-              params: Promise.resolve({
-                panelEmployeeInstanceId: p.selection.employeeInstanceId,
-                objectId: file.objectId,
-              }),
-            }),
-        );
+        const response = await handlers.downloadDeliverable(request, {
+          params: Promise.resolve({
+            panelEmployeeInstanceId: p.selection.employeeInstanceId,
+            objectId: file.objectId,
+          }),
+        });
         expect(response.status).toBe(200);
         const reader = response.body!.getReader();
         try {
@@ -1590,6 +1586,13 @@ suite(
           uploadInput(p, '交付成果.txt', bytes),
           signal(),
         );
+        // Exceed socket buffering so a client that has read only the first
+        // chunk can revoke the login while Next is still pulling the body.
+        const largeBytes = 'a'.repeat(8 * 1024 * 1024);
+        const largeDeliverable = await p.client.uploadDeliverable(
+          uploadInput(p, 'long-download.txt', largeBytes),
+          signal(),
+        );
         const publication = await p.client.publishUpload(
           {
             ...uploadInput(p, '企业资料.txt', bytes),
@@ -1604,9 +1607,10 @@ suite(
           const fetchAs = (pathname: string, login?: typeof p.login) =>
             fetch(production.origin + pathname, {
               redirect: 'manual',
-              headers: login
-                ? { Cookie: 'allrice_session=' + login.token }
-                : {},
+              headers: {
+                'Accept-Encoding': 'identity',
+                ...(login && { Cookie: 'allrice_session=' + login.token }),
+              },
             });
           const panels =
             '/api/v1/d-entry/panels/' + p.selection.employeeInstanceId;
@@ -1694,7 +1698,43 @@ suite(
               )
             ).status,
           ).toBe(404);
-          await f.db`update allrice_sessions set revoked_at=clock_timestamp() where id=${p.context.sessionId}`;
+          const streaming = await fetchAs(
+            panels +
+              '/deliverables/' +
+              largeDeliverable.objectId +
+              '/download' +
+              workspace,
+            p.login,
+          );
+          expect(streaming.status, production.diagnostics()).toBe(200);
+          expect(streaming.headers.get('content-encoding')).toBeNull();
+          expect(streaming.headers.get('content-length')).toBe(
+            String(largeBytes.length),
+          );
+          const reader = streaming.body!.getReader();
+          try {
+            const first = await reader.read();
+            expect(first.done).toBe(false);
+            expect(first.value!.byteLength).toBeGreaterThan(0);
+            await f.db`update allrice_sessions set revoked_at=clock_timestamp() where id=${p.context.sessionId}`;
+            let received = first.value!.byteLength;
+            await expect(
+              (async () => {
+                for (;;) {
+                  const chunk = await reader.read();
+                  if (chunk.done) return;
+                  received += chunk.value.byteLength;
+                }
+              })(),
+            ).rejects.toThrow();
+            expect(received).toBeLessThan(largeBytes.length);
+            expect(production.diagnostics()).not.toContain(
+              'outside a request scope',
+            );
+          } finally {
+            await reader.cancel().catch(() => {});
+            reader.releaseLock();
+          }
           for (const download of downloads) {
             const denied = await fetchAs(download, p.login);
             expect(denied.status).toBe(401);

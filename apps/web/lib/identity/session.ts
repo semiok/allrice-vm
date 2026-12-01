@@ -1,4 +1,5 @@
 import { cookies } from 'next/headers';
+import { NextRequest } from 'next/server';
 import type { RequestContext } from '@allrice/contracts';
 
 import {
@@ -35,12 +36,13 @@ type RequestTarget = Pick<RequestContext, 'organizationId' | 'workspaceId'>;
 
 /** Capture only credentials from the original request. The returned function
  * always checks current authority, including after a response starts streaming. */
-export async function bindRequestContext(request: Request) {
-  const cookieStore = await cookies();
+export function bindRequestContext(request: Request) {
+  const headers = new Headers(request.headers);
+  const cookieStore = new NextRequest(request.url, { headers }).cookies;
   const token = cookieStore.get(sessionCookieName)?.value;
   const portalToken = cookieStore.get(portalSessionCookieName)?.value;
   return (target?: RequestTarget) =>
-    authenticateRequest(request, token, portalToken, target);
+    authenticateRequest(headers, token, portalToken, target);
 }
 
 /** target is an authoritative server-side resource scope, never request input. */
@@ -48,21 +50,25 @@ export async function getRequestContext(
   request: Request,
   target?: RequestTarget,
 ) {
-  return (await bindRequestContext(request))(target);
+  const cookieStore = await cookies();
+  return authenticateRequest(
+    request.headers,
+    cookieStore.get(sessionCookieName)?.value,
+    cookieStore.get(portalSessionCookieName)?.value,
+    target,
+  );
 }
 
 async function authenticateRequest(
-  request: Request,
+  headers: Headers,
   token: string | undefined,
   portalToken: string | undefined,
   target?: RequestTarget,
 ) {
   if (!token) return null;
-  if (
-    portalAuthEnabled() &&
-    !isUnifiedPortalHost(request.headers.get('host'))
-  ) {
-    const portal = resolvePortal(request.headers.get('host'));
+  const host = headers.get('host');
+  if (portalAuthEnabled() && !isUnifiedPortalHost(host)) {
+    const portal = resolvePortal(host);
     if (!portal) return null;
     const portalSession = verifyPortalSession(portalToken, portal);
     if (!portalSession) return null;
@@ -91,7 +97,7 @@ async function authenticateRequest(
     const admin = await isPlatformAdmin(context);
     return admin === (portal.kind === 'platform_admin') ? context : null;
   }
-  const kind = portalAccountKind(request.headers.get('host'));
+  const kind = portalAccountKind(host);
   const context =
     kind === 'platform_admin'
       ? await authenticatePlatformSession(token)
@@ -99,10 +105,10 @@ async function authenticateRequest(
           token,
           {
             organizationId:
-              request.headers.get('x-allrice-organization-id') ??
+              headers.get('x-allrice-organization-id') ??
               target?.organizationId,
             workspaceId:
-              request.headers.get('x-allrice-workspace-id') ??
+              headers.get('x-allrice-workspace-id') ??
               target?.workspaceId ??
               undefined,
           },
