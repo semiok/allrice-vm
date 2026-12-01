@@ -18,6 +18,8 @@ export const gates = [
 const nightlyRepository = 'semiok/allrice-vm';
 const nightlyRepositoryId = 1469490636;
 const collectionGates = gates.filter((gate) => gate !== 'compose-smoke');
+const gateForShard = (name) =>
+  collectionGates.find((gate) => name.startsWith(gate + ' / '));
 const save = (path, data) =>
   writeFileSync(path, JSON.stringify(data, null, 2) + '\n');
 const checksum = (bytes) =>
@@ -105,31 +107,40 @@ export function summarize({
     const job = matches.length === 1 ? matches[0] : null;
     if (!job || job.run_id !== trigger.id || job.head_sha !== trigger.head_sha)
       problems.push(`${gate}: missing or mismatched original job`);
-    for (const step of job?.steps ?? []) {
-      if (!['failure', 'cancelled', 'timed_out'].includes(step.conclusion))
-        continue;
-      failedSteps.push({
-        gate,
-        name: step.name,
-        conclusion: step.conclusion,
-        completedAt: step.completed_at ?? step.started_at,
-        url: `${job.html_url}#step:${step.number}:1`,
-      });
-    }
-    const log = logs.find(
+    const gateJobs = jobs.filter(
       (item) =>
-        item.jobId === job?.id &&
-        item.runId === trigger.id &&
-        item.runAttempt === 1 &&
-        item.headSha === trigger.head_sha,
+        (item === job || gateForShard(item.name) === gate) &&
+        item.run_attempt === 1 &&
+        item.run_id === trigger.id &&
+        item.head_sha === trigger.head_sha,
     );
-    if (log && job) failedTests.push(...logFailures(job, log));
-    else if (
-      job?.steps?.some(
-        (step) => step.conclusion === 'failure' && logFormats.has(step.name),
+    for (const origin of gateJobs) {
+      for (const step of origin.steps ?? []) {
+        if (!['failure', 'cancelled', 'timed_out'].includes(step.conclusion))
+          continue;
+        failedSteps.push({
+          gate,
+          name: step.name,
+          conclusion: step.conclusion,
+          completedAt: step.completed_at ?? step.started_at,
+          url: `${origin.html_url}#step:${step.number}:1`,
+        });
+      }
+      const log = logs.find(
+        (item) =>
+          item.jobId === origin.id &&
+          item.runId === trigger.id &&
+          item.runAttempt === 1 &&
+          item.headSha === trigger.head_sha,
+      );
+      if (log) failedTests.push(...logFailures(origin, log));
+      else if (
+        origin.steps?.some(
+          (step) => step.conclusion === 'failure' && logFormats.has(step.name),
+        )
       )
-    )
-      problems.push(`${gate}: original runner job log unavailable`);
+        problems.push(`${origin.name}: original runner job log unavailable`);
+    }
     const artifact = originals.find(
       (item) => item.name === `repository-ci-${gate}-1`,
     );
@@ -373,7 +384,7 @@ export function main() {
     });
     for (const job of data.jobs.filter(
       (item) =>
-        gates.includes(item.name) &&
+        (gates.includes(item.name) || gateForShard(item.name)) &&
         item.run_id === trigger.id &&
         item.run_attempt === 1 &&
         item.head_sha === trigger.head_sha &&

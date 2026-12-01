@@ -507,9 +507,22 @@ it.each([
   },
 );
 
-it('schedules the same four jobs, preserves push/PR baselines, and always uploads the independent summary', () => {
+it('schedules the four gates with all integration shards and preserves push/PR baselines', () => {
   const workflow = parse(readFileSync('.github/workflows/ci.yml', 'utf8'));
-  expect(Object.keys(workflow.jobs).sort()).toEqual([...gates].sort());
+  for (const gate of gates) expect(workflow.jobs[gate]).toBeDefined();
+  for (const [gate, shardJob] of [
+    ['tenant-workbench-browser', 'tenant-workbench-shards'],
+    ['developer-bootstrap', 'developer-bootstrap-shards'],
+  ]) {
+    const shards = workflow.jobs[shardJob];
+    expect(shards['runs-on']).toBe('ubuntu-latest');
+    expect(shards.strategy['fail-fast']).toBe(false);
+    expect(shards.strategy.matrix.shard).toHaveLength(4);
+    expect(workflow.jobs[gate].needs).toContain(shardJob);
+    expect(
+      workflow.jobs[gate].steps.map((step: { name?: string }) => step.name),
+    ).toContain('Require successful integration shards');
+  }
   expect(workflow.on.schedule).toEqual([{ cron: '23 18 * * *' }]);
   expect(workflow.concurrency.group).toContain('github.event_name');
   expect(workflow.concurrency.group).toContain('github.run_id');
@@ -517,7 +530,7 @@ it('schedules the same four jobs, preserves push/PR baselines, and always upload
     "${{ github.event_name == 'pull_request' }}",
   );
   expect(workflow.jobs.validate.steps[0].with['fetch-depth']).toBe(2);
-  for (const gate of ['validate', 'developer-bootstrap']) {
+  for (const gate of ['validate', 'developer-bootstrap-shards']) {
     const step = workflow.jobs[gate].steps.find((item: { run?: string }) =>
       item.run?.includes('git fetch --no-tags'),
     );

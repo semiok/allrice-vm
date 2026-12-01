@@ -147,6 +147,9 @@ export function inventory(root = process.cwd()) {
     tags: data.tags,
     paused,
     pausedReason,
+    pausedGlobs: pausedPaths.map((path) =>
+      path.endsWith('/') ? path + '**' : path,
+    ),
   };
 }
 
@@ -385,7 +388,7 @@ function run(plan, args, group) {
         'run',
         '--includeTaskLocation',
         ...args,
-        ...plan.paused.map((file) => `--exclude=${file}`),
+        ...plan.pausedGlobs.map((pattern) => `--exclude=${pattern}`),
         '--reporter=default',
         '--reporter=json',
         `--reporter=${fileURLToPath(import.meta.url)}`,

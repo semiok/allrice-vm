@@ -25,13 +25,38 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  tenant-workbench-browser:
+  pr-scope:
     runs-on: ubuntu-latest
-    # At the 120-minute cap, run 46372151406 / job 141691240524 was cancelled
-    # during finalization after all 61 steps finished, and run 46373846225 /
-    # job 141696826430 was cancelled during PostgreSQL integration step 26.
-    # Keep the individual test deadlines below.
-    timeout-minutes: 180
+    timeout-minutes: 5
+    outputs:
+      mode: ${{ steps.scope.outputs.mode }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Classify changed paths
+        id: scope
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          mode="$(node scripts/ci-pr-scope.mjs "$GITHUB_EVENT_NAME" "$BASE")"
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          echo "CI mode: $mode" >> "$GITHUB_STEP_SUMMARY"
+
+  tenant-workbench-shards:
+    needs: pr-scope
+    if: needs.pr-scope.outputs.mode == 'full'
+    name: tenant-workbench-browser / ${{ matrix.shard }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [layout, standalone, mixed, postgres]
     services:
       postgres:
         image: pgvector/pgvector:pg17
@@ -46,19 +71,30 @@ jobs:
           --health-interval 5s --health-timeout 5s --health-retries 10
     steps:
       - uses: actions/checkout@v4
-      - name: Capture actual checked-out repository identity
-        run: node scripts/acceptance/platform/repository-ci.mjs capture --output=.local/repository-ci/source.json
       - uses: pnpm/action-setup@v4
         with:
           version: 10.33.3
       - uses: actions/setup-node@v4
+        id: ci-node
         with:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - name: Cache exact test dependency outputs
+        id: test-build-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            apps/worker/dist
+            packages/*/dist
+            packages/d-entry-principal/lib
+            packages/dsh-native-history-source/lib
+          key: test-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.ci-node.outputs.node-version }}-${{ github.sha }}-${{ hashFiles('pnpm-lock.yaml') }}
       - name: Build generated test dependencies
+        if: steps.test-build-cache.outputs.cache-hit != 'true'
         run: pnpm build:test-sources
       - name: Verify entry permit retirement with a sealed native profile
+        if: matrix.shard == 'postgres'
         # The production profile seal requires the exact clean checkout.
         # Run this suite before other integration tests generate local files.
         env:
@@ -109,11 +145,19 @@ jobs:
       # This first UI step uses isolated loopback responses, without database,
       # model quota, real tenants, Bridge or elevated employee capabilities.
       - name: Verify tenant workspace and composer ownership in Chromium
+        if: matrix.shard == 'layout'
         env:
           ALLRICE_RUN_BROWSER_INTEGRATION: 1
           ALLRICE_RUN_BRAND_CONTENT_BROWSER: 1
-        run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 --testTimeout=30000 apps/web/components/admin/admin-shell.browser.test.ts apps/web/components/theme/theme.browser.test.ts packages/ui/src/design-tokens.browser.test.ts apps/web/app/login/auth-submit.browser.test.ts apps/web/app/chatflow/workbench-layout.browser.test.ts apps/web/app/chatflow/native-document-preview.browser.test.ts apps/web/app/chatflow/terminal-workbench.browser.test.ts apps/web/app/chatflow/once-tasks.browser.test.ts apps/web/app/chatflow/recurring-tasks.browser.test.ts apps/web/app/chatflow/automation-tasks.browser.test.ts apps/web/app/chatflow/composer-isolation.browser.test.ts apps/web/app/chatflow/composer-status.browser.test.ts apps/web/app/chatflow/chat-contrast.browser.test.ts apps/web/app/chatflow/plain-copy.browser.test.ts apps/web/app/chatflow/technical-details.browser.test.ts apps/web/app/chatflow/work-process-reading.browser.test.ts apps/web/app/chatflow/local-command-theme.browser.test.ts apps/web/app/chatflow/sidebar-labels.browser.test.ts apps/web/app/chatflow/catalog-contrast.browser.test.ts apps/web/app/chatflow/browser-workspace-panel.browser.test.ts apps/web/app/chatflow/brand-content-panel.test.tsx apps/web/app/workspace/mcp/connected-apps.browser.test.ts apps/web/app/runtime-console/platform-model-settings.browser.test.ts apps/web/app/runtime-console/codex-subscriptions.browser.test.ts apps/web/app/runtime-console/codex-authorization.browser.test.ts apps/web/app/runtime-console/platform-mcp-settings.browser.test.ts apps/web/app/runtime-console/technical-tasks.browser.test.ts apps/web/app/runtime-console/platform-quality.browser.test.ts apps/web/app/runtime-console/platform-quality-evidence.browser.test.ts apps/web/app/runtime-console/platform-repository-repair.browser.test.ts apps/web/app/runtime-console/platform-repository-publications.browser.test.ts apps/web/app/runtime-console/platform-repository-reviews.browser.test.ts apps/web/app/runtime-console/platform-repository-merges.browser.test.ts apps/web/server/project-preview.test.mjs
+        run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 --testTimeout=30000 apps/web/app/chatflow/workbench-layout.browser.test.ts
+      - name: Verify tenant workspace and composer ownership in Chromium (companion files)
+        if: matrix.shard == 'mixed'
+        env:
+          ALLRICE_RUN_BROWSER_INTEGRATION: 1
+          ALLRICE_RUN_BRAND_CONTENT_BROWSER: 1
+        run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=2 --testTimeout=30000 apps/web/components/admin/admin-shell.browser.test.ts apps/web/components/theme/theme.browser.test.ts packages/ui/src/design-tokens.browser.test.ts apps/web/app/login/auth-submit.browser.test.ts apps/web/app/chatflow/native-document-preview.browser.test.ts apps/web/app/chatflow/terminal-workbench.browser.test.ts apps/web/app/chatflow/once-tasks.browser.test.ts apps/web/app/chatflow/recurring-tasks.browser.test.ts apps/web/app/chatflow/automation-tasks.browser.test.ts apps/web/app/chatflow/composer-isolation.browser.test.ts apps/web/app/chatflow/composer-status.browser.test.ts apps/web/app/chatflow/chat-contrast.browser.test.ts apps/web/app/chatflow/plain-copy.browser.test.ts apps/web/app/chatflow/technical-details.browser.test.ts apps/web/app/chatflow/work-process-reading.browser.test.ts apps/web/app/chatflow/local-command-theme.browser.test.ts apps/web/app/chatflow/sidebar-labels.browser.test.ts apps/web/app/chatflow/catalog-contrast.browser.test.ts apps/web/app/chatflow/browser-workspace-panel.browser.test.ts apps/web/app/chatflow/brand-content-panel.test.tsx apps/web/app/workspace/mcp/connected-apps.browser.test.ts apps/web/app/runtime-console/platform-model-settings.browser.test.ts apps/web/app/runtime-console/codex-subscriptions.browser.test.ts apps/web/app/runtime-console/codex-authorization.browser.test.ts apps/web/app/runtime-console/platform-mcp-settings.browser.test.ts apps/web/app/runtime-console/technical-tasks.browser.test.ts apps/web/app/runtime-console/platform-quality.browser.test.ts apps/web/app/runtime-console/platform-quality-evidence.browser.test.ts apps/web/app/runtime-console/platform-repository-repair.browser.test.ts apps/web/app/runtime-console/platform-repository-publications.browser.test.ts apps/web/app/runtime-console/platform-repository-reviews.browser.test.ts apps/web/app/runtime-console/platform-repository-merges.browser.test.ts apps/web/server/project-preview.test.mjs
       - name: Make the pinned sidebar and approved rev2 panel sources available
+        if: matrix.shard == 'standalone'
         run: |
           pinned_sidebar=d8f6ed3fa01bdd6e5d72e55702eb703e5e670d00
           pinned_panels=4c2e1069e087e645365100850756afe742c35e3d
@@ -124,6 +168,7 @@ jobs:
           done
           git cat-file -e "$pinned_panels:apps/web/app/chatflow/enterprise-materials-panel.tsx"
       - name: Collect remaining standalone browser integration tests
+        if: matrix.shard == 'standalone'
         env:
           ALLRICE_RUN_BROWSER_INTEGRATION: 1
           ALLRICE_RUN_BRAND_CONTENT_BROWSER: 1
@@ -134,8 +179,19 @@ jobs:
           test -x "$ALLRICE_MANAGED_BROWSER_EXECUTABLE"
           "$ALLRICE_MANAGED_BROWSER_EXECUTABLE" --version
           node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 --testTimeout=30000 apps/worker/src/d-entry/principal-page-carrier.browser.test.ts
-          node scripts/ci-integration-tests.mjs run browser -- --maxWorkers=1 --testTimeout=30000
+          node scripts/ci-integration-tests.mjs run browser -- --maxWorkers=2 --testTimeout=30000
+      - name: Verify private repository credential write reconciliation
+        if: matrix.shard == 'standalone'
+        env:
+          ALLRICE_RUN_BROWSER_INTEGRATION: 1
+        run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 apps/web/app/runtime-console/platform-repository-credential.browser.test.ts apps/web/app/runtime-console/platform-maintenance.browser.test.ts apps/web/app/runtime-console/platform-maintenance-github-bot.browser.test.ts apps/web/app/runtime-console/platform-maintenance-report-actions.browser.test.ts
+      - name: Verify diagnosis-only historical results without repository writes
+        if: matrix.shard == 'standalone'
+        env:
+          ALLRICE_RUN_BROWSER_INTEGRATION: 1
+        run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 apps/web/app/runtime-console/platform-report-only.browser.test.ts
       - name: Collect remaining browser and PostgreSQL integration tests
+        if: matrix.shard == 'mixed'
         env:
           ALLRICE_RUN_DB_INTEGRATION: 1
           ALLRICE_RUN_BROWSER_INTEGRATION: 1
@@ -145,36 +201,49 @@ jobs:
         run: |
           pnpm --filter @allrice/web... build
           node scripts/ci-integration-tests.mjs run browser+db -- --maxWorkers=1
-      - name: Verify private repository credential write reconciliation
+      - name: Clone PostgreSQL worker databases
+        if: matrix.shard == 'mixed'
         env:
-          ALLRICE_RUN_BROWSER_INTEGRATION: 1
-        run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 apps/web/app/runtime-console/platform-repository-credential.browser.test.ts apps/web/app/runtime-console/platform-maintenance.browser.test.ts apps/web/app/runtime-console/platform-maintenance-github-bot.browser.test.ts apps/web/app/runtime-console/platform-maintenance-report-actions.browser.test.ts
-      - name: Verify diagnosis-only historical results without repository writes
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          docker exec -i "$POSTGRES_CONTAINER" psql -U allrice -d postgres -v ON_ERROR_STOP=1 <<'SQL'
+          CREATE DATABASE allrice_ci_1 TEMPLATE template0;
+          CREATE DATABASE allrice_ci_2 TEMPLATE template0;
+          SQL
+      - name: Verify tenant persistence with separate worker databases
+        if: matrix.shard == 'mixed'
         env:
-          ALLRICE_RUN_BROWSER_INTEGRATION: 1
-        run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 apps/web/app/runtime-console/platform-report-only.browser.test.ts
+          ALLRICE_RUN_DB_INTEGRATION: 1
+          ALLRICE_CI_WORKER_DATABASES: '1'
+          ALLRICE_TEST_DATABASE_URL: postgres://allrice:allrice@127.0.0.1:54329/allrice
+        run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=2 --testTimeout=30000 packages/database/src/reference-library.integration.test.ts packages/database/src/workbench-files.integration.test.ts packages/database/src/reference-artifacts.integration.test.ts packages/database/src/tenant-administration.integration.test.ts packages/database/src/tenant-employees.integration.test.ts packages/database/src/employees/employee-instances.integration.test.ts packages/database/src/employees/employee-content.integration.test.ts packages/database/src/employees/personal-skills.integration.test.ts packages/database/src/employees/employee-base-skills.integration.test.ts packages/database/src/tenant-inheritance.integration.test.ts packages/database/src/employee-administration.integration.test.ts packages/database/src/tenant-resources.integration.test.ts packages/database/src/tenant-validation.integration.test.ts packages/database/src/user-monthly-quota.integration.test.ts packages/database/src/user-preferences.integration.test.ts packages/database/src/native-preferences.integration.test.ts packages/database/src/work-automation.integration.test.ts packages/database/src/workspace/session-references.integration.test.ts
       - name: Verify tenant management UI, HTTP authorization and PostgreSQL persistence
+        if: matrix.shard == 'mixed'
         # Synthetic principals in disposable schemas, never real tenant permissions.
         env:
           ALLRICE_RUN_DB_INTEGRATION: 1
           ALLRICE_RUN_BROWSER_INTEGRATION: 1
           ALLRICE_TEST_DATABASE_URL: postgres://allrice:allrice@127.0.0.1:54329/allrice
-        run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 --testTimeout=30000 packages/database/src/reference-library.integration.test.ts packages/database/src/workbench-files.integration.test.ts packages/database/src/reference-artifacts.integration.test.ts apps/web/app/chatflow/reference-library.browser.test.ts packages/database/src/tenant-administration.integration.test.ts packages/database/src/tenant-employees.integration.test.ts packages/database/src/employees/employee-instances.integration.test.ts packages/database/src/employees/employee-content.integration.test.ts packages/database/src/employees/personal-skills.integration.test.ts packages/database/src/employees/employee-base-skills.integration.test.ts packages/database/src/tenant-inheritance.integration.test.ts packages/database/src/employee-administration.integration.test.ts packages/database/src/tenant-resources.integration.test.ts packages/database/src/tenant-validation.integration.test.ts packages/database/src/user-monthly-quota.integration.test.ts packages/database/src/user-preferences.integration.test.ts packages/database/src/native-preferences.integration.test.ts apps/web/app/runtime-console/tenant-administration.browser.test.ts apps/web/app/chatflow/work-automation.browser.test.ts packages/database/src/work-automation.integration.test.ts packages/database/src/workspace/session-references.integration.test.ts
+        run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 --testTimeout=30000 apps/web/app/chatflow/reference-library.browser.test.ts apps/web/app/runtime-console/tenant-administration.browser.test.ts apps/web/app/chatflow/work-automation.browser.test.ts
       - name: Verify organization and employee account management in Chromium
+        if: matrix.shard == 'mixed'
         env:
           ALLRICE_RUN_DB_INTEGRATION: 1
           ALLRICE_RUN_BROWSER_INTEGRATION: 1
           ALLRICE_TEST_DATABASE_URL: postgres://allrice:allrice@127.0.0.1:54329/allrice
         run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 --testTimeout=30000 packages/database/src/organization-administration.integration.test.ts packages/database/src/organization-ai-directory.integration.test.ts packages/database/src/organization-departments.integration.test.ts packages/database/src/content-maintenance.integration.test.ts packages/database/src/organization-employee-assignments.integration.test.ts packages/database/src/organization-publication.integration.test.ts packages/database/src/organization-activity.integration.test.ts packages/database/src/organization-migration.integration.test.ts packages/database/src/investment.integration.test.ts apps/web/app/runtime-console/organization-administration.browser.test.ts
       - name: Verify immutable custom workflow packages and brand content stages
+        if: matrix.shard == 'mixed'
         env:
           ALLRICE_RUN_DB_INTEGRATION: 1
           ALLRICE_TEST_DATABASE_URL: postgres://allrice:allrice@127.0.0.1:54329/allrice
         run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 packages/database/src/capabilities/workflow-packages.integration.test.ts packages/database/src/brand-content/brand-content.integration.test.ts packages/database/src/verify-database.integration.test.ts
       - name: Build contracts for the native Host in delivery browser scenarios
+        if: matrix.shard == 'postgres'
         # The separate Node Host uses package exports, outside Vitest aliases.
         run: pnpm --filter @allrice/contracts build
       - name: Collect remaining ordinary PostgreSQL integration tests
+        if: matrix.shard == 'postgres'
         env:
           ALLRICE_RUN_DB_INTEGRATION: 1
           ALLRICE_NATIVE_ONCE_PROBE_MODULE_BASE: ${{ github.workspace }}/apps/worker/package.json
@@ -182,6 +251,7 @@ jobs:
           ALLRICE_TEST_DATABASE_URL: postgres://allrice:allrice@127.0.0.1:54329/allrice
         run: node scripts/ci-integration-tests.mjs run db -- --maxWorkers=1 --testTimeout=15000 --outputFile=.local/quality/postgres/vitest-auto.json
       - name: Verify formal partial-delivery and preview facts in Chromium
+        if: matrix.shard == 'postgres'
         # Same real queue/Worker/Broker/PG/HTTP as the API matrix; only these two
         # UI cases are repeated. Deterministic adapters use no paid model/device.
         env:
@@ -192,11 +262,38 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
+          name: ci-shard-tenant-workbench-browser-${{ matrix.shard }}-${{ github.run_attempt }}
+          path: .local/integration-collection/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14
+
+  tenant-workbench-browser:
+    runs-on: ubuntu-latest
+    needs: [pr-scope, tenant-workbench-shards]
+    if: ${{ !cancelled() && needs.pr-scope.outputs.mode == 'full' }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Capture actual checked-out repository identity
+        run: node scripts/acceptance/platform/repository-ci.mjs capture --output=.local/repository-ci/source.json
+      - name: Download original shard evidence
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ci-shard-${{ github.job }}-*-${{ github.run_attempt }}
+          path: .local/integration-collection/
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
           name: integration-collection-${{ github.job }}-${{ github.run_attempt }}
           path: .local/integration-collection/
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 14
+      - name: Require successful integration shards
+        env:
+          RESULT: ${{ needs.tenant-workbench-shards.result }}
+        run: test "$RESULT" = success
       - name: Record complete original CI gate
         run: node scripts/acceptance/platform/repository-ci.mjs finish --capture=.local/repository-ci/source.json --output=.local/repository-ci/receipt.json
       - uses: actions/upload-artifact@v4
@@ -208,6 +305,8 @@ jobs:
           retention-days: 14
 
   validate:
+    needs: pr-scope
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     # pnpm test alone takes 15-17m, and with typecheck and the production build the
     # job runs 22-25m; at a 25m cap, runs whose every step passed were cancelled
@@ -218,12 +317,24 @@ jobs:
         with:
           # Scheduled events have no before/base SHA; audit the current merge.
           fetch-depth: 2
+      - name: Require a verified CI scope
+        env:
+          RESULT: ${{ needs.pr-scope.result }}
+          MODE: ${{ needs.pr-scope.outputs.mode }}
+        run: |
+          test "$RESULT" = success
+          case "$MODE" in
+            full|docs|scripts) ;;
+            *) exit 1 ;;
+          esac
       - name: Capture actual checked-out repository identity
+        if: needs.pr-scope.outputs.mode == 'full'
         run: node scripts/acceptance/platform/repository-ci.mjs capture --output=.local/repository-ci/source.json
       - uses: pnpm/action-setup@v4
         with:
           version: 10.33.3
       - uses: actions/setup-node@v4
+        id: ci-node
         with:
           node-version: 22
           cache: pnpm
@@ -242,6 +353,7 @@ jobs:
       - run: pnpm format:check
       - run: pnpm lint
       - run: pnpm typecheck
+        if: needs.pr-scope.outputs.mode == 'full'
       # MET-220 R1: no new regex or keyword match on the user's Chinese wording outside
       # the baseline, and the baseline holds nothing its base commit's did not.
       - name: Block new regex matching of user wording (MET-210 #2)
@@ -264,6 +376,7 @@ jobs:
           BASE: ${{ steps.audit-base.outputs.base }}
         run: node scripts/dsh-ui-style-gate.mjs --base "$BASE"
       - name: Unit-test the M1 monitor (standard-library Python, no services)
+        if: needs.pr-scope.outputs.mode == 'scripts'
         env:
           PYTHONDONTWRITEBYTECODE: '1'
         run: |
@@ -272,18 +385,33 @@ jobs:
           python3 -m unittest discover -s scripts/m1 -p 'test_*.py'
       # Native child processes and fsync journals need bounded contention.
       - name: Capture versioned deterministic regression source
+        if: needs.pr-scope.outputs.mode == 'full'
         id: native-capture
         run: |
           printf '%s\n' 'Source status at native evidence capture'
           git status --porcelain=v1 --untracked-files=all
           pnpm exec tsx scripts/acceptance/platform/quality-scenarios.ts capture --group=native --output=.local/quality/native/capture.json
+      - name: Cache exact test dependency outputs
+        if: needs.pr-scope.outputs.mode == 'full'
+        id: test-build-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            apps/worker/dist
+            packages/*/dist
+            packages/d-entry-principal/lib
+            packages/dsh-native-history-source/lib
+          key: test-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.ci-node.outputs.node-version }}-${{ github.sha }}-${{ hashFiles('pnpm-lock.yaml') }}
+      - name: Build generated test dependencies
+        if: needs.pr-scope.outputs.mode == 'full' && steps.test-build-cache.outputs.cache-hit != 'true'
+        run: pnpm build:test-sources
       - name: Run existing tests and retain their original evidence
+        if: needs.pr-scope.outputs.mode == 'full'
         id: native-tests
         env:
           ALLRICE_NATIVE_ONCE_PROBE_MODULE_BASE: ${{ github.workspace }}/apps/worker/package.json
           TSX_TSCONFIG_PATH: ${{ github.workspace }}/tsconfig.base.json
         run: |
-          pnpm build:test-sources
           node --test --test-concurrency=1 scripts/ci-integration-tests.node.test.mjs
           node scripts/ci-integration-tests.mjs run native -- --maxWorkers=2 --outputFile=.local/quality/native/vitest-native.json
       - name: Collect deterministic scenario evidence without rerunning tests
@@ -292,13 +420,14 @@ jobs:
           TEST_EXIT: ${{ steps.native-tests.outcome == 'success' && '0' || '1' }}
         run: pnpm exec tsx scripts/acceptance/platform/quality-scenarios.ts collect --capture=.local/quality/native/capture.json --report=.local/quality/native/vitest-native.json --exit-code=$TEST_EXIT --output=.local/quality/native/summary.json
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && needs.pr-scope.outputs.mode == 'full'
         with:
           name: deterministic-quality-evidence
           path: .local/quality/native/
           include-hidden-files: true
           retention-days: 14
       - name: Build all workspace production packages
+        if: needs.pr-scope.outputs.mode == 'full'
         id: workspace-build
         run: pnpm build
       - uses: actions/upload-artifact@v4
@@ -310,8 +439,10 @@ jobs:
           if-no-files-found: error
           retention-days: 14
       - name: Record complete original CI gate
+        if: needs.pr-scope.outputs.mode == 'full'
         run: node scripts/acceptance/platform/repository-ci.mjs finish --capture=.local/repository-ci/source.json --output=.local/repository-ci/receipt.json
       - uses: actions/upload-artifact@v4
+        if: needs.pr-scope.outputs.mode == 'full'
         with:
           name: repository-ci-${{ github.job }}-${{ github.run_attempt }}
           path: .local/repository-ci/receipt.json
@@ -319,31 +450,46 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  developer-bootstrap:
+  developer-bootstrap-shards:
+    needs: pr-scope
+    if: needs.pr-scope.outputs.mode == 'full'
+    name: developer-bootstrap / ${{ matrix.shard }}
     runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [setup, dispatch, schedules, business]
     env:
       ALLRICE_RUN_RETIREMENT_BEFORE_SHA: 9daa017c3ae370a0b63938c2228217ba570af8f2
-    # Run 41078519901 attempts 1/2 hit the 50m job cap at the final
-    # build/Bridge boundary; all completed test batches passed.
-    # Allow ~10m headroom while keeping test deadlines and every gate.
-    # Making the job faster is tracked in MET-216.
-    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
         with:
-          # The retirement upgrade fixture archives the exact pre-upgrade commit.
           fetch-depth: 0
-      - name: Capture actual checked-out repository identity
-        run: node scripts/acceptance/platform/repository-ci.mjs capture --output=.local/repository-ci/source.json
       - uses: pnpm/action-setup@v4
         with:
           version: 10.33.3
       - uses: actions/setup-node@v4
+        id: ci-node
         with:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - name: Cache exact test dependency outputs
+        id: test-build-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            apps/worker/dist
+            packages/*/dist
+            packages/d-entry-principal/lib
+            packages/dsh-native-history-source/lib
+          key: test-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.ci-node.outputs.node-version }}-${{ github.sha }}-${{ hashFiles('pnpm-lock.yaml') }}
+      - name: Build generated test dependencies
+        if: steps.test-build-cache.outputs.cache-hit != 'true'
+        run: pnpm build:test-sources
       - name: Seed the pinned retirement predecessor in the offline fixture store
+        if: matrix.shard == 'setup' || matrix.shard == 'dispatch'
         shell: bash
         run: |
           store="$(node --input-type=module -e "
@@ -359,9 +505,24 @@ jobs:
           git archive "$ALLRICE_RUN_RETIREMENT_BEFORE_SHA" .npmrc package.json pnpm-lock.yaml pnpm-workspace.yaml patches |
             tar -xf - -C "$seed"
           pnpm --dir "$seed" fetch --frozen-lockfile --ignore-scripts --store-dir "$store"
+      - name: Unit-test the M1 monitor (standard-library Python, no services)
+        if: matrix.shard == 'setup'
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          printf '%s\n' 'Source status before monitor tests'
+          git status --porcelain=v1 --untracked-files=all
+          python3 -m unittest discover -s scripts/m1 -p 'test_*.py'
+      # Native child processes and fsync journals need bounded contention.
       - run: pnpm doctor:ci
+        if: matrix.shard == 'setup'
       - run: pnpm db:setup
+        if: matrix.shard == 'setup'
+      - name: Start disposable PostgreSQL
+        if: matrix.shard != 'setup'
+        run: pnpm db:dev:up
       - name: Check DSH convergence after all migrations (MET-210 #4)
+        if: matrix.shard == 'setup'
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
           DATABASE_URL: postgres://allrice:allrice@127.0.0.1:54329/allrice
@@ -383,14 +544,17 @@ jobs:
           done
           exit 1
       - name: Test DSH convergence on an isolated migrated schema (MET-210 #4)
+        if: matrix.shard == 'setup'
         env:
           ALLRICE_RUN_DB_INTEGRATION: 1
           ALLRICE_TEST_DATABASE_URL: postgres://allrice:allrice@127.0.0.1:54329/allrice
         run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 scripts/dsh-convergence-gate.integration.test.ts
       - name: Capture versioned PostgreSQL regression source
+        if: matrix.shard == 'business'
         id: postgres-capture
         run: pnpm exec tsx scripts/acceptance/platform/quality-scenarios.ts capture --group=postgres --output=.local/quality/postgres/capture.json
       - name: Verify standard PostgreSQL backup restore after function search_path migration
+        if: matrix.shard == 'setup'
         env:
           ALLRICE_RUN_DB_INTEGRATION: 1
           ALLRICE_TEST_DATABASE_URL: postgres://allrice:allrice@127.0.0.1:54329/allrice
@@ -404,41 +568,58 @@ jobs:
           done
           PATH="$RUNNER_TEMP/allrice-pg-client:$PATH" node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 packages/database/src/function-search-path.integration.test.ts
       - name: Verify platform content synchronization against PostgreSQL
+        if: matrix.shard == 'setup'
         env:
           ALLRICE_RUN_DB_INTEGRATION: 1
           DATABASE_URL: postgres://allrice:allrice@127.0.0.1:54329/allrice
         run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 packages/database/src/platform-content/sync.integration.test.ts
       - name: Verify shared operation ledger against PostgreSQL
+        if: matrix.shard == 'schedules'
         env:
           ALLRICE_RUN_DB_INTEGRATION: 1
           ALLRICE_TEST_DATABASE_URL: postgres://allrice:allrice@127.0.0.1:54329/allrice
         run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 packages/database/src/runtime-ledger/ledger.integration.test.ts packages/database/src/cloud-ledger-lock-order.integration.test.ts
+      - name: Clone PostgreSQL worker databases
+        if: matrix.shard == 'business'
+        run: |
+          docker compose --project-name allrice40-dev --file compose.dev.yaml exec -T postgres psql -U allrice -d postgres -v ON_ERROR_STOP=1 <<'SQL'
+          CREATE DATABASE allrice_ci_1 TEMPLATE template0;
+          CREATE DATABASE allrice_ci_2 TEMPLATE template0;
+          SQL
       - name: Verify unified account login and password lifecycle
+        if: matrix.shard == 'business'
         env:
           ALLRICE_RUN_DB_INTEGRATION: 1
+          ALLRICE_CI_WORKER_DATABASES: '1'
           ALLRICE_TEST_DATABASE_URL: postgres://allrice:allrice@127.0.0.1:54329/allrice
         run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=2 packages/database/src/unified-login.integration.test.ts apps/web/lib/identity/unified-login.integration.test.ts
       - name: Verify Worker capability heartbeats and actual tenant publications
+        if: matrix.shard == 'schedules'
         env:
           ALLRICE_RUN_DB_INTEGRATION: 1
           ALLRICE_TEST_DATABASE_URL: postgres://allrice:allrice@127.0.0.1:54329/allrice
         run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 packages/database/src/providers/runtime-capabilities.integration.test.ts packages/database/src/providers/codex-subscriptions.integration.test.ts
       - name: Verify managed dependency resolution authority and diagnostic publication
+        if: matrix.shard == 'schedules'
         env:
           ALLRICE_RUN_DB_INTEGRATION: 1
           ALLRICE_TEST_DATABASE_URL: postgres://allrice:allrice@127.0.0.1:54329/allrice
         run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 packages/database/src/project-resolution.integration.test.ts
       - name: Verify MET-153 durable task time and approval resume against PostgreSQL
+        if: matrix.shard == 'business'
         env:
           ALLRICE_RUN_DB_INTEGRATION: 1
           ALLRICE_TEST_DATABASE_URL: postgres://allrice:allrice@127.0.0.1:54329/allrice
         run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 --outputFile=.local/quality/postgres/vitest-task.json packages/database/src/session-archive.integration.test.ts packages/database/src/task-clock.integration.test.ts packages/database/src/native-questions.integration.test.ts packages/database/src/execution-diagnostics.integration.test.ts packages/database/src/execution/native-run-diagnostics.integration.test.ts packages/database/src/operations-resources.integration.test.ts packages/database/src/task-progress.integration.test.ts packages/database/src/queue-cancellation.integration.test.ts packages/database/src/worker-lease-lock.integration.test.ts packages/database/src/worker-lease-boundaries.integration.test.ts packages/database/src/queue-start-failure.integration.test.ts packages/database/src/native-session-binding.integration.test.ts packages/database/src/conversation/native-root-origin.integration.test.ts packages/database/src/conversation/current-execution-binding.integration.test.ts packages/database/src/conversation/platform-test-binding-migration.integration.test.ts packages/database/src/conversation/platform-test-current-lifecycle.integration.test.ts packages/database/src/conversation/platform-test-method-issuer.integration.test.ts packages/database/src/conversation/native-context-retirement.integration.test.ts packages/database/src/providers/dsh-runtime-close-observations.integration.test.ts apps/worker/test/dsh-runtime-finalization.integration.test.ts packages/database/src/final-delivery-rollout.integration.test.ts packages/database/src/native-journal-contract-store.integration.test.ts packages/database/src/native-generation-binding.integration.test.ts packages/database/src/native-generation-history.integration.test.ts packages/database/src/platform-employee-seed.integration.test.ts packages/database/src/task-native-wait.integration.test.ts apps/worker/test/p25/task-wait-worker.integration.test.ts
       - name: Verify shared runtime policy and Python execution
+        if: matrix.shard == 'business'
         env:
           ALLRICE_RUN_DB_INTEGRATION: 1
+          ALLRICE_CI_WORKER_DATABASES: '1'
           ALLRICE_TEST_DATABASE_URL: postgres://allrice:allrice@127.0.0.1:54329/allrice
-        run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 packages/database/src/runtime-policy.integration.test.ts packages/database/src/python-execution.integration.test.ts
+        run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=2 packages/database/src/runtime-policy.integration.test.ts packages/database/src/python-execution.integration.test.ts
       - name: Verify MCP employee binding, native DSH, per-tool authorization and real HTTP ledger
+        if: matrix.shard == 'business'
         env:
           ALLRICE_RUN_DB_INTEGRATION: 1
           ALLRICE_TEST_DATABASE_URL: postgres://allrice:allrice@127.0.0.1:54329/allrice
@@ -446,11 +627,13 @@ jobs:
         # This Linux CI job does not provision the dedicated macOS/runsc test VM.
         run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 --outputFile=.local/quality/postgres/vitest-mcp.json packages/database/src/mcp-connections.integration.test.ts packages/database/src/mcp-http.integration.test.ts packages/database/src/mcp-execution.integration.test.ts packages/database/src/cloud-execution.integration.test.ts packages/database/src/cloud-network.integration.test.ts packages/database/src/cloud-execution-budget.integration.test.ts packages/database/src/cloud-python.integration.test.ts packages/database/src/workspace-access.integration.test.ts tests/integration/mcp-revocation.integration.test.ts
       - name: Verify platform model inheritance and image receipts
+        if: matrix.shard == 'schedules'
         env:
           ALLRICE_RUN_DB_INTEGRATION: 1
           ALLRICE_TEST_DATABASE_URL: postgres://allrice:allrice@127.0.0.1:54329/allrice
         run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 packages/database/src/platform-model-settings.integration.test.ts packages/database/src/retired-provider-cleanup.integration.test.ts apps/worker/test/met163/image-generation.integration.test.ts
       - name: Verify employee Run binding in caller transactions
+        if: matrix.shard == 'schedules'
         env:
           ALLRICE_RUN_DB_INTEGRATION: 1
           ALLRICE_TEST_DATABASE_URL: postgres://allrice:allrice@127.0.0.1:54329/allrice
@@ -458,6 +641,7 @@ jobs:
         # These checks do not enqueue business work or call a model.
         run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 packages/database/src/providers/model-freeze-readers.transaction.integration.test.ts packages/database/src/providers/model-freeze-chain.transaction.integration.test.ts packages/database/src/freeze-helpers.transaction.test.ts packages/database/src/employees/employee-run-binding.transaction.integration.test.ts
       - name: Verify native scheduling, transactional dispatch and cold recovery
+        if: matrix.shard == 'schedules'
         env:
           ALLRICE_RUN_DB_INTEGRATION: 1
           ALLRICE_TEST_DATABASE_URL: postgres://allrice:allrice@127.0.0.1:54329/allrice
@@ -466,6 +650,7 @@ jobs:
           TSX_TSCONFIG_PATH: ${{ github.workspace }}/tsconfig.base.json
         run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 packages/database/src/native-schedule-once.integration.test.ts packages/database/src/native-schedule-recurring.integration.test.ts packages/database/src/native-schedule-recover.integration.test.ts packages/database/src/automation-admission-concurrency.integration.test.ts packages/database/src/platform-quality-native.integration.test.ts packages/database/src/platform-quality-native-locks.integration.test.ts apps/worker/test/native-schedule-once-sql.integration.test.ts apps/worker/test/p25/native-schedule-recurring.integration.test.ts apps/worker/test/p25/platform-quality-recurring.integration.test.ts
       - name: Verify read paths take no row locks (MET-210 #4)
+        if: matrix.shard == 'schedules'
         env:
           ALLRICE_RUN_DB_INTEGRATION: 1
           ALLRICE_TEST_DATABASE_URL: postgres://allrice:allrice@127.0.0.1:54329/allrice
@@ -473,22 +658,26 @@ jobs:
         # interleaved with writers in both orders; write paths keep their locks.
         run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 packages/database/src/cloud-operation-view-locks.integration.test.ts packages/database/src/read-path-locks.integration.test.ts
       - name: Verify frozen Skill bundles and rollback against PostgreSQL
+        if: matrix.shard == 'schedules'
         env:
           ALLRICE_RUN_DB_INTEGRATION: 1
           ALLRICE_TEST_DATABASE_URL: postgres://allrice:allrice@127.0.0.1:54329/allrice
         run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 packages/database/src/skill-bundles.integration.test.ts packages/database/src/platform-skill-publication.integration.test.ts
       - name: Verify fixed company publications, Run inputs and derived outputs
+        if: matrix.shard == 'business'
         env:
           ALLRICE_RUN_DB_INTEGRATION: 1
           ALLRICE_TEST_DATABASE_URL: postgres://allrice:allrice@127.0.0.1:54329/allrice
         run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 --testTimeout=30000 --hookTimeout=120000 --outputFile=.local/quality/postgres/vitest-company.json packages/database/src/company-assets.integration.test.ts packages/database/src/company-run-assets.integration.test.ts packages/database/src/company-deliverables.integration.test.ts packages/database/src/local-pdf-execution.integration.test.ts packages/database/src/office-pdf-execution.integration.test.ts apps/worker/test/office-receipt-publication.integration.test.ts apps/worker/test/final-delivery-commit.integration.test.ts apps/worker/test/final-delivery-references.pg.test.ts apps/worker/test/office-first-quality-publication.integration.test.ts
       - name: Verify P19 frozen script authority and acceptance SQL against PostgreSQL
+        if: matrix.shard == 'schedules'
         env:
           ALLRICE_RUN_DB_INTEGRATION: 1
           ALLRICE_TEST_DATABASE_URL: postgres://allrice:allrice@127.0.0.1:54329/allrice
         # These checks do not require a VM or spend model budget.
         run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 packages/database/src/frozen-cloud-script.integration.test.ts packages/database/src/reconciliation-audit.integration.test.ts
       - name: Verify B5 local MCP, browser and preview authority against PostgreSQL
+        if: matrix.shard == 'business'
         env:
           ALLRICE_RUN_DB_INTEGRATION: 1
           ALLRICE_TEST_DATABASE_URL: postgres://allrice:allrice@127.0.0.1:54329/allrice
@@ -496,6 +685,7 @@ jobs:
         # evidence; this step must not advertise those skipped gates as passed.
         run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 --outputFile=.local/quality/postgres/vitest-local.json packages/database/src/local-mcp.integration.test.ts packages/database/src/message-feedback.integration.test.ts packages/database/src/browser-control.integration.test.ts packages/database/src/local-browser.integration.test.ts packages/database/src/browser-execution-choice.integration.test.ts packages/database/src/local-files.integration.test.ts packages/database/src/folder-triggers.integration.test.ts packages/database/src/local-preview.integration.test.ts packages/database/src/storage-quota.integration.test.ts packages/database/src/browser-operation-locks.integration.test.ts
       - name: Verify retirement, ordinary authority and native dispatch against PostgreSQL
+        if: matrix.shard == 'dispatch'
         # B6 model endpoints are synthetic loopback services. This step does not
         # use provider keys, tenants, native macOS devices or release credentials.
         # Run it explicitly with PostgreSQL; ordinary tests gate these suites off.
@@ -504,11 +694,13 @@ jobs:
           ALLRICE_TEST_DATABASE_URL: postgres://allrice:allrice@127.0.0.1:54329/allrice
         run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 packages/database/src/assistant-configuration-retirement.integration.test.ts packages/database/src/local-command-candidate.integration.test.ts packages/database/src/route-usage-unknown.integration.test.ts apps/worker/test/p25 apps/web/lib/execution/native-subagent-authorized-query.integration.test.mjs
       - name: Verify private project snapshots and version conflicts against PostgreSQL
+        if: matrix.shard == 'schedules'
         env:
           ALLRICE_RUN_DB_INTEGRATION: 1
           ALLRICE_TEST_DATABASE_URL: postgres://allrice:allrice@127.0.0.1:54329/allrice
         run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 packages/database/src/project-workspace.integration.test.ts packages/database/src/project-execution.integration.test.ts packages/database/src/static-browser.integration.test.ts packages/database/src/project-service.integration.test.ts packages/database/src/cloud-project-service.integration.test.ts
       - name: Verify platform technical facts, problem evidence and authority against PostgreSQL
+        if: matrix.shard == 'business'
         id: postgres-quality
         env:
           ALLRICE_RUN_DB_INTEGRATION: 1
@@ -516,18 +708,19 @@ jobs:
         # Separate synthetic schemas; no actual provider, host control or company data.
         run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 --outputFile=.local/quality/postgres/vitest-quality.json packages/database/src/dev-release-control.integration.test.ts packages/database/src/dev-maintenance.integration.test.ts packages/database/src/platform-technical.integration.test.ts packages/database/src/platform-technical-tasks.integration.test.ts packages/database/src/platform-quality.integration.test.ts packages/database/src/platform-repair.integration.test.ts packages/database/src/platform-repository-credentials.integration.test.ts packages/database/src/platform-maintenance.integration.test.ts packages/database/src/platform-maintenance-reports.integration.test.ts packages/database/src/platform-maintenance-authority.integration.test.ts packages/database/src/platform-maintenance-github.integration.test.ts packages/database/src/platform-repository-publication.integration.test.ts packages/database/src/browser-lifecycle.integration.test.ts packages/database/src/artifact-publication-concurrency.integration.test.ts tests/integration/platform-quality-conversation.integration.test.ts tests/integration/platform-quality-delivery.integration.test.ts
       - name: Collect PostgreSQL scenario evidence without rerunning tests
-        if: always() && steps.postgres-capture.outcome == 'success'
+        if: always() && steps.postgres-capture.outcome == 'success' && matrix.shard == 'business'
         env:
           TEST_EXIT: ${{ steps.postgres-quality.outcome == 'success' && '0' || '1' }}
         run: pnpm exec tsx scripts/acceptance/platform/quality-scenarios.ts collect --capture=.local/quality/postgres/capture.json --reports-dir=.local/quality/postgres --exit-code=$TEST_EXIT --output=.local/quality/postgres/summary.json
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && matrix.shard == 'business'
         with:
           name: postgres-quality-evidence
           path: .local/quality/postgres/
           include-hidden-files: true
           retention-days: 14
       - name: Verify Codex subscription lifecycle and incremental migration without credentials
+        if: matrix.shard == 'setup'
         # MET-144 checks 0100 -> 0101 -> 0102 separately without a public-schema fallback.
         # Real isolated PG and pinned native runtime; the HTTP model endpoint
         # is a controlled loopback fixture, never a real Codex or API account.
@@ -542,11 +735,38 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
+          name: ci-shard-developer-bootstrap-${{ matrix.shard }}-${{ github.run_attempt }}
+          path: .local/integration-collection/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14
+
+  developer-bootstrap:
+    runs-on: ubuntu-latest
+    needs: [pr-scope, developer-bootstrap-shards]
+    if: ${{ !cancelled() && needs.pr-scope.outputs.mode == 'full' }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Capture actual checked-out repository identity
+        run: node scripts/acceptance/platform/repository-ci.mjs capture --output=.local/repository-ci/source.json
+      - name: Download original shard evidence
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ci-shard-${{ github.job }}-*-${{ github.run_attempt }}
+          path: .local/integration-collection/
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
           name: integration-collection-${{ github.job }}-${{ github.run_attempt }}
           path: .local/integration-collection/
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 14
+      - name: Require successful integration shards
+        env:
+          RESULT: ${{ needs.developer-bootstrap-shards.result }}
+        run: test "$RESULT" = success
       - name: Record complete original CI gate
         run: node scripts/acceptance/platform/repository-ci.mjs finish --capture=.local/repository-ci/source.json --output=.local/repository-ci/receipt.json
       - uses: actions/upload-artifact@v4
@@ -558,6 +778,8 @@ jobs:
           retention-days: 14
 
   compose-smoke:
+    needs: pr-scope
+    if: needs.pr-scope.outputs.mode == 'full'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
