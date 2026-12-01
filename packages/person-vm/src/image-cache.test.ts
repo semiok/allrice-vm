@@ -24,7 +24,10 @@ import {
 import { MicrosandboxPersonVm } from './microsandbox.ts';
 import { DiskPoolLedger } from './disk-pool-ledger.ts';
 import { PersonVmDiskPool } from './disk-pool.ts';
-import { DiskPoolForegroundDeferred } from './disk-pool-platform.ts';
+import {
+  DiskPoolBudgetExceeded,
+  DiskPoolForegroundDeferred,
+} from './disk-pool-platform.ts';
 import { MacosPersonVmDiskPool } from './disk-pool-macos.ts';
 import { ApfsPersonVmDisk, FilePersonVmKeyStore } from './encrypted-disk.ts';
 import type { CommandRunner } from './process.ts';
@@ -793,7 +796,7 @@ it('refreshes a verified older bound disk before first native create, resumes cu
   expect(calls.filter(([command]) => command === 'create')).toHaveLength(1);
 });
 
-it.each(['foreground', 'capacity'] as const)(
+it.each(['foreground', 'capacity', 'fixed pool capacity'] as const)(
   'preserves the %s and cleanup errors across concurrent cancellation',
   async (kind) => {
     const f = await fixture();
@@ -805,10 +808,15 @@ it.each(['foreground', 'capacity'] as const)(
     const failure =
       kind === 'foreground'
         ? new DiskPoolForegroundDeferred()
-        : new PublicImageCacheBudgetExceeded({
-            availableBytes: 50n,
-            allocatedBytes: 100n,
-          });
+        : kind === 'capacity'
+          ? new PublicImageCacheBudgetExceeded({
+              availableBytes: 50n,
+              allocatedBytes: 100n,
+            })
+          : new DiskPoolBudgetExceeded(
+              { availableBytes: 50n, allocatedBytes: 100n },
+              { fixed: true },
+            );
     faults.removeCopyStage = () => {
       stop.abort(Error('synthetic caller cancellation during cleanup'));
       throw cleanup;
@@ -829,6 +837,7 @@ it.each(['foreground', 'capacity'] as const)(
     await expect(copied).rejects.toBeInstanceOf(failure.constructor);
     await expect(copied).rejects.toMatchObject({
       cause: { errors: [failure, cleanup] },
+      ...(kind === 'fixed pool capacity' && { fixed: true }),
     });
   },
 );

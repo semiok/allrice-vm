@@ -284,79 +284,8 @@ async function spawnMicrosandboxJob(
     acknowledgedJobId = id;
     return id;
   };
-  // Cleanup uses only its independent owner budget, even after scope loss.
-  async function nativeWait(
-    jobId: string,
-    signal: AbortSignal,
-  ): Promise<PersonVmJobExit> {
-    signal.throwIfAborted();
-    const result = readMicrosandboxJobExit(
-      await command(
-        ['wait', name, '--job', jobId, '--format', 'json'],
-        signal,
-        true,
-      ),
-    );
-    signal.throwIfAborted();
-    return result;
-  }
-  async function observeExit(
-    jobId: string,
-    signal: AbortSignal,
-    connectionLost: AbortSignal,
-  ) {
-    const watch = AbortSignal.any([signal, connectionLost]);
-    let retry = false;
-    while (!watch.aborted) {
-      const probe = AbortSignal.any([
-        watch,
-        AbortSignal.timeout(input.cleanupTimeoutMs),
-      ]);
-      const output = await command(
-        ['inspect', name, '--job', jobId, '--format', 'json'],
-        probe,
-      ).catch(() => undefined);
-      if (watch.aborted) break;
-      if (output === undefined || probe.aborted) {
-        // Permit one transient CLI failure. If the retry also fails, let
-        // the owner fence access and restore exact waiting for this job.
-        if (retry) throw new PersonVmError('PROVIDER_FAILED');
-        retry = true;
-      } else {
-        retry = false;
-        try {
-          const status = readMicrosandboxJobInspection(output, jobId);
-          if (status.state === 'exited') {
-            if (!Number.isInteger(status.exitCode))
-              throw new Error('native-job-exit-unavailable');
-            break;
-          }
-        } catch (cause) {
-          throw new PersonVmError('PROVIDER_FAILED', { cause });
-        }
-      }
-      try {
-        await sleep(retry ? 1_000 : 60_000, undefined, {
-          signal: watch,
-          ref: false,
-        });
-      } catch (error) {
-        if (!watch.aborted) throw error;
-      }
-    }
-    // Once the carrier is lost, keep the exact wait until exit or Host
-    // cleanup. The job may still be running when the connection closes.
-    return nativeWait(jobId, signal);
-  }
-  async function cancelAndWait(jobId: string, signal: AbortSignal) {
-    signal.throwIfAborted();
-    try {
-      await command(['kill', name, '--job', jobId], signal);
-    } catch {
-      /* A completed job can refuse kill; only wait can certify it. */
-    }
-    return nativeWait(jobId, signal);
-  }
+  const { nativeWait, observeExit, cancelAndWait } =
+    microsandboxJobControl(input);
   let jobId: string;
   try {
     // Only dispatch and the exact receipt are pinned to schedule authority.
@@ -429,6 +358,96 @@ async function spawnMicrosandboxJob(
   return lifetime === 'probe-operation'
     ? operationScopedProbe(scope, job)
     : job;
+}
+
+/** Attach only to a job id already acknowledged by a trusted caller. */
+export function microsandboxJobControl({
+  command,
+  name,
+  cleanupTimeoutMs,
+}: {
+  command: (
+    args: string[],
+    signal: AbortSignal,
+    nonzero?: boolean,
+  ) => Promise<string>;
+  name: string;
+  cleanupTimeoutMs: number;
+}) {
+  // Cleanup uses only its independent owner budget, even after scope loss.
+  async function nativeWait(
+    jobId: string,
+    signal: AbortSignal,
+  ): Promise<PersonVmJobExit> {
+    signal.throwIfAborted();
+    const result = readMicrosandboxJobExit(
+      await command(
+        ['wait', name, '--job', jobId, '--format', 'json'],
+        signal,
+        true,
+      ),
+    );
+    signal.throwIfAborted();
+    return result;
+  }
+  async function observeExit(
+    jobId: string,
+    signal: AbortSignal,
+    connectionLost: AbortSignal,
+  ) {
+    const watch = AbortSignal.any([signal, connectionLost]);
+    let retry = false;
+    while (!watch.aborted) {
+      const probe = AbortSignal.any([
+        watch,
+        AbortSignal.timeout(cleanupTimeoutMs),
+      ]);
+      const output = await command(
+        ['inspect', name, '--job', jobId, '--format', 'json'],
+        probe,
+      ).catch(() => undefined);
+      if (watch.aborted) break;
+      if (output === undefined || probe.aborted) {
+        // Permit one transient CLI failure. If the retry also fails, let
+        // the owner fence access and restore exact waiting for this job.
+        if (retry) throw new PersonVmError('PROVIDER_FAILED');
+        retry = true;
+      } else {
+        retry = false;
+        try {
+          const status = readMicrosandboxJobInspection(output, jobId);
+          if (status.state === 'exited') {
+            if (!Number.isInteger(status.exitCode))
+              throw new Error('native-job-exit-unavailable');
+            break;
+          }
+        } catch (cause) {
+          throw new PersonVmError('PROVIDER_FAILED', { cause });
+        }
+      }
+      try {
+        await sleep(retry ? 1_000 : 60_000, undefined, {
+          signal: watch,
+          ref: false,
+        });
+      } catch (error) {
+        if (!watch.aborted) throw error;
+      }
+    }
+    // Once the carrier is lost, keep the exact wait until exit or Host
+    // cleanup. The job may still be running when the connection closes.
+    return nativeWait(jobId, signal);
+  }
+  async function cancelAndWait(jobId: string, signal: AbortSignal) {
+    signal.throwIfAborted();
+    try {
+      await command(['kill', name, '--job', jobId], signal);
+    } catch {
+      /* A completed job can refuse kill; only wait can certify it. */
+    }
+    return nativeWait(jobId, signal);
+  }
+  return { nativeWait, observeExit, cancelAndWait };
 }
 
 /** Pinned public cp/managed-job protocol. No DSH executor, shell interpolation,

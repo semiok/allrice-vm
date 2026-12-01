@@ -81,7 +81,8 @@ export type StageAAccountGuestControl = Readonly<{
 type Native = Pick<
   MicrosandboxPersonVm,
   'attestAccountGuest' | 'launchPreparedAccountGuest' | 'inspectAccountGuestJob'
->;
+> &
+  Partial<Pick<MicrosandboxPersonVm, 'attachAccountGuestJob'>>;
 
 /** Private account control, owned by final A8 startup. A socket Upgrade,
  * browser input, or a response from an employee tool cannot implement this. */
@@ -106,11 +107,22 @@ export interface StageAAccountControlPort {
     job: PersonVmManagedJob,
     signal: AbortSignal,
   ): void;
+  recoverRetained?(
+    host: DEntryAccountHostKey,
+    jobId: string,
+    signal: AbortSignal,
+    read: (active: AbortSignal) => Promise<{
+      scope: PersonVmStartingScope;
+      mount: string;
+      job: PersonVmManagedJob;
+    }>,
+  ): Promise<void>;
   get(
     host: DEntryAccountHostKey,
     jobId: string,
     signal: AbortSignal,
   ): Promise<StageAAccountGuestControl | null>;
+  abandonUnlaunched?(host: DEntryAccountHostKey): void;
   retireAfterJobJoin?(
     host: DEntryAccountHostKey,
     jobId: string,
@@ -151,6 +163,7 @@ export function createStageAAccountRuntime(input: {
   ) => Promise<(DEntryAccountHostStop & { kind: 'vm-stopped' }) | null>;
   /** A4/A5 supply the joined native and business admission facts. */
   recover?: DEntryAccountHostProcessPort['recover'];
+  restoreEgress?(binding: PersonVmBinding, signal: AbortSignal): Promise<void>;
   withIdleFence?: DEntryAccountHostProcessPort['withIdleFence'];
 }) {
   const requireCutover = input.requireCutover ?? !input.accountStore;
@@ -225,6 +238,7 @@ export function createStageAAccountRuntime(input: {
     async launch(host, signal) {
       const scope = physicalScope(host, signal);
       let acknowledged: string | null = null;
+      let dispatched = false;
       const checkLaunch = async () => {
         await scope.assertCurrent();
         const row = await store.read(host.personId);
@@ -238,7 +252,8 @@ export function createStageAAccountRuntime(input: {
           return unavailable();
         signal.throwIfAborted();
       };
-      const setup = await (async () => {
+      try {
+        await input.restoreEgress?.(host, signal);
         const mount = await attachedMount(scope);
         const profile = input.resolveLaunchProfile(host.organizationId);
         const seal = await input.native.attestAccountGuest(scope, profile, {
@@ -262,35 +277,47 @@ export function createStageAAccountRuntime(input: {
         )
           return unavailable();
         await checkLaunch();
-        return { mount, profile, plan, command };
-      })().catch(async (cause: unknown) => {
-        // We have never invoked msb exec for this generation. Once invoked,
-        // only the managed job or exact VM receipt can release the reservation.
-        await store.confirmStopped({
-          kind: 'launch-fenced',
-          host,
-          receiptId: host.generation,
-        });
+        const job = await input.native.launchPreparedAccountGuest(
+          { ...scope, assertCurrent: checkLaunch },
+          plan,
+          command,
+          profile,
+          mount,
+          async (active, dispatch) => {
+            const id = await store.dispatchManagedJob(
+              host,
+              active,
+              (current) => {
+                dispatched = true;
+                return dispatch(current);
+              },
+            );
+            acknowledged = id;
+            return id;
+          },
+        );
+        if (
+          !sameDEntryAccountVm(host, job.binding) ||
+          job.jobId !== acknowledged
+        )
+          return unavailable();
+        input.control.adopt?.(host, job, signal);
+        return (await exactControl(host, job.jobId, signal))
+          ? { kind: 'ready', host, jobId: job.jobId }
+          : { kind: 'waiting' };
+      } catch (cause) {
+        // Only a generation whose managed exec was never dispatched can
+        // be abandoned without a native job or physical stop receipt.
+        if (!dispatched) {
+          input.control.abandonUnlaunched?.(host);
+          await store.confirmStopped({
+            kind: 'launch-fenced',
+            host,
+            receiptId: host.generation,
+          });
+        }
         throw cause;
-      });
-      const job = await input.native.launchPreparedAccountGuest(
-        { ...scope, assertCurrent: checkLaunch },
-        setup.plan,
-        setup.command,
-        setup.profile,
-        setup.mount,
-        async (active, dispatch) => {
-          const id = await store.dispatchManagedJob(host, active, dispatch);
-          acknowledged = id;
-          return id;
-        },
-      );
-      if (!sameDEntryAccountVm(host, job.binding) || job.jobId !== acknowledged)
-        return unavailable();
-      input.control.adopt?.(host, job, signal);
-      return (await exactControl(host, job.jobId, signal))
-        ? { kind: 'ready', host, jobId: job.jobId }
-        : { kind: 'waiting' };
+      }
     },
 
     async observe(record, signal) {
@@ -360,6 +387,30 @@ export function createStageAAccountRuntime(input: {
       }
       if (proof) return { kind: 'stopped', proof };
       if (result.job.state !== 'running') return { kind: 'waiting' };
+      // Join a known exit even if the old egress cannot be restored. An
+      // acknowledged job can also survive a crash before publishReady.
+      await input.restoreEgress?.(key, signal);
+      const attach = input.native.attachAccountGuestJob?.bind(input.native);
+      if (attach) {
+        await input.control.recoverRetained?.(
+          key,
+          jobId,
+          signal,
+          async (active) => {
+            const retained = physicalScope(key, active);
+            await input.native.attestAccountGuest(
+              retained,
+              input.resolveLaunchProfile(key.organizationId),
+              {
+                attachedMount: mount,
+                stage: 'host-start',
+              },
+            );
+            const job = await attach(retained, jobId, mount);
+            return { scope: physicalScope(key, lifetime), mount, job };
+          },
+        );
+      }
       return (await exactControl(key, jobId, signal))
         ? { kind: 'ready', host: key, jobId }
         : { kind: 'waiting' };

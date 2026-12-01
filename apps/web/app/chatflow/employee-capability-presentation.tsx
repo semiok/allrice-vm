@@ -219,6 +219,7 @@ export function EmployeePluginOpenLink({
   children,
   disabled,
   onOpen,
+  buttonRef,
   compact = false,
 }: {
   href: string;
@@ -226,6 +227,7 @@ export function EmployeePluginOpenLink({
   children: string;
   disabled?: boolean;
   onOpen?: () => void;
+  buttonRef?: Ref<HTMLButtonElement>;
   compact?: boolean;
 }) {
   const className = `${css.primaryAction} ${compact ? css.pluginOpen : ''}`;
@@ -234,6 +236,8 @@ export function EmployeePluginOpenLink({
       variant="primary"
       size={compact ? 'sm' : 'md'}
       className={className}
+      ref={buttonRef}
+      aria-label={`${children} ${pluginName}`}
       disabled
     >
       {children} {!compact && <span aria-hidden="true">↗</span>}
@@ -243,6 +247,7 @@ export function EmployeePluginOpenLink({
       variant="primary"
       size={compact ? 'sm' : 'md'}
       className={className}
+      ref={buttonRef}
       onClick={onOpen}
       aria-label={`${children} ${pluginName}`}
     >
@@ -303,6 +308,8 @@ export function EmployeePluginSection({
     description: string;
     href: string;
     onOpen?: () => void;
+    openButtonRef?: Ref<HTMLButtonElement>;
+    opening?: boolean;
   }>;
   onDetails?: (id: string) => void;
   onAdd?: () => void;
@@ -342,6 +349,8 @@ export function EmployeePluginSection({
                   href={plugin.href}
                   onOpen={plugin.onOpen}
                   pluginName={plugin.name}
+                  buttonRef={plugin.openButtonRef}
+                  disabled={plugin.opening}
                 >
                   打开
                 </EmployeePluginOpenLink>

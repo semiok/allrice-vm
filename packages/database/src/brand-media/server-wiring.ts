@@ -103,17 +103,19 @@ type Tx = postgres.TransactionSql;
 type Db = ReturnType<typeof getDatabase>;
 
 /** Built by the 4.0 HTTP adapter from the authenticated employee panel. */
-export type DEntryBrandMediaAccess = Readonly<{
+type DEntryBrandMediaThread = Readonly<{
   identity: DEntryIdentity;
-  bindingRevision: number;
   signal: AbortSignal;
 }>;
+
+export type DEntryBrandMediaAccess = DEntryBrandMediaThread &
+  Readonly<{ bindingRevision: number }>;
 
 async function holdDEntryBrandMediaThread(
   tx: Tx,
   context: BrandContentIdentity,
   scope: BrandMediaScope,
-  access: DEntryBrandMediaAccess,
+  access: DEntryBrandMediaThread,
 ) {
   access.signal.throwIfAborted();
   const { threadId } = access.identity;
@@ -435,10 +437,12 @@ export async function addEmployeeInstanceModule(
   context: BrandContentIdentity,
   raw: unknown,
   db: Db = getDatabase(),
+  access?: DEntryBrandMediaThread,
 ) {
   const input = AddEmployeeModuleInputSchema.parse(raw);
   return transaction(db, async (tx) => {
     const scope = await requireBrandContentScope(tx, context, input, true);
+    if (access) await holdDEntryBrandMediaThread(tx, context, scope, access);
     if (!sameEmployeeModuleRelease(input.release, brandMediaRelease))
       throw new EmployeeModuleError('module_version_conflict');
     const response = await requestOnce(
@@ -451,6 +455,11 @@ export async function addEmployeeInstanceModule(
       async () => requireEmployeeModuleBinding(tx, scope, brandMediaRelease),
       () => addEmployeeModuleBinding(tx, scope, brandMediaRelease),
     );
+    if (access) {
+      if (!(await readContentPrincipal(context, tx))?.writable)
+        throw new DataAccessError('authorization_denied');
+      access.signal.throwIfAborted();
+    }
     return { binding: response.result, replayed: response.replayed };
   });
 }

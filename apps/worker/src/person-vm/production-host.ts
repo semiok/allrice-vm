@@ -28,6 +28,7 @@ import {
   readCompletePersonVmWakeRoster,
   readCurrentPersonVmWakeRoster,
   requireCurrentPlatformAdmin,
+  runDEntryCutoverWrite,
   subscribeDEntryEmployeeArchive,
   watchPersonVmEntryAdmission,
   withBoundedPersonVmWakeAuthorityRead,
@@ -95,7 +96,10 @@ import {
   authorizeProductionPersonVmDeletion,
   createProductionPersonVmAuthority,
 } from './production-authority.js';
-import { startProductionDiskPreprovision } from './production-disk-preprovision.js';
+import {
+  startProductionAccountDiskPoolRefill,
+  startProductionDiskPreprovision,
+} from './production-disk-preprovision.js';
 import {
   createProductionCurrentPrewarm,
   createProductionStoppedEntryReconciliation,
@@ -330,6 +334,8 @@ export function createProductionPersonVmHost(input: {
     ReturnType<typeof createProductionStageAAccountControl> | undefined;
   let diskPreprovision:
     ReturnType<typeof startProductionDiskPreprovision> | undefined;
+  let accountDiskPool:
+    ReturnType<typeof startProductionAccountDiskPoolRefill> | undefined;
   let gracefulStop = false;
   let pauseIdle = false;
   const inspectingIdle = new Set<string>();
@@ -565,7 +571,7 @@ export function createProductionPersonVmHost(input: {
       }
       // Each close fences its own ingress synchronously and joins owned work.
       const installation = installed,
-        preparation = diskPreprovision,
+        preparation = accountDiskPool ?? diskPreprovision,
         authorityOwner = current,
         startupOwner = startup,
         sourceOwner = bound;
@@ -867,7 +873,15 @@ export function createProductionPersonVmHost(input: {
       const diskPool = new PersonVmDiskPool(
         diskRoot,
         store.diskPoolLocks(diskRoot),
-        (event) => console.warn('[person-vm.disk-pool]', event),
+        (event) => {
+          console.warn('[person-vm.disk-pool]', event);
+          if (
+            event.event === 'claim-started' ||
+            event.event === 'claim-bound' ||
+            (event.event === 'pool-empty' && event.lane === 'foreground')
+          )
+            accountDiskPool?.requestRefill();
+        },
         providers.diskPool,
       );
       const runtime: PersonVmRuntimePort = {
@@ -1031,6 +1045,76 @@ export function createProductionPersonVmHost(input: {
         },
         ...providers.configuration.lifecycle,
       } satisfies ConstructorParameters<typeof PersonVmService>[0];
+      async function restoreAccountEgress(
+        binding: PersonVmBinding,
+        signal: AbortSignal,
+      ) {
+        const hasGateway = () =>
+          [...receipts].some((receipt) =>
+            sameVmBinding(receipt.binding, binding),
+          );
+        if (hasGateway()) return;
+        const caller = AbortSignal.any([signal, lifetime]);
+        await runDEntryCutoverWrite('account', caller, (assertRelease) =>
+          store.withRunningGatewayFence(binding, caller, async (row, scope) => {
+            const active = scope.signal;
+            if (!row.egressReceipt)
+              throw new PersonVmError('EGRESS_BINDING_INVALID');
+            if (hasGateway()) return;
+            const receipt = row.egressReceipt;
+            const [port] = row.gatewayPorts;
+            if (
+              !receipt.binding ||
+              !sameVmBinding(binding, receipt.binding) ||
+              typeof receipt.bindingId !== 'string' ||
+              !receipt.bindingId ||
+              row.gatewayPorts.length !== 1 ||
+              !Number.isInteger(port) ||
+              port === undefined ||
+              port < 1 ||
+              port > 65535 ||
+              !Array.isArray(receipt.gatewayPorts) ||
+              receipt.gatewayPorts.length !== 1 ||
+              receipt.gatewayPorts[0] !== port
+            )
+              throw new PersonVmError('EGRESS_BINDING_INVALID');
+            await assertNoPreviousWorker(diskRoot, active);
+            const native = providers!.native;
+            const mount = await providers!.disk.verifyAttachedMount(
+              { vmId: binding.vmId, tier: row.diskTier },
+              active,
+            );
+            if (
+              !mount ||
+              (await native.readAttachedStatus(binding, mount, active, {
+                requireUnambiguousName: true,
+              })) !== 'running'
+            )
+              throw new PersonVmError('ACTIVITY_UNKNOWN');
+            await assertRelease(active);
+            const restored = await requireGateway().restore(
+              receipt,
+              mount,
+              active,
+              async (access) => {
+                const proof =
+                  providers!.egressInstallation.retainedGuestAccessProof(
+                    scope.binding,
+                    access,
+                  );
+                await native.assertRetainedGuestAccess(scope, mount, proof);
+                await assertRelease(active);
+                await scope.assertCurrent();
+              },
+            );
+            receipts.add(restored);
+            ownedVms.set(binding.personId, {
+              binding: scope.binding,
+              stopNative: true,
+            });
+          }),
+        );
+      }
       if (input.account) {
         const accountStore = createDEntryAccountHostStore(
           trustedDatabase,
@@ -1047,6 +1131,7 @@ export function createProductionPersonVmHost(input: {
               providers.configuration.lifecycle.cleanupTimeoutMs,
           },
           lifetime,
+          readEgress: providers.egressInstallation.readAccess,
           prepareGuestModelAdapter: input.account.prepareGuestModelAdapter,
         });
         accountWorkbench = createProductionAccountWorkbench({
@@ -1055,6 +1140,7 @@ export function createProductionPersonVmHost(input: {
           store: accountStore,
           control: accountControl.control,
           recover: accountControl.recover,
+          restoreEgress: restoreAccountEgress,
           ...(providers.configuration.lifecycle.idleStopEnabled === true && {
             idle: {
               idleMs: providers.platform.idleMs,
@@ -1764,7 +1850,14 @@ export function createProductionPersonVmHost(input: {
         }
       }).catch(() => {}); // Host close aborts and joins the inventory loop.
       const { disk } = providers.configuration;
-      if (!accountWorkbench && disk.preprovision?.enabled) {
+      if (accountWorkbench && disk.preprovision?.enabled) {
+        accountDiskPool = startProductionAccountDiskPoolRefill({
+          lifetime,
+          refill: (signal) => diskPool.refill(signal),
+          observe: (event) =>
+            console.warn('[person-vm.account-disk-pool]', event),
+        });
+      } else if (disk.preprovision?.enabled) {
         const databaseUrl = process.env.DATABASE_URL;
         if (!databaseUrl) throw Error('DATABASE_URL is required');
         diskPreprovision = startProductionDiskPreprovision({
@@ -1773,7 +1866,9 @@ export function createProductionPersonVmHost(input: {
           readRoster: readPersonVmDiskPreparationRoster,
           readTarget: readPersonVmDiskPreparationTarget,
           foregroundBusy: readPersonVmDiskPreparationForegroundBusy,
-          refill: (signal) => diskPool.refill(signal),
+          refill: async (signal) => {
+            await diskPool.refill(signal);
+          },
           availableBytes: (signal) => diskPool.availableBytes(signal),
           minimumFreeBytes: disk.preprovision.minimumFreeBytes,
           reserveBytes: disk.preprovision.reserveBytes,
@@ -1850,6 +1945,7 @@ export function createProductionPersonVmHost(input: {
             pauseIdle = false;
             reopen?.();
             scheduledWake?.resume();
+            accountDiskPool?.resume();
           };
           try {
             // An older idle inspection can still publish its wake after
@@ -1858,6 +1954,7 @@ export function createProductionPersonVmHost(input: {
               throw new PersonVmError('ACTIVITY_UNKNOWN');
             await assertNoCommittedWake(active);
             await scheduledWake?.pause(active);
+            await accountDiskPool?.pause(active);
             // Join an already claimed wake before fencing the next startup.
             // The new gate must not strand a claim staged in the next epoch.
             reopen = vm.fenceWorkerStartup();
@@ -2105,6 +2202,7 @@ export function createProductionPersonVmHost(input: {
               throw new PersonVmError('ACTIVITY_UNKNOWN');
             await assertNoCommittedWake(signal);
             await scheduledWake?.pause(signal);
+            await accountDiskPool?.pause(signal);
             signal.throwIfAborted();
             // The current wake may already own the next epoch. Let it join
             // before closing the startup path it still needs.
@@ -2121,6 +2219,7 @@ export function createProductionPersonVmHost(input: {
             pauseIdle = false;
             reopen?.();
             scheduledWake?.resume();
+            accountDiskPool?.resume();
             throw error;
           } finally {
             shutdownChecking = false;
