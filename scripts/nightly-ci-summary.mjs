@@ -13,6 +13,7 @@ import {
   integrationShards,
   inspectShardCollections,
   shardArtifact,
+  shardsForGate,
 } from './ci-shard-evidence.mjs';
 
 export const gates = [
@@ -25,7 +26,11 @@ const nightlyRepository = 'semiok/allrice-vm';
 const nightlyRepositoryId = 1469490636;
 const collectionGates = gates.filter((gate) => gate !== 'compose-smoke');
 const gateForShard = (name) =>
-  Object.keys(integrationShards).find((gate) => name.startsWith(gate + ' / '));
+  ['ci-build-inputs', 'ci-test-plan'].includes(name)
+    ? 'validate'
+    : Object.keys(integrationShards).find((gate) =>
+        name.startsWith(gate + ' / '),
+      );
 const save = (path, data) =>
   writeFileSync(path, JSON.stringify(data, null, 2) + '\n');
 const checksum = (bytes) =>
@@ -42,6 +47,7 @@ const sourceFields = {
 };
 const logFormats = new Map([
   ['Run existing tests and retain their original evidence', 'node-tap'],
+  ['Run integration collector self-tests', 'node-tap'],
   [
     'Unit-test the M1 monitor (standard-library Python, no services)',
     'python-unittest',
@@ -125,15 +131,29 @@ export function summarize({
       ),
   );
   if (shardedRun) {
-    const scope = jobs.filter((job) => job.name === 'pr-scope');
+    const required = ['pr-scope'];
     if (
-      scope.length !== 1 ||
-      scope[0].run_id !== trigger.id ||
-      scope[0].run_attempt !== 1 ||
-      scope[0].head_sha !== trigger.head_sha ||
-      scope[0].conclusion !== 'success'
+      jobs.some(
+        (job) =>
+          job.name === 'validate' &&
+          job.steps?.some(
+            (step) => step.name === 'Verify complete validate partitions',
+          ),
+      )
     )
-      problems.push('pr-scope: missing or unsuccessful original job');
+      required.push('ci-build-inputs', 'ci-test-plan', 'validate / static');
+    for (const name of required) {
+      const originals = jobs.filter(
+        (job) => job.name === name && job.run_attempt === 1,
+      );
+      if (
+        originals.length !== 1 ||
+        originals[0].run_id !== trigger.id ||
+        originals[0].head_sha !== trigger.head_sha ||
+        originals[0].conclusion !== 'success'
+      )
+        problems.push(`${name}: missing or unsuccessful original job`);
+    }
   }
   const results = gates.map((gate) => {
     const matches = jobs.filter(
@@ -203,9 +223,10 @@ export function summarize({
         (item) => item.name === `integration-collection-${gate}-1`,
       );
       let batches;
-      if (shardedRun && integrationShards[gate]) {
+      const expectedShards = shardedRun && shardsForGate(gate, job);
+      if (expectedShards) {
         const snapshots = [];
-        for (const shard of integrationShards[gate]) {
+        for (const shard of expectedShards) {
           const name = gate + ' / ' + shard;
           const matches = gateJobs.filter((item) => item.name === name);
           if (matches.length !== 1 || matches[0].conclusion !== 'success')
@@ -238,6 +259,7 @@ export function summarize({
           1,
           collection?.files ?? {},
           trigger.head_sha,
+          expectedShards,
         );
         for (const name of inspection.problems)
           problems.push(`${name}: original test batches missing`);

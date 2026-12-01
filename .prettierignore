@@ -3,6 +3,7 @@ node_modules
 .local
 dist
 packages/d-entry-principal/lib/
+packages/dsh-native-history-source/lib/
 coverage
 pnpm-lock.yaml
 apps/web/next-env.d.ts

@@ -11,6 +11,15 @@ import {
 import { dirname, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
+import {
+  dispatchShard,
+  layoutFile,
+  layoutPattern,
+  layoutShards,
+  postgresShard,
+  validationShard,
+  validationShards,
+} from './ci-test-partitions.mjs';
 
 const read = (path) => readFileSync(path, 'utf8');
 const save = (path, value) =>
@@ -31,6 +40,26 @@ const git = (root, args) =>
 const identity = (root) => git(root, ['rev-parse', 'HEAD']);
 const commandFiles = (run) =>
   run.match(/(?:apps|packages|tests|scripts|infra)\/[\w./-]+/g) ?? [];
+
+function testStepShards(step, shards) {
+  if (!step.if?.includes('matrix.shard')) return shards;
+  const expression = step.if.replace(/^\$\{\{\s*|\s*\}\}$/g, '');
+  // The brand test also requires that the preceding batch actually ran.
+  const afterBatch = expression.match(
+    /^!cancelled\(\) && (matrix\.shard == '[\w-]+') && \(steps\.companion-browser\.outcome == 'success' \|\| steps\.companion-browser\.outcome == 'failure'\)$/,
+  );
+  const conditions = (afterBatch?.[1] ?? expression).split(/\s*\|\|\s*/);
+  const matchesShard = conditions.map((condition) => {
+    const exact = condition.match(/^matrix\.shard (==|!=) '([\w-]+)'$/);
+    if (exact) return (shard) => (shard === exact[2]) === (exact[1] === '==');
+    const prefix = condition.match(/^startsWith\(matrix\.shard, '([\w-]+)'\)$/);
+    if (prefix) return (shard) => shard.startsWith(prefix[1]);
+    throw Error(`Unsupported CI test shard condition: ${step.if}`);
+  });
+  return shards.filter((shard) =>
+    matchesShard.some((matches) => matches(shard)),
+  );
+}
 export function testTags(root = process.cwd()) {
   const data = manifest(root);
   const tags = Object.entries(data.tags).map(([name, value]) => ({
@@ -109,20 +138,34 @@ export function inventory(root = process.cwd()) {
       return { file, group, needs, plannedBy: [] };
     });
   const workflow = parse(read(resolve(root, '.github/workflows/ci.yml')));
-  const steps = Object.entries(workflow.jobs)
-    .flatMap(([job, value]) =>
-      value.steps.map((step) => ({
-        ...step,
-        job,
-        run: step.run ?? '',
-        env: { ...workflow.env, ...value.env, ...step.env },
-      })),
-    )
-    .filter((step) => step.run.includes('ci-integration-tests.mjs run'));
+  const steps = Object.entries(workflow.jobs).flatMap(([job, value]) =>
+    value.steps
+      .filter((step) => step.run?.includes('ci-integration-tests.mjs run'))
+      .flatMap((step) =>
+        testStepShards(step, value.strategy?.matrix?.shard ?? [null]).map(
+          (shard) => ({
+            ...step,
+            job,
+            shard,
+            env: { ...workflow.env, ...value.env, ...step.env },
+          }),
+        ),
+      ),
+  );
   for (const entry of entries)
     entry.plannedBy = steps
       .filter((step) => {
         if (/\s(?:-t|--testNamePattern)(?:\s|=)/.test(step.run)) return false;
+        if (step.run.includes('ci-integration-tests.mjs run layout --'))
+          return entry.file === layoutFile && ready(entry, step.env);
+        if (step.run.includes('ci-integration-tests.mjs run dispatch --'))
+          return (
+            dispatchShard(entry.file) === step.shard && ready(entry, step.env)
+          );
+        if (step.run.includes('ci-integration-tests.mjs run validate --'))
+          return (
+            validationShard(entry.file) === step.shard && ready(entry, step.env)
+          );
         const filters = step.run.includes(
           'ci-integration-tests.mjs run native --',
         )
@@ -130,7 +173,10 @@ export function inventory(root = process.cwd()) {
           : commandFiles(step.run);
         return ready(entry, step.env) && matches(entry.file, filters);
       })
-      .map((step) => `${step.job}: ${step.name}`);
+      .map(
+        (step) =>
+          `${step.job}${step.shard ? ` / ${step.shard}` : ''}: ${step.name}`,
+      );
   const additions = { db: [], browser: [], 'browser+db': [] };
   for (const entry of entries) {
     if (manualFile(entry) || entry.plannedBy.length) continue;
@@ -150,11 +196,26 @@ export function inventory(root = process.cwd()) {
     )
       throw Error(`Missing or disabled supplement: ${group}`);
   }
+  const mixed = steps
+    .filter(
+      (step) =>
+        step.job === 'tenant-workbench-mixed' &&
+        [
+          'Verify tenant workspace and composer ownership in Chromium (companion files)',
+          'Verify brand input, refresh and exact-version review in Chromium',
+          'Verify production Next HTTP-only startup',
+        ].includes(step.name),
+    )
+    .map((step) =>
+      files.filter((file) => matches(file, commandFiles(step.run))),
+    );
+  if (additions['browser+db'].length) mixed.push(additions['browser+db']);
   return {
     head: identity(root),
     files,
     entries,
     additions,
+    mixed,
     tags: data.tags,
     paused,
     pausedReason,
@@ -200,6 +261,7 @@ export function auditInstances(
       if (
         !result ||
         result.name !== test.name ||
+        result.selectionName !== test.selectionName ||
         JSON.stringify(result.tags) !== JSON.stringify(test.tags)
       ) {
         fail(`Missing/changed instance: ${file}: ${test.id}`);
@@ -224,7 +286,8 @@ export function auditInstances(
                 (!value.archs || value.archs.includes(batch.arch)))),
       );
       const filtered =
-        batch.pattern && !new RegExp(batch.pattern).test(test.name);
+        batch.pattern &&
+        !new RegExp(batch.pattern).test(test.selectionName ?? test.name);
       let disposition = 'executed';
       if (manualFile(entry) && !manual)
         fail(`Manual file contains an automatic leaf: ${file}: ${test.name}`);
@@ -264,7 +327,11 @@ export function auditInstances(
         resultEvents: events,
         retries: result.retries,
         disposition,
-        responsible: responsible && !paused && !batch.partial,
+        responsible:
+          responsible &&
+          !paused &&
+          (!batch.partial ||
+            (layoutShards.includes(batch.layout) && !filtered)),
         manual: manual || disposition === 'manual',
         command: tags.length
           ? unique(assignments).filter(Boolean).join(' ') +
@@ -283,12 +350,23 @@ export function auditInstances(
   return { complete: true, errors, instances };
 }
 
-const snapshot = (test) => ({
-  id: test.id,
-  name: test.fullName,
-  tags: test.tags,
-  location: test.location,
-});
+function snapshot(test) {
+  // Vitest matches -t against space-joined names. Reporter fullName uses " > ".
+  const names = [test.name];
+  for (
+    let parent = test.parent;
+    parent.type === 'suite';
+    parent = parent.parent
+  )
+    names.unshift(parent.name);
+  return {
+    id: test.id,
+    name: test.fullName,
+    selectionName: names.join(' '),
+    tags: test.tags,
+    location: test.location,
+  };
+}
 export default class CollectionReporter {
   collected = {};
   results = {};
@@ -344,20 +422,25 @@ export default class CollectionReporter {
   }
 }
 
-function run(plan, args, group) {
+function run(plan, args, group, partition, assignedFiles) {
   const root = process.cwd();
   const filters = args.filter(
     (arg) =>
       !arg.startsWith('-') && plan.files.some((file) => matches(file, [arg])),
   );
   const expected =
-    group === 'native'
-      ? plan.files
-      : plan.files.filter((file) => matches(file, filters));
+    assignedFiles ??
+    (partition
+      ? plan.files.filter((file) => validationShard(file) === partition)
+      : group === 'native'
+        ? plan.files
+        : plan.files.filter((file) => matches(file, filters)));
   if (!expected.length) throw Error('Explicit test files/directories required');
   const base = resolve('.local/integration-collection');
   mkdirSync(base, { recursive: true });
-  const directory = mkdtempSync(resolve(base, `${group ?? 'explicit'}-`));
+  const directory = mkdtempSync(
+    resolve(base, `${partition ?? group ?? 'explicit'}-`),
+  );
   const path = resolve(directory, 'batch.json');
   const supplied = args.find((arg) => arg.startsWith('--outputFile='));
   const report =
@@ -383,6 +466,8 @@ function run(plan, args, group) {
     ),
     platform: process.platform,
     arch: process.arch,
+    ...(group === 'layout' ? { layout: process.env.ALLRICE_CI_SHARD } : {}),
+    ...(assignedFiles ? { shard: process.env.ALLRICE_CI_SHARD } : {}),
     partial: args.some((arg) =>
       /^(?:-t|--testNamePattern|--tagsFilter)(?:=|$)/.test(arg),
     ),
@@ -408,6 +493,7 @@ function run(plan, args, group) {
         'run',
         '--includeTaskLocation',
         ...args,
+        ...(partition || assignedFiles ? expected : []),
         ...plan.pausedGlobs.map((pattern) => `--exclude=${pattern}`),
         ...(plan.pausedTag ? [`--tagsFilter=!${plan.pausedTag}`] : []),
         '--reporter=default',
@@ -471,10 +557,34 @@ function main() {
   if (action === 'inventory') return console.log(JSON.stringify(plan, null, 2));
   if (action !== 'run')
     throw Error(
-      'Use check, inventory, or run [native|db|browser|browser+db] -- [Vitest arguments]',
+      'Use check, inventory, or run [native|db|browser|browser+db|layout|validate|dispatch] -- [Vitest arguments]',
     );
   const group = args[0] === '--' ? null : args.shift();
   if (args.shift() !== '--') throw Error('Vitest arguments must follow --');
+  if (group === 'validate') {
+    const shard = process.env.ALLRICE_CI_SHARD;
+    if (!validationShards.includes(shard))
+      throw Error('Unknown validate shard');
+    console.log(JSON.stringify(run(plan, args, null, shard)));
+    return;
+  }
+  if (group === 'layout') {
+    const shard = process.env.ALLRICE_CI_SHARD;
+    if (!layoutShards.includes(shard)) throw Error('Unknown layout shard');
+    args.push(layoutFile, '--testNamePattern=' + layoutPattern(shard));
+    console.log(JSON.stringify(run(plan, args, group)));
+    return;
+  }
+  if (group === 'dispatch') {
+    const shard = process.env.ALLRICE_CI_SHARD;
+    if (shard !== 'dispatch' && shard !== 'dispatch-b')
+      throw Error('Unknown dispatch shard');
+    const files = plan.files.filter((file) => dispatchShard(file) === shard);
+    if (!present(process.env, 'ALLRICE_RUN_DB_INTEGRATION'))
+      throw Error('Disabled dispatch resources');
+    console.log(JSON.stringify(run(plan, args, group, null, files)));
+    return;
+  }
   if (group && group !== 'native') {
     const files = plan.additions[group];
     if (!files) throw Error(`Unknown group: ${group}`);
@@ -487,6 +597,23 @@ function main() {
       )
     )
       throw Error(`Disabled ${group} resources`);
+    if (group === 'db' && process.env.ALLRICE_CI_SHARD) {
+      const shard = process.env.ALLRICE_CI_SHARD;
+      if (shard !== 'postgres' && shard !== 'postgres-b')
+        throw Error('Unknown PostgreSQL shard');
+      console.log(
+        JSON.stringify(
+          run(
+            plan,
+            args,
+            group,
+            null,
+            files.filter((file) => postgresShard(file) === shard),
+          ),
+        ),
+      );
+      return;
+    }
     args.push(...files);
   }
   console.log(JSON.stringify(run(plan, args, group)));

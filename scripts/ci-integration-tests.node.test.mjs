@@ -17,6 +17,197 @@ import { afterEach, beforeEach, test as it } from 'node:test';
 import { clearTimeout, setTimeout } from 'node:timers';
 import { stringify } from 'yaml';
 import { auditInstances, inventory } from './ci-integration-tests.mjs';
+import {
+  shardArtifact,
+  verifyDatabasePartitions,
+  verifyLayoutPartitions,
+  verifyMixedPartitions,
+  verifyValidationPartitions,
+} from './ci-shard-evidence.mjs';
+import {
+  dispatchShard,
+  layoutFile,
+  layoutShards,
+  postgresShard,
+  validationShard,
+  validationShards,
+} from './ci-test-partitions.mjs';
+
+it('requires the whole validate file inventory exactly once', () => {
+  const files = [
+    'apps/worker/dsh/owner-native.test.mjs',
+    'apps/web/app/chatflow/session-run-stream.test.ts',
+    ...Array.from(
+      { length: 32 },
+      (_, i) => `packages/ui/src/widget-${i}.test.ts`,
+    ),
+  ].sort();
+  assert.equal(validationShard(files[0]), 'native');
+  assert.equal(validationShard(files[1]), 'native');
+  assert.equal(
+    validationShard('apps/worker/src/native-schedule-once.test.ts'),
+    'native',
+  );
+  const receipts = {};
+  for (const shard of validationShards) {
+    const artifact = shardArtifact('validate', shard, 1);
+    receipts[artifact + '/shard-manifest.json'] = {
+      batches: [shard + '-batch'],
+    };
+    const expected = files.filter((file) => validationShard(file) === shard);
+    assert(expected.length > 0);
+    receipts[`${artifact}/${shard}-batch/batch.json`] = {
+      expected,
+      partial: false,
+    };
+  }
+  verifyValidationPartitions(1, receipts, files);
+  receipts['ci-shard-validate-unit-1/unit-batch/batch.json'].expected.pop();
+  assert.throws(() => verifyValidationPartitions(1, receipts, files), /unit/);
+});
+
+it('checks both database splits against the complete test inventory', () => {
+  const inventory = {
+    files: [
+      'apps/worker/test/p25/run-delivery-worker.integration.test.ts',
+      'packages/database/src/route-usage-unknown.integration.test.ts',
+    ],
+    additions: {
+      db: [
+        'packages/database/src/native-schedule-monthly.integration.test.ts',
+        'packages/database/src/new.integration.test.ts',
+      ],
+    },
+  };
+  for (const [gate, group, names, files, assign] of [
+    [
+      'tenant-workbench-browser',
+      'db',
+      ['postgres', 'postgres-b'],
+      inventory.additions.db,
+      postgresShard,
+    ],
+    [
+      'developer-bootstrap',
+      'dispatch',
+      ['dispatch', 'dispatch-b'],
+      inventory.files,
+      dispatchShard,
+    ],
+  ]) {
+    const originals = Object.fromEntries(
+      names.flatMap((shard) => {
+        const artifact = shardArtifact(gate, shard, 1);
+        return [
+          [
+            artifact + '/shard-manifest.json',
+            { batches: [group + '-fixture'] },
+          ],
+          [
+            artifact + '/' + group + '-fixture/batch.json',
+            {
+              group,
+              shard,
+              expected: files.filter((file) => assign(file) === shard),
+              partial: false,
+            },
+          ],
+        ];
+      }),
+    );
+    verifyDatabasePartitions(gate, 1, originals, inventory);
+    const last =
+      originals[
+        shardArtifact(gate, names[1], 1) + '/' + group + '-fixture/batch.json'
+      ];
+    last.expected = files.filter((file) => assign(file) === names[0]);
+    assert.throws(
+      () => verifyDatabasePartitions(gate, 1, originals, inventory),
+      /Incomplete database partition/,
+    );
+  }
+});
+
+it('attributes matrix test plans only to shards that can run the command', () => {
+  const plan = inventory();
+  const theme = plan.entries.find((entry) =>
+    entry.file.endsWith('/theme.browser.test.ts'),
+  );
+  assert.deepEqual(theme?.plannedBy, [
+    'tenant-workbench-mixed / mixed: Verify tenant workspace and composer ownership in Chromium (companion files)',
+  ]);
+  const heavy = plan.entries.find((entry) =>
+    entry.file.endsWith('/run-delivery-worker.integration.test.ts'),
+  );
+  assert(
+    heavy?.plannedBy.some((step) =>
+      step.startsWith('developer-bootstrap-priority / dispatch-b:'),
+    ),
+  );
+  assert(
+    !heavy.plannedBy.some((step) =>
+      step.startsWith('developer-bootstrap-priority / dispatch:'),
+    ),
+  );
+});
+
+it('requires the mixed runner to retain both browser and database batches', () => {
+  const artifact = shardArtifact('tenant-workbench-browser', 'mixed', 1);
+  const planned = [
+    ['companions.ts'],
+    ['brand.ts'],
+    ['db-browser.ts'],
+    ['http-only.ts'],
+  ];
+  const names = planned.map((_, index) => 'explicit-' + index);
+  const evidence = Object.fromEntries(
+    names.map((name, index) => [
+      artifact + '/' + name + '/batch.json',
+      { expected: planned[index], partial: false },
+    ]),
+  );
+  evidence[artifact + '/shard-manifest.json'] = { batches: names };
+  verifyMixedPartitions(1, evidence, planned);
+  names.shift();
+  assert.throws(
+    () => verifyMixedPartitions(1, evidence, planned),
+    /Incomplete mixed browser batches/,
+  );
+});
+
+it('requires complementary layout cases and an identical collected inventory', () => {
+  const files = {};
+  const suite =
+    'MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)';
+  const batches = layoutShards.map((shard, index) => {
+    const artifact = shardArtifact('tenant-workbench-browser', shard, 1);
+    files[artifact + '/shard-manifest.json'] = { batches: ['layout-123'] };
+    files[artifact + '/layout-123/batch.json'] = {
+      expected: [layoutFile],
+      layout: shard,
+      partial: true,
+    };
+    const instances = ['MET247 keeps the draft', 'restores the transcript'].map(
+      (title, i) => ({
+        id: String(i),
+        name: suite + ' > ' + title,
+        selectionName: suite + ' ' + title,
+        state: index === i ? 'passed' : 'skipped',
+        disposition: index === i ? 'executed' : 'filtered',
+      }),
+    );
+    files[artifact + '/layout-123/batch.json.instances.json'] = { instances };
+    return instances;
+  });
+  verifyLayoutPartitions(1, files);
+  batches[1][0].state = 'passed';
+  assert.throws(
+    () => verifyLayoutPartitions(1, files),
+    /Incorrect layout case/,
+  );
+  batches[1].shift();
+  assert.throws(() => verifyLayoutPartitions(1, files), /disagree on/);
+});
 
 const roots = [];
 let activeSignal;
@@ -91,6 +282,10 @@ function fixture(files, options = {}) {
   save('.github/workflows/ci.yml', stringify({ jobs: { tests: { steps } } }));
   save('package.json', '{"private":true,"type":"module"}');
   save('scripts/ci-integration-tests.mjs', readFileSync(script));
+  save(
+    'scripts/ci-test-partitions.mjs',
+    readFileSync(resolve('scripts/ci-test-partitions.mjs')),
+  );
   save(
     'vitest.config.mjs',
     `import {testTags} from './scripts/ci-integration-tests.mjs'; export default {test:{tags:testTags(),${options.config ?? ''}}};`,
@@ -194,6 +389,36 @@ async function execute(root, group, args = [], env = {}, timeout = 20000) {
     stop();
   }
 }
+
+it(
+  'collects complementary layout runs through the actual Vitest reporter',
+  { timeout: 30_000 },
+  async () => {
+    const root = fixture({
+      [layoutFile]: `import {describe,it} from 'vitest';
+      describe('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
+        it('MET247 keeps the draft', () => {});
+        it('restores the transcript', () => {});
+      });`,
+    });
+    for (const shard of layoutShards) {
+      const run = await execute(root, 'layout', [], {
+        ALLRICE_CI_SHARD: shard,
+        ALLRICE_RUN_BROWSER_INTEGRATION: '1',
+      });
+      assert.equal(run.status, 0, run.stdout + run.stderr);
+    }
+    const results = receipts(root).map(
+      (receipt) => instances(receipt).instances,
+    );
+    const selected = results.flatMap((items) =>
+      items.filter((item) => item.responsible),
+    );
+    assert.equal(selected.length, 2);
+    assert.equal(new Set(selected.map((item) => item.id)).size, 2);
+    assert(selected.every((item) => item.state === 'passed'));
+  },
+);
 
 it('pauses Bridge-tagged leaves and preserves shared coverage in the same file', async () => {
   const root = fixture(
@@ -485,9 +710,10 @@ it(
     );
     const tests = instances(receipt).instances;
     const collected = {
-      [db]: tests.map(({ id, name, tags, location }) => ({
+      [db]: tests.map(({ id, name, selectionName, tags, location }) => ({
         id,
         name,
+        selectionName,
         tags,
         location,
       })),
@@ -583,7 +809,7 @@ it(
     const omitted = 'packages/database/src/omitted.integration.test.ts';
     const root = fixture(
       {
-        [db]: `import {it} from 'vitest'; it('selected',()=>{}); it('other',()=>{});`,
+        [db]: `import {describe,it} from 'vitest'; describe('group',()=>{it('selected > detail',()=>{}); it('other',()=>{});});`,
         [omitted]: `import {it} from 'vitest'; it('missing',()=>{});`,
       },
       { config: "exclude:['**/omitted.integration.test.ts']" },
@@ -595,11 +821,21 @@ it(
     assert.ok(
       receipts(root)[0].error.includes('Missing/empty/unfinished module'),
     );
-    const partial = await execute(root, null, [db, '-t', 'selected'], {
-      ALLRICE_RUN_DB_INTEGRATION: '1',
-    });
+    const partial = await execute(
+      root,
+      null,
+      [db, '-t', '^group selected > detail$'],
+      {
+        ALLRICE_RUN_DB_INTEGRATION: '1',
+      },
+    );
     assert.equal(partial.status, 0, partial.stdout + partial.stderr);
     const second = receipts(root).find((receipt) => receipt.complete);
+    assert.equal(
+      instances(second).instances.find((item) => item.state === 'passed')
+        .selectionName,
+      'group selected > detail',
+    );
     assert.equal(
       instances(second).instances.every((item) => !item.responsible),
       true,

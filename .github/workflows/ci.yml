@@ -8,7 +8,7 @@ on:
   push:
     branches: [main]
   schedule:
-    # UTC 18:23 = Beijing 02:23 the following day; use the existing four gates.
+    # UTC 18:23 = Beijing 02:23 the following day.
     - cron: '23 18 * * *'
 
 permissions:
@@ -52,8 +52,10 @@ jobs:
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
           echo "CI mode: $mode" >> "$GITHUB_STEP_SUMMARY"
 
-  tenant-workbench-shards:
-    needs: pr-scope
+  # Start the long batches as soon as their inputs are ready. Ordinary matrices
+  # wait for the shared inventory so their expansion cannot claim the first slots.
+  tenant-workbench-priority:
+    needs: [pr-scope, ci-build-inputs]
     if: needs.pr-scope.outputs.mode == 'full'
     name: tenant-workbench-browser / ${{ matrix.shard }}
     runs-on: ubuntu-latest
@@ -61,8 +63,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [layout, standalone, mixed, postgres]
-    services:
+        shard: [standalone, postgres, postgres-b]
+    services: &browser-services
       postgres:
         image: pgvector/pgvector:pg17
         env:
@@ -74,35 +76,18 @@ jobs:
         options: >-
           --health-cmd "pg_isready -U allrice -d allrice"
           --health-interval 5s --health-timeout 5s --health-retries 10
-    steps:
+    steps: &browser-steps
       - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
+      - name: Restore the exact installed and built workspace
+        uses: ./.github/actions/restore-build-inputs
         with:
-          version: 10.33.3
-      - uses: actions/setup-node@v4
-        id: ci-node
-        with:
-          node-version: 22
-          cache: pnpm
+          node-version: ${{ needs.ci-build-inputs.outputs.node-version }}
+          store: ${{ matrix.shard == 'standalone' || matrix.shard == 'mixed' }}
       - name: Capture actual shard source
         id: shard-source
         run: node scripts/acceptance/platform/repository-ci.mjs capture --output=.local/integration-collection/shard-before.json
-      - run: pnpm install --frozen-lockfile
-      - name: Cache exact test dependency outputs
-        id: test-build-cache
-        uses: actions/cache@v4
-        with:
-          path: |
-            apps/worker/dist
-            packages/*/dist
-            packages/d-entry-principal/lib
-            packages/dsh-native-history-source/lib
-          key: test-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.ci-node.outputs.node-version }}-${{ github.sha }}-${{ hashFiles('pnpm-lock.yaml') }}
-      - name: Build generated test dependencies
-        if: steps.test-build-cache.outputs.cache-hit != 'true'
-        run: pnpm build:test-sources
       - name: Initialize the shared reference-search extension
-        if: matrix.shard == 'postgres'
+        if: startsWith(matrix.shard, 'postgres')
         env:
           POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
         # Owned-schema migration tests expect pg_trgm outside their search path.
@@ -117,6 +102,20 @@ jobs:
         run: |
           trap 'git status --short' EXIT
           node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 apps/worker/src/d-entry/entry-retirement.integration.test.ts
+      - name: Build production Web package
+        if: matrix.shard == 'mixed'
+        run: pnpm --filter @allrice/web build
+      - name: Inventory actual production build outputs
+        if: matrix.shard == 'mixed'
+        run: node scripts/acceptance/platform/repository-ci.mjs finish --capture=.local/integration-collection/shard-before.json --output=.local/repository-ci/build.json
+      - uses: actions/upload-artifact@v4
+        if: matrix.shard == 'mixed'
+        with:
+          name: ci-build-receipt-${{ github.run_attempt }}
+          path: .local/repository-ci/build.json
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14
       - name: Read locked browser and runner cache identities
         id: browser-cache-identity
         run: |
@@ -159,11 +158,12 @@ jobs:
       # This first UI step uses isolated loopback responses, without database,
       # model quota, real tenants, Bridge or elevated employee capabilities.
       - name: Verify tenant workspace and composer ownership in Chromium
-        if: matrix.shard == 'layout'
+        if: matrix.shard == 'layout-a' || matrix.shard == 'layout-b'
         env:
+          ALLRICE_CI_SHARD: ${{ matrix.shard }}
           ALLRICE_RUN_BROWSER_INTEGRATION: 1
           ALLRICE_RUN_BRAND_CONTENT_BROWSER: 1
-        run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 --testTimeout=30000 apps/web/app/chatflow/workbench-layout.browser.test.ts
+        run: node scripts/ci-integration-tests.mjs run layout -- --maxWorkers=1 --testTimeout=30000
       - name: Verify tenant workspace and composer ownership in Chromium (companion files)
         if: matrix.shard == 'mixed'
         id: companion-browser
@@ -220,9 +220,7 @@ jobs:
           ALLRICE_RUN_NEXT_UPLOAD_INTEGRATION: 1
           ALLRICE_WORKBENCH_BROWSER_TEST: 1
           ALLRICE_TEST_DATABASE_URL: postgres://allrice:allrice@127.0.0.1:54329/allrice
-        run: |
-          pnpm --filter @allrice/web... build
-          node scripts/ci-integration-tests.mjs run browser+db -- --maxWorkers=1
+        run: node scripts/ci-integration-tests.mjs run browser+db -- --maxWorkers=1
       - name: Verify production Next HTTP-only startup
         if: matrix.shard == 'mixed'
         env:
@@ -231,7 +229,7 @@ jobs:
           ALLRICE_TEST_DATABASE_URL: postgres://allrice:allrice@127.0.0.1:54329/allrice
         run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 apps/web/server/bridge-socket.test.mjs
       - name: Reserve PostgreSQL lock capacity for concurrent migration schemas
-        if: matrix.shard == 'mixed'
+        if: matrix.shard == 'tenant-admin'
         env:
           POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
         run: |
@@ -246,19 +244,19 @@ jobs:
           echo 'PostgreSQL did not start with the requested lock capacity' >&2
           exit 1
       - name: Clone PostgreSQL worker databases
-        if: matrix.shard == 'mixed'
+        if: matrix.shard == 'tenant-admin'
         env:
           POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
         run: docker exec -i "$POSTGRES_CONTAINER" psql -U allrice -d postgres < scripts/ci-worker-databases.sql
       - name: Verify tenant persistence with separate worker databases
-        if: matrix.shard == 'mixed'
+        if: matrix.shard == 'tenant-admin'
         env:
           ALLRICE_RUN_DB_INTEGRATION: 1
           ALLRICE_CI_WORKER_DATABASES: '1'
           ALLRICE_TEST_DATABASE_URL: postgres://allrice:allrice@127.0.0.1:54329/allrice
         run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=2 --testTimeout=30000 packages/database/src/reference-library.integration.test.ts packages/database/src/workbench-files.integration.test.ts packages/database/src/reference-artifacts.integration.test.ts packages/database/src/tenant-administration.integration.test.ts packages/database/src/tenant-employees.integration.test.ts packages/database/src/employees/employee-instances.integration.test.ts packages/database/src/employees/employee-content.integration.test.ts packages/database/src/employees/personal-skills.integration.test.ts packages/database/src/employees/employee-base-skills.integration.test.ts packages/database/src/tenant-inheritance.integration.test.ts packages/database/src/employee-administration.integration.test.ts packages/database/src/tenant-resources.integration.test.ts packages/database/src/tenant-validation.integration.test.ts packages/database/src/user-monthly-quota.integration.test.ts packages/database/src/user-preferences.integration.test.ts packages/database/src/native-preferences.integration.test.ts packages/database/src/work-automation.integration.test.ts
       - name: Verify tenant management UI, HTTP authorization and PostgreSQL persistence
-        if: matrix.shard == 'mixed'
+        if: matrix.shard == 'tenant-admin'
         # Synthetic principals in disposable schemas, never real tenant permissions.
         env:
           ALLRICE_RUN_DB_INTEGRATION: 1
@@ -266,31 +264,28 @@ jobs:
           ALLRICE_TEST_DATABASE_URL: postgres://allrice:allrice@127.0.0.1:54329/allrice
         run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 --testTimeout=30000 apps/web/app/chatflow/reference-library.browser.test.ts apps/web/app/runtime-console/tenant-administration.browser.test.ts apps/web/app/chatflow/work-automation.browser.test.ts
       - name: Verify session references using the pinned Worker fixture database
-        if: matrix.shard == 'mixed'
+        if: matrix.shard == 'tenant-admin'
         env:
           ALLRICE_RUN_DB_INTEGRATION: 1
           ALLRICE_TEST_DATABASE_URL: postgres://allrice:allrice@127.0.0.1:54329/allrice
         run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 --testTimeout=30000 packages/database/src/workspace/session-references.integration.test.ts
       - name: Verify organization and employee account management in Chromium
-        if: matrix.shard == 'mixed'
+        if: matrix.shard == 'tenant-admin'
         env:
           ALLRICE_RUN_DB_INTEGRATION: 1
           ALLRICE_RUN_BROWSER_INTEGRATION: 1
           ALLRICE_TEST_DATABASE_URL: postgres://allrice:allrice@127.0.0.1:54329/allrice
         run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 --testTimeout=30000 packages/database/src/organization-administration.integration.test.ts packages/database/src/organization-ai-directory.integration.test.ts packages/database/src/organization-departments.integration.test.ts packages/database/src/content-maintenance.integration.test.ts packages/database/src/organization-employee-assignments.integration.test.ts packages/database/src/organization-publication.integration.test.ts packages/database/src/organization-activity.integration.test.ts packages/database/src/organization-migration.integration.test.ts packages/database/src/investment.integration.test.ts apps/web/app/runtime-console/organization-administration.browser.test.ts
       - name: Verify immutable custom workflow packages and brand content stages
-        if: matrix.shard == 'mixed'
+        if: matrix.shard == 'tenant-admin'
         env:
           ALLRICE_RUN_DB_INTEGRATION: 1
           ALLRICE_TEST_DATABASE_URL: postgres://allrice:allrice@127.0.0.1:54329/allrice
         run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 packages/database/src/capabilities/workflow-packages.integration.test.ts packages/database/src/brand-content/brand-content.integration.test.ts packages/database/src/verify-database.integration.test.ts
-      - name: Build contracts for the native Host in delivery browser scenarios
-        if: matrix.shard == 'postgres'
-        # The separate Node Host uses package exports, outside Vitest aliases.
-        run: pnpm --filter @allrice/contracts build
       - name: Collect remaining ordinary PostgreSQL integration tests
-        if: matrix.shard == 'postgres'
+        if: startsWith(matrix.shard, 'postgres')
         env:
+          ALLRICE_CI_SHARD: ${{ matrix.shard }}
           ALLRICE_RUN_DB_INTEGRATION: 1
           ALLRICE_NATIVE_ONCE_PROBE_MODULE_BASE: ${{ github.workspace }}/apps/worker/package.json
           TSX_TSCONFIG_PATH: ${{ github.workspace }}/tsconfig.base.json
@@ -322,9 +317,42 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  tenant-workbench-shards:
+    needs: [pr-scope, ci-build-inputs, ci-test-plan]
+    if: needs.pr-scope.outputs.mode == 'full'
+    name: tenant-workbench-browser / ${{ matrix.shard }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [layout-a, layout-b, tenant-admin]
+    services: *browser-services
+    steps: *browser-steps
+
+  tenant-workbench-mixed:
+    needs: [pr-scope, ci-build-inputs, ci-test-plan]
+    if: needs.pr-scope.outputs.mode == 'full'
+    name: tenant-workbench-browser / ${{ matrix.shard }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [mixed]
+    services: *browser-services
+    steps: *browser-steps
+
   tenant-workbench-browser:
     runs-on: ubuntu-latest
-    needs: [pr-scope, tenant-workbench-shards]
+    needs:
+      [
+        pr-scope,
+        tenant-workbench-shards,
+        tenant-workbench-priority,
+        tenant-workbench-mixed,
+        ci-test-plan,
+      ]
     if: ${{ !cancelled() && needs.pr-scope.outputs.mode == 'full' }}
     timeout-minutes: 10
     steps:
@@ -334,6 +362,11 @@ jobs:
           node-version: 22
       - name: Capture actual checked-out repository identity
         run: node scripts/acceptance/platform/repository-ci.mjs capture --output=.local/repository-ci/source.json
+      - name: Download original test inventory
+        uses: actions/download-artifact@v4
+        with:
+          name: ci-test-plan-${{ github.run_attempt }}
+          path: .local/integration-collection/
       - name: Download original shard evidence
         uses: actions/download-artifact@v4
         with:
@@ -347,11 +380,17 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 14
-      - name: Require successful integration shards
+      - name: Verify complete browser and PostgreSQL partitions
         env:
           RESULT: ${{ needs.tenant-workbench-shards.result }}
+          PRIORITY: ${{ needs.tenant-workbench-priority.result }}
+          MIXED: ${{ needs.tenant-workbench-mixed.result }}
+          PLAN: ${{ needs.ci-test-plan.result }}
         run: |
           test "$RESULT" = success
+          test "$PRIORITY" = success
+          test "$MIXED" = success
+          test "$PLAN" = success
           node scripts/ci-shard-evidence.mjs "$GITHUB_JOB" "$GITHUB_RUN_ATTEMPT"
       - name: Record complete original CI gate
         run: node scripts/acceptance/platform/repository-ci.mjs finish --capture=.local/repository-ci/source.json --output=.local/repository-ci/receipt.json
@@ -363,14 +402,89 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  validate:
+  ci-build-inputs:
     needs: pr-scope
+    if: needs.pr-scope.outputs.mode == 'full'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    outputs:
+      node-version: ${{ steps.node.outputs.node-version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.33.3
+      - uses: actions/setup-node@v4
+        id: node
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Capture workspace build source before install
+        run: node scripts/acceptance/platform/repository-ci.mjs capture --output="$RUNNER_TEMP/ci-build-before.json"
+      - run: pnpm install --frozen-lockfile
+      - name: Build workspace production dependencies
+        run: |
+          pnpm -r --filter './apps/*' --filter './packages/*' --filter '!@allrice/web' --if-present run build
+          test ! -e apps/web/.next/BUILD_ID
+      - name: Verify workspace build source before archiving
+        run: |
+          node scripts/acceptance/platform/repository-ci.mjs capture --output="$RUNNER_TEMP/ci-build-after.json"
+          cmp "$RUNNER_TEMP/ci-build-before.json" "$RUNNER_TEMP/ci-build-after.json"
+      - name: Archive installed workspace and build outputs
+        run: bash scripts/ci-build-inputs.sh pack
+        env:
+          CI_BUILD_INPUTS_DIR: ${{ runner.temp }}/allrice-ci-inputs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ci-build-inputs-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/allrice-ci-inputs/workspace.tar.zst
+            ${{ runner.temp }}/allrice-ci-inputs/workspace.sha256
+            ${{ runner.temp }}/allrice-ci-inputs/identity
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 2
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ci-build-store-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/allrice-ci-inputs/store.tar.zst
+            ${{ runner.temp }}/allrice-ci-inputs/store.sha256
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 2
+
+  ci-test-plan:
+    needs: [pr-scope, ci-build-inputs]
+    if: needs.pr-scope.outputs.mode == 'full'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore the exact installed and built workspace
+        uses: ./.github/actions/restore-build-inputs
+        with:
+          node-version: ${{ needs.ci-build-inputs.outputs.node-version }}
+      - name: Check environment-aware integration collection
+        run: |
+          mkdir -p .local/integration-collection
+          node scripts/ci-integration-tests.mjs inventory > .local/integration-collection/inventory.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ci-test-plan-${{ github.run_attempt }}
+          path: .local/integration-collection/inventory.json
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14
+
+  validate-static:
+    name: validate / static
+    needs: [pr-scope, ci-build-inputs, ci-test-plan, compose-smoke]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
-    # pnpm test alone takes 15-17m, and with typecheck and the production build the
-    # job runs 22-25m; at a 25m cap, runs whose every step passed were cancelled
-    # (10-26: 40372081746, 40376496547). Speeding up or splitting it: MET-220.
-    timeout-minutes: 90
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
@@ -386,19 +500,25 @@ jobs:
             full|docs|scripts) ;;
             *) exit 1 ;;
           esac
-      - name: Capture actual checked-out repository identity
+      - name: Restore the exact installed and built workspace
         if: needs.pr-scope.outputs.mode == 'full'
-        run: node scripts/acceptance/platform/repository-ci.mjs capture --output=.local/repository-ci/source.json
+        uses: ./.github/actions/restore-build-inputs
+        with:
+          node-version: ${{ needs.ci-build-inputs.outputs.node-version }}
       - uses: pnpm/action-setup@v4
+        if: needs.pr-scope.outputs.mode != 'full'
         with:
           version: 10.33.3
       - uses: actions/setup-node@v4
+        if: needs.pr-scope.outputs.mode != 'full'
         with:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+        if: needs.pr-scope.outputs.mode != 'full'
       - run: pnpm env:check
       - name: Check environment-aware integration collection
+        if: needs.pr-scope.outputs.mode != 'full'
         run: |
           mkdir -p .local/integration-collection
           node scripts/ci-integration-tests.mjs inventory > .local/integration-collection/inventory.json
@@ -410,7 +530,10 @@ jobs:
       - run: pnpm dsh-ui:verify
       - run: pnpm format:check
       - run: pnpm lint
-      - run: pnpm typecheck
+      - name: Generate production Next route types for typecheck
+        if: needs.pr-scope.outputs.mode == 'full'
+        run: pnpm --filter @allrice/web exec next typegen
+      - run: pnpm typecheck:prepared
         if: needs.pr-scope.outputs.mode == 'full'
       # MET-220 R1: no new regex or keyword match on the user's Chinese wording outside
       # the baseline, and the baseline holds nothing its base commit's did not.
@@ -441,51 +564,146 @@ jobs:
           printf '%s\n' 'Source status before monitor tests'
           git status --porcelain=v1 --untracked-files=all
           python3 -m unittest discover -s scripts/m1 -p 'test_*.py'
+
+  validate-tests:
+    needs: [pr-scope, ci-build-inputs, ci-test-plan]
+    if: needs.pr-scope.outputs.mode == 'full'
+    name: validate / ${{ matrix.shard }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [native, unit]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore the exact installed and built workspace
+        uses: ./.github/actions/restore-build-inputs
+        with:
+          node-version: ${{ needs.ci-build-inputs.outputs.node-version }}
+          store: 'true'
+      - name: Capture actual shard source
+        id: shard-source
+        run: node scripts/acceptance/platform/repository-ci.mjs capture --output=.local/integration-collection/shard-before.json
       # Native child processes and fsync journals need bounded contention.
       - name: Capture versioned deterministic regression source
-        if: needs.pr-scope.outputs.mode == 'full'
+        if: matrix.shard == 'native'
         id: native-capture
         run: |
           printf '%s\n' 'Source status at native evidence capture'
           git status --porcelain=v1 --untracked-files=all
           pnpm exec tsx scripts/acceptance/platform/quality-scenarios.ts capture --group=native --output=.local/quality/native/capture.json
-      - name: Run existing tests and retain their original evidence
-        if: needs.pr-scope.outputs.mode == 'full'
+      - name: Run integration collector self-tests
+        if: matrix.shard == 'native'
+        run: node --test --test-concurrency=1 scripts/ci-integration-tests.node.test.mjs
+      - name: Run native Vitest and retain original evidence
+        if: matrix.shard == 'native'
         id: native-tests
         env:
+          ALLRICE_CI_SHARD: ${{ matrix.shard }}
           ALLRICE_NATIVE_ONCE_PROBE_MODULE_BASE: ${{ github.workspace }}/apps/worker/package.json
           TSX_TSCONFIG_PATH: ${{ github.workspace }}/tsconfig.base.json
-        run: |
-          pnpm build:test-sources
-          node --test --test-concurrency=1 scripts/ci-integration-tests.node.test.mjs
-          node scripts/ci-integration-tests.mjs run native -- --maxWorkers=2 --outputFile=.local/quality/native/vitest-native.json
+        run: node scripts/ci-integration-tests.mjs run validate -- --maxWorkers=2 --outputFile=.local/quality/native/vitest-native.json
       - name: Collect deterministic scenario evidence without rerunning tests
         if: always() && steps.native-capture.outcome == 'success'
         env:
           TEST_EXIT: ${{ steps.native-tests.outcome == 'success' && '0' || '1' }}
         run: pnpm exec tsx scripts/acceptance/platform/quality-scenarios.ts collect --capture=.local/quality/native/capture.json --report=.local/quality/native/vitest-native.json --exit-code=$TEST_EXIT --output=.local/quality/native/summary.json
       - uses: actions/upload-artifact@v4
-        if: always() && needs.pr-scope.outputs.mode == 'full'
+        if: always() && matrix.shard == 'native'
         with:
           name: deterministic-quality-evidence
           path: .local/quality/native/
           include-hidden-files: true
           retention-days: 14
-      - name: Build all workspace production packages
-        if: needs.pr-scope.outputs.mode == 'full'
-        id: workspace-build
-        run: pnpm build
+      - name: Run ordinary Vitest and retain original evidence
+        if: matrix.shard != 'native'
+        env:
+          ALLRICE_CI_SHARD: ${{ matrix.shard }}
+          ALLRICE_NATIVE_ONCE_PROBE_MODULE_BASE: ${{ github.workspace }}/apps/worker/package.json
+          TSX_TSCONFIG_PATH: ${{ github.workspace }}/tsconfig.base.json
+        run: node scripts/ci-integration-tests.mjs run validate -- --maxWorkers=2
+      - name: Verify actual shard source after tests
+        if: ${{ !cancelled() && steps.shard-source.outcome == 'success' }}
+        run: |
+          node scripts/acceptance/platform/repository-ci.mjs capture --output=.local/integration-collection/shard-source.json
+          cmp .local/integration-collection/shard-before.json .local/integration-collection/shard-source.json
+      - name: Record original shard batch locations
+        if: ${{ !cancelled() && steps.shard-source.outcome == 'success' }}
+        run: node scripts/ci-shard-evidence.mjs record
       - uses: actions/upload-artifact@v4
         if: always()
+        with:
+          name: ci-shard-validate-${{ matrix.shard }}-${{ github.run_attempt }}
+          path: .local/integration-collection/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14
+
+  validate:
+    runs-on: ubuntu-latest
+    needs:
+      [
+        pr-scope,
+        ci-build-inputs,
+        validate-static,
+        validate-tests,
+        ci-test-plan,
+        tenant-workbench-mixed,
+      ]
+    if: ${{ !cancelled() }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ needs.ci-build-inputs.outputs.node-version || '22' }}
+      - name: Download original test inventory
+        if: needs.pr-scope.outputs.mode == 'full'
+        uses: actions/download-artifact@v4
+        with:
+          name: ci-test-plan-${{ github.run_attempt }}
+          path: .local/integration-collection/
+      - name: Download original build receipt
+        if: needs.pr-scope.outputs.mode == 'full'
+        uses: actions/download-artifact@v4
+        with:
+          name: ci-build-receipt-${{ github.run_attempt }}
+          path: .local/repository-ci/
+      - name: Capture actual checked-out repository identity
+        if: needs.pr-scope.outputs.mode == 'full'
+        run: node scripts/acceptance/platform/repository-ci.mjs capture --output=.local/repository-ci/source.json
+      - name: Download original shard evidence
+        if: needs.pr-scope.outputs.mode == 'full'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ci-shard-${{ github.job }}-*-${{ github.run_attempt }}
+          path: .local/integration-collection/
+      - uses: actions/upload-artifact@v4
+        if: always() && needs.pr-scope.outputs.mode == 'full'
         with:
           name: integration-collection-${{ github.job }}-${{ github.run_attempt }}
           path: .local/integration-collection/
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 14
+      - name: Require successful static checks
+        env:
+          SCOPE: ${{ needs.pr-scope.result }}
+          STATIC: ${{ needs.validate-static.result }}
+        run: test "$SCOPE" = success && test "$STATIC" = success
+      - name: Verify complete validate partitions
+        if: needs.pr-scope.outputs.mode == 'full'
+        env:
+          RESULT: ${{ needs.validate-tests.result }}
+          PLAN: ${{ needs.ci-test-plan.result }}
+        run: |
+          test "$RESULT" = success
+          test "$PLAN" = success
+          node scripts/ci-shard-evidence.mjs "$GITHUB_JOB" "$GITHUB_RUN_ATTEMPT"
       - name: Record complete original CI gate
         if: needs.pr-scope.outputs.mode == 'full'
-        run: node scripts/acceptance/platform/repository-ci.mjs finish --capture=.local/repository-ci/source.json --output=.local/repository-ci/receipt.json
+        run: node scripts/acceptance/platform/repository-ci.mjs finish --capture=.local/repository-ci/source.json --build-receipt=.local/repository-ci/build.json --build-job=tenant-workbench-mixed --output=.local/repository-ci/receipt.json
       - uses: actions/upload-artifact@v4
         if: needs.pr-scope.outputs.mode == 'full'
         with:
@@ -495,8 +713,8 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  developer-bootstrap-shards:
-    needs: pr-scope
+  developer-bootstrap-priority:
+    needs: [pr-scope, ci-build-inputs]
     if: needs.pr-scope.outputs.mode == 'full'
     name: developer-bootstrap / ${{ matrix.shard }}
     runs-on: ubuntu-latest
@@ -504,40 +722,23 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [setup, dispatch, schedules, business]
-    env:
+        shard: [dispatch, dispatch-b, schedules]
+    env: &bootstrap-env
       ALLRICE_RUN_RETIREMENT_BEFORE_SHA: 9daa017c3ae370a0b63938c2228217ba570af8f2
-    steps:
+    steps: &bootstrap-steps
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: pnpm/action-setup@v4
+      - name: Restore the exact installed and built workspace
+        uses: ./.github/actions/restore-build-inputs
         with:
-          version: 10.33.3
-      - uses: actions/setup-node@v4
-        id: ci-node
-        with:
-          node-version: 22
-          cache: pnpm
+          node-version: ${{ needs.ci-build-inputs.outputs.node-version }}
+          store: ${{ matrix.shard == 'setup' || startsWith(matrix.shard, 'dispatch') }}
       - name: Capture actual shard source
         id: shard-source
         run: node scripts/acceptance/platform/repository-ci.mjs capture --output=.local/integration-collection/shard-before.json
-      - run: pnpm install --frozen-lockfile
-      - name: Cache exact test dependency outputs
-        id: test-build-cache
-        uses: actions/cache@v4
-        with:
-          path: |
-            apps/worker/dist
-            packages/*/dist
-            packages/d-entry-principal/lib
-            packages/dsh-native-history-source/lib
-          key: test-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.ci-node.outputs.node-version }}-${{ github.sha }}-${{ hashFiles('pnpm-lock.yaml') }}
-      - name: Build generated test dependencies
-        if: steps.test-build-cache.outputs.cache-hit != 'true'
-        run: pnpm build:test-sources
       - name: Seed the pinned retirement predecessor in the offline fixture store
-        if: matrix.shard == 'setup' || matrix.shard == 'dispatch'
+        if: matrix.shard == 'setup' || startsWith(matrix.shard, 'dispatch')
         shell: bash
         run: |
           store="$(node --input-type=module -e "
@@ -725,14 +926,15 @@ jobs:
         # evidence; this step must not advertise those skipped gates as passed.
         run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 --outputFile=.local/quality/postgres/vitest-local.json packages/database/src/message-feedback.integration.test.ts packages/database/src/browser-control.integration.test.ts packages/database/src/local-browser.integration.test.ts packages/database/src/browser-execution-choice.integration.test.ts packages/database/src/local-files.integration.test.ts packages/database/src/storage-quota.integration.test.ts packages/database/src/browser-operation-locks.integration.test.ts
       - name: Verify retirement, ordinary authority and native dispatch against PostgreSQL
-        if: matrix.shard == 'dispatch'
+        if: startsWith(matrix.shard, 'dispatch')
         # B6 model endpoints are synthetic loopback services. This step does not
         # use provider keys, tenants, native macOS devices or release credentials.
         # Run it explicitly with PostgreSQL; ordinary tests gate these suites off.
         env:
+          ALLRICE_CI_SHARD: ${{ matrix.shard }}
           ALLRICE_RUN_DB_INTEGRATION: 1
           ALLRICE_TEST_DATABASE_URL: postgres://allrice:allrice@127.0.0.1:54329/allrice
-        run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 packages/database/src/assistant-configuration-retirement.integration.test.ts packages/database/src/route-usage-unknown.integration.test.ts apps/worker/test/p25 apps/web/lib/execution/native-subagent-authorized-query.integration.test.mjs
+        run: node scripts/ci-integration-tests.mjs run dispatch -- --maxWorkers=1
       - name: Verify private project snapshots and version conflicts against PostgreSQL
         if: matrix.shard == 'schedules'
         env:
@@ -789,9 +991,28 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  developer-bootstrap-shards:
+    needs: [pr-scope, ci-build-inputs, ci-test-plan, compose-smoke]
+    if: ${{ !cancelled() && needs.pr-scope.outputs.mode == 'full' && needs.ci-test-plan.result == 'success' }}
+    name: developer-bootstrap / ${{ matrix.shard }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [setup, business]
+    env: *bootstrap-env
+    steps: *bootstrap-steps
+
   developer-bootstrap:
     runs-on: ubuntu-latest
-    needs: [pr-scope, developer-bootstrap-shards]
+    needs:
+      [
+        pr-scope,
+        developer-bootstrap-shards,
+        developer-bootstrap-priority,
+        ci-test-plan,
+      ]
     if: ${{ !cancelled() && needs.pr-scope.outputs.mode == 'full' }}
     timeout-minutes: 10
     steps:
@@ -801,6 +1022,11 @@ jobs:
           node-version: 22
       - name: Capture actual checked-out repository identity
         run: node scripts/acceptance/platform/repository-ci.mjs capture --output=.local/repository-ci/source.json
+      - name: Download original test inventory
+        uses: actions/download-artifact@v4
+        with:
+          name: ci-test-plan-${{ github.run_attempt }}
+          path: .local/integration-collection/
       - name: Download original shard evidence
         uses: actions/download-artifact@v4
         with:
@@ -814,11 +1040,15 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 14
-      - name: Require successful integration shards
+      - name: Verify complete bootstrap partitions
         env:
           RESULT: ${{ needs.developer-bootstrap-shards.result }}
+          PRIORITY: ${{ needs.developer-bootstrap-priority.result }}
+          PLAN: ${{ needs.ci-test-plan.result }}
         run: |
           test "$RESULT" = success
+          test "$PRIORITY" = success
+          test "$PLAN" = success
           node scripts/ci-shard-evidence.mjs "$GITHUB_JOB" "$GITHUB_RUN_ATTEMPT"
       - name: Record complete original CI gate
         run: node scripts/acceptance/platform/repository-ci.mjs finish --capture=.local/repository-ci/source.json --output=.local/repository-ci/receipt.json

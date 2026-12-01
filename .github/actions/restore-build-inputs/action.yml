@@ -1,0 +1,36 @@
+name: Restore build inputs
+description: Restore the installed workspace and production builds from this CI attempt
+inputs:
+  node-version:
+    description: Exact Node version used for the original build
+    required: true
+  store:
+    description: Restore the exact pnpm CAS for independently installed offline fixtures
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - uses: pnpm/action-setup@v4
+      with:
+        version: 10.33.3
+    - uses: actions/setup-node@v4
+      with:
+        node-version: ${{ inputs.node-version }}
+    - uses: actions/download-artifact@v4
+      with:
+        name: ci-build-inputs-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/allrice-ci-inputs
+    - run: bash scripts/ci-build-inputs.sh restore
+      shell: bash
+      env:
+        CI_BUILD_INPUTS_DIR: ${{ runner.temp }}/allrice-ci-inputs
+    - uses: actions/download-artifact@v4
+      if: inputs.store == 'true'
+      with:
+        name: ci-build-store-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/allrice-ci-inputs
+    - run: bash scripts/ci-build-inputs.sh restore-store
+      if: inputs.store == 'true'
+      shell: bash
+      env:
+        CI_BUILD_INPUTS_DIR: ${{ runner.temp }}/allrice-ci-inputs

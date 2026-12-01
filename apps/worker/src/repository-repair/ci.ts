@@ -7,7 +7,7 @@ import {
 import { readRepositoryCiArtifact } from './ci-artifact.js';
 import type { RepositoryCiInspector } from './publisher.js';
 type ObjectRow = Record<string, unknown>;
-export const ciShardJobs = [
+export const legacyCiShardJobs = [
   'pr-scope',
   'tenant-workbench-browser / layout',
   'tenant-workbench-browser / standalone',
@@ -18,6 +18,52 @@ export const ciShardJobs = [
   'developer-bootstrap / schedules',
   'developer-bootstrap / business',
 ] as const;
+export const previousCiShardJobs = [
+  'pr-scope',
+  'ci-build-inputs',
+  'validate / static',
+  'validate / native',
+  'validate / unit-1',
+  'validate / unit-2',
+  'validate / unit-3',
+  'tenant-workbench-browser / layout-a',
+  'tenant-workbench-browser / layout-b',
+  'tenant-workbench-browser / standalone',
+  'tenant-workbench-browser / companions',
+  'tenant-workbench-browser / mixed',
+  'tenant-workbench-browser / tenant-admin',
+  'tenant-workbench-browser / postgres',
+  'developer-bootstrap / setup',
+  'developer-bootstrap / dispatch',
+  'developer-bootstrap / schedules',
+  'developer-bootstrap / business',
+] as const;
+export const ciShardJobs = [
+  'pr-scope',
+  'ci-build-inputs',
+  'ci-test-plan',
+  'validate / static',
+  'validate / native',
+  'validate / unit',
+  'tenant-workbench-browser / standalone',
+  'tenant-workbench-browser / postgres',
+  'tenant-workbench-browser / postgres-b',
+  'tenant-workbench-browser / layout-a',
+  'tenant-workbench-browser / layout-b',
+  'tenant-workbench-browser / tenant-admin',
+  'tenant-workbench-browser / mixed',
+  'developer-bootstrap / dispatch',
+  'developer-bootstrap / dispatch-b',
+  'developer-bootstrap / schedules',
+  'developer-bootstrap / setup',
+  'developer-bootstrap / business',
+] as const;
+const partitionSteps = {
+  validate: 'Verify complete validate partitions',
+  'tenant-workbench-browser':
+    'Verify complete browser and PostgreSQL partitions',
+  'developer-bootstrap': 'Verify complete bootstrap partitions',
+};
 function row(value: unknown): ObjectRow {
   if (!value || typeof value !== 'object' || Array.isArray(value))
     throw Error('CI_REMOTE_IDENTITY');
@@ -27,6 +73,14 @@ function number(value: unknown) {
   if (!Number.isSafeInteger(value) || Number(value) < 1)
     throw Error('CI_REMOTE_IDENTITY');
   return Number(value);
+}
+function successfulStep(job: ObjectRow, name: string) {
+  return (
+    Array.isArray(job.steps) &&
+    job.steps.some(
+      (step) => row(step).name === name && row(step).conclusion === 'success',
+    )
+  );
 }
 function validRun(
   run: ObjectRow,
@@ -97,23 +151,35 @@ export const inspectRepositoryCi: RepositoryCiInspector = async (
     // Old releases have the four original jobs. Sharded releases still issue
     // exactly four gate receipts and must also account for every shard.
     const names = new Set(jobs.map((job) => job.name));
-    const sharded =
-      jobs.length !== repositoryRequiredChecks.length ||
-      jobs.some(
-        (job) =>
-          Array.isArray(job.steps) &&
-          job.steps.some(
-            (step) =>
-              row(step).name === 'Require successful integration shards',
-          ),
+    const sharded = jobs.some(
+      (job) =>
+        Array.isArray(job.steps) &&
+        job.steps.some((step) =>
+          [
+            'Require successful integration shards',
+            'Require successful validate shards',
+            'Verify complete browser partitions',
+            ...Object.values(partitionSteps),
+          ].includes(String(row(step).name)),
+        ),
+    );
+    const auxiliary = [
+      ciShardJobs,
+      previousCiShardJobs,
+      legacyCiShardJobs,
+      [],
+    ].find((plan) => {
+      const expected = [...repositoryRequiredChecks, ...plan];
+      return (
+        (plan.length > 0 || !sharded) &&
+        jobs.length === expected.length &&
+        names.size === expected.length &&
+        expected.every((name) => names.has(name))
       );
-    const auxiliary = sharded ? ciShardJobs : [];
-    const expected = [...repositoryRequiredChecks, ...auxiliary];
+    });
     if (
-      jobs.length !== expected.length ||
-      names.size !== expected.length ||
-      expected.some((name) => !names.has(name)) ||
-      new Set(jobs.map((job) => number(job.id))).size !== expected.length ||
+      !auxiliary ||
+      new Set(jobs.map((job) => number(job.id))).size !== jobs.length ||
       jobs.some(
         (job) =>
           job.run_id !== observation.workflowRunId ||
@@ -162,25 +228,61 @@ export const inspectRepositoryCi: RepositoryCiInspector = async (
     }
     for (const name of repositoryRequiredChecks) {
       const job = jobs.find((job) => job.name === name)!;
-      if (
-        !Array.isArray(job.steps) ||
-        !job.steps.some(
-          (s) =>
-            row(s).name === 'Record complete original CI gate' &&
-            row(s).conclusion === 'success',
-        )
-      )
-        return result();
-      if (
-        job.name === 'validate' &&
-        !job.steps.some(
-          (s) =>
-            row(s).name === 'Build all workspace production packages' &&
-            row(s).conclusion === 'success',
-        )
-      )
+      if (!successfulStep(job, 'Record complete original CI gate'))
         return result();
     }
+    const validate = jobs.find((job) => job.name === 'validate')!;
+    const workspace = jobs.find((job) => job.name === 'ci-build-inputs');
+    if (auxiliary === ciShardJobs) {
+      const web = jobs.find(
+        (job) => job.name === 'tenant-workbench-browser / mixed',
+      )!;
+      if (
+        !successfulStep(
+          workspace!,
+          'Build workspace production dependencies',
+        ) ||
+        !successfulStep(
+          workspace!,
+          'Verify workspace build source before archiving',
+        ) ||
+        !successfulStep(web, 'Build production Web package') ||
+        !successfulStep(web, 'Inventory actual production build outputs')
+      )
+        return result();
+    } else if (auxiliary === previousCiShardJobs) {
+      if (
+        !successfulStep(
+          workspace!,
+          'Build all workspace production packages',
+        ) ||
+        !successfulStep(
+          workspace!,
+          'Inventory actual production build outputs',
+        ) ||
+        !successfulStep(validate, 'Require successful validate shards')
+      )
+        return result();
+    } else if (
+      !successfulStep(validate, 'Build all workspace production packages')
+    ) {
+      return result();
+    }
+    if (
+      auxiliary === ciShardJobs &&
+      (!successfulStep(
+        jobs.find((job) => job.name === 'ci-test-plan')!,
+        'Check environment-aware integration collection',
+      ) ||
+        Object.entries(partitionSteps).some(
+          ([gate, step]) =>
+            !successfulStep(
+              jobs.find((job) => job.name === gate)!,
+              step,
+            ),
+        ))
+    )
+      return result();
     const artifacts = await github.workflowArtifacts(observation.workflowRunId),
       evidence = [];
     for (const name of repositoryRequiredChecks) {
