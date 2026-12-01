@@ -12,7 +12,10 @@ import { chromium, type Page, type APIResponse } from 'playwright-core';
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { bootInjections } from '@deepseek-ai/dsh-client-modules';
-import { projectAccountCatalog } from '../../../apps/worker/src/native-web/production-account-carrier';
+import {
+  authorizeAccountNativeRpc,
+  projectAccountCatalog,
+} from '../../../apps/worker/src/native-web/production-account-carrier';
 import { dEntryEmployeeAgentPresetId } from '@allrice/contracts';
 import {
   authenticateSession,
@@ -23,6 +26,7 @@ import {
   createDEntryTaskQueue,
   createEmployeeInstance,
   createSession,
+  DataAccessError,
   dEntryReleasePolicyKey,
   pinDEntryEmployeeSession,
   readDEntryEmployeeSessionOrigin,
@@ -1228,7 +1232,32 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             },
             rpc: routeDEntryAccountWorkbenchRpc({
               task: runtime,
-              async rpc(_login, { endpoint, envelope }) {
+              async rpc(_login, { endpoint, envelope }, signal) {
+                if (
+                  endpoint === 'session/modelCatalog' ||
+                  endpoint === 'session/selectModel'
+                ) {
+                  const message = JSON.parse(envelope);
+                  expect(message.method).toBe(endpoint);
+                  await authorizeAccountNativeRpc(
+                    async (id) => {
+                      const root = directory.roots.find(
+                        ({ nativeSessionId }) => nativeSessionId === id,
+                      );
+                      if (!root)
+                        throw new DataAccessError('authorization_denied');
+                      return {
+                        nativeSessionId: id,
+                        rootNativeSessionId: root.nativeSessionId,
+                        parentNativeSessionId: null,
+                        bindingRef: root.threadId,
+                      };
+                    },
+                    endpoint,
+                    message.payload,
+                    signal,
+                  );
+                }
                 const result = await page.request.post(
                   host.origin + '/api/' + endpoint,
                   {
@@ -1548,6 +1577,19 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           );
           const initialGeneration = await generation.jsonValue();
           expect(eventReadyFrames).toHaveLength(1);
+          // Exercise both native RPC methods through the rc.2 model picker.
+          await page
+            .getByRole('button', { name: /请选择模型|选择模型，当前/ })
+            .click();
+          await page.getByRole('menuitem', { name: /^模型/ }).click();
+          await page
+            .getByRole('menuitemradio', { name: 'Alternate fixture model' })
+            .click();
+          await page
+            .getByRole('button', {
+              name: /选择模型，当前 Alternate fixture model/,
+            })
+            .waitFor();
           await page
             .getByRole('treeitem', { name: /数据分析.*个工作/ })
             .click();

@@ -55,14 +55,16 @@ const streamEndpoints = new Set([
   'workspace/follow',
   'remoteAccess/follow',
 ]);
-const readSession = new Set([
+const sessionMethods = new Set([
   'session/attachment',
   'session/page',
   'session/projections',
+  'session/selectModel',
   'skills/list',
 ]);
 const metadata = new Set([
   'session/list',
+  'session/modelCatalog',
   'settings/describe',
   'settings/read',
 ]);
@@ -72,6 +74,26 @@ const sessionEvents = new Set([
   'api-session/activity',
   'api-session/error',
 ]);
+
+/** The catalog is page metadata. Changing a model requires a writable root. */
+export function authorizeAccountNativeRpc(
+  authorize: Parameters<typeof authorizeDEntryNativeInvocation>[0],
+  endpoint: string,
+  payload: unknown,
+  signal: AbortSignal,
+) {
+  signal.throwIfAborted();
+  if (sessionMethods.has(endpoint))
+    return authorizeDEntryNativeInvocation(
+      authorize,
+      endpoint,
+      payload,
+      'http',
+      signal,
+    );
+  if (!metadata.has(endpoint)) throw denied();
+  if (endpoint === 'session/modelCatalog') noArgs.parse(payload);
+}
 
 /** A native Workspace directory is Host-wide. Project it against active A1
  * origins and the current browser's AllRice workspace on every disclosure. */
@@ -534,11 +556,12 @@ export function createProductionAccountCarrier(
                 ...result,
               });
             }
-            if (!readSession.has(method) && !metadata.has(method))
-              throw denied();
-            const checked = readSession.has(method)
-              ? await invocation(context, method, payload, 'http', signal)
-              : undefined;
+            const checked = await authorizeAccountNativeRpc(
+              (id, _effect, active) => authorize(context, id, active),
+              method,
+              payload,
+              signal,
+            );
             const args = jsonObject.parse(
               DEntryPageRpcRequestSchema.shape.payload.parse(payload).args,
             );
