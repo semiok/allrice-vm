@@ -1543,6 +1543,8 @@ export function createProductionAccountCarrier(
                         )
                           throw denied();
                       },
+                      undefined,
+                      { workbenchDelivery: true },
                     ));
                   await use(
                     context,

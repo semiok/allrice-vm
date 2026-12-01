@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer, request } from 'node:http';
@@ -9,7 +10,7 @@ import { deferred } from '../../../../packages/d-entry-principal/test/host-fixtu
 import { WebSocket } from 'ws';
 import { previewRelease } from '../native-web/account-preview-release.js';
 import { AccountAttachmentFailure } from '../native-web/attachment-diagnostics.js';
-import { expect, it, vi } from 'vitest';
+import { expect, it, onTestFinished, vi } from 'vitest';
 import {
   createDEntryAccountWorkbenchHandlers,
   type DEntryAccountDocument,
@@ -72,6 +73,9 @@ async function fixture(t: {
   });
   const setConnected = vi.fn<(connected: boolean) => void>();
   const retire = vi.fn(async () => revoke.abort());
+  const assertCurrent = vi.fn<DEntryAccountDocument['assertCurrent']>(
+    async () => {},
+  );
   const document: DEntryAccountDocument = {
     scope,
     personId: original.actor.id,
@@ -80,7 +84,7 @@ async function fixture(t: {
     revoked: revoke.signal,
     setConnected,
     retire,
-    assertCurrent: async () => {},
+    assertCurrent,
     directory: async () => directory,
     select: async () => {
       throw Error('unexpected select');
@@ -176,6 +180,7 @@ async function fixture(t: {
     revoke,
     rpc,
     authenticate,
+    assertCurrent,
     shutdown: () => route.close(),
     setMux: (next: DEntryAccountDocument['mux']) => {
       mux = next;
@@ -372,6 +377,64 @@ it('retires only the admitted document under its original login', async (t) => {
   expect((await closed)[0]).toBe(4403);
 });
 
+it.each(['PROVIDER_FAILED', 'LEASE_LOST'] as const)(
+  'closes the fenced document after Host %s without sending a permission revocation',
+  async (code) => {
+    const f = await fixture({ onTestFinished });
+    const peer = f.connect();
+    await once(peer, 'message');
+    const frames = vi.fn();
+    peer.on('message', frames);
+    const closed = once(peer, 'close');
+    f.revoke.abort(new PersonVmError(code));
+    expect((await closed)[0]).toBe(1012);
+    expect(frames).not.toHaveBeenCalled();
+    expect(
+      (await f.post('status', { workspaceId: f.scope.workspaceId })).status,
+    ).toBe(503);
+  },
+);
+
+it('reads terminal uplink in order without a login activity write per key', async (t) => {
+  const f = await fixture(t);
+  const received = deferred();
+  const inputs: unknown[] = [];
+  f.setMux(async (bridge) => {
+    for await (const frame of bridge.incoming) {
+      inputs.push(frame);
+      if (inputs.length === 3) received.resolve();
+    }
+  });
+  const peer = f.connect();
+  await once(peer, 'message');
+  const reads = f.authenticate.mock.calls.length;
+  const frames = [
+    {
+      type: 'item',
+      streamId: 'terminal',
+      value: { type: 'write', data: 'a', sequence: 1 },
+    },
+    {
+      type: 'item',
+      streamId: 'terminal',
+      value: { type: 'write', data: 'b', sequence: 2 },
+    },
+    { type: 'cancel', streamId: 'terminal' },
+  ];
+  frames.forEach((frame) => peer.send(JSON.stringify(frame)));
+  await received.promise;
+  expect(inputs).toEqual(frames);
+  expect(f.authenticate.mock.calls.slice(reads).map((call) => call[3])).toEqual(
+    [{ recordActivity: false }, { recordActivity: false }],
+  );
+
+  f.authenticate.mockResolvedValue(null);
+  const closed = once(peer, 'close');
+  peer.send(JSON.stringify(frames[0]));
+  expect((await closed)[0]).toBe(4401);
+  expect(inputs).toEqual(frames);
+});
+
 it('writes observed follow frames on the real socket with no new login reads', async (t) => {
   const f = await fixture(t);
   let socket!: Parameters<DEntryAccountDocument['mux']>[0];
@@ -401,6 +464,32 @@ it('writes observed follow frames on the real socket with no new login reads', a
   peer.close();
   await closed;
   expect(receivedAfterRevoke).not.toHaveBeenCalled();
+});
+
+it('keeps the socket authority read in its admitted context when an old VM operation notifies it', async (t) => {
+  const f = await fixture(t);
+  const operation = new AsyncLocalStorage<'finished-start'>();
+  f.assertCurrent.mockImplementation(async () => {
+    if (operation.getStore()) throw new PersonVmError('AUTHORIZATION_DENIED');
+  });
+  const joined = deferred();
+  let socket!: Parameters<DEntryAccountDocument['mux']>[0];
+  f.setMux(async (bridge) => {
+    socket = bridge;
+    joined.resolve();
+    for await (const message of bridge.incoming) expect(message).toBeDefined();
+  });
+  const peer = f.connect();
+  await once(peer, 'message');
+  await joined.promise;
+  await expect(
+    operation.run('finished-start', () =>
+      socket.current(socket.signal, { observe: true }),
+    ),
+  ).resolves.toMatchObject({ sessionId: expect.any(String) });
+  const next = once(peer, 'message');
+  await socket.send(JSON.stringify({ type: 'end', streamId: 'follow' }));
+  expect(String((await next)[0])).toContain('"streamId":"follow"');
 });
 
 it('closes an idle carrier as signed out after its observed login is withdrawn', async (t) => {

@@ -1,3 +1,4 @@
+import { AsyncResource } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
@@ -90,7 +91,10 @@ export function createStageAAccountWorkbenchOwner(input: {
   lifetime: AbortSignal;
 }) {
   const closing = new AbortController();
-  const lifetime = AbortSignal.any([input.lifetime, closing.signal]);
+  const shutdown = () => closing.abort(new DEntryNativeUnavailable());
+  input.lifetime.addEventListener('abort', shutdown, { once: true });
+  if (input.lifetime.aborted) shutdown();
+  const lifetime = closing.signal;
   const documents = new Map<string, DEntryAccountDocument>();
   const joined = new Set<Promise<void>>();
   const { runtime } = input;
@@ -336,11 +340,15 @@ export function createStageAAccountWorkbenchOwner(input: {
         signal: caller,
       });
       const documentStop = new AbortController();
-      const revoked = AbortSignal.any([
-        lifetime,
-        documentStop.signal,
-        carrier.revoked,
-      ]);
+      const revokeCarrier = () =>
+        documentStop.abort(
+          input.lifetime.aborted
+            ? new DEntryNativeUnavailable()
+            : carrier.revoked.reason,
+        );
+      carrier.revoked.addEventListener('abort', revokeCarrier, { once: true });
+      if (carrier.revoked.aborted) revokeCarrier();
+      const revoked = AbortSignal.any([lifetime, documentStop.signal]);
       const accountId = randomUUID();
       const scope = {
         accountId,
@@ -360,6 +368,7 @@ export function createStageAAccountWorkbenchOwner(input: {
         return operation;
       }
       function dispose() {
+        carrier.revoked.removeEventListener('abort', revokeCarrier);
         clearTimeout(detachTimer);
         detachTimer = undefined;
         documents.delete(accountId);
@@ -424,8 +433,11 @@ export function createStageAAccountWorkbenchOwner(input: {
         if (
           !sameDEntryAccountHost(current.host, control.host) ||
           current.jobId !== control.jobId
-        )
-          throw denied();
+        ) {
+          const replaced = new DEntryNativeUnavailable();
+          documentStop.abort(replaced);
+          throw replaced;
+        }
         await carrier.assertCurrent(next, active);
         active.throwIfAborted();
       }
@@ -595,12 +607,12 @@ export function createStageAAccountWorkbenchOwner(input: {
           }),
           bundle: (request, active) => carrier.bundle(request, active),
           async mux(request) {
-            const publishDirectory = async () => {
+            const publishDirectory = AsyncResource.bind(async () => {
               const current = await request.current(request.signal, {
                 observe: true,
               });
               await request.publish(await directory(current, request.signal));
-            };
+            });
             const unsubscribe = await subscribeDEntryEmployeeArchive(
               identity,
               async () => {},
@@ -646,7 +658,8 @@ export function createStageAAccountWorkbenchOwner(input: {
 
   return Object.assign(owner, {
     async close() {
-      closing.abort();
+      shutdown();
+      input.lifetime.removeEventListener('abort', shutdown);
       await Promise.all([...joined]);
       setups.clear();
       preparations.clear();

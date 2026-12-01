@@ -9,6 +9,7 @@ import * as database from '@allrice/database';
 import { PersonVmError } from '@allrice/person-vm';
 import { expect, it, vi } from 'vitest';
 import { createStageAAccountWorkbenchOwner } from './account-workbench-owner.js';
+import { DEntryNativeUnavailable } from './native-owner.js';
 import { deferred } from './native-entry.fixture.js';
 
 vi.mock('@allrice/database', async (original) => ({
@@ -81,15 +82,14 @@ async function fixture() {
     (context: RequestContext, signal: AbortSignal) => Promise<void>
   >(async () => {});
   const resolve = vi.fn(async () => host);
+  const runningControl = vi.fn(async () => ({ host, jobId }));
   const runtime = {
     service: {
       start,
       resolve,
       async assertCurrentBinding() {},
     },
-    async runningControl() {
-      return { host, jobId };
-    },
+    runningControl,
     async openWorkbenchRoot() {
       return root;
     },
@@ -97,7 +97,8 @@ async function fixture() {
   const reply = deferred<Response>();
   const rpc = vi.fn(() => reply.promise);
   const close = vi.fn(async () => {});
-  const lifetime = new AbortController().signal;
+  const ownerLifetime = new AbortController();
+  const lifetime = ownerLifetime.signal;
   const unexpected = async () => {
     throw Error('Unexpected native operation during account retirement');
   };
@@ -144,8 +145,39 @@ async function fixture() {
     start,
     resolve,
     host,
+    jobId,
+    runningControl,
+    ownerLifetime,
   };
 }
+
+it.each(['replacement', 'shutdown'] as const)(
+  'withdraws the old document after Host %s as unavailable',
+  async (reason) => {
+    const f = await fixture();
+    try {
+      if (reason === 'replacement') {
+        f.runningControl.mockResolvedValue({
+          host: { ...f.host, generation: randomUUID() },
+          jobId: f.jobId,
+        });
+        await expect(
+          f.document.assertCurrent(f.context, f.lifetime),
+        ).rejects.toBeInstanceOf(DEntryNativeUnavailable);
+        expect(await f.owner.lookup(f.accountId)).toBeUndefined();
+      } else {
+        f.ownerLifetime.abort();
+        expect(() => f.owner.lookup(f.accountId)).toThrow(
+          DEntryNativeUnavailable,
+        );
+      }
+      expect(f.document.revoked.reason).toBeInstanceOf(DEntryNativeUnavailable);
+      await vi.waitFor(() => expect(f.close).toHaveBeenCalledOnce());
+    } finally {
+      await f.owner.close();
+    }
+  },
+);
 
 it('joins one admitted cold start across requests after the initiating browser disconnects', async () => {
   const f = await fixture();
