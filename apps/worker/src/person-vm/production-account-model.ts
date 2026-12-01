@@ -59,6 +59,7 @@ export type AccountNativeModelGuest = Pick<
 > & {
   readonly revoked: AbortSignal;
   accountMemoryPrompt?: NativeWebOwner['accountMemoryPrompt'];
+  readPersistedRunTerminalFor?: NativeWebOwner['readPersistedRunTerminalFor'];
 };
 
 export type ProductionAccountModelOwner = NativeRunJournalOwners & {

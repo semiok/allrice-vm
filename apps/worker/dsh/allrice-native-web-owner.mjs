@@ -11,6 +11,7 @@ import { isDeepStrictEqual, TextEncoder } from 'node:util';
 import {
   createNativeRunTerminalAttestations,
   isNativeForkHeader,
+  readPersistedRunTerminal,
 } from './allrice-native-run-journal.mjs';
 
 import { observeNativeDeliveries } from './allrice-native-delivery-capture.mjs';
@@ -2188,6 +2189,30 @@ export function applyNativeWebOwner(
                 )
               )
                 return new globalThis.Response(null, { status: 404 });
+              if (value.action === 'read-retired-goal-terminal') {
+                if (
+                  !ctx.get('allriceAccountGuestReady') ||
+                  !value.goal ||
+                  value.purpose === 'session-title'
+                )
+                  return new globalThis.Response(null, { status: 404 });
+                const persistence = scope.get('sessionPersistence');
+                const end = await readPersistedRunTerminal(
+                  persistence,
+                  value,
+                  globalThis.AbortSignal.any([request.signal, signal]),
+                  value.goal.nativeTurnStartSequence,
+                );
+                return end &&
+                  end.reason !== 'interrupted' &&
+                  current() &&
+                  original(scope.get('sessionPersistence')) ===
+                    original(persistence)
+                  ? globalThis.Response.json(end, {
+                      headers: { 'cache-control': 'no-store' },
+                    })
+                  : new globalThis.Response(null, { status: 404 });
+              }
               if (value.action === 'read-run-terminal') {
                 const persistence = scope.get('sessionPersistence');
                 const terminal = await terminalAttestations.read(

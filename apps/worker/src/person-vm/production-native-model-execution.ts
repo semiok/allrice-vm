@@ -90,6 +90,7 @@ import {
 import {
   reconcileNativeDeliveries,
   reconcileNativeRunTerminals,
+  reconcileRetiredNativeGoalRuns,
 } from './production-native-run-reconciliation.js';
 import {
   matchNativeToolObservation,
@@ -3466,6 +3467,12 @@ export function createProductionNativeModelExecution(
       void run(live, (active) =>
         reconcileNativeRunTerminals(journal, active),
       ).catch(() => {});
+      if (host.account) {
+        const account = host.account;
+        void run(live, (active) =>
+          reconcileRetiredNativeGoalRuns(account, active),
+        ).catch(() => {});
+      }
       if (deliveryStorage)
         void run(live, (active) =>
           reconcileNativeDeliveries(journal, deliveryStorage, active),

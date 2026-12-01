@@ -2259,18 +2259,24 @@ export async function openNativeWebOwner(input: {
         },
         assertCurrent: (active: AbortSignal) => Promise<void>,
         caller: AbortSignal,
+        retiredGoal?: true,
       ) {
         const current = AbortSignal.any([
           caller,
           AbortSignal.timeout(input.launch.auth.timeoutMs),
         ]);
         return readCurrent(current, assertCurrent, async (active) => {
-          if (!installedModelAdapter)
+          if (
+            !installedModelAdapter ||
+            (retiredGoal && (!input.account || !selection.goal))
+          )
             throw new PersonVmError('RUNTIME_NOT_READY');
           const wire = await transport.readManagedModelProof(
             JSON.stringify({
               ...selection,
-              action: 'read-run-terminal',
+              action: retiredGoal
+                ? 'read-retired-goal-terminal'
+                : 'read-run-terminal',
               adapterId: installedModelAdapter,
             }),
             active,
@@ -2279,6 +2285,7 @@ export async function openNativeWebOwner(input: {
           const end = DEntryNativeTurnEndSchema.parse(JSON.parse(wire));
           if (end.sessionId !== selection.sessionId)
             throw new PersonVmError('PROVIDER_FAILED');
+          if (retiredGoal && end.reason === 'interrupted') return null;
           return end;
         });
       },

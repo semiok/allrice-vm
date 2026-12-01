@@ -28,6 +28,8 @@ import {
   publishCapturedDEntryDelivery,
   publishReference,
   listDEntryNativeRunCandidates,
+  listDEntryRetiredGoalRunCandidates,
+  isDEntryRetiredGoalJournalCurrent,
   publishDEntryNativeRunTerminal,
   type DEntryBusinessRequest,
   type DEntryBusinessSource,
@@ -486,6 +488,24 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
           await tx`insert into allrice_runs (id,organization_id,workspace_id,owner_id,state,execution_spec)
             values (${current.runId},${host.organizationId},${f.a.address.workspaceId},${host.personId},'running',${tx.json(spec)})
             on conflict (id) do nothing`;
+          const step = {
+            source: 'dsh-native-attempt',
+            profile: modelAdapterId,
+            sessionId: scope.nativeSessionId,
+            parentSessionId: null,
+            nativeInstanceId,
+            vmInstanceId: host.instanceId,
+            leaseEpoch: host.leaseEpoch,
+            attemptId: current.nativeAttemptId,
+            kind: 'assistant',
+            cursor: current.nativeAttemptCursor,
+            turn: current.nativeTurn,
+            contributingRequestIds: [current.messageId],
+            goalReceiptId: current.receiptId,
+          };
+          await tx`insert into allrice_run_events (id,organization_id,workspace_id,run_id,sequence,event_type,payload)
+            select ${selection.execution.executionId},${host.organizationId},${f.a.address.workspaceId},${current.runId},
+              coalesce(max(sequence)+1,0),'step.started',${tx.json(step)} from allrice_run_events where run_id=${current.runId}`;
         });
         await bound.withDispatch(signal, provider);
         return bound;
@@ -544,6 +564,95 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
           })),
         ),
       );
+
+      expect(
+        await store.confirmStopped({
+          kind: 'job-joined',
+          host,
+          jobId: 'foreign-job',
+          receiptId: 'foreign-job',
+        }),
+      ).toBe(false);
+      expect((await listDEntryRetiredGoalRunCandidates()).candidates).toEqual(
+        [],
+      );
+      expect(
+        await store.confirmStopped({
+          kind: 'job-joined',
+          host,
+          jobId: nativeInstanceId,
+          receiptId: nativeInstanceId,
+        }),
+      ).toBe(true);
+      const { record: successor } = await store.reserve(host);
+      const jobId = 'successor-goal-job';
+      await store.registerJob(successor.key, jobId);
+      for (const prior of await store.readRecoveryCandidates(successor.key))
+        await store.recordRecovery(successor.key, prior, {
+          state: 'needs-reconciliation',
+        });
+      await store.publishReady(successor.key);
+
+      const { candidates: retired } =
+        await listDEntryRetiredGoalRunCandidates();
+      const original = retired.find(
+        ({ candidate }) => candidate.runId === second.runId,
+      );
+      if (!original) throw Error('fixture_retired_goal_not_found');
+      const { candidate, owner } = original;
+      const reader = { host: successor.key, jobId };
+      const terminal = {
+        sessionId: scope.nativeSessionId,
+        turn: second.nativeTurn,
+        sequence: second.nativeAttemptCursor + 2,
+        reason: 'completed' as const,
+        occurredAt: new Date().toISOString(),
+      };
+      const settle = (end = terminal) =>
+        publishDEntryNativeRunTerminal(candidate, end, signal, {
+          owner,
+          retiredGoalReader: reader,
+        });
+      const read = () =>
+        isDEntryRetiredGoalJournalCurrent(candidate, owner, reader, signal);
+      expect(await read()).toBe(true);
+      expect(
+        await isDEntryRetiredGoalJournalCurrent(
+          candidate,
+          owner,
+          { ...reader, jobId: nativeInstanceId },
+          signal,
+        ),
+      ).toBe(false);
+      const [join] =
+        await f.db`select input->'retired' as receipt from allrice_d_entry_task_queue where id=${scope.executionId}`;
+      await f.db`update allrice_d_entry_task_queue set input=input - 'retired' where id=${scope.executionId}`;
+      expect(await settle()).toBe(false);
+      await f.db`update allrice_d_entry_task_queue set input=jsonb_set(input, '{retired}', ${f.db.json(join!.receipt)}) where id=${scope.executionId}`;
+      expect(
+        await publishDEntryNativeRunTerminal(
+          candidate,
+          { ...terminal, reason: 'interrupted' },
+          signal,
+          { owner, retiredGoalReader: reader },
+        ),
+      ).toBe(false);
+
+      const callId = randomUUID();
+      const meterId = randomUUID();
+      await f.db`insert into allrice_model_gateway_calls(id,native_key,person_id,organization_id,binding,request_digest)
+        values(${callId},${callId},${host.personId},${host.organizationId},${f.db.json(secondCall.call)},'fixture')`;
+      await f.db`insert into allrice_model_gateway_attempts(id,call_id,person_id,owner_id,kind,protocol)
+        values(${meterId},${callId},${host.personId},'fixture','model','openai-responses')`;
+      expect(await read()).toBe(false);
+      expect(await settle()).toBe(false);
+      await f.db`update allrice_model_gateway_attempts set closed_at=clock_timestamp(),receipt='{"outcome":"closed"}' where id=${meterId}`;
+      expect(await settle()).toBe(true);
+      expect(await settle()).toBe(false);
+      expect(
+        (await f.db`select state from allrice_runs where id=${second.runId}`)[0]
+          ?.state,
+      ).toBe('succeeded');
     } finally {
       await f.db`delete from allrice_settings where scope_type='system' and key='d_entry_account_cutover'`;
     }
