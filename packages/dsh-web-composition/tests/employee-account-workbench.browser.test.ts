@@ -1312,6 +1312,29 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     );
                     return result.value;
                   },
+                  async readWorkspacePreview(
+                    _login: typeof context,
+                    id: string,
+                    { path }: { path: string },
+                    signal: AbortSignal,
+                  ) {
+                    signal.throwIfAborted();
+                    if (
+                      id !== roots[0]!.nativeSessionId ||
+                      basename(path) !== 'second-note.txt'
+                    )
+                      return null;
+                    const absolutePath = join(
+                      host.root,
+                      'fixture-plugin',
+                      'employee-a',
+                      'second-note.txt',
+                    );
+                    return {
+                      absolutePath,
+                      data: await readFile(absolutePath, { signal }),
+                    };
+                  },
                   async assertAttachmentAccess(
                     _login: typeof context,
                     id: string,
@@ -1398,7 +1421,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 const { endpoint, envelope } = input;
                 if (
                   endpoint === 'session/modelCatalog' ||
-                  endpoint === 'workspaceFiles/list'
+                  endpoint === 'workspaceFiles/list' ||
+                  endpoint === 'workspaceFiles/read' ||
+                  endpoint === 'workspaceFiles/readBytes' ||
+                  endpoint === 'workspaceFiles/stat'
                 )
                   return modelCarrier!.rpc(login, input, signal);
                 const result = await page.request.post(
@@ -1784,6 +1810,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           );
           await page.getByRole('button', { name: /重新读取|Reload/ }).click();
           await visibleText(page, 'second-note.txt');
+          await page.getByText('second-note.txt', { exact: true }).click();
+          await visibleText(page, 'File added after the first list');
           const attachment = page.waitForResponse(
             (reply) =>
               new URL(reply.url()).pathname ===

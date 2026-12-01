@@ -43,6 +43,11 @@ import { scheduleEndpoints } from '../d-entry/schedules.js';
 import { readProductionAccountSchedule } from './production-account-schedules.js';
 import type { createProductionStageAAccountControl } from './production-account-control.js';
 
+import {
+  accountPreviewRequest,
+  accountPreviewResult,
+  isAccountPreviewEndpoint,
+} from './account-workspace-preview.js';
 import { accountDirectoryRequest } from './account-workspace-sidebar.js';
 
 const denied = () => new DataAccessError('authorization_denied');
@@ -542,6 +547,32 @@ export function createProductionAccountCarrier(
             );
             const { method, payload, rpcId } = message;
             if (method !== request.endpoint) throw denied();
+            if (isAccountPreviewEndpoint(method)) {
+              try {
+                const preview = accountPreviewRequest(method, payload);
+                const target = await authorize(
+                  context,
+                  preview.sessionId,
+                  signal,
+                );
+                if (target.nativeSessionId !== target.rootNativeSessionId)
+                  throw denied();
+                const snapshot = await native.readWorkspacePreview(
+                  context,
+                  target.rootNativeSessionId,
+                  preview,
+                  signal,
+                );
+                return accountPreviewResult(rpcId, preview, snapshot);
+              } catch (error) {
+                signal.throwIfAborted();
+                return Response.json({
+                  type: 'server-response',
+                  rpcId,
+                  result: { ok: false, error: pageRemoteFailure(error) },
+                });
+              }
+            }
             if (method === 'workspaceFiles/list') {
               const {
                 args: { workspaceFileScopeId, path },

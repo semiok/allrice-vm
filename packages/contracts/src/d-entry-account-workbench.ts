@@ -13,13 +13,14 @@ import { z } from 'zod';
 
 /** Shared by the account Host launch and released profile capture. General
  * workspace file operations are separate from conversation attachments. */
+export const accountPreviewMaxBytes = 32 * 1024 * 1024;
+
 export const accountNativeProfileRestrictions = Object.freeze(
   [
     'bash-sandbox',
     'terminal-controller',
     'ui-sidebar-terminal',
     'workspace-changes',
-    'ui-sidebar-documentpreview',
     'file-reference-local',
     'office-to-pdf',
     'mcp-resources',

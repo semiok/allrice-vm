@@ -67,6 +67,7 @@ import {
   type NativeWebLaunch,
   type NativeWebModelAdapter,
 } from './launch.js';
+import { accountPreviewPath } from './account-workspace-preview.js';
 import { openNativeWebOwner, type NativeWebOwner } from './owner.js';
 
 import {
@@ -1548,6 +1549,53 @@ export function createProductionStageAAccountControl(input: {
             throw denied();
           await assertCurrent(context, signal);
           return listing;
+        },
+        async readWorkspacePreview(
+          context: RequestContext,
+          rootSessionId: string,
+          request: { path: string; baseFile?: string | undefined },
+          signal: AbortSignal,
+        ) {
+          await assertCurrent(context, signal);
+          const authorizePath = () =>
+            withAccountSessionAuthority(
+              entry,
+              context,
+              rootSessionId,
+              signal,
+              async ({ origin }, tx) => {
+                await assertDEntryA2WriteOpen(tx, origin.session);
+                const result = accountPreviewPath(
+                  origin.session.cwd,
+                  request.path,
+                  request.baseFile,
+                );
+                const employeeId = result.relative.split('/')[0]!;
+                const recipient = await readCurrentPersonVmWakeEmployee(
+                  tx,
+                  entry.host,
+                  employeeId,
+                );
+                if (!recipient || recipient.workspaceId !== context.workspaceId)
+                  throw denied();
+                return result;
+              },
+            );
+          const path = await authorizePath();
+          const data = await owner.readAccountPreview(
+            entry.secret,
+            JSON.stringify({
+              generation: entry.host.generation,
+              id: rootSessionId,
+              path: path.relative,
+            }),
+            (active) => assertExact(entry, active),
+            signal,
+          );
+          if ((await authorizePath()).absolute !== path.absolute)
+            throw denied();
+          await assertCurrent(context, signal);
+          return data === null ? null : { absolutePath: path.absolute, data };
         },
         async assertAttachmentAccess(
           context: RequestContext,

@@ -1081,6 +1081,22 @@ export async function openNativeWebOwner(input: {
           transport.uploadAccountAttachment(secret, request, bytes, current),
         );
       },
+      readAccountPreview(
+        secret: string,
+        body: string,
+        assertCurrent: (signal: AbortSignal) => Promise<void>,
+        caller: AbortSignal,
+      ) {
+        if (!input.account) throw new PersonVmError('AUTHORIZATION_DENIED');
+        return readCurrent(
+          AbortSignal.any([
+            caller,
+            AbortSignal.timeout(input.launch.auth.timeoutMs),
+          ]),
+          assertCurrent,
+          (current) => transport.readAccountPreview(secret, body, current),
+        );
+      },
       readAccountControl(
         secret: string,
         body: string,

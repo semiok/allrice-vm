@@ -8,7 +8,10 @@ import {
 } from 'node:http';
 import { Readable, type Duplex } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { accountAttachmentBinary } from '@allrice/contracts';
+import {
+  accountAttachmentBinary,
+  accountPreviewMaxBytes,
+} from '@allrice/contracts';
 import WebSocket from 'ws';
 import type {
   ConnectionWebSocket,
@@ -414,6 +417,30 @@ export function nativeWebTransport(
         accepts: ({ statusCode }) => statusCode === 200,
       });
       return JSON.parse(data.toString('utf8')) as unknown;
+    },
+    async readAccountPreview(
+      secret: string,
+      body: string,
+      caller: AbortSignal,
+    ) {
+      if (!cookie) throw new PersonVmError('PROVIDER_FAILED');
+      const { data, headers } = await readOwned(
+        new URL('api/allrice-account/preview', origin),
+        caller,
+        {
+          maxBytes: accountPreviewMaxBytes,
+          credential: 'api',
+          body,
+          headers: { 'x-allrice-account-control': secret },
+          accepts: ({ statusCode, headers }) =>
+            statusCode === 404 ||
+            (statusCode === 200 &&
+              headers['content-type'] === 'application/octet-stream'),
+        },
+      );
+      return headers['content-type'] === 'application/octet-stream'
+        ? data
+        : null;
     },
     async readAccountControl(
       secret: string,

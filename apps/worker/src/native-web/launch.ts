@@ -8,6 +8,7 @@ import type { LlmResolvedModelInfo } from '@deepseek-ai/dsh-llm';
 import {
   accountAttachmentMaxBytes,
   accountPromptImageBytes,
+  accountPreviewMaxBytes,
   accountNativeProfileRestrictions,
   DEntrySelectionInputSchema,
   type DEntryEmployeePresetSnapshot,
@@ -319,6 +320,7 @@ export async function prepareNativeWebLaunch(
         cliPath: config.cliPath,
         reverseOrigin: modelAdapter.origin,
         attachmentUploadMaxBytes: accountAttachmentMaxBytes,
+        previewMaxBytes: accountPreviewMaxBytes,
         egressCapability: modelAdapter.capability,
       },
     };
