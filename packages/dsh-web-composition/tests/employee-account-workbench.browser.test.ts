@@ -37,6 +37,9 @@ import {
   pinDEntryEmployeeSession,
   readDEntryAccountDirectory,
   readDEntryEmployeeSessionOrigin,
+  readDEntryAccountModelSelection,
+  readPlatformModelSettings,
+  withDEntryAccountModelPoolDispatch,
   subscribeDEntryEmployeeArchive,
 } from '../../database/src/index';
 import * as database from '../../database/src/core/client';
@@ -883,8 +886,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 {
                   id: 'agent-default-model',
                   config: {
-                    provider: 'account-workbench-fixture',
-                    model: 'workbench-model',
+                    provider: 'openai-codex',
+                    model: 'gpt-6.2-sol',
                   },
                 },
               ],
@@ -1029,6 +1032,17 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             .mockReturnValue(runtimeFixtureStorage(db));
           vi.stubEnv('DATABASE_URL', process.env.ALLRICE_TEST_DATABASE_URL);
           databaseMock = vi.spyOn(database, 'getDatabase').mockReturnValue(db);
+          const {
+            configuration: { connectionId },
+          } = await readPlatformModelSettings(db);
+          await db`update allrice_model_connections set status='ready' where id=${connectionId}`;
+          await db`insert into allrice_model_catalog_entries
+            (id,provider_id,model,display_name,reasoning_efforts,default_reasoning_effort,input_modalities,output_modalities,enabled,stability)
+            select ${randomUUID()},provider_id,'gpt-6.2-sol','GPT-6.2 Sol','["high"]'::jsonb,'high',
+              '["text"]'::jsonb,'["text"]'::jsonb,true,'production'
+            from allrice_model_connections where id=${connectionId}
+            on conflict (provider_id,model) do update set enabled=true`;
+          await db`update allrice_model_catalog_entries set enabled=false where model='gpt-6-luna'`;
           const tenant = await createRunAuthorityFixture(db, {
             configure: false,
           });
@@ -1091,6 +1105,31 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               },
               { executionGeneration: '4.0' },
             );
+            if (native.employee === 'b')
+              await db.begin(async (tx) => {
+                const [assignment] = await tx<{ employee_id: string }[]>`
+                  select a.employee_id from allrice_chat_sessions t
+                  join allrice_employee_assignments a on t.employee_assignment_id=a.id
+                  where t.id=${threadId}`;
+                const policy =
+                  await tx`insert into allrice_employee_model_policies
+                  (employee_id, organization_id, workspace_id, connection_id,
+                    model_catalog_entry_id, reasoning_effort, updated_by,
+                    fallback_policy, fallback_targets, fallback_on)
+                  select ${assignment!.employee_id}, ${organizationId}, ${workspaceId},
+                    c.id, m.id, 'high', ${viewerId}, 'explicit',
+                    jsonb_build_array(jsonb_build_object('connectionId', c.id,
+                      'modelCatalogEntryId', fallback.id, 'reasoningEffort', 'high')),
+                    '["timeout"]'::jsonb
+                  from allrice_model_connections c
+                  join allrice_model_catalog_entries m
+                    on c.provider_id=m.provider_id and m.model='gpt-6.2-sol'
+                  join allrice_model_catalog_entries fallback
+                    on c.provider_id=fallback.provider_id and fallback.model='gpt-6.1-sol'
+                  where c.id=${connectionId}
+                  returning employee_id`;
+                expect(policy).toHaveLength(1);
+              });
             const target = {
               organizationId,
               workspaceId,
@@ -1401,6 +1440,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               async () =>
                 ({
                   host: hostKey,
+                  adapter: {
+                    provider: 'openai-codex',
+                    model: 'gpt-6.2-sol',
+                    accountModelSelection: { connectionId },
+                  },
                   jobId,
                   revoked: revoked.signal,
                   assertCurrent: async (
@@ -1740,6 +1784,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       if (
                         frame.endpoint === '$events' ||
                         frame.endpoint === 'workspace/follow' ||
+                        frame.endpoint === 'session/control' ||
                         frame.endpoint === 'workspaceFiles/changes'
                       )
                         streams.add(frame.streamId);
@@ -2213,11 +2258,53 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await page
             .getByRole('button', { name: /请选择模型|选择模型，当前/ })
             .click();
-          await page.getByRole('menuitem', { name: /^模型/ }).click();
+          try {
+            const stages = page.getByRole('menuitem', { name: /^模型/ });
+            const models = page.getByRole('menuitemradio', {
+              name: 'GPT-6.2 Sol',
+            });
+            await stages.or(models).first().waitFor();
+            if (await stages.isVisible()) await stages.click();
+            await models.waitFor();
+          } catch (error) {
+            throw Error(
+              JSON.stringify({
+                ui: await page.locator('body').ariaSnapshot(),
+                consoleErrors,
+              }),
+              { cause: error },
+            );
+          }
+          expect(
+            await page
+              .getByRole('menuitemradio', { name: 'GPT-6 Luna' })
+              .count(),
+          ).toBe(0);
           await page
-            .getByRole('menuitemradio', { name: 'Workbench fixture' })
+            .getByRole('menuitemradio', { name: 'GPT-6.1 Sol' })
+            .click();
+          await page
+            .getByRole('button', { name: /选择模型，当前.*GPT-6\.1 Sol/ })
             .waitFor();
-          await page.keyboard.press('Escape');
+          expect(
+            await db`select employee_instance_id,model from allrice_d_entry_account_model_selections`,
+          ).toEqual([
+            { employee_instance_id: employeeInstanceId, model: 'gpt-6.1-sol' },
+          ]);
+          const freshThread = await createChatSession(
+            context,
+            { workspaceId, employeeInstanceId, title: '同员工第二个对话' },
+            { executionGeneration: '4.0' },
+          );
+          await expect(
+            readDEntryAccountModelSelection({
+              ...directory.roots[0]!,
+              threadId: freshThread.id,
+            }),
+          ).resolves.toMatchObject({ selected: { model: 'gpt-6.1-sol' } });
+          await expect(
+            readDEntryAccountModelSelection(directory.roots[1]!),
+          ).resolves.toBeNull();
           expect(
             sendNativeRpc.mock.calls.some(
               ([call]) =>
@@ -2244,15 +2331,50 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await expect(
             requestModel('session/modelCatalog', { unexpected: true }),
           ).rejects.toThrow();
+          const rejected = await requestModel('session/selectModel', {
+            request: {
+              sessionId: roots[0]!.nativeSessionId,
+              provider: 'openai-codex',
+              model: 'gpt-6-luna',
+            },
+          });
+          expect(await rejected.json()).toMatchObject({
+            result: { ok: false },
+          });
+          const foreignModel = await requestModel('session/selectModel', {
+            request: {
+              sessionId: randomUUID(),
+              provider: 'openai-codex',
+              model: 'gpt-6.1-sol',
+            },
+          });
+          expect(await foreignModel.json()).toMatchObject({
+            result: { ok: false },
+          });
+          const fallbackChoice = {
+            model: 'gpt-6.1-sol',
+            reasoningEffort: 'high',
+          };
+          const fallbackSelection = await requestModel('session/selectModel', {
+            request: {
+              sessionId: roots[1]!.nativeSessionId,
+              provider: 'openai-codex',
+              ...fallbackChoice,
+            },
+          });
+          expect(await fallbackSelection.json()).toMatchObject({
+            result: { ok: false },
+          });
+          const sendFallback = vi.fn();
           await expect(
-            requestModel('session/selectModel', {
-              request: {
-                sessionId: roots[0]!.nativeSessionId,
-                provider: 'account-workbench-fixture',
-                model: 'workbench-model',
-              },
-            }),
+            withDEntryAccountModelPoolDispatch(
+              directory.roots[1]!,
+              { connectionId, ...fallbackChoice },
+              active,
+              sendFallback,
+            ),
           ).rejects.toMatchObject({ code: 'authorization_denied' });
+          expect(sendFallback).not.toHaveBeenCalled();
           expect(sendNativeRpc).toHaveBeenCalledTimes(catalogCalls);
           await expect(
             requestModel('session/create', {
@@ -2326,6 +2448,20 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             .getByRole('treeitem', { name: /数据分析.*个工作/ })
             .click();
           await editor(roots[1]!).waitFor();
+          await page
+            .getByRole('button', {
+              name: /请选择模型|选择模型，当前/,
+            })
+            .click();
+          const modelStage = page.getByRole('menuitem', { name: /^模型/ });
+          if (await modelStage.isVisible()) await modelStage.click();
+          await page
+            .getByRole('menuitemradio', { name: 'GPT-6.2 Sol' })
+            .waitFor();
+          await page
+            .getByRole('menuitemradio', { name: 'GPT-6.1 Sol' })
+            .waitFor({ state: 'hidden' });
+          await page.keyboard.press('Escape');
           const queue = page.getByLabel('任务队列', { exact: true });
           await queue.getByText('排队中', { exact: true }).waitFor();
           await queue
@@ -2338,6 +2474,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await expectAccountSurfaceLight(page);
           await page.evaluate(() => history.back());
           await editor(roots[0]!).waitFor();
+          await page
+            .getByRole('button', { name: /选择模型，当前.*GPT-6\.1 Sol/ })
+            .waitFor();
           await page.evaluate(() => history.forward());
           await editor(roots[1]!).waitFor();
           await editor(roots[1]!).fill('请整理这周的数据。');
@@ -2653,6 +2792,17 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               method.startsWith('dynamicCordisRunner/'),
             ),
           ).toBe(false);
+          const createdEditor = page.locator(
+            `[data-conversation-session="${created.nativeSessionId}"] [data-composer-input][contenteditable="true"]`,
+          );
+          const selectedModel = page.getByRole('button', {
+            name: /选择模型，当前.*GPT-6\.1 Sol/,
+          });
+          await selectedModel.waitFor();
+          phase = 'model-refresh';
+          expect((await page.reload())?.status()).toBe(200);
+          await createdEditor.waitFor();
+          await selectedModel.waitFor();
           const previousLocaleRevision = localeRevisions.at(-1) ?? -1;
           phase = 'locale-change';
           const localeResult = await page.evaluate(async () => {
@@ -2761,11 +2911,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await page.waitForURL(
             (url) => url.searchParams.get('openError') === 'denied',
           );
-          await page
-            .locator(
-              `[data-conversation-session="${created.nativeSessionId}"] [data-composer-input][contenteditable="true"]`,
-            )
-            .waitFor({ state: 'hidden' });
+          await createdEditor.waitFor({ state: 'hidden' });
           expect(errors).toEqual([]);
         } finally {
           allowReconnect.resolve();

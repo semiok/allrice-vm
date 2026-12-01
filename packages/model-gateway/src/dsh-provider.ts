@@ -1,4 +1,4 @@
-import { LlmAdapter, LlmError } from './native-llm.ts';
+import { LlmAdapter, LlmError, ReasoningEffortId } from './native-llm.ts';
 import type {
   GenerateOptions,
   LlmRuntime,
@@ -78,16 +78,24 @@ export function createDshGatewayProvider(
       if (
         binding.provider !== route.provider ||
         binding.model !== route.model ||
+        (binding.accountModelSelection !== undefined &&
+          binding.native.attemptKind === 'assistant' &&
+          binding.accountModelSelection.reasoningEffort !==
+            input.reasoningEffort) ||
         route.transport !== 'sse'
       )
         throw new ModelGatewayError('BINDING_INVALID');
+      // rc.2 maintenance may leave effort unset or choose a title-specific
+      // effort. Its owned route still uses the employee's allowed effort.
+      const effort =
+        binding.accountModelSelection?.reasoningEffort ?? input.reasoningEffort;
       const prepared = await llm.prepareCall(
         {
           provider: route.provider,
           model: route.model,
-          ...(input.reasoningEffort === undefined
+          ...(effort === undefined
             ? {}
-            : { reasoningEffort: input.reasoningEffort }),
+            : { reasoningEffort: ReasoningEffortId(effort) }),
           ...(input.temperature === undefined
             ? {}
             : { temperature: input.temperature }),

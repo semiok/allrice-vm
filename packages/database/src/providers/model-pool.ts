@@ -519,8 +519,9 @@ export async function upsertEmployeeModelPolicy(input: {
       reasoningEffort: fallback.reasoningEffort,
     });
   }
-  const sql = getDatabase();
-  const rows = await sql<PolicyRow[]>`
+  return getDatabase().begin(async (sql) => {
+    await sql`select pg_advisory_xact_lock(hashtextextended(${'employee-model-policy:' + input.employeeId},0))`;
+    const rows = await sql<PolicyRow[]>`
     insert into allrice_employee_model_policies (
       employee_id, organization_id, workspace_id, connection_id,
       model_catalog_entry_id, reasoning_effort, fallback_policy,
@@ -549,6 +550,7 @@ export async function upsertEmployeeModelPolicy(input: {
       max_total_tokens = excluded.max_total_tokens,
       max_cost_cents = excluded.max_cost_cents,
       revision = allrice_employee_model_policies.revision + 1,
+      implicit_default = false,
       updated_by = excluded.updated_by,
       updated_at = now()
     where allrice_employee_model_policies.organization_id = excluded.organization_id
@@ -559,10 +561,10 @@ export async function upsertEmployeeModelPolicy(input: {
       max_output_tokens, max_total_tokens, max_cost_cents,
       revision, updated_by, updated_at
   `;
-  const row = rows[0];
-  if (!row) throw new DataAccessError('not_found');
-  const persistedPolicy = mapPolicy(row);
-  await sql`
+    const row = rows[0];
+    if (!row) throw new DataAccessError('not_found');
+    const persistedPolicy = mapPolicy(row);
+    await sql`
     insert into allrice_audit_events (
       organization_id, workspace_id, actor_id, action, resource_type,
       resource_id, decision, reason, request_id, metadata
@@ -581,7 +583,8 @@ export async function upsertEmployeeModelPolicy(input: {
       })}
     )
   `;
-  return persistedPolicy;
+    return persistedPolicy;
+  });
 }
 
 async function ensureDefaultPolicy(
@@ -599,7 +602,7 @@ async function ensureDefaultPolicy(
       model_catalog_entry_id, reasoning_effort, fallback_policy,
       fallback_targets, fallback_on, timeout_ms, max_input_tokens,
       max_output_tokens, max_total_tokens, max_cost_cents,
-      revision, updated_by
+      revision, updated_by, implicit_default
     ) values (
       ${input.employeeId}, ${input.organizationId}, ${input.workspaceId},
       ${defaultConnectionId}, ${defaultModelId}, 'xhigh', 'disabled',
@@ -610,7 +613,7 @@ async function ensureDefaultPolicy(
         'timeout',
         'transient_error',
       ])}, 300000, 120000, 16000, 136000, null,
-      1, ${input.actorId}
+      1, ${input.actorId}, true
     ) on conflict (employee_id) do update
       set employee_id = excluded.employee_id
     returning employee_id, organization_id, workspace_id, connection_id,

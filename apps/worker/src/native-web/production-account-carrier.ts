@@ -11,9 +11,11 @@ import type {
 } from '@allrice/d-entry-principal/types';
 import {
   DataAccessError,
+  readDEntryAccountModelPool,
   readDEntryAccountDirectory,
   readDEntryEmployeeSessionOrigin,
   requireDEntryAccountSessionChangeRoot,
+  saveDEntryAccountModelSelection,
   writeDEntryAccountSessionMetadata,
 } from '@allrice/database';
 import {
@@ -43,6 +45,12 @@ import {
   readWorkerEmployeeWebSeal,
 } from '../d-entry/released-profile.js';
 import { scheduleEndpoints } from '../d-entry/schedules.js';
+import { sameModelRoute } from '@allrice/model-gateway';
+import {
+  accountModelSelectionEnabled,
+  pinnedAccountModelRoute,
+  readAccountModelSelection,
+} from './account-model-selection.js';
 import { readProductionAccountSchedule } from './production-account-schedules.js';
 import type { createProductionStageAAccountControl } from './production-account-control.js';
 import {
@@ -289,6 +297,7 @@ export function createProductionAccountCarrier(
     typeof createProductionStageAAccountControl
   >['openNativeDocument'],
 ): OpenAccountNativeCarrier {
+  const modelObservers = new Map<string, Set<(id: string) => void>>();
   const activePreviews = new Map<string, number>();
   return async (input) => {
     const native = await openNativeDocument(input);
@@ -296,7 +305,16 @@ export function createProductionAccountCarrier(
     const revoked = AbortSignal.any([native.revoked, closing.signal]);
     const operations = new Set<Promise<unknown>>();
     let selection = input.initial;
-    const selectionObservers = new Set<() => void>();
+    const selectionObservers = new Set<(catalogChanged: boolean) => void>();
+    const modelOwner = native.host.generation;
+    const localModelObservers = new Set<(id: string) => void>();
+
+    function publishModelChange(id: string, shared: boolean) {
+      const observers = shared
+        ? modelObservers.get(modelOwner)
+        : localModelObservers;
+      observers?.forEach((notify) => notify(id));
+    }
     const stop = () => closing.abort(input.signal.reason);
     input.signal.addEventListener('abort', stop, { once: true });
     const verify = AbortSignal.any([input.signal, revoked]);
@@ -423,6 +441,77 @@ export function createProductionAccountCarrier(
         parentNativeSessionId: found.parentNativeSessionId,
         bindingRef: proof.rootOriginDigest,
       };
+    }
+
+    async function modelCatalog(
+      value: JsonValue | undefined,
+      target: typeof selection,
+    ) {
+      const codec =
+        TYPERT_REMOTE.methods['session/modelCatalog'].result.create();
+      const catalog = codec.parse(value);
+      const adapter = native.adapter;
+      if (!adapter?.accountModelSelection) return catalog;
+      const modelConnectionId = adapter.accountModelSelection.connectionId;
+      const pin = pinnedAccountModelRoute(adapter, target.nativeSessionId);
+      const defaultRoute = pin ?? {
+        provider: adapter.provider,
+        model: adapter.model,
+      };
+      const canChoose = !pin;
+      const choices = canChoose
+        ? (await readDEntryAccountModelPool(target)).filter(
+            ({ connectionId, efforts }) =>
+              efforts.length > 0 && connectionId === modelConnectionId,
+          )
+        : [];
+      const groups = catalog.groups.flatMap((group) => {
+        const models = group.models.flatMap((model) => {
+          const key = { provider: group.id, model: model.id };
+          const entry = choices.find((choice) => sameModelRoute(choice, key));
+          if (!entry)
+            return !canChoose && sameModelRoute(defaultRoute, key)
+              ? [model]
+              : [];
+          if (!entry.efforts.length) return [];
+          return [
+            {
+              ...model,
+              ...(model.reasoning && {
+                reasoning: {
+                  efforts: model.reasoning.efforts.filter(({ id }) =>
+                    entry.efforts.some((effort) => effort === id),
+                  ),
+                  defaultEffort: entry.defaultEffort,
+                },
+              }),
+            },
+          ];
+        });
+        return models.length ? [{ ...group, models }] : [];
+      });
+      const allowedDefault =
+        choices.find((choice) => sameModelRoute(choice, defaultRoute)) ??
+        choices[0];
+      return codec.parse({
+        ...catalog,
+        default: allowedDefault
+          ? {
+              provider: allowedDefault.provider,
+              model: allowedDefault.model,
+              reasoningEffort:
+                allowedDefault.efforts.find(
+                  (effort) =>
+                    sameModelRoute(catalog.default, allowedDefault) &&
+                    catalog.default.reasoningEffort === effort,
+                ) ?? allowedDefault.defaultEffort,
+            }
+          : sameModelRoute(catalog.default, defaultRoute)
+            ? catalog.default
+            : defaultRoute,
+        groups,
+        routableProviders: groups.map(({ id }) => id),
+      });
     }
 
     async function synchronizeTitle(
@@ -587,8 +676,13 @@ export function createProductionAccountCarrier(
       task: native.task,
       assertCurrent: native.assertCurrent,
       setSelection(next) {
+        const catalogChanged = Boolean(
+          native.adapter?.accountModelSelection &&
+          selection.nativeSessionId !== next.nativeSessionId,
+        );
         selection = next;
-        for (const notify of selectionObservers) notify();
+        for (const notify of selectionObservers) notify(catalogChanged);
+        publishModelChange(next.nativeSessionId, false);
       },
       async close() {
         closing.abort();
@@ -654,6 +748,63 @@ export function createProductionAccountCarrier(
               if (presentation) return presentation;
             }
             if (method !== request.endpoint) throw denied();
+            if (method === 'session/selectModel') {
+              try {
+                const checked = await invocation(
+                  context,
+                  method,
+                  payload,
+                  'http',
+                  signal,
+                );
+                const { target } = await authorize(
+                  context,
+                  checked.nativeSessionId,
+                  signal,
+                );
+                const option = native.adapter?.accountModelSelection;
+                if (
+                  !option ||
+                  !accountModelSelectionEnabled(
+                    native.adapter,
+                    target.nativeSessionId,
+                  )
+                )
+                  throw denied();
+                const { request: requested } = TYPERT_REMOTE.methods[method]
+                  .input({ strict: true })
+                  .create()
+                  .parse(checked.payload.args);
+                const { selected } = await saveDEntryAccountModelSelection(
+                  context,
+                  native.host,
+                  target,
+                  option.connectionId,
+                  requested,
+                  signal,
+                );
+                publishModelChange(target.nativeSessionId, true);
+                signal.throwIfAborted();
+                return encodeResult(
+                  rpcId,
+                  z
+                    .json()
+                    .parse(
+                      TYPERT_REMOTE.methods[method].result
+                        .create()
+                        .parse({ selected }),
+                    ),
+                  [],
+                );
+              } catch (error) {
+                signal.throwIfAborted();
+                return Response.json({
+                  type: 'server-response',
+                  rpcId,
+                  result: { ok: false, error: pageRemoteFailure(error) },
+                });
+              }
+            }
             if (method === 'session/create') {
               // rc.2 restores an existing blank by calling createNamed. The
               // account's explicit New button uses its separate select/create
@@ -833,6 +984,7 @@ export function createProductionAccountCarrier(
             const args = jsonObject.parse(
               DEntryPageRpcRequestSchema.shape.payload.parse(payload).args,
             );
+            const selectedRoot = selection;
             if (method === 'settings/mutate') localeMutationArgs.parse(args);
             const catalogTarget =
               method === 'commands/list'
@@ -849,7 +1001,7 @@ export function createProductionAccountCarrier(
               : checked
                 ? (await authorize(context, checked.nativeSessionId, signal))
                     .proof
-                : await pin(context, selection, signal);
+                : await pin(context, selectedRoot, signal);
             return use(
               context,
               facts,
@@ -886,10 +1038,16 @@ export function createProductionAccountCarrier(
                           result.value,
                           await directory(context, active),
                         )
-                      : result.value;
+                      : method === 'session/modelCatalog'
+                        ? await modelCatalog(result.value, selectedRoot)
+                        : result.value;
                   await native.assertCurrent(context, active);
                   active.throwIfAborted();
-                  return encodeResult(rpcId, value, result.attachments);
+                  return encodeResult(
+                    rpcId,
+                    value === undefined ? undefined : z.json().parse(value),
+                    result.attachments,
+                  );
                 } catch (error) {
                   active.throwIfAborted();
                   return Response.json({
@@ -1036,7 +1194,65 @@ export function createProductionAccountCarrier(
                               active,
                             );
                       let refresh = Promise.resolve();
-                      const notify = () => {
+                      const publishModels = async (
+                        sessionId = selection.nativeSessionId,
+                      ) => {
+                        const option = native.adapter?.accountModelSelection;
+                        if (!option) return;
+                        const context = await socket.current(active, {
+                          observe: true,
+                        });
+                        const current = await directory(context, active);
+                        for (const root of current.roots) {
+                          if (
+                            root.nativeSessionId !== sessionId ||
+                            !accountModelSelectionEnabled(
+                              native.adapter,
+                              root.nativeSessionId,
+                            )
+                          )
+                            continue;
+                          const chosen = await readAccountModelSelection(
+                            root,
+                            option.connectionId,
+                          );
+                          if (!chosen) continue;
+                          await pin(context, root, active);
+                          active.throwIfAborted();
+                          // This single key projects PostgreSQL selection revisions.
+                          // Keep its monotone revisions above native journal cursors
+                          // without changing asOfSeq or any other projection key.
+                          await send({
+                            type: 'item',
+                            streamId,
+                            value: {
+                              type: 'projection',
+                              sessionId: root.nativeSessionId,
+                              key: 'modelSelection',
+                              seq: 2 ** 52 + chosen.revision,
+                              value: { next: chosen.selected, lastUsed: null },
+                            },
+                          });
+                        }
+                      };
+                      const notifyModel = (id: string) => {
+                        refresh = refresh
+                          .then(() => publishModels(id))
+                          .catch(async (error: unknown) => {
+                            if (!active.aborted) {
+                              try {
+                                await send({
+                                  type: 'error',
+                                  streamId,
+                                  error: pageRemoteFailure(error),
+                                });
+                              } finally {
+                                streamStop.abort(error);
+                              }
+                            }
+                          });
+                      };
+                      const notify = (catalogChanged: boolean) => {
                         const expected = selection;
                         const run = async () => {
                           if (selection !== expected || active.aborted) return;
@@ -1081,6 +1297,14 @@ export function createProductionAccountCarrier(
                               event: 'api-session/added',
                               args: [row],
                             });
+                            // rc.2 caches the catalog per Host generation. Its
+                            // standard adapter event refreshes a changed view.
+                            if (catalogChanged)
+                              await publish({
+                                type: 'emit',
+                                event: 'llm/adapters-updated',
+                                args: [],
+                              });
                           } else {
                             const view = scope.streamPage(
                               {
@@ -1185,6 +1409,18 @@ export function createProductionAccountCarrier(
                               authority && assertDelivery,
                             );
                             if (
+                              endpoint === 'session/control' &&
+                              native.adapter?.accountModelSelection &&
+                              jsonObject.parse(value).type === 'baseline'
+                            ) {
+                              localModelObservers.add(notifyModel);
+                              const observers =
+                                modelObservers.get(modelOwner) ?? new Set();
+                              observers.add(notifyModel);
+                              modelObservers.set(modelOwner, observers);
+                              await publishModels();
+                            }
+                            if (
                               endpoint === '$events' ||
                               endpoint === 'workspace/follow'
                             )
@@ -1224,6 +1460,11 @@ export function createProductionAccountCarrier(
                         }
                       } finally {
                         selectionObservers.delete(notify);
+                        localModelObservers.delete(notifyModel);
+                        const observers = modelObservers.get(modelOwner);
+                        observers?.delete(notifyModel);
+                        if (observers?.size === 0)
+                          modelObservers.delete(modelOwner);
                         await refresh;
                       }
                       await socket.current(active, { observe: true });

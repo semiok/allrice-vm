@@ -2,6 +2,7 @@ import { constants, open } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
 import { createHash } from 'node:crypto';
+import { PLATFORM_WORK_MODELS } from '@allrice/contracts';
 import {
   createDshGatewayProvider,
   ModelGatewayError,
@@ -169,6 +170,7 @@ export async function createProductionModelRouting(
   lifetime: AbortSignal,
   ownerId: string,
   readModelImage: ReadProductionModelImage,
+  accountHost = false,
 ) {
   const config = readConfig();
   const revocationPath = process.env.ALLRICE_DSH_MODEL_REVOCATIONS_FILE;
@@ -190,6 +192,13 @@ export async function createProductionModelRouting(
         config !== undefined,
       )
     : createProductionCodexRuntime(lifetime, ownerId, readModelImage));
+  const accountModelSelection =
+    accountHost && 'connectionId' in fallback
+      ? {
+          connectionId: fallback.connectionId,
+          reasoningEffort: fallback.reasoningEffort,
+        }
+      : undefined;
   const runtimes: Runtime[] = [fallback];
   const definitions = new Map<string, ModelRouteKey>([
     ['default', fallback.route],
@@ -233,6 +242,24 @@ export async function createProductionModelRouting(
         provider: route.provider,
         model: route.model,
       });
+    }
+    if (accountModelSelection) {
+      for (const model of PLATFORM_WORK_MODELS) {
+        if (
+          runtimes.some((runtime) =>
+            sameModelRoute(runtime.route, { provider: 'openai-codex', model }),
+          )
+        )
+          continue;
+        runtimes.push(
+          await createProductionCodexRuntime(
+            lifetime,
+            ownerId,
+            readModelImage,
+            model,
+          ),
+        );
+      }
     }
     function rulesFor(binding: VmOwner) {
       return (config?.rules ?? [])
@@ -332,6 +359,49 @@ export async function createProductionModelRouting(
         throw new ModelGatewayError('AUTHORIZATION_DENIED');
       return runtime;
     }
+    function accountModelPin(
+      binding: VmOwner,
+      native: ModelCallBinding['native'],
+    ) {
+      const rules = rulesFor(binding);
+      const kind = native.attemptKind;
+      const configured =
+        kind === 'compaction' || kind === 'session-title'
+          ? rules.find(({ attempt }) => attempt === kind)
+          : undefined;
+      if (configured)
+        return { provider: configured.provider, model: configured.model };
+      const pinned = selectScopedModel(
+        rules,
+        { ...native, attemptKind: 'assistant' },
+        { provider: '', model: '' },
+      );
+      return pinned.provider ? pinned : undefined;
+    }
+
+    function allowsAccountSelection(
+      binding: VmOwner,
+      native: ModelCallBinding['native'],
+    ) {
+      if (!accountModelSelection || native.parentSessionId !== null)
+        return false;
+      const kind = native.attemptKind;
+      const pin = accountModelPin(binding, native);
+      if (kind === 'assistant') return !pin;
+      return (
+        (kind === 'compaction' || kind === 'session-title') &&
+        (!pin || pin.provider === 'openai-codex')
+      );
+    }
+    function matches(call: ModelCallBinding) {
+      if (call.accountModelSelection)
+        return (
+          allowsAccountSelection(call.vm, call.native) &&
+          call.provider === 'openai-codex' &&
+          runtimes.some(({ route }) => sameModelRoute(route, call))
+        );
+      return sameModelRoute(select(call.vm, call.native), call);
+    }
     function rootRoute(binding: VmOwner, rootNativeSessionId?: string) {
       // A new conversation has no known native ID. Exact-session rules can
       // authorize their existing conversations, not an arbitrary future root.
@@ -348,7 +418,11 @@ export async function createProductionModelRouting(
     return {
       fallback,
       close,
-      scoped: config !== undefined,
+      scoped: config !== undefined || accountModelSelection !== undefined,
+      accountModelSelection,
+      allowsAccountSelection,
+      accountModelPin,
+      matches,
       select,
       rootRoute,
       assertRootCurrent(
@@ -362,40 +436,56 @@ export async function createProductionModelRouting(
       },
       applies: (binding: VmOwner) => rulesFor(binding).length > 0,
       provider(call: ModelCallBinding) {
-        if (!sameModelRoute(select(call.vm, call.native), call))
-          throw new ModelGatewayError('BINDING_INVALID');
+        if (!matches(call)) throw new ModelGatewayError('BINDING_INVALID');
         return providers.get(authorisedRuntime(call).route)!;
       },
       async assertCurrent(call: ModelCallBinding, signal: AbortSignal) {
-        if (!sameModelRoute(select(call.vm, call.native), call))
-          throw new ModelGatewayError('BINDING_INVALID');
-        return authorisedRuntime(call).assertCurrent(signal);
+        if (!matches(call)) throw new ModelGatewayError('BINDING_INVALID');
+        const selected = call.accountModelSelection;
+        const runtime = authorisedRuntime(call);
+        if (
+          selected &&
+          (!('connectionId' in runtime) ||
+            runtime.connectionId !== selected.connectionId)
+        )
+          throw new ModelGatewayError('AUTHORIZATION_DENIED');
+        signal.throwIfAborted();
+        return runtime.assertCurrent(signal);
       },
       async guestCatalog(binding: VmOwner, signal: AbortSignal) {
         const active = AbortSignal.any([signal, lifetime, watchStop.signal]);
         active.throwIfAborted();
         const rules = rulesFor(binding);
-        if (!rules.length) return;
+        if (!rules.length && !accountModelSelection) return;
+        const { modelInfo, historicalModels } =
+          await fallback.readCatalogModelMetadata(active);
         const models = await Promise.all(
           runtimes
             .filter(
               (runtime) =>
                 runtime !== fallback &&
-                rules.some((rule) => sameModelRoute(rule, runtime.route)),
+                ((accountModelSelection &&
+                  runtime.route.provider === 'openai-codex' &&
+                  historicalModels.some(
+                    ({ id }) => id === runtime.route.model,
+                  )) ||
+                  rules.some((rule) => sameModelRoute(rule, runtime.route))),
             )
             .map(async (runtime) => ({
               provider: runtime.route.provider,
               model: runtime.route.model,
-              modelInfo: (await runtime.readCatalogModelMetadata(active))
-                .modelInfo,
+              modelInfo:
+                (runtime.route.provider === fallback.route.provider &&
+                  historicalModels.find(
+                    ({ id }) => id === runtime.route.model,
+                  )) ||
+                (await runtime.readCatalogModelMetadata(active)).modelInfo,
             })),
         );
         const maintenance = (attempt: 'compaction' | 'session-title') => {
           const rule = rules.find((rule) => rule.attempt === attempt);
           return rule && { provider: rule.provider, model: rule.model };
         };
-        const { modelInfo, historicalModels } =
-          await fallback.readCatalogModelMetadata(active);
         return {
           defaultModelInfo: modelInfo,
           historicalModels,

@@ -49,6 +49,11 @@ export type ModelCallBinding = ModelRouteKey &
     }>;
     executionGeneration: string;
     gatewayRelease: string;
+    /** Assigned by the account Host from a committed employee selection. */
+    accountModelSelection?: Readonly<{
+      connectionId: string;
+      reasoningEffort: 'low' | 'medium' | 'high' | 'xhigh';
+    }>;
   }>;
 
 /** Trusted routing input for issuance. A future resolver can apply a session
@@ -72,6 +77,14 @@ export interface ModelGatewayAuthority {
     binding: ModelCallBinding,
     signal: AbortSignal,
     dispatch: (signal: AbortSignal) => Promise<void>,
+    transaction?: Sql,
+  ): Promise<void>;
+  withAccountModelDispatch?(
+    binding: ModelCallBinding,
+    signal: AbortSignal,
+    authority: ModelDispatchAuthority | void,
+    reasoningEffort: GatewayModelInput['reasoningEffort'],
+    dispatch: (transaction?: Sql) => Promise<void>,
     transaction?: Sql,
   ): Promise<void>;
   /** Trusted continuously watched exact call evidence, established at redeem.
