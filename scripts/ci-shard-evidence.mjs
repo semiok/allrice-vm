@@ -151,8 +151,10 @@ export function verifyLayoutPartitions(attempt, files) {
     const pattern = new RegExp(layoutPattern(shard));
     let executed = 0;
     const collected = instances
-      .map(({ id, name, state, disposition }) => {
-        const selected = pattern.test(name);
+      .map(({ id, name, selectionName, state, disposition }) => {
+        if (typeof selectionName !== 'string')
+          throw Error('Missing layout selection name: ' + name);
+        const selected = pattern.test(selectionName);
         if (
           (selected && disposition === 'filtered') ||
           (!selected && state === 'passed')
@@ -162,7 +164,7 @@ export function verifyLayoutPartitions(attempt, files) {
           executed++;
         }
         // A platform/manual skip in its own shard must remain a skip when filtered.
-        return JSON.stringify([id, name]);
+        return JSON.stringify([id, name, selectionName]);
       })
       .sort();
     if (

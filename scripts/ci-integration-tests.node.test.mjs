@@ -77,7 +77,8 @@ it('requires complementary layout cases and an identical collected inventory', (
     const instances = ['MET247 keeps the draft', 'restores the transcript'].map(
       (title, i) => ({
         id: String(i),
-        name: suite + ' ' + title,
+        name: suite + ' > ' + title,
+        selectionName: suite + ' ' + title,
         state: index === i ? 'passed' : 'skipped',
         disposition: index === i ? 'executed' : 'filtered',
       }),
@@ -275,6 +276,36 @@ async function execute(root, group, args = [], env = {}, timeout = 20000) {
     stop();
   }
 }
+
+it(
+  'collects complementary layout runs through the actual Vitest reporter',
+  { timeout: 30_000 },
+  async () => {
+    const root = fixture({
+      [layoutFile]: `import {describe,it} from 'vitest';
+      describe('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
+        it('MET247 keeps the draft', () => {});
+        it('restores the transcript', () => {});
+      });`,
+    });
+    for (const shard of layoutShards) {
+      const run = await execute(root, 'layout', [], {
+        ALLRICE_CI_SHARD: shard,
+        ALLRICE_RUN_BROWSER_INTEGRATION: '1',
+      });
+      assert.equal(run.status, 0, run.stdout + run.stderr);
+    }
+    const results = receipts(root).map(
+      (receipt) => instances(receipt).instances,
+    );
+    const selected = results.flatMap((items) =>
+      items.filter((item) => item.responsible),
+    );
+    assert.equal(selected.length, 2);
+    assert.equal(new Set(selected.map((item) => item.id)).size, 2);
+    assert(selected.every((item) => item.state === 'passed'));
+  },
+);
 
 it('pauses Bridge-tagged leaves and preserves shared coverage in the same file', async () => {
   const root = fixture(
@@ -566,9 +597,10 @@ it(
     );
     const tests = instances(receipt).instances;
     const collected = {
-      [db]: tests.map(({ id, name, tags, location }) => ({
+      [db]: tests.map(({ id, name, selectionName, tags, location }) => ({
         id,
         name,
+        selectionName,
         tags,
         location,
       })),
@@ -664,7 +696,7 @@ it(
     const omitted = 'packages/database/src/omitted.integration.test.ts';
     const root = fixture(
       {
-        [db]: `import {it} from 'vitest'; it('selected',()=>{}); it('other',()=>{});`,
+        [db]: `import {describe,it} from 'vitest'; describe('group',()=>{it('selected > detail',()=>{}); it('other',()=>{});});`,
         [omitted]: `import {it} from 'vitest'; it('missing',()=>{});`,
       },
       { config: "exclude:['**/omitted.integration.test.ts']" },
@@ -676,11 +708,21 @@ it(
     assert.ok(
       receipts(root)[0].error.includes('Missing/empty/unfinished module'),
     );
-    const partial = await execute(root, null, [db, '-t', 'selected'], {
-      ALLRICE_RUN_DB_INTEGRATION: '1',
-    });
+    const partial = await execute(
+      root,
+      null,
+      [db, '-t', '^group selected > detail$'],
+      {
+        ALLRICE_RUN_DB_INTEGRATION: '1',
+      },
+    );
     assert.equal(partial.status, 0, partial.stdout + partial.stderr);
     const second = receipts(root).find((receipt) => receipt.complete);
+    assert.equal(
+      instances(second).instances.find((item) => item.state === 'passed')
+        .selectionName,
+      'group selected > detail',
+    );
     assert.equal(
       instances(second).instances.every((item) => !item.responsible),
       true,

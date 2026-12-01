@@ -211,6 +211,7 @@ export function auditInstances(
       if (
         !result ||
         result.name !== test.name ||
+        result.selectionName !== test.selectionName ||
         JSON.stringify(result.tags) !== JSON.stringify(test.tags)
       ) {
         fail(`Missing/changed instance: ${file}: ${test.id}`);
@@ -235,7 +236,8 @@ export function auditInstances(
                 (!value.archs || value.archs.includes(batch.arch)))),
       );
       const filtered =
-        batch.pattern && !new RegExp(batch.pattern).test(test.name);
+        batch.pattern &&
+        !new RegExp(batch.pattern).test(test.selectionName ?? test.name);
       let disposition = 'executed';
       if (manualFile(entry) && !manual)
         fail(`Manual file contains an automatic leaf: ${file}: ${test.name}`);
@@ -298,12 +300,23 @@ export function auditInstances(
   return { complete: true, errors, instances };
 }
 
-const snapshot = (test) => ({
-  id: test.id,
-  name: test.fullName,
-  tags: test.tags,
-  location: test.location,
-});
+function snapshot(test) {
+  // Vitest matches -t against space-joined names. Reporter fullName uses " > ".
+  const names = [test.name];
+  for (
+    let parent = test.parent;
+    parent.type === 'suite';
+    parent = parent.parent
+  )
+    names.unshift(parent.name);
+  return {
+    id: test.id,
+    name: test.fullName,
+    selectionName: names.join(' '),
+    tags: test.tags,
+    location: test.location,
+  };
+}
 export default class CollectionReporter {
   collected = {};
   results = {};
