@@ -77,6 +77,9 @@ export async function createProductionPersonVmProviders(
           keys,
           image: platformLaunch.imageRef,
           imageCache,
+          ...(account && {
+            workTemplate: nativeConfiguration.accountLaunch?.workTemplate,
+          }),
         })
       : undefined;
   if (preprovision?.enabled) {
@@ -87,6 +90,8 @@ export async function createProductionPersonVmProviders(
       source: poolPlatform.source,
       minimumFreeBytes: BigInt(preprovision.minimumFreeBytes),
       reserveBytes: BigInt(preprovision.reserveBytes),
+      targetReadyDisks:
+        preprovision.targetReadyDisks ?? (account ? 1 : undefined),
       cleanupTimeoutMs: lifecycle.cleanupTimeoutMs,
     });
   }
@@ -123,8 +128,14 @@ export async function createProductionPersonVmProviders(
           binding,
           true,
           signal,
-          (active, assertCurrent) =>
-            provisioner.provision(binding, mount, active, assertCurrent),
+          async (active, assertCurrent) =>
+            provisioner.provision(
+              binding,
+              mount,
+              active,
+              assertCurrent,
+              await poolPlatform?.readPreparedAccountWork(binding, active),
+            ),
         ),
     };
     launch = {

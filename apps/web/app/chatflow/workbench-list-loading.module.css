@@ -1,0 +1,9 @@
+.loading {
+  margin: 0 16px;
+}
+.loading > div {
+  height: 52px;
+  margin: 12px 0;
+  border-radius: var(--dsw-radius-sm);
+  background: var(--ar-surface-subtle);
+}

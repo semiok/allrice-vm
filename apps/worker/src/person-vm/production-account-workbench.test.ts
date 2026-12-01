@@ -1,3 +1,5 @@
+import { PersonVmDiskPool } from '@allrice/person-vm';
+import { deferred } from '../../../../packages/model-gateway/src/gateway.fixture.js';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createProductionAccountWorkbench } from './production-account-workbench.js';
 
@@ -24,11 +26,17 @@ vi.mock('../d-entry/business-schedule-retirement.js', () => ({
 const context = { actor: { id: 'person' } };
 const identity = { personId: 'person' };
 
-function startVm() {
+function startVm(
+  diskPool?: PersonVmDiskPool,
+  restoreEgress?: Parameters<
+    typeof createProductionAccountWorkbench
+  >[0]['restoreEgress'],
+) {
   const lifetime = new AbortController();
   createProductionAccountWorkbench({
     providers: { native: { requireAccountLaunchProfile: vi.fn() } },
-    vm: { store: { read: fixture.read } },
+    vm: { store: { read: fixture.read }, diskPool },
+    restoreEgress,
     authority: { withCurrentSelection: fixture.withCurrentSelection },
     lifetime: lifetime.signal,
   } as unknown as Parameters<typeof createProductionAccountWorkbench>[0]);
@@ -83,6 +91,45 @@ describe('production account workbench physical startup', () => {
 
     expect(fixture.create).not.toHaveBeenCalled();
     expect(fixture.start).toHaveBeenCalledTimes(1);
+  });
+
+  it('defers background refill while a foreground account open reclaims the live gateway', async () => {
+    const observation = vi.fn();
+    const withLock = vi.fn(async () => undefined);
+    // Refill must return before acquiring any lock or touching storage.
+    const pool = new PersonVmDiskPool(
+      '/unused',
+      { withLock },
+      observation,
+      {} as NonNullable<ConstructorParameters<typeof PersonVmDiskPool>[3]>,
+    );
+    fixture.read.mockResolvedValue({
+      phase: 'running',
+      instanceId: 'retained',
+    });
+    const release = deferred();
+    const entered = deferred();
+    const restore = vi.fn(async () => {
+      entered.resolve();
+      await release.promise;
+    });
+    const opening = startVm(pool, restore)();
+    try {
+      await entered.promise;
+      await expect(pool.refill(new AbortController().signal)).resolves.toBe(
+        'retry',
+      );
+      expect(withLock).not.toHaveBeenCalled();
+      expect(observation).toHaveBeenCalledWith({
+        event: 'foreground-deferred',
+      });
+      expect(fixture.start).not.toHaveBeenCalled();
+    } finally {
+      release.resolve();
+      await opening;
+    }
+    await pool.refill(new AbortController().signal);
+    expect(withLock).toHaveBeenCalledOnce();
   });
 
   it('does not start when disk reservation fails', async () => {

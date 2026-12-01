@@ -26,14 +26,19 @@ export const runCommand: CommandRunner = async (command) => {
     const chunks: Buffer[] = [];
     let size = 0;
     let failed = false;
-    const abort = () => {
+    let interrupted = false;
+    const kill = () => {
+      const previouslyFailed = failed;
       failed = true;
-      child.kill('SIGKILL');
+      return child.kill('SIGKILL') && !previouslyFailed;
+    };
+    const abort = () => {
+      interrupted ||= kill();
     };
     command.signal.addEventListener('abort', abort, { once: true });
     child.stdout.on('data', (data: Buffer) => {
       size += data.length;
-      if (size > 4 * 1024 * 1024) abort();
+      if (size > 4 * 1024 * 1024) kill();
       else chunks.push(data);
     });
     child.stderr.resume();
@@ -43,7 +48,7 @@ export const runCommand: CommandRunner = async (command) => {
     child.on('error', () => {
       failed = true;
     });
-    child.on('close', (code) => {
+    child.on('close', (code, termination) => {
       command.signal.removeEventListener('abort', abort);
       if (
         failed ||
@@ -51,7 +56,14 @@ export const runCommand: CommandRunner = async (command) => {
         (code !== 0 && !command.readNonzeroExit) ||
         command.signal.aborted
       ) {
-        reject(new PersonVmError('PROVIDER_FAILED'));
+        reject(
+          new PersonVmError(
+            'PROVIDER_FAILED',
+            interrupted && termination === 'SIGKILL'
+              ? { cause: command.signal.reason }
+              : undefined,
+          ),
+        );
       } else resolve(Buffer.concat(chunks).toString('utf8'));
     });
     child.stdin.end(command.input);

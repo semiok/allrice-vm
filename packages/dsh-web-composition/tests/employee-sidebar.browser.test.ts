@@ -14,6 +14,7 @@ import {
 } from 'playwright-core';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { startInstalledProfile } from './installed-profile';
+import { employeeDetailsFixture } from '../../../apps/web/test/employee-details-fixture';
 import { documentSession, processSession } from './native-history.mjs';
 import { createBrowserArtifacts } from './browser-artifacts';
 import { createSidebarFixtureData } from './fixtures/sidebar-data.mjs';
@@ -413,6 +414,7 @@ suite('real AllRice sidebar in installed native profiles', () => {
     legacyUrl: string;
   let readingAttempt: Record<string, unknown> | undefined;
   let personalCreationPage: Page | undefined;
+  let createdEmployeeDetailsUrl: string | undefined;
 
   const open = async (view: Page, host: (typeof hosts)[number]) => {
     view.setDefaultTimeout(15_000);
@@ -421,8 +423,10 @@ suite('real AllRice sidebar in installed native profiles', () => {
       const path = new URL(request.url()).pathname;
       if (
         view === personalCreationPage &&
-        path === '/api/v1/employee-instances' &&
-        request.method() === 'POST'
+        ((path === '/api/v1/employee-instances' &&
+          request.method() === 'POST') ||
+          (request.url() === createdEmployeeDetailsUrl &&
+            request.method() === 'GET'))
       )
         return;
       if (path.startsWith('/api/v1/')) legacyRequests.push(path);
@@ -641,10 +645,37 @@ suite('real AllRice sidebar in installed native profiles', () => {
         message: '当前工作台还没确认停机，停机后可以创建更多员工。',
       },
     ];
+    const instanceId = randomUUID();
+    const detailUrl = new URL(
+      `/api/v1/employee-instances/${instanceId}/content`,
+      page.url(),
+    );
+    detailUrl.searchParams.set('workspaceId', workspace.workspaceId);
+    const detailsEndpoint = (url: URL) => url.href === detailUrl.href;
+    createdEmployeeDetailsUrl = detailUrl.href;
+    const detailRequests: Request[] = [];
+    await page.route(detailsEndpoint, (route) => {
+      detailRequests.push(route.request());
+      const sample = employeeDetailsFixture();
+      return route.fulfill({
+        json: {
+          ...sample,
+          profile: {
+            ...sample.profile,
+            instanceId,
+            name: '资料助手',
+            kind: 'custom',
+          },
+          content: { ...sample.content, instanceId },
+        },
+      });
+    });
     const createEndpoint = '**/api/v1/employee-instances';
     onTestFinished(async () => {
       personalCreationPage = undefined;
+      createdEmployeeDetailsUrl = undefined;
       await page.unroute(createEndpoint);
+      await page.unroute(detailsEndpoint);
       await page.evaluate(() =>
         window.__allriceSidebarTest!.setPersonalCreation(),
       );
@@ -664,7 +695,7 @@ suite('real AllRice sidebar in installed native profiles', () => {
         status: 201,
         json: {
           instance: {
-            id: randomUUID(),
+            id: instanceId,
             assignmentId: randomUUID(),
             organizationId: workspace.organizationId,
             workspaceId: workspace.workspaceId,
@@ -746,6 +777,46 @@ suite('real AllRice sidebar in installed native profiles', () => {
     });
     expect(first).not.toHaveProperty('assignmentId');
     expect(retries.slice(0, 2)).toEqual([first, first]);
+    const card = sidebar.getByRole('region', { name: '资料助手', exact: true });
+    await card.getByText('0 个工作', { exact: true }).waitFor();
+    await card.screenshot({
+      path: join(artifacts, 'created-employee-card.png'),
+    });
+    const employeeDetails = page.getByRole('dialog', {
+      name: '资料助手员工详情',
+    });
+    await card
+      .getByRole('button', { name: '查看资料助手详情', exact: true })
+      .click();
+    await employeeDetails.waitFor();
+    await employeeDetails.screenshot({
+      path: join(artifacts, 'created-employee-details.png'),
+    });
+    await employeeDetails
+      .getByRole('button', { name: '关闭', exact: true })
+      .click();
+
+    await sidebar
+      .getByRole('button', { name: '收起侧边栏', exact: true })
+      .click();
+    await sidebar
+      .getByRole('button', { name: '资料助手', exact: true })
+      .focus();
+    await sidebar
+      .getByRole('button', { name: '查看员工详情', exact: true })
+      .click();
+    await employeeDetails.waitFor();
+    await employeeDetails
+      .getByRole('button', { name: '关闭', exact: true })
+      .click();
+    await sidebar
+      .getByRole('button', { name: '展开侧边栏', exact: true })
+      .click();
+    expect(
+      detailRequests.map((request) =>
+        new URL(request.url()).searchParams.get('workspaceId'),
+      ),
+    ).toEqual([workspace.workspaceId, workspace.workspaceId]);
   });
 
   it('keeps the mobile create dialog focused when opened from the collapsed rail', async () => {
