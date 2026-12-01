@@ -180,7 +180,11 @@ export function createDEntryAccountWorkbenchHandlers(
   dependencies = {
     owner: () => activeOwner,
     authenticate: authenticateSession,
-    assertOpen: () => assertDEntryCutoverOpen('account'),
+    assertOpen: (login: RequestContext) =>
+      assertDEntryCutoverOpen('account', {
+        organizationId: login.organizationId,
+        personId: login.actor.id,
+      }),
   },
 ) {
   const closing = new AbortController();
@@ -247,7 +251,7 @@ export function createDEntryAccountWorkbenchHandlers(
       const check = AbortSignal.any([active, caller]);
       check.throwIfAborted();
       if (dependencies.owner() !== owner) throw unavailable();
-      await dependencies.assertOpen();
+      await dependencies.assertOpen(login);
       const current = await context(
         token,
         org,
@@ -305,7 +309,7 @@ export function createDEntryAccountWorkbenchHandlers(
           selection.workspaceId,
           signal,
         );
-        await dependencies.assertOpen();
+        await dependencies.assertOpen(login);
         const value = accountBootstrapSchema.parse(
           await owner.bootstrap(login, selection, signal),
         );

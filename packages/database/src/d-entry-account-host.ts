@@ -159,7 +159,7 @@ export async function assertDEntryAccountHostWriter(
   key: DEntryAccountHostKey,
   requireCutover = false,
 ) {
-  if (requireCutover) await assertDEntryCutoverAdmission(tx, 'account');
+  if (requireCutover) await assertDEntryCutoverAdmission(tx, 'account', key);
   await lockCurrentVm(tx, key);
   const [row] = await tx`select generation from allrice_d_entry_account_hosts
     where person_id=${key.personId} and organization_id=${key.organizationId}
@@ -503,7 +503,7 @@ export function createDEntryAccountHostStore(
       const key = { ...vm, generation: randomUUID() };
       return sql.begin(async (tx) => {
         if (options.requireCutover)
-          await assertDEntryCutoverAdmission(tx, 'account');
+          await assertDEntryCutoverAdmission(tx, 'account', vm);
         await lockCurrentVm(tx, vm);
         const [row] = await tx<
           HostRow[]
@@ -538,7 +538,7 @@ export function createDEntryAccountHostStore(
         await tx`set local lock_timeout='500ms'`;
         await tx`set local statement_timeout='1500ms'`;
         if (options.requireCutover)
-          await assertDEntryCutoverAdmission(tx, 'account');
+          await assertDEntryCutoverAdmission(tx, 'account', key);
         await lockCurrentVm(tx, key);
         const row = await exact(tx, key, ['starting']);
         if (row.jobId !== null) denied();
@@ -565,7 +565,7 @@ export function createDEntryAccountHostStore(
     async publishReady(key: DEntryAccountHostKey) {
       return sql.begin(async (tx) => {
         if (options.requireCutover)
-          await assertDEntryCutoverAdmission(tx, 'account');
+          await assertDEntryCutoverAdmission(tx, 'account', key);
         await lockCurrentVm(tx, key);
         const row = await exact(tx, key, ['starting', 'running']);
         if (!row.jobId) denied();
@@ -591,7 +591,7 @@ export function createDEntryAccountHostStore(
     ): Promise<T> {
       const result = await sql.begin(async (tx) => {
         if (options.requireCutover)
-          await assertDEntryCutoverAdmission(tx, 'account');
+          await assertDEntryCutoverAdmission(tx, 'account', key);
         await lockCurrentVm(tx, key);
         await exact(tx, key, ['running']);
         let active = false;

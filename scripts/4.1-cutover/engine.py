@@ -19,6 +19,7 @@ class Plan:
     new_generation: int
     mode: str
     retain_until: int | None = None
+    control_digest: str | None = None
 
     def __post_init__(self):
         if not re.fullmatch(r"[a-z][a-z0-9-]{0,63}", self.environment):
@@ -30,6 +31,8 @@ class Plan:
             or not 0 < self.old_generation < self.new_generation < 2**63
         ):
             raise ValueError("new generation must advance the old generation")
+        if self.control_digest is not None and not re.fullmatch(r"[0-9a-f]{64}", self.control_digest):
+            raise ValueError("invalid control manifest digest")
         if self.mode not in ("archive", "clear"):
             raise ValueError("archive or clear must be explicitly selected")
         if self.mode == "archive":
@@ -40,7 +43,10 @@ class Plan:
 
     @property
     def spec(self):
-        return {"from": "4.0", "to": "4.1", **dataclasses.asdict(self)}
+        values = dataclasses.asdict(self)
+        if self.control_digest is None:
+            del values["control_digest"]
+        return {"from": "4.0", "to": "4.1", **values}
 
     @property
     def key(self):
@@ -149,7 +155,7 @@ def replace_expired_unstarted(plan, store, control, recorded, clock):
     ):
         return recorded
     previous = Plan(**{
-        field.name: recorded["plan"][field.name] for field in dataclasses.fields(Plan)
+        field.name: recorded["plan"].get(field.name) for field in dataclasses.fields(Plan)
     })
     if (
         previous.mode != "archive" or previous.retain_until > clock()

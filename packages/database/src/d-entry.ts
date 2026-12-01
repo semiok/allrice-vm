@@ -24,7 +24,10 @@ import { requireCurrentWorkspaceWriteAuthority } from './identity.ts';
 import { readDEntryReleasePolicy } from './d-entry-release-policy.ts';
 import { getDatabase } from './core/client.ts';
 import { readContentPrincipal } from './content-maintenance.ts';
-import { readDEntryCutoverState } from './d-entry-account-cutover.ts';
+import {
+  assertDEntryCutoverAdmission,
+  readDEntryCutoverState,
+} from './d-entry-account-cutover.ts';
 
 const identityServices = {
   authorizeSessionHistoryOwner,
@@ -149,6 +152,10 @@ export function readDEntrySessionArchivePage(
       if (lane === 'frozen') throw new DataAccessError('authorization_denied');
       let accountVmId: string | null | undefined;
       if (lane === 'new-open') {
+        await assertDEntryCutoverAdmission(sql, 'account', {
+          organizationId: scope.organizationId,
+          personId,
+        });
         const [vm] = await sql<{ vm_id: string }[]>`
           select vm_id from person_virtual_machines
           where organization_id=${scope.organizationId} and person_id=${personId}`;

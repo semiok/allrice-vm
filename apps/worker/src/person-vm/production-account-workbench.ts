@@ -166,7 +166,7 @@ export function createProductionAccountWorkbench(input: {
             leaseEpoch: predecessor.leaseEpoch + 1,
             deletionFence: predecessor.prewarmDeletionFence ?? null,
             async assertAuthority(active) {
-              await assertDEntryCutoverOpen('account');
+              await assertDEntryCutoverOpen('account', identity);
               const current = await requireDEntryNativeIdentity(context, {
                 workspaceId: identity.workspaceId,
                 employeeInstanceId: identity.employeeInstanceId,
@@ -178,7 +178,7 @@ export function createProductionAccountWorkbench(input: {
             },
           },
           async assertLockedUpgradeTicket(tx, active) {
-            await assertDEntryCutoverAdmission(tx, 'account');
+            await assertDEntryCutoverAdmission(tx, 'account', host.key);
             const [row] =
               await tx`select generation from allrice_d_entry_account_hosts
               where person_id=${host.key.personId} and organization_id=${host.key.organizationId}

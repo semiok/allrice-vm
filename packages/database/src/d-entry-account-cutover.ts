@@ -12,7 +12,14 @@ const key = 'd_entry_account_cutover';
 const lockClass = 0x41524943;
 const lockObject = 0x04010001;
 const sha = z.string().regex(/^[a-f0-9]{64}$/);
+const accountScope = z.strictObject({
+  organizationId: UuidSchema,
+  personId: UuidSchema,
+});
+type Account = Readonly<z.infer<typeof accountScope>>;
+
 const scope = z.strictObject({
+  account: accountScope.optional(),
   cutoverId: UuidSchema,
   fence: z.string().min(1).max(256),
   plan: sha,
@@ -35,7 +42,7 @@ function deny(): never {
 
 async function read(tx: Sql | TransactionSql) {
   const [row] = await tx<{ value: unknown }[]>`
-    select value from allrice_settings where scope_type='system' and key=${key}`;
+    select value from allrice_settings where scope_type='system' and scope_id is null and key=${key}`;
   return row ? durable.parse(row.value) : null;
 }
 
@@ -51,13 +58,15 @@ function matches(
     expected.cutoverId === actual.cutoverId &&
     expected.generation === actual.generation &&
     expected.plan === actual.plan &&
-    expected.fence === actual.fence
+    expected.fence === actual.fence &&
+    expected.account?.personId === actual.account?.personId &&
+    expected.account?.organizationId === actual.account?.organizationId
   );
 }
 
 /** Shared lock is held to write/dispatch commit. Refuse immediately while the
  * operator holds the exclusive lock so nested admission cannot deadlock it. */
-export async function assertDEntryCutoverAdmission(
+async function assertLane(
   tx: Sql | TransactionSql,
   lane: 'legacy' | 'account',
 ) {
@@ -70,15 +79,42 @@ export async function assertDEntryCutoverAdmission(
   return current;
 }
 
-export async function assertDEntryCutoverOpen(lane: 'legacy' | 'account') {
+export async function assertDEntryCutoverAdmission(
+  tx: Sql | TransactionSql,
+  lane: 'legacy' | 'account',
+  account?: Account,
+) {
+  const current = await assertLane(tx, lane);
+  if (
+    current?.account &&
+    (current.account.personId !== account?.personId ||
+      current.account.organizationId !== account?.organizationId)
+  )
+    return deny();
+  return current;
+}
+
+export async function assertDEntryCutoverOpen(
+  lane: 'legacy' | 'account',
+  account?: Account,
+) {
   await getDatabase().begin(async (tx) => {
-    await assertDEntryCutoverAdmission(tx, lane);
+    await assertDEntryCutoverAdmission(tx, lane, account);
+  });
+}
+
+/** Inert startup only. Every request and dispatch still needs its account. */
+export async function assertDEntryCutoverHostStartup(
+  lane: 'legacy' | 'account',
+) {
+  await getDatabase().begin(async (tx) => {
+    await assertLane(tx, lane);
   });
 }
 
 /** Keep the release fence held across one native write and its PG projection. */
 export function runDEntryCutoverWrite<T>(
-  lane: 'legacy' | 'account',
+  subject: 'legacy' | Account,
   signal: AbortSignal,
   operation: (
     assertCurrent: (probe: AbortSignal) => Promise<void>,
@@ -89,7 +125,9 @@ export function runDEntryCutoverWrite<T>(
   return withDedicatedCallerTransaction(
     getDatabase(),
     async (tx) => {
-      await assertDEntryCutoverAdmission(tx, lane);
+      if (subject === 'legacy')
+        await assertDEntryCutoverAdmission(tx, 'legacy');
+      else await assertDEntryCutoverAdmission(tx, 'account', subject);
       signal.throwIfAborted();
       return operation(async (probe) => {
         signal.throwIfAborted();
@@ -123,7 +161,10 @@ export function withDEntryAccountWorkDisk<T>(
     active.throwIfAborted();
     await tx`set local lock_timeout='500ms'`;
     await tx`set local statement_timeout='1500ms'`;
-    await assertDEntryCutoverAdmission(tx, 'account');
+    await assertDEntryCutoverAdmission(tx, 'account', {
+      personId: binding.personId,
+      organizationId: binding.organizationId,
+    });
     if (provision) {
       const [lock] = await tx<{ locked: boolean }[]>`
         select pg_try_advisory_xact_lock(hashtextextended(
@@ -212,7 +253,7 @@ export function createDEntryCutoverGateStore(db = getDatabase()) {
           activation: receipt,
         };
         await tx`update allrice_settings set value=${tx.json(gate)}
-          where scope_type='system' and key=${key}`;
+          where scope_type='system' and scope_id is null and key=${key}`;
         return gate;
       });
     },

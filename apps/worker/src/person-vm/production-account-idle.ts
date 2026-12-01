@@ -129,7 +129,7 @@ export function createProductionAccountIdle(input: {
 
       transitions.add(personId);
       try {
-        return await runDEntryCutoverWrite('account', signal, (assertRelease) =>
+        return await runDEntryCutoverWrite(host, signal, (assertRelease) =>
           input.store.withLease(
             personId,
             { now, ttlMs: input.leaseTtlMs },

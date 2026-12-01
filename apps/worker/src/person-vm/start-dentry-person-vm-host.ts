@@ -1,5 +1,5 @@
 import {
-  assertDEntryCutoverOpen,
+  assertDEntryCutoverHostStartup,
   DataAccessError,
   getDatabase,
   readDEntryCutoverState,
@@ -32,7 +32,7 @@ export async function startDEntryPersonVmHost<
 ): Promise<T> {
   async function assertCurrent() {
     signal.throwIfAborted();
-    await assertDEntryCutoverOpen(lane);
+    await assertDEntryCutoverHostStartup(lane);
     signal.throwIfAborted();
   }
 

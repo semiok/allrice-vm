@@ -430,7 +430,7 @@ export function createStageAAccountRuntime(input: {
   }
 
   async function runningControl(binding: PersonVmBinding, signal: AbortSignal) {
-    if (requireCutover) await assertDEntryCutoverOpen('account');
+    if (requireCutover) await assertDEntryCutoverOpen('account', binding);
     await assertPhysical(binding, signal);
     const row = await store.read(binding.personId);
     if (

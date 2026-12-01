@@ -1423,11 +1423,13 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
   it('keeps cutover frozen on an invalid proof and excludes legacy and account writers in opposite generations', async () => {
     const db = fixture.db;
     const gate = createDEntryCutoverGateStore(db);
-    const check = (lane: 'account' | 'legacy') =>
+    const pilot = { organizationId: randomUUID(), personId: randomUUID() };
+    const check = (lane: 'account' | 'legacy', account?: typeof pilot) =>
       db.begin(async (tx) => {
-        await assertDEntryCutoverAdmission(tx, lane);
+        await assertDEntryCutoverAdmission(tx, lane, account);
       });
     const plan = {
+      account: pilot,
       cutoverId: randomUUID(),
       generation: '41',
       fence: randomUUID(),
@@ -1508,7 +1510,23 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
     await expect(
       gate.openOnce(plan, receipt, async () => receipt),
     ).resolves.toMatchObject({ state: 'new-open' });
-    await expect(check('account')).resolves.toBeUndefined();
+    await expect(check('account', pilot)).resolves.toBeUndefined();
+    for (const other of [
+      undefined,
+      { ...pilot, personId: randomUUID() },
+      { ...pilot, organizationId: randomUUID() },
+    ]) {
+      await expect(check('account', other)).rejects.toMatchObject({
+        code: 'authorization_denied',
+      });
+    }
+    await expect(
+      gate.openOnce(
+        { ...plan, account: { ...pilot, personId: randomUUID() } },
+        receipt,
+        async () => receipt,
+      ),
+    ).rejects.toMatchObject({ code: 'authorization_denied' });
     const fresh = { close: vi.fn(async () => {}) };
     await expect(
       startCurrentDEntryPersonVmHost(signal(), selectLane),

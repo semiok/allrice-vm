@@ -395,7 +395,7 @@ export function createDEntryTaskQueue(
     const input = DEntryTaskEnqueueSchema.parse(submitted);
     return transaction(async (tx) => {
       if (options.requireCutover)
-        await assertDEntryCutoverAdmission(tx, 'account');
+        await assertDEntryCutoverAdmission(tx, 'account', address);
       const origin = await readDEntryEmployeeSessionOrigin(address, tx);
       if (!origin || origin.binding.parentNativeSessionId !== null)
         return deny();
@@ -769,7 +769,7 @@ export function createDEntryTaskQueue(
       const taskId = UuidSchema.parse(id);
       return transaction(async (tx) => {
         if (options.requireCutover)
-          await assertDEntryCutoverAdmission(tx, 'account');
+          await assertDEntryCutoverAdmission(tx, 'account', address);
         const [row] = await tx<
           Pick<Row, 'workspace_id' | 'state' | 'native_message_id'>[]
         >`

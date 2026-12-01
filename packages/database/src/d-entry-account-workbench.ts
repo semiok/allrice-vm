@@ -39,7 +39,7 @@ export async function openDEntryAccountThread(
   const identity = await requireDEntryNativeIdentity(context, selection);
   const scope = { ...context, workspaceId: identity.workspaceId };
   const { threadId } = await getDatabase().begin(async (tx) => {
-    await assertDEntryCutoverAdmission(tx, 'account');
+    await assertDEntryCutoverAdmission(tx, 'account', identity);
     if (
       !(await readContentPrincipal(scope, tx, 'update_user'))?.writable ||
       !hasDEntryPersonRelease(await readDEntryReleasePolicy(tx, true), identity)

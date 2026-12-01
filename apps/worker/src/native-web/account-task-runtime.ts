@@ -103,7 +103,7 @@ export function createAccountTaskRuntime(input: {
             error.code === 'authorization_denied'
           ))
             throw error;
-          await assertDEntryCutoverOpen('account');
+          await assertDEntryCutoverOpen('account', input.host);
         }
       }
     } catch (error) {
