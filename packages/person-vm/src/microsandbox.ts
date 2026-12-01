@@ -709,21 +709,28 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
         binding,
         verified,
         signal,
-        async (active) => {
+        async (active, assertCustody) => {
+          // Disk custody holds a shared VM row lock. Mount probes must use
+          // that transaction's fence. Renewing the outer startup lease here
+          // writes the same row on another connection.
+          const probeAccount = account && {
+            ...account,
+            scope: { ...account.scope, assertCurrent: assertCustody },
+          };
           const targets = mounts.map((mount) => mount.guest);
           if (verified.launch?.workDisk) targets.push('/');
           let report = await this.readLiveMountReport(
             binding,
             active,
             targets,
-            account,
+            probeAccount,
           );
           if (verified.launch?.workDisk && guestHasA2PrivateMount(report))
             report = await this.readLiveMountReport(
               binding,
               active,
               [...targets, LINUX_EMPLOYEE_GUEST.private],
-              account,
+              probeAccount,
             );
           if (account?.requirePrivateMount && !guestHasA2PrivateMount(report))
             throw new PersonVmError('PROVIDER_FAILED');
@@ -750,11 +757,14 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     binding: PersonVmBinding,
     artifact: Awaited<ReturnType<MicrosandboxPersonVm['artifact']>>,
     signal: AbortSignal,
-    operation: (active: AbortSignal) => Promise<T>,
+    operation: (
+      active: AbortSignal,
+      assertCurrent: () => Promise<void>,
+    ) => Promise<T>,
     paths = this.homes.get(binding.vmId),
   ) {
     const owner = this.options.launch?.workDisk;
-    if (!owner) return operation(signal);
+    if (!owner) return operation(signal, async () => signal.throwIfAborted());
     const disk = artifact?.launch?.workDisk;
     if (!disk || !paths) throw new PersonVmError('PROVIDER_FAILED');
     return withVerifiedPersonVmWorkDisk(

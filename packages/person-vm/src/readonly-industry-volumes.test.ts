@@ -13,11 +13,11 @@ import {
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { realpath } from 'node:fs/promises';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { MicrosandboxPersonVm } from './microsandbox.ts';
 import { PersonVmError } from './contract.ts';
 import { PersonVmService } from './person-vm.ts';
-import { context, harness } from './test-support.ts';
+import { context, currentReceipt, harness } from './test-support.ts';
 import {
   assertLaunchImagePlatform,
   assertNoUnsealedNativeMounts,
@@ -643,6 +643,7 @@ it.each([
   'legacy',
   'with work disk',
   'work disk replaced during pull',
+  'account attestation uses the disk custody fence',
 ] as const)(
   'guards native startup and cleans up failed readiness: %s',
   checkFailedStartupCleanup,
@@ -685,7 +686,11 @@ it('requires the sealed writable work disk before attesting an account Guest', a
 });
 
 async function checkFailedStartupCleanup(
-  scenario: 'legacy' | 'with work disk' | 'work disk replaced during pull',
+  scenario:
+    | 'legacy'
+    | 'with work disk'
+    | 'work disk replaced during pull'
+    | 'account attestation uses the disk custody fence',
 ) {
   const withWork = scenario !== 'legacy';
   const replaceWork = scenario === 'work disk replaced during pull';
@@ -827,6 +832,36 @@ async function checkFailedStartupCleanup(
       }
     },
   });
+  if (scenario === 'account attestation uses the disk custody fence') {
+    const binding = { ...accountVm(), organizationId: rc.organizationId };
+    const disk = { vmId: binding.vmId, tier: 'warm' as const };
+    await h.disk.create(disk, signal);
+    await h.disk.attach(disk, signal);
+    await native.prepare(binding, home, signal);
+    await expect(
+      native.create(binding, currentReceipt(binding), signal),
+    ).rejects.toMatchObject(failure);
+    expect(state).toBe('Running');
+    seen.length = 0;
+    vi.spyOn(native, 'requireAccountLaunchProfile').mockReturnValue(f.selected);
+    const renew = vi.fn(async () => {
+      // Production withCurrent holds FOR SHARE while this lease guard would
+      // UPDATE the same VM row on a separate connection.
+      expect(diskHeld).toBe(false);
+    });
+    await expect(
+      native.attestAccountGuest(
+        { binding, signal, assertCurrent: renew },
+        f.selected,
+        { attachedMount: home, stage: 'before-layout' },
+      ),
+    ).rejects.toMatchObject(failure);
+    // The fixture fails on its deliberately missing Guest proof, after the
+    // detached probe has executed and joined under the custody transaction.
+    expect(seen.slice(-3)).toEqual(['exec', 'wait', 'logs']);
+    expect(renew).toHaveBeenCalled();
+    return;
+  }
   const service = new PersonVmService({ ...h.options, native });
   await expect(
     service.prewarm(rc, { trigger: 'page' }, signal),
