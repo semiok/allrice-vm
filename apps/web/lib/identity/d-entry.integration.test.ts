@@ -4448,6 +4448,7 @@ suite(
                   readSessionsFor: unexpectedOwnerOperation,
                   readAccountControl: unexpectedOwnerOperation,
                   observeAccountPrompt: unexpectedOwnerOperation,
+                  accountMemoryPrompt: unexpectedOwnerOperation,
                   readImmutableGraphFor: unexpectedOwnerOperation,
                   readImmutableBundleFor: unexpectedOwnerOperation,
                   readNativeRootWakeFor: unexpectedOwnerOperation,
