@@ -1361,11 +1361,15 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               .items.map(({ sessionId }) => sessionId)
               .sort();
           const originalGuestSessions = await guestSessions();
+          const nativeRpcProbe = new AsyncLocalStorage<
+            DEntryPageNativeCall[]
+          >();
           const sendNativeRpc = vi.fn(
             async (
               call: DEntryPageNativeCall,
               signal: AbortSignal,
             ): Promise<DEntryPageNativeResult> => {
+              nativeRpcProbe.getStore()?.push(call);
               signal.throwIfAborted();
               return {
                 kind: 'page',
@@ -2472,11 +2476,17 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               },
               active,
             );
-          const catalogCalls = sendNativeRpc.mock.calls.length;
+          // Browser traffic shares the same owner. Only count guest calls
+          // originating from the direct negative probes below.
+          const rejectedNativeCalls: DEntryPageNativeCall[] = [];
+          const requestRejectedModel = (endpoint: string, args: object) =>
+            nativeRpcProbe.run(rejectedNativeCalls, () =>
+              requestModel(endpoint, args),
+            );
           await expect(
-            requestModel('session/modelCatalog', { unexpected: true }),
+            requestRejectedModel('session/modelCatalog', { unexpected: true }),
           ).rejects.toThrow();
-          const rejected = await requestModel('session/selectModel', {
+          const rejected = await requestRejectedModel('session/selectModel', {
             request: {
               sessionId: roots[0]!.nativeSessionId,
               provider: 'openai-codex',
@@ -2486,27 +2496,42 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           expect(await rejected.json()).toMatchObject({
             result: { ok: false },
           });
-          const foreignModel = await requestModel('session/selectModel', {
-            request: {
-              sessionId: randomUUID(),
-              provider: 'openai-codex',
-              model: 'gpt-6.1-sol',
-            },
-          });
+          const liveCatalogCalls: DEntryPageNativeCall[] = [];
+          const [foreignModel, liveCatalog] = await Promise.all([
+            requestRejectedModel('session/selectModel', {
+              request: {
+                sessionId: randomUUID(),
+                provider: 'openai-codex',
+                model: 'gpt-6.1-sol',
+              },
+            }),
+            nativeRpcProbe.run(liveCatalogCalls, () =>
+              requestModel('session/modelCatalog', {}),
+            ),
+          ]);
           expect(await foreignModel.json()).toMatchObject({
             result: { ok: false },
           });
+          expect(await liveCatalog.json()).toMatchObject({
+            result: { ok: true },
+          });
+          expect(
+            liveCatalogCalls.map(({ endpoint, args }) => ({ endpoint, args })),
+          ).toEqual([{ endpoint: 'session/modelCatalog', args: {} }]);
           const fallbackChoice = {
             model: 'gpt-6.1-sol',
             reasoningEffort: 'high',
           };
-          const fallbackSelection = await requestModel('session/selectModel', {
-            request: {
-              sessionId: roots[1]!.nativeSessionId,
-              provider: 'openai-codex',
-              ...fallbackChoice,
+          const fallbackSelection = await requestRejectedModel(
+            'session/selectModel',
+            {
+              request: {
+                sessionId: roots[1]!.nativeSessionId,
+                provider: 'openai-codex',
+                ...fallbackChoice,
+              },
             },
-          });
+          );
           expect(await fallbackSelection.json()).toMatchObject({
             result: { ok: false },
           });
@@ -2520,7 +2545,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             ),
           ).rejects.toMatchObject({ code: 'authorization_denied' });
           expect(sendFallback).not.toHaveBeenCalled();
-          expect(sendNativeRpc).toHaveBeenCalledTimes(catalogCalls);
+          expect(rejectedNativeCalls).toEqual([]);
           await expect(
             requestModel('session/create', {
               request: {
