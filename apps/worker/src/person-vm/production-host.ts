@@ -874,7 +874,11 @@ export function createProductionPersonVmHost(input: {
         store.diskPoolLocks(diskRoot),
         (event) => {
           console.warn('[person-vm.disk-pool]', event);
-          if (event.event === 'claim-started' || event.event === 'claim-bound')
+          if (
+            event.event === 'claim-started' ||
+            event.event === 'claim-bound' ||
+            (event.event === 'pool-empty' && event.lane === 'foreground')
+          )
             accountDiskPool?.requestRefill();
         },
         providers.diskPool,

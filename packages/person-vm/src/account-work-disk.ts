@@ -96,6 +96,7 @@ async function readImage(
   const hash = createHash('sha256');
   const chunk = Buffer.alloc(chunkSize);
   const zero = Buffer.alloc(chunkSize);
+  let writeBytes = 0n;
   for (let offset = 0; offset < size;) {
     signal.throwIfAborted();
     if (guard) await guard.checkpoint();
@@ -109,7 +110,9 @@ async function readImage(
     const bytes = chunk.subarray(0, bytesRead);
     hash.update(bytes);
     // The source is a sparse disk image. Keep holes in each account copy.
-    if (destination && !bytes.equals(zero.subarray(0, bytesRead))) {
+    const populated = !bytes.equals(zero.subarray(0, bytesRead));
+    if (populated) writeBytes += BigInt(bytesRead);
+    if (destination && populated) {
       if (guard) await guard.beforeWrite(BigInt(bytes.length));
       for (let written = 0; written < bytesRead;) {
         signal.throwIfAborted();
@@ -127,7 +130,7 @@ async function readImage(
     offset += bytesRead;
   }
   signal.throwIfAborted();
-  return hash.digest('hex');
+  return { sha256: hash.digest('hex'), writeBytes };
 }
 
 async function syncDirectory(path: string) {
@@ -285,13 +288,15 @@ export function createAccountWorkDiskProvisioner(
               seedIdentity(actual, seed.templateSha256),
               seed,
             )) &&
-            (await readImage(
-              file,
-              Number(actual.size),
-              signal,
-              undefined,
-              copyGuard,
-            )) !== template.sha256)
+            (
+              await readImage(
+                file,
+                Number(actual.size),
+                signal,
+                undefined,
+                copyGuard,
+              )
+            ).sha256 !== template.sha256)
         )
           invalid();
         await assertMountCurrent();
@@ -324,14 +329,14 @@ export function createAccountWorkDiskProvisioner(
     );
     try {
       await withTemplate(signal, async (source, size) => {
-        const checksum = await readImage(
+        const { sha256 } = await readImage(
           source,
           size,
           signal,
           output,
           copyGuard,
         );
-        if (checksum !== template.sha256) invalid();
+        if (sha256 !== template.sha256) invalid();
         await output.truncate(size);
         await output.sync();
       });
@@ -359,10 +364,11 @@ export function createAccountWorkDiskProvisioner(
   }
 
   return {
-    async verifyTemplate(signal: AbortSignal) {
-      await withTemplate(signal, async (file, size) => {
-        if ((await readImage(file, size, signal)) !== template.sha256)
-          invalid();
+    verifyTemplate(signal: AbortSignal) {
+      return withTemplate(signal, async (file, size) => {
+        const { sha256, writeBytes } = await readImage(file, size, signal);
+        if (sha256 !== template.sha256) invalid();
+        return writeBytes;
       });
     },
 

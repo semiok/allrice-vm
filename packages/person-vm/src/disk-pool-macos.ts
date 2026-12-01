@@ -211,6 +211,7 @@ export class MacosPersonVmDiskPool implements DiskPoolPlatform {
   private readonly stockDisk: ApfsPersonVmDisk;
   private readonly imageCache: PublicImageCache;
   private readonly ledger: DiskPoolLedger;
+  private workSeedBytes?: bigint;
   private readonly accountWork?: ReturnType<
     typeof createAccountWorkDiskProvisioner
   >;
@@ -341,11 +342,14 @@ export class MacosPersonVmDiskPool implements DiskPoolPlatform {
       this.options.image,
       signal,
     );
+    this.workSeedBytes ??= await this.accountWork?.verifyTemplate(signal);
     // Reject a budget too small for the public payload and initial image
     // growth headroom before reserving stock. Actual growth is checked
     // after formatting/mount and around every bounded copy write.
     const initialWindow =
-      roundBytes(seedBytes, sparseImageBandBytes) + 2n * sparseImageBandBytes;
+      roundBytes(seedBytes, sparseImageBandBytes) +
+      roundBytes(this.workSeedBytes ?? 0n, sparseImageBandBytes) +
+      2n * sparseImageBandBytes;
     signal.throwIfAborted();
     if (reserveBytes < initialWindow) throw new DiskPoolBudgetExceeded();
   }

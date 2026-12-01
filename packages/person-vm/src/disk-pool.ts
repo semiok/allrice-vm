@@ -296,9 +296,14 @@ export class PersonVmDiskPool {
             },
           },
         };
-        await this.ledger.append(slot, entry, lock.signal, () =>
-          this.checkClaim(guard, lock),
-        );
+        try {
+          await this.ledger.append(slot, entry, lock.signal, () =>
+            this.checkClaim(guard, lock),
+          );
+        } finally {
+          // Inventory may have changed even when durable readback fails.
+          this.observe({ event: 'claim-started', lane });
+        }
         return { slot: { ...slot, entry, revision: slot.revision + 1 }, entry };
       },
     );
@@ -306,7 +311,6 @@ export class PersonVmDiskPool {
       this.observe({ event: 'pool-empty', lane });
       return false;
     }
-    this.observe({ event: 'claim-started', lane });
     const { entry, slot } = binding;
     const finish = (state: 'bound' | 'claim-quarantined') =>
       this.inventory<boolean>(guard.signal, async (lock) => {
@@ -721,14 +725,20 @@ export class PersonVmDiskPool {
         if (!retire && !snapshot.slots.some(({ entry }) => vacant(entry)))
           return 'retry';
         if (await foregroundStarting()) return delayed();
-        try {
-          if (!excess) {
+        if (!excess) {
+          try {
             await options.platform.assertSourceFitsReserve?.(
               options.reserveBytes,
               active,
             );
-            if (await foregroundStarting()) return delayed();
+          } catch (error) {
+            if (!(error instanceof DiskPoolBudgetExceeded)) throw error;
+            this.capacityDeferred(error.capacity);
+            return 'settled';
           }
+          if (await foregroundStarting()) return delayed();
+        }
+        try {
           if (retire?.entry?.state === 'ready') {
             await this.retireStock(
               retire,
