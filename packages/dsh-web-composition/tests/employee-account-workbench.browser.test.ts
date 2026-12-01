@@ -74,6 +74,7 @@ declare global {
       selections: { threadId: string; at: number }[];
       setTheme(mode: 'light' | 'dark'): void;
       openMain(): void;
+      openFiles(): void;
       cancelNavigation(): void;
       inspect(): unknown;
       generation(): number | null;
@@ -1288,6 +1289,28 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     _context: typeof context,
                     signal: AbortSignal,
                   ) => signal.throwIfAborted(),
+                  async listWorkspaceDirectory(
+                    _login: typeof context,
+                    id: string,
+                    path: string,
+                    signal: AbortSignal,
+                  ) {
+                    signal.throwIfAborted();
+                    const row = roots.find(
+                      ({ nativeSessionId }) => nativeSessionId === id,
+                    );
+                    if (!row) throw Error('Unexpected file listing root');
+                    const result = await sendNativeRpc(
+                      {
+                        kind: 'page',
+                        scopeId: randomUUID(),
+                        endpoint: 'workspaceFiles/list',
+                        args: { workspaceFileScopeId: id, path },
+                      },
+                      signal,
+                    );
+                    return result.value;
+                  },
                   task: runtime,
                   owner: {
                     acquirePrincipal() {
@@ -1338,7 +1361,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               task: runtime,
               async rpc(login, input, signal) {
                 const { endpoint, envelope } = input;
-                if (endpoint === 'session/modelCatalog')
+                if (
+                  endpoint === 'session/modelCatalog' ||
+                  endpoint === 'workspaceFiles/list'
+                )
                   return modelCarrier!.rpc(login, input, signal);
                 const result = await page.request.post(
                   host.origin + '/api/' + endpoint,
@@ -1366,7 +1392,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 throw Error('Native fixture bundle unavailable');
               return new Uint8Array(await result.body());
             },
-            async mux({ incoming, send, signal }) {
+            async mux({ incoming, send, signal, current, publish }) {
               const native = new nativeConnect(
                 host.origin.replace('http:', 'ws:') + '/api/remote.mux',
                 {
@@ -1387,6 +1413,45 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   for await (const frame of incoming) {
                     if (frame.type === 'open' && frame.endpoint === '$events')
                       eventStreams.add(frame.streamId);
+                    if (
+                      frame.type === 'open' &&
+                      frame.endpoint === 'workspaceFiles/changes'
+                    ) {
+                      // The stock sidebar must use its own manual fallback
+                      // when the production account carrier refuses a watch.
+                      const settled = Promise.withResolvers<void>();
+                      let responded = false;
+                      const stop = () => settled.resolve();
+                      signal.addEventListener('abort', stop, { once: true });
+                      try {
+                        await modelCarrier!.mux({
+                          signal,
+                          current,
+                          publish,
+                          incoming: (async function* () {
+                            yield frame;
+                            await settled.promise;
+                          })(),
+                          async send(value) {
+                            const frame = JSON.parse(value);
+                            expect(frame).toMatchObject({
+                              type: 'error',
+                              error: {
+                                code: 'workspace-file/watch-unsupported',
+                              },
+                            });
+                            await send(value);
+                            responded = true;
+                            settled.resolve();
+                          },
+                        });
+                      } catch (error) {
+                        if (!responded && !signal.aborted) throw error;
+                      } finally {
+                        signal.removeEventListener('abort', stop);
+                      }
+                      continue;
+                    }
                     await new Promise<void>((resolve, reject) =>
                       native.send(JSON.stringify(frame), (error?: Error) =>
                         error ? reject(error) : resolve(),
@@ -1651,6 +1716,21 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           );
           const initialGeneration = await generation.jsonValue();
           expect(eventReadyFrames).toHaveLength(1);
+          await editor(roots[0]!).focus();
+          await page.evaluate(() => window.__a6Observed!.openFiles());
+          await visibleText(page, 'a-workspace-note.txt');
+          expect(
+            await page
+              .getByText('b-workspace-note.txt', { exact: true })
+              .count(),
+          ).toBe(0);
+          const files = join(host.root, 'fixture-plugin', 'employee-a');
+          await writeFile(
+            join(files, 'second-note.txt'),
+            'File added after the first list',
+          );
+          await page.getByRole('button', { name: /重新读取|Reload/ }).click();
+          await visibleText(page, 'second-note.txt');
           // The actual rc.2 menu should receive its catalog through the
           // account carrier. Catalog ingress confers no write authority.
           await page

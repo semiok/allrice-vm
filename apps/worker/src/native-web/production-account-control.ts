@@ -23,6 +23,7 @@ import {
   readPersonVmWakeRoster,
   recordDEntryA2Write,
   requireDEntryNativeIdentity,
+  withDEntryBusinessAuthority,
   type DEntryAccountHostStore,
   type DEntryTaskClaim,
 } from '@allrice/database';
@@ -66,6 +67,11 @@ import {
   type NativeWebModelAdapter,
 } from './launch.js';
 import { openNativeWebOwner, type NativeWebOwner } from './owner.js';
+
+import {
+  accountDirectoryReply,
+  accountDirectoryPath,
+} from './account-workspace-sidebar.js';
 
 const home = '/var/lib/allrice/host-private/dsh';
 const denied = () => new DataAccessError('authorization_denied');
@@ -1342,6 +1348,44 @@ export function createProductionStageAAccountControl(input: {
         owner,
         revoked: guest.revoked,
         sessions: guest.sessions,
+        async listWorkspaceDirectory(
+          context: RequestContext,
+          rootSessionId: string,
+          path: string,
+          signal: AbortSignal,
+        ) {
+          await assertCurrent(context, signal);
+          const authorizePath = () =>
+            withDEntryBusinessAuthority(
+              {
+                address: address(entry, rootSessionId),
+                host: entry.host,
+                source: { kind: 'human', context },
+              },
+              signal,
+              async ({ origin }, tx) => {
+                await assertDEntryA2WriteOpen(tx, origin.session);
+                return accountDirectoryPath(origin.session.cwd, path);
+              },
+              (run) => input.store.withWriter(entry.host, ({ tx }) => run(tx)),
+            );
+          const relative = await authorizePath();
+          const listing = accountDirectoryReply.parse(
+            await call(
+              entry,
+              'list-workspace-files',
+              { id: rootSessionId, path: relative },
+              signal,
+            ),
+          );
+          if (
+            ('path' in listing && listing.path !== relative) ||
+            (await authorizePath()) !== relative
+          )
+            throw denied();
+          await assertCurrent(context, signal);
+          return listing;
+        },
         employeeWorkspace: guest.employeeWorkspace,
         task: taskRuntime(entry, guest, owner),
         assertCurrent,

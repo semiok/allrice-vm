@@ -307,6 +307,7 @@ export async function pinLinuxEmployeeWorkspace(
   cwd: string,
   uid: number,
   signal: AbortSignal,
+  useEnrolledDirectory = false,
 ) {
   signal.throwIfAborted();
   const flags =
@@ -320,9 +321,13 @@ export async function pinLinuxEmployeeWorkspace(
       stat.mode & 0o7077n
     )
       denyLinuxEmployee('pinned workspace ownership');
-    await inspectWorkspaceTree(root.fd, uid, signal);
+    const identity = stat.dev + ':' + stat.ino;
+    // Account enrollment already audited ownership and link counts. The
+    // directory-only primitive only reads names and unfollowed entry types.
+    if (!useEnrolledDirectory || enrolledAccountRoots.get(cwd) !== identity)
+      await inspectWorkspaceTree(root.fd, uid, signal);
     signal.throwIfAborted();
-    return { root, identity: stat.dev + ':' + stat.ino };
+    return { root, identity };
   } catch (error) {
     await root.close();
     throw error;

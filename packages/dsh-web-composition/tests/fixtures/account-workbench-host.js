@@ -68,6 +68,11 @@ export function apply(ctx) {
       for (const employee of ['a', 'b']) {
         const cwd = join(fixture, 'employee-' + employee);
         await mkdir(cwd);
+        await writeFile(
+          join(cwd, employee + '-workspace-note.txt'),
+          'Visible file',
+        );
+        await mkdir(join(cwd, 'notes'));
         const workspace = await ctx.workspaceRegistry.create(
           cwd,
           '员工 ' + employee,
