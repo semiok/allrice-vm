@@ -1538,11 +1538,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   async uploadAttachment(
                     _login: typeof context,
                     { sessionId, name }: { sessionId: string; name?: string },
-                    data: AsyncIterable<Uint8Array>,
+                    data: (intake: AbortSignal) => AsyncIterable<Uint8Array>,
                     signal: AbortSignal,
                   ) {
                     const chunks: Uint8Array[] = [];
-                    for await (const chunk of data) chunks.push(chunk);
+                    for await (const chunk of data(signal)) chunks.push(chunk);
                     signal.throwIfAborted();
                     const url = new URL(
                       '/api/session/uploadFileBinary',
