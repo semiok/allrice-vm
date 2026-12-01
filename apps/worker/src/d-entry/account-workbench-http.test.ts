@@ -297,12 +297,29 @@ it('joins a stalled upload when access to its document is withdrawn', async (t) 
 
 it('admits large prompt envelopes while keeping the ordinary RPC budget', async (t) => {
   const f = await fixture(t);
-  const envelope = JSON.stringify({ content: 'x'.repeat(2 * 1024 * 1024) });
-  expect(
-    (await f.post('rpc', { endpoint: 'session/prompt', envelope })).status,
-  ).toBe(200);
-  expect(
-    (await f.post('rpc', { endpoint: 'session/page', envelope })).status,
-  ).toBe(400);
+  function post(endpoint: 'session/prompt' | 'session/page') {
+    const request = {
+      sessionId: randomUUID(),
+      requestId: randomUUID(),
+      content: [
+        {
+          type: 'image',
+          mediaType: 'image/png',
+          data: 'A'.repeat(2 * 1024 * 1024),
+        },
+      ],
+    };
+    return f.post('rpc', {
+      endpoint,
+      envelope: JSON.stringify({
+        type: 'client-request',
+        rpcId: randomUUID(),
+        method: endpoint,
+        payload: { args: { request } },
+      }),
+    });
+  }
+  expect((await post('session/prompt')).status).toBe(200);
+  expect((await post('session/page')).status).toBe(400);
   expect(f.rpc).toHaveBeenCalledOnce();
 });

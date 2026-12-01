@@ -522,6 +522,7 @@ export async function apply(ctx: Context, config: Configuration) {
       }
     },
   });
+  const uploading = new Set<string>();
   ctx.connection.fetch.register({
     path: '/api/allrice-account/attachment',
     methods: ['POST'],
@@ -573,6 +574,9 @@ export async function apply(ctx: Context, config: Configuration) {
           reader.releaseLock();
         }
       }
+      if (uploading.has(operationId))
+        return new Response(null, { status: 409 });
+      uploading.add(operationId);
       try {
         await observeWrite('begin-attachment', id, operationId, signal);
         const value = await ctx.fileUploads.uploadStream({
@@ -596,11 +600,15 @@ export async function apply(ctx: Context, config: Configuration) {
         );
         return Response.json({ ok: true, value });
       } finally {
-        await submitAccountWriteReceipt(
-          (active) =>
-            observeWrite('finish-attachment', id, operationId, active),
-          closing.signal,
-        );
+        try {
+          await submitAccountWriteReceipt(
+            (active) =>
+              observeWrite('finish-attachment', id, operationId, active),
+            closing.signal,
+          );
+        } finally {
+          uploading.delete(operationId);
+        }
       }
     },
   });

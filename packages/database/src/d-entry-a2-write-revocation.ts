@@ -206,7 +206,6 @@ export async function finishDEntryA2Write(
   jobId: string,
   nativeSessionId: string,
   operationId: string,
-  mayNotHaveStarted = false,
 ): Promise<void> {
   const [finished] = await tx`update allrice_d_entry_a2_write_operations
     set finished_at=coalesce(finished_at, clock_timestamp()),
@@ -214,7 +213,7 @@ export async function finishDEntryA2Write(
     where operation_id=${operationId} and native_session_id=${nativeSessionId}
       and ${hostScope(tx, host, jobId)}
     returning operation_id`;
-  if (!finished && !mayNotHaveStarted) return denied();
+  if (!finished) return denied();
 }
 
 /** A3 verifies the latest acknowledged Host and positive physical stop

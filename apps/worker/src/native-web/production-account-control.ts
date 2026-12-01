@@ -526,6 +526,8 @@ export function createProductionStageAAccountControl(input: {
           throw new AggregateError(failures, 'D_ENTRY_ACCOUNT_GUEST_UNJOINED');
         if (entries.get(entry.host.personId) === entry)
           entries.delete(entry.host.personId);
+        for (const [id, grant] of uploads)
+          if (grant.entry === entry) uploads.delete(id);
       })();
     }
     await entry.retiring;
@@ -822,16 +824,25 @@ export function createProductionStageAAccountControl(input: {
           ];
           // Native staged receipts are one-use and live-Session scoped. Loss
           // during queueing requires a fresh upload. No prompt was dispatched.
-          const staged = z
-            .boolean()
-            .parse(
-              await call(
-                entry,
-                'has-attachment-receipts',
-                { id: binding.nativeSessionId, receipts },
-                signal,
-              ),
-            );
+          let staged = false;
+          if (receipts.length <= 32) {
+            try {
+              staged = z
+                .boolean()
+                .parse(
+                  await call(
+                    entry,
+                    'has-attachment-receipts',
+                    { id: binding.nativeSessionId, receipts },
+                    signal,
+                  ),
+                );
+            } catch {
+              // This read-only check cannot have offered the input to DSH.
+              // Settle the exact attempt as unsent instead of keeping quota.
+              staged = false;
+            }
+          }
           if (!staged) {
             return {
               kind: 'not-accepted',
@@ -1146,18 +1157,33 @@ export function createProductionStageAAccountControl(input: {
               if (grant.entry !== entry || grant.sessionId !== id)
                 throw denied();
               grant.settling = true;
-              await Promise.allSettled(grant.begin ? [grant.begin] : []);
+              const [begin] = await Promise.allSettled(
+                grant.begin ? [grant.begin] : [],
+              );
+              if (begin?.status === 'fulfilled') {
+                await getDatabase().begin((tx) =>
+                  finishDEntryA2Write(
+                    tx,
+                    entry.host,
+                    job.jobId,
+                    id,
+                    body.args.operationId,
+                  ),
+                );
+              }
+              uploads.delete(body.args.operationId);
+            } else if (!attachment) {
+              if (grant) throw denied();
+              await getDatabase().begin((tx) =>
+                finishDEntryA2Write(
+                  tx,
+                  entry.host,
+                  job.jobId,
+                  id,
+                  body.args.operationId,
+                ),
+              );
             }
-            await getDatabase().begin((tx) =>
-              finishDEntryA2Write(
-                tx,
-                entry.host,
-                job.jobId,
-                body.args.id,
-                body.args.operationId,
-                attachment,
-              ),
-            );
             active.throwIfAborted();
             response.writeHead(204).end();
             return;
@@ -1213,6 +1239,7 @@ export function createProductionStageAAccountControl(input: {
           if (!latest) throw denied();
           let value = latest.binding;
           if (body.command === 'begin-a2-write') {
+            if (uploads.has(body.args.operationId)) throw denied();
             await input.store.withWriter(entry.host, ({ tx }) =>
               recordDEntryA2Write(
                 tx,
@@ -1500,8 +1527,10 @@ export function createProductionStageAAccountControl(input: {
             grant.settling = true;
             // Keep the grant until registration commits or fails. A receipt
             // can race the original caller losing its HTTP connection.
-            await Promise.allSettled(grant.begin ? [grant.begin] : []);
-            uploads.delete(operationId);
+            const [begin] = await Promise.allSettled(
+              grant.begin ? [grant.begin] : [],
+            );
+            if (begin?.status !== 'fulfilled') uploads.delete(operationId);
           }
         },
         task: taskRuntime(entry, guest, owner),
