@@ -166,6 +166,7 @@ export function createStageAAccountRuntime(input: {
   /** A4/A5 supply the joined native and business admission facts. */
   recover?: DEntryAccountHostProcessPort['recover'];
   restoreEgress?(binding: PersonVmBinding, signal: AbortSignal): Promise<void>;
+  stopUnlaunchedFirstHost?(binding: PersonVmBinding): Promise<void>;
   withIdleFence?: DEntryAccountHostProcessPort['withIdleFence'];
 }) {
   const requireCutover = input.requireCutover ?? !input.accountStore;
@@ -198,6 +199,11 @@ export function createStageAAccountRuntime(input: {
 
   const closing = new AbortController();
   const lifetime = AbortSignal.any([input.lifetime, closing.signal]);
+  const emptyPhysical = new Map<string, PersonVmBinding>();
+  function ownsEmptyPhysical(binding: PersonVmBinding) {
+    const tracked = emptyPhysical.get(binding.personId);
+    return tracked !== undefined && sameDEntryAccountVm(tracked, binding);
+  }
 
   function physicalScope(
     binding: PersonVmBinding,
@@ -244,6 +250,7 @@ export function createStageAAccountRuntime(input: {
         active: AbortSignal,
         tx?: Parameters<typeof isDEntryFirstEmployee>[3],
       ) {
+        emptyAccount = true;
         if (
           context?.actor.type !== 'user' ||
           context.actor.id !== host.personId ||
@@ -257,7 +264,6 @@ export function createStageAAccountRuntime(input: {
           ))
         )
           throw new PersonVmError('AUTHORIZATION_DENIED');
-        emptyAccount = true;
       }
       let acknowledged: string | null = null;
       let dispatched = false;
@@ -328,6 +334,7 @@ export function createStageAAccountRuntime(input: {
         )
           return unavailable();
         input.control.adopt?.(host, job, signal);
+        if (ownsEmptyPhysical(host)) emptyPhysical.delete(host.personId);
         return (await exactControl(host, job.jobId, signal))
           ? { kind: 'ready', host, jobId: job.jobId }
           : { kind: 'waiting' };
@@ -336,6 +343,22 @@ export function createStageAAccountRuntime(input: {
         // be abandoned without a native job or physical stop receipt.
         if (!dispatched) {
           input.control.abandonUnlaunched?.(host);
+          if (ownsEmptyPhysical(host)) {
+            // Keep the original no-job Host reservation until physical stop
+            // joins. A competing acquire can only observe this generation.
+            if (!input.stopUnlaunchedFirstHost) return unavailable();
+            try {
+              await input.stopUnlaunchedFirstHost(host);
+            } catch (cleanup) {
+              throw new PersonVmError('CLEANUP_INCOMPLETE', {
+                cause: new AggregateError([cause, cleanup]),
+              });
+            }
+          } else if (emptyAccount) {
+            // No local physical proof. Leave the reservation in place for
+            // exact stop/readback rather than recycling an unowned binding.
+            throw cause;
+          }
           await store.confirmStopped({
             kind: 'launch-fenced',
             host,
@@ -539,7 +562,6 @@ export function createStageAAccountRuntime(input: {
       const employeeIds = web.receipt.endpoints.map(
         ({ employeeInstanceId }) => employeeInstanceId,
       );
-      if (!employeeIds.length) return;
       const job = await scope.launch({
         executable: '/usr/local/bin/node',
         args: [
@@ -562,6 +584,7 @@ export function createStageAAccountRuntime(input: {
       });
       if (exit.exitCode !== 0 || exit.timedOut) return unavailable();
       await scope.assertCurrent();
+      if (!employeeIds.length) emptyPhysical.set(binding.personId, binding);
     },
     async afterAccountPhysicalStart(binding, check, signal, context) {
       await check(signal);
@@ -595,8 +618,10 @@ export function createStageAAccountRuntime(input: {
           );
       }
     },
-    retireAfterNativeStop: (binding, signal) =>
-      input.control.retireAfterPhysicalStop(binding, signal),
+    async retireAfterNativeStop(binding, signal) {
+      await input.control.retireAfterPhysicalStop(binding, signal);
+      if (ownsEmptyPhysical(binding)) emptyPhysical.delete(binding.personId);
+    },
     async assertScheduledReady(binding, signal) {
       const port = await runningControl(binding, signal);
       await port.assertScheduledReady(signal);
@@ -764,9 +789,12 @@ export function createStageAAccountPersonVm(
     native: vm.native,
     vmStore: vm.store,
     disk: vm.disk,
+    stopUnlaunchedFirstHost: (binding): Promise<void> =>
+      service.shutdownOwned(binding),
   });
+  const service = new PersonVmService({ ...vm, runtime: assembly.runtime });
   return {
     ...assembly,
-    service: new PersonVmService({ ...vm, runtime: assembly.runtime }),
+    service,
   };
 }

@@ -142,6 +142,15 @@ export function EmployeeAccountInitialSetup({
           ...fields,
         }),
       });
+      if (response.status === 401 || response.status === 403) {
+        signal.throwIfAborted();
+        window.location.replace(
+          response.status === 401
+            ? '/login?' + new URLSearchParams({ next: '/chatflow/4.0' })
+            : '/chatflow/4.0?openError=denied',
+        );
+        controller.abort();
+      }
       if (!response.ok) throw Error('Account setup unavailable');
       return accountFirstEntryResult.parse(await response.json());
     }

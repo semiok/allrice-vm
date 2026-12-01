@@ -405,12 +405,8 @@ async function prepareAccountWorkspace(
 /** Provision only under the person VM's exact work volume and root-owned
  * directories. Called by the trusted Guest bootstrap, outside the DSH tool
  * context. The volume and these paths are reserved for the 4.1 layout. */
-export async function provisionLinuxEmployeeLayout(
-  layout: LinuxEmployeeLayout,
-  signal = new AbortController().signal,
-) {
+export function provisionLinuxEmployeeHostLayout(signal: AbortSignal) {
   signal.throwIfAborted();
-  const cwd = employeeGuestDirectory(layout.employeeId);
   const { mounts, work } = requireGuest();
   linuxEmployeeRuntimeMounts(mounts);
   const {
@@ -472,6 +468,15 @@ export async function provisionLinuxEmployeeLayout(
     actual.ino !== backing.ino
   )
     denyLinuxEmployee('private mount provenance');
+  signal.throwIfAborted();
+}
+
+export async function provisionLinuxEmployeeLayout(
+  layout: LinuxEmployeeLayout,
+  signal = new AbortController().signal,
+) {
+  const cwd = employeeGuestDirectory(layout.employeeId);
+  provisionLinuxEmployeeHostLayout(signal);
   checkEmployeeUid(layout);
   await prepareAccountWorkspace(cwd, layout, signal);
 }

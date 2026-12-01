@@ -152,10 +152,22 @@ export function createStageAAccountWorkbenchOwner(input: {
       const start = input.startFirstVm;
       if (!start) throw new DEntryNativeUnavailable();
       if (prior?.state === 'preparing') return { state: prior.state };
-      if (prior && prior.expires > Date.now() && !fields.retry) {
-        if (prior.state === 'failed') return { state: 'failed' };
-        prior.logins.add(login);
-        return { state: 'ready', proofId: prior.proofId };
+      if (prior && prior.expires > Date.now()) {
+        if (prior.ready) {
+          const current = fields.retry
+            ? await firstHost(context, caller).catch(() => null)
+            : prior.ready;
+          caller.throwIfAborted();
+          if (setups.get(key) !== prior) return { state: 'preparing' };
+          if (
+            current &&
+            sameDEntryAccountHost(current.host, prior.ready.host) &&
+            current.jobId === prior.ready.jobId
+          ) {
+            prior.logins.add(login);
+            return { state: 'ready', proofId: prior.proofId };
+          }
+        } else if (!fields.retry) return { state: 'failed' };
       }
       const attempt: NonNullable<typeof prior> = {
         state: 'preparing',

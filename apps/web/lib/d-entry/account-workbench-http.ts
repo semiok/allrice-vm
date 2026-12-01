@@ -107,9 +107,12 @@ export async function controlAccountWorkbench(
         const fields = accountFirstEntryRequest.parse(await request.json());
         if (
           request.headers.get('x-allrice-expected-session-id') !==
-            input.context.sessionId ||
-          (input.context.workspaceId &&
-            input.context.workspaceId !== fields.workspaceId)
+          input.context.sessionId
+        )
+          throw new DataAccessError('authentication_required');
+        if (
+          input.context.workspaceId &&
+          input.context.workspaceId !== fields.workspaceId
         )
           throw new DataAccessError('authorization_denied');
         const result = await readDEntryWorkerJson(
