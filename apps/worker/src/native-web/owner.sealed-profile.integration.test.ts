@@ -80,7 +80,19 @@ it(
       cleanup,
       undefined,
       {
-        accountRestrictions: true,
+        accountHost: true,
+      },
+      {
+        origin: 'http://127.0.0.1:1',
+        capability: 'q'.repeat(43),
+        provider: 'openai-codex',
+        model: 'fixture-codex',
+        modelInfo: {
+          provider: 'openai-codex',
+          id: 'fixture-codex',
+          name: 'fixture-codex',
+          inputModalities: ['text'],
+        },
       },
     );
     const signal = AbortSignal.timeout(15_000);
