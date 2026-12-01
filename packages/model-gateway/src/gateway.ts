@@ -294,10 +294,20 @@ function hasModelPayload(chunk: StreamChunk) {
     case 'text-delta':
     case 'reasoning-delta':
       return chunk.text.trim().length > 0;
-    case 'block-end':
-      return chunk.block.type === 'text' || chunk.block.type === 'reasoning'
-        ? chunk.block.text.trim().length > 0
-        : true;
+    case 'tool-call-delta':
+      return Boolean(
+        chunk.id.trim() || chunk.name?.trim() || chunk.argumentsDelta.trim(),
+      );
+    case 'block-end': {
+      const { block } = chunk;
+      if (block.type === 'text' || block.type === 'reasoning')
+        return block.text.trim().length > 0;
+      if (block.type === 'tool-call')
+        return Boolean(
+          block.id.trim() || block.name.trim() || block.arguments.trim(),
+        );
+      return true;
+    }
     default:
       return true;
   }

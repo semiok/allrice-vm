@@ -8,6 +8,7 @@ import {
   createToolResultMessage,
   LlmError,
   ProviderRequestId,
+  ToolCallId,
   resolveRetryPolicy,
 } from '@deepseek-ai/dsh-llm';
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm';
@@ -1653,7 +1654,7 @@ it('blocks a first model write when the account changes after the attempt is reg
   }
 });
 
-it('rechecks before real content when whitespace and an empty reasoning block come first', async () => {
+it('rechecks after empty text, reasoning, and tool frames before model content', async () => {
   const upstream = await upstreamFixture();
   cleanup.push(upstream.close);
   const native = await nativeProviderFixture(upstream.url);
@@ -1668,11 +1669,28 @@ it('rechecks before real content when whitespace and an empty reasoning block co
         for await (const chunk of native.provider.stream(...args)) {
           if (!framed && chunk.type === 'text-delta') {
             framed = true;
+            yield { type: 'text-delta', index: 99, text: '' };
             yield { type: 'reasoning-delta', index: 100, text: '\n\n' };
             yield {
               type: 'block-end',
               index: 100,
               block: { type: 'reasoning', text: '' },
+            };
+            yield {
+              type: 'tool-call-delta',
+              index: 101,
+              id: ToolCallId(''),
+              argumentsDelta: '',
+            };
+            yield {
+              type: 'block-end',
+              index: 101,
+              block: {
+                type: 'tool-call',
+                id: ToolCallId(''),
+                name: '',
+                arguments: '',
+              },
             };
             await release.promise;
           }
@@ -1701,11 +1719,11 @@ it('rechecks before real content when whitespace and an empty reasoning block co
   cleanup.push(f.close);
   try {
     for await (const chunk of f.adapter.stream(f.input())) {
-      if (chunk.type === 'block-end' && chunk.index === 100) {
+      if (chunk.type === 'block-end' && chunk.index === 101) {
         revoked = true;
         release.resolve();
       }
-      expect(chunk.type).not.toBe('text-delta');
+      if (chunk.type === 'text-delta') expect(chunk.text).toBe('');
       if (chunk.type === 'finish')
         expect(chunk.reason).toMatchObject({
           kind: 'error',
