@@ -1,4 +1,5 @@
 import { createServer } from 'node:http';
+import { setTimeout as delay } from 'node:timers/promises';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import type { readPlatformModelSettings } from '@allrice/database';
 import { createDshGatewayProvider } from '@allrice/model-gateway';
@@ -21,6 +22,7 @@ import { join } from 'node:path';
 import { zstdDecompressSync } from 'node:zlib';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { createProductionCodexRuntime } from './production-codex-runtime.js';
+import { openFollowAuthority } from '../d-entry/follow-authority.js';
 
 const state = vi.hoisted(() => ({
   settings: vi.fn<typeof readPlatformModelSettings>(),
@@ -117,7 +119,10 @@ afterEach(async () => {
   await rm(state.home, { recursive: true, force: true });
 });
 
-async function saveSyntheticGrant(expires = 4102444800000) {
+async function saveSyntheticGrant(
+  expires = 4102444800000,
+  access = 'fixture-access',
+) {
   await writeFile(
     join(state.home, '.credentials.yaml'),
     [
@@ -128,7 +133,7 @@ async function saveSyntheticGrant(expires = 4102444800000) {
       '    kind: grant',
       '    payload:',
       '      type: oauth',
-      '      access: fixture-access',
+      `      access: ${access}`,
       '      refresh: fixture-refresh',
       `      expires: ${expires}`,
     ].join('\n'),
@@ -618,3 +623,171 @@ it('refuses to register retired Codex IDs as new scoped routes', async () => {
     ),
   ).rejects.toMatchObject({ code: 'BINDING_INVALID' });
 });
+
+it.each(['stream', 'memory'] as const)(
+  'does not expire account delivery while preparing the first real Codex %s request',
+  async (kind) => {
+    const marker = 'synthetic account memory index';
+    const access = [
+      'fixture',
+      Buffer.from(
+        JSON.stringify({
+          'https://api.openai.com/auth': {
+            chatgpt_account_id: 'fixture-account',
+          },
+        }),
+      ).toString('base64url'),
+      'fixture-signature',
+    ].join('.');
+    await saveSyntheticGrant(4102444800000, access);
+    const sse = await responsesFixture({
+      codex: true,
+      onRequestBody(body, encoding) {
+        const text = (
+          encoding === 'zstd' ? zstdDecompressSync(body) : body
+        ).toString();
+        expect(JSON.parse(text)).toMatchObject({ model: 'gpt-6.2-sol' });
+        expect(text.includes(marker)).toBe(kind === 'memory');
+        // Direct wire starts the observer before the provider sends any frame.
+        if (kind === 'stream') expect(verify).toHaveBeenCalled();
+      },
+    });
+    const original = globalThis.fetch;
+    vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
+      if (
+        input instanceof Request &&
+        input.url === 'https://chatgpt.com/backend-api/codex/responses'
+      )
+        return original(sse.url, {
+          ...init,
+          method: input.method,
+          headers: input.headers,
+          signal: input.signal,
+        });
+      return original(input, init);
+    });
+    const host = await createProductionCodexRuntime(
+      controller().signal,
+      'account-proof-fixture',
+    );
+    const preparing = deferred();
+    const completePreparation = deferred();
+    let inPreparation = false;
+    const prepareCall: typeof host.llm.prepareCall = async (config, signal) => {
+      inPreparation = true;
+      preparing.resolve();
+      await completePreparation.promise;
+      inPreparation = false;
+      return host.llm.prepareCall(config, signal);
+    };
+    const stopped = controller();
+    let observed: ReturnType<typeof openFollowAuthority> | undefined;
+    const verify = vi.fn(async (signal: AbortSignal) => {
+      // A follow read cannot finish while this retained Host's proof read is
+      // held. The real 950 ms delivery deadline used to abort before intent.
+      if (inPreparation) await completePreparation.promise;
+      signal.throwIfAborted();
+    });
+    const call = modelBinding();
+    const gateway = await gatewayFixture({
+      binding: {
+        ...call,
+        native: { ...call.native, attemptKind: 'assistant' },
+        provider: host.route.provider,
+        model: host.route.model,
+      },
+      provider: createDshGatewayProvider(
+        { prepareCall },
+        host.route,
+        host.transport.fetchOwned,
+        host.transport.beforeDispatch,
+        host.scopeStream,
+      ),
+      authority: {
+        openDelivery() {
+          return {
+            signal: stopped.signal,
+            async close() {
+              const lease = await observed?.catch(() => undefined);
+              await lease?.close();
+            },
+          };
+        },
+        async assertDeliveryObserved(_binding, signal) {
+          observed ??= openFollowAuthority(
+            {
+              subscribe: () => () => {},
+              async observeThroughCommit(active) {
+                active.throwIfAborted();
+              },
+            },
+            signal,
+            verify,
+            {
+              refreshMs: 650,
+              expiresMs: 950,
+              lost: (error) => stopped.abort(error),
+            },
+          );
+          const lease = await observed;
+          while (lease.pending()) await lease.pending();
+          lease.assertCurrent();
+        },
+        async assertCall(_binding, signal) {
+          signal.throwIfAborted();
+        },
+        async authorizeUsage() {
+          throw Error('unexpected usage request');
+        },
+        async confirmOwnerStopped() {
+          throw Error('unexpected reconciliation request');
+        },
+      },
+      ...(kind === 'memory' && {
+        readTrustedContext: async () => marker,
+        async withTrustedContext(_binding, _signal, _authority, dispatch) {
+          await dispatch(marker);
+        },
+      }),
+    });
+    const stream = gateway.collect({
+      ...gateway.input(),
+      messages: [
+        {
+          role: 'user',
+          content: [{ type: 'text', text: '请记录我的合成验收偏好。' }],
+        },
+      ],
+    });
+    try {
+      await preparing.promise;
+      expect(gateway.store.calls.size).toBe(1);
+      expect(gateway.store.rows.size).toBe(0);
+      await delay(1_050);
+      completePreparation.resolve();
+      const chunks = await stream;
+      expect(chunks).toContainEqual(
+        expect.objectContaining({ type: 'text-delta' }),
+      );
+      expect(chunks.at(-1)).toMatchObject({
+        type: 'finish',
+        reason: { kind: 'stop' },
+      });
+      expect(sse.requests).toHaveLength(1);
+      expect([...gateway.store.rows.values()]).toMatchObject([
+        {
+          kind: 'model',
+          protocol: 'openai-responses',
+          outcome: 'closed',
+          httpStatus: 200,
+        },
+      ]);
+      expect(verify).toHaveBeenCalled();
+    } finally {
+      completePreparation.resolve();
+      await Promise.allSettled([stream, gateway.close()]);
+      await Promise.all([sse.close(), host.close()]);
+      vi.unstubAllGlobals();
+    }
+  },
+);

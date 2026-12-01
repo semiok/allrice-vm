@@ -202,6 +202,7 @@ export function createMeteredTransport(options: {
     dispatch: (transaction?: Sql) => Promise<void>,
   ): Promise<void>;
   onPredispatchFailure?: ModelPredispatchFailure;
+  onModelDispatch?(): void;
   activate(): Promise<void>;
 }) {
   const controller = new AbortController();
@@ -514,6 +515,7 @@ export function createMeteredTransport(options: {
             if (!nativeClose.wroteBody)
               throw new ModelGatewayError('AUTHORIZATION_DENIED');
             dispatched = true;
+            options.onModelDispatch?.();
           } catch (error) {
             contextStop.abort(error);
             releaseBody();
@@ -529,6 +531,7 @@ export function createMeteredTransport(options: {
           requestSignal.throwIfAborted();
           authority?.assertCurrent();
           dispatched = true;
+          if (!refreshing) options.onModelDispatch?.();
           response = await send(dispatchInit);
         }
         status = response.status;

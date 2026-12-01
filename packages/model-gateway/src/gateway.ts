@@ -470,7 +470,7 @@ export function createModelGateway(options: {
             active.throwIfAborted();
           } else await assertCurrent(active);
         } catch (error) {
-          reportFailure('delivery-authorization', error);
+          if (!joinedDelivery) reportFailure('delivery-authorization', error);
           throw error;
         }
       };
@@ -520,6 +520,16 @@ export function createModelGateway(options: {
             let terminalReply: StreamChunk | undefined;
             let operationFailure: unknown;
             let operationFailed = false;
+            let deliveryStarted: Promise<void> | undefined;
+            const observeModelDispatch = () => {
+              if (!ownedDelivery || deliveryStarted) return;
+              // Do not spend the delivery lease preparing this request. Start
+              // it when the wire is owned, including a slow first response.
+              deliveryStarted = assertDelivery(signal);
+              void deliveryStarted.catch((error: unknown) => {
+                if (!joinedDelivery) controller.abort(error);
+              });
+            };
             try {
               const received = await readInput(request, signal);
               const kind = binding.native.attemptKind;
@@ -585,6 +595,7 @@ export function createModelGateway(options: {
                 assertCurrent,
                 activate,
                 onPredispatchFailure: reportFailure,
+                onModelDispatch: observeModelDispatch,
                 withScheduledDispatch: options.authority.withScheduledDispatch
                   ? (active, dispatch, transaction) =>
                       options.authority.withScheduledDispatch!(
@@ -659,10 +670,6 @@ export function createModelGateway(options: {
               });
               let terminal:
                 Extract<StreamChunk, { type: 'finish' }> | undefined;
-              // The short lease fences delivery of frames. Starting it before
-              // the first provider read makes slow prepare/registration consume
-              // the browser delivery budget even though there is no frame to send.
-              // Preparation and dispatch still use exact current-call checks.
               let observingFrames = false;
               for (;;) {
                 await assertDelivery(signal, observingFrames);
@@ -811,6 +818,7 @@ export function createModelGateway(options: {
               }
               try {
                 await closeDelivery();
+                await deliveryStarted?.catch(() => {});
               } catch (error) {
                 joined = false;
                 joinFailure ??= error;

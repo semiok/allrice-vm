@@ -7,6 +7,7 @@ import {
   createAssistantMessage,
   createToolResultMessage,
   LlmError,
+  ProviderRequestId,
   resolveRetryPolicy,
 } from '@deepseek-ai/dsh-llm';
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm';
@@ -1361,7 +1362,9 @@ it.each([
       {
         async prepareCall(config) {
           if (stage === 'prepare-call')
-            throw new LlmError(secret, code, { requestId: secret });
+            throw new LlmError(secret, code, {
+              requestId: ProviderRequestId(secret),
+            });
           return {
             config,
             adapterDefaults: {},
