@@ -18,7 +18,6 @@ import {
   Modal,
   SegmentedTabs,
   Tag,
-  TextShimmer,
   MarkdownText,
   MarkdownDelegateProvider,
   writeClipboard,

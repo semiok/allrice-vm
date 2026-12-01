@@ -22,10 +22,7 @@ import {
   type EmployeePluginWriteTarget,
 } from './employee-plugin-carrier-authority';
 import type { EmployeePluginCarrier } from './employee-plugin-carrier';
-import {
-  readEmployeePluginDirectory,
-  readEmployeePluginGrant,
-} from './employee-plugin-carrier-http';
+import { readEmployeePluginDirectory } from './employee-plugin-carrier-http';
 import { createEmployeeBrandMediaClient } from './employee-brand-media-client';
 import {
   EmployeeBrandMediaWorkspace,
@@ -177,7 +174,6 @@ export function EmployeeBrandMediaLauncher({
       employeeInstanceId,
       threadId,
     };
-    setDirectoryReady(false);
     void readEmployeePluginDirectory(scope, current)
       .then(async (modules) => {
         if (current.aborted) return;
@@ -200,14 +196,17 @@ export function EmployeeBrandMediaLauncher({
           valid = false;
           if (current.aborted) return;
           setGrant(null);
-          setDirectoryReady(false);
-          void readEmployeePluginGrant(scope, moduleId, current)
-            .then((available) => {
-              if (!current.aborted && available?.employee)
+          void readEmployeePluginDirectory(scope, current)
+            .then((modules) => {
+              if (current.aborted) return;
+              setDirectoryReady(modules !== null);
+              if (modules?.some(({ release }) => release.moduleId === moduleId))
                 setError('品牌自媒体连接已中断。');
             })
             .catch(() => {
-              if (!current.aborted) setError('品牌自媒体连接已中断。');
+              if (current.aborted) return;
+              setDirectoryReady(false);
+              setError('品牌自媒体连接已中断。');
             });
         };
         await observeBrandMediaGrant(
@@ -220,6 +219,7 @@ export function EmployeeBrandMediaLauncher({
       .catch((error: unknown) => {
         if (current.aborted) return;
         setGrant(null);
+        setDirectoryReady(false);
         if (!(error instanceof EmployeePluginUnavailableError))
           setError('暂时无法读取品牌自媒体的启用状态。');
       });

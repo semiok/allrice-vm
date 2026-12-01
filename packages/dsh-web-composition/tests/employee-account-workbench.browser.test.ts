@@ -72,7 +72,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 const browserCookie = vi.hoisted(() => ({
   get: (): string | undefined => undefined,
 }));
-vi.mock('next/headers', () => ({
+vi.mock('../../../apps/web/node_modules/next/headers.js', () => ({
   async cookies() {
     return {
       get(name: string) {

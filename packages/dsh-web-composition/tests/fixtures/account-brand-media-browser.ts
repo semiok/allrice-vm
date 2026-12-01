@@ -135,8 +135,18 @@ export async function exerciseAccountBrandMedia({
   await dock.waitFor();
   await capture('empty');
   await pluginSection.getByText('还没有插件').waitFor();
-  await pluginSection.getByRole('button', { name: '添加插件' }).click();
+  const add = pluginSection.getByRole('button', { name: '添加插件' });
   const picker = dock.getByRole('region', { name: '选择插件' });
+  await add.click();
+  const back = picker.getByRole('button', { name: '返回插件列表' });
+  await expect
+    .poll(() => back.evaluate((element) => element === document.activeElement))
+    .toBe(true);
+  await page.keyboard.press('Escape');
+  await expect
+    .poll(() => add.evaluate((element) => element === document.activeElement))
+    .toBe(true);
+  await add.click();
   await picker.getByRole('checkbox', { name: '品牌自媒体' }).check();
   const installed = page.waitForResponse(
     (reply) =>
@@ -161,7 +171,6 @@ export async function exerciseAccountBrandMedia({
     .getByRole('button', { name: '创建稿件', exact: true })
     .click();
   await workspace.getByRole('heading', { name: title, exact: true }).waitFor();
-  await capture('workspace');
   const name = '品牌账号工作台验收.txt';
   const bytes = Buffer.from('账号主区通过授权接口下载这份原件。');
   await workspace.getByRole('button', { name: '上传参考资料' }).click();
@@ -182,6 +191,14 @@ export async function exerciseAccountBrandMedia({
   const file = await received;
   expect(file.suggestedFilename()).toBe(name);
   expect(await readFile((await file.path())!)).toEqual(bytes);
+  await capture('workspace');
+  await workspace.getByRole('button', { name: '排期', exact: true }).click();
+  const planned = new Date(Date.now() + 7 * 86400000)
+    .toISOString()
+    .slice(0, 16);
+  await page.getByLabel('发布时间').fill(planned);
+  await dialog.getByRole('button', { name: '保存排期' }).click();
+  await workspace.getByText('排期已保存。', { exact: true }).waitFor();
   await page.keyboard.press('Escape');
   await workspace.waitFor({ state: 'hidden' });
   expect(await editor.innerHTML()).toBe(before);
@@ -201,5 +218,8 @@ export async function exerciseAccountBrandMedia({
   if (!(await dock.isVisible())) await button.click();
   await pluginSection.getByText('还没有插件').waitFor();
   expect(await launch.count()).toBe(0);
+  await add.click();
+  await picker.getByText('暂无可添加的插件', { exact: true }).waitFor();
+  await back.click();
   await page.keyboard.press('Escape');
 }
