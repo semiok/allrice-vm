@@ -47,18 +47,18 @@ export function EmployeeEntryTransition({ children }: { children: ReactNode }) {
 
 function useAccountAssetWarmup(urls: readonly string[] | undefined) {
   const current = useRef<AbortController | null>(null);
+  const stop = useCallback(() => {
+    current.current?.abort();
+    current.current = null;
+  }, []);
   useEffect(() => {
-    const stop = () => {
-      current.current?.abort();
-      current.current = null;
-    };
     window.addEventListener('pagehide', stop);
     return () => {
       window.removeEventListener('pagehide', stop);
       stop();
     };
-  }, []);
-  return useCallback(() => {
+  }, [stop]);
+  const warm = useCallback(() => {
     if (!urls?.length || current.current) return;
     const controller = new AbortController();
     current.current = controller;
@@ -66,6 +66,7 @@ function useAccountAssetWarmup(urls: readonly string[] | undefined) {
     // Fill the normal HTTP cache while the account request starts the VM.
     void warmPublicProfileAssets(urls, controller.signal);
   }, [urls]);
+  return { warm, stop };
 }
 
 export function EmployeeAccountOpening({
@@ -76,7 +77,7 @@ export function EmployeeAccountOpening({
   startupAssets?: readonly string[];
 }) {
   const opened = useRef<string | null>(null);
-  const warm = useAccountAssetWarmup(startupAssets);
+  const { warm } = useAccountAssetWarmup(startupAssets);
   useEffect(() => {
     warm();
     if (opened.current === href) return;
@@ -111,7 +112,7 @@ export function EmployeeAccountFirstConversation({
   const operation = useRef<string | null>(null);
   const pending = useRef(false);
   const [state, setState] = useState<'idle' | 'creating' | 'failed'>('idle');
-  const warm = useAccountAssetWarmup(startupAssets);
+  const { warm, stop } = useAccountAssetWarmup(startupAssets);
 
   async function create() {
     if (pending.current) return;
@@ -148,6 +149,7 @@ export function EmployeeAccountFirstConversation({
       });
       window.location.replace('/chatflow/4.0/account?' + query);
     } catch {
+      stop();
       pending.current = false;
       setState('failed');
     }

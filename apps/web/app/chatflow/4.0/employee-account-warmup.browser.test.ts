@@ -17,11 +17,19 @@ const packets = [
   directory + 'bundles/' + 'c'.repeat(64) + '.js',
 ];
 const css = directory + 'managed/employee-account-entry.css';
-const publicAssets = new Map([
-  ...packets.map((path) => [path, 'fetch("/unexpected-execution");']),
+const publicAssets = new Map<string, string>([
+  ...packets.map((path) => [path, 'fetch("/unexpected-execution");'] as const),
   [entry, 'document.querySelector("textarea").disabled = false;'],
   [css, 'textarea { color: black }'],
 ]);
+
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
 
 suite('4.1 account entry cache warmup', () => {
   it('overlaps public downloads with navigation and consumes the HTTP cache in the admitted document', async () => {
@@ -63,9 +71,12 @@ suite('4.1 account entry cache warmup', () => {
       executablePath: process.env.ALLRICE_BROWSER_EXECUTABLE,
     });
     try {
-      for (const first of [false, true]) {
-        const account = Promise.withResolvers<void>();
-        const create = Promise.withResolvers<void>();
+      for (const mode of ['existing', 'first', 'retry'] as const) {
+        const first = mode !== 'existing';
+        let rejectFirst = mode === 'retry';
+        let acceptAssets = !rejectFirst;
+        const account = deferred();
+        const create = deferred();
         const starts: string[] = [];
         const downloads: { path: string; cookie: string | undefined }[] = [];
         const unexpected: string[] = [];
@@ -74,6 +85,10 @@ suite('4.1 account entry cache warmup', () => {
           const { pathname } = url;
           const body = publicAssets.get(pathname);
           if (body !== undefined) {
+            if (!acceptAssets) {
+              res.writeHead(503).end();
+              return;
+            }
             downloads.push({ path: pathname, cookie: req.headers.cookie });
             res.writeHead(200, {
               'content-type': pathname.endsWith('.css')
@@ -103,6 +118,11 @@ suite('4.1 account entry cache warmup', () => {
             const { operationId } = JSON.parse(
               Buffer.concat(chunks).toString(),
             );
+            if (rejectFirst) {
+              rejectFirst = false;
+              res.writeHead(503).end();
+              return;
+            }
             await create.promise;
             res.writeHead(200, { 'content-type': 'application/json' });
             res.end(JSON.stringify({ ...selection, threadId: operationId }));
@@ -161,6 +181,14 @@ suite('4.1 account entry cache warmup', () => {
             await button.waitFor();
             expect(downloads).toHaveLength(0);
             await button.click();
+            if (mode === 'retry') {
+              await page.getByRole('alert').waitFor();
+              completed.clear();
+              pending.clear();
+              starts.length = 0;
+              acceptAssets = true;
+              await button.click();
+            }
           }
           phase = 'checking navigation and warm downloads';
           await expect
@@ -188,7 +216,7 @@ suite('4.1 account entry cache warmup', () => {
           expect(unexpected).toEqual([]);
         } catch (cause) {
           throw Error(
-            `first=${first} phase=${phase} started=${starts} paths=${downloads.map(({ path }) => path)}`,
+            `mode=${mode} phase=${phase} started=${starts} paths=${downloads.map(({ path }) => path)}`,
             { cause },
           );
         } finally {
