@@ -1423,6 +1423,7 @@ export function createProductionAccountCarrier(
                             record.reportLoss = true;
                             streamStop.abort(error);
                           },
+                          { pauseForRenewal: true },
                         );
                         try {
                           const stream = scope.streamPage(

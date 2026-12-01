@@ -39,14 +39,14 @@ function fixture() {
   );
   return {
     caller,
-    open: (boundStartup?: true) =>
+    open: (options?: Parameters<typeof openAccountStreamAuthority>[5]) =>
       openAccountStreamAuthority(
         identity,
         login,
         caller.signal,
         verify,
         lost,
-        boundStartup ? { boundStartup } : undefined,
+        options,
       ),
     verify,
     close,
@@ -123,6 +123,97 @@ it('stops by 950 ms when a commit hint is missing and the renewal stalls', async
   }
 });
 
+it('pauses terminal delivery past the previous proof deadline while a timely renewal checks PostgreSQL', async () => {
+  const f = fixture();
+  const watch = await f.open({ pauseForRenewal: true });
+  let finish!: () => void;
+  f.throughCommit.mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+  );
+  try {
+    await vi.advanceTimersByTimeAsync(1_100);
+    const delivered = vi.fn(() => watch.assertCurrent());
+    const waiting = watch.pending()!.then(delivered);
+    expect(watch.signal.aborted).toBe(false);
+    expect(() => watch.assertCurrent()).toThrow('AUTHORITY_PENDING');
+    expect(delivered).not.toHaveBeenCalled();
+    finish();
+    await waiting;
+    expect(delivered).toHaveBeenCalledOnce();
+    expect(f.lost).not.toHaveBeenCalled();
+  } finally {
+    finish?.();
+    await watch.close();
+  }
+});
+
+it('keeps terminal bytes fenced when a revocation commits during a delayed renewal', async () => {
+  const f = fixture();
+  const watch = await f.open({ pauseForRenewal: true });
+  let finish!: () => void;
+  f.throughCommit.mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+  );
+  try {
+    await vi.advanceTimersByTimeAsync(1_100);
+    const denied = Error('employee archived');
+    f.verify.mockRejectedValueOnce(denied);
+    f.invalidate();
+    const delivered = vi.fn(() => watch.assertCurrent());
+    const waiting = watch.pending()!.then(delivered);
+    finish();
+    await expect(waiting).rejects.toBe(denied);
+    expect(delivered).not.toHaveBeenCalled();
+    expect(f.lost).toHaveBeenCalledExactlyOnceWith(denied);
+  } finally {
+    finish?.();
+    await watch.close();
+  }
+});
+
+it('ends a terminal renewal within its original budget even if a change requires a second read', async () => {
+  const f = fixture();
+  const watch = await f.open({ pauseForRenewal: true });
+  let finish!: () => void;
+  f.throughCommit.mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+  );
+  f.verify
+    .mockImplementationOnce(async (signal) => signal.throwIfAborted())
+    .mockImplementationOnce(
+      (signal) =>
+        new Promise((_, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason), {
+            once: true,
+          });
+        }),
+    );
+  try {
+    await vi.advanceTimersByTimeAsync(1_100);
+    f.invalidate();
+    finish();
+    await vi.advanceTimersByTimeAsync(499);
+    expect(f.verify).toHaveBeenCalledTimes(3);
+    expect(() => watch.assertCurrent()).toThrow('AUTHORITY_PENDING');
+    expect(f.lost).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(() => watch.assertCurrent()).toThrow('AUTHORITY_EXPIRED');
+    expect(f.lost).toHaveBeenCalledOnce();
+  } finally {
+    finish?.();
+    await watch.close();
+  }
+});
+
 it('aborts delivery when its first proof stalls and joins the read', async () => {
   const f = fixture();
   let finish!: () => void;
@@ -163,7 +254,7 @@ it('invalidates a model delivery before a stalled subscription becomes ready', a
       signal.throwIfAborted();
       throw Error('subscription should be canceled');
     });
-  const opened = f.open(true);
+  const opened = f.open({ boundStartup: true });
   void opened.catch(() => {});
   await vi.advanceTimersByTimeAsync(950);
   try {
