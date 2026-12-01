@@ -240,6 +240,37 @@ suite('MET-299 Stage A public native upgrade contract', () => {
             .click();
           await transcript.waitFor({ state: 'visible' });
           expect(await nativeSidebar.getAttribute('aria-current')).toBeNull();
+          const editor = page.locator(
+            '[data-composer-input][contenteditable="true"]',
+          );
+          await editor.fill('Stage A conversation attachment');
+          const uploaded = page.waitForResponse(
+            (response) =>
+              new URL(response.url()).pathname ===
+                '/api/session/uploadFileBinary' &&
+              response.request().method() === 'POST',
+          );
+          await page.locator('input[type="file"]').setInputFiles({
+            name: 'stage-a-upload.txt',
+            mimeType: 'text/plain',
+            buffer: Buffer.from('Stage A upload bytes'),
+          });
+          // rc.2 closes the upload Worker after it consumes the receipt itself.
+          // Assert the status here and exercise the actual receipt by sending.
+          expect((await uploaded).status()).toBe(200);
+          const accepted = page.waitForResponse(
+            (response) =>
+              new URL(response.url()).pathname === '/api/session/prompt',
+          );
+          await page
+            .getByRole('button', { name: /^(发送消息|Send message)$/ })
+            .click();
+          expect(await (await accepted).json()).toMatchObject({
+            result: { ok: true, value: { accepted: true } },
+          });
+          await page
+            .getByText('Stage A conversation attachment', { exact: true })
+            .waitFor();
           expect(carriers).toEqual(['/api/remote.mux']);
           expect(page.frames()).toHaveLength(1);
         } finally {

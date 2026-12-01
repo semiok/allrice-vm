@@ -11,9 +11,8 @@ import { UuidSchema } from './common.ts';
 import { DEntryAccountWorkbenchRootSchema } from './d-entry-employee-session.ts';
 import { z } from 'zod';
 
-/** Used by both the account Host launch and the released profile capture.
- * Keep fileUploads for sessionController. The account carrier never forwards
- * its raw HTTP route or upload RPC and the upload UI remains disabled. */
+/** Shared by the account Host launch and released profile capture. General
+ * workspace file operations are separate from conversation attachments. */
 export const accountNativeProfileRestrictions = Object.freeze(
   [
     'bash-sandbox',
@@ -24,7 +23,6 @@ export const accountNativeProfileRestrictions = Object.freeze(
     'ui-sidebar-files',
     'ui-sidebar-documentpreview',
     'file-reference-local',
-    'ui-attachment',
     'office-to-pdf',
     'mcp-resources',
     'ui-settings-shell',
@@ -105,6 +103,14 @@ export const accountSocketQuerySchema = z.strictObject({
   accountId: UuidSchema,
   organizationId: UuidSchema,
   workspaceId: UuidSchema,
+});
+
+export const accountAttachmentUploadPath = 'api/session/uploadFileBinary';
+export const accountAttachmentBinary = 'application/octet-stream';
+export const accountAttachmentMaxBytes = 50 * 1024 * 1024;
+export const accountAttachmentQuerySchema = z.strictObject({
+  sessionId: z.string().min(1).max(256),
+  name: z.string().max(255).optional(),
 });
 
 export const accountRpcSchema = z.strictObject({

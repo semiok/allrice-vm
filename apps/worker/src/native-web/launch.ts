@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path';
 import { composeEntries } from '@deepseek-ai/dsh-app-boot';
 import type { LlmResolvedModelInfo } from '@deepseek-ai/dsh-llm';
 import {
+  accountAttachmentMaxBytes,
   accountNativeProfileRestrictions,
   DEntrySelectionInputSchema,
   type DEntryEmployeePresetSnapshot,
@@ -316,6 +317,7 @@ export async function prepareNativeWebLaunch(
         plugins: standard.config.plugins,
         cliPath: config.cliPath,
         reverseOrigin: modelAdapter.origin,
+        attachmentUploadMaxBytes: accountAttachmentMaxBytes,
         egressCapability: modelAdapter.capability,
       },
     };
@@ -455,7 +457,16 @@ export function apply(ctx, config) {
                 { id: 'ui-sidebar-terminal', disabled: true },
               ]
             : []),
-          ...(config.account ? accountNativeProfileRestrictions : []),
+          ...(config.account
+            ? [
+                ...accountNativeProfileRestrictions,
+                {
+                  id: 'attachment-local',
+                  name: 'file:///run/allrice-stage-a/account-attachment-store.js',
+                  config: { dshHome: config.dshHome },
+                },
+              ]
+            : []),
           ...(commandMemory ?? []),
           ...modelPatches,
           ...(modelAdapter

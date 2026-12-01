@@ -1,4 +1,4 @@
-import { timingSafeEqual } from 'node:crypto';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import type {
   DEntryAccountHostKey,
@@ -28,6 +28,7 @@ export const inject = [
   'agentPresets',
   'agents',
   'connection',
+  'fileUploads',
   'sandboxPolicy',
   'sessionController',
   'sessionProjections',
@@ -49,6 +50,7 @@ type Configuration = {
   plugins: PresetDefinition['plugins'];
   cliPath: string;
   reverseOrigin: string;
+  attachmentUploadMaxBytes: number;
   egressCapability: string;
   secret: string;
 };
@@ -477,6 +479,69 @@ export async function apply(ctx: Context, config: Configuration) {
             { status: 409 },
           );
         return new Response(null, { status: 503 });
+      }
+    },
+  });
+  ctx.connection.fetch.register({
+    path: '/api/allrice-account/attachment',
+    methods: ['POST'],
+    requestBody: 'streaming',
+    async fetch(request) {
+      if (
+        !matches(secret, request.headers.get('x-allrice-account-control')) ||
+        request.headers.get('content-type') !== 'application/octet-stream' ||
+        !request.body ||
+        closing.signal.aborted
+      )
+        return new Response(null, { status: 404 });
+      const query = new URL(request.url).searchParams;
+      const id = query.get('sessionId');
+      const name = query.get('name');
+      if (!id || id.length > 256 || (name !== null && name.length > 255))
+        return new Response(null, { status: 400 });
+      const signal = AbortSignal.any([request.signal, closing.signal]);
+      const origin = await readSession(id, signal);
+      if (!origin || origin.binding.parentNativeSessionId !== null)
+        return new Response(null, { status: 404 });
+      const operationId = randomUUID();
+      async function* chunks(body: ReadableStream<Uint8Array>) {
+        const reader = body.getReader();
+        let bytes = 0;
+        try {
+          for (;;) {
+            signal.throwIfAborted();
+            const piece = await reader.read();
+            if (piece.done) return;
+            bytes += piece.value.length;
+            if (bytes > config.attachmentUploadMaxBytes)
+              throw Error('D_ENTRY_ATTACHMENT_SIZE_EXCEEDED');
+            yield piece.value;
+          }
+        } finally {
+          reader.releaseLock();
+        }
+      }
+      await observeWrite('begin-a2-write', id, operationId, signal);
+      try {
+        const value = await ctx.fileUploads.uploadStream({
+          sessionId: id as SessionId,
+          data: chunks(request.body),
+          signal,
+          ...(name === null ? {} : { name }),
+        });
+        const current = await readSession(id, signal);
+        if (
+          !current ||
+          current.binding.employeeInstanceId !==
+            origin.binding.employeeInstanceId
+        )
+          return new Response(null, { status: 404 });
+        return Response.json({ ok: true, value });
+      } finally {
+        await submitAccountWriteReceipt(
+          (active) => observeWrite('finish-a2-write', id, operationId, active),
+          closing.signal,
+        );
       }
     },
   });

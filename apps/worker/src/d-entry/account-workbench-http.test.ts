@@ -46,6 +46,17 @@ async function fixture(t: {
   const rpc = vi.fn<DEntryAccountDocument['rpc']>(async () =>
     Response.json({ native: true }),
   );
+  const uploadAttachment = vi.fn<
+    NonNullable<DEntryAccountDocument['uploadAttachment']>
+  >(async (_context, request, body) => {
+    const chunks: Uint8Array[] = [];
+    for await (const bytes of body) chunks.push(bytes);
+    return {
+      ok: true,
+      sessionId: request.sessionId,
+      bytes: [...Buffer.concat(chunks)],
+    };
+  });
   const setConnected = vi.fn<(connected: boolean) => void>();
   const retire = vi.fn(async () => revoke.abort());
   const document: DEntryAccountDocument = {
@@ -62,6 +73,7 @@ async function fixture(t: {
       throw Error('unexpected select');
     },
     rpc,
+    uploadAttachment,
     bundle: async () => {
       throw Error('unexpected bundle');
     },
@@ -113,6 +125,23 @@ async function fixture(t: {
       }),
     });
   }
+  function upload(sessionId: string, authorization = bearer) {
+    const query = new URLSearchParams({
+      organizationId: scope.organizationId,
+      accountId: scope.accountId,
+      sessionId,
+      name: 'fixture.bin',
+    });
+    return fetch(
+      'http://' + host + '/internal/d-entry/account/attachment?' + query,
+      {
+        method: 'POST',
+        headers: { authorization, 'content-type': 'application/octet-stream' },
+        body: Uint8Array.from([0, 255, 1, 2]),
+      },
+    );
+  }
+
   function connect() {
     const peer = new WebSocket(
       'ws://' +
@@ -128,6 +157,8 @@ async function fixture(t: {
     directory,
     revoke,
     rpc,
+    uploadAttachment,
+    upload,
     post,
     connect,
     setConnected,
@@ -208,4 +239,20 @@ it('retires only the admitted document under its original login', async (t) => {
   expect((await f.post('retire', body)).status).toBe(204);
   expect(f.retire).toHaveBeenCalledOnce();
   expect((await closed)[0]).toBe(4403);
+});
+
+it('relays exact native upload bytes only for the admitted login and cutover', async (t) => {
+  const f = await fixture(t);
+  const sessionId = randomUUID();
+  expect(await (await f.upload(sessionId)).json()).toEqual({
+    ok: true,
+    sessionId,
+    bytes: [0, 255, 1, 2],
+  });
+  expect(
+    (await f.upload(sessionId, 'Bearer fixture-another-web-session')).status,
+  ).toBe(404);
+  f.freeze();
+  expect((await f.upload(sessionId)).status).toBe(404);
+  expect(f.uploadAttachment).toHaveBeenCalledOnce();
 });

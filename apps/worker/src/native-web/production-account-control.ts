@@ -25,6 +25,7 @@ import {
   requireDEntryNativeIdentity,
   type DEntryAccountHostStore,
   type DEntryTaskClaim,
+  withDEntryBusinessAuthority,
 } from '@allrice/database';
 import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
 import {
@@ -1324,6 +1325,39 @@ export function createProductionStageAAccountControl(input: {
         revoked: guest.revoked,
         sessions: guest.sessions,
         employeeWorkspace: guest.employeeWorkspace,
+        async assertAttachmentAccess(
+          context: RequestContext,
+          rootSessionId: string,
+          signal: AbortSignal,
+        ) {
+          await assertCurrent(context, signal);
+          await withDEntryBusinessAuthority(
+            {
+              address: address(entry, rootSessionId),
+              host: entry.host,
+              source: { kind: 'human', context },
+            },
+            signal,
+            async ({ origin }, tx) => {
+              await assertDEntryA2WriteOpen(tx, origin.session);
+            },
+            (run) => input.store.withWriter(entry.host, ({ tx }) => run(tx)),
+          );
+          await assertCurrent(context, signal);
+        },
+        uploadAttachment(
+          request: { sessionId: string; name?: string | undefined },
+          body: AsyncIterable<Uint8Array>,
+          signal: AbortSignal,
+        ) {
+          return owner.uploadAccountAttachment(
+            entry.secret,
+            request,
+            body,
+            (active) => assertExact(entry, active),
+            signal,
+          );
+        },
         task: taskRuntime(entry, guest, owner),
         assertCurrent,
       };

@@ -21,6 +21,7 @@ export const LINUX_EMPLOYEE_GUEST = Object.freeze({
   employees: '/work/employees',
   shared: '/work/shared',
   capabilities: '/work/capabilities',
+  accountAttachments: '/work/.allrice-account-attachments',
   private: '/var/lib/allrice/host-private',
   privateBacking: '/work/.allrice-host-private',
   run: '/run/allrice',
@@ -413,6 +414,18 @@ export function linuxEmployeeRuntimeMounts(mounts: readonly Mount[]) {
     denyLinuxEmployee('untrusted Guest Node interpreter');
   args.push('--ro-bind', node, node);
   return args;
+}
+
+/** The Guest's upload publisher owns this immutable exposure. Do not bind
+ * the DSH_HOME, a writable staging area, or any caller-provided path. */
+export function linuxAccountAttachmentView() {
+  const root = LINUX_EMPLOYEE_GUEST.accountAttachments;
+  const stat = lstatSync(root, { throwIfNoEntry: false });
+  if (!stat) return undefined;
+  requireDirectory(root, 0, 0o7022);
+  const { mounts } = requireGuest();
+  noLinuxEmployeeMountsBelow(mounts, root);
+  return root;
 }
 
 export function checkLinuxEmployeeSources(

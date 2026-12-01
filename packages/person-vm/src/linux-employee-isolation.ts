@@ -21,6 +21,7 @@ import {
   checkLinuxEmployeeSources,
   denyLinuxEmployee,
   LINUX_EMPLOYEE_GUEST,
+  linuxAccountAttachmentView,
   LinuxEmployeeAuditJoinUnconfirmed,
   openLinuxEmployeeBwrap,
   type LinuxEmployeeLayout,
@@ -55,6 +56,7 @@ export type LinuxEmployeeViewFile = Readonly<{
 export type LinuxEmployeeAuthority = Readonly<{
   binding: PersonVmBinding;
   layout: LinuxEmployeeLayout;
+  accountAttachments?: true;
   /** The issuing owner revokes this on lease, employee or publication ACL changes. */
   revoked: AbortSignal;
   assertCurrent(
@@ -777,6 +779,8 @@ export function createLinuxEmployeeIsolation(
     );
     if (pinned.identity !== identity)
       denyLinuxEmployee('workspace root changed during the lease');
+    const attachments =
+      authority.accountAttachments && linuxAccountAttachmentView();
     const { ready, execution } = withViewFiles(views, (mounts, fds, paths) => {
       const write =
         (operation.entry === 'shell' || operation.entry === 'pty') &&
@@ -825,6 +829,7 @@ export function createLinuxEmployeeIsolation(
         cwd,
         cwd,
         ...mounts,
+        ...(attachments ? ['--ro-bind', attachments, attachments] : []),
         '--remount-ro',
         '/',
         '--chdir',

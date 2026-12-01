@@ -105,6 +105,7 @@ export function createLinuxAccountGuest(input: {
           {
             binding: input.binding,
             layout: linuxAccountEmployeeLayout(origin.employeeInstanceId),
+            accountAttachments: true,
             revoked: AbortSignal.any([
               input.lifetime,
               closing.signal,
