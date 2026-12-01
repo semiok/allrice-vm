@@ -1,6 +1,7 @@
 'use client';
 
 import {
+  useCallback,
   useEffect,
   useRef,
   useState,
@@ -12,6 +13,7 @@ import {
   DEntrySelectionInputSchema,
   type DEntrySelectionInput,
 } from '@allrice/contracts';
+import { warmPublicProfileAssets } from '../../../lib/d-entry/public-profile-warmup';
 import { EntryStatus } from './employee-entry-status';
 import styles from './employee-native-page.module.css';
 
@@ -43,13 +45,44 @@ export function EmployeeEntryTransition({ children }: { children: ReactNode }) {
   );
 }
 
-export function EmployeeAccountOpening({ href }: { href: string }) {
-  const opened = useRef<string | null>(null);
+function useAccountAssetWarmup(urls: readonly string[] | undefined) {
+  const current = useRef<AbortController | null>(null);
   useEffect(() => {
+    const stop = () => {
+      current.current?.abort();
+      current.current = null;
+    };
+    window.addEventListener('pagehide', stop);
+    return () => {
+      window.removeEventListener('pagehide', stop);
+      stop();
+    };
+  }, []);
+  return useCallback(() => {
+    if (!urls?.length || current.current) return;
+    const controller = new AbortController();
+    current.current = controller;
+    // The pending navigation leaves this document active until it commits.
+    // Fill the normal HTTP cache while the account request starts the VM.
+    void warmPublicProfileAssets(urls, controller.signal);
+  }, [urls]);
+}
+
+export function EmployeeAccountOpening({
+  href,
+  startupAssets,
+}: {
+  href: string;
+  startupAssets?: readonly string[];
+}) {
+  const opened = useRef<string | null>(null);
+  const warm = useAccountAssetWarmup(startupAssets);
+  useEffect(() => {
+    warm();
     if (opened.current === href) return;
     opened.current = href;
     window.location.replace(href);
-  }, [href]);
+  }, [href, warm]);
   return (
     <EmployeeEntryTransition>
       <EntryStatus
@@ -68,19 +101,23 @@ export function EmployeeAccountFirstConversation({
   selection,
   organizationId,
   sessionId,
+  startupAssets,
 }: {
   selection: DEntrySelectionInput;
   organizationId: string;
   sessionId: string;
+  startupAssets: readonly string[];
 }) {
   const operation = useRef<string | null>(null);
   const pending = useRef(false);
   const [state, setState] = useState<'idle' | 'creating' | 'failed'>('idle');
+  const warm = useAccountAssetWarmup(startupAssets);
 
   async function create() {
     if (pending.current) return;
     pending.current = true;
     setState('creating');
+    warm();
     const operationId = (operation.current ??= crypto.randomUUID());
     try {
       const response = await fetch('/api/v1/sessions?entry=4.1', {

@@ -11,6 +11,7 @@ import {
   findDEntryCreationWorkspace,
   findDEntryEmployee,
 } from '../../../lib/d-entry/entry-threads';
+import { readStartupProfileAssetUrls } from '../../../lib/d-entry/released-profile-assets';
 import { getRequestContext } from '../../../lib/identity/session';
 import { EmployeeFirstStart } from './employee-first-start';
 import { EmployeeAccountUnavailable } from './employee-entry-status';
@@ -136,6 +137,10 @@ export default async function EmployeeNativeEntryPage({
             selection={selection.data}
             organizationId={auth.context.organizationId}
             sessionId={auth.context.sessionId}
+            startupAssets={await readStartupProfileAssetUrls(
+              undefined,
+              'account',
+            )}
           />
         );
     } catch (error) {
@@ -149,5 +154,10 @@ export default async function EmployeeNativeEntryPage({
       );
     }
   }
-  return <EmployeeAccountOpening href={'/chatflow/4.0/account?' + query} />;
+  return (
+    <EmployeeAccountOpening
+      href={'/chatflow/4.0/account?' + query}
+      startupAssets={await readStartupProfileAssetUrls(undefined, 'account')}
+    />
+  );
 }

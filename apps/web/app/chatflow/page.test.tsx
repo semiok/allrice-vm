@@ -17,6 +17,7 @@ const entry = vi.hoisted(() => ({
   createWorkspace: vi.fn(),
   prepareRoster: vi.fn(),
   findThread: vi.fn(),
+  startup: vi.fn(),
 }));
 vi.mock('@allrice/database', async (importOriginal) => ({
   ...(await importOriginal<typeof Database>()),
@@ -34,6 +35,9 @@ vi.mock('next/navigation', () => ({
 }));
 vi.mock('../../lib/identity/session', () => ({
   getRequestContext: entry.context,
+}));
+vi.mock('../../lib/d-entry/released-profile-assets', () => ({
+  readStartupProfileAssetUrls: entry.startup,
 }));
 vi.mock('../../lib/d-entry/entry-threads', () => ({
   findDEntryEmployee: entry.find,
@@ -139,6 +143,7 @@ describe('ChatFlow server local command capability', () => {
     const input = { searchParams: Promise.resolve({}) };
     const empty = await EmployeeNativeEntryPage(input);
     expect(empty.type).toBe(EmployeeFirstStart);
+    expect(entry.startup).not.toHaveBeenCalled();
     expect(empty.props).toEqual({
       organizationId: 'organization',
       workspaceId: 'writable',
@@ -164,6 +169,7 @@ describe('ChatFlow server local command capability', () => {
     entry.prepareRoster.mockResolvedValue({ entries: [selected] });
     const threadId = '33333333-3333-4333-8333-333333333333';
     entry.findThread.mockResolvedValue(threadId);
+    entry.startup.mockResolvedValue(['/sealed-account-entry']);
     const page = await EmployeeNativeEntryPage({
       searchParams: Promise.resolve({}),
     });
@@ -173,7 +179,9 @@ describe('ChatFlow server local command capability', () => {
       href:
         '/chatflow/4.0/account?' +
         new URLSearchParams({ ...selected, threadId }),
+      startupAssets: ['/sealed-account-entry'],
     });
+    expect(entry.startup).toHaveBeenCalledExactlyOnceWith(undefined, 'account');
   });
   it('offers explicit session creation for a cold employee with no conversation', async () => {
     const selection = {
@@ -189,6 +197,7 @@ describe('ChatFlow server local command capability', () => {
     };
     entry.context.mockResolvedValue(context);
     entry.findThread.mockResolvedValue(null);
+    entry.startup.mockResolvedValue(['/sealed-account-entry']);
     const page = await EmployeeNativeEntryPage({
       searchParams: Promise.resolve(selection),
     });
@@ -197,7 +206,12 @@ describe('ChatFlow server local command capability', () => {
       selection,
     );
     expect(page.type).toBe(EmployeeAccountFirstConversation);
-    expect(page.props).toEqual({ selection, organizationId, sessionId });
+    expect(page.props).toEqual({
+      selection,
+      organizationId,
+      sessionId,
+      startupAssets: ['/sealed-account-entry'],
+    });
   });
   it('renders the denied trial entry when the original login has lost its tenant', async () => {
     entry.host = 'allricevm.bplabs.xyz';

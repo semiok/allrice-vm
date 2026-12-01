@@ -19,6 +19,7 @@ import { readDEntryWorkerJson, requestAccountWorkbench } from './native-worker';
 import { exactProfileQuery } from './profile';
 import { DEntryDependencyUnavailable } from './release-policy';
 import { readReleasedProfileAssets } from './released-profile-assets';
+import { publicProfileModules } from './public-profile-warmup';
 import { dEntryErrorResponse } from './responses';
 
 async function currentAccountRequest(request: Request) {
@@ -241,8 +242,11 @@ export async function renderAccountWorkbenchDocument(request: Request) {
       .slice(0, -1)
       .map((path) => `<link rel="stylesheet" href="${assets.root}${path}">`)
       .join('');
+    const modules = publicProfileModules(assets.startup)
+      .map((url) => `<link rel="modulepreload" href="${url}">`)
+      .join('');
     request.signal.throwIfAborted();
-    const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>员工工作区</title>${styles}</head><body><div id="app" style="height:100%"></div><script type="application/json" id="allrice-account-bootstrap">${state}</script><script type="module" src="${assets.root}${required.at(-1)}"></script></body></html>`;
+    const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>员工工作区</title>${modules}${styles}</head><body><div id="app" style="height:100%"></div><script type="application/json" id="allrice-account-bootstrap">${state}</script><script type="module" src="${assets.root}${required.at(-1)}"></script></body></html>`;
     return reply(
       new Response(html, {
         headers: {
