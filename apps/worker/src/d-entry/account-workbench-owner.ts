@@ -157,12 +157,18 @@ export function createStageAAccountWorkbenchOwner(input: {
           const current = fields.retry
             ? await firstHost(context, caller).catch(() => null)
             : prior.ready;
+          const physical = current
+            ? null
+            : await runtime.service.read(context, caller).catch(() => null);
           caller.throwIfAborted();
           if (setups.get(key) !== prior) return { state: 'preparing' };
           if (
-            current &&
-            sameDEntryAccountHost(current.host, prior.ready.host) &&
-            current.jobId === prior.ready.jobId
+            current
+              ? sameDEntryAccountHost(current.host, prior.ready.host) &&
+                current.jobId === prior.ready.jobId
+              : !physical ||
+                physical.phase === 'running' ||
+                physical.phase === 'starting'
           ) {
             prior.logins.add(login);
             return { state: 'ready', proofId: prior.proofId };
