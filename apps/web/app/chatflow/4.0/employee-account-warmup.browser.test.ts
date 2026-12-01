@@ -20,7 +20,7 @@ const css = directory + 'managed/employee-account-entry.css';
 const publicAssets = new Map<string, string>([
   ...packets.map((path) => [path, 'fetch("/unexpected-execution");'] as const),
   [entry, 'document.querySelector("textarea").disabled = false;'],
-  [css, 'textarea { color: black }'],
+  [css, 'textarea { color: rgb(17, 36, 54) }'],
 ]);
 
 function deferred() {
@@ -71,13 +71,14 @@ suite('4.1 account entry cache warmup', () => {
       executablePath: process.env.ALLRICE_BROWSER_EXECUTABLE,
     });
     try {
-      for (const mode of ['existing', 'first', 'retry'] as const) {
-        const first = mode !== 'existing';
+      for (const mode of ['existing', 'first', 'retry', 'partial'] as const) {
+        const first = mode === 'first' || mode === 'retry';
         let rejectFirst = mode === 'retry';
         let acceptAssets = !rejectFirst;
         const failedCreate = deferred();
         const account = deferred();
         const create = deferred();
+        const commit = deferred();
         const starts: string[] = [];
         const failedDownloads = new Set<string>();
         const downloads: { path: string; cookie: string | undefined }[] = [];
@@ -93,6 +94,7 @@ suite('4.1 account entry cache warmup', () => {
               return;
             }
             downloads.push({ path: pathname, cookie: req.headers.cookie });
+            if (mode === 'partial' && pathname === css) await commit.promise;
             res.writeHead(200, {
               'content-type': pathname.endsWith('.css')
                 ? 'text/css'
@@ -209,17 +211,37 @@ suite('4.1 account entry cache warmup', () => {
             true,
           );
           phase = 'waiting for the public bytes to finish';
-          await expect.poll(() => completed.size).toBe(publicAssets.size);
+          await expect
+            .poll(() => completed.size)
+            .toBe(
+              mode === 'partial' ? publicAssets.size - 1 : publicAssets.size,
+            );
           phase = 'checking the admitted document and cache reuse';
           create.resolve();
           account.resolve();
+          if (mode === 'partial') {
+            await page.waitForURL('**/chatflow/4.0/account', {
+              waitUntil: 'commit',
+            });
+            expect(completed.has(css)).toBe(false);
+            commit.resolve();
+          }
           await expect
             .poll(async () =>
               page.getByRole('textbox', { name: '对话' }).isEditable(),
             )
             .toBe(true);
+          expect(
+            await page
+              .getByRole('textbox', { name: '对话' })
+              .evaluate((element) => getComputedStyle(element).color),
+          ).toBe('rgb(17, 36, 54)');
           expect(starts).toEqual(first ? ['create', 'document'] : ['document']);
-          expect(downloads).toHaveLength(publicAssets.size);
+          expect(
+            downloads.filter(({ path }) => mode !== 'partial' || path !== css),
+          ).toHaveLength(
+            mode === 'partial' ? publicAssets.size - 1 : publicAssets.size,
+          );
           expect(unexpected).toEqual([]);
         } catch (cause) {
           throw Error(
@@ -230,6 +252,7 @@ suite('4.1 account entry cache warmup', () => {
           failedCreate.resolve();
           create.resolve();
           account.resolve();
+          commit.resolve();
           await context.close();
           server.closeAllConnections();
           await new Promise<void>((resolve) => server.close(() => resolve()));

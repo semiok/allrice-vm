@@ -181,6 +181,28 @@ test('stages both sealed profiles without using the employee stamp for an accoun
     expect(
       (await readdir(join(root, next, 'static/dsh-profile'))).sort(),
     ).toEqual([employee, account].sort());
+    const accountIndexPath = join(
+      root,
+      next,
+      'server/dsh-account-profile.json',
+    );
+    const accountIndex = JSON.parse(await readFile(accountIndexPath, 'utf8'));
+    await writeFile(
+      accountIndexPath,
+      JSON.stringify({
+        ...accountIndex,
+        startup: [packet, 'managed/employee-web-entry.js'],
+      }),
+    );
+    await expect(
+      readStartupProfileAssetUrls(entrypoint, 'account'),
+    ).resolves.toEqual([]);
+    await expect(
+      readReleasedProfileAssets(account, entrypoint, 'account'),
+    ).resolves.toMatchObject({
+      root: '/_next/static/dsh-profile/' + account + '/',
+      startup: [],
+    });
   });
 });
 test('stages sealed JS and CSS under immutable paths and changes the URL on new bytes', async () => {

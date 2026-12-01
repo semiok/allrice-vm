@@ -51,7 +51,7 @@ export async function readReleasedProfileAssets(
     root: release.root,
     paths: release.paths,
     bundles: release.bundles,
-    startup: startupUrls(release),
+    startup: startupUrls(release, profile),
   };
 }
 
@@ -61,14 +61,24 @@ export async function readStartupProfileAssetUrls(
   profile: 'employee' | 'account' = 'employee',
 ) {
   const release = await readLocalProfileAssets(entrypoint, profile);
-  return release ? startupUrls(release) : [];
+  return release ? startupUrls(release, profile) : [];
 }
 
 function startupUrls(
   release: NonNullable<Awaited<ReturnType<typeof readLocalProfileAssets>>>,
+  profile: 'employee' | 'account',
 ) {
-  return release.startup
-    .filter((path) => release.paths.has(path))
+  const staged = release.startup.filter((path) => release.paths.has(path));
+  // Older account indexes named the employee entry. Such an index can still
+  // serve the authorized document, but cannot describe its startup graph.
+  if (
+    profile === 'account' &&
+    (!staged.includes('managed/employee-account-entry.js') ||
+      !staged.includes('managed/employee-account-entry.css') ||
+      staged.includes('managed/employee-web-entry.js'))
+  )
+    return [];
+  return staged
     .map((path) => release.root + path)
     .filter((url) => publicProfileStartupPath.test(url));
 }
