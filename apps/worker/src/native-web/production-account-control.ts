@@ -66,6 +66,7 @@ import {
   type NativeWebModelAdapter,
 } from './launch.js';
 import { openNativeWebOwner, type NativeWebOwner } from './owner.js';
+import { waitForPromptFact } from './prompt-observation.js';
 
 const home = '/var/lib/allrice/host-private/dsh';
 const denied = () => new DataAccessError('authorization_denied');
@@ -143,6 +144,7 @@ export function createProductionStageAAccountControl(input: {
     cliPath: string;
     startupTimeoutMs: number;
     cleanupTimeoutMs: number;
+    nativeMemoryEnabled: boolean;
   };
   prepareGuestModelAdapter(
     binding: PersonVmBinding,
@@ -550,6 +552,7 @@ export function createProductionStageAAccountControl(input: {
             workdir: '/work/employees/' + current.employeeInstanceId,
             cliPath: configuration.cliPath,
             startupTimeoutMs: configuration.startupTimeoutMs,
+            nativeMemoryEnabled: configuration.nativeMemoryEnabled,
             principalProfile: current,
             account: {
               host,
@@ -796,6 +799,7 @@ export function createProductionStageAAccountControl(input: {
         );
         try {
           const scope = await instance.run(signal);
+          const memory = input.configuration.nativeMemoryEnabled;
           const observer = owner.observeAccountPrompt(
             {
               adapterId: owner.modelAdapterId,
@@ -803,10 +807,12 @@ export function createProductionStageAAccountControl(input: {
               requestId: task.requestId,
               sessionId: binding.nativeSessionId,
             },
-            signal,
+            memory ? owner.revoked : signal,
+            memory,
           );
+          let accepted = false;
           try {
-            await observer.ready;
+            await waitForPromptFact(observer.ready, signal);
             await scope.invoke(
               {
                 endpoint: 'session/prompt',
@@ -831,6 +837,7 @@ export function createProductionStageAAccountControl(input: {
               signal,
             );
             if (!fact || fact.messageId !== messageId) throw unavailable();
+            accepted = true;
             return {
               kind: 'accepted',
               executionId: task.id,
@@ -840,7 +847,7 @@ export function createProductionStageAAccountControl(input: {
               cursor: fact.cursor,
             };
           } finally {
-            await observer.close();
+            if (!accepted || !memory) await observer.close();
           }
         } finally {
           await instance.close();

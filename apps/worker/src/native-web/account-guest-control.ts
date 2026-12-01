@@ -267,7 +267,7 @@ export async function apply(ctx: Context, config: Configuration) {
       return binding;
     },
   });
-  await installAccountEmployeeTools(ctx, {
+  const admitMemoryTools = await installAccountEmployeeTools(ctx, {
     modules: await loadAccountEmployeeToolModules(config.cliPath),
     plugins: config.plugins,
     linux: guest.linux,
@@ -497,6 +497,6 @@ export async function apply(ctx: Context, config: Configuration) {
       }
     },
   });
-  ctx.provide('allriceAccountGuestReady', true);
+  ctx.provide('allriceAccountGuestReady', { admitMemoryTools });
   ctx.effect(() => () => closing.abort());
 }
