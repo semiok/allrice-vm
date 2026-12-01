@@ -87,7 +87,7 @@ const reverseRequest = z.discriminatedUnion('command', [
     generation: z.uuid(),
     args: z.strictObject({
       id: nativeId,
-      peerFiles: z.literal(true).optional(),
+      peers: z.array(z.uuid()).optional(),
     }),
   }),
   z.strictObject({
@@ -1101,17 +1101,17 @@ export function createProductionStageAAccountControl(input: {
           if (body.command === 'read-session') {
             const peerEmployeeIds = await getDatabase().begin(async (tx) => {
               await assertDEntryA2WriteOpen(tx, value);
-              if (!body.args.peerFiles) return [];
-              const roster = await readCurrentPersonVmWakeRoster(
-                tx,
-                entry.host,
-                active,
+              const requested = [...new Set(body.args.peers)];
+              const peers = await Promise.all(
+                requested
+                  .filter((id) => id !== value.employeeInstanceId)
+                  .map((id) =>
+                    readCurrentPersonVmWakeEmployee(tx, entry.host, id),
+                  ),
               );
-              return (roster?.entries ?? [])
-                .map(({ employeeInstanceId }) => employeeInstanceId)
-                .filter(
-                  (employeeId) => employeeId !== value.employeeInstanceId,
-                );
+              return peers.flatMap((peer) =>
+                peer ? [peer.employeeInstanceId] : [],
+              );
             });
             await verify(active);
             response.writeHead(200, { 'content-type': 'application/json' });

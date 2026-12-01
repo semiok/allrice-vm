@@ -214,11 +214,9 @@ async function visit(fd, adopt = false) {
 // failure retires this scanner even if the supervisor process dies.
 const parentLost = () => process.exit(14);
 const adopting = process.argv[3] === 'adopt';
-if (process.argv[3] === undefined) {
-  process.stdin.on('end', parentLost);
-  process.stdin.on('error', parentLost);
-  process.stdin.resume();
-}
+process.stdin.on('end', parentLost);
+process.stdin.on('error', parentLost);
+process.stdin.resume();
 function finish(code) {
   process.exitCode = code;
   process.stdin.destroy();
@@ -231,14 +229,27 @@ void visit(3).then(async (code) => {
 
 export class LinuxEmployeeAuditJoinUnconfirmed extends Error {}
 
-function inspectWorkspaceTree(root: number, uid: number, signal: AbortSignal) {
+function inspectWorkspaceTree(
+  root: number,
+  uid: number,
+  signal: AbortSignal,
+  previous = uid,
+) {
   signal.throwIfAborted();
   return new Promise<void>((resolve, reject) => {
     // The one-shot inspector owns its descriptor table and heap. Deep or wide
     // trees cannot consume the trusted Guest supervisor's descriptors.
     const inspector = spawn(
       LINUX_EMPLOYEE_GUEST.node,
-      ['--max-old-space-size=64', '-e', auditWorkspace, '--', String(uid)],
+      [
+        '--max-old-space-size=64',
+        '-e',
+        auditWorkspace,
+        '--',
+        String(uid),
+        String(previous),
+        previous === uid ? 'verify' : 'adopt',
+      ],
       {
         cwd: '/',
         env: { NODE_ENV: 'production' },
@@ -317,9 +328,18 @@ export async function pinLinuxEmployeeWorkspace(
 // Populated only by audited enrollment in this exact Guest Host process.
 const enrolledAccountRoots = new Map<string, string>();
 
+export function enrolledLinuxAccountEmployeeIds() {
+  return [...enrolledAccountRoots.keys()].map((root) => path.basename(root));
+}
+
 /** Audit before making this workspace visible to any peer. If its retained UID
  * changes, the root is converted last and a partial conversion is resumable. */
-function prepareAccountWorkspace(cwd: string, layout: LinuxEmployeeLayout) {
+async function prepareAccountWorkspace(
+  cwd: string,
+  layout: LinuxEmployeeLayout,
+  signal: AbortSignal,
+) {
+  signal.throwIfAborted();
   const previous = layout.previousAccountUid;
   if (previous === undefined) {
     createDirectory(cwd, layout.uid, 0o700);
@@ -346,27 +366,14 @@ function prepareAccountWorkspace(cwd: string, layout: LinuxEmployeeLayout) {
       stat.mode & 0o7077n
     )
       denyLinuxEmployee('account workspace receipt changed');
-    // This one-shot process has no subprocesses. A deadline kills and joins
-    // its only writer. Directory FDs and lchown keep links from redirecting it.
-    execFileSync(
-      LINUX_EMPLOYEE_GUEST.node,
-      [
-        '--max-old-space-size=64',
-        '-e',
-        auditWorkspace,
-        '--',
-        String(layout.uid),
-        String(prior ? previous : layout.uid),
-        prior ? 'adopt' : 'verify',
-      ],
-      {
-        cwd: '/',
-        env: { NODE_ENV: 'production' },
-        stdio: ['ignore', 'ignore', 'pipe', root],
-        timeout: 15_000,
-        killSignal: 'SIGKILL',
-      },
+    // Use the same asynchronously joined inspector as ordinary execution.
+    await inspectWorkspaceTree(
+      root,
+      layout.uid,
+      signal,
+      prior ? previous : layout.uid,
     );
+    signal.throwIfAborted();
     if (prior) fchownSync(root, layout.uid, layout.uid);
     enrolledAccountRoots.set(cwd, stat.dev + ':' + stat.ino);
   } finally {
@@ -377,7 +384,11 @@ function prepareAccountWorkspace(cwd: string, layout: LinuxEmployeeLayout) {
 /** Provision only under the person VM's exact work volume and root-owned
  * directories. Called by the trusted Guest bootstrap, outside the DSH tool
  * context. The volume and these paths are reserved for the 4.1 layout. */
-export function provisionLinuxEmployeeLayout(layout: LinuxEmployeeLayout) {
+export async function provisionLinuxEmployeeLayout(
+  layout: LinuxEmployeeLayout,
+  signal = new AbortController().signal,
+) {
+  signal.throwIfAborted();
   const cwd = employeeGuestDirectory(layout.employeeId);
   const { mounts, work } = requireGuest();
   linuxEmployeeRuntimeMounts(mounts);
@@ -441,7 +452,7 @@ export function provisionLinuxEmployeeLayout(layout: LinuxEmployeeLayout) {
   )
     denyLinuxEmployee('private mount provenance');
   checkEmployeeUid(layout);
-  prepareAccountWorkspace(cwd, layout);
+  await prepareAccountWorkspace(cwd, layout, signal);
 }
 
 /** Allow only audited system runtime paths from the Guest image. Refuse

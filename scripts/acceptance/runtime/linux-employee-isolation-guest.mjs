@@ -141,7 +141,7 @@ const pathFromOwn = (suffix) => ({ view: 'workspace', path: suffix });
 const redactedMarker = 'SYNTHETIC-ONLY-ROOT-MARKER';
 let left, right;
 try {
-  provisionLinuxEmployeeLayout({
+  await provisionLinuxEmployeeLayout({
     employeeId: b.employeeId,
     uid: b.previousAccountUid,
   });
@@ -149,8 +149,8 @@ try {
   writeFileSync(retained, 'retained-private-mode', { mode: 0o600 });
   lchownSync(retained, b.previousAccountUid, b.previousAccountUid);
 
-  provisionLinuxEmployeeLayout(a);
-  provisionLinuxEmployeeLayout(b);
+  await provisionLinuxEmployeeLayout(a);
+  await provisionLinuxEmployeeLayout(b);
   assert.equal(statSync(retained).uid, b.uid);
   assert.equal(statSync(retained).mode & 0o777, 0o600);
   assert.equal(readFileSync(retained, 'utf8'), 'retained-private-mode');

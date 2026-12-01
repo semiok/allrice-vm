@@ -16,7 +16,10 @@ const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 export function createAccountEmployeeWorkspaces(input: {
   lifetime: AbortSignal;
   layout(employeeId: string): Layout;
-  provision(employeeIds: readonly string[]): void;
+  provision(
+    employeeIds: readonly string[],
+    signal: AbortSignal,
+  ): void | Promise<void>;
   register(path: string): Promise<Workspace>;
   read(): readonly Workspace[];
 }) {
@@ -67,14 +70,18 @@ export function createAccountEmployeeWorkspaces(input: {
         )
           throw Error('ACCOUNT_GUEST_EMPLOYEE_UID_CONFLICT');
 
-        // Physical provisioning verifies or adopts the retained workspace UID.
-        // Lock the owner before awaiting native Workspace registration.
-        input.provision([employeeInstanceId]);
         const path = '/work/employees/' + employeeInstanceId;
+        // Share one enrollment even while its physical audit is in flight.
+        const ready = Promise.resolve().then(async () => {
+          await input.provision([employeeInstanceId], input.lifetime);
+          input.lifetime.throwIfAborted();
+          if (closed) throw Error('ACCOUNT_GUEST_WORKSPACE_INVALID');
+          return input.register(path);
+        });
         owned = {
           organization: { employeeInstanceId, workspaceId },
           layout,
-          ready: input.register(path).then((workspace) => {
+          ready: ready.then((workspace) => {
             if (
               workspace.path !== path ||
               !workspace.id ||

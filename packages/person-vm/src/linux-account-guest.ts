@@ -9,6 +9,7 @@ import {
 } from './linux-employee-isolation.ts';
 import {
   employeeGuestDirectory,
+  enrolledLinuxAccountEmployeeIds,
   linuxAccountWorkspaceUid,
   provisionLinuxEmployeeLayout,
 } from './linux-employee-layout.ts';
@@ -32,14 +33,18 @@ export function linuxAccountEmployeeLayout(employeeId: string) {
 }
 
 /** Runs in the trusted Linux Guest boot path over the attached work volume. */
-export function provisionLinuxAccountGuest(employeeIds: readonly string[]) {
+export async function provisionLinuxAccountGuest(
+  employeeIds: readonly string[],
+  signal?: AbortSignal,
+) {
   const layouts = employeeIds.map(linuxAccountEmployeeLayout);
   if (
     new Set(layouts.map(({ previousAccountUid }) => previousAccountUid))
       .size !== layouts.length
   )
     throw Error('ACCOUNT_GUEST_EMPLOYEE_UID_CONFLICT');
-  for (const layout of layouts) provisionLinuxEmployeeLayout(layout);
+  for (const layout of layouts)
+    await provisionLinuxEmployeeLayout(layout, signal);
 }
 
 type CurrentSession = Readonly<{
@@ -51,7 +56,7 @@ type AccountGuestAuthority = Readonly<{
   readSession(
     sessionId: string,
     signal: AbortSignal,
-    peerFiles?: true,
+    peerEmployeeIds?: readonly string[],
   ): Promise<CurrentSession | null>;
   readCapabilityViews(
     origin: DEntryEmployeeSessionBinding,
@@ -105,11 +110,10 @@ export function createLinuxAccountGuest(input: {
         signal.throwIfAborted();
         if ('view' in request && request.view === 'shared')
           throw Error('ACCOUNT_GUEST_SESSION_DENIED');
-        const current = await input.authority.readSession(
-          sessionId,
-          signal,
-          true,
-        );
+        const enrolled = new Set(enrolledLinuxAccountEmployeeIds());
+        const current = await input.authority.readSession(sessionId, signal, [
+          ...enrolled,
+        ]);
         if (
           !current ||
           current.revoked.aborted ||
@@ -118,7 +122,11 @@ export function createLinuxAccountGuest(input: {
         )
           throw Error('ACCOUNT_GUEST_SESSION_DENIED');
         const origin = current.binding;
-        const peers = Object.freeze([...(current.peerEmployeeIds ?? [])]);
+        const peers = Object.freeze(
+          (current.peerEmployeeIds ?? []).filter(
+            (id) => enrolled.has(id) && id !== origin.employeeInstanceId,
+          ),
+        );
         const access = AbortSignal.any([
           signal,
           current.revoked,
@@ -129,7 +137,7 @@ export function createLinuxAccountGuest(input: {
           const live = await input.authority.readSession(
             sessionId,
             active,
-            peers.length ? true : undefined,
+            peers,
           );
           active.throwIfAborted();
           if (

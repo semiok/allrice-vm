@@ -57,8 +57,8 @@ it('gives simultaneous enrollments one native Workspace without replacing the ex
     await f.directory.employeeWorkspace(a.employeeInstanceId, active),
   ).toBe(aId);
   expect(f.provision.mock.calls).toEqual([
-    [[a.employeeInstanceId]],
-    [[b.employeeInstanceId]],
+    [[a.employeeInstanceId], active],
+    [[b.employeeInstanceId], active],
   ]);
   expect(f.register).toHaveBeenCalledTimes(2);
   expect(await f.directory.permits(b, active)).toBe(true);

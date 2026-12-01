@@ -208,9 +208,9 @@ export async function apply(ctx: Context, config: Configuration) {
   async function readSession(
     id: string,
     signal: AbortSignal,
-    peerFiles?: true,
+    peers?: readonly string[],
   ) {
-    const response = await reverse('read-session', { id, peerFiles }, signal);
+    const response = await reverse('read-session', { id, peers }, signal);
     if (response.status === 404) return null;
     if (!response.ok) throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
     const { binding, peerEmployeeIds } = (await response.json()) as {
