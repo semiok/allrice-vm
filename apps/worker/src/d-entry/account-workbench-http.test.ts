@@ -32,6 +32,14 @@ async function fixture(t: {
   const bearer = 'Bearer fixture-original-web-session';
   const revoke = new AbortController();
   let cutover = true;
+  let mux: DEntryAccountDocument['mux'] = async ({ incoming }) => {
+    for await (const message of incoming) expect(message).toBeDefined();
+  };
+  const authenticate = vi.fn(async (token: string) =>
+    token === bearer.slice(7)
+      ? original
+      : { ...original, sessionId: randomUUID() },
+  );
   const directory = {
     revision: 2,
     workspace: {
@@ -65,9 +73,7 @@ async function fixture(t: {
     bundle: async () => {
       throw Error('unexpected bundle');
     },
-    async mux({ incoming }) {
-      for await (const message of incoming) expect(message).toBeDefined();
-    },
+    mux: (input) => mux(input),
   };
   const owner: DEntryAccountWorkbenchOwner = {
     bootstrap: async () => {
@@ -79,10 +85,7 @@ async function fixture(t: {
     new AbortController().signal,
     {
       owner: () => owner,
-      authenticate: async (token) =>
-        token === bearer.slice(7)
-          ? original
-          : { ...original, sessionId: randomUUID() },
+      authenticate,
       assertOpen: async () => {
         if (!cutover) throw new DataAccessError('authorization_denied');
       },
@@ -128,6 +131,10 @@ async function fixture(t: {
     directory,
     revoke,
     rpc,
+    authenticate,
+    setMux: (next: DEntryAccountDocument['mux']) => {
+      mux = next;
+    },
     post,
     connect,
     setConnected,
@@ -208,4 +215,35 @@ it('retires only the admitted document under its original login', async (t) => {
   expect((await f.post('retire', body)).status).toBe(204);
   expect(f.retire).toHaveBeenCalledOnce();
   expect((await closed)[0]).toBe(4403);
+});
+
+it('writes observed follow frames on the real socket with no new login reads', async (t) => {
+  const f = await fixture(t);
+  let socket!: Parameters<DEntryAccountDocument['mux']>[0];
+  f.setMux(async (bridge) => {
+    socket = bridge;
+    for await (const message of bridge.incoming) expect(message).toBeDefined();
+  });
+  const peer = f.connect();
+  await once(peer, 'message');
+  await vi.waitFor(() => expect(socket).toBeDefined());
+  const reads = f.authenticate.mock.calls.length;
+  const observed = vi.fn();
+  const frame = JSON.stringify({ type: 'item', streamId: 'follow', value: 1 });
+  const received = once(peer, 'message');
+  await socket.send(frame, observed);
+  expect(String((await received)[0])).toBe(frame);
+  expect(observed).toHaveBeenCalledTimes(1);
+  expect(f.authenticate.mock.calls.length).toBe(reads);
+
+  const receivedAfterRevoke = vi.fn();
+  peer.on('message', receivedAfterRevoke);
+  observed.mockImplementation(() => {
+    throw Error('follow revoked');
+  });
+  await expect(socket.send(frame, observed)).rejects.toThrow('follow revoked');
+  const closed = once(peer, 'close');
+  peer.close();
+  await closed;
+  expect(receivedAfterRevoke).not.toHaveBeenCalled();
 });

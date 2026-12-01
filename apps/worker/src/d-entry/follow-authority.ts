@@ -8,13 +8,34 @@ export async function openFollowAuthority(
   observation: DEntryAuthorityObservation,
   caller: AbortSignal,
   verify: (signal: AbortSignal) => Promise<void>,
+  lease?: {
+    refreshMs: number;
+    expiresMs: number;
+    lost(reason: unknown): void;
+  },
 ) {
   const stop = new AbortController();
   const signal = AbortSignal.any([caller, stop.signal]);
   let pending: Promise<void> | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let expiry: ReturnType<typeof setTimeout> | undefined;
+  let validUntil = Infinity;
   let dirty = false;
   let revision = 0;
+
+  function lose(error: unknown) {
+    stop.abort(error);
+    if (!caller.aborted) lease?.lost(error);
+  }
+  const expired = () => Error('D_ENTRY_FOLLOW_AUTHORITY_EXPIRED');
+  function assertCurrent() {
+    signal.throwIfAborted();
+    if (performance.now() >= validUntil) {
+      lose(expired());
+      signal.throwIfAborted();
+    }
+    if (pending) throw Error('D_ENTRY_FOLLOW_AUTHORITY_PENDING');
+  }
 
   function scheduleCheck() {
     if (signal.aborted) return;
@@ -27,18 +48,34 @@ export async function openFollowAuthority(
         do {
           dirty = false;
           signal.throwIfAborted();
+          const observedAt = performance.now();
           await verify(signal);
           await observation.observeThroughCommit(signal);
           signal.throwIfAborted();
+          if (lease) {
+            const deadline = observedAt + lease.expiresMs;
+            const remaining = deadline - performance.now();
+            if (remaining <= 0 || performance.now() >= validUntil)
+              throw expired();
+            validUntil = deadline;
+            if (expiry) clearTimeout(expiry);
+            expiry = setTimeout(() => lose(expired()), remaining);
+            expiry.unref();
+          }
         } while (dirty);
       })
-      .catch((error: unknown) => stop.abort(error))
+      .catch((error: unknown) => {
+        if (!signal.aborted) lose(error);
+      })
       .finally(() => {
         pending = undefined;
         if (signal.aborted) return;
         if (dirty) scheduleCheck();
         else {
-          timer = setTimeout(scheduleCheck, continuityIntervalMs);
+          timer = setTimeout(
+            scheduleCheck,
+            lease?.refreshMs ?? continuityIntervalMs,
+          );
           timer.unref();
         }
       });
@@ -46,11 +83,15 @@ export async function openFollowAuthority(
 
   const unsubscribe = observation.subscribe(scheduleCheck);
   async function settle() {
-    while (pending) await pending;
-    signal.throwIfAborted();
+    while (pending) {
+      signal.throwIfAborted();
+      await pending;
+    }
+    assertCurrent();
   }
   function abort() {
     if (timer) clearTimeout(timer);
+    if (expiry) clearTimeout(expiry);
     unsubscribe();
   }
   async function close() {
@@ -65,6 +106,7 @@ export async function openFollowAuthority(
     await settle();
     return {
       signal,
+      assertCurrent,
       /** Synchronous steady state. Join a check only when observation is dirty. */
       pending: () => (pending ? settle() : undefined),
       /** Remembers changes even after the corresponding check has settled. */

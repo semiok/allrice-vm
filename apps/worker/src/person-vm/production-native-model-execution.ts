@@ -1,3 +1,4 @@
+import { openAccountStreamAuthority } from '../d-entry/account-stream-authority.js';
 import type {
   BusinessTransaction,
   NativeModelBusinessAdmission,
@@ -660,6 +661,8 @@ export function createProductionNativeModelExecution(
           redeemed: boolean;
           route: AbortSignal;
           delivery?: AbortSignal;
+          deliveryStop?: AbortController;
+          deliveryAuthority?: ReturnType<typeof openAccountStreamAuthority>;
           persisted?: boolean;
           business?: NativeModelBusinessAdmission;
           account?: AccountAdmission;
@@ -3125,10 +3128,46 @@ export function createProductionNativeModelExecution(
           )
             return reject();
           entry.delivery.throwIfAborted();
+          if (entry.account) {
+            const delivery = entry.delivery;
+            const stop = entry.deliveryStop!;
+            entry.deliveryAuthority ??= run(delivery, async (active) => {
+              const authority = await openAccountStreamAuthority(
+                entry.scope.identity,
+                entry.scope.context.sessionId,
+                active,
+                async (current) => {
+                  await entry.scope.assertObserved(current);
+                  await readAuthorizedCall(call, current);
+                },
+                (reason) => stop.abort(reason),
+              );
+              const close = () => {
+                // Join the last check as part of the model owner shutdown.
+                const closing = authority.close();
+                operations.add(closing);
+                void closing
+                  .finally(() => operations.delete(closing))
+                  .catch(() => {});
+              };
+              if (active.aborted) close();
+              else active.addEventListener('abort', close, { once: true });
+              active.throwIfAborted();
+              return authority;
+            }).catch((error: unknown) => {
+              stop.abort(error);
+              throw error;
+            });
+            const authority = await entry.deliveryAuthority;
+            let pending;
+            while ((pending = authority.pending())) await pending;
+            signal.throwIfAborted();
+            authority.assertCurrent();
+            return;
+          }
           await entry.scope.assertObserved(signal);
           // A human watcher does not observe removal of a coalesced reminder.
-          if (entry.account) await readAuthorizedCall(call, signal);
-          else if (entry.scheduled && !entry.scope.scheduled) {
+          if (entry.scheduled && !entry.scope.scheduled) {
             const profile = host.startup.catalog(
               call.vm,
               call.employeeInstanceId,
@@ -3207,11 +3246,13 @@ export function createProductionNativeModelExecution(
           signal.throwIfAborted();
           entry.redeemed = true;
           entry.revokedAt.removeEventListener('abort', entry.revoke);
+          if (entry.account) entry.deliveryStop = new AbortController();
           const active = AbortSignal.any([
             live,
             entry.scope.revoked,
             entry.route,
             signal,
+            ...(entry.deliveryStop ? [entry.deliveryStop.signal] : []),
           ]);
           active.throwIfAborted();
           entry.delivery = active;
