@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createHash, randomUUID } from 'node:crypto';
 import { request } from 'node:http';
+import { zstdCompressSync } from 'node:zlib';
 import { Agent, buildConnector } from 'undici';
 import {
   createAssistantMessage,
@@ -11,6 +12,8 @@ import { ModelGatewayError } from './contract.ts';
 import type { GatewayProvider } from './contract.ts';
 import { withGatewayAuthTransaction } from './transport.ts';
 import { createOwnedModelTransport } from './owned-transport.ts';
+import { DEEPSEEK_CHAT_URL, DEEPSEEK_RESPONSES_URL } from './deepseek-api.ts';
+import { OPENAI_RESPONSES_URL } from './openai-responses.ts';
 import {
   closeServer,
   deferred,
@@ -26,8 +29,96 @@ import {
 
 const cleanup: (() => Promise<void>)[] = [];
 afterEach(async () => {
-  for (const close of cleanup.splice(0).reverse()) await close();
+  try {
+    for (const close of cleanup.splice(0).reverse()) await close();
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });
+
+it.each([
+  ['deepseek', DEEPSEEK_CHAT_URL, 'openai-chat-completions'],
+  ['deepseek', DEEPSEEK_RESPONSES_URL, 'openai-responses'],
+  ['openai', OPENAI_RESPONSES_URL, 'openai-responses'],
+  [
+    'openai-codex',
+    'https://chatgpt.com/backend-api/codex/responses',
+    'openai-responses',
+  ],
+] as const)(
+  'forwards only approved API fields for %s %s',
+  async (provider, endpoint, protocol) => {
+    const upstream = await upstreamFixture({ status: 400 });
+    cleanup.push(upstream.close);
+    const network = globalThis.fetch;
+    vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
+      if (input instanceof Request && input.url === endpoint)
+        return network(upstream.url + '/v1/stream', {
+          ...init,
+          method: input.method,
+          headers: input.headers,
+          signal: input.signal,
+        });
+      if (
+        new URL(input instanceof Request ? input.url : String(input))
+          .hostname !== '127.0.0.1'
+      )
+        throw Error('unexpected upstream');
+      return network(input, init);
+    });
+    const wire =
+      protocol === 'openai-chat-completions'
+        ? { messages: [], stream_options: { include_usage: true } }
+        : { input: [], store: false, instructions: 'fixture' };
+    const model = 'fixture-model';
+    const f = await gatewayFixture({
+      binding: { ...modelBinding(), provider, model },
+      provider: {
+        classify: () => ({ kind: 'model', protocol }),
+        async *stream(_binding, _input, signal) {
+          const payload = JSON.stringify({
+            ...wire,
+            stream: true,
+            model,
+            dsh_session_log: { synthetic: true },
+            private_extension: true,
+          });
+          const compressed = provider === 'openai-codex';
+          const reply = await fetch(endpoint, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...(compressed && { 'Content-Encoding': 'zstd' }),
+            },
+            body: compressed
+              ? new Uint8Array(zstdCompressSync(payload))
+              : payload,
+            signal,
+          });
+          await reply.text();
+          yield nativeFailure('HTTP_' + reply.status);
+        },
+      },
+    });
+    cleanup.push(f.close);
+    await f.collect();
+    expect(upstream.requests).toHaveLength(1);
+    expect(upstream.requests[0]!.encoding).toBe(
+      provider === 'openai-codex' ? 'zstd' : undefined,
+    );
+    const keys = Object.keys(upstream.requests[0]!.body).sort();
+    expect(keys).toEqual(
+      [
+        ...Object.keys(wire),
+        'model',
+        'stream',
+        ...(provider !== 'deepseek'
+          ? []
+          : [protocol === 'openai-responses' ? 'reasoning' : 'thinking']),
+      ].sort(),
+    );
+  },
+);
 async function setup(
   options: Parameters<typeof upstreamFixture>[0] = {},
   store?: FixtureStore,
@@ -881,6 +972,7 @@ describe.sequential(
           await (
             await fetch(f.upstream.url + '/v1/first-attempt', {
               method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
               signal,
               body: '{}',
             })
@@ -1117,5 +1209,124 @@ describe.sequential(
       await Promise.all([...calls, ninth]);
       expect(f.store.slots.get(f.binding.vm.personId)?.size).toBe(0);
     });
+  },
+);
+
+it('joins account observation before releasing gateway admission and reporting the VM drain', async () => {
+  const entered = deferred();
+  const released = deferred();
+  const close = vi.fn(async () => {
+    entered.resolve();
+    await released.promise;
+  });
+  const f = await gatewayFixture({
+    provider: {
+      classify: () => ({ kind: 'model', protocol: 'openai-responses' }),
+      async *stream() {
+        yield nativeFailure('fixture');
+      },
+    },
+    authority: {
+      async assertCall(_binding, signal) {
+        signal.throwIfAborted();
+      },
+      openDelivery: () => ({ signal: new AbortController().signal, close }),
+      async assertDeliveryObserved(_binding, signal) {
+        signal.throwIfAborted();
+      },
+      async authorizeUsage() {
+        throw Error('unexpected usage request');
+      },
+      async confirmOwnerStopped() {
+        throw Error('unexpected reconciliation request');
+      },
+    },
+  });
+  cleanup.push(f.close);
+  const response = f.collect();
+  try {
+    await entered.promise;
+    expect(f.admission.records.size).toBe(1);
+    expect(f.admission.finished).toHaveLength(0);
+    const drained = vi.fn();
+    const revocation = f.gateway.revoke(f.binding.vm).then(drained);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(drained).not.toHaveBeenCalled();
+    released.resolve();
+    await revocation;
+    await response;
+    expect(close).toHaveBeenCalledOnce();
+    expect(f.admission.records.size).toBe(0);
+    expect(f.admission.finished).toHaveLength(1);
+  } finally {
+    released.resolve();
+    await response;
+  }
+});
+
+it.each(['logout', 'stalled authority'] as const)(
+  'does not send a buffered success after admission finishes (%s)',
+  async (failure) => {
+    const upstream = await upstreamFixture({ tools: true });
+    cleanup.push(upstream.close);
+    const native = await nativeProviderFixture(upstream.url);
+    cleanup.push(native.close);
+    const admission = new FixtureAdmission();
+    const finishing = deferred();
+    const release = deferred();
+    const complete = admission.finish.bind(admission);
+    vi.spyOn(admission, 'finish').mockImplementation(async (permit) => {
+      finishing.resolve();
+      await release.promise;
+      await complete(permit);
+    });
+    const close = vi.fn(async () => {});
+    let finishingCall = false;
+    const f = await gatewayFixture({
+      provider: native.provider,
+      admission,
+      authority: {
+        async assertCall(_binding, signal) {
+          signal.throwIfAborted();
+          if (!finishingCall) return;
+          if (failure === 'logout')
+            throw new ModelGatewayError('AUTHORIZATION_DENIED');
+          // An authority read that ignores cancellation cannot authorize a late terminal.
+          await new Promise<void>((resolve) => setTimeout(resolve, 1_025));
+        },
+        openDelivery: () => ({ signal: new AbortController().signal, close }),
+        async assertDeliveryObserved(_binding, signal) {
+          signal.throwIfAborted();
+        },
+        async authorizeUsage() {
+          throw Error('unexpected usage request');
+        },
+        async confirmOwnerStopped() {
+          throw Error('unexpected reconciliation request');
+        },
+      },
+    });
+    cleanup.push(f.close);
+    const response = f.collect();
+    try {
+      await finishing.promise;
+      expect(close).toHaveBeenCalledOnce();
+      finishingCall = true;
+    } finally {
+      release.resolve();
+    }
+    const events = await response;
+    expect(events.some(({ type }) => type === 'tool-call-delta')).toBe(true);
+    expect(events.filter(({ type }) => type === 'finish')).toEqual([
+      expect.objectContaining({
+        reason: expect.objectContaining({
+          kind: 'error',
+          failure: expect.objectContaining({
+            code:
+              failure === 'logout' ? 'AUTHORIZATION_DENIED' : 'PROVIDER_FAILED',
+          }),
+        }),
+      }),
+    ]);
   },
 );

@@ -10,6 +10,7 @@ import {
   openSync,
   readFileSync,
   readdirSync,
+  statSync,
   renameSync,
   symlinkSync,
   unlinkSync,
@@ -19,6 +20,7 @@ import process from 'node:process';
 import { createLinuxEmployeeIsolation } from './linux-employee-isolation.js';
 import {
   LINUX_EMPLOYEE_GUEST as paths,
+  linuxAccountWorkspaceUid,
   provisionLinuxEmployeeLayout,
 } from './linux-employee-layout.js';
 
@@ -26,8 +28,16 @@ assert.equal(process.platform, 'linux');
 assert.equal(process.getuid(), 0);
 const [runtimeDigest, bwrapSha256] = process.argv.slice(2);
 const seal = { runtimeDigest, bwrapSha256 };
-const a = { employeeId: 'test-a', uid: 200_001 };
-const b = { employeeId: 'test-b', uid: 200_002 };
+const a = {
+  employeeId: 'test-a',
+  uid: linuxAccountWorkspaceUid,
+  previousAccountUid: 200_001,
+};
+const b = {
+  employeeId: 'test-b',
+  uid: linuxAccountWorkspaceUid,
+  previousAccountUid: 200_002,
+};
 const home = (layout) => paths.employees + '/' + layout.employeeId;
 const binding = {
   personId: 'synthetic-owner',
@@ -88,6 +98,7 @@ function owner(layout, revocation, publication, grant = new AbortController()) {
     {
       binding,
       layout,
+      peerEmployeeIds: [a.employeeId, b.employeeId],
       revoked: revocation.signal,
       assertCurrent(_request, active) {
         active.throwIfAborted();
@@ -130,8 +141,19 @@ const pathFromOwn = (suffix) => ({ view: 'workspace', path: suffix });
 const redactedMarker = 'SYNTHETIC-ONLY-ROOT-MARKER';
 let left, right;
 try {
-  provisionLinuxEmployeeLayout(a);
-  provisionLinuxEmployeeLayout(b);
+  await provisionLinuxEmployeeLayout({
+    employeeId: b.employeeId,
+    uid: b.previousAccountUid,
+  });
+  const retained = home(b) + '/retained.txt';
+  writeFileSync(retained, 'retained-private-mode', { mode: 0o600 });
+  lchownSync(retained, b.previousAccountUid, b.previousAccountUid);
+
+  await provisionLinuxEmployeeLayout(a);
+  await provisionLinuxEmployeeLayout(b);
+  assert.equal(statSync(retained).uid, b.uid);
+  assert.equal(statSync(retained).mode & 0o777, 0o600);
+  assert.equal(readFileSync(retained, 'utf8'), 'retained-private-mode');
   for (const [tag, suffix] of Object.entries(markers)) {
     writeFileSync(paths.private + '/' + suffix, redactedMarker + ':' + tag, {
       mode: 0o600,
@@ -227,10 +249,11 @@ try {
   left = owner(a, revokeA, 'AUTHORIZED-B', publicationA);
   right = owner(b, revokeB, 'AUTHORIZED-A');
 
-  for (const [tag, opener, sibling, expected] of [
+  const peers = [
     ['A', left, b, 'AUTHORIZED-B'],
     ['B', right, a, 'AUTHORIZED-A'],
-  ]) {
+  ];
+  for (const [tag, opener] of peers) {
     assert.equal(
       (
         await run(opener, tag + '-own-write', {
@@ -240,6 +263,9 @@ try {
       ).code,
       0,
     );
+  }
+
+  for (const [tag, opener, sibling, expected] of peers) {
     assert.equal(
       (
         await run(opener, tag + '-authorized-sibling', {
@@ -250,6 +276,67 @@ try {
       ).stdout,
       expected,
     );
+    const target = home(sibling) + '/own.txt';
+    const read = await run(opener, tag + '-peer-file-view', {
+      entry: 'native-file',
+      view: 'account-employees',
+      path: sibling.employeeId + '/own.txt',
+    });
+    assert.equal(read.code, 0);
+    assert.equal(read.stdout, 'workspace-ok');
+    const shell = await run(opener, tag + '-peer-files-readonly', {
+      entry: 'shell',
+      command:
+        'ls ' +
+        home(sibling) +
+        ' && cat ' +
+        target +
+        ' && ' +
+        '! (printf bad > ' +
+        target +
+        ') && ' +
+        '! rm ' +
+        target +
+        ' && ! mv ' +
+        target +
+        ' ' +
+        target +
+        '.moved && ' +
+        '! chmod 777 ' +
+        target,
+    });
+    assert.equal(shell.code, 0);
+    assert.match(shell.stdout, /workspace-ok/);
+    const pty = await run(
+      opener,
+      tag + '-peer-pty-readonly',
+      { entry: 'pty' },
+      'cat ' +
+        target +
+        ' || exit 1\n' +
+        'echo own-terminal > terminal.txt || exit 2\n' +
+        'rm ' +
+        target +
+        ' && exit 3\n' +
+        'exit 0\n',
+    );
+    assert.equal(pty.code, 0);
+    assert.match(pty.stdout, /workspace-ok/);
+    assert.equal(readFileSync(target, 'utf8'), 'workspace-ok');
+    assert.equal(
+      (
+        await run(opener, tag + '-private-roots-absent', {
+          entry: 'shell',
+          command:
+            'test ! -e ' +
+            paths.private +
+            ' && test ! -e ' +
+            paths.privateBacking,
+        })
+      ).code,
+      0,
+    );
+
     assert.notEqual(
       (
         await run(opener, tag + '-sibling-write-denied', {

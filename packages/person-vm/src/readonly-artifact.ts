@@ -474,7 +474,10 @@ export function withVerifiedPersonVmWorkDisk<T>(
   mount: string,
   disk: WorkDiskIdentity,
   signal: AbortSignal,
-  operation: (active: AbortSignal) => Promise<T>,
+  operation: (
+    active: AbortSignal,
+    assertCurrent: () => Promise<void>,
+  ) => Promise<T>,
 ) {
   return owner.withCurrent(binding, signal, async (active, assertCurrent) => {
     if (
@@ -486,7 +489,7 @@ export function withVerifiedPersonVmWorkDisk<T>(
       invalid();
     await assertCurrent();
     active.throwIfAborted();
-    return operation(active);
+    return operation(active, assertCurrent);
   });
 }
 export function checkedReadonlyDshDirectory(

@@ -362,10 +362,14 @@ it('forwards fresh native frames without a guest confirmation round trip', async
   expect(watch.confirmChunk).not.toHaveBeenCalled();
 });
 
-it.each([true, false])(
-  'withdraws an already-buffered child while the DB marker is held (native hint: %s)',
-  async (nativeHint) => {
+it.each(['native hint', 'legacy backup read', 'account backup read'] as const)(
+  'withdraws an already-buffered child while the DB marker is held (%s)',
+  async (mode) => {
     const f = await fixture();
+    if (mode === 'account backup read')
+      f.host.host.provide('allriceAccountWorkspaceScope', {
+        permits: async () => true,
+      });
     const observation = observe(f);
     const watch = watchChild(f);
     const releaseChunk = deferred();
@@ -395,8 +399,11 @@ it.each([true, false])(
     f.host.catalog.items = f.host.catalog.items.filter(
       (row) => row.sessionId !== child,
     );
-    if (nativeHint) f.host.host.emit('api-session/removed', child);
+    if (mode === 'native hint') f.host.host.emit('api-session/removed', child);
+    const removedAt = performance.now();
     await watch.revoked.promise;
+    if (mode === 'account backup read')
+      expect(performance.now() - removedAt).toBeLessThan(1_000);
     releaseMarker.resolve();
     expect(await channel.next('child')).toMatchObject({
       type: 'error',

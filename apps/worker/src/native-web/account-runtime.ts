@@ -471,7 +471,7 @@ export function createStageAAccountRuntime(input: {
           provisionStageAAccountGuest,
           JSON.stringify(employeeIds),
         ],
-        workdir: '/',
+        workdir: '/work',
       });
       const exit = await job.wait(signal).catch(async (cause: unknown) => {
         try {

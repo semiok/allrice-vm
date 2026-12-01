@@ -461,6 +461,7 @@ export async function authenticateSession(
   token: string,
   tenant: { organizationId?: string; workspaceId?: string } = {},
   expectedAccountKind?: 'employee',
+  options?: { recordActivity: false },
 ): Promise<RequestContext | null> {
   const sql = getDatabase();
   const sessions = await sql<SessionRow[]>`
@@ -578,9 +579,10 @@ export async function authenticateSession(
     }
     selectedWorkspace = workspaceId.data;
   }
-  await sql`
-    update allrice_sessions set last_seen_at = now() where id = ${session.id}
-  `;
+  if (options?.recordActivity !== false)
+    await sql`
+      update allrice_sessions set last_seen_at = now() where id = ${session.id}
+    `;
   const contractMemberships: Membership[] = memberships.map((membership) => ({
     id: membership.id,
     userId: membership.user_id,

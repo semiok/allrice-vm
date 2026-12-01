@@ -50,6 +50,88 @@ describe('host lifecycle service entrypoints (synthetic runtime; not real VM acc
     expect(authenticate).not.toHaveBeenCalled();
   });
 
+  it('reopens the running account VM when a newly added employee changes the roster', async () => {
+    const h = harness();
+    const rc = context();
+    const workspaceId = rc.workspaceId ?? randomUUID();
+    const entries = [employee()];
+    function employee() {
+      return {
+        workspaceId,
+        employeeInstanceId: randomUUID(),
+        employeeRevision: 1,
+        employeeVersionId: randomUUID(),
+      };
+    }
+    const prepareWebEndpoints = vi.fn<
+      NonNullable<typeof h.native.prepareWebEndpoints>
+    >(async (binding, roster, _signal, options) => {
+      if (options?.runningOnly)
+        throw new PersonVmError('WEB_ENDPOINTS_PREPARING');
+      return {
+        binding,
+        rosterDigest: roster.digest,
+        endpoints: roster.entries.map((entry, index) => ({
+          ...entry,
+          hostPort: 32171 + index,
+          guestPort: 32171 + index,
+        })),
+      };
+    });
+    h.native.prepareWebEndpoints = prepareWebEndpoints;
+    h.native.assertWebEndpoints = vi.fn(async () => {});
+    h.runtime.retireAfterNativeStop = vi.fn(async () => {});
+    const afterAccountPhysicalStart = vi.fn(async () => {});
+    const service = new PersonVmService({
+      ...h.options,
+      runtime: { ...h.runtime, afterAccountPhysicalStart },
+      nativeWeb: {
+        async prepare() {
+          const roster = {
+            personId: rc.actor.id,
+            organizationId: rc.organizationId,
+            entries: [...entries],
+          };
+          return {
+            ...roster,
+            digest:
+              'sha256:' +
+              createHash('sha256').update(JSON.stringify(roster)).digest('hex'),
+          };
+        },
+      },
+    });
+    await service.create(rc, signal());
+    const first = await service.start(rc, signal());
+    const firstBinding = (await h.store.read(rc.actor.id))!;
+    expect(firstBinding.instanceId).toBeTruthy();
+    entries.push(employee());
+    entries.sort((a, b) =>
+      a.employeeInstanceId.localeCompare(b.employeeInstanceId),
+    );
+    await expect(service.start(rc, signal())).resolves.toMatchObject({
+      phase: 'running',
+      vmId: first.vmId,
+    });
+    expect(await h.store.read(rc.actor.id)).toMatchObject({
+      instanceId: firstBinding.instanceId,
+      leaseEpoch: firstBinding.leaseEpoch,
+    });
+    expect(prepareWebEndpoints).toHaveBeenCalledTimes(2);
+    expect(prepareWebEndpoints).toHaveBeenLastCalledWith(
+      expect.objectContaining({ instanceId: firstBinding.instanceId }),
+      expect.objectContaining({ entries }),
+      expect.any(AbortSignal),
+      { runningAccount: true },
+    );
+    prepareWebEndpoints.mockRejectedValueOnce(
+      new PersonVmError('PROVIDER_FAILED'),
+    );
+    await expect(service.start(rc, signal())).rejects.toMatchObject({
+      code: 'PROVIDER_FAILED',
+    });
+  });
+
   it.each([
     'fresh disk and attach',
     'previous disk',

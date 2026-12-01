@@ -19,7 +19,9 @@ function fixture() {
     layout(employeeId) {
       return {
         employeeId,
-        uid: assignments.get(employeeId) ?? assignments.size + 200_000,
+        uid: 199_999,
+        previousAccountUid:
+          assignments.get(employeeId) ?? assignments.size + 200_000,
       };
     },
     provision,
@@ -55,14 +57,14 @@ it('gives simultaneous enrollments one native Workspace without replacing the ex
     await f.directory.employeeWorkspace(a.employeeInstanceId, active),
   ).toBe(aId);
   expect(f.provision.mock.calls).toEqual([
-    [[a.employeeInstanceId]],
-    [[b.employeeInstanceId]],
+    [[a.employeeInstanceId], expect.any(AbortSignal)],
+    [[b.employeeInstanceId], expect.any(AbortSignal)],
   ]);
   expect(f.register).toHaveBeenCalledTimes(2);
   expect(await f.directory.permits(b, active)).toBe(true);
 });
 
-it('rejects a cross-workspace, UID alias, malformed identity or lost native receipt', async () => {
+it('rejects a cross-workspace, retained UID alias, malformed identity or lost native receipt', async () => {
   const f = fixture();
   const a = f.add(undefined, 200_000);
   const b = f.add(undefined, 200_000);
@@ -93,16 +95,52 @@ it('does not grant after disposal begins, including a late native registration',
   const acknowledged = new Promise<void>((resolve) => {
     acknowledge = resolve;
   });
+  let enter!: () => void;
+  const entered = new Promise<void>((resolve) => {
+    enter = resolve;
+  });
   f.register.mockImplementationOnce(async (path) => {
+    enter();
     await acknowledged;
     const confirmed = { id: randomUUID(), path };
     f.native.set(path, confirmed);
     return confirmed;
   });
   const running = f.directory.enroll(a, active);
+  await entered;
   const joined = f.directory.close();
   acknowledge();
   await expect(running).rejects.toThrow('ACCOUNT_GUEST_WORKSPACE_MISMATCH');
   await joined;
   expect(await f.directory.permits(a, active)).toBe(false);
+});
+
+it('cancels and joins an audit when its last authorized caller leaves', async () => {
+  const f = fixture();
+  const employee = f.add();
+  let enter!: (signal: AbortSignal) => void;
+  const entered = new Promise<AbortSignal>((resolve) => {
+    enter = resolve;
+  });
+  let join!: () => void;
+  const joined = new Promise<void>((resolve) => {
+    join = resolve;
+  });
+  f.provision.mockImplementationOnce(
+    async (_employees, signal: AbortSignal) => {
+      enter(signal);
+      await joined;
+    },
+  );
+  const abort = new AbortController();
+  const opened = f.directory.enroll(employee, abort.signal);
+  const active = await entered;
+  const expired = Error('enrollment authorization expired');
+  abort.abort(expired);
+  expect(active.reason).toBe(expired);
+  expect(f.register).not.toHaveBeenCalled();
+  join();
+  await expect(opened).rejects.toBe(expired);
+  expect(await f.directory.permits(employee, f.lifetime.signal)).toBe(false);
+  await f.directory.close();
 });

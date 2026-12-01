@@ -182,8 +182,8 @@ export function portalGate(request: NextRequest) {
 
 export const config = {
   matcher: [
-    // Publications enforce their own bounded body after the same portal gate.
-    // Next Proxy otherwise clones JSON and can truncate the downstream body.
-    '/((?!_next/static|_next/image|favicon.ico|api/v1/d-entry/panels/[^/]+/materials/publications/?$).*)',
+    // These routes run the portal gate before consuming their own bounded bodies.
+    // Next Proxy otherwise buffers the entire request before the route runs.
+    '/((?!_next/static|_next/image|favicon.ico|api/v1/d-entry/panels/[^/]+/materials/publications/?$|api/v1/d-entry/account/attachment/?$).*)',
   ],
 };

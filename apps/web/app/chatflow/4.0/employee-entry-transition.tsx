@@ -1,7 +1,17 @@
 'use client';
 
-import { useEffect, useRef, useSyncExternalStore, type ReactNode } from 'react';
-import { Modal } from '@deepseek-ai/dsh-client-ui-primitives';
+import {
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+} from 'react';
+import { Button, Modal } from '@deepseek-ai/dsh-client-ui-primitives';
+import {
+  DEntrySelectionInputSchema,
+  type DEntrySelectionInput,
+} from '@allrice/contracts';
 import { EntryStatus } from './employee-entry-status';
 import styles from './employee-native-page.module.css';
 
@@ -51,5 +61,75 @@ export function EmployeeAccountOpening({ href }: { href: string }) {
         <a href={href}>打开员工工作台</a>
       </noscript>
     </EmployeeEntryTransition>
+  );
+}
+
+export function EmployeeAccountFirstConversation({
+  selection,
+  organizationId,
+  sessionId,
+}: {
+  selection: DEntrySelectionInput;
+  organizationId: string;
+  sessionId: string;
+}) {
+  const operation = useRef<string | null>(null);
+  const pending = useRef(false);
+  const [state, setState] = useState<'idle' | 'creating' | 'failed'>('idle');
+
+  async function create() {
+    if (pending.current) return;
+    pending.current = true;
+    setState('creating');
+    const operationId = (operation.current ??= crypto.randomUUID());
+    try {
+      const response = await fetch('/api/v1/sessions?entry=4.1', {
+        method: 'POST',
+        credentials: 'same-origin',
+        cache: 'no-store',
+        redirect: 'error',
+        headers: {
+          'content-type': 'application/json',
+          'x-allrice-organization-id': organizationId,
+          'x-allrice-workspace-id': selection.workspaceId,
+          'x-allrice-expected-session-id': sessionId,
+        },
+        body: JSON.stringify({ selection, operationId }),
+      });
+      if (!response.ok) throw Error('Session creation failed');
+      const created = DEntrySelectionInputSchema.parse(await response.json());
+      if (
+        created.threadId !== operationId ||
+        created.workspaceId !== selection.workspaceId ||
+        created.employeeInstanceId !== selection.employeeInstanceId
+      )
+        throw Error('Invalid session creation receipt');
+      const query = new URLSearchParams({
+        workspaceId: created.workspaceId,
+        employeeInstanceId: created.employeeInstanceId,
+        threadId: created.threadId,
+      });
+      window.location.replace('/chatflow/4.0/account?' + query);
+    } catch {
+      pending.current = false;
+      setState('failed');
+    }
+  }
+
+  return (
+    <main className={styles.status}>
+      <section>
+        <h1>开始与员工对话</h1>
+        <Button
+          variant="primary"
+          type="button"
+          disabled={state === 'creating'}
+          onClick={() => void create()}
+        >
+          {state === 'creating' ? '正在创建会话' : '新建会话'}
+        </Button>
+        {state === 'failed' && <p role="alert">暂时无法创建会话，请重试。</p>}
+      </section>
+    </main>
   );
 }

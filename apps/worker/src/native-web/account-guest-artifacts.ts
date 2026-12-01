@@ -24,6 +24,7 @@ export async function readStageAAccountGuestFiles(): Promise<
     'account-employee-tool-guard.js',
     'account-employee-workspaces.js',
     'account-guest-control.js',
+    'account-attachment-store.js',
     'account-guest-runtime.js',
     'account-pending-recovery.js',
     'employee-session-native.js',
@@ -57,5 +58,5 @@ export async function readStageAAccountGuestFiles(): Promise<
 
 export const provisionStageAAccountGuest = `
   import { provisionLinuxAccountGuest } from '${stageAArtifactRoot}/linux-account-guest.js';
-  provisionLinuxAccountGuest(JSON.parse(process.argv[1]));
+  await provisionLinuxAccountGuest(JSON.parse(process.argv[1]));
 `;

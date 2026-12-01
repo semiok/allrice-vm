@@ -1,8 +1,11 @@
 import {
   DEntryAccountWorkbenchRootSchema,
+  hasDEntryPersonRelease,
+  type DEntryIdentity,
   type DEntrySelectionInput,
   type RequestContext,
 } from '@allrice/contracts';
+import type { TransactionSql } from 'postgres';
 import { getDatabase } from './core/client.ts';
 import { readContentPrincipal } from './content-maintenance.ts';
 import { createAssignedChatSession } from './workspace/service.ts';
@@ -14,12 +17,37 @@ import {
   requireDEntryNativeIdentity,
 } from './d-entry.ts';
 import { readDEntryReleasePolicy } from './d-entry-release-policy.ts';
-import { hasDEntryPersonRelease } from '@allrice/contracts';
 
 const denied = () => new DataAccessError('authorization_denied');
 
+function readExistingAccountThread(
+  tx: TransactionSql,
+  identity: DEntryIdentity,
+  operationId?: string,
+) {
+  return tx<{ id: string }[]>`
+    select id from allrice_chat_sessions where organization_id=${identity.organizationId}
+      and workspace_id=${identity.workspaceId} and owner_id=${identity.personId}
+      and employee_instance_id=${identity.employeeInstanceId} and execution_generation='4.0'
+      and archived_at is null and visibility='private'
+      and (${operationId ?? null}::uuid is null or id=${operationId ?? null}::uuid)
+    order by pinned_at desc nulls last,updated_at desc,id desc limit 1`;
+}
+
+export async function findExistingDEntryAccountThread(
+  context: RequestContext,
+  selection: DEntrySelectionInput,
+) {
+  const identity = await requireDEntryNativeIdentity(context, selection);
+  return getDatabase().begin(async (tx) => {
+    await assertDEntryCutoverAdmission(tx, 'account');
+    const [thread] = await readExistingAccountThread(tx, identity);
+    return thread?.id ?? null;
+  });
+}
+
 /** Resolve a business thread before exposing its A1 native address. The
- * existing login-row lock serializes initial entry, explicit creation and retries. */
+ * existing login-row lock serializes explicit creation and retries. */
 export async function openDEntryAccountThread(
   context: RequestContext,
   selection: DEntrySelectionInput,
@@ -53,13 +81,12 @@ export async function openDEntryAccountThread(
     signal.throwIfAborted();
     // 0249 and 0262 use 4.0 for the DSH execution family. The cutover and
     // account Host use separate generation keys.
-    const [existing] = await tx<{ id: string }[]>`
-      select id from allrice_chat_sessions where organization_id=${identity.organizationId}
-        and workspace_id=${identity.workspaceId} and owner_id=${identity.personId}
-        and employee_instance_id=${employee.id} and execution_generation='4.0'
-        and archived_at is null and visibility='private'
-        and (${operationId ?? null}::uuid is null or id=${operationId ?? null}::uuid)
-      order by pinned_at desc nulls last,updated_at desc,id desc limit 1`;
+    const [existing] = await readExistingAccountThread(
+      tx,
+      identity,
+      operationId,
+    );
+    if (!existing && !operationId) throw new DataAccessError('not_found');
     const thread =
       existing ??
       (await createAssignedChatSession(

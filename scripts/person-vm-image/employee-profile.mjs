@@ -31,7 +31,7 @@ const guestProgram = String.raw`
 import { networkInterfaces } from 'node:os';
 import { join } from 'node:path';
 import { collectProfileArtifacts } from './collect-profile-artifacts.mjs';
-const [root, packageRoot, installAnchor, terminalEnabled] = process.argv.slice(2);
+const [root, packageRoot, installAnchor, terminalEnabled, profileRestrictions] = process.argv.slice(2);
 const addresses = (networkInterfaces().eth0 ?? []).filter(row => row.family === 'IPv4');
 const [entry] = addresses;
 const fields = entry?.address.split('.').map(Number);
@@ -48,6 +48,7 @@ await collectProfileArtifacts({
   installAnchor,
   host: entry.address,
   terminalEnabled: terminalEnabled !== 'false',
+  profileRestrictions: JSON.parse(profileRestrictions),
 });
 `;
 
@@ -92,7 +93,7 @@ async function stopCapture(provider, binding, remove) {
 export function createEmployeeLinuxCapture(native, identity) {
   return {
     identity,
-    async collect(output, inputs) {
+    async collect(output, inputs, profileRestrictions) {
       const cancelled = new globalThis.AbortController();
       const abort = () => cancelled.abort();
       for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, abort);
@@ -205,6 +206,7 @@ export function createEmployeeLinuxCapture(native, identity) {
             native.readonlyDshDirectory.guestDirectory +
               '/node_modules/@deepseek-ai/dsh/package.json',
             String(identity.terminalEnabled ?? true),
+            JSON.stringify(profileRestrictions),
           );
           phase = 'read-profile-bundles';
           const profileFile = join(output, 'profile-code.json');

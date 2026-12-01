@@ -1,5 +1,7 @@
 import {
   DEntryPageUnarySchema,
+  accountAttachmentBinary,
+  accountAttachmentUploadPath,
   type EmployeeInstance,
 } from '@allrice/contracts';
 import type { EmployeeAccountWorkbenchPort } from '../../../../packages/dsh-web-composition/src/employee-account-workbench';
@@ -198,13 +200,7 @@ export function createAccountWorkbenchBrowser(
             instance.ownerId !== viewerId
           )
             return;
-          // Re-entering the accepted employee is a business selection.
-          // The document's Cordis owner resolves it using the existing socket.
-          window.dispatchEvent(
-            new CustomEvent('allrice-account-navigate', {
-              detail: { workspaceId, employeeInstanceId: instance.id },
-            }),
-          );
+          refreshDirectory();
         },
       },
       management: {
@@ -406,6 +402,28 @@ export function createAccountWorkbenchBrowser(
           window.removeEventListener('error', check);
         }
       },
+    },
+    uploadAttachment(path, init) {
+      const [target, query, ...extra] = path.split('?');
+      if (
+        target !== accountAttachmentUploadPath ||
+        !query ||
+        extra.length ||
+        init.method !== 'POST' ||
+        !(init.body instanceof Blob)
+      )
+        return Promise.resolve(new Response(null, { status: 403 }));
+      const params = new URLSearchParams(query);
+      params.append('accountId', accountId);
+      return fetch(controls + 'attachment?' + params.toString(), {
+        method: 'POST',
+        credentials: 'same-origin',
+        cache: 'no-store',
+        redirect: 'error',
+        headers: { ...headers, 'content-type': accountAttachmentBinary },
+        body: init.body,
+        signal: init.signal ? AbortSignal.any([signal, init.signal]) : signal,
+      });
     },
     bootstrap(active) {
       active.throwIfAborted();

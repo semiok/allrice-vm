@@ -6,6 +6,7 @@ import {
   assertDEntryA2WriteOpen,
   finishDEntryA2Write,
   hasUnfinishedDEntryA2Writes,
+  lockDEntryA2AttachmentOperation,
   recordDEntryA2Write,
   requireDEntryA2RevocationDrain,
   withDEntryA2RevocationDrain,
@@ -158,6 +159,55 @@ suite('A2 durable write admission and revocation on PostgreSQL', () => {
     }
     return { db, f, host, jobId, store, employeeSession };
   }
+
+  it('joins the original attachment registration after an ambiguous commit', async () => {
+    const { db, host, jobId, store, employeeSession } = await setup();
+    const employee = await employeeSession('A2 attachment registration');
+    const operationId = randomUUID();
+    let inserted!: () => void;
+    let release!: () => void;
+    const inFlight = new Promise<void>((resolve) => {
+      inserted = resolve;
+    });
+    const canCommit = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const original = store.withWriter(host, async ({ tx }) => {
+      await lockDEntryA2AttachmentOperation(tx, operationId);
+      await recordDEntryA2Write(tx, host, jobId, employee.binding, operationId);
+      inserted();
+      await canCommit;
+    });
+    const simulatedClientLoss = Error('Commit acknowledgement lost');
+    const returned = original.then(() => {
+      throw simulatedClientLoss;
+    });
+    const observed = expect(returned).rejects.toBe(simulatedClientLoss);
+    function join(id: string) {
+      return db.begin((tx) =>
+        finishDEntryA2Write(
+          tx,
+          host,
+          jobId,
+          employee.binding.nativeSessionId,
+          id,
+          'possibly-committed',
+        ),
+      );
+    }
+    try {
+      await inFlight;
+      await expect(join(operationId)).rejects.toMatchObject({ code: '55P03' });
+    } finally {
+      release();
+      await observed;
+    }
+    expect(await hasUnfinishedDEntryA2Writes(host, db)).toBe(true);
+    await join(operationId);
+    await join(operationId);
+    expect(await hasUnfinishedDEntryA2Writes(host, db)).toBe(false);
+    await join(randomUUID());
+  });
 
   it('commits a scoped freeze before waiting, keeps sibling writes open, and commits after the exact namespace join', async () => {
     const { db, f, host, jobId, employeeSession } = await setup();

@@ -52,14 +52,17 @@ async function fixture(op) {
   try {
     await mkdir(join(root, next, 'static'), { recursive: true });
     await mkdir(join(root, next, 'server'), { recursive: true });
-    const build = async (body, singleton = body) => {
+    const build = async (body, singleton = body, account = false) => {
+      const source = account
+        ? 'apps/worker/dist/d-entry-account-web'
+        : artifact;
       const files = [];
       for (const [path, contents] of Object.entries({
         ...paths,
         [application]: script(body, 'build'),
         [single]: script(singleton, 'single'),
       })) {
-        const filename = join(root, artifact, path);
+        const filename = join(root, source, path);
         await mkdir(dirname(filename), { recursive: true });
         await writeFile(filename, contents);
         files.push({
@@ -72,6 +75,9 @@ async function fixture(op) {
         status: 'code-artifacts-only',
         source: { head, dirty: false },
         nativeRelease: { name: '@deepseek-ai/dsh-web-frontend' },
+        ...(account && {
+          profileRestrictions: [{ id: 'terminal-controller', disabled: true }],
+        }),
         files,
         profile: {
           graph: {
@@ -95,7 +101,7 @@ async function fixture(op) {
         },
       });
       await writeFile(
-        join(root, artifact, 'kernel-inputs.json'),
+        join(root, source, 'kernel-inputs.json'),
         JSON.stringify({
           outputs: {
             '../fixture/managed/employee-web-entry.js': {
@@ -115,7 +121,7 @@ async function fixture(op) {
           },
         }),
       );
-      await writeFile(join(root, artifact, 'artifact.json'), manifest);
+      await writeFile(join(root, source, 'artifact.json'), manifest);
       return digest(manifest);
     };
     await op(root, build);
@@ -124,6 +130,34 @@ async function fixture(op) {
   }
 }
 
+test('stages both sealed profiles without using the employee stamp for an account document', async () => {
+  await fixture(async (root, build) => {
+    const employee = await build('employee');
+    const account = await build('account', 'account', true);
+    await stageDshProfileAssets(root, head, true);
+    await stageDshProfileAssets(root, head, true);
+    const entrypoint = join(root, 'apps/web/server.mjs');
+    await expect(
+      readReleasedProfileAssets(employee, entrypoint),
+    ).resolves.toMatchObject({
+      root: '/_next/static/dsh-profile/' + employee + '/',
+    });
+    await expect(
+      readReleasedProfileAssets(account, entrypoint, 'account'),
+    ).resolves.toMatchObject({
+      root: '/_next/static/dsh-profile/' + account + '/',
+    });
+    await expect(
+      readReleasedProfileAssets(employee, entrypoint, 'account'),
+    ).resolves.toBeUndefined();
+    await expect(
+      readReleasedProfileAssets(account, entrypoint),
+    ).resolves.toBeUndefined();
+    expect(
+      (await readdir(join(root, next, 'static/dsh-profile'))).sort(),
+    ).toEqual([employee, account].sort());
+  });
+});
 test('stages sealed JS and CSS under immutable paths and changes the URL on new bytes', async () => {
   await fixture(async (root, build) => {
     const body = 'globalThis.application = 1;';

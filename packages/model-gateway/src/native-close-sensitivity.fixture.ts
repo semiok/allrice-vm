@@ -205,14 +205,21 @@ export async function nativeCloseSensitivityFixture(owners: {
   installed = true;
   const provider: GatewayProvider = {
     classify(input) {
-      return matches(input) ? { kind: 'model', protocol: 'opaque' } : null;
+      return matches(input)
+        ? { kind: 'model', protocol: 'openai-chat-completions' }
+        : null;
     },
     stream(_binding, _input, signal) {
       return {
         [Symbol.asyncIterator]() {
           return {
             async next(): Promise<IteratorResult<StreamChunk>> {
-              await fetch(origin, { method: 'POST', body: '{}', signal });
+              await fetch(origin, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: '{}',
+                signal,
+              });
               throw new Error(
                 'pending-headers fixture received response headers',
               );

@@ -35,6 +35,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as database from '../../../../packages/database/src/core/client.ts';
 import { createRunAuthorityFixture } from '../../../../packages/database/src/run-authority.fixture.ts';
 import { createRuntimeFixtureDatabase } from '../../../../packages/database/src/runtime.fixture.ts';
+import { spawnMicrosandboxManagedProbe } from '../../../../packages/person-vm/src/microsandbox-bootstrap.ts';
 import {
   createAccountHostSupervisor,
   joinAccountHostJob,
@@ -1305,18 +1306,38 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
         binding: vm,
         signal: active,
         async assertCurrent() {},
-        async launch() {
+        async launch(command) {
           expect(attest.mock.lastCall?.[2]).toEqual({
             attachedMount: '/isolated-mount',
             stage: 'before-layout',
           });
-          const exit = { exitCode: 0, timedOut: false };
-          return {
-            binding: vm,
-            jobId: 'fixture-provision',
-            wait: async () => exit,
-            cancelAndWait: async () => exit,
-          };
+          return spawnMicrosandboxManagedProbe(
+            {
+              scope: { binding: vm, signal: active, async assertCurrent() {} },
+              name: 'fixture-account',
+              cleanupTimeoutMs: 1_000,
+              command: async (args) => {
+                if (args[0] === 'exec') {
+                  expect(args[args.indexOf('--workdir') + 1]).toBe('/work');
+                  return 'fixture-provision';
+                }
+                expect(args).toEqual([
+                  'wait',
+                  'fixture-account',
+                  '--job',
+                  'fixture-provision',
+                  '--format',
+                  'json',
+                ]);
+                return JSON.stringify({
+                  code: 0,
+                  success: true,
+                  timed_out: false,
+                });
+              },
+            },
+            command,
+          );
         },
       },
       {

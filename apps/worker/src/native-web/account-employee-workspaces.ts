@@ -3,7 +3,11 @@ export type AccountWorkspaceIdentity = Readonly<{
   workspaceId: string;
 }>;
 type Workspace = Readonly<{ id: string; path: string }>;
-type Layout = Readonly<{ employeeId: string; uid: number }>;
+type Layout = Readonly<{
+  employeeId: string;
+  uid: number;
+  previousAccountUid?: number;
+}>;
 
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 
@@ -12,7 +16,10 @@ const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 export function createAccountEmployeeWorkspaces(input: {
   lifetime: AbortSignal;
   layout(employeeId: string): Layout;
-  provision(employeeIds: readonly string[]): void;
+  provision(
+    employeeIds: readonly string[],
+    signal: AbortSignal,
+  ): void | Promise<void>;
   register(path: string): Promise<Workspace>;
   read(): readonly Workspace[];
 }) {
@@ -20,6 +27,9 @@ export function createAccountEmployeeWorkspaces(input: {
     organization: AccountWorkspaceIdentity;
     layout: Layout;
     ready: Promise<Workspace>;
+    stop: AbortController;
+    waiters: number;
+    settled: boolean;
   };
   const employees = new Map<string, Owned>();
   let closed = false;
@@ -54,21 +64,34 @@ export function createAccountEmployeeWorkspaces(input: {
 
       if (!owned) {
         const layout = input.layout(employeeInstanceId);
+        const previous = layout.previousAccountUid ?? layout.uid;
         if (
           [...employees.values()].some(
-            (other) => other.layout.uid === layout.uid,
+            ({ layout: other }) =>
+              (other.previousAccountUid ?? other.uid) === previous,
           )
         )
           throw Error('ACCOUNT_GUEST_EMPLOYEE_UID_CONFLICT');
 
-        // Physical provisioning is synchronous and verifies the persistent UID.
-        // Lock the owner before awaiting native Workspace registration.
-        input.provision([employeeInstanceId]);
         const path = '/work/employees/' + employeeInstanceId;
+        // Share one enrollment even while its physical audit is in flight.
+        const stop = new AbortController();
+        const active = AbortSignal.any([input.lifetime, stop.signal]);
+        const ready = Promise.resolve().then(async () => {
+          active.throwIfAborted();
+          await input.provision([employeeInstanceId], active);
+          active.throwIfAborted();
+          const registered = await input.register(path);
+          active.throwIfAborted();
+          return registered;
+        });
         owned = {
           organization: { employeeInstanceId, workspaceId },
           layout,
-          ready: input.register(path).then((workspace) => {
+          stop,
+          waiters: 0,
+          settled: false,
+          ready: ready.then((workspace) => {
             if (
               workspace.path !== path ||
               !workspace.id ||
@@ -80,15 +103,36 @@ export function createAccountEmployeeWorkspaces(input: {
         };
         employees.set(employeeInstanceId, owned);
         const entry = owned;
-        void entry.ready.catch(() => {
-          if (employees.get(employeeInstanceId) === entry)
-            employees.delete(employeeInstanceId);
-        });
+        void entry.ready.then(
+          () => {
+            entry.settled = true;
+          },
+          () => {
+            entry.settled = true;
+            if (employees.get(employeeInstanceId) === entry)
+              employees.delete(employeeInstanceId);
+          },
+        );
       }
 
-      const workspace = await find(employeeInstanceId, signal);
-      if (!workspace) throw Error('ACCOUNT_GUEST_WORKSPACE_MISMATCH');
-      return workspace;
+      const entry = owned;
+      ++entry.waiters;
+      let waiting = true;
+      function detach() {
+        if (!waiting) return;
+        waiting = false;
+        signal.removeEventListener('abort', detach);
+        if (--entry.waiters === 0 && !entry.settled)
+          entry.stop.abort(signal.reason);
+      }
+      signal.addEventListener('abort', detach, { once: true });
+      try {
+        const workspace = await find(employeeInstanceId, signal);
+        if (!workspace) throw Error('ACCOUNT_GUEST_WORKSPACE_MISMATCH');
+        return workspace;
+      } finally {
+        detach();
+      }
     },
     employeeWorkspace: find,
     async permits(identity: AccountWorkspaceIdentity, signal: AbortSignal) {
@@ -100,6 +144,8 @@ export function createAccountEmployeeWorkspaces(input: {
     },
     async close() {
       closed = true;
+      for (const entry of employees.values())
+        entry.stop.abort(Error('ACCOUNT_GUEST_WORKSPACE_MISMATCH'));
       await Promise.allSettled(
         [...employees.values()].map(({ ready }) => ready),
       );

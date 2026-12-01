@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { afterEach, expect, it, vi } from 'vitest';
+import { composeEntries } from '@deepseek-ai/dsh-app-boot';
 import type { RequestContext } from '@allrice/contracts';
 import { ScheduleId } from '@deepseek-ai/dsh-schedule';
 import { SessionId } from '@deepseek-ai/dsh-session';
@@ -2298,8 +2299,11 @@ it('stages the existing governed Bash overlay for every employee from the same p
       file.path.endsWith('/owner.patch.json'),
     );
     expect(patches).toHaveLength(f.web.receipt.endpoints.length);
+    const privacyIds = ['session-log-deepseek', 'ui-settings-session-log'];
     for (const patch of patches) {
-      expect(JSON.parse(patch.contents)).toMatchObject([
+      const overlay = JSON.parse(patch.contents);
+      const privacy = privacyIds.map((id) => ({ id, disabled: true }));
+      expect(overlay).toMatchObject([
         { id: 'web-runtime' },
         {
           insert: [
@@ -2358,7 +2362,25 @@ it('stages the existing governed Bash overlay for every employee from the same p
             },
           },
         },
+        ...privacy,
       ]);
+      const composed = composeEntries([
+        [
+          {
+            insert: privacyIds.map((id) => ({
+              id,
+              name: `test-${id}`,
+              disabled: false,
+              config: { enabled: true },
+            })),
+          },
+        ],
+        overlay,
+      ]);
+      for (const id of privacyIds)
+        expect(composed.find((entry) => entry.id === id)?.disabled, id).toBe(
+          true,
+        );
       expect(patch.contents).not.toContain(controls.hostDirectory);
     }
   } finally {

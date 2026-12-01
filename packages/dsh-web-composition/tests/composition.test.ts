@@ -190,6 +190,8 @@ it('assembles the independent profile with native question, document and catalog
   for (const id of [
     'ui-agent-preset',
     'ui-permission',
+    'session-log-deepseek',
+    'ui-settings-session-log',
     'session-log-download',
     'command-feedback',
     'message-feedback',

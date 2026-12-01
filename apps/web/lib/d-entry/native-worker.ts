@@ -1,5 +1,6 @@
 import {
   ApiErrorSchema,
+  accountAttachmentBinary,
   type DEntrySelectionInput,
   type RequestContext,
 } from '@allrice/contracts';
@@ -133,6 +134,30 @@ export function requestAccountWorkbench(
     },
     { allowExpired: operation === 'rpc' },
   );
+}
+
+export function requestAccountAttachment(
+  input: Pick<WorkerRequest, 'token' | 'context' | 'signal'>,
+  fields: { accountId: string; sessionId: string; name?: string | undefined },
+  body: ReadableStream<Uint8Array>,
+) {
+  const url = new URL('/internal/d-entry/account/attachment', workerBase());
+  url.search = new URLSearchParams({
+    organizationId: input.context.organizationId,
+    accountId: fields.accountId,
+    sessionId: fields.sessionId,
+    ...(fields.name !== undefined && { name: fields.name }),
+  }).toString();
+  const init: RequestInit & { duplex: 'half' } = {
+    method: 'POST',
+    headers: {
+      authorization: 'Bearer ' + input.token,
+      'content-type': accountAttachmentBinary,
+    },
+    body,
+    duplex: 'half',
+  };
+  return requestWorker(input.signal, url, init);
 }
 
 export function requestDEntryProfile(

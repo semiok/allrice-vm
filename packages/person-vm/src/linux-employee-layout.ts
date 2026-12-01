@@ -5,6 +5,7 @@ import {
   closeSync,
   constants,
   fstatSync,
+  fchownSync,
   chownSync,
   lstatSync,
   mkdirSync,
@@ -13,7 +14,7 @@ import {
   readdirSync,
   realpathSync,
 } from 'node:fs';
-import { open } from 'node:fs/promises';
+import { lstat, open, opendir } from 'node:fs/promises';
 import { posix as path } from 'node:path';
 import process from 'node:process';
 
@@ -21,6 +22,7 @@ export const LINUX_EMPLOYEE_GUEST = Object.freeze({
   employees: '/work/employees',
   shared: '/work/shared',
   capabilities: '/work/capabilities',
+  accountAttachments: '/work/.allrice-account-attachments',
   private: '/var/lib/allrice/host-private',
   privateBacking: '/work/.allrice-host-private',
   run: '/run/allrice',
@@ -132,13 +134,29 @@ export function employeeGuestDirectory(employeeId: string) {
   return LINUX_EMPLOYEE_GUEST.employees + '/' + employeeId;
 }
 
+/** This UID is outside the legacy per-employee range. It never owns
+ * Host-private paths. Each writable mount still belongs to one workspace. */
+export const linuxAccountWorkspaceUid = 199_999;
+
 export type LinuxEmployeeLayout = Readonly<{
   employeeId: string;
-  /** Lease-stable, unique Guest identity from the trusted employee roster. */
   uid: number;
+  /** Shared account-only view and known previous owner for a retained workspace. */
+  previousAccountUid?: number;
 }>;
 
 function checkEmployeeUid(layout: LinuxEmployeeLayout) {
+  const previous = layout.previousAccountUid;
+  if (previous !== undefined) {
+    if (
+      layout.uid !== linuxAccountWorkspaceUid ||
+      !Number.isSafeInteger(previous) ||
+      previous < 200_000 ||
+      previous > 2_147_483_647
+    )
+      denyLinuxEmployee('invalid shared account workspace identity');
+    return;
+  }
   if (
     !Number.isSafeInteger(layout.uid) ||
     layout.uid < 200_000 ||
@@ -158,13 +176,14 @@ function checkEmployeeUid(layout: LinuxEmployeeLayout) {
 // opened workspace root, never a user path or an executable from the tree.
 const auditWorkspace = String.raw`
 const { fstatSync, constants } = require('node:fs');
-const { lstat, open, opendir } = require('node:fs/promises');
+const { lchown, lstat, open, opendir } = require('node:fs/promises');
 if (process.getuid() !== 0) process.exit(14);
 const uid = BigInt(process.argv[1]);
+const previous = process.argv[2] === undefined ? uid : BigInt(process.argv[2]);
 const device = fstatSync(3, { bigint: true }).dev;
 const flags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
 
-async function visit(fd) {
+async function visit(fd, adopt = false) {
   const anchor = '/proc/self/fd/' + fd;
   const prefix = Buffer.from(anchor + '/');
   const children = await opendir(anchor, { encoding: 'buffer', bufferSize: 32 });
@@ -172,17 +191,22 @@ async function visit(fd) {
     if (!Buffer.isBuffer(child.name)) return 13;
     const entry = Buffer.concat([prefix, child.name]);
     const item = await lstat(entry, { bigint: true });
-    if (item.dev !== device || item.uid !== uid) return 10;
+    if (item.dev !== device || (item.uid !== uid && item.uid !== previous)) return 10;
+    if (previous !== uid && item.gid !== item.uid) return 10;
     if (item.isDirectory()) {
       const directory = await open(entry, flags);
       try {
-        const rejected = await visit(directory.fd);
+        const rejected = await visit(directory.fd, adopt);
         if (rejected) return rejected;
+        if (adopt && item.uid === previous)
+          await directory.chown(Number(uid), Number(uid));
       } finally {
         await directory.close();
       }
     } else if (!item.isFile() && !item.isSymbolicLink()) return 11;
     else if (item.nlink !== 1n) return 12;
+    else if (adopt && item.uid === previous)
+      await lchown(entry, Number(uid), Number(uid));
   }
   return 0;
 }
@@ -190,6 +214,7 @@ async function visit(fd) {
 // The private input pipe is held only by the supervisor. EOF or an input
 // failure retires this scanner even if the supervisor process dies.
 const parentLost = () => process.exit(14);
+const adopting = process.argv[3] === 'adopt';
 process.stdin.on('end', parentLost);
 process.stdin.on('error', parentLost);
 process.stdin.resume();
@@ -197,19 +222,36 @@ function finish(code) {
   process.exitCode = code;
   process.stdin.destroy();
 }
-void visit(3).then(finish, () => finish(13));
+void visit(3).then(async (code) => {
+  if (code || !adopting) return code;
+  return visit(3, true);
+}).then(finish, () => finish(13));
 `;
 
 export class LinuxEmployeeAuditJoinUnconfirmed extends Error {}
 
-function inspectWorkspaceTree(root: number, uid: number, signal: AbortSignal) {
+function inspectWorkspaceTree(
+  root: number,
+  uid: number,
+  signal: AbortSignal,
+  previous = uid,
+  requireExactExit = false,
+) {
   signal.throwIfAborted();
   return new Promise<void>((resolve, reject) => {
     // The one-shot inspector owns its descriptor table and heap. Deep or wide
     // trees cannot consume the trusted Guest supervisor's descriptors.
     const inspector = spawn(
       LINUX_EMPLOYEE_GUEST.node,
-      ['--max-old-space-size=64', '-e', auditWorkspace, '--', String(uid)],
+      [
+        '--max-old-space-size=64',
+        '-e',
+        auditWorkspace,
+        '--',
+        String(uid),
+        String(previous),
+        previous === uid ? 'verify' : 'adopt',
+      ],
       {
         cwd: '/',
         env: { NODE_ENV: 'production' },
@@ -225,6 +267,9 @@ function inspectWorkspaceTree(root: number, uid: number, signal: AbortSignal) {
     });
     const abort = () => {
       inspector.stdin?.destroy();
+      // An enrollment may be changing ownership. Only actual child exit
+      // may clear its reservation, including after caller cancellation.
+      if (requireExactExit) return;
       deadline = setTimeout(() => {
         reject(
           new LinuxEmployeeAuditJoinUnconfirmed(
@@ -285,10 +330,86 @@ export async function pinLinuxEmployeeWorkspace(
   }
 }
 
+// Populated only by audited enrollment in this exact Guest Host process.
+const enrolledAccountRoots = new Map<string, string>();
+
+function currentEnrolledRoot(root: string) {
+  const enrolled = enrolledAccountRoots.get(root);
+  if (!enrolled) return false;
+  const observed = lstatSync(root, { bigint: true, throwIfNoEntry: false });
+  return Boolean(
+    observed?.isDirectory() &&
+    observed.uid === BigInt(linuxAccountWorkspaceUid) &&
+    observed.gid === observed.uid &&
+    !(observed.mode & 0o7077n) &&
+    enrolled === observed.dev + ':' + observed.ino,
+  );
+}
+
+export function enrolledLinuxAccountEmployeeIds() {
+  return [...enrolledAccountRoots.keys()]
+    .filter(currentEnrolledRoot)
+    .map((root) => path.basename(root));
+}
+
+/** Audit before making this workspace visible to any peer. If its retained UID
+ * changes, the root is converted last and a partial conversion is resumable. */
+async function prepareAccountWorkspace(
+  cwd: string,
+  layout: LinuxEmployeeLayout,
+  signal: AbortSignal,
+) {
+  signal.throwIfAborted();
+  const previous = layout.previousAccountUid;
+  if (previous === undefined) {
+    createDirectory(cwd, layout.uid, 0o700);
+    return;
+  }
+  enrolledAccountRoots.delete(cwd);
+  let prior = false;
+  try {
+    prior = lstatSync(cwd).uid === previous;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+  if (prior) requireDirectory(cwd, previous, 0o7077);
+  else createDirectory(cwd, layout.uid, 0o700);
+  const root = openSync(
+    cwd,
+    constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
+  );
+  try {
+    const stat = fstatSync(root, { bigint: true });
+    if (
+      stat.uid !== BigInt(prior ? previous : layout.uid) ||
+      stat.gid !== stat.uid ||
+      stat.mode & 0o7077n
+    )
+      denyLinuxEmployee('account workspace receipt changed');
+    // Use the same asynchronously joined inspector as ordinary execution.
+    await inspectWorkspaceTree(
+      root,
+      layout.uid,
+      signal,
+      prior ? previous : layout.uid,
+      true,
+    );
+    signal.throwIfAborted();
+    if (prior) fchownSync(root, layout.uid, layout.uid);
+    enrolledAccountRoots.set(cwd, stat.dev + ':' + stat.ino);
+  } finally {
+    closeSync(root);
+  }
+}
+
 /** Provision only under the person VM's exact work volume and root-owned
  * directories. Called by the trusted Guest bootstrap, outside the DSH tool
  * context. The volume and these paths are reserved for the 4.1 layout. */
-export function provisionLinuxEmployeeLayout(layout: LinuxEmployeeLayout) {
+export async function provisionLinuxEmployeeLayout(
+  layout: LinuxEmployeeLayout,
+  signal = new AbortController().signal,
+) {
+  signal.throwIfAborted();
   const cwd = employeeGuestDirectory(layout.employeeId);
   const { mounts, work } = requireGuest();
   linuxEmployeeRuntimeMounts(mounts);
@@ -352,7 +473,7 @@ export function provisionLinuxEmployeeLayout(layout: LinuxEmployeeLayout) {
   )
     denyLinuxEmployee('private mount provenance');
   checkEmployeeUid(layout);
-  createDirectory(cwd, layout.uid, 0o700);
+  await prepareAccountWorkspace(cwd, layout, signal);
 }
 
 /** Allow only audited system runtime paths from the Guest image. Refuse
@@ -415,9 +536,88 @@ export function linuxEmployeeRuntimeMounts(mounts: readonly Mount[]) {
   return args;
 }
 
+let attachmentAudit:
+  { device: number; inode: number; done: Promise<void> } | undefined;
+
+/** Audit a restored publication before exposing it to an employee. The
+ * publisher can subsequently add only verified immutable files atomically.
+ * The work volume and entire Host state are outside this shared view. */
+export async function linuxAccountAttachmentView() {
+  const root = LINUX_EMPLOYEE_GUEST.accountAttachments;
+  const stat = lstatSync(root, { throwIfNoEntry: false });
+  if (!stat) return undefined;
+  const { mounts } = requireGuest();
+  noLinuxEmployeeMountsBelow(mounts, root);
+  const work = lstatSync('/work');
+
+  async function audit() {
+    // Keep one advancing scan per volume even if an individual tool request
+    // cancels. Async directory iteration bounds open handles and memory.
+    async function checkEntry(entry: string, directory: boolean) {
+      const value = await lstat(entry);
+      if (
+        value.uid !== 0 ||
+        value.dev !== work.dev ||
+        (directory
+          ? !value.isDirectory() || (value.mode & 0o7777) !== 0o755
+          : !value.isFile() ||
+            value.nlink !== 1 ||
+            (value.mode & 0o7777) !== 0o444)
+      )
+        denyLinuxEmployee('untrusted attachment publication');
+    }
+    await checkEntry(root, true);
+    for await (const collection of await opendir(root)) {
+      if (collection.name !== 'files')
+        denyLinuxEmployee('invalid attachment collection');
+      const files = path.join(root, collection.name);
+      await checkEntry(files, true);
+      for await (const prefix of await opendir(files)) {
+        if (!/^[a-f0-9]{2}$/.test(prefix.name))
+          denyLinuxEmployee('invalid attachment prefix');
+        const shard = path.join(files, prefix.name);
+        await checkEntry(shard, true);
+        for await (const hash of await opendir(shard)) {
+          if (
+            !/^[a-f0-9]{64}$/.test(hash.name) ||
+            !hash.name.startsWith(prefix.name)
+          )
+            denyLinuxEmployee('invalid attachment identity');
+          const object = path.join(shard, hash.name);
+          await checkEntry(object, true);
+          for await (const name of await opendir(object))
+            await checkEntry(path.join(object, name.name), false);
+        }
+      }
+    }
+  }
+
+  if (
+    attachmentAudit?.device !== stat.dev ||
+    attachmentAudit.inode !== stat.ino
+  ) {
+    const current = { device: stat.dev, inode: stat.ino, done: audit() };
+    attachmentAudit = current;
+    void current.done.catch(() => {
+      if (attachmentAudit === current) attachmentAudit = undefined;
+    });
+  }
+  await attachmentAudit.done;
+  const checked = lstatSync(root);
+  if (
+    checked.dev !== stat.dev ||
+    checked.ino !== stat.ino ||
+    checked.uid !== 0 ||
+    (checked.mode & 0o7777) !== 0o755
+  )
+    denyLinuxEmployee('attachment publication changed');
+  return root;
+}
+
 export function checkLinuxEmployeeSources(
   layout: LinuxEmployeeLayout,
   seal: Readonly<{ runtimeDigest: string; bwrapSha256: string }>,
+  peerEmployeeIds: readonly string[] = [],
 ) {
   const { mounts } = requireGuest();
   const cwd = employeeGuestDirectory(layout.employeeId);
@@ -428,6 +628,14 @@ export function checkLinuxEmployeeSources(
   requireDirectory(cwd, layout.uid, 0o7077);
   const workspace = lstatSync(cwd, { bigint: true });
   noLinuxEmployeeMountsBelow(mounts, LINUX_EMPLOYEE_GUEST.employees);
+  const peers: string[] = [];
+  if (layout.previousAccountUid !== undefined) {
+    for (const id of new Set(peerEmployeeIds)) {
+      if (id === layout.employeeId) continue;
+      const peer = employeeGuestDirectory(id);
+      if (currentEnrolledRoot(peer)) peers.push(peer);
+    }
+  }
 
   if (
     ![seal.runtimeDigest, seal.bwrapSha256].every((value) =>
@@ -450,6 +658,7 @@ export function checkLinuxEmployeeSources(
     denyLinuxEmployee('unsealed bubblewrap mount');
   return {
     cwd,
+    peers,
     identity: workspace.dev + ':' + workspace.ino,
     artifact: root,
     runtime: linuxEmployeeRuntimeMounts(mounts),
