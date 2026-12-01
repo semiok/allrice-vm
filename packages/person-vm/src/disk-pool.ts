@@ -431,7 +431,7 @@ export class PersonVmDiskPool {
   private async retireStock(
     slot: DiskPoolSlot,
     proof: string,
-    reason: 'source-changed' | 'preparation-deferred' | 'capacity-changed',
+    reason: 'source-changed' | 'preparation-deferred',
     fill: DiskPoolLock,
     options: PersonVmDiskPoolOptions,
     signal: AbortSignal,
