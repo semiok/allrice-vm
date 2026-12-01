@@ -122,6 +122,7 @@ export interface StageAAccountControlPort {
     jobId: string,
     signal: AbortSignal,
   ): Promise<StageAAccountGuestControl | null>;
+  abandonUnlaunched?(host: DEntryAccountHostKey): void;
   retireAfterJobJoin?(
     host: DEntryAccountHostKey,
     jobId: string,
@@ -237,6 +238,7 @@ export function createStageAAccountRuntime(input: {
     async launch(host, signal) {
       const scope = physicalScope(host, signal);
       let acknowledged: string | null = null;
+      let dispatched = false;
       const checkLaunch = async () => {
         await scope.assertCurrent();
         const row = await store.read(host.personId);
@@ -250,7 +252,7 @@ export function createStageAAccountRuntime(input: {
           return unavailable();
         signal.throwIfAborted();
       };
-      const setup = await (async () => {
+      try {
         await input.restoreEgress?.(host, signal);
         const mount = await attachedMount(scope);
         const profile = input.resolveLaunchProfile(host.organizationId);
@@ -275,35 +277,47 @@ export function createStageAAccountRuntime(input: {
         )
           return unavailable();
         await checkLaunch();
-        return { mount, profile, plan, command };
-      })().catch(async (cause: unknown) => {
-        // We have never invoked msb exec for this generation. Once invoked,
-        // only the managed job or exact VM receipt can release the reservation.
-        await store.confirmStopped({
-          kind: 'launch-fenced',
-          host,
-          receiptId: host.generation,
-        });
+        const job = await input.native.launchPreparedAccountGuest(
+          { ...scope, assertCurrent: checkLaunch },
+          plan,
+          command,
+          profile,
+          mount,
+          async (active, dispatch) => {
+            const id = await store.dispatchManagedJob(
+              host,
+              active,
+              (current) => {
+                dispatched = true;
+                return dispatch(current);
+              },
+            );
+            acknowledged = id;
+            return id;
+          },
+        );
+        if (
+          !sameDEntryAccountVm(host, job.binding) ||
+          job.jobId !== acknowledged
+        )
+          return unavailable();
+        input.control.adopt?.(host, job, signal);
+        return (await exactControl(host, job.jobId, signal))
+          ? { kind: 'ready', host, jobId: job.jobId }
+          : { kind: 'waiting' };
+      } catch (cause) {
+        // Only a generation whose managed exec was never dispatched can
+        // be abandoned without a native job or physical stop receipt.
+        if (!dispatched) {
+          input.control.abandonUnlaunched?.(host);
+          await store.confirmStopped({
+            kind: 'launch-fenced',
+            host,
+            receiptId: host.generation,
+          });
+        }
         throw cause;
-      });
-      const job = await input.native.launchPreparedAccountGuest(
-        { ...scope, assertCurrent: checkLaunch },
-        setup.plan,
-        setup.command,
-        setup.profile,
-        setup.mount,
-        async (active, dispatch) => {
-          const id = await store.dispatchManagedJob(host, active, dispatch);
-          acknowledged = id;
-          return id;
-        },
-      );
-      if (!sameDEntryAccountVm(host, job.binding) || job.jobId !== acknowledged)
-        return unavailable();
-      input.control.adopt?.(host, job, signal);
-      return (await exactControl(host, job.jobId, signal))
-        ? { kind: 'ready', host, jobId: job.jobId }
-        : { kind: 'waiting' };
+      }
     },
 
     async observe(record, signal) {

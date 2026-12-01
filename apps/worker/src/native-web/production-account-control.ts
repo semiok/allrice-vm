@@ -1019,6 +1019,13 @@ export function createProductionStageAAccountControl(input: {
           revision,
       );
     },
+    abandonUnlaunched(host) {
+      const entry = entries.get(host.personId);
+      if (entry && !entry.job && sameDEntryAccountHost(entry.host, host)) {
+        entry.stop.abort();
+        entries.delete(host.personId);
+      }
+    },
     async retireAfterJobJoin(host, jobId, signal) {
       const entry = entries.get(host.personId);
       if (
