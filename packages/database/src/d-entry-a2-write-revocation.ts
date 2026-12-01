@@ -162,6 +162,15 @@ export async function hasUnfinishedDEntryA2Writes(
   return Boolean(open);
 }
 
+// Serialize reconciliation against the original registration even when its
+// connection reported a failure at COMMIT. This key authorizes no file write.
+export async function lockDEntryA2AttachmentOperation(
+  tx: TransactionSql,
+  operationId: string,
+) {
+  await tx`select pg_advisory_xact_lock(hashtextextended(${'a2-attachment:' + operationId}, 0))`;
+}
+
 /** The caller holds the A3 writer (physical and Host rows) through commit.
  * Registration is write-ahead. Only a newly committed row permits a spawn. */
 export async function recordDEntryA2Write(
@@ -206,14 +215,19 @@ export async function finishDEntryA2Write(
   jobId: string,
   nativeSessionId: string,
   operationId: string,
+  attachmentRegistration?: 'possibly-committed',
 ): Promise<void> {
+  if (attachmentRegistration) {
+    await tx`set local lock_timeout = '500ms'`;
+    await lockDEntryA2AttachmentOperation(tx, operationId);
+  }
   const [finished] = await tx`update allrice_d_entry_a2_write_operations
     set finished_at=coalesce(finished_at, clock_timestamp()),
       completion_kind=coalesce(completion_kind, 'guest-joined')
     where operation_id=${operationId} and native_session_id=${nativeSessionId}
       and ${hostScope(tx, host, jobId)}
     returning operation_id`;
-  if (!finished) return denied();
+  if (!finished && !attachmentRegistration) return denied();
 }
 
 /** A3 verifies the latest acknowledged Host and positive physical stop

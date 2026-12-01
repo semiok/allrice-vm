@@ -1,4 +1,9 @@
-import { DEntrySelectionInputSchema } from '@allrice/contracts';
+import {
+  DEntrySelectionInputSchema,
+  UuidSchema,
+  accountAttachmentBinary,
+  accountAttachmentQuerySchema,
+} from '@allrice/contracts';
 import { DataAccessError } from '@allrice/database';
 import { cookies } from 'next/headers';
 import type { z } from 'zod';
@@ -15,7 +20,11 @@ import {
   accountStatusSchema,
   type AccountDirectory,
 } from './account-workbench-wire';
-import { readDEntryWorkerJson, requestAccountWorkbench } from './native-worker';
+import {
+  readDEntryWorkerJson,
+  requestAccountAttachment,
+  requestAccountWorkbench,
+} from './native-worker';
 import { exactProfileQuery } from './profile';
 import { DEntryDependencyUnavailable } from './release-policy';
 import { readReleasedProfileAssets } from './released-profile-assets';
@@ -92,6 +101,27 @@ export async function controlAccountWorkbench(
       throw new DataAccessError('authorization_denied');
     const input = await currentAccountRequest(request);
     switch (operation) {
+      case 'attachment': {
+        if (
+          !request.body ||
+          request.headers.get('content-type') !== accountAttachmentBinary
+        )
+          throw new DataAccessError('authorization_denied');
+        const query = accountAttachmentQuerySchema
+          .extend({ accountId: UuidSchema })
+          .parse(exactProfileQuery(request.url));
+        const upload = await requestAccountAttachment(
+          input,
+          query,
+          request.body,
+        );
+        return reply(
+          new Response(upload.body, {
+            status: upload.status,
+            headers: { 'content-type': 'application/json' },
+          }),
+        );
+      }
       case 'retire': {
         const fields = accountStatusSchema.parse(await request.json());
         if (
