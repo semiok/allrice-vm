@@ -77,7 +77,7 @@ const sessionEvents = new Set([
  * origins and the current browser's AllRice workspace on every disclosure. */
 export function projectAccountCatalog(
   endpoint: string,
-  value: JsonValue | undefined,
+  value: unknown,
   directory: Pick<DEntryAccountDirectory, 'roots'>,
 ): JsonValue | undefined {
   if (
@@ -85,9 +85,11 @@ export function projectAccountCatalog(
     value &&
     typeof value === 'object' &&
     !Array.isArray(value) &&
+    'type' in value &&
     value.type === 'ready'
   ) {
-    const { clientId, host } = value;
+    const clientId = 'clientId' in value ? value.clientId : undefined;
+    const host = 'host' in value ? value.host : undefined;
     // Match the rc.2 browser's generation handshake before normalizing JSON.
     if (
       Reflect.ownKeys(value).length !== 3 ||
@@ -98,10 +100,11 @@ export function projectAccountCatalog(
       Array.isArray(host) ||
       Reflect.ownKeys(host).length !== 1 ||
       !Object.hasOwn(host, 'home') ||
+      !('home' in host) ||
       typeof host.home !== 'string'
     )
       throw denied();
-    return value;
+    return { type: value.type, clientId, host: { home: host.home } };
   }
   const allowedSessions = new Set(
     directory.roots.map((root) => root.nativeSessionId),
