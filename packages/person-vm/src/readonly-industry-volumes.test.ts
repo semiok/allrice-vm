@@ -1123,5 +1123,5 @@ async function checkFailedStartupCleanup(
   expect(h.log).toContain('disk:detach');
   expect(h.log).not.toContain('runtime:start');
   expect(state).toBe(replaceWork ? 'Absent' : 'Stopped');
-  await expect(f.resolve(f.selected, signal)).resolves.toEqual(launch);
+  await expect(f.resolve(picked, signal)).resolves.toEqual(launch);
 }
