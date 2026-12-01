@@ -27,6 +27,7 @@ import {
   authenticateSession,
   claimDEntryEmployeeSessionRoot,
   createChatSession,
+  closeDEntryAuthorityFeeds,
   createDEntryAccountHostStore,
   createDEntryCutoverGateStore,
   createDEntryTaskQueue,
@@ -38,7 +39,11 @@ import {
 } from '../../database/src/index';
 import * as database from '../../database/src/core/client';
 import { createRunAuthorityFixture } from '../../database/src/run-authority.fixture';
-import { createRuntimeFixtureDatabase } from '../../database/src/runtime.fixture';
+import {
+  createRuntimeFixtureDatabase,
+  runtimeFixtureStorage,
+} from '../../database/src/runtime.fixture';
+import * as storage from '../../../apps/web/lib/storage/runtime';
 import {
   accountBootstrapSchema,
   type AccountDirectory,
@@ -54,6 +59,33 @@ import { employeeWebKernelOptions } from '../build-web-entry.mjs';
 import type { startEmployeeAccountWebEntry } from '../src/employee-account-entry';
 import type { EmployeeAccountWorkbenchPort } from '../src/employee-account-workbench';
 import { startInstalledProfile } from './installed-profile';
+import { createBrowserArtifacts } from './browser-artifacts';
+import {
+  exerciseAccountBrandMedia,
+  serveAccountBrandMedia,
+} from './fixtures/account-brand-media-browser';
+
+import { brandMediaRelease } from '@allrice/contracts';
+import { AsyncLocalStorage } from 'node:async_hooks';
+
+// Substitute only Next's request-local Cookie transport. The Web routes use
+// the real authentication adapter, opaque session token and PostgreSQL rows.
+const browserCookie = vi.hoisted(() => ({
+  get: (): string | undefined => undefined,
+}));
+vi.mock('../../../apps/web/node_modules/next/headers.js', () => ({
+  async cookies() {
+    return {
+      get(name: string) {
+        const value = browserCookie.get();
+        if (name === 'allrice_session' && value) return { value };
+        return undefined;
+      },
+    };
+  },
+}));
+const accountCookie = new AsyncLocalStorage<string>();
+browserCookie.get = () => accountCookie.getStore();
 
 declare global {
   interface Window {
@@ -862,6 +894,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         let isolated:
           Awaited<ReturnType<typeof createRuntimeFixtureDatabase>> | undefined;
         let databaseMock: { mockRestore(): void } | undefined;
+        let storageMock: { mockRestore(): void } | undefined;
         let taskRuntime:
           ReturnType<typeof createAccountTaskRuntime> | undefined;
         let modelCarrier:
@@ -890,6 +923,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const page = await browser.newPage({
             viewport: { width: 1440, height: 900 },
             reducedMotion: 'reduce',
+            acceptDownloads: true,
+            timezoneId: 'UTC',
           });
           page.setDefaultTimeout(7000);
           await page.goto(host.authUrl);
@@ -977,6 +1012,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             ownSchemaOnly: true,
           });
           const db = isolated.db;
+          storageMock = vi
+            .spyOn(storage, 'getStorageAdapter')
+            .mockReturnValue(runtimeFixtureStorage(db));
+          vi.stubEnv('DATABASE_URL', process.env.ALLRICE_TEST_DATABASE_URL);
           databaseMock = vi.spyOn(database, 'getDatabase').mockReturnValue(db);
           const tenant = await createRunAuthorityFixture(db, {
             configure: false,
@@ -1785,6 +1824,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   upload.status,
                 );
               }
+              if (
+                await accountCookie.run(
+                  session === token ? login.token : '',
+                  () => serveAccountBrandMedia(url, request, response),
+                )
+              )
+                return;
               if (url.pathname.startsWith('/api/v1/d-entry/account/')) {
                 const operation = url.pathname.slice(
                   '/api/v1/d-entry/account/'.length,
@@ -2143,6 +2189,112 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               }
             }
           }
+          const label = process.env.ALLRICE_RUN_PLUGIN_ARTIFACTS;
+          const brandArtifacts = label
+            ? await createBrowserArtifacts(
+                join(process.env.HOME!, '..', 'evidence', label),
+              )
+            : undefined;
+          if (brandArtifacts)
+            console.info(
+              'Account BrandMedia Chromium evidence:',
+              brandArtifacts,
+              browser.version(),
+            );
+          const title = '账号工作台品牌选题';
+          const sourceRun = randomUUID();
+          const userMessage = randomUUID();
+          const assistantMessage = randomUUID();
+          await db.begin(async (tx) => {
+            // Model execution is outside this check. Give the saved topic an
+            // existing run owned by the exact employee and thread under test.
+            await tx`insert into allrice_runs(id,organization_id,workspace_id,owner_id,state)
+              values (${sourceRun},${organizationId},${workspaceId},${viewerId},'succeeded')`;
+            await tx`insert into allrice_messages
+              (id,organization_id,workspace_id,session_id,owner_id,role,content)
+              values (${userMessage},${organizationId},${workspaceId},${pendingB.threadId},
+                ${viewerId},'user','{"text":"整理选题","citations":[]}'),
+                (${assistantMessage},${organizationId},${workspaceId},${pendingB.threadId},
+                ${viewerId},'assistant','{"text":"合成选题","citations":[]}')`;
+            await tx`insert into allrice_employee_runs
+              (run_id,organization_id,workspace_id,owner_id,employee_assignment_id,
+                employee_version_id,session_id,user_message_id,assistant_message_id,
+                status,provider_snapshot,prompt_snapshot,execution_snapshot)
+              select ${sourceRun},organization_id,workspace_id,owner_id,
+                employee_assignment_id,employee_version_id,id,${userMessage},${assistantMessage},
+                'succeeded','{}','{}','{}'
+              from allrice_chat_sessions where id=${pendingB.threadId}`;
+            await tx`insert into allrice_brand_media_topics
+              (id,organization_id,workspace_id,owner_id,instance_id,candidate,direction,source_run_id)
+              values (${randomUUID()},${organizationId},${workspaceId},${viewerId},
+                ${pendingB.employeeInstanceId},${db.json({ title, summary: '合成选题' })},
+                '品牌账号工作台验收',${sourceRun})`;
+          });
+          await page.setViewportSize({ width: 1440, height: 900 });
+          await exerciseAccountBrandMedia({
+            page,
+            editor: editor(roots[1]!),
+            instanceId: pendingB.employeeInstanceId,
+            title,
+            async capture(state) {
+              if (!brandArtifacts) return;
+              for (const width of [1440, 390]) {
+                await page.setViewportSize({
+                  width,
+                  height: width === 1440 ? 900 : 844,
+                });
+                for (const theme of ['light', 'dark'] as const) {
+                  await page.evaluate(
+                    (theme) => window.__a6Observed!.setTheme(theme),
+                    theme,
+                  );
+                  await page.waitForFunction(
+                    (dark) =>
+                      document.body.hasAttribute('data-ds-dark-theme') === dark,
+                    theme === 'dark',
+                  );
+                  await page.evaluate(() => document.fonts.ready);
+                  expect(
+                    await page.evaluate(
+                      () => document.documentElement.scrollWidth,
+                    ),
+                  ).toBe(width);
+                  await page.screenshot({
+                    animations: 'disabled',
+                    path: join(
+                      brandArtifacts,
+                      state + '-' + width + '-' + theme + '.png',
+                    ),
+                  });
+                }
+              }
+              await page.setViewportSize({ width: 1440, height: 900 });
+              await page.evaluate(() => window.__a6Observed!.setTheme('light'));
+            },
+            async revoke() {
+              expect(
+                await db`update allrice_employee_module_bindings
+                set revoked_at=clock_timestamp(),revision=revision+1
+                where organization_id=${organizationId} and workspace_id=${workspaceId}
+                  and owner_id=${viewerId} and instance_id=${pendingB.employeeInstanceId}
+                  and module_id=${brandMediaRelease.moduleId}
+                returning revision`,
+              ).toEqual([{ revision: 2 }]);
+            },
+          }).catch(async (cause: unknown) => {
+            throw Error(
+              JSON.stringify({
+                browser: browser?.version(),
+                ui: await page.locator('body').ariaSnapshot(),
+                exchanges,
+                consoleErrors,
+                errors,
+              }),
+              { cause },
+            );
+          });
+          expect(sockets).toEqual(['/api/v1/d-entry/account-mux']);
+          expect(await page.locator('iframe').count()).toBe(0);
           expect(wire).toBeDefined();
           await page.evaluate(() => {
             const stylesheet = document.querySelector<HTMLLinkElement>(
@@ -2328,6 +2480,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             try {
               await taskRuntime?.close();
             } finally {
+              await closeDEntryAuthorityFeeds();
+              vi.unstubAllEnvs();
+              storageMock?.mockRestore();
               databaseMock?.mockRestore();
               await isolated?.close();
             }

@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import {
+  AddEmployeeModuleInputSchema,
   BrandMediaPublicationPlatformSchema,
   BrandMediaReadInputSchema,
   BrandMediaUserCommandSchema,
@@ -11,6 +12,7 @@ import {
 } from '@allrice/contracts';
 import {
   BrandContentError,
+  addEmployeeInstanceModule,
   commandBrandMediaUser,
   DataAccessError,
   EmployeeInstanceError,
@@ -139,6 +141,42 @@ function hasLostUploadAuthority(error: unknown) {
       (error.code === 'authorization_denied' ||
         error.code === 'authentication_required'))
   );
+}
+
+/** Install for this authenticated employee using the same live thread gate as
+ * workspace writes. The existing module binding transaction owns the receipt. */
+export async function addEmployeeBrandMediaModule(
+  request: Request,
+  { params }: PanelRoute,
+) {
+  try {
+    const { panelEmployeeInstanceId } = await params;
+    const scope = await requireEmployeePanelsContext(
+      request,
+      panelEmployeeInstanceId,
+      true,
+    );
+    if (
+      !scope.selection.threadId ||
+      !request.headers.get('x-allrice-expected-viewer-id')
+    )
+      throw new DataAccessError('authorization_denied');
+    const input = AddEmployeeModuleInputSchema.parse(await request.json());
+    if (
+      input.instanceId !== scope.selection.employeeInstanceId ||
+      input.workspaceId !== scope.selection.workspaceId
+    )
+      throw new DataAccessError('authorization_denied');
+    const { context, identity } = await scope.current();
+    const result = await addEmployeeInstanceModule(context, input, undefined, {
+      identity,
+      signal: request.signal,
+    });
+    request.signal.throwIfAborted();
+    return Response.json(result, { headers: workbenchFileHeaders });
+  } catch (error) {
+    return errorResponse(error);
+  }
 }
 
 export async function readEmployeeBrandMedia(
