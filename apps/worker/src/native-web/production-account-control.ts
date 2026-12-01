@@ -808,7 +808,7 @@ export function createProductionStageAAccountControl(input: {
   ) {
     if (!entry.retiring) {
       entry.retiring = (async () => {
-        entry.stop.abort();
+        entry.stop.abort(new PersonVmError('LEASE_LOST'));
         await entry.opening;
         await Promise.allSettled([entry.reattaching]);
         const owner = entry.owner;

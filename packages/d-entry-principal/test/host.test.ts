@@ -908,6 +908,7 @@ describe('public rc.2 Host issuer, generated faces and real in-process Node carr
 
   it.each([
     'cold',
+    'account-queued',
     'deleted',
     'archived',
     'reparented',
@@ -923,6 +924,12 @@ describe('public rc.2 Host issuer, generated faces and real in-process Node carr
       fixture.catalog.items = [summary(parent), live, other];
       const archivedSessionIds: SessionId[] = [];
       fixture.host.provide('workspaceRegistry', { archivedSessionIds });
+      if (transition === 'account-queued')
+        fixture.host.provide('allriceAccountWorkspaceScope', {
+          async permits() {
+            return true;
+          },
+        });
 
       const control = TYPERT_REMOTE.methods[
         'allricePrincipal/openScope'
@@ -957,7 +964,9 @@ describe('public rc.2 Host issuer, generated faces and real in-process Node carr
         yield event(2);
       };
 
-      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      vi.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      });
       try {
         const followId = randomUUID();
         const handle = TYPERT_REMOTE.methods[
@@ -1037,19 +1046,25 @@ describe('public rc.2 Host issuer, generated faces and real in-process Node carr
         const otherBaseline = otherFrames?.next();
         if (!otherFollow) fixture.host.emit('api-session/removed', child);
         await refreshEntered.promise;
+        if (transition === 'account-queued')
+          // The periodic account follow queues behind the already-held
+          // catalog read for longer than a proof can remain fresh.
+          await vi.advanceTimersByTimeAsync(1_700);
         sendFirst.resolve();
         await frameProduced.promise;
         await nextTurn();
         expect(settled).toBe(false);
         allowRefresh.resolve();
 
-        if (transition === 'cold') {
+        if (transition === 'cold' || transition === 'account-queued') {
           expect(await pending).toMatchObject({
             value: { type: 'page-item', value: event(1) },
           });
           const periodic = vi.fn(async () => {});
           fixture.catalog.beforeList = periodic;
-          await vi.advanceTimersByTimeAsync(5_000);
+          await vi.advanceTimersByTimeAsync(
+            transition === 'account-queued' ? 650 : 5_000,
+          );
           expect(periodic).toHaveBeenCalledTimes(1);
           const next = frames.next();
           sendSecond.resolve();

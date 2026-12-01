@@ -1,3 +1,4 @@
+import { AsyncResource } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { on } from 'node:events';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -691,10 +692,19 @@ export function createDEntryAccountWorkbenchHandlers(
   const matches = (request: IncomingMessage) =>
     request.url?.split('?')[0] === prefix + 'mux';
 
-  function closePeer(peer: WebSocket, status: number, revoked: boolean) {
+  function closePeer(peer: WebSocket, status: number, revoked?: AbortSignal) {
     if (peer.readyState !== WebSocket.OPEN) return;
     if (status === 401) peer.close(4401);
-    else if (status === 404 || revoked) {
+    else if (
+      revoked?.aborted &&
+      (accountNeedsPreparation(revoked.reason) ||
+        (revoked.reason instanceof PersonVmError &&
+          revoked.reason.code === 'PROVIDER_FAILED'))
+    ) {
+      // The exact document is fenced. Recheck the login and obtain a new
+      // document on a live Host without presenting a permission rejection.
+      peer.close(1012);
+    } else if (status === 404 || revoked?.aborted) {
       peer.send(accountFramePrefix + JSON.stringify({ type: 'revoked' }));
       peer.close(4403);
     } else peer.terminate();
@@ -734,7 +744,11 @@ export function createDEntryAccountWorkbenchHandlers(
         scope.accountId,
         signal,
       );
-      const { current, active } = admission;
+      const { active } = admission;
+      // The shared PostgreSQL listener can have been opened during a previous
+      // VM start. Rechecks belong to this socket, including when notified from
+      // that finished operation's async context.
+      const current = AsyncResource.bind(admission.current);
       document = admission.document;
       if (
         scope.workspaceId !== document.scope.workspaceId ||
@@ -771,12 +785,12 @@ export function createDEntryAccountWorkbenchHandlers(
         }
       });
       peer = ws;
-      const onRevoke = () => {
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(accountFramePrefix + JSON.stringify({ type: 'revoked' }));
-          ws.close(4403);
-        }
-      };
+      const onRevoke = () =>
+        closePeer(
+          ws,
+          dEntryHttpProblem(admitted.revoked.reason).status,
+          admitted.revoked,
+        );
       const onStop = () => ws.terminate();
       const stream = on(ws, 'message', {
         signal: active,
@@ -791,11 +805,7 @@ export function createDEntryAccountWorkbenchHandlers(
           return await current(caller, options);
         } catch (error) {
           if (!caller.aborted && !active.aborted) {
-            closePeer(
-              ws,
-              dEntryHttpProblem(error).status,
-              admitted.revoked.aborted,
-            );
+            closePeer(ws, dEntryHttpProblem(error).status, admitted.revoked);
             stop.abort(error);
           }
           throw error;
@@ -817,8 +827,17 @@ export function createDEntryAccountWorkbenchHandlers(
       const incoming = (async function* () {
         for await (const [data, binary] of stream) {
           if (binary || !Buffer.isBuffer(data)) throw denied();
-          await current(active);
-          yield parseRemoteStreamClientMessage(data.toString('utf8'));
+          active.throwIfAborted();
+          const frame = parseRemoteStreamClientMessage(data.toString('utf8'));
+          // Keep the real-time login/expiry read on input as well as the
+          // carrier's scoped proof. Input must not write login activity per
+          // byte. Cancel can only stop this peer's own stream.
+          if (frame.type !== 'cancel')
+            await current(
+              active,
+              frame.type === 'open' ? undefined : { observe: true },
+            );
+          yield frame;
         }
       })();
       service.addEventListener('abort', onStop, { once: true });
@@ -855,7 +874,7 @@ export function createDEntryAccountWorkbenchHandlers(
               status +
               ' Account Workbench\r\nConnection: close\r\nContent-Length: 0\r\n\r\n',
           );
-      } else closePeer(peer, status, document?.revoked.aborted ?? false);
+      } else closePeer(peer, status, document?.revoked);
     } finally {
       if (document && peer && peers.get(document.scope.accountId) === peer) {
         if (peer.readyState === WebSocket.OPEN) peer.close();
