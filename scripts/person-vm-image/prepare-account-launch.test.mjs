@@ -57,6 +57,7 @@ async function fixture(change = {}) {
   const probeDir = join(root, '.mount-probe', probeSha256);
   const probePath = join(probeDir, 'volume.ext4');
   const workPath = join(root, 'empty-work.ext4');
+  const manifestPath = join(root, accountVolumeManifestName);
   await mkdir(probeDir, { recursive: true, mode: 0o700 });
   const manifest =
     JSON.stringify({
@@ -66,8 +67,9 @@ async function fixture(change = {}) {
   await Promise.all([
     image(probePath, 16),
     image(workPath, 512),
-    writeFile(join(root, accountVolumeManifestName), manifest, { mode: 0o444 }),
+    writeFile(manifestPath, manifest, { mode: 0o444 }),
   ]);
+  await chmod(manifestPath, 0o444);
   return { root, workPath, probePath, sha: sha256(manifest) };
 }
 
