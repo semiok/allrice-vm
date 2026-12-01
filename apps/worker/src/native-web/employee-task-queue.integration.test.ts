@@ -866,7 +866,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     const nextHost = await f.takeover(true);
     expect(nextHost.leaseEpoch).toBe(newHost.leaseEpoch);
     const next = f.worker(nextHost);
+    f.observe.mockRejectedValueOnce(Error('Guest read interrupted'));
     await expect(next.recoverOne(signal)).resolves.toBe(true);
+    expect(await f.state(job.id)).toBe('uncertain');
     await expect(next.dispatchOne(signal)).resolves.toBe(false);
     await expect(
       current.finish(dispatched, {

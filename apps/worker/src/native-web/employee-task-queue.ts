@@ -226,6 +226,17 @@ export function createEmployeeTaskDispatcher(input: {
       : queue.unsent(host, task, proof.retryable, proof.receiptId ?? undefined);
   }
 
+  async function observeInbox(task: DEntryTaskClaim, signal: AbortSignal) {
+    try {
+      return await nativeInbox.observe(task, signal);
+    } catch (error) {
+      if (signal.aborted) throw error;
+      // A failed read proves no native outcome. Keep the attempt active so
+      // a later observation can settle it under the same generation.
+      return { kind: 'unknown' } as const;
+    }
+  }
+
   async function disposeRejection(
     task: DEntryTaskClaim,
     receipt: Extract<DEntryTaskInboxReceipt, { kind: 'not-accepted' }>,
@@ -318,7 +329,7 @@ export function createEmployeeTaskDispatcher(input: {
         await dispatch(task, signal, task.checkpoint, proof.receiptId);
         return;
       }
-      const observed = await nativeInbox.observe(task, signal);
+      const observed = await observeInbox(task, signal);
       if (observed.kind === 'unknown') {
         await queue.uncertain(host, task);
         return;
@@ -424,15 +435,8 @@ export function createEmployeeTaskDispatcher(input: {
           task.state === 'uncertain',
       );
       const observations = observedAttempts.map(async (task) => {
-        const observed = await nativeInbox
-          .observe(task, active)
-          .catch((error: unknown) => {
-            if (active.aborted) throw error;
-            // The next observation can retry this read on the same generation.
-            return null;
-          });
-        if (observed?.kind !== 'succeeded' && observed?.kind !== 'failed')
-          return;
+        const observed = await observeInbox(task, active);
+        if (observed.kind !== 'succeeded' && observed.kind !== 'failed') return;
         assertWitness(task, observed);
         assertDEntryTaskNativeAcceptance(observed.acceptance);
         await queue.terminal(
