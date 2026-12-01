@@ -168,11 +168,10 @@ function fixture(files, options = {}) {
   save('.github/workflows/ci.yml', stringify({ jobs: { tests: { steps } } }));
   save('package.json', '{"private":true,"type":"module"}');
   save('scripts/ci-integration-tests.mjs', readFileSync(script));
-  for (const dependency of [
+  save(
     'scripts/ci-test-partitions.mjs',
-    'packages/database/src/platform-quality-scenarios.ts',
-  ])
-    save(dependency, readFileSync(resolve(dependency)));
+    readFileSync(resolve('scripts/ci-test-partitions.mjs')),
+  );
   save(
     'vitest.config.mjs',
     `import {testTags} from './scripts/ci-integration-tests.mjs'; export default {test:{tags:testTags(),${options.config ?? ''}}};`,

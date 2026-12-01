@@ -12,7 +12,10 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, expect, it } from 'vitest';
 import { parse } from 'yaml';
+import { qualityRegressionScenarios } from '../packages/database/src/platform-quality-scenarios.js';
+import { inventory } from './ci-integration-tests.mjs';
 import { integrationShards, shardArtifact } from './ci-shard-evidence.mjs';
+import { validationShard } from './ci-test-partitions.mjs';
 import { gates, summarize } from './nightly-ci-summary.mjs';
 
 const sha = 'a'.repeat(40);
@@ -754,4 +757,16 @@ it('schedules the four gates with all test shards and preserves push/PR baseline
     "github.event.workflow_run.event == 'schedule'",
   );
   expect(summary.jobs.summarize.steps.at(-1).if).toBe('always()');
+});
+
+it('keeps the quality registry and public Host fixtures on the native shard', () => {
+  for (const scenario of qualityRegressionScenarios) {
+    if (scenario.group !== 'native') continue;
+    for (const file of scenario.files)
+      expect(validationShard(file), file).toBe('native');
+  }
+  for (const entry of inventory().entries) {
+    if (entry.group === 'publicHost')
+      expect(validationShard(entry.file), entry.file).toBe('native');
+  }
 });

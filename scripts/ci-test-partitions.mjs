@@ -1,12 +1,16 @@
 import { createHash } from 'node:crypto';
-import { qualityRegressionScenarios } from '../packages/database/src/platform-quality-scenarios.ts';
 
 export const validationShards = ['native', 'unit-1', 'unit-2', 'unit-3'];
-const qualityFiles = new Set(
-  qualityRegressionScenarios
-    .filter((scenario) => scenario.group === 'native')
-    .flatMap((scenario) => scenario.files),
-);
+// These deterministic scenario files live outside the native path rules.
+// The registry coverage test keeps the bare-Node collector aligned with them.
+const qualityFiles = new Set([
+  'apps/web/app/chatflow/session-run-stream.test.ts',
+  'apps/web/lib/runtime/artifact-http.test.ts',
+  'apps/worker/src/jobs/document-delivery.test.ts',
+  'apps/worker/src/office/quality.test.ts',
+  'packages/database/src/platform-repository-publication-source.test.ts',
+  'packages/database/src/task-next-steps-projector.test.ts',
+]);
 
 export function validationShard(file) {
   if (
