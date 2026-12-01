@@ -52,6 +52,13 @@ async function closeSources(
 export interface ProductionNativeModelExecution {
   authority: ModelGatewayAuthority & {
     hasAccountAttribution?(binding: ModelCallBinding): boolean;
+    lockAccountExecution?(
+      binding: ModelCallBinding,
+      signal: AbortSignal,
+      transaction: NonNullable<
+        Parameters<typeof withDEntryAccountFirstModelDispatch>[4]
+      >,
+    ): Promise<void>;
   };
   attach(
     host: HostInput,
@@ -167,6 +174,17 @@ export function createProductionPersonVmSources(
                     signal,
                     () => send(transaction),
                     tx,
+                    transaction || call.native.scheduledMessageIds
+                      ? undefined
+                      : (locked) => {
+                          if (!execution.authority.lockAccountExecution)
+                            throw new ModelGatewayError('AUTHORIZATION_DENIED');
+                          return execution.authority.lockAccountExecution(
+                            call,
+                            signal,
+                            locked,
+                          );
+                        },
                   );
                 if (call.provider !== 'openai-codex' || !accountModels)
                   return write();

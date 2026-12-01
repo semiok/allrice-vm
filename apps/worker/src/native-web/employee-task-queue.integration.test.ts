@@ -22,6 +22,7 @@ import {
   revokeSession,
   saveDEntryAccountModelSelection,
   withDEntryAccountModelPoolDispatch,
+  withDEntryAccountFirstModelDispatch,
   writeDEntryAccountSessionMetadata,
   type DEntryTaskClaim,
   type DEntryTaskHostAuthority,
@@ -2021,6 +2022,31 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     );
     expect(admitted.execution.runId).toBe(task.id);
     expect(admitted.context.sessionId).toBe(login.sessionId);
+    const locked = deferred();
+    const release = deferred();
+    const blocker = isolated.db.begin(async (tx) => {
+      await tx`select id from allrice_d_entry_task_queue where id=${task.id} for update`;
+      locked.resolve();
+      await release.promise;
+    });
+    try {
+      await locked.promise;
+      await expect(admitted.assertAdmission(signal)).rejects.toMatchObject({
+        code: '55P03',
+      });
+      const arriving = expect(
+        authorize(f.initial, selector, 'assistant', signal),
+      ).resolves.toMatchObject({ execution: { runId: task.id } });
+      // Hold past one lock budget while staying within original admission's
+      // acceptance window. The eventual read must still be for this claim.
+      await new Promise<void>((resolve) => setTimeout(resolve, 650));
+      release.resolve();
+      await arriving;
+    } finally {
+      release.resolve();
+      await blocker;
+    }
+    await expect(admitted.assertAdmission(signal)).resolves.toBeUndefined();
     const binding = await admitted.bind(
       {
         context: admitted.context,
@@ -2303,8 +2329,44 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             accountModelSelection: { connectionId, reasoningEffort: 'high' },
           }),
         });
-        const runId = reserveNativeModelCall.mock.calls[0]![0].execution.runId;
+        const modelCall = reserveNativeModelCall.mock.calls[0]![0];
+        const runId = modelCall.execution.runId;
         if (human) expect(runId).toBe(human.id);
+        const redeemed = new AbortController();
+        attached.redeem!(modelCall, redeemed.signal);
+        try {
+          const write = vi.fn(async () => {});
+          const grant = (tx: TransactionSql) =>
+            withDEntryAccountFirstModelDispatch(
+              human ? f.context : undefined,
+              f.a,
+              redeemed.signal,
+              write,
+              tx,
+              (locked) =>
+                execution.authority.lockAccountExecution!(
+                  modelCall,
+                  redeemed.signal,
+                  locked,
+                ),
+            );
+          await isolated.db.begin(grant);
+          expect(write).toHaveBeenCalledOnce();
+          const rollback = Error('restore the exact fixture fence');
+          await expect(
+            isolated.db.begin(async (tx) => {
+              await tx`delete from allrice_d_entry_account_execution_fences
+                where execution_id=${runId}`;
+              await expect(grant(tx)).rejects.toMatchObject({
+                code: 'AUTHORIZATION_DENIED',
+              });
+              throw rollback;
+            }),
+          ).rejects.toBe(rollback);
+          expect(write).toHaveBeenCalledOnce();
+        } finally {
+          redeemed.abort();
+        }
         const found = await queue.readModelAdmission(
           f.initial,
           f.a,

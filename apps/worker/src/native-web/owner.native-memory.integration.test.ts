@@ -1,9 +1,17 @@
 import { encodeEmployeeFileMention } from '@allrice/contracts';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import type { ModelCallBinding } from '@allrice/model-gateway';
+import type { ServerResponse } from 'node:http';
+import { join } from 'node:path';
+import { zstdDecompressSync } from 'node:zlib';
+import {
+  createDshGatewayProvider,
+  MODEL_GATEWAY_CONTRACT_VERSION,
+  type ModelCallBinding,
+} from '@allrice/model-gateway';
 import { TYPERT_REMOTE as Native } from '@deepseek-ai/dsh-api-session-controller/remote';
+import type { SessionId } from '@deepseek-ai/dsh-session';
 import { expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import * as client from '../../../../packages/database/src/core/client.ts';
@@ -31,7 +39,10 @@ import {
 import {
   listen,
   closeServer,
+  gatewayFixture,
 } from '../../../../packages/model-gateway/src/gateway.fixture.js';
+import { responsesFixture } from '../../../../packages/model-gateway/src/revision.fixture.js';
+import { createProductionCodexRuntime } from '../person-vm/production-codex-runtime.js';
 import {
   bindNativeMemoryExecutionRef,
   nativeAdoptedTextProofVersion,
@@ -206,7 +217,7 @@ it.skipIf(
         createProductionNativeMemorySource(),
         build,
       );
-      const modelName = 'fixture-codex';
+      const modelName = 'gpt-6.2-sol';
       const capability = randomBytes(32).toString('base64url');
       const nativePromptId = randomUUID();
       const run = {
@@ -234,11 +245,32 @@ it.skipIf(
       let indexDocument: string | undefined;
       let assistantCalls = 0;
 
+      const recall: {
+        binding?: ModelCallBinding;
+        memory?: Extract<MemoryRootObservation, { mode: 'restore' }>;
+        forward?(body: Buffer, response: ServerResponse): Promise<void>;
+        current?: {
+          threadId: string;
+          sessionId: SessionId;
+          runId: string;
+          requestId: string;
+          rootOriginDigest: string;
+          turn: ReturnType<typeof deferredPromptFact<number>>;
+        };
+      } = {};
+
       async function sealRequest() {
-        const first = attempts.size === 0;
+        const recalled = recall.current;
+        const first = !!recalled || attempts.size === 0;
+        const selectedThread = recalled?.threadId ?? primary.id;
+        const selectedRoot = recalled?.sessionId ?? nativeSessionId;
+        const selectedRun = recalled ? { ...run, runId: recalled.runId } : run;
+        const selectedRequest = recalled?.requestId ?? nativePromptId;
+        const rootOriginDigest =
+          recalled?.rootOriginDigest ?? nativePin.rootOriginDigest;
         const native = await owner.readNativeAttemptFor(
           context,
-          { kind: 'session', sessionId: nativeSessionId },
+          { kind: 'session', sessionId: selectedRoot },
           signal,
         );
         const observation = native?.observation;
@@ -254,17 +286,17 @@ it.skipIf(
         expect(observation.memoryToolVersions).toEqual(selected.toolVersions);
         const vm = owner.binding;
         const step: ModelCallBinding = {
-          execution: { runId: run.runId, executionId: randomUUID() },
+          execution: { runId: selectedRun.runId, executionId: randomUUID() },
           context,
           vm,
           employeeInstanceId: employee.id,
           employeeRelease: f.version,
-          allriceThreadRef: primary.id,
+          allriceThreadRef: selectedThread,
           native: {
             instanceId: owner.nativeInstanceId,
             profile: owner.modelAdapterId,
-            sessionId: nativeSessionId,
-            rootSessionId: nativeSessionId,
+            sessionId: selectedRoot,
+            rootSessionId: selectedRoot,
             parentSessionId: null,
             callId: randomUUID(),
             attemptKind: 'assistant',
@@ -284,26 +316,26 @@ it.skipIf(
             source: 'dsh-native-prompt',
             generation: '4.0',
             loginSessionId: login.id,
-            threadId: primary.id,
+            threadId: selectedThread,
             employeeInstanceId: employee.id,
             employeeRelease: f.version,
-            nativeRequestId: nativePromptId,
-            rootSessionId: nativeSessionId,
+            nativeRequestId: selectedRequest,
+            rootSessionId: selectedRoot,
             adapterId: step.native.profile,
             vmId: vm.vmId,
             personId: f.user,
           };
           if (first)
             await tx`insert into allrice_runs(id,organization_id,workspace_id,owner_id,state,execution_spec)
-                values (${run.runId},${f.org},${f.workspace},${f.user},'running',${tx.json(executionSpec)})`;
-          await tx`select id from allrice_runs where id=${run.runId} for update`;
+                values (${selectedRun.runId},${f.org},${f.workspace},${f.user},'running',${tx.json(executionSpec)})`;
+          await tx`select id from allrice_runs where id=${selectedRun.runId} for update`;
           await tx`insert into allrice_run_events(id,run_id,organization_id,workspace_id,sequence,event_type,payload)
-          values (${step.execution.executionId},${run.runId},${f.org},${f.workspace},
-            (select coalesce(max(sequence),-1)+1 from allrice_run_events where run_id=${run.runId}),
+          values (${step.execution.executionId},${selectedRun.runId},${f.org},${f.workspace},
+            (select coalesce(max(sequence),-1)+1 from allrice_run_events where run_id=${selectedRun.runId}),
             'step.started',${tx.json({
               source: 'dsh-native-attempt',
               kind: 'assistant',
-              sessionId: nativeSessionId,
+              sessionId: selectedRoot,
               parentSessionId: null,
               profile: step.native.profile,
               nativeInstanceId: step.native.instanceId,
@@ -316,13 +348,13 @@ it.skipIf(
             })})`;
           return recordNativeExecutionRequest(
             tx,
-            run,
+            selectedRun,
             step,
             {
-              originalRequestId: nativePromptId,
+              originalRequestId: selectedRequest,
               human,
-              rootOriginRef: nativePin.rootOriginDigest,
-              rootSessionRef: nativeSessionId,
+              rootOriginRef: rootOriginDigest,
+              rootSessionRef: selectedRoot,
               nativeOwnerRef: step.native.instanceId,
               nativeProfileRef: step.native.profile,
               applicationBuild: build,
@@ -331,7 +363,7 @@ it.skipIf(
               employeeInstanceId: employee.id,
               employeeRelease: f.version,
               employeeRevision: identity.employeeRevision,
-              threadId: primary.id,
+              threadId: selectedThread,
               vm,
             },
             native.promptIds,
@@ -340,7 +372,7 @@ it.skipIf(
         });
         if (!receipt) throw Error('Workflow evidence was not committed');
         expect(receipt.firstIssue).toBe(first);
-        attempts.set(native.id, receipt);
+        if (!recalled) attempts.set(native.id, receipt);
         if (!first) {
           if (!rootInput) throw Error('No original root input');
           await expect(
@@ -350,26 +382,43 @@ it.skipIf(
               signal,
             ),
           ).resolves.toEqual({
-            executionRef: run.runId,
+            executionRef: selectedRun.runId,
             memoryIndexDocument: indexDocument,
           });
           return;
         }
-        rootInput = {
-          mode: 'issue',
+        const input = {
+          mode: 'issue' as const,
           nativeRequestRef: step.execution.executionId,
-          runId: run.runId,
+          runId: selectedRun.runId,
           workspaceId: f.workspace,
           employeeInstanceId: employee.id,
-          threadId: primary.id,
-          originalPromptRequestId: nativePromptId,
+          threadId: selectedThread,
+          originalPromptRequestId: selectedRequest,
           originalTurn: human.occurrence.turn,
-          rootNativeSessionRef: nativeSessionId,
+          rootNativeSessionRef: selectedRoot,
           nativeOwnerRef: step.native.instanceId,
           nativeProfileRef: step.native.profile,
           moduleConfigRevisionRef: selected.moduleConfigRevisionRef,
           vm,
         };
+        if (recalled) {
+          const issued = await publication.root(context, input, signal);
+          expect(issued.memoryIndexDocument).toContain(candidate.summary);
+          expect(issued.memoryIndexDocument).not.toContain(candidate.details);
+          expect(
+            await bindNativeMemoryExecutionRef(
+              receipt,
+              issued.executionRef,
+              signal,
+            ),
+          ).toBe(true);
+          recall.binding = step;
+          recall.memory = { ...input, mode: 'restore' };
+          recalled.turn.resolve(human.occurrence.turn);
+          return;
+        }
+        rootInput = input;
         const firstStep = rootInput.nativeRequestRef;
         const restore = { ...rootInput, mode: 'restore' as const };
         await expect(
@@ -520,7 +569,8 @@ it.skipIf(
             request.url === '/v1/reference/session-title'
           ) {
             const title = request.url.endsWith('/session-title');
-            if (!title && assistantCalls < 2) await sealRequest();
+            if (!title && (assistantCalls < 2 || recall.current))
+              await sealRequest();
             if (!title && assistantCalls === 2) {
               const attempt = await owner.readNativeAttemptFor(
                 context,
@@ -542,6 +592,11 @@ it.skipIf(
           if (request.url !== '/v1/stream' || title === undefined)
             throw Error('Unknown test model request');
           if (!title) assistantCalls++;
+          if (!title && recall.current) {
+            if (!recall.forward) throw Error('Missing owned recall gateway');
+            await recall.forward(Buffer.concat(chunks), response);
+            return;
+          }
           if (!title && assistantCalls === 1) {
             const input = JSON.parse(Buffer.concat(chunks).toString('utf8'));
             const message = input.messages.find(
@@ -1046,6 +1101,244 @@ it.skipIf(
       });
       await db`update allrice_chat_sessions set archived_at=null where id=${primary.id}`;
       await expect(confirm()).resolves.toMatchObject({ state: 'active' });
+      await db`update person_virtual_machines set phase='running' where vm_id=${owner.binding.vmId}`;
+      const recallThread = await createChatSession(
+        context,
+        {
+          workspaceId: f.workspace,
+          employeeInstanceId: employee.id,
+          title: 'Recall in a fresh native session',
+        },
+        { executionGeneration: '4.0' },
+      );
+      const recallIdentity = { ...identity, threadId: recallThread.id };
+      const recallRoot = await owner.createRootFor(context, {}, signal);
+      if (!recallRoot.ok) throw Error('Recall root was not created');
+      const recallId = recallRoot.value.sessionId;
+      const recallPin = await pinRoot(
+        recallThread.id,
+        recallId,
+        recallIdentity,
+      );
+      const recallScopeId = randomUUID();
+      const recallOwned = owner.acquirePrincipal(
+        {
+          access: 'execute',
+          scopeId: recallScopeId,
+          identity: recallIdentity,
+          root: {
+            nativeSessionId: recallId,
+            rootOriginDigest: recallPin.rootOriginDigest,
+            rootBindingRef: recallPin.rootBindingRef,
+          },
+        },
+        signal,
+        context,
+      );
+      cleanup.push(() => recallOwned.close());
+      const recallScope = await recallOwned.run(signal);
+      const codexHome = await mkdtemp('/tmp/ar-native-recall-codex-');
+      roots.push(codexHome);
+      vi.stubEnv('ALLRICE_DSH_PLATFORM_HOME', codexHome);
+      const access = Buffer.from(
+        JSON.stringify({
+          'https://api.openai.com/auth': {
+            chatgpt_account_id: 'memory-fixture',
+          },
+        }),
+      ).toString('base64url');
+      await writeFile(
+        join(codexHome, '.credentials.yaml'),
+        [
+          'version: 1',
+          'refs: {}',
+          'records:',
+          '  llm-pi-ai/openai-codex:',
+          '    kind: grant',
+          '    payload:',
+          '      type: oauth',
+          '      access: fixture.' + access + '.signature',
+          '      refresh: fixture-refresh',
+          '      expires: 4102444800000',
+        ].join('\n'),
+        { mode: 0o600 },
+      );
+      const codex = await createProductionCodexRuntime(
+        signal,
+        'native-memory-recall',
+        undefined,
+        modelName,
+      );
+      cleanup.push(() => codex.close());
+      const upstream = await responsesFixture({
+        codex: true,
+        onRequestBody(body, encoding) {
+          const wire = (
+            encoding === 'zstd' ? zstdDecompressSync(body) : body
+          ).toString();
+          expect(JSON.parse(wire)).toMatchObject({ model: modelName });
+          expect(wire).toContain(candidate.summary);
+          expect(wire).not.toContain(candidate.details);
+        },
+      });
+      cleanup.push(() => upstream.close());
+      const fetchLocal = globalThis.fetch;
+      vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
+        if (
+          input instanceof Request &&
+          input.url === 'https://chatgpt.com/backend-api/codex/responses'
+        )
+          return fetchLocal(upstream.url, {
+            ...init,
+            method: input.method,
+            headers: input.headers,
+            signal: input.signal,
+          });
+        const url = new URL(input instanceof Request ? input.url : input);
+        if (url.hostname !== '127.0.0.1')
+          throw Error('Unexpected nonlocal fixture request');
+        return fetchLocal(input, init);
+      });
+      let wireGrants = 0;
+      let firstWriter: number | undefined;
+      const gateway = await gatewayFixture({
+        provider: createDshGatewayProvider(
+          codex.llm,
+          codex.route,
+          codex.transport.fetchOwned,
+          codex.transport.beforeDispatch,
+          codex.scopeStream,
+        ),
+        nextBinding() {
+          if (!recall.binding) throw Error('Missing adopted recall proof');
+          return recall.binding;
+        },
+        authority: {
+          async assertCall(_binding, active) {
+            active.throwIfAborted();
+          },
+          openDelivery: () => ({
+            signal,
+            canDispatch: () => wireGrants !== 1,
+            async close() {},
+          }),
+          async assertDeliveryObserved(_binding, active) {
+            active.throwIfAborted();
+          },
+          async authorizeUsage() {
+            throw Error('Unexpected fixture usage request');
+          },
+          async confirmOwnerStopped() {
+            throw Error('Unexpected fixture reconciliation');
+          },
+        },
+        async readTrustedContext(_binding, active) {
+          if (!recall.memory) throw Error('Missing recall context');
+          return (await publication.root(context, recall.memory, active))
+            .memoryIndexDocument;
+        },
+        async withTrustedContext(_binding, active, authority, dispatch) {
+          if (!recall.memory || !authority?.codex)
+            throw Error('Missing recall authority');
+          await host.dispatchRoot(
+            context,
+            recall.memory,
+            active,
+            authority.codex,
+            async ({ memoryIndexDocument }, tx) => {
+              wireGrants++;
+              if (wireGrants === 1) {
+                const [writer] = await tx<
+                  { pid: number }[]
+                >`select pg_backend_pid() pid`;
+                firstWriter = writer?.pid;
+                expect(firstWriter).toBeTypeOf('number');
+              } else {
+                const [writer] = await db<{ active: boolean }[]>`select exists (
+                  select 1 from pg_stat_activity where pid=${firstWriter!} and xact_start is not null
+                ) active`;
+                expect(writer?.active).toBe(false);
+                expect(upstream.requests).toHaveLength(0);
+              }
+              await dispatch(memoryIndexDocument, tx);
+            },
+          );
+        },
+      });
+      cleanup.push(() => gateway.close());
+      recall.forward = async (body, response) => {
+        const result = await fetchLocal(gateway.url + '/v1/stream', {
+          method: 'POST',
+          body: body.toString(),
+          headers: {
+            'content-type': 'application/json',
+            'x-allrice-model-contract': String(MODEL_GATEWAY_CONTRACT_VERSION),
+          },
+        });
+        response.writeHead(result.status, {
+          'content-type': 'application/x-ndjson',
+        });
+        if (!result.body) throw Error('Missing recall stream');
+        const reader = result.body.getReader();
+        try {
+          for (;;) {
+            const frame = await reader.read();
+            if (frame.done) break;
+            response.write(frame.value);
+          }
+        } finally {
+          reader.releaseLock();
+        }
+        response.end();
+      };
+      const recallPrompt = {
+        threadId: recallThread.id,
+        sessionId: recallId,
+        runId: randomUUID(),
+        requestId: randomUUID(),
+        rootOriginDigest: recallPin.rootOriginDigest,
+        turn: deferredPromptFact<number>(),
+      };
+      recall.current = recallPrompt;
+      await expect(
+        recallScope.invoke(
+          {
+            endpoint: 'session/prompt',
+            scopeId: recallScopeId,
+            args: Native.methods['session/prompt']
+              .input({ strict: true })
+              .create()
+              .parse({
+                request: {
+                  sessionId: recallId,
+                  requestId: recallPrompt.requestId,
+                  content: [
+                    { type: 'text', text: 'What note did I ask you to keep?' },
+                  ],
+                  mode: 'queue',
+                },
+              }),
+          },
+          signal,
+        ),
+      ).resolves.toMatchObject({ value: { accepted: true } });
+      const recallTurn = await waitForPromptFact(
+        Promise.race([recallPrompt.turn.promise, error.promise]),
+        signal,
+      );
+      await expect(
+        owner.waitNativeTurnEnd(
+          context,
+          { kind: 'session', sessionId: recallId },
+          recallTurn,
+          signal,
+        ),
+      ).resolves.toMatchObject({ reason: 'completed' });
+      expect(upstream.requests).toHaveLength(1);
+      expect(wireGrants).toBe(2);
+      expect([...gateway.store.rows.values()]).toMatchObject([
+        { outcome: 'closed', httpStatus: 200, dispatchObserved: true },
+      ]);
       await db`update allrice_sessions set revoked_at=now() where id=${login.id}`;
       await expect(
         host.remember(context, target(ref), candidate, signal),
@@ -1108,6 +1401,8 @@ it.skipIf(
       }
       seal.mockRestore();
       database.mockRestore();
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
     }
     if (failures.length === 1) throw failures[0];
     if (failures.length > 1)

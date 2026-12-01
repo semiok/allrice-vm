@@ -39,14 +39,14 @@ function fixture() {
   );
   return {
     caller,
-    open: (boundStartup?: true) =>
+    open: (modelDelivery?: true) =>
       openAccountStreamAuthority(
         identity,
         login,
         caller.signal,
         verify,
         lost,
-        boundStartup ? { boundStartup } : undefined,
+        modelDelivery ? { modelDelivery } : undefined,
       ),
     verify,
     close,
@@ -165,7 +165,7 @@ it('invalidates a model delivery before a stalled subscription becomes ready', a
     });
   const opened = f.open(true);
   void opened.catch(() => {});
-  await vi.advanceTimersByTimeAsync(950);
+  await vi.advanceTimersByTimeAsync(3_000);
   try {
     expect(f.lost).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ message: 'D_ENTRY_FOLLOW_AUTHORITY_EXPIRED' }),
@@ -175,6 +175,100 @@ it('invalidates a model delivery before a stalled subscription becomes ready', a
   }
   await expect(opened).rejects.toThrow('D_ENTRY_FOLLOW_AUTHORITY_EXPIRED');
   expect(f.verify).not.toHaveBeenCalled();
+});
+
+it('shares the model startup deadline across the subscription and first proof', async () => {
+  const f = fixture();
+  vi.mocked(subscribeDEntryScopedChanges)
+    .mockReset()
+    .mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => setTimeout(resolve, 2_500));
+      return { close: f.close, throughCommit: f.throughCommit };
+    });
+  let complete!: () => void;
+  f.verify.mockImplementationOnce(
+    () => new Promise<void>((resolve) => (complete = resolve)),
+  );
+  const opened = f.open(true);
+  void opened.catch(() => {});
+  try {
+    await vi.advanceTimersByTimeAsync(2_999);
+    expect(f.verify).toHaveBeenCalledOnce();
+    expect(f.lost).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(f.lost).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ message: 'D_ENTRY_FOLLOW_AUTHORITY_EXPIRED' }),
+    );
+  } finally {
+    complete?.();
+    await expect(opened).rejects.toThrow('D_ENTRY_FOLLOW_AUTHORITY_EXPIRED');
+  }
+});
+
+it('holds model bytes until a renewed proof settles after the previous proof expires', async () => {
+  const f = fixture();
+  const watch = await f.open(true);
+  let complete!: () => void;
+  f.verify.mockImplementationOnce(
+    () => new Promise<void>((resolve) => (complete = resolve)),
+  );
+  try {
+    await vi.advanceTimersByTimeAsync(950);
+    expect(() => watch.assertCurrent()).toThrow('AUTHORITY_PENDING');
+    expect(watch.canDispatch()).toBe(false);
+    expect(f.lost).not.toHaveBeenCalled();
+    complete();
+    await watch.pending();
+    watch.assertCurrent();
+    expect(watch.canDispatch()).toBe(true);
+  } finally {
+    complete?.();
+    await watch.close();
+  }
+});
+
+it('does not accept a model proof more than 950 ms old or write across a scoped hint', async () => {
+  const f = fixture();
+  let complete!: () => void;
+  f.verify.mockImplementationOnce(
+    () => new Promise<void>((resolve) => (complete = resolve)),
+  );
+  const opened = f.open(true);
+  await vi.advanceTimersByTimeAsync(1_050);
+  expect(f.lost).not.toHaveBeenCalled();
+  complete();
+  const watch = await opened;
+  try {
+    expect(f.verify).toHaveBeenCalledTimes(2);
+    const revoked = Error('logout after the first proof');
+    f.verify.mockRejectedValueOnce(revoked);
+    f.invalidate();
+    expect(watch.canDispatch()).toBe(false);
+    await expect(watch.pending()).rejects.toBe(revoked);
+  } finally {
+    await watch.close();
+  }
+});
+
+it('ends a completely stalled model renewal at the bounded proof wait', async () => {
+  const f = fixture();
+  const watch = await f.open(true);
+  let complete!: () => void;
+  f.verify.mockImplementationOnce(
+    () => new Promise<void>((resolve) => (complete = resolve)),
+  );
+  try {
+    await vi.advanceTimersByTimeAsync(3_649);
+    expect(f.lost).not.toHaveBeenCalled();
+    expect(watch.canDispatch()).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(f.lost).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ message: 'D_ENTRY_FOLLOW_AUTHORITY_EXPIRED' }),
+    );
+  } finally {
+    complete?.();
+    await watch.close();
+  }
 });
 
 it('retires immediately on a disconnected commit feed', async () => {
