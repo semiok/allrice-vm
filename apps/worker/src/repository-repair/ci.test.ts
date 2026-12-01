@@ -13,6 +13,7 @@ import {
   ciShardJobs,
   inspectRepositoryCi,
   legacyCiShardJobs,
+  preSplitCiShardJobs,
   previousCiShardJobs,
 } from './ci.js';
 import { readRepositoryCiArtifact } from './ci-artifact.js';
@@ -201,9 +202,10 @@ async function fixture() {
 
 function shardJobs(
   f: Awaited<ReturnType<typeof fixture>>,
-  topology: 'current' | 'previous' | 'legacy' = 'current',
+  topology: 'current' | 'pre-split' | 'previous' | 'legacy' = 'current',
 ) {
   const validate = f.jobs.find((job) => job.name === 'validate')!;
+  const sharedBuild = topology === 'current' || topology === 'pre-split';
   if (topology !== 'legacy')
     validate.steps = [
       ...validate.steps.filter(
@@ -217,11 +219,14 @@ function shardJobs(
         conclusion: 'success',
       },
     ];
-  if (topology === 'current') {
+  if (sharedBuild) {
     f.jobs
       .find(({ name }) => name === 'tenant-workbench-browser')!
       .steps.push({
-        name: 'Verify complete browser and PostgreSQL partitions',
+        name:
+          topology === 'current'
+            ? 'Verify complete browser partitions including both standalone shards'
+            : 'Verify complete browser and PostgreSQL partitions',
         conclusion: 'success',
       });
     f.jobs
@@ -236,13 +241,15 @@ function shardJobs(
       ? legacyCiShardJobs
       : topology === 'previous'
         ? previousCiShardJobs
-        : ciShardJobs;
+        : topology === 'pre-split'
+          ? preSplitCiShardJobs
+          : ciShardJobs;
   return names.map((name, index) => ({
     ...validate,
     id: 400 + index,
     name,
     steps: (name === 'ci-build-inputs'
-      ? topology === 'current'
+      ? sharedBuild
         ? [
             'Build workspace production dependencies',
             'Verify workspace build source before archiving',
@@ -251,7 +258,7 @@ function shardJobs(
             'Build all workspace production packages',
             'Inventory actual production build outputs',
           ]
-      : name === 'tenant-workbench-browser / mixed' && topology === 'current'
+      : name === 'tenant-workbench-browser / mixed' && sharedBuild
         ? [
             'Build production Web package',
             'Inventory actual production build outputs',
@@ -316,7 +323,7 @@ describe('original CI identity and complete build receipts', () => {
       expect(outcome.evidence).toHaveLength(expected === 'passed' ? 4 : 0);
     },
   );
-  it.each(['legacy', 'previous'] as const)(
+  it.each(['legacy', 'previous', 'pre-split'] as const)(
     'continues to accept the %s complete sharded topology',
     async (topology) => {
       const f = await fixture();
@@ -341,7 +348,7 @@ describe('original CI identity and complete build receipts', () => {
     ['validate', 'Verify complete validate partitions'],
     [
       'tenant-workbench-browser',
-      'Verify complete browser and PostgreSQL partitions',
+      'Verify complete browser partitions including both standalone shards',
     ],
     ['developer-bootstrap', 'Verify complete bootstrap partitions'],
   ])(

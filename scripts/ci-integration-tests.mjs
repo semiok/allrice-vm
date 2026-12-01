@@ -17,6 +17,8 @@ import {
   layoutPattern,
   layoutShards,
   postgresShard,
+  standaloneShard,
+  standaloneShards,
   validationShard,
   validationShards,
 } from './ci-test-partitions.mjs';
@@ -210,12 +212,22 @@ export function inventory(root = process.cwd()) {
       files.filter((file) => matches(file, commandFiles(step.run))),
     );
   if (additions['browser+db'].length) mixed.push(additions['browser+db']);
+  const standalone = steps
+    .filter(
+      (step) =>
+        step.shard === 'standalone-a' &&
+        step.run.includes('ci-integration-tests.mjs run --'),
+    )
+    .map((step) =>
+      files.filter((file) => matches(file, commandFiles(step.run))),
+    );
   return {
     head: identity(root),
     files,
     entries,
     additions,
     mixed,
+    standalone,
     tags: data.tags,
     paused,
     pausedReason,
@@ -612,6 +624,14 @@ function main() {
           ),
         ),
       );
+      return;
+    }
+    if (group === 'browser' && process.env.ALLRICE_CI_SHARD) {
+      const shard = process.env.ALLRICE_CI_SHARD;
+      if (!standaloneShards.includes(shard))
+        throw Error('Unknown standalone shard');
+      const selected = files.filter((file) => standaloneShard(file) === shard);
+      console.log(JSON.stringify(run(plan, args, group, null, selected)));
       return;
     }
     args.push(...files);

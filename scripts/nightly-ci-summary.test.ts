@@ -14,7 +14,11 @@ import { afterEach, expect, it } from 'vitest';
 import { parse } from 'yaml';
 import { qualityRegressionScenarios } from '../packages/database/src/platform-quality-scenarios.js';
 import { inventory } from './ci-integration-tests.mjs';
-import { integrationShards, shardArtifact } from './ci-shard-evidence.mjs';
+import {
+  integrationShards,
+  shardArtifact,
+  shardsForGate,
+} from './ci-shard-evidence.mjs';
 import { validationShard } from './ci-test-partitions.mjs';
 import { gates, summarize } from './nightly-ci-summary.mjs';
 
@@ -146,7 +150,7 @@ it('requires separately archived evidence from every exact-head shard', () => {
           name: {
             validate: 'Verify complete validate partitions',
             'tenant-workbench-browser':
-              'Verify complete browser and PostgreSQL partitions',
+              'Verify complete browser partitions including both standalone shards',
             'developer-bootstrap': 'Verify complete bootstrap partitions',
           }[gate]!,
           number: 1,
@@ -756,7 +760,7 @@ it('schedules the four gates with all test shards and preserves push/PR baseline
   ]);
   expect(
     workflow.jobs['tenant-workbench-priority'].strategy.matrix.shard,
-  ).toEqual(['standalone', 'postgres', 'postgres-b']);
+  ).toEqual(['standalone-a', 'standalone-b', 'postgres', 'postgres-b']);
   expect(
     workflow.jobs['developer-bootstrap-priority'].strategy.matrix.shard,
   ).toEqual(['dispatch', 'dispatch-b', 'schedules']);
@@ -818,6 +822,23 @@ it('runs the evidence verifier only after every prerequisite succeeded', () => {
     expect(result.status).toBe(0);
     expect(result.stdout.trim()).toBe('verifier');
   }
+});
+
+it('keeps the original one-standalone topology readable in nightly evidence', () => {
+  const gate = 'tenant-workbench-browser';
+  expect(
+    shardsForGate(gate, {
+      steps: [{ name: 'Verify complete browser and PostgreSQL partitions' }],
+    }),
+  ).toEqual([
+    'layout-a',
+    'layout-b',
+    'standalone',
+    'mixed',
+    'tenant-admin',
+    'postgres',
+    'postgres-b',
+  ]);
 });
 
 it('keeps the quality registry and public Host fixtures on the native shard', () => {
