@@ -7,10 +7,7 @@ import type {
 } from '@allrice/contracts';
 import * as database from '@allrice/database';
 import { expect, it, vi } from 'vitest';
-import {
-  createStageAAccountWorkbenchOwner,
-  type OpenAccountNativeCarrier,
-} from './account-workbench-owner.js';
+import { createStageAAccountWorkbenchOwner } from './account-workbench-owner.js';
 import { deferred } from './native-entry.fixture.js';
 
 vi.mock('@allrice/database', async (original) => ({
@@ -94,20 +91,33 @@ it('retires the account document only after its admitted rename settles', async 
   const rpc = vi.fn(() => reply.promise);
   const close = vi.fn(async () => {});
   const lifetime = new AbortController().signal;
-  type Carrier = Awaited<ReturnType<OpenAccountNativeCarrier>>;
+  const unexpected = async () => {
+    throw Error('Unexpected native operation during account retirement');
+  };
   const owner = createStageAAccountWorkbenchOwner({
     runtime,
     lifetime,
-    openCarrier: async () =>
-      ({
-        host,
-        jobId,
-        profile: {},
-        revoked: lifetime,
-        assertCurrent: async () => {},
-        rpc,
-        close,
-      }) as Carrier,
+    openCarrier: async () => ({
+      host,
+      jobId,
+      profile: {
+        manifestSha256: 'a'.repeat(64),
+        graph: {
+          rev: 'fixture',
+          release: { version: '0.2.1-rc.2' },
+          entries: [],
+          batches: [],
+        },
+        injections: [],
+      },
+      revoked: lifetime,
+      assertCurrent: async () => {},
+      rpc,
+      close,
+      bundle: unexpected,
+      mux: unexpected,
+      task: { prompt: unexpected },
+    }),
   });
   try {
     const { accountId } = await owner.bootstrap(context, root, lifetime);
