@@ -326,7 +326,16 @@ it('stage实际native Host插件/patch，独立员工HOME并保原生no-open CLI
   const patch = a.files.find((file) => file.path.endsWith('/owner.patch.json'));
   if (!patch) throw Error('actual native owner patch missing');
   const entries = JSON.parse(patch.contents);
-  expect(entries.slice(-3)).toEqual(managedPermissions);
+  const permissionIds = new Set(managedPermissions.map(({ id }) => id));
+  expect(
+    entries.filter(({ id }: { id?: string }) => permissionIds.has(id ?? '')),
+  ).toEqual(managedPermissions);
+  expect(entries).toEqual(
+    expect.arrayContaining([
+      { id: 'session-log-deepseek', disabled: true },
+      { id: 'ui-settings-session-log', disabled: true },
+    ]),
+  );
   const terminalIds = ['terminal-controller', 'ui-sidebar-terminal'];
   expect(
     entries.filter(({ id }: { id?: string }) => terminalIds.includes(id ?? '')),
