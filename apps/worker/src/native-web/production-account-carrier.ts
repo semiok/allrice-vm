@@ -498,9 +498,8 @@ export function createProductionAccountCarrier(
       const checked = renaming
         ? await invocation(context, method, payload, 'http', signal)
         : undefined;
-      const facts = checked
-        ? (await authorize(context, checked.nativeSessionId, signal)).proof
-        : await pin(context, selection, signal);
+      const facts =
+        checked?.resource.proof ?? (await pin(context, selection, signal));
       return use(context, facts, signal, async (scope, scopeId, active) => {
         try {
           const reply = theme

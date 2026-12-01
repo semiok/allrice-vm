@@ -130,6 +130,13 @@ export function createStageAAccountWorkbenchOwner(input: {
       let detachTimer: ReturnType<typeof setTimeout> | undefined;
       let retiring = false;
       const writes = new Set<Promise<unknown>>();
+      const rpc = routeDEntryAccountWorkbenchRpc(carrier);
+      function trackWrite<T>(operation: Promise<T>) {
+        writes.add(operation);
+        const settled = () => writes.delete(operation);
+        void operation.then(settled, settled);
+        return operation;
+      }
       function dispose() {
         clearTimeout(detachTimer);
         detachTimer = undefined;
@@ -351,12 +358,14 @@ export function createStageAAccountWorkbenchOwner(input: {
                 ? { state: 'active', activity: result.activity }
                 : { state: 'changed', session: await session() };
             })();
-            writes.add(operation);
-            const joined = () => writes.delete(operation);
-            void operation.then(joined, joined);
-            return operation;
+            return trackWrite(operation);
           },
-          rpc: routeDEntryAccountWorkbenchRpc(carrier),
+          rpc(next, request, signal) {
+            if (request.endpoint !== 'session/rename')
+              return rpc(next, request, signal);
+            if (retiring) throw denied();
+            return trackWrite(rpc(next, request, signal));
+          },
           bundle: (request, active) => carrier.bundle(request, active),
           async mux(request) {
             const unsubscribe = await subscribeDEntryEmployeeArchive(
