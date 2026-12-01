@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import {
+  PlatformPersonVmPolicySchema,
   sameDEntryAccountHost,
   readPlatformPersonVmConfiguration,
   type DEntryAccountExecutionFence,
@@ -483,8 +484,11 @@ export type DEntryAccountHostWriter = ReturnType<typeof executionWriter>;
 export function createDEntryAccountHostStore(
   sql = getDatabase(),
   clock?: () => Date,
-  options: { requireCutover?: boolean } = {},
+  options: { requireCutover?: boolean; idleMs?: number } = {},
 ) {
+  const idleMs = PlatformPersonVmPolicySchema.shape.idleMs.parse(
+    options.idleMs ?? readPlatformPersonVmConfiguration().idleMs,
+  );
   async function now(tx: TransactionSql) {
     if (clock) return clock();
     const [row] = await tx<{ now: Date }[]>`select clock_timestamp() as now`;
@@ -645,7 +649,6 @@ export function createDEntryAccountHostStore(
           row.lastActivityAt.getTime(),
           evidence.continuousSince.getTime(),
         );
-        const idleMs = readPlatformPersonVmConfiguration().idleMs;
         if (
           !(
             evidence.continuousMs >= idleMs &&

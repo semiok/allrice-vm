@@ -1119,7 +1119,7 @@ export function createProductionPersonVmHost(input: {
         const accountStore = createDEntryAccountHostStore(
           trustedDatabase,
           undefined,
-          { requireCutover: true },
+          { requireCutover: true, idleMs: providers.platform.idleMs },
         );
         accountControl = createProductionStageAAccountControl({
           native: providers.native,
