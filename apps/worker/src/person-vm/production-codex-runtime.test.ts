@@ -629,6 +629,7 @@ it.each([
   'memory',
   'memory-logout',
   'memory-logout-settled',
+  'memory-logout-notify-delayed',
 ] as const)(
   'does not expire account delivery while preparing the first real Codex %s request',
   async (kind) => {
@@ -638,8 +639,11 @@ it.each([
     const accountWrite = deferred();
     const releaseAccountWrite = deferred();
     const gateJoined = deferred();
+    const delayedNotice = kind === 'memory-logout-notify-delayed';
     const revokes =
-      kind === 'memory-logout' || kind === 'memory-logout-settled';
+      kind === 'memory-logout' ||
+      kind === 'memory-logout-settled' ||
+      delayedNotice;
     let change: (() => void) | undefined;
     let revoked = false;
     const access = [
@@ -761,6 +765,7 @@ it.each([
         },
         async assertCall(_binding, signal) {
           signal.throwIfAborted();
+          if (revoked && delayedNotice) throw Error('D_ENTRY_AUTHORITY_CLOSED');
         },
         ...(revokes && {
           async withAccountModelDispatch(
@@ -812,20 +817,27 @@ it.each([
             throw Error('The stream ended before the first write');
           }),
         ]);
-        if (kind === 'memory-logout-settled') {
+        if (kind !== 'memory-logout') {
           releaseAccountWrite.resolve();
           await gateJoined.promise;
         }
         revoked = true;
-        expect(change).toBeTypeOf('function');
-        change!();
+        if (delayedNotice) releaseResponse.resolve();
+        else {
+          expect(change).toBeTypeOf('function');
+          change!();
+        }
         await sse.whenClosed(1);
         releaseAccountWrite.resolve();
         expect(await stream).not.toContainEqual(
           expect.objectContaining({ type: 'text-delta' }),
         );
         expect([...gateway.store.rows.values()]).toMatchObject([
-          { kind: 'model', dispatchObserved: true, httpStatus: null },
+          {
+            kind: 'model',
+            dispatchObserved: true,
+            httpStatus: delayedNotice ? 200 : null,
+          },
         ]);
         return;
       }

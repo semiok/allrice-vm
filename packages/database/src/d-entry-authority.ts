@@ -224,9 +224,15 @@ export async function subscribeDEntryScopedChanges(
   lost: (error: unknown) => void,
   threadId?: DEntryIdentity['threadId'],
 ) {
-  const [row] = await getDatabase()<
+  signal.throwIfAborted();
+  const schema = getDatabase()<
     { schema: string }[]
   >`select current_schema() schema`;
+  const cancel = () => schema.cancel();
+  signal.addEventListener('abort', cancel, { once: true });
+  const [row] = await schema.finally(() => {
+    signal.removeEventListener('abort', cancel);
+  });
   signal.throwIfAborted();
   if (!row?.schema) throw new DataAccessError('authorization_denied');
   const feed = defaultFeed();

@@ -39,8 +39,15 @@ function fixture() {
   );
   return {
     caller,
-    open: () =>
-      openAccountStreamAuthority(identity, login, caller.signal, verify, lost),
+    open: (boundStartup?: true) =>
+      openAccountStreamAuthority(
+        identity,
+        login,
+        caller.signal,
+        verify,
+        lost,
+        boundStartup ? { boundStartup } : undefined,
+      ),
     verify,
     close,
     throughCommit,
@@ -142,6 +149,32 @@ it('aborts delivery when its first proof stalls and joins the read', async () =>
   }
   await expect(result).rejects.toThrow('D_ENTRY_FOLLOW_AUTHORITY_EXPIRED');
   expect(f.close).toHaveBeenCalled();
+});
+
+it('invalidates a model delivery before a stalled subscription becomes ready', async () => {
+  const f = fixture();
+  let ready!: () => void;
+  vi.mocked(subscribeDEntryScopedChanges)
+    .mockReset()
+    .mockImplementationOnce(async (_identity, _login, signal) => {
+      await new Promise<void>((resolve) => {
+        ready = resolve;
+      });
+      signal.throwIfAborted();
+      throw Error('subscription should be canceled');
+    });
+  const opened = f.open(true);
+  void opened.catch(() => {});
+  await vi.advanceTimersByTimeAsync(950);
+  try {
+    expect(f.lost).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ message: 'D_ENTRY_FOLLOW_AUTHORITY_EXPIRED' }),
+    );
+  } finally {
+    ready();
+  }
+  await expect(opened).rejects.toThrow('D_ENTRY_FOLLOW_AUTHORITY_EXPIRED');
+  expect(f.verify).not.toHaveBeenCalled();
 });
 
 it('retires immediately on a disconnected commit feed', async () => {

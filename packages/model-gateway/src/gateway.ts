@@ -669,6 +669,7 @@ export function createModelGateway(options: {
               let terminal:
                 Extract<StreamChunk, { type: 'finish' }> | undefined;
               let observingFrames = false;
+              let deliveredPayload = false;
               for (;;) {
                 await assertDelivery(signal, observingFrames);
                 const result = await transport
@@ -681,6 +682,18 @@ export function createModelGateway(options: {
                 if (result.done) {
                   exhausted = true;
                   break;
+                }
+                if (
+                  ownedDelivery &&
+                  !deliveredPayload &&
+                  result.value.type !== 'block-start' &&
+                  result.value.type !== 'usage' &&
+                  result.value.type !== 'finish'
+                ) {
+                  // A committed revocation can beat its notification to the
+                  // first payload. Read live authority before using the lease.
+                  await assertDelivery(signal, false);
+                  deliveredPayload = true;
                 }
                 await assertDelivery(signal);
                 observingFrames = true;
