@@ -12,7 +12,7 @@ import {
   type DEntryAccountVm,
   type DEntryEmployeeSessionBinding,
 } from '@allrice/contracts';
-import type { TransactionSql } from 'postgres';
+import type { ISql, TransactionSql } from 'postgres';
 import { getDatabase } from './core/client.ts';
 import { settleDEntryA2WritesAfterVmStop } from './d-entry-a2-write-revocation.ts';
 import { assertDEntryCutoverAdmission } from './d-entry-account-cutover.ts';
@@ -134,6 +134,14 @@ async function lockHost(tx: TransactionSql, personId: string) {
   const [row] = await tx<HostRow[]>`select * from allrice_d_entry_account_hosts
     where person_id=${personId} for update`;
   return row && hostRecord(row);
+}
+
+function terminalVmStopAudit(sql: ISql, key: DEntryAccountHostKey) {
+  return sql`select request_id from person_vm_audit
+    where vm_id=${key.vmId} and person_id=${key.personId} and organization_id=${key.organizationId}
+      and lease_epoch=${key.leaseEpoch} and result='succeeded'
+      and action in ('stop','stop.upgrade','capacity.release')
+    order by id desc limit 1`;
 }
 
 async function exact(
@@ -497,7 +505,8 @@ async function recordJoinedGoalHost(
       and vm_id=${vmId} and claim_generation=${generation}
       and claim_instance_id=${instanceId} and claim_epoch=${leaseEpoch}
       and source='goal' and state in ('reserved','dispatching','running','recovering','uncertain')
-      and not (input ? 'retired')`;
+      and (not (input ? 'retired') or
+        input->'retired'=${tx.json({ generation, vmId, instanceId, leaseEpoch, receiptId })})`;
 }
 
 export function createDEntryAccountHostStore(
@@ -781,19 +790,44 @@ export function createDEntryAccountHostStore(
     },
 
     /** Stop proof can outlive its physical lease. It never advances another Host. */
+    async readPhysicalStop(key: DEntryAccountHostKey) {
+      const [row] = await sql<{ receipt_id: string | null }[]>`
+        select case
+          when vm.instance_id=${key.instanceId} and vm.lease_epoch=${key.leaseEpoch}
+            and vm.phase in ('stopped','cold') and vm.stopped_at is not null
+            and vm.egress_receipt is null
+          then coalesce(host.stop_id,host.generation)
+          when vm.lease_epoch>${key.leaseEpoch}
+            and vm.instance_id is distinct from ${key.instanceId}::uuid
+          then (${terminalVmStopAudit(sql, key)})
+          else null
+        end as receipt_id
+        from person_virtual_machines vm
+        join allrice_d_entry_account_hosts host using (person_id,organization_id,vm_id)
+        where vm.person_id=${key.personId} and vm.organization_id=${key.organizationId}
+          and vm.vm_id=${key.vmId} and host.generation=${key.generation}
+          and host.instance_id=${key.instanceId} and host.lease_epoch=${key.leaseEpoch}`;
+      return row?.receipt_id
+        ? ({
+            kind: 'vm-stopped',
+            host: key,
+            receiptId: row.receipt_id,
+          } as const)
+        : null;
+    },
+
     async confirmStopped(proof: DEntryAccountHostStop) {
       return sql.begin(async (tx) => {
         const key = proof.host;
         let physical:
           | {
-              phase: string;
               exact: boolean;
               terminal: boolean;
               advanced: boolean;
             }
           | undefined;
         if (proof.kind === 'vm-stopped') {
-          [physical] = await tx<NonNullable<typeof physical>[]>`select vm.phase,
+          [physical] = await tx<NonNullable<typeof physical>[]>`select
               (vm.instance_id=${key.instanceId} and vm.lease_epoch=${key.leaseEpoch}) as exact,
               (vm.phase in ('stopped','cold') and vm.stopped_at is not null
                 and vm.egress_receipt is null) as terminal,
@@ -802,8 +836,8 @@ export function createDEntryAccountHostStore(
             where vm.person_id=${key.personId} and vm.organization_id=${key.organizationId}
               and vm.vm_id=${key.vmId} for share of vm`;
           if (
-            physical?.exact &&
-            (physical.phase === 'running' || physical.phase === 'starting')
+            !physical ||
+            !((physical.exact && physical.terminal) || physical.advanced)
           )
             return false;
         }
@@ -826,11 +860,9 @@ export function createDEntryAccountHostStore(
           // A3 key binds its instance, while the append-only terminal audit
           // preserves the old cleanup commit after the physical row advances.
           const [audit] = await tx<{ request_id: string }[]>`
-            select request_id from person_vm_audit
-            where vm_id=${key.vmId} and person_id=${key.personId} and organization_id=${key.organizationId}
-              and lease_epoch=${key.leaseEpoch} and result='succeeded'
-              and action in ('stop','stop.upgrade','capacity.release')
-            order by id desc limit 1`;
+            ${terminalVmStopAudit(tx, key)}`;
+          if (physical.advanced && audit?.request_id !== proof.receiptId)
+            return false;
           if (audit) {
             const receiptId = physical.exact
               ? proof.receiptId

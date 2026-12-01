@@ -100,9 +100,9 @@ it('keeps the same Worker reservation while the original request is in flight', 
   await expect(opening).rejects.toThrow();
 });
 
-it.each([false, true])(
-  'retries a durable paused intent only with an exact native paused value (%s)',
-  async (paused) => {
+it.each(['active', 'paused', 'complete', 'blocked'] as const)(
+  'settles a durable pause intent only with an exact native terminal outcome (%s)',
+  async (phase) => {
     const { host, life, queue, invoke, runtime, row } = fixture();
     const expected = { id: 'exact-goal', revision: 1 };
     const line = '/goal pause';
@@ -134,8 +134,9 @@ it.each([false, true])(
       receipt,
       value: {
         id: expected.id,
-        revision: paused ? 2 : 1,
-        phase: paused ? 'paused' : 'active',
+        revision: phase === 'active' ? 1 : 2,
+        activation: 'disarmed',
+        phase,
       },
     });
 
@@ -155,7 +156,7 @@ it.each([false, true])(
       { scope: ticket.scope, disposition: 'pause', expected, line },
       life.signal,
     );
-    if (paused)
+    if (phase !== 'active')
       expect(queue.settleGoal).toHaveBeenCalledWith(
         host,
         ticket,

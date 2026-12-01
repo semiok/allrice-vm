@@ -810,7 +810,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       const proof = {
         kind: 'vm-stopped' as const,
         host,
-        receiptId: host.generation,
+        receiptId: auditId,
       };
       const nextVm = {
         ...host,
@@ -828,7 +828,18 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         }),
       ).toBe(false);
       expect((await f.hostStore.read(host.personId))?.phase).toBe('running');
-      expect(await f.hostStore.confirmStopped(proof)).toBe(true);
+      expect(
+        await f.hostStore.confirmStopped({ ...proof, receiptId: randomUUID() }),
+      ).toBe(false);
+      const observed = await f.hostStore.readPhysicalStop(host);
+      if (evidence === 'exact') {
+        expect(observed).toEqual(proof);
+        expect(await f.hostStore.confirmStopped(observed!)).toBe(true);
+      } else {
+        expect(observed).toBeNull();
+        expect(await f.hostStore.confirmStopped(proof)).toBe(false);
+        expect((await f.hostStore.read(host.personId))?.phase).toBe('running');
+      }
       const [row] =
         await db`select input->'retired' as retired from allrice_d_entry_task_queue
         where id=${goal.scope.executionId}`;
@@ -852,6 +863,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       } else {
         expect(row?.retired).toBeNull();
         expect(a2).toEqual({ completion_kind: null, stop_receipt: null });
+        return;
       }
       const successor = await f.hostStore.reserve(nextVm);
       expect(successor.kind).toBe('launch');
@@ -863,9 +875,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         state: 'needs-reconciliation',
       });
       await f.hostStore.publishReady(next);
-      expect(await queue.settleRetiredGoals(next, signal)).toBe(
-        evidence === 'exact' ? 1 : 0,
-      );
+      expect(await queue.settleRetiredGoals(next, signal)).toBe(1);
       expect(await f.hostStore.confirmStopped(proof)).toBe(false);
       expect((await f.hostStore.read(host.personId))?.key).toEqual(next);
     },

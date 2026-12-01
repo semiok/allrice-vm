@@ -28,6 +28,7 @@ import type {
   GoalView,
 } from '@deepseek-ai/dsh-goal';
 import type { UserMessage } from '@deepseek-ai/dsh-llm';
+import { carrierKeyOf } from '@deepseek-ai/dsh-scope';
 import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session/types';
 import { assertNativeEmployeeAgent } from './employee-session-native.js';
 
@@ -259,6 +260,7 @@ type Activation = {
   ready: ReturnType<typeof deferred<boolean>>;
   candidates: Map<number, ClaimedRound>;
   effects: Set<Promise<void>>;
+  childRegistrations: Set<SessionId>;
   joinUnconfirmed?: true;
   familyFenced?: true;
   forceClose?: true;
@@ -537,6 +539,7 @@ export function installAccountGoalGuest(
       ready: deferred(),
       candidates: new Map(),
       effects: new Set(),
+      childRegistrations: new Set(),
     };
     activations.set(scope.nativeSessionId, state);
     return state;
@@ -708,11 +711,46 @@ export function installAccountGoalGuest(
   };
 
   const global = { global: true, prepend: true };
+  const childRuns = new Map<
+    string,
+    { id: SessionId; parent: Agent; activation?: Activation }
+  >();
   ctx.on(
     'agent/created',
     ({ agent }) => {
-      family(agent)?.stop.signal.throwIfAborted();
+      const state = family(agent);
+      if (state && state.agent !== agent) {
+        state.childRegistrations.add(agent.id);
+        state.stop.signal.throwIfAborted();
+      }
       return undefined;
+    },
+    global,
+  );
+  ctx.on(
+    'subagent/start',
+    function ({ id, runId, local }) {
+      // The native SDK uses the same carrier to recover the actual delegating
+      // Agent, including external runs which have no Agent in the registry.
+      const parent = carrierKeyOf(this) as Agent | undefined;
+      if (!parent || ctx.agents.get(parent.id) !== parent) return;
+      const activation = family(parent);
+      if (local) activation?.childRegistrations.delete(id);
+      childRuns.set(runId, { id, parent, activation });
+    },
+    global,
+  );
+  ctx.on(
+    'subagent/end',
+    function ({ id, runId, stopReason }) {
+      const child = childRuns.get(runId);
+      if (!child || child.id !== id || child.parent !== carrierKeyOf(this))
+        return;
+      childRuns.delete(runId);
+      // rc.2 uses error for handle teardown failure as well as execution
+      // failure. That edge alone cannot prove the handle was released.
+      if (child.activation && stopReason === 'error')
+        child.activation.joinUnconfirmed = true;
     },
     global,
   );
@@ -886,7 +924,20 @@ export function installAccountGoalGuest(
         await input.authorize({ scope, mutation }, signal);
         signal.throwIfAborted();
         assertNativeEmployeeAgent(ctx, agent, binding);
-        if (agent.status !== 'idle' || hasPending(agent)) throw denied();
+        function assertIdleFamily() {
+          if (
+            agent.status !== 'idle' ||
+            hasPending(agent) ||
+            [...childRuns.values()].some(
+              (child) => family(child.parent) === state,
+            ) ||
+            ctx.agents
+              .list()
+              .some((child) => child !== agent && family(child) === state)
+          )
+            throw denied();
+        }
+        assertIdleFamily();
 
         // The original Agent is still exact after the awaited A4 check.
         // Record the position before calling the one-shot native CAS.
@@ -909,7 +960,7 @@ export function installAccountGoalGuest(
           signal,
           beforeWrite() {
             assertNativeEmployeeAgent(ctx, agent, binding);
-            if (agent.status !== 'idle' || hasPending(agent)) throw denied();
+            assertIdleFamily();
             from = agent.session.seq;
           },
           afterWrite(value: GoalView) {
@@ -1023,11 +1074,22 @@ export function installAccountGoalGuest(
       : null;
   }
 
-  function pauseExpected(state: Activation, ref: GoalRef | undefined) {
+  function terminalGoal(state: Activation, ref: GoalRef) {
+    const goal = ctx.goals.get(ownAgent(state));
+    return goal?.id === ref.id &&
+      state.activationView?.id === ref.id &&
+      state.activationView.revision === ref.revision &&
+      goal.revision === ref.revision + 1 &&
+      goal.activation === 'disarmed' &&
+      (goal.phase === 'complete' || goal.phase === 'blocked')
+      ? goal
+      : undefined;
+  }
+
+  function pauseExpected(state: Activation, ref: GoalRef) {
     const agent = ownAgent(state);
     const goal = ctx.goals.get(agent);
     if (
-      !ref ||
       goal?.id !== ref.id ||
       goal.revision !== ref.revision ||
       goal.phase !== 'active' ||
@@ -1043,8 +1105,11 @@ export function installAccountGoalGuest(
       if (!isDeepStrictEqual(state.pause, pause)) throw denied();
       return pause;
     }
-    const { agent, ref } = pauseExpected(state, expected);
+    const terminal = terminalGoal(state, expected);
+    const active = terminal ? undefined : pauseExpected(state, expected);
     state.pause = pause;
+    if (!active) return pause;
+    const { agent, ref } = active;
     state.pauseTask = (async () => {
       const permit = {
         agent,
@@ -1055,11 +1120,16 @@ export function installAccountGoalGuest(
           state.closeValue = value;
         },
       };
-      if (line !== undefined)
-        state.closeCommandResult = await withCommandPermit(permit, () =>
-          executeCommand(agent, line, input.lifetime),
-        );
-      else withPermit(permit, () => ctx.goals.pause(agent, ref));
+      try {
+        if (line !== undefined)
+          state.closeCommandResult = await withCommandPermit(permit, () =>
+            executeCommand(agent, line, input.lifetime),
+          );
+        else withPermit(permit, () => ctx.goals.pause(agent, ref));
+      } catch (error) {
+        if (terminalGoal(state, expected)) return;
+        throw error;
+      }
       if (!state.closeValue) throw denied();
     })();
     void state.pauseTask.catch(() => {});
@@ -1072,11 +1142,16 @@ export function installAccountGoalGuest(
     required: PauseIntent,
   ) {
     if (
-      !isDeepStrictEqual(observed, required) ||
-      joined.value?.phase !== 'paused' ||
-      joined.value.activation !== 'disarmed' ||
+      joined.value?.activation !== 'disarmed' ||
       joined.value.id !== required.expected.id ||
-      joined.value.revision !== required.expected.revision + 1 ||
+      joined.value.revision !== required.expected.revision + 1
+    )
+      throw denied();
+    if (joined.value.phase === 'complete' || joined.value.phase === 'blocked')
+      return joined;
+    if (
+      !isDeepStrictEqual(observed, required) ||
+      joined.value.phase !== 'paused' ||
       (required.line !== undefined &&
         joined.commandResult?.result.kind !== 'success')
     )
@@ -1098,17 +1173,15 @@ export function installAccountGoalGuest(
     if (!state.forceClose || state.forceApplied) return;
     state.forceApplied = true;
     agent.cancel({ kind: 'user' }, { keepInbox: true });
+    drainGoalChildren(state, agent);
+  }
+
+  function drainGoalChildren(state: Activation, agent: Agent) {
     const subagents = ctx.get('subagents');
-    const children = ctx.agents
-      .list()
-      .filter(
-        (child) =>
-          child.session.header.parentSession === agent.id &&
-          child.session.header.origin === 'subagent' &&
-          ctx.agents.isOwnedBy(child.id, agent),
-      )
-      .map((child) => child.id);
-    if (subagents && children.length) {
+    const children = [...childRuns.values()]
+      .filter((child) => child.parent === agent && child.activation === state)
+      .map(({ id }) => id);
+    if (subagents && children.length && !state.childDrain) {
       // Native selected release joins those subtrees without closing future
       // delegation on the parent Agent after this Goal is gone.
       state.childDrain = subagents.drainChildren(agent, children);
@@ -1118,6 +1191,17 @@ export function installAccountGoalGuest(
         state.joinUnconfirmed = true;
       });
     }
+  }
+
+  function childJoinConfirmed(state: Activation, agent: Agent) {
+    return (
+      !state.joinUnconfirmed &&
+      !state.childRegistrations.size &&
+      ![...childRuns.values()].some((child) => child.activation === state) &&
+      !ctx.agents
+        .list()
+        .some((child) => child !== agent && family(child) === state)
+    );
   }
 
   function close(args: CloseRequest) {
@@ -1168,7 +1252,8 @@ export function installAccountGoalGuest(
       )
         return null;
     }
-    if (requested && !state.pause) pauseExpected(state, requested.expected);
+    if (requested && !state.pause && !terminalGoal(state, requested.expected))
+      pauseExpected(state, requested.expected);
 
     // Publish the cutoff before waiting for an in-flight authorization,
     // durability checkpoint, model stream or A2 namespace.
@@ -1181,27 +1266,23 @@ export function installAccountGoalGuest(
       await retiring.start?.catch(() => {});
       fenceFamily(retiring, false);
       let receipts: DEntryGoalRoundReceipt[] = [];
+      let terminal: GoalView | undefined;
       if (retiring.mutationCursor !== undefined) {
         const agent = ownAgent(retiring);
         await Promise.all([agent.whenIdle(), retiring.childDrain]);
         const subagents = ctx.get('subagents');
         await subagents?.waitForChildren(agent);
+        // The native idle observation leaves parked children resident.
+        // Join their exact handles before issuing an A4 release receipt.
+        drainGoalChildren(retiring, agent);
         const childDrain = retiring.childDrain;
         await childDrain;
         await Promise.all([...retiring.effects]);
         if (
-          retiring.joinUnconfirmed ||
+          !childJoinConfirmed(retiring, agent) ||
           ownAgent(retiring) !== agent ||
           agent.status !== 'idle' ||
-          ctx.goals.get(agent)?.activation !== 'disarmed' ||
-          ctx.agents
-            .list()
-            .some(
-              (child) =>
-                child !== agent &&
-                family(child) === retiring &&
-                (retiring.forceClose || child.status !== 'idle'),
-            )
+          ctx.goals.get(agent)?.activation !== 'disarmed'
         )
           throw denied();
         await confirmMutation(retiring, input.lifetime);
@@ -1217,12 +1298,26 @@ export function installAccountGoalGuest(
           agent.status !== 'idle' ||
           retiring.childDrain !== childDrain ||
           retiring.pauseTask !== pauseTask ||
-          retiring.joinUnconfirmed
+          !childJoinConfirmed(retiring, agent)
         )
           throw denied();
         const rounds = roundsInJournal(retiring, events);
         if (rounds.some((round) => !round.ended)) throw denied();
         receipts = rounds.map((round) => round.receipt);
+        const initial = retiring.activationView;
+        const final = initial && terminalGoal(retiring, initial);
+        if (
+          final &&
+          events.some(
+            ({ type, data }) =>
+              type === 'goal/change' &&
+              (data.operation === 'complete' || data.operation === 'block') &&
+              data.goal.id === final.id &&
+              data.goal.revision === final.revision &&
+              data.goal.phase === final.phase,
+          )
+        )
+          terminal = final;
       }
       const receipt: DEntryGoalCloseReceipt = {
         scope,
@@ -1241,7 +1336,7 @@ export function installAccountGoalGuest(
       };
       const joined = {
         receipt,
-        value: retiring.closeValue ?? null,
+        value: retiring.closeValue ?? terminal ?? null,
         ...(retiring.closeCommandResult && {
           commandResult: retiring.closeCommandResult,
         }),

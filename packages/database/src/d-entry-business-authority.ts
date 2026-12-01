@@ -220,7 +220,12 @@ export type DEntryLiveModelAttempt = Readonly<{
  * pending. The active wire call can exclude only its own open intent. */
 export function unsettledDEntryModelAttempts(
   tx: TransactionSql,
-  identity: { organizationId: string; personId: string; runId: string },
+  identity: {
+    organizationId: string;
+    personId: string;
+    runId: string;
+    retiredGoal?: boolean;
+  },
   live?: DEntryLiveModelAttempt &
     Pick<PersonVmBinding, 'instanceId' | 'leaseEpoch'>,
 ) {
@@ -229,7 +234,13 @@ export function unsettledDEntryModelAttempts(
     join allrice_model_gateway_calls c on c.id=a.call_id
     where c.organization_id=${identity.organizationId} and c.person_id=${identity.personId}
       and c.binding->'execution'->>'runId'=${identity.runId}
-      and (a.closed_at is null or coalesce(a.receipt->>'outcome','unknown')='unknown')
+      and (a.closed_at is null or (
+        coalesce(a.receipt->>'outcome','unknown')='unknown' and (
+          not ${identity.retiredGoal === true}
+          or nullif(btrim(a.recovery_evidence_ref), '') is null
+          or exists (select 1 from allrice_model_gateway_slots where attempt_id=a.id)
+        )
+      ))
       and not coalesce((
         a.closed_at is null
         and c.binding->'execution'->>'executionId'=${live?.executionId ?? null}

@@ -819,7 +819,7 @@ async function checkRetiredGoalJournal(
     and q.employee_instance_id=${owner.employeeInstanceId}
     and r.execution_spec=${sql.json(candidate.prompt)} and e.payload=${sql.json(candidate.attempt)}
     and h.generation=${reader.host.generation} and h.job_id=${reader.jobId}
-    and not ${unsettledDEntryModelAttempts(sql as TransactionSql, { ...owner, runId: candidate.runId })}
+    and not ${unsettledDEntryModelAttempts(sql as TransactionSql, { ...owner, runId: candidate.runId, retiredGoal: true })}
     ${lock ? sql`for share of q,f,b` : sql``}`;
   signal.throwIfAborted();
   return !!row;
@@ -1184,7 +1184,12 @@ export async function publishDEntryNativeRunTerminal(
         and r.execution_spec=${tx.json(candidate.prompt)}
         and (not exists (
           select 1 from allrice_d_entry_business_run_origins b where b.run_id=r.id
-        ) or not ${unsettledDEntryModelAttempts(tx, { organizationId, personId: ownerId, runId })})
+        ) or not ${unsettledDEntryModelAttempts(tx, {
+          organizationId,
+          personId: ownerId,
+          runId,
+          retiredGoal: authority.retiredGoalReader !== undefined,
+        })})
         and exists (
           select 1 from allrice_run_events e
           where e.id=${executionId} and e.run_id=r.id and e.event_type='step.started'

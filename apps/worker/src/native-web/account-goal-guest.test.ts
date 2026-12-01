@@ -12,7 +12,7 @@ import CommandRuntime, { parseCommand } from '@deepseek-ai/dsh-commands';
 import { GoalService } from '@deepseek-ai/dsh-goal';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { LlmAttemptId } from '@deepseek-ai/dsh-llm/brand';
-import { createScope } from '@deepseek-ai/dsh-scope';
+import { createScope, scopeTarget } from '@deepseek-ai/dsh-scope';
 import SessionStore, {
   SessionId,
   type SessionEvent,
@@ -179,7 +179,17 @@ function addChild(f: Awaited<ReturnType<typeof fixture>>, parent: Agent) {
     ctx: f.ctx,
   } as unknown as Agent;
   const detach = f.ctx.agents.enter(child, parent);
-  return { child, detach };
+  const id = child.id;
+  const info = { id, runId: randomUUID(), local: true, provider: 'fixture' };
+  const carrier = scopeTarget({}, parent);
+  f.ctx.emit(carrier, 'subagent/start', info as never);
+  return {
+    child,
+    async detach(stopReason: 'completed' | 'error' = 'completed') {
+      await detach();
+      f.ctx.emit(carrier, 'subagent/end', { ...info, stopReason } as never);
+    },
+  };
 }
 
 it('denies unscoped native writes and executes one authorized stock /goal command', async () => {
@@ -526,15 +536,7 @@ it('escalates a natural family join and retains failed descendant teardown after
   const joining = gate();
   const joined = gate();
   const f = await fixture();
-  const { child, detach } = addChild(f, f.agent);
-  const drainChildren = vi.fn(
-    async (root: Agent, children: readonly SessionId[]) => {
-      expect(root).toBe(f.agent);
-      expect(children).toEqual([child.id]);
-      await detach();
-      throw Error('native child handle teardown unconfirmed');
-    },
-  );
+  const drainChildren = vi.fn();
   f.ctx.provide('subagents', {
     drainChildren,
     async waitForChildren() {
@@ -553,6 +555,15 @@ it('escalates a natural family join and retains failed descendant teardown after
         },
       },
       f.signal,
+    );
+    const { child, detach } = addChild(f, f.agent);
+    drainChildren.mockImplementation(
+      async (root: Agent, children: readonly SessionId[]) => {
+        expect(root).toBe(f.agent);
+        expect(children).toEqual([child.id]);
+        await detach('error');
+        throw Error('native child handle teardown unconfirmed');
+      },
     );
     f.ctx.goals.disarm(f.agent);
     const natural = f.guest.close({ scope: f.scope, disposition: 'natural' });
@@ -627,21 +638,8 @@ it('joins the selected child tree and leaves the original parent open for later 
   const entered = gate();
   const released = gate();
   const f = await fixture();
-  const direct = addChild(f, f.agent);
-  const deeper = addChild(f, direct.child);
-  const second = addChild(f, f.agent);
   const drainDescendants = vi.fn();
-  const drainChildren = vi.fn(
-    async (parent: Agent, ids: readonly SessionId[]) => {
-      expect(parent).toBe(f.agent);
-      expect(new Set(ids)).toEqual(new Set([direct.child.id, second.child.id]));
-      entered.open();
-      await released.ready;
-      await deeper.detach();
-      await direct.detach();
-      await second.detach();
-    },
-  );
+  const drainChildren = vi.fn();
   f.ctx.provide('subagents', {
     drainChildren,
     drainDescendants,
@@ -657,6 +655,22 @@ it('joins the selected child tree and leaves the original parent open for later 
         },
       },
       f.signal,
+    );
+    const direct = addChild(f, f.agent);
+    const deeper = addChild(f, direct.child);
+    const second = addChild(f, f.agent);
+    drainChildren.mockImplementation(
+      async (parent: Agent, ids: readonly SessionId[]) => {
+        expect(parent).toBe(f.agent);
+        expect(new Set(ids)).toEqual(
+          new Set([direct.child.id, second.child.id]),
+        );
+        entered.open();
+        await released.ready;
+        await deeper.detach();
+        await direct.detach();
+        await second.detach();
+      },
     );
     let settled = false;
     const close = Promise.resolve(
@@ -686,6 +700,80 @@ it('joins the selected child tree and leaves the original parent open for later 
     await f.ctx.fiber.dispose();
   }
 });
+
+it.each(['completed', 'error'] as const)(
+  'uses the native terminal edge after a naturally detached child (%s)',
+  async (reason) => {
+    const f = await fixture();
+    try {
+      await f.guest.mutate(
+        {
+          scope: f.scope,
+          mutation: { operation: 'create', objective: 'Join the Goal child' },
+        },
+        f.signal,
+      );
+      const child = addChild(f, f.agent);
+      await child.detach(reason);
+      f.ctx.goals.disarm(f.agent);
+      const closing = f.guest.close({ scope: f.scope, disposition: 'natural' });
+      if (reason === 'error')
+        await expect(closing).rejects.toThrow(
+          'D_ENTRY_ACCOUNT_GOAL_NOT_ADMITTED',
+        );
+      else
+        await expect(closing).resolves.toMatchObject({
+          receipt: { join: { joined: true } },
+        });
+    } finally {
+      await f.ctx.fiber.dispose();
+    }
+  },
+);
+
+it.each([false, true])(
+  'joins a completed Goal when pause races its natural close (cached %s)',
+  async (cached) => {
+    const f = await fixture();
+    try {
+      const original = await f.guest.mutate(
+        {
+          scope: f.scope,
+          mutation: {
+            operation: 'create',
+            objective: 'Reach the terminal Goal',
+          },
+        },
+        f.signal,
+      );
+      const expected = {
+        id: original.value.id,
+        revision: original.value.revision,
+      };
+      GoalService.prototype.complete.call(f.ctx.goals, f.agent, expected);
+      if (cached)
+        await f.guest.close({ scope: f.scope, disposition: 'natural' });
+      const result = await f.guest.close({
+        scope: f.scope,
+        disposition: 'pause',
+        expected,
+        line: '/goal pause',
+      });
+      expect(result).toMatchObject({
+        receipt: { join: { joined: true } },
+        value: {
+          id: expected.id,
+          revision: expected.revision + 1,
+          phase: 'complete',
+          activation: 'disarmed',
+        },
+      });
+      expect(result?.commandResult).toBeUndefined();
+    } finally {
+      await f.ctx.fiber.dispose();
+    }
+  },
+);
 
 it('answers a stored pause only when the exact native pause succeeded', async () => {
   const f = await fixture();

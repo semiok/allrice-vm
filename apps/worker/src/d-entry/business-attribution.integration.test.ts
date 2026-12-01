@@ -6,7 +6,10 @@ import {
   type DEntryGoalModelReceipt,
 } from '@allrice/contracts';
 import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
-import type { ModelCallBinding } from '@allrice/model-gateway';
+import {
+  createPostgresModelGatewayStore,
+  type ModelCallBinding,
+} from '@allrice/model-gateway';
 import { MessageId } from '@deepseek-ai/dsh-llm';
 import { LlmAttemptId } from '@deepseek-ai/dsh-llm/brand';
 import { SessionSeq } from '@deepseek-ai/dsh-session/types';
@@ -649,9 +652,28 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
         values(${meterId},${callId},${host.personId},'fixture','model','openai-responses')`;
       expect(await read()).toBe(false);
       expect(await settle()).toBe(false);
-      await f.db`update allrice_model_gateway_attempts set closed_at=clock_timestamp(),receipt='{"outcome":"closed"}' where id=${meterId}`;
+      await f.db`update allrice_model_gateway_attempts set closed_at=clock_timestamp(),receipt='{"outcome":"unknown"}' where id=${meterId}`;
+      await f.db`insert into allrice_model_gateway_slots (person_id,slot,attempt_id,owner_id)
+        values(${host.personId},1,${meterId},'fixture')`;
+      expect(await read()).toBe(false);
+      expect(await settle()).toBe(false);
+      expect(
+        await createPostgresModelGatewayStore(f.db).reconcileOwner(
+          'fixture',
+          'fixture-verified-transport-stop',
+        ),
+      ).toBe(1);
       expect(await settle()).toBe(true);
       expect(await settle()).toBe(false);
+      expect(
+        await f.db`select receipt->>'outcome' as outcome,recovery_evidence_ref
+          from allrice_model_gateway_attempts where id=${meterId}`,
+      ).toEqual([
+        {
+          outcome: 'unknown',
+          recovery_evidence_ref: 'fixture-verified-transport-stop',
+        },
+      ]);
       expect(
         (await f.db`select state from allrice_runs where id=${second.runId}`)[0]
           ?.state,

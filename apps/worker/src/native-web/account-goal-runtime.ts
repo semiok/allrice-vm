@@ -145,7 +145,8 @@ export function createAccountGoalRuntime({
           .object({
             id: z.literal(pause.expected.id),
             revision: z.literal(pause.expected.revision + 1),
-            phase: z.literal('paused'),
+            activation: z.literal('disarmed'),
+            phase: z.enum(['paused', 'complete', 'blocked']),
           })
           .safeParse(value).success
       )

@@ -69,19 +69,9 @@ export function createProductionAccountWorkbench(input: {
     signal: AbortSignal,
   ) {
     signal.throwIfAborted();
-    const row = await input.vm.store.read(host.personId);
+    const proof = await input.store.readPhysicalStop(host);
     signal.throwIfAborted();
-    if (
-      !row?.instanceId ||
-      !sameDEntryAccountVm(host, { ...row, instanceId: row.instanceId }) ||
-      !['stopped', 'cold'].includes(row.phase) ||
-      !row.stoppedAt ||
-      row.egressReceipt
-    )
-      return null;
-    // PersonVmService only commits stopped after exact native status, owner
-    // and egress cleanup, and detach have joined under the physical lease.
-    return { kind: 'vm-stopped', host, receiptId: host.generation } as const;
+    return proof;
   }
 
   const idle: ReturnType<typeof createProductionAccountIdle> | undefined =
@@ -251,13 +241,7 @@ export function createProductionAccountWorkbench(input: {
       const row = await input.store.read(binding.personId);
       if (!row || !sameDEntryAccountVm(row.key, binding)) return;
       const proof = await readPhysicalStop(row.key, signal);
-      if (
-        proof &&
-        !(await input.store.confirmStopped({
-          ...proof,
-          receiptId: row.stopId ?? proof.receiptId,
-        }))
-      )
+      if (proof && !(await input.store.confirmStopped(proof)))
         throw Error('D_ENTRY_ACCOUNT_PHYSICAL_STOP_CHANGED');
     },
     close() {
