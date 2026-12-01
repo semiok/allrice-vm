@@ -230,15 +230,26 @@ jobs:
           ALLRICE_P11_NEXT_BUILD: 1
           ALLRICE_TEST_DATABASE_URL: postgres://allrice:allrice@127.0.0.1:54329/allrice
         run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 apps/web/server/bridge-socket.test.mjs
-      - name: Clone PostgreSQL worker databases
+      - name: Reserve PostgreSQL lock capacity for concurrent migration schemas
         if: matrix.shard == 'mixed'
         env:
           POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
         run: |
-          docker exec -i "$POSTGRES_CONTAINER" psql -U allrice -d postgres -v ON_ERROR_STOP=1 <<'SQL'
-          CREATE DATABASE allrice_ci_1 TEMPLATE template0;
-          CREATE DATABASE allrice_ci_2 TEMPLATE template0;
-          SQL
+          docker exec "$POSTGRES_CONTAINER" psql -U allrice -d postgres -v ON_ERROR_STOP=1 -c 'ALTER SYSTEM SET max_locks_per_transaction = 512;'
+          docker restart "$POSTGRES_CONTAINER"
+          for attempt in $(seq 1 30); do
+            if [ "$(docker exec "$POSTGRES_CONTAINER" psql -U allrice -d postgres -Atqc 'SHOW max_locks_per_transaction' 2>/dev/null)" = 512 ]; then
+              exit 0
+            fi
+            sleep 1
+          done
+          echo 'PostgreSQL did not start with the requested lock capacity' >&2
+          exit 1
+      - name: Clone PostgreSQL worker databases
+        if: matrix.shard == 'mixed'
+        env:
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+        run: docker exec -i "$POSTGRES_CONTAINER" psql -U allrice -d postgres < scripts/ci-worker-databases.sql
       - name: Verify tenant persistence with separate worker databases
         if: matrix.shard == 'mixed'
         env:
@@ -614,11 +625,7 @@ jobs:
         run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 packages/database/src/runtime-ledger/ledger.integration.test.ts packages/database/src/cloud-ledger-lock-order.integration.test.ts
       - name: Clone PostgreSQL worker databases
         if: matrix.shard == 'business'
-        run: |
-          docker compose --project-name allrice40-dev --file compose.dev.yaml exec -T postgres psql -U allrice -d postgres -v ON_ERROR_STOP=1 <<'SQL'
-          CREATE DATABASE allrice_ci_1 TEMPLATE template0;
-          CREATE DATABASE allrice_ci_2 TEMPLATE template0;
-          SQL
+        run: docker compose --project-name allrice40-dev --file compose.dev.yaml exec -T postgres psql -U allrice -d postgres < scripts/ci-worker-databases.sql
       - name: Verify unified account login and password lifecycle
         if: matrix.shard == 'business'
         env:
