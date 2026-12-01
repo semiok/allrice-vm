@@ -128,6 +128,15 @@ export function projectAccountCatalog(
   const hasSession = (id: unknown) =>
     typeof id === 'string' && allowedSessions.has(id);
   const frame = jsonObject.parse(value);
+  if (
+    endpoint === '$events' &&
+    frame.type === 'emit' &&
+    frame.event === 'settings/document-updated'
+  ) {
+    const args = accountThemeInvalidationArgs.safeParse(frame.args);
+    if (args.success)
+      return { type: 'emit', event: frame.event, args: args.data };
+  }
   if (endpoint === 'session/list') {
     return {
       items: jsonRows
@@ -228,12 +237,6 @@ export function projectAccountCatalog(
       !Array.isArray(frame.args)
     )
       throw denied();
-    if (frame.event === 'settings/document-updated') {
-      const args = accountThemeInvalidationArgs.safeParse(frame.args);
-      if (args.success)
-        return { type: 'emit', event: frame.event, args: args.data };
-      return undefined;
-    }
     if (frame.event === 'api-session/added')
       return hasSession(jsonObject.parse(frame.args[0]).sessionId)
         ? frame
