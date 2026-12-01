@@ -831,19 +831,17 @@ export function createProductionStageAAccountControl(input: {
             // Bound each control request without limiting the native prompt
             // to one batch of attachments.
             for (let offset = 0; offset < receipts.length; offset += 32) {
-              staged = z
-                .boolean()
-                .parse(
-                  await call(
-                    entry,
-                    'has-attachment-receipts',
-                    {
-                      id: binding.nativeSessionId,
-                      receipts: receipts.slice(offset, offset + 32),
-                    },
-                    signal,
-                  ),
-                );
+              staged = z.boolean().parse(
+                await call(
+                  entry,
+                  'has-attachment-receipts',
+                  {
+                    id: binding.nativeSessionId,
+                    receipts: receipts.slice(offset, offset + 32),
+                  },
+                  signal,
+                ),
+              );
               if (!staged) break;
             }
           } catch {

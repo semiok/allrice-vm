@@ -431,9 +431,9 @@ export async function linuxAccountAttachmentView() {
   const work = lstatSync('/work');
 
   async function audit() {
-    const deadline = AbortSignal.timeout(15_000);
+    // Keep one advancing scan per volume even if an individual tool request
+    // cancels. Async directory iteration bounds open handles and memory.
     async function checkEntry(entry: string, directory: boolean) {
-      deadline.throwIfAborted();
       const value = await lstat(entry);
       if (
         value.uid !== 0 ||
