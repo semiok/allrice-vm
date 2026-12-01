@@ -429,7 +429,6 @@ export async function apply(ctx: Context, config: Configuration) {
     families.set(lead.id, receipts);
     const join = (async () => {
       let withdrawing = false;
-      let warned = false;
       try {
         for (;;) {
           if (!readAntChildren || !readAntBusy)
@@ -449,15 +448,9 @@ export async function apply(ctx: Context, config: Configuration) {
             withdrawing = !allowed;
           }
           if (withdrawing) {
-            try {
-              // Stop the selected stock activations, including pending inbox
-              // work, and retain the receipt through native disposal.
-              await ctx.subagents.drainChildren(lead, children);
-            } catch {
-              if (!warned)
-                ctx.logger.warn('Native Team activation join unconfirmed');
-              warned = true;
-            }
+            // Rejection cannot settle a receipt, even if the native
+            // registry stops showing the activation afterward.
+            await ctx.subagents.drainChildren(lead, children);
           }
           await delay(250, undefined, { ref: false });
         }

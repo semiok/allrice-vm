@@ -1516,7 +1516,7 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
   );
   scope.on(
     'subagent/end',
-    ({ id, runId, local, stopReason }) => {
+    ({ id, runId, local }) => {
       const activation = activations.get(id);
       if (!local || activation?.runId !== runId) return;
       const { notice, parent, child } = activation;
@@ -1528,9 +1528,10 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
       activations.delete(id);
       if (activation.team) {
         antRevision++;
-        // rc.2 uses the same error outcome when native handle disposal
-        // fails. It is insufficient evidence to release an A2 receipt.
-        if (stopReason === 'error') unconfirmedAntOwners.add(parent.id);
+        // A model error can settle normally. Require the matching native
+        // Agent disposal as well as the terminal activation edge.
+        if (!activation.disposed || liveAgent(id) === child)
+          unconfirmedAntOwners.add(parent.id);
       }
     },
     global,

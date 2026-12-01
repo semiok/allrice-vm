@@ -403,7 +403,7 @@ it.each(['team', 'ordinary'])(
   },
 );
 
-it.each(['completed', 'error'])(
+it.each(['completed', 'error', 'missing-disposal'])(
   'attributes a native Team relay that wakes its Lead to the original prompt and tracks %s teardown',
   (stopReason) => {
     const f = fixture();
@@ -425,7 +425,7 @@ it.each(['completed', 'error'])(
       inherited: ['origin'],
       teamRelay: true,
     });
-    f.dispose(child);
+    if (stopReason !== 'missing-disposal') f.dispose(child);
     expect(f.antBusy(lead.id)).toMatchObject({ busy: true });
     f.emit('subagent/end', {
       id: child.id,
@@ -434,7 +434,7 @@ it.each(['completed', 'error'])(
       stopReason,
     });
     expect(f.antBusy(lead.id)).toEqual({
-      busy: stopReason === 'error',
+      busy: stopReason === 'missing-disposal',
       revision: 2,
     });
   },
