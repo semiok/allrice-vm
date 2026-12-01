@@ -1,7 +1,11 @@
 import type { Page } from 'playwright-core';
 import { expect } from 'vitest';
 
-function accountReply(page: Page, endpoint: string, act: () => Promise<void>) {
+export function accountReply(
+  page: Page,
+  endpoint: string,
+  act: () => Promise<void>,
+) {
   return Promise.all([
     page.waitForResponse(
       (response) =>

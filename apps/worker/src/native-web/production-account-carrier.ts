@@ -43,6 +43,7 @@ import { scheduleEndpoints } from '../d-entry/schedules.js';
 import { readProductionAccountSchedule } from './production-account-schedules.js';
 import type { createProductionStageAAccountControl } from './production-account-control.js';
 import {
+  accountThemeInvalidationArgs,
   accountThemeMutationArgs,
   renameAccountSession,
 } from './account-presentation-rpc.js';
@@ -227,6 +228,12 @@ export function projectAccountCatalog(
       !Array.isArray(frame.args)
     )
       throw denied();
+    if (frame.event === 'settings/document-updated') {
+      const args = accountThemeInvalidationArgs.safeParse(frame.args);
+      if (args.success)
+        return { type: 'emit', event: frame.event, args: args.data };
+      return undefined;
+    }
     if (frame.event === 'api-session/added')
       return hasSession(jsonObject.parse(frame.args[0]).sessionId)
         ? frame

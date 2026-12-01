@@ -1,6 +1,5 @@
 import {
   AppearanceSchema,
-  DEntrySessionChangeSchema,
   type DEntryAccountHostKey,
   type DEntryIdentity,
   type RequestContext,
@@ -25,6 +24,11 @@ export const accountThemeMutationArgs = z.strictObject({
   expectedRevision: z.number().int().nonnegative().optional(),
 });
 
+export const accountThemeInvalidationArgs = z.tuple([
+  z.literal('ui-theme'),
+  z.number().int().nonnegative(),
+]);
+
 const rename = TYPERT_REMOTE.methods['session/rename'];
 const renameInput = rename.input({ strict: true }).create();
 const renameResult = rename.result.create();
@@ -42,14 +46,12 @@ export async function renameAccountSession(
   const { threadId, workspaceId, employeeInstanceId } = root.identity;
   if (!threadId || request.sessionId !== root.rootNativeSessionId)
     throw new DataAccessError('authorization_denied');
-  const change = DEntrySessionChangeSchema.parse({ title: request.title });
-  if (!('title' in change)) throw new DataAccessError('authorization_denied');
   let reply: ReturnType<typeof renameResult.parse> | undefined;
   await writeDEntryAccountSessionMetadata(
     context,
     { threadId, workspaceId, employeeInstanceId },
     host,
-    change,
+    { title: request.title },
     signal,
     async (id, active, beforeNativeWrite) => {
       if (id !== request.sessionId)
@@ -60,7 +62,7 @@ export async function renameAccountSession(
           kind: 'page',
           endpoint: 'session/rename',
           scopeId,
-          args: { request: { sessionId: id, title: change.title } },
+          args: { request: { sessionId: id, title: request.title } },
         },
         active,
       );

@@ -342,10 +342,11 @@ export function createDEntryAccountWorkbenchHandlers(
       }
 
       const { organizationId, accountId } = inputs[operation].parse(body);
+      const rpc = operation === 'rpc' ? inputs.rpc.parse(body) : undefined;
       // Once a session mutation is admitted, join its original native write
       // and projection even if the browser goes away.
       const operationSignal =
-        operation === 'session-change'
+        operation === 'session-change' || rpc?.endpoint === 'session/rename'
           ? AbortSignal.any([service, AbortSignal.timeout(60_000)])
           : signal;
       signal.throwIfAborted();
@@ -410,8 +411,8 @@ export function createDEntryAccountWorkbenchHandlers(
         );
         await current(active);
         if (!response.destroyed) json(response, result);
-      } else if (operation === 'rpc') {
-        const { accountId, endpoint, envelope } = inputs.rpc.parse(body);
+      } else if (rpc) {
+        const { accountId, endpoint, envelope } = rpc;
         const input = { accountId, endpoint, envelope };
         const message = clientRequestSchema.parse(JSON.parse(input.envelope));
         if (message.method !== input.endpoint) throw denied();
@@ -427,6 +428,7 @@ export function createDEntryAccountWorkbenchHandlers(
           throw unavailable();
         const bytes = Buffer.from(await reply.arrayBuffer());
         await current(active);
+        if (response.destroyed) return true;
         response
           .writeHead(reply.status, {
             'content-type': contentType,

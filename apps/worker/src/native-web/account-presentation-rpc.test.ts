@@ -12,6 +12,7 @@ import {
   accountThemeMutationArgs,
   renameAccountSession,
 } from './account-presentation-rpc.js';
+import { projectAccountCatalog } from './production-account-carrier.js';
 
 vi.mock('@allrice/database', async (original) => ({
   ...(await original<typeof database>()),
@@ -34,6 +35,24 @@ it('permits only one native appearance preference change', () => {
     { ...args, owner: 'another' },
   ]) {
     expect(accountThemeMutationArgs.safeParse(change).success).toBe(false);
+  }
+});
+
+it('routes only native appearance revision hints to the account event stream', () => {
+  const frame = {
+    type: 'emit',
+    event: 'settings/document-updated',
+    args: ['ui-theme', 7],
+  };
+  expect(projectAccountCatalog('$events', frame, { roots: [] })).toEqual(frame);
+  for (const args of [
+    ['ui-theme', 7, { settings: 'private' }],
+    ['configured-provider', 7],
+    ['ui-theme', '7'],
+  ]) {
+    expect(
+      projectAccountCatalog('$events', { ...frame, args }, { roots: [] }),
+    ).toBeUndefined();
   }
 });
 
@@ -69,17 +88,18 @@ function fixture() {
   const invokePage = vi.fn<DEntryPrincipalControlScope['invokePage']>();
   const scope = { invokePage } as unknown as DEntryPrincipalControlScope;
   const signal = new AbortController().signal;
+  const title = 'New' + ' '.repeat(175) + 'title';
   const rename = (sessionId = root.rootNativeSessionId) =>
     renameAccountSession(
       context,
       host,
       root,
-      { request: { sessionId, title: '  New title  ' } },
+      { request: { sessionId, title } },
       scope,
       'scope',
       signal,
     );
-  return { rename, invokePage, signal };
+  return { rename, invokePage, signal, title };
 }
 
 it('joins native rename and commits its accepted title before acknowledging the native sequence', async () => {
@@ -96,7 +116,7 @@ it('joins native rename and commits its accepted title before acknowledging the 
   const fence = vi.fn(async () => {});
   vi.mocked(database.writeDEntryAccountSessionMetadata).mockImplementationOnce(
     async (_ctx, _target, _host, change, signal, write) => {
-      expect(change).toEqual({ title: receipt.title });
+      expect(change).toEqual({ title: f.title });
       expect(await write('native-root', signal, fence)).toEqual({
         title: receipt.title,
       });
@@ -115,7 +135,7 @@ it('joins native rename and commits its accepted title before acknowledging the 
       kind: 'page',
       endpoint: 'session/rename',
       scopeId: 'scope',
-      args: { request: { sessionId: 'native-root', title: receipt.title } },
+      args: { request: { sessionId: 'native-root', title: f.title } },
     },
     f.signal,
   );

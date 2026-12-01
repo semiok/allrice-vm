@@ -11,6 +11,7 @@ import {
   type DEntryAccountDocument,
   type DEntryAccountWorkbenchOwner,
 } from './account-workbench-http.js';
+import { deferred } from './native-entry.fixture.js';
 
 async function fixture(t: {
   onTestFinished(callback: () => Promise<void>): void;
@@ -88,7 +89,9 @@ async function fixture(t: {
       },
     },
   );
+  const responseClosed = vi.fn();
   const server = createServer(async (request, response) => {
+    response.once('close', responseClosed);
     if (!(await route.handle(request, response))) response.writeHead(404).end();
   });
   server.on('upgrade', (request, socket, head) => {
@@ -102,9 +105,15 @@ async function fixture(t: {
       server.close((error) => (error ? reject(error) : resolve())),
     );
   });
-  function post(op: string, body: object, authorization = bearer) {
+  function post(
+    op: string,
+    body: object,
+    authorization = bearer,
+    signal?: AbortSignal,
+  ) {
     return fetch('http://' + host + '/internal/d-entry/account/' + op, {
       method: 'POST',
+      signal: signal ?? null,
       headers: { authorization, 'content-type': 'application/json' },
       body: JSON.stringify({
         organizationId: scope.organizationId,
@@ -129,6 +138,7 @@ async function fixture(t: {
     revoke,
     rpc,
     post,
+    responseClosed,
     connect,
     setConnected,
     retire,
@@ -173,6 +183,49 @@ it('uses the same account ID and exact original login for directory and native R
   expect(
     (await f.post('status', { workspaceId: f.scope.workspaceId })).status,
   ).toBe(404);
+});
+
+it('joins an admitted native rename after the client disconnects while retaining the document fence', async (t) => {
+  const f = await fixture(t);
+  const admitted = deferred<AbortSignal>();
+  const finish = deferred<void>();
+  const client = new AbortController();
+  f.rpc.mockImplementationOnce(async (_context, _request, signal) => {
+    admitted.resolve(signal);
+    await finish.promise;
+    signal.throwIfAborted();
+    return Response.json({ native: true });
+  });
+  const reply = f.post(
+    'rpc',
+    {
+      endpoint: 'session/rename',
+      envelope: JSON.stringify({
+        type: 'client-request',
+        method: 'session/rename',
+        rpcId: 'fixture-rename',
+        payload: {
+          args: { request: { sessionId: 'native-root', title: 'Title' } },
+        },
+      }),
+    },
+    undefined,
+    client.signal,
+  );
+  const disconnected = expect(reply).rejects.toMatchObject({
+    name: 'AbortError',
+  });
+  try {
+    const write = await admitted.promise;
+    client.abort();
+    await disconnected;
+    await vi.waitFor(() => expect(f.responseClosed).toHaveBeenCalledOnce());
+    expect(write.aborted).toBe(false);
+    f.revoke.abort();
+    expect(write.aborted).toBe(true);
+  } finally {
+    finish.resolve();
+  }
 });
 
 it('publishes one directory on the account socket, rejects the second physical peer, and revokes the original', async (t) => {

@@ -34,6 +34,7 @@ import {
   createSession,
   dEntryReleasePolicyKey,
   pinDEntryEmployeeSession,
+  readDEntryAccountDirectory,
   readDEntryEmployeeSessionOrigin,
   subscribeDEntryEmployeeArchive,
 } from '../../database/src/index';
@@ -57,6 +58,7 @@ import type { startEmployeeAccountWebEntry } from '../src/employee-account-entry
 import type { EmployeeAccountWorkbenchPort } from '../src/employee-account-workbench';
 import { startInstalledProfile } from './installed-profile';
 import {
+  accountReply,
   chooseAccountLightAppearance,
   expectAccountSurfaceLight,
   expectRenamedAccountSession,
@@ -1342,6 +1344,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   (!selection.threadId || root.threadId === selection.threadId),
               );
               if (!target) throw Error('Missing fixture session');
+              modelCarrier!.setSelection?.(target);
               return { threadId: target.threadId, directory };
             },
             rpc: routeDEntryAccountWorkbenchRpc({
@@ -1484,14 +1487,24 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             },
           };
           const owner: DEntryAccountWorkbenchOwner = {
-            bootstrap: async (_login, selection) => ({
-              ...state.bootstrap,
-              initial: {
+            bootstrap: async (login, selection, signal) => {
+              const initial = {
                 ...selection,
                 threadId: selection.threadId ?? threadId,
-              },
-              directory,
-            }),
+              };
+              const snapshot = await readDEntryAccountDirectory(
+                login,
+                initial,
+                vmId,
+                signal,
+                { allowArchivedAnchor: true },
+              );
+              return {
+                ...state.bootstrap,
+                initial,
+                directory: { ...snapshot, revision: directory.revision },
+              };
+            },
             lookup: (id: string) =>
               id === accountDocument.scope.accountId
                 ? presentationDocument
@@ -1827,10 +1840,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 width,
                 height: width === 1440 ? 900 : 844,
               });
-              for (const theme of ['light', 'dark'] as const) {
-                await page.evaluate(
-                  (theme) => window.__a6Observed!.setTheme(theme),
-                  theme,
+              for (const theme of ['dark', 'light'] as const) {
+                await accountReply(page, 'settings/mutate', () =>
+                  page.evaluate(
+                    (theme) => window.__a6Observed!.setTheme(theme),
+                    theme,
+                  ),
                 );
                 await page.waitForFunction(
                   (theme) =>
