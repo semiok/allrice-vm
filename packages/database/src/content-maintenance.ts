@@ -25,23 +25,25 @@ export type ContentIdentity = Pick<
 export async function readContentPrincipal(
   context: ContentIdentity,
   sql: Sql = getDatabase(),
-  lockForWrite: boolean | 'update_user' = false,
+  lockForWrite: boolean | 'update_user' | 'try_share' = false,
 ): Promise<ContentPrincipal | null> {
   if (context.actor.type !== 'user') return null;
   if (lockForWrite) {
-    await sql`select id from allrice_organizations where id=${context.organizationId} for share`;
+    const lock =
+      lockForWrite === 'try_share' ? sql`for share nowait` : sql`for share`;
+    await sql`select id from allrice_organizations where id=${context.organizationId} ${lock}`;
     if (context.workspaceId)
-      await sql`select id from allrice_workspaces where id=${context.workspaceId} and organization_id=${context.organizationId} for share`;
+      await sql`select id from allrice_workspaces where id=${context.workspaceId} and organization_id=${context.organizationId} ${lock}`;
     if (lockForWrite === 'update_user')
       // Serialize policy version allocation while allowing FK KEY SHARE from
       // publication. No user key is changed by admission.
       await sql`select id from allrice_users where id=${context.actor.id} for no key update`;
     else
-      await sql`select id from allrice_users where id=${context.actor.id} for share`;
+      await sql`select id from allrice_users where id=${context.actor.id} ${lock}`;
     if (context.sessionId)
-      await sql`select id from allrice_sessions where id=${context.sessionId} and user_id=${context.actor.id} for share`;
-    await sql`select id from allrice_memberships where organization_id=${context.organizationId} and user_id=${context.actor.id} and active and (workspace_id is null or workspace_id=${context.workspaceId}) order by id for share`;
-    await sql`select user_id from allrice_organization_people where organization_id=${context.organizationId} and user_id=${context.actor.id} for share`;
+      await sql`select id from allrice_sessions where id=${context.sessionId} and user_id=${context.actor.id} ${lock}`;
+    await sql`select id from allrice_memberships where organization_id=${context.organizationId} and user_id=${context.actor.id} and active and (workspace_id is null or workspace_id=${context.workspaceId}) order by id ${lock}`;
+    await sql`select user_id from allrice_organization_people where organization_id=${context.organizationId} and user_id=${context.actor.id} ${lock}`;
   }
   const [row] = await sql<
     {

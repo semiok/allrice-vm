@@ -163,13 +163,18 @@ export function createProductionPersonVmSources(
                   signal,
                   async (tx) => {
                     // Browser logout and membership withdrawal serialize with
-                    // the owned first write, even when opening the socket took
-                    // longer than the earlier advisory authority read.
+                    // the owned first write. Refuse a contended gate so the
+                    // waiting provider socket cannot retain admission on a lock.
                     if (
                       !call.native.scheduledOnly &&
                       (!call.context.sessionId ||
-                        !(await readContentPrincipal(call.context, tx, true))
-                          ?.writable)
+                        !(
+                          await readContentPrincipal(
+                            call.context,
+                            tx,
+                            'try_share',
+                          )
+                        )?.writable)
                     )
                       throw new ModelGatewayError('AUTHORIZATION_DENIED');
                     signal.throwIfAborted();

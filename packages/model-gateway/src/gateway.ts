@@ -424,11 +424,15 @@ export function createModelGateway(options: {
       ) => {
         if (diagnosed) return;
         diagnosed = true;
-        console.warn('[model-gateway] request checkpoint failed', {
-          stage,
-          code: diagnosticCode(error),
-          ...(callId && { callId }),
-        });
+        try {
+          console.warn('[model-gateway] request checkpoint failed', {
+            stage,
+            code: diagnosticCode(error),
+            ...(callId && { callId }),
+          });
+        } catch {
+          // A diagnostic must leave transport and admission cleanup reachable.
+        }
       };
       let delivery: AbortSignal | undefined;
       let ownedDelivery: ReturnType<

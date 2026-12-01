@@ -702,11 +702,11 @@ export function createMeteredTransport(options: {
     },
   };
   return {
-    /** Actual transport/transaction settlement, independent of a failed
-     * receipt write. Read only after drain has joined its owned callbacks. */
     get hasStartedAttempt() {
       return hasStartedAttempt;
     },
+    /** Actual transport/transaction settlement, independent of a failed
+     * receipt write. Read only after drain has joined its owned callbacks. */
     get joinKnown() {
       return stopped && pending.size === 0 && closureKnown;
     },

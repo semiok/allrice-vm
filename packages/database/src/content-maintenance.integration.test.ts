@@ -128,6 +128,22 @@ suite('current cumulative content maintenance authority', () => {
     organizationId: a.company.organizationId,
   });
 
+  it('fails immediately when the login is being revoked and denies it after commit', async () => {
+    const { context } = await setup();
+    await f.db.begin(async (logout) => {
+      const [session] =
+        await logout`update allrice_sessions set revoked_at = now()
+        where id = ${context.sessionId} returning id`;
+      expect(session?.id).toBe(context.sessionId);
+      await expect(
+        f.db.begin((tx) => readContentPrincipal(context, tx, 'try_share')),
+      ).rejects.toMatchObject({ code: '55P03' });
+    });
+    await expect(
+      f.db.begin((tx) => readContentPrincipal(context, tx, 'try_share')),
+    ).resolves.toBeNull();
+  });
+
   it.each(['personal', 'department', 'company'] as const)(
     '%s accumulates lower content scopes without private/account/platform escalation',
     async (level) => {

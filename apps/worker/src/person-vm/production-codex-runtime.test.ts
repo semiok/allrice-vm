@@ -648,8 +648,8 @@ it.each(['stream', 'memory'] as const)(
         ).toString();
         expect(JSON.parse(text)).toMatchObject({ model: 'gpt-6.2-sol' });
         expect(text.includes(marker)).toBe(kind === 'memory');
-        // Direct wire starts the observer before the provider sends any frame.
-        if (kind === 'stream') expect(verify).toHaveBeenCalled();
+        // Both direct and context-gated dispatch observe authority before SSE.
+        expect(verify).toHaveBeenCalled();
       },
     });
     const original = globalThis.fetch;
