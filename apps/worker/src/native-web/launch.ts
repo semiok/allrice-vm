@@ -121,7 +121,7 @@ async function managedModelFiles(directory: string, cliPath: string) {
       contents: `import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 const require = createRequire(${JSON.stringify(cliPath)});
-export const { LlmAdapter, LlmError } = await import(
+export const { LlmAdapter, LlmError, ReasoningEffortId } = await import(
   pathToFileURL(require.resolve('@deepseek-ai/dsh-llm')).href
 );
 `,

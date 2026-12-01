@@ -1,4 +1,4 @@
-import { LlmAdapter, LlmError } from './native-llm.ts';
+import { LlmAdapter, LlmError, ReasoningEffortId } from './native-llm.ts';
 import type {
   GenerateOptions,
   LlmRuntime,
@@ -93,7 +93,9 @@ export function createDshGatewayProvider(
         {
           provider: route.provider,
           model: route.model,
-          ...(effort === undefined ? {} : { reasoningEffort: effort }),
+          ...(effort === undefined
+            ? {}
+            : { reasoningEffort: ReasoningEffortId(effort) }),
           ...(input.temperature === undefined
             ? {}
             : { temperature: input.temperature }),
