@@ -518,6 +518,7 @@ export function createProductionAccountCarrier(
               signal,
             );
             const receipt = await native.uploadAttachment(
+              context,
               request,
               body,
               signal,

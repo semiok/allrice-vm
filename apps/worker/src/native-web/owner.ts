@@ -1067,7 +1067,11 @@ export async function openNativeWebOwner(input: {
        * Join old scoped invocations before sampling work for replacement. */
       uploadAccountAttachment(
         secret: string,
-        request: { sessionId: string; name?: string | undefined },
+        request: {
+          sessionId: string;
+          operationId: string;
+          name?: string | undefined;
+        },
         bytes: AsyncIterable<Uint8Array>,
         assertCurrent: (signal: AbortSignal) => Promise<void>,
         caller: AbortSignal,

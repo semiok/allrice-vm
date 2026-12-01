@@ -388,7 +388,11 @@ export function nativeWebTransport(
     readExact,
     async uploadAccountAttachment(
       secret: string,
-      input: { sessionId: string; name?: string | undefined },
+      input: {
+        sessionId: string;
+        operationId: string;
+        name?: string | undefined;
+      },
       body: AsyncIterable<Uint8Array>,
       caller: AbortSignal,
     ) {
@@ -396,6 +400,7 @@ export function nativeWebTransport(
       const url = new URL('api/allrice-account/attachment', origin);
       url.search = new URLSearchParams({
         sessionId: input.sessionId,
+        operationId: input.operationId,
         ...(input.name !== undefined && { name: input.name }),
       }).toString();
       const { data } = await readOwned(url, caller, {

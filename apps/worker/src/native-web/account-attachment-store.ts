@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { createRequire } from 'node:module';
 import { lstat, mkdir, mkdtemp, open, rename, rm } from 'node:fs/promises';
@@ -24,7 +25,92 @@ export default class AccountAttachmentStore extends LocalAttachmentStore {
     return join(publication, path);
   }
 
-  private async publish(ref: FileAttachmentRef, signal?: AbortSignal) {
+  private receiptPath(sessionId: string, receiptId: string) {
+    const key = createHash('sha256')
+      .update(JSON.stringify([sessionId, receiptId]))
+      .digest('hex');
+    return join(this.root, 'allrice-staged-files', key);
+  }
+
+  async writeReceipt(
+    sessionId: string,
+    receiptId: string,
+    ref: FileAttachmentRef,
+    signal: AbortSignal,
+  ) {
+    const target = this.receiptPath(sessionId, receiptId);
+    const root = dirname(target);
+    await mkdir(root, { recursive: true, mode: 0o700 });
+    const directory = await lstat(root);
+    if (
+      !directory.isDirectory() ||
+      directory.uid !== 0 ||
+      directory.mode & 0o7077
+    )
+      throw Error('D_ENTRY_ATTACHMENT_RECEIPT_DENIED');
+    const scratch = await mkdtemp(join(root, '.stage-'));
+    try {
+      const staged = join(scratch, 'receipt');
+      const output = await open(staged, 'wx', 0o400);
+      try {
+        await output.writeFile(JSON.stringify(ref));
+        await output.sync();
+      } finally {
+        await output.close();
+      }
+      signal.throwIfAborted();
+      await rename(staged, target);
+      for (const path of [root, this.root]) {
+        const handle = await open(
+          path,
+          constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_DIRECTORY,
+        );
+        try {
+          await handle.sync();
+        } finally {
+          await handle.close();
+        }
+      }
+    } finally {
+      await rm(scratch, { recursive: true, force: true });
+    }
+  }
+
+  async readReceipt(sessionId: string, receiptId: string) {
+    const target = this.receiptPath(sessionId, receiptId);
+    const root = await lstat(dirname(target), { throwIfNoEntry: false });
+    if (!root) return null;
+    if (!root.isDirectory() || root.uid !== 0 || root.mode & 0o7077)
+      throw Error('D_ENTRY_ATTACHMENT_RECEIPT_DENIED');
+    const original = await lstat(target, { throwIfNoEntry: false });
+    if (!original) return null;
+    const handle = await open(
+      target,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
+    try {
+      const stat = await handle.stat();
+      if (
+        !stat.isFile() ||
+        stat.nlink !== 1 ||
+        stat.uid !== 0 ||
+        stat.dev !== root.dev ||
+        stat.ino !== original.ino ||
+        stat.mode & 0o7377 ||
+        stat.size > 4096
+      )
+        throw Error('D_ENTRY_ATTACHMENT_RECEIPT_DENIED');
+      return JSON.parse(await handle.readFile('utf8')) as FileAttachmentRef;
+    } finally {
+      await handle.close();
+    }
+  }
+
+  async publish(
+    ref: FileAttachmentRef,
+    authorize: () => Promise<void>,
+    signal: AbortSignal,
+  ) {
     const target = this.fileHostPath(ref);
     const parent = dirname(target);
     // The worker uses /work's sealed volume. Each ancestor must be a
@@ -68,7 +154,8 @@ export default class AccountAttachmentStore extends LocalAttachmentStore {
       } finally {
         await handle.close();
       }
-      signal?.throwIfAborted();
+      await authorize();
+      signal.throwIfAborted();
       await rename(staged, target);
       for (const path of directories.reverse()) {
         const destination = await open(
@@ -85,15 +172,5 @@ export default class AccountAttachmentStore extends LocalAttachmentStore {
     } finally {
       await rm(scratch, { recursive: true, force: true });
     }
-  }
-
-  override async saveFile(input: Parameters<AttachmentStore['saveFile']>[0]) {
-    return this.publish(await super.saveFile(input));
-  }
-
-  override async saveFileStream(
-    input: Parameters<AttachmentStore['saveFileStream']>[0],
-  ) {
-    return this.publish(await super.saveFileStream(input), input.signal);
   }
 }
