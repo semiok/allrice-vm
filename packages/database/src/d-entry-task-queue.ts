@@ -496,7 +496,6 @@ export function createDEntryTaskQueue(
       matchAttemptOnly?: true;
       confirmExternalEffects?: true;
       postpone?: true;
-      skipGoal?: true;
     } = {},
   ) {
     return hostTransaction(host, async (writer) => {
@@ -508,7 +507,7 @@ export function createDEntryTaskQueue(
         where id=${ticket.id} and person_id=${host.personId} and organization_id=${host.organizationId}
           and vm_id=${host.vmId} and claim_instance_id=${host.instanceId} and claim_epoch=${host.leaseEpoch}
           and claim_generation=${host.generation} and state in ${tx(from)}
-          ${options.skipGoal ? tx`and source<>'goal'` : tx``}
+          and source<>'goal'
           ${options.matchAttemptOnly ? tx`` : tx`and claim_id=${ticket.claimId}`}
           and native_attempt_id is not distinct from ${ticket.attempt?.attemptId ?? null}::uuid
         for update`;
@@ -945,7 +944,6 @@ export function createDEntryTaskQueue(
       const from = operation === 'dispatch' ? 'reserved' : 'recovering';
       const row = await change(host, ticket, [from], 'dispatching', {
         arm: operation,
-        skipGoal: true,
         checkpoint,
         notAcceptedReceiptId,
       });
@@ -957,12 +955,10 @@ export function createDEntryTaskQueue(
       ticket: DEntryTaskClaim,
       acceptance: DEntryTaskNativeAcceptance,
     ) {
-      if (ticket.source === 'goal') return false;
       assertDEntryTaskNativeAcceptance(acceptance);
       return Boolean(
         await change(host, ticket, ['dispatching', 'recovering'], 'running', {
           acceptance,
-          skipGoal: true,
           receiptId: acceptance.receiptId,
           clearCheckpoint: true,
         }),
@@ -1001,7 +997,6 @@ export function createDEntryTaskQueue(
           retry ? 'queued' : 'failed',
           {
             resetAttempt: retry ? true : undefined,
-            skipGoal: true,
             postpone: retry ? true : undefined,
             notAcceptedReceiptId,
           },
@@ -1018,7 +1013,6 @@ export function createDEntryTaskQueue(
     ) {
       if (!ticket.attempt || !receiptId || receiptId.length > 256)
         throw Error('D_ENTRY_TASK_INVALID_RECEIPT');
-      if (ticket.source === 'goal') return false;
       if (acceptance) assertDEntryTaskNativeAcceptance(acceptance);
       return Boolean(
         await change(
@@ -1030,7 +1024,6 @@ export function createDEntryTaskQueue(
             receiptId,
             acceptance,
             matchAttemptOnly: true,
-            skipGoal: true,
             confirmExternalEffects: true,
             clearCheckpoint: true,
           },
