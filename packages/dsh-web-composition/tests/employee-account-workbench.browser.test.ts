@@ -942,6 +942,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             acceptDownloads: true,
             timezoneId: 'UTC',
           });
+          // rc.2 has a rename shortcut for Windows Web, but no Linux Web
+          // binding. Use the same supported platform on every test runner.
+          await page.addInitScript(() => {
+            Object.defineProperty(navigator, 'platform', { value: 'Win32' });
+          });
           page.setDefaultTimeout(7000);
           await page.goto(host.authUrl);
           const proceed = page.getByRole('button', {
