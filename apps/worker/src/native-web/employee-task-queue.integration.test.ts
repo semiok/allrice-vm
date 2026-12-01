@@ -516,6 +516,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       constraint_name: 'allrice_d_entry_task_queue_check',
     });
     await expect(update('goal', sessionId)).resolves.toEqual([{ id: task.id }]);
+    expect((await f.queue.read(f.context)).tasks).toEqual([]);
+    await expect(f.queue.cancel(f.context, task.id)).rejects.toMatchObject({
+      code: 'not_found',
+    });
     expect(await f.queue.reserve(f.initial)).toBeNull();
     const scheduled = await f.submitScheduled(f.a);
     expect(await f.queue.reserve(f.initial)).toMatchObject({
@@ -940,22 +944,40 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     expect(f.send).toHaveBeenCalledTimes(1);
   }, 30_000);
 
-  it('releases an unarmed old VM reservation after replacement without replaying it', async () => {
-    const f = await setup();
-    await f.queue.configureAccount(f.initial.personId, 1);
-    const old = await f.prompt(f.a);
-    const oldReservation = await f.queue.reserve(f.initial);
-    expect(oldReservation?.id).toBe(old.id);
-    const replacement = await f.takeover(false, true);
-    expect(replacement.vmId).not.toBe(f.initial.vmId);
-    const next = await f.prompt(await f.employeeA());
-    await expect(f.worker().dispatchOne(signal)).resolves.toBe(true);
-    expect(f.send.mock.calls.map(([task]) => task.id)).toEqual([next.id]);
-    expect(await f.state(old.id)).toBe('failed');
-    await expect(
-      f.queue.arm(f.initial, oldReservation!, 'dispatch'),
-    ).resolves.toBeNull();
-  }, 30_000);
+  it.each(['prompt', 'goal'] as const)(
+    'keeps dispatch available after replacement with an old unarmed %s reservation',
+    async (source) => {
+      const f = await setup();
+      await f.queue.configureAccount(f.initial.personId, 1);
+      const old = await f.prompt(f.a);
+      const oldReservation = await f.queue.reserve(f.initial);
+      expect(oldReservation?.id).toBe(old.id);
+      if (source === 'goal') {
+        await isolated.db`update allrice_d_entry_task_queue
+        set source='goal' where id=${old.id}`;
+        await f.queue.configureAccount(f.initial.personId, 2);
+        const current = await f.prompt(f.b);
+        expect(await f.queue.reserve(f.initial)).toMatchObject({
+          id: current.id,
+        });
+        await f.queue.configureAccount(f.initial.personId, 1);
+        expect(await f.state(old.id)).toBe('reserved');
+        expect(await f.state(current.id)).toBe('queued');
+      }
+      const replacement = await f.takeover(false, true);
+      expect(replacement.vmId).not.toBe(f.initial.vmId);
+      const next = await f.prompt(await f.employeeA());
+      await expect(f.worker().dispatchOne(signal)).resolves.toBe(true);
+      expect(f.send.mock.calls.map(([task]) => task.id)).toEqual([next.id]);
+      expect(await f.state(old.id)).toBe(
+        source === 'goal' ? 'reserved' : 'failed',
+      );
+      await expect(
+        f.queue.arm(f.initial, oldReservation!, 'dispatch'),
+      ).resolves.toBeNull();
+    },
+    30_000,
+  );
 
   it('commits the dispatch marker and execution fence together before original intake', async () => {
     const f = await setup();

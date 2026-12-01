@@ -11,7 +11,6 @@ import {
   type DEntryEmployeeSessionBinding,
   type DEntryTaskEnqueue,
   type DEntryTaskQueueState,
-  type DEntryTaskSource,
   type RequestContext,
 } from '@allrice/contracts';
 import type { PersonVmBinding } from '@allrice/person-vm';
@@ -24,7 +23,7 @@ import { readDEntryEmployeeSessionOrigin } from './d-entry-employee-session.ts';
 import { DataAccessError } from './data.ts';
 import { getEmployeeInstance } from './employees/employee-instances.ts';
 
-type Source = DEntryTaskSource;
+type Source = 'prompt' | 'schedule' | 'goal';
 type Row = {
   id: string;
   position: string;
@@ -305,6 +304,13 @@ async function lockQuota(tx: TransactionSql, personId: string) {
   return row?.active_limit ?? null;
 }
 
+// After replacement, an unarmed old-VM reservation in this organization
+// can never write. Keep the record for the eventual Goal owner to reconcile.
+function countsAgainstQuota(tx: TransactionSql, host: DEntryTaskHost) {
+  return tx`not (source='goal' and state='reserved' and native_attempt_id is null
+    and organization_id=${host.organizationId} and vm_id<>${host.vmId})`;
+}
+
 async function currentStopLease(
   tx: TransactionSql,
   host: DEntryTaskHost,
@@ -319,7 +325,7 @@ async function currentStopLease(
 }
 
 function visible(tx: TransactionSql, context: RequestContext) {
-  return tx`q.person_id=${context.actor.id} and q.organization_id=${context.organizationId}
+  return tx`q.source<>'goal' and q.person_id=${context.actor.id} and q.organization_id=${context.organizationId}
     and (${context.workspaceId}::uuid is null or q.workspace_id=${context.workspaceId})
     and exists (select 1 from allrice_memberships m
       where m.user_id=q.person_id and m.organization_id=q.organization_id and m.active
@@ -669,7 +675,7 @@ export function createDEntryTaskQueue(
           count(*)::integer as used, coalesce(bool_or(vm_id=${host.vmId}
             and native_session_id=${binding.nativeSessionId}),false) as busy
           from allrice_d_entry_task_queue where person_id=${host.personId}
-            and state in ${tx(active)}`;
+            and state in ${tx(active)} and ${countsAgainstQuota(tx, host)}`;
         if (!count || count.used >= limit || count.busy) return deny();
         const [quota] = await tx<{ next_position: string }[]>`
           update allrice_d_entry_task_quotas set next_position=next_position+1
@@ -719,13 +725,14 @@ export function createDEntryTaskQueue(
             { count: number }[]
           >`select count(*)::integer as count
             from allrice_d_entry_task_queue where person_id=${id}
-              and state in ${tx(['dispatching', 'running', 'recovering', 'uncertain'])}`;
+              and (state in ${tx(['dispatching', 'running', 'recovering', 'uncertain'])}
+                or (source='goal' and state='reserved'))`;
           const keep = Math.max(0, limit - (alreadyArmed?.count ?? 0));
           await tx`update allrice_d_entry_task_queue set state='queued',
             claim_id=null, claim_instance_id=null, claim_epoch=null, claim_generation=null,
             updated_at=clock_timestamp()
             where id in (select id from allrice_d_entry_task_queue where person_id=${id}
-              and state='reserved' order by position offset ${keep})`;
+              and source<>'goal' and state='reserved' order by position offset ${keep})`;
         }
         await tx`update allrice_d_entry_task_quotas set active_limit=${limit} where person_id=${id}`;
       });
@@ -845,7 +852,8 @@ export function createDEntryTaskQueue(
         const [count] = await tx<
           { used: number }[]
         >`select count(*)::integer as used
-          from allrice_d_entry_task_queue where person_id=${host.personId} and state in ${tx(active)}`;
+          from allrice_d_entry_task_queue where person_id=${host.personId} and state in ${tx(active)}
+            and ${countsAgainstQuota(tx, host)}`;
         const newClaim = randomUUID();
         if (count && count.used < limit) {
           const [next] = await tx<Row[]>`update allrice_d_entry_task_queue set
@@ -1228,8 +1236,10 @@ export function createDEntryTaskQueue(
         if (!row) throw new DataAccessError('not_found');
         if (row.state === 'cancelled') return 'cancelled' as const;
         if (row.state !== 'queued') return 'already_started' as const;
-        await tx`update allrice_d_entry_task_queue set state='cancelled', updated_at=clock_timestamp()
-          where id=${taskId} and state='queued'`;
+        const [cancelled] =
+          await tx`update allrice_d_entry_task_queue set state='cancelled', updated_at=clock_timestamp()
+          where id=${taskId} and source<>'goal' and state='queued' returning id`;
+        if (!cancelled) throw new DataAccessError('not_found');
         return 'cancelled' as const;
       });
     },

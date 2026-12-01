@@ -26,9 +26,7 @@ export const DEntryTaskQueueStateSchema = z.enum([
 ]);
 export type DEntryTaskQueueState = z.infer<typeof DEntryTaskQueueStateSchema>;
 
-export const DEntryTaskSourceSchema = z.enum(['prompt', 'schedule', 'goal']);
-export type DEntryTaskSource = z.infer<typeof DEntryTaskSourceSchema>;
-
+const source = z.enum(['prompt', 'schedule']);
 export const DEntryTaskQueueViewSchema = z.strictObject({
   activeLimit: DEntryTaskActiveLimitSchema,
   tasks: z.array(
@@ -37,7 +35,7 @@ export const DEntryTaskQueueViewSchema = z.strictObject({
       workspaceId: UuidSchema,
       employeeInstanceId: UuidSchema,
       threadId: UuidSchema,
-      source: DEntryTaskSourceSchema,
+      source,
       state: DEntryTaskQueueStateSchema,
       enqueuedAt: TimestampSchema,
     }),
