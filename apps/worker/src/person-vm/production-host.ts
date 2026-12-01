@@ -28,6 +28,7 @@ import {
   readCompletePersonVmWakeRoster,
   readCurrentPersonVmWakeRoster,
   requireCurrentPlatformAdmin,
+  runDEntryCutoverWrite,
   subscribeDEntryEmployeeArchive,
   watchPersonVmEntryAdmission,
   withBoundedPersonVmWakeAuthorityRead,
@@ -1044,6 +1045,76 @@ export function createProductionPersonVmHost(input: {
         },
         ...providers.configuration.lifecycle,
       } satisfies ConstructorParameters<typeof PersonVmService>[0];
+      async function restoreAccountEgress(
+        binding: PersonVmBinding,
+        signal: AbortSignal,
+      ) {
+        const hasGateway = () =>
+          [...receipts].some((receipt) =>
+            sameVmBinding(receipt.binding, binding),
+          );
+        if (hasGateway()) return;
+        const caller = AbortSignal.any([signal, lifetime]);
+        await runDEntryCutoverWrite('account', caller, (assertRelease) =>
+          store.withRunningGatewayFence(binding, caller, async (row, scope) => {
+            const active = scope.signal;
+            if (!row.egressReceipt)
+              throw new PersonVmError('EGRESS_BINDING_INVALID');
+            if (hasGateway()) return;
+            const receipt = row.egressReceipt;
+            const [port] = row.gatewayPorts;
+            if (
+              !receipt.binding ||
+              !sameVmBinding(binding, receipt.binding) ||
+              typeof receipt.bindingId !== 'string' ||
+              !receipt.bindingId ||
+              row.gatewayPorts.length !== 1 ||
+              !Number.isInteger(port) ||
+              port === undefined ||
+              port < 1 ||
+              port > 65535 ||
+              !Array.isArray(receipt.gatewayPorts) ||
+              receipt.gatewayPorts.length !== 1 ||
+              receipt.gatewayPorts[0] !== port
+            )
+              throw new PersonVmError('EGRESS_BINDING_INVALID');
+            await assertNoPreviousWorker(diskRoot, active);
+            const native = providers!.native;
+            const mount = await providers!.disk.verifyAttachedMount(
+              { vmId: binding.vmId, tier: row.diskTier },
+              active,
+            );
+            if (
+              !mount ||
+              (await native.readAttachedStatus(binding, mount, active, {
+                requireUnambiguousName: true,
+              })) !== 'running'
+            )
+              throw new PersonVmError('ACTIVITY_UNKNOWN');
+            await assertRelease(active);
+            const restored = await requireGateway().restore(
+              receipt,
+              mount,
+              active,
+              async (access) => {
+                const proof =
+                  providers!.egressInstallation.retainedGuestAccessProof(
+                    scope.binding,
+                    access,
+                  );
+                await native.assertRetainedGuestAccess(scope, mount, proof);
+                await assertRelease(active);
+                await scope.assertCurrent();
+              },
+            );
+            receipts.add(restored);
+            ownedVms.set(binding.personId, {
+              binding: scope.binding,
+              stopNative: true,
+            });
+          }),
+        );
+      }
       if (input.account) {
         const accountStore = createDEntryAccountHostStore(
           trustedDatabase,
@@ -1060,6 +1131,7 @@ export function createProductionPersonVmHost(input: {
               providers.configuration.lifecycle.cleanupTimeoutMs,
           },
           lifetime,
+          readEgress: providers.egressInstallation.readAccess,
           prepareGuestModelAdapter: input.account.prepareGuestModelAdapter,
         });
         accountWorkbench = createProductionAccountWorkbench({
@@ -1068,6 +1140,7 @@ export function createProductionPersonVmHost(input: {
           store: accountStore,
           control: accountControl.control,
           recover: accountControl.recover,
+          restoreEgress: restoreAccountEgress,
           ...(providers.configuration.lifecycle.idleStopEnabled === true && {
             idle: {
               idleMs: providers.platform.idleMs,

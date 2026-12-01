@@ -512,8 +512,10 @@ export function createVmPublicProxy(
     signal: AbortSignal,
     transfer: (signal: AbortSignal) => Promise<void>,
   ) => Promise<void>,
+  capability = randomBytes(32).toString('base64url'),
 ) {
-  const capability = randomBytes(32).toString('base64url');
+  if (!/^[A-Za-z0-9_-]{43}$/.test(capability))
+    throw Error('Invalid proxy capability');
   const expected = Buffer.from(
     Buffer.from(`${proxyUser}:${capability}`).toString('base64'),
   );

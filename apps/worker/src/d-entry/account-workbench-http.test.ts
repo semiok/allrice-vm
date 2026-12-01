@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { createServer } from 'node:http';
+import { createServer, request } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import type { RequestContext } from '@allrice/contracts';
-import { DataAccessError } from '@allrice/database';
+import { DataAccessError, type authenticateSession } from '@allrice/database';
+import { deferred } from '../../../../packages/d-entry-principal/test/host-fixture.js';
 import { WebSocket } from 'ws';
 import { expect, it, vi } from 'vitest';
 import {
@@ -32,6 +33,14 @@ async function fixture(t: {
   const bearer = 'Bearer fixture-original-web-session';
   const revoke = new AbortController();
   let cutover = true;
+  let mux: DEntryAccountDocument['mux'] = async ({ incoming }) => {
+    for await (const message of incoming) expect(message).toBeDefined();
+  };
+  const authenticate = vi.fn<typeof authenticateSession>(async (token) =>
+    token === bearer.slice(7)
+      ? original
+      : { ...original, sessionId: randomUUID() },
+  );
   const directory = {
     revision: 2,
     workspace: {
@@ -46,6 +55,17 @@ async function fixture(t: {
   const rpc = vi.fn<DEntryAccountDocument['rpc']>(async () =>
     Response.json({ native: true }),
   );
+  const uploadAttachment = vi.fn<
+    NonNullable<DEntryAccountDocument['uploadAttachment']>
+  >(async (_context, request, body) => {
+    const chunks: Uint8Array[] = [];
+    for await (const bytes of body) chunks.push(bytes);
+    return {
+      ok: true,
+      sessionId: request.sessionId,
+      bytes: [...Buffer.concat(chunks)],
+    };
+  });
   const setConnected = vi.fn<(connected: boolean) => void>();
   const retire = vi.fn(async () => revoke.abort());
   const document: DEntryAccountDocument = {
@@ -62,12 +82,11 @@ async function fixture(t: {
       throw Error('unexpected select');
     },
     rpc,
+    uploadAttachment,
     bundle: async () => {
       throw Error('unexpected bundle');
     },
-    async mux({ incoming }) {
-      for await (const message of incoming) expect(message).toBeDefined();
-    },
+    mux: (input) => mux(input),
   };
   const owner: DEntryAccountWorkbenchOwner = {
     bootstrap: async () => {
@@ -79,10 +98,7 @@ async function fixture(t: {
     new AbortController().signal,
     {
       owner: () => owner,
-      authenticate: async (token) =>
-        token === bearer.slice(7)
-          ? original
-          : { ...original, sessionId: randomUUID() },
+      authenticate,
       assertOpen: async () => {
         if (!cutover) throw new DataAccessError('authorization_denied');
       },
@@ -113,6 +129,23 @@ async function fixture(t: {
       }),
     });
   }
+  function attachmentUrl(sessionId: string) {
+    const query = new URLSearchParams({
+      organizationId: scope.organizationId,
+      accountId: scope.accountId,
+      sessionId,
+      name: 'fixture.bin',
+    });
+    return 'http://' + host + '/internal/d-entry/account/attachment?' + query;
+  }
+  function upload(sessionId: string, authorization = bearer) {
+    return fetch(attachmentUrl(sessionId), {
+      method: 'POST',
+      headers: { authorization, 'content-type': 'application/octet-stream' },
+      body: Uint8Array.from([0, 255, 1, 2]),
+    });
+  }
+
   function connect() {
     const peer = new WebSocket(
       'ws://' +
@@ -128,6 +161,15 @@ async function fixture(t: {
     directory,
     revoke,
     rpc,
+    authenticate,
+    shutdown: () => route.close(),
+    setMux: (next: DEntryAccountDocument['mux']) => {
+      mux = next;
+    },
+    uploadAttachment,
+    upload,
+    attachmentUrl,
+    bearer,
     post,
     connect,
     setConnected,
@@ -208,4 +250,167 @@ it('retires only the admitted document under its original login', async (t) => {
   expect((await f.post('retire', body)).status).toBe(204);
   expect(f.retire).toHaveBeenCalledOnce();
   expect((await closed)[0]).toBe(4403);
+});
+
+it('writes observed follow frames on the real socket with no new login reads', async (t) => {
+  const f = await fixture(t);
+  let socket!: Parameters<DEntryAccountDocument['mux']>[0];
+  f.setMux(async (bridge) => {
+    socket = bridge;
+    for await (const message of bridge.incoming) expect(message).toBeDefined();
+  });
+  const peer = f.connect();
+  await once(peer, 'message');
+  await vi.waitFor(() => expect(socket).toBeDefined());
+  const reads = f.authenticate.mock.calls.length;
+  const observed = vi.fn();
+  const frame = JSON.stringify({ type: 'item', streamId: 'follow', value: 1 });
+  const received = once(peer, 'message');
+  await socket.send(frame, observed);
+  expect(String((await received)[0])).toBe(frame);
+  expect(observed).toHaveBeenCalledTimes(1);
+  expect(f.authenticate.mock.calls.length).toBe(reads);
+
+  const receivedAfterRevoke = vi.fn();
+  peer.on('message', receivedAfterRevoke);
+  observed.mockImplementation(() => {
+    throw Error('follow revoked');
+  });
+  await expect(socket.send(frame, observed)).rejects.toThrow('follow revoked');
+  const closed = once(peer, 'close');
+  peer.close();
+  await closed;
+  expect(receivedAfterRevoke).not.toHaveBeenCalled();
+});
+
+it('closes an idle carrier as signed out after its observed login is withdrawn', async (t) => {
+  const f = await fixture(t);
+  let socket!: Parameters<DEntryAccountDocument['mux']>[0];
+  f.setMux(async (bridge) => {
+    socket = bridge;
+    for await (const message of bridge.incoming) expect(message).toBeDefined();
+  });
+  const peer = f.connect();
+  await once(peer, 'message');
+  await vi.waitFor(() => expect(socket).toBeDefined());
+  f.authenticate.mockResolvedValue(null);
+  const closed = once(peer, 'close');
+  await expect(
+    socket.current(socket.signal, { observe: true }),
+  ).rejects.toMatchObject({
+    code: 'authentication_required',
+  });
+  expect(f.authenticate.mock.calls.at(-1)?.[3]).toEqual({
+    recordActivity: false,
+  });
+  expect((await closed)[0]).toBe(4401);
+});
+
+it('joins transport shutdown even if a signed-out peer has paused its close handshake', async (t) => {
+  const f = await fixture(t);
+  let socket!: Parameters<DEntryAccountDocument['mux']>[0];
+  f.setMux(async (bridge) => {
+    socket = bridge;
+    for await (const message of bridge.incoming) expect(message).toBeDefined();
+  });
+  const peer = f.connect();
+  await once(peer, 'message');
+  await vi.waitFor(() => expect(socket).toBeDefined());
+  peer.pause();
+  try {
+    f.authenticate.mockResolvedValue(null);
+    await expect(
+      socket.current(socket.signal, { observe: true }),
+    ).rejects.toMatchObject({
+      code: 'authentication_required',
+    });
+    await vi.waitFor(() =>
+      expect(f.setConnected.mock.calls).toEqual([[true], [false]]),
+    );
+    const startedAt = performance.now();
+    await f.shutdown();
+    expect(performance.now() - startedAt).toBeLessThan(1000);
+  } finally {
+    peer.terminate();
+  }
+});
+
+it('relays exact native upload bytes only for the admitted login and cutover', async (t) => {
+  const f = await fixture(t);
+  const sessionId = randomUUID();
+  expect(await (await f.upload(sessionId)).json()).toEqual({
+    ok: true,
+    sessionId,
+    bytes: [0, 255, 1, 2],
+  });
+  expect(
+    (await f.upload(sessionId, 'Bearer fixture-another-web-session')).status,
+  ).toBe(404);
+  f.freeze();
+  expect((await f.upload(sessionId)).status).toBe(404);
+  expect(f.uploadAttachment).toHaveBeenCalledOnce();
+});
+
+it('joins a stalled upload when access to its document is withdrawn', async (t) => {
+  const f = await fixture(t);
+  const read = deferred<void>();
+  const joined = deferred<void>();
+  f.uploadAttachment.mockImplementationOnce(
+    async (_context, _request, body) => {
+      try {
+        for await (const chunk of body) {
+          expect(chunk).toEqual(Buffer.from('first'));
+          read.resolve();
+        }
+      } finally {
+        joined.resolve();
+      }
+    },
+  );
+  const interrupted = deferred<Error>();
+  const sending = request(f.attachmentUrl(randomUUID()), {
+    method: 'POST',
+    headers: {
+      authorization: f.bearer,
+      'content-type': 'application/octet-stream',
+    },
+  });
+  t.onTestFinished(async () => {
+    sending.destroy();
+  });
+  sending.on('error', interrupted.resolve);
+  sending.write('first');
+  await read.promise;
+  f.revoke.abort();
+  expect(await interrupted.promise).toMatchObject({ code: 'ECONNRESET' });
+  await joined.promise;
+});
+
+it('admits large prompt envelopes while keeping the ordinary RPC budget', async (t) => {
+  const f = await fixture(t);
+  function post(endpoint: 'session/prompt' | 'session/page') {
+    const request = {
+      sessionId: randomUUID(),
+      requestId: randomUUID(),
+      content: [
+        {
+          type: 'image',
+          mediaType: 'image/png',
+          data: 'A'.repeat(2 * 1024 * 1024),
+        },
+      ],
+    };
+    return f.post('rpc', {
+      endpoint,
+      envelope: JSON.stringify({
+        type: 'client-request',
+        rpcId: randomUUID(),
+        method: endpoint,
+        payload: { args: { request } },
+      }),
+    });
+  }
+  expect((await post('session/prompt')).status).toBe(200);
+  expect((await post('session/page')).status).toBe(400);
+  expect(f.rpc).toHaveBeenCalledOnce();
 });

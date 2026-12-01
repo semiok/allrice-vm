@@ -160,7 +160,9 @@ export async function readDEntryBusinessMemoryRoot(
   tx: ReturnType<typeof getDatabase> | TransactionSql,
   identity: DEntryIdentity,
   runId: string,
-): Promise<DEntryHistoryRootPin | null> {
+): Promise<
+  (DEntryHistoryRootPin & { session: DEntryEmployeeSessionBinding }) | null
+> {
   const [row] = await tx<{ origin: RunOrigin }[]>`
     select b.origin from allrice_d_entry_business_run_origins b
     join allrice_runs r on r.id=b.run_id
@@ -189,6 +191,7 @@ export async function readDEntryBusinessMemoryRoot(
     return deny();
   return {
     identity,
+    session: current.binding,
     vmId: current.binding.vmId,
     rootNativeSessionId,
     rootOriginDigest: dEntryBusinessRootDigest(current.binding),

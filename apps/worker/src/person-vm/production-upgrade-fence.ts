@@ -142,6 +142,15 @@ export async function assertNoPreviousWorker(
   signal.throwIfAborted();
 }
 
+export async function assertExclusiveGatewayListener(
+  port: number,
+  signal: AbortSignal,
+) {
+  if ((await listenerCount(port, signal)) !== 1)
+    throw new PersonVmError('LEASE_CONFLICT');
+  signal.throwIfAborted();
+}
+
 /** While the caller owns the physical VM lease, prove the previous host no
  * longer admits work at its exact gateway port. No request is served. */
 export async function withPreviousGatewayFenced<T>(
@@ -169,9 +178,7 @@ export async function withPreviousGatewayFenced<T>(
     }).catch((error: unknown) => {
       throw new PersonVmError('LEASE_CONFLICT', { cause: error });
     });
-    if ((await listenerCount(port, signal)) !== 1)
-      throw new PersonVmError('LEASE_CONFLICT');
-    signal.throwIfAborted();
+    await assertExclusiveGatewayListener(port, signal);
     return await stop();
   } finally {
     if (guard.listening)

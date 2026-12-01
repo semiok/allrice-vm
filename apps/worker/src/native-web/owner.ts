@@ -84,6 +84,7 @@ import {
   NativeRequestObservationSchema,
   observeNativePrompt,
   waitForPromptFact,
+  type NativePromptOccurrence,
   type NativePromptObservation,
   type NativeToolObservation,
   type PublishNativeMemoryCall,
@@ -233,6 +234,8 @@ export async function openNativeWebOwner(input: {
   lifetime: AbortSignal;
   cleanupTimeoutMs: number;
   account?: true;
+  /** Reattach to an already acknowledged account Host without dispatching a job. */
+  retainedAccountJob?: true;
   startupPending?(): boolean;
   recordStartupFailure?(
     failure: NativeWebSetupFailure,
@@ -368,6 +371,20 @@ export async function openNativeWebOwner(input: {
     terminalDispatched: () => activityRevision++,
   });
   const operations = new Set<Promise<unknown>>();
+  const accountPrompts = new Map<
+    string,
+    {
+      observer: NativePromptObservation;
+      calls: Map<string, PublishNativeMemoryCall>;
+      stop: AbortController;
+    }
+  >();
+  const accountPromptKey = ({
+    sessionId,
+    scopeId,
+    requestId,
+  }: Pick<NativePromptOccurrence, 'sessionId' | 'scopeId' | 'requestId'>) =>
+    JSON.stringify([sessionId, scopeId, requestId]);
   function own<T>(operation: Promise<T>): Promise<T> {
     operations.add(operation);
     void operation.then(
@@ -389,6 +406,7 @@ export async function openNativeWebOwner(input: {
     while (operations.size) await Promise.allSettled([...operations]);
   }
   let disconnected: Promise<void> | undefined;
+  let carrierReleased: Promise<void> | undefined;
   const lost = (reason: unknown = new PersonVmError('PROVIDER_FAILED')) => {
     if (disconnected) return;
     recordFailure(reason);
@@ -529,13 +547,29 @@ export async function openNativeWebOwner(input: {
     waitAbort.abort();
     return closing;
   }
+  function releaseCarrier() {
+    if (!closing) {
+      closing = Promise.resolve().then(async () => {
+        await joinHost();
+        // A replacement carrier must not inherit unconfirmed PTY ownership.
+        if (principals.holdsTerminal())
+          throw new PersonVmError('CLEANUP_INCOMPLETE');
+        input.lifetime.removeEventListener('abort', aborted);
+      });
+      ready = false;
+      principals.fence();
+    }
+    return closing;
+  }
   const aborted = () => {
     recordFailure(
       input.scope.signal.aborted
         ? input.scope.signal.reason
         : input.lifetime.reason,
     );
-    void close().catch(() => {});
+    void (
+      !startupComplete && input.retainedAccountJob ? releaseCarrier() : close()
+    ).catch(() => {});
   };
   input.lifetime.addEventListener('abort', aborted, { once: true });
   input.scope.signal.addEventListener('abort', aborted, { once: true });
@@ -1065,6 +1099,22 @@ export async function openNativeWebOwner(input: {
       controlReady: () => ready && !signal.aborted,
       /** The Worker first proves a newer revision under current authority.
        * Join old scoped invocations before sampling work for replacement. */
+      uploadAccountAttachment(
+        secret: string,
+        request: {
+          sessionId: string;
+          operationId: string;
+          name?: string | undefined;
+        },
+        bytes: AsyncIterable<Uint8Array>,
+        assertCurrent: (signal: AbortSignal) => Promise<void>,
+        caller: AbortSignal,
+      ) {
+        if (!input.account) throw new PersonVmError('AUTHORIZATION_DENIED');
+        return readCurrent(caller, assertCurrent, (current) =>
+          transport.uploadAccountAttachment(secret, request, bytes, current),
+        );
+      },
       readAccountControl(
         secret: string,
         body: string,
@@ -1083,17 +1133,61 @@ export async function openNativeWebOwner(input: {
       observeAccountPrompt(
         wanted: Parameters<typeof observeNativePrompt>[1],
         caller: AbortSignal,
+        memory = false,
       ) {
-        if (!input.account || installedModelAdapter !== wanted.adapterId)
+        const key = accountPromptKey(wanted);
+        if (
+          !input.account ||
+          installedModelAdapter !== wanted.adapterId ||
+          accountPrompts.has(key)
+        )
           throw new PersonVmError('AUTHORIZATION_DENIED');
+        const stop = new AbortController();
+        const calls = new Map<string, PublishNativeMemoryCall>();
         const observation = observeNativePrompt(
           transport,
           wanted,
-          AbortSignal.any([signal, caller]),
+          AbortSignal.any([signal, caller, stop.signal]),
           input.launch.auth.timeoutMs,
+          undefined,
+          memory
+            ? async (fact, active, args) =>
+                (await calls.get(fact.attemptId)?.(fact, active, args)) ?? null
+            : undefined,
         );
-        own(observation.settled);
+        if (memory)
+          accountPrompts.set(key, { observer: observation, calls, stop });
+        own(
+          observation.settled.finally(() => {
+            accountPrompts.delete(key);
+            stop.abort();
+          }),
+        );
         return observation;
+      },
+      async accountMemoryPrompt(
+        expected: NativePromptOccurrence,
+        caller: AbortSignal,
+      ) {
+        if (!input.account || expected.parentSessionId !== undefined)
+          throw new PersonVmError('AUTHORIZATION_DENIED');
+        const entry = accountPrompts.get(accountPromptKey(expected));
+        if (!entry) return null;
+        const revoked = AbortSignal.any([signal, entry.stop.signal]);
+        await entry.observer.assertClaimed(
+          AbortSignal.any([caller, revoked]),
+          expected,
+        );
+        revoked.throwIfAborted();
+        return {
+          revoked,
+          register(attemptId: string, publish: PublishNativeMemoryCall) {
+            revoked.throwIfAborted();
+            if (entry.calls.has(attemptId))
+              throw new PersonVmError('AUTHORIZATION_DENIED');
+            entry.calls.set(attemptId, publish);
+          },
+        };
       },
       joinStaleProfilePrincipals() {
         return principals.close();
@@ -2137,6 +2231,40 @@ export async function openNativeWebOwner(input: {
           }),
         );
       },
+      /** Replace only the lost local carrier. The original account job,
+       * its execution receipts, and any VM-level write namespace stay owned. */
+      async releaseLostAccountCarrier(current: PersonVmBinding) {
+        if (!input.account || !sameVmBinding(binding, current))
+          throw new PersonVmError('LEASE_LOST');
+        if (nativeJobExited || (!carrierReleased && (!disconnected || closing)))
+          throw new PersonVmError('RUNTIME_NOT_READY');
+        carrierReleased ??= releaseCarrier();
+        await carrierReleased;
+        if (nativeJobExited) throw new PersonVmError('RUNTIME_NOT_READY');
+      },
+      releasedAccountCarrier: () => carrierReleased !== undefined,
+      async releaseUnpublishedAccountCarrier(current: PersonVmBinding) {
+        if (!input.retainedAccountJob || !sameVmBinding(binding, current))
+          throw new PersonVmError('LEASE_LOST');
+        await releaseCarrier();
+      },
+      /** Trusted account supervisor has inspected and waited for this job. */
+      async retireAfterConfirmedJobExit(
+        current: PersonVmBinding,
+        jobId: string,
+        cleanup: AbortSignal,
+      ) {
+        if (
+          !input.account ||
+          job?.jobId !== jobId ||
+          !sameVmBinding(binding, current)
+        )
+          throw new PersonVmError('LEASE_LOST');
+        cleanup.throwIfAborted();
+        nativeJobExited = true;
+        await retireExitedOwner();
+        cleanup.throwIfAborted();
+      },
       /** The retained managed job itself supplies the successful wait. */
       retireAfterJobExit(current: PersonVmBinding) {
         if (!sameVmBinding(binding, current))
@@ -2168,7 +2296,8 @@ export async function openNativeWebOwner(input: {
   } catch (error) {
     recordFailure(error);
     try {
-      await close();
+      if (input.retainedAccountJob) await releaseCarrier();
+      else await close();
     } finally {
       input.lifetime.removeEventListener('abort', aborted);
     }
