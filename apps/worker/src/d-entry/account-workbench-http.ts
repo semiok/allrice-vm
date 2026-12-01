@@ -337,7 +337,7 @@ export function createDEntryAccountWorkbenchHandlers(
           accountId,
           ...fields
         } = accountAttachmentQuerySchema
-          .extend({ organizationId, accountId: UuidSchema })
+          .extend({ organizationId: UuidSchema, accountId: UuidSchema })
           .parse(params);
         const owner = dependencies.owner();
         if (!owner) throw unavailable();
