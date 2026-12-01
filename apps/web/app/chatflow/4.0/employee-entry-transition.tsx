@@ -120,7 +120,10 @@ export function EmployeeAccountInitialSetup({
   useEffect(() => {
     const controller = new AbortController();
     const { signal } = controller;
-    async function request(phase: 'prepare' | 'create', retry = false) {
+    async function request(
+      phase: 'prepare' | 'create',
+      fields: { retry?: true; proofId?: string } = {},
+    ) {
       const response = await fetch('/api/v1/d-entry/account/first-entry', {
         method: 'POST',
         credentials: 'same-origin',
@@ -136,7 +139,7 @@ export function EmployeeAccountInitialSetup({
         body: JSON.stringify({
           workspaceId,
           phase,
-          ...(retry && { retry: true }),
+          ...fields,
         }),
       });
       if (!response.ok) throw Error('Account setup unavailable');
@@ -144,7 +147,7 @@ export function EmployeeAccountInitialSetup({
     }
     async function setup() {
       warm();
-      let next = await request('prepare', attempt > 0);
+      let next = await request('prepare', attempt > 0 ? { retry: true } : {});
       for (let delay = 1000; next.state === 'preparing'; delay = 3000) {
         await waitForPrewarmPoll(delay, signal);
         next = await request('prepare');
@@ -152,7 +155,7 @@ export function EmployeeAccountInitialSetup({
       signal.throwIfAborted();
       if (next.state === 'ready') {
         setStatus('first-employee-creating');
-        next = await request('create');
+        next = await request('create', { proofId: next.proofId });
       }
       signal.throwIfAborted();
       if (next.state === 'existing')

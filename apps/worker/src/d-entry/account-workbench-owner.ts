@@ -92,7 +92,13 @@ export function createStageAAccountWorkbenchOwner(input: {
   const { runtime } = input;
   const setups = new Map<
     string,
-    { state: 'preparing' | 'ready' | 'failed'; expires: number }
+    {
+      state: 'preparing' | 'ready' | 'failed';
+      expires: number;
+      proofId: string;
+      logins: Set<string>;
+      ready?: { host: DEntryAccountHostKey; jobId: string };
+    }
   >();
 
   async function firstHost(context: RequestContext, signal: AbortSignal) {
@@ -112,12 +118,26 @@ export function createStageAAccountWorkbenchOwner(input: {
       )
         throw denied();
       const key = context.organizationId + ':' + context.actor.id;
+      const login = context.sessionId + ':' + workspaceId;
       if (!(await isDEntryFirstEmployee(context, workspaceId, caller))) {
         setups.delete(key);
         return { state: 'existing' };
       }
+      const prior = setups.get(key);
       if (fields.phase === 'create') {
+        if (
+          !prior?.ready ||
+          prior.expires <= Date.now() ||
+          prior.proofId !== fields.proofId ||
+          !prior.logins.has(login)
+        )
+          throw denied();
         const host = await firstHost(context, caller);
+        if (
+          !sameDEntryAccountHost(host.host, prior.ready.host) ||
+          host.jobId !== prior.ready.jobId
+        )
+          throw new DEntryNativeUnavailable();
         const selection = await createDEntryFirstEmployee(
           context,
           workspaceId,
@@ -131,20 +151,25 @@ export function createStageAAccountWorkbenchOwner(input: {
       }
       const start = input.startFirstVm;
       if (!start) throw new DEntryNativeUnavailable();
-      const prior = setups.get(key);
       if (prior?.state === 'preparing') return { state: prior.state };
-      if (prior && prior.expires > Date.now() && !fields.retry)
-        return { state: prior.state };
-      const attempt = {
-        state: 'preparing' as 'preparing' | 'ready' | 'failed',
+      if (prior && prior.expires > Date.now() && !fields.retry) {
+        if (prior.state === 'failed') return { state: 'failed' };
+        prior.logins.add(login);
+        return { state: 'ready', proofId: prior.proofId };
+      }
+      const attempt: NonNullable<typeof prior> = {
+        state: 'preparing',
         expires: 0,
+        proofId: randomUUID(),
+        logins: new Set(),
       };
       setups.set(key, attempt);
       const boot = AbortSignal.any([lifetime, AbortSignal.timeout(300_000)]);
       const task = (async () => {
         try {
           await start(context, boot);
-          await firstHost(context, boot);
+          const { host, jobId } = await firstHost(context, boot);
+          attempt.ready = { host, jobId };
           attempt.state = 'ready';
         } catch {
           attempt.state = 'failed';

@@ -91,9 +91,16 @@ suite('4.1 single-document workbench entry', () => {
               if (body.phase === 'prepare') {
                 if (attempts.length > 1) expect(body.retry).toBe(true);
                 return route.fulfill({
-                  json: { state: attempts.length === 1 ? 'failed' : 'ready' },
+                  json:
+                    attempts.length === 1
+                      ? { state: 'failed' }
+                      : {
+                          state: 'ready',
+                          proofId: '44444444-4444-4444-8444-444444444444',
+                        },
                 });
               }
+              expect(body.proofId).toBe('44444444-4444-4444-8444-444444444444');
               await createReceipt;
               return route.fulfill({
                 json: {

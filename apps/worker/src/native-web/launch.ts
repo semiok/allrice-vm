@@ -51,6 +51,7 @@ export type NativeWebConfiguration = Readonly<{
   terminalEnabled?: boolean;
   employeeInstructions?: string;
   nativeMemoryEnabled?: boolean;
+  deferWorkspace?: true;
 }> &
   (
     | Readonly<{
@@ -440,6 +441,7 @@ export function apply(ctx, config) {
                   nonce: auth.nonce,
                   baseUrl: auth.origin,
                   workdir: config.workdir,
+                  ...(config.deferWorkspace && { deferWorkspace: true }),
                   ...(modelAdapter
                     ? {
                         modelAdapter: {

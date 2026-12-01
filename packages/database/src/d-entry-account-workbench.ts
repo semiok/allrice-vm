@@ -32,7 +32,16 @@ export function isDEntryFirstEmployee(
   context: RequestContext,
   workspaceId: string,
   signal?: AbortSignal,
+  transaction?: TransactionSql,
 ) {
+  if (transaction)
+    return firstEmployeeAvailable(
+      context,
+      workspaceId,
+      transaction,
+      true,
+      signal,
+    );
   return getDatabase().begin((tx) =>
     firstEmployeeAvailable(context, workspaceId, tx, false, signal),
   );

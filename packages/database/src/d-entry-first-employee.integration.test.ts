@@ -74,8 +74,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         createDEntryFirstEmployee(one, workspaceId, host, jobId, signal),
       ).rejects.toThrow('not_found');
       await db`insert into person_virtual_machines
-        (person_id,vm_id,organization_id,phase,disk_tier,native_created,instance_id,lease_epoch,egress_receipt)
-        values (${user.id},${host.vmId},${organizationId},'running','warm',true,${host.instanceId},1,${db.json(
+        (person_id,vm_id,organization_id,phase,disk_tier,native_created,instance_id,lease_epoch,verified_web_slot_capacity,egress_receipt)
+        values (${user.id},${host.vmId},${organizationId},'running','warm',true,${host.instanceId},1,20,${db.json(
           {
             binding: host,
             bindingId: randomUUID(),

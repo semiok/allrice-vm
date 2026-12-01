@@ -206,10 +206,15 @@ export const accountFirstEntryRequest = z.strictObject({
   workspaceId: UuidSchema,
   phase: z.enum(['prepare', 'create']),
   retry: z.literal(true).optional(),
+  proofId: UuidSchema.optional(),
 });
 export const accountFirstEntryResult = z.discriminatedUnion('state', [
   z.strictObject({
-    state: z.enum(['preparing', 'ready', 'existing', 'failed']),
+    state: z.enum(['preparing', 'existing', 'failed']),
+  }),
+  z.strictObject({
+    state: z.literal('ready'),
+    proofId: UuidSchema,
   }),
   z.strictObject({
     state: z.literal('created'),

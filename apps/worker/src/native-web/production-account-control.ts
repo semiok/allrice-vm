@@ -768,6 +768,10 @@ export function createProductionStageAAccountControl(input: {
       const current = roster?.entries[0];
       const port = web.receipt.slots?.[0] ?? web.receipt.endpoints[0];
       if (!roster || !port) throw unavailable();
+      if (!current) {
+        if (!guest.authorizeEmptyAccount) throw denied();
+        await guest.authorizeEmptyAccount(signal);
+      }
       const presets = await getDatabase()<
         {
           agentPreset: string;
@@ -805,6 +809,7 @@ export function createProductionStageAAccountControl(input: {
             cliPath: configuration.cliPath,
             startupTimeoutMs: configuration.startupTimeoutMs,
             nativeMemoryEnabled: configuration.nativeMemoryEnabled,
+            ...(current ? {} : { deferWorkspace: true }),
             account: {
               host,
               profiles: roster.entries,

@@ -531,6 +531,10 @@ export function createDEntryAccountHostStore(
       key: DEntryAccountHostKey,
       signal: AbortSignal,
       dispatch: (active: AbortSignal) => Promise<string>,
+      assertAuthority?: (
+        tx: TransactionSql,
+        active: AbortSignal,
+      ) => Promise<void>,
     ) {
       signal.throwIfAborted();
       return sql.begin(async (tx) => {
@@ -542,6 +546,7 @@ export function createDEntryAccountHostStore(
         await lockCurrentVm(tx, key);
         const row = await exact(tx, key, ['starting']);
         if (row.jobId !== null) denied();
+        await assertAuthority?.(tx, active);
         active.throwIfAborted();
         const jobId = await dispatch(active);
         if (!jobId || jobId.length > 256 || /[\s\0]/.test(jobId)) denied();

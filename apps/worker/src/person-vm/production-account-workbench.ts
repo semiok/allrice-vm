@@ -143,6 +143,8 @@ export function createProductionAccountWorkbench(input: {
     assertAuthority: (signal: AbortSignal) => Promise<void>,
   ) {
     const row = await input.vm.store.read(context.actor.id);
+    if (row && row.organizationId !== context.organizationId)
+      throw new PersonVmError('AUTHORIZATION_DENIED');
     const restoreEgress = input.restoreEgress;
     if (row?.phase === 'running' && row.instanceId && restoreEgress) {
       const binding = { ...row, instanceId: row.instanceId };

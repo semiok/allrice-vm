@@ -12,6 +12,7 @@ import {
 import {
   assertDEntryCutoverOpen,
   createDEntryAccountHostStore,
+  isDEntryFirstEmployee,
 } from '@allrice/database';
 import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
 import {
@@ -94,6 +95,7 @@ export interface StageAAccountControlPort {
       scope: PersonVmStartingScope;
       attachedMount: string;
       seal: Awaited<ReturnType<Native['attestAccountGuest']>>;
+      authorizeEmptyAccount?(signal: AbortSignal): Promise<void>;
     }>,
   ): Promise<PersonVmGuestCommand>;
   readIdleSample?(
@@ -235,8 +237,28 @@ export function createStageAAccountRuntime(input: {
   }
 
   const process: DEntryAccountHostProcessPort = {
-    async launch(host, signal) {
+    async launch(host, signal, context) {
       const scope = physicalScope(host, signal);
+      let emptyAccount = false;
+      async function authorizeEmptyAccount(
+        active: AbortSignal,
+        tx?: Parameters<typeof isDEntryFirstEmployee>[3],
+      ) {
+        if (
+          context?.actor.type !== 'user' ||
+          context.actor.id !== host.personId ||
+          context.organizationId !== host.organizationId ||
+          !context.workspaceId ||
+          !(await isDEntryFirstEmployee(
+            context,
+            context.workspaceId,
+            active,
+            tx,
+          ))
+        )
+          throw new PersonVmError('AUTHORIZATION_DENIED');
+        emptyAccount = true;
+      }
       let acknowledged: string | null = null;
       let dispatched = false;
       const checkLaunch = async () => {
@@ -265,6 +287,7 @@ export function createStageAAccountRuntime(input: {
           scope: { ...scope, assertCurrent: checkLaunch },
           attachedMount: mount,
           seal,
+          authorizeEmptyAccount,
         });
         if (
           command.executable !== 'node' ||
@@ -291,6 +314,9 @@ export function createStageAAccountRuntime(input: {
                 dispatched = true;
                 return dispatch(current);
               },
+              emptyAccount
+                ? (tx, current) => authorizeEmptyAccount(current, tx)
+                : undefined,
             );
             acknowledged = id;
             return id;
@@ -537,7 +563,7 @@ export function createStageAAccountRuntime(input: {
       if (exit.exitCode !== 0 || exit.timedOut) return unavailable();
       await scope.assertCurrent();
     },
-    async afterAccountPhysicalStart(binding, check, signal) {
+    async afterAccountPhysicalStart(binding, check, signal, context) {
       await check(signal);
       lifetime.throwIfAborted();
       const active = AbortSignal.any([
@@ -547,7 +573,7 @@ export function createStageAAccountRuntime(input: {
       ]);
       const operation = (async () => {
         for (;;) {
-          const result = await supervisor.acquire(binding, active);
+          const result = await supervisor.acquire(binding, active, context);
           active.throwIfAborted();
           if (result.kind === 'ready') return;
           if (result.kind !== 'waiting') return unavailable();
