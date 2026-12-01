@@ -68,6 +68,15 @@ export function bindEmployeeAntCollab(
     } catch {
       if (owns !== current || owns.signal.aborted) return;
       state = undefined;
+      publish();
+      if (wanted && !owns.signal.aborted) {
+        const restored = await readOrWrite(
+          owns.root.target,
+          undefined,
+          owns.signal,
+        ).catch(() => undefined);
+        if (owns === current && !owns.signal.aborted) state = restored;
+      }
     } finally {
       if (owns === current) {
         busy = false;
@@ -109,7 +118,7 @@ export function bindEmployeeAntCollab(
           return null;
         return (
           <Button
-            aria-pressed={active.state?.enabled === true}
+            aria-pressed={active.state?.enabled}
             disabled={active.busy}
             onClick={() => void load(Boolean(active.state))}
           >

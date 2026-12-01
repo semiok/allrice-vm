@@ -367,14 +367,10 @@ export function installAccountEmployeeToolGuard(
   ctx: Context,
   options?: {
     admitted: () => ReadonlyMap<string, ToolDefinition>;
-    antCollab?: {
-      definition(agent: Agent, name: string): ToolDefinition | undefined;
-      assertToolExecution(
-        agent: Agent,
-        name: string,
-        signal: AbortSignal,
-      ): Promise<void>;
-    };
+    antCollab?: Pick<
+      ReturnType<typeof createAccountAntCollab>,
+      'definition' | 'executeTool'
+    >;
     readCurrent: ReadCurrent;
     current: AsyncLocalStorage<ShellAuthority>;
     lifetime: AbortSignal;
@@ -419,13 +415,6 @@ export function installAccountEmployeeToolGuard(
       read.throwIfAborted();
       const active = AbortSignal.any([signal, revoked]);
       active.throwIfAborted();
-      if (access.ant)
-        await options.antCollab!.assertToolExecution(
-          access.agent,
-          exec.name,
-          active,
-        );
-      active.throwIfAborted();
       if (approved(exec)?.definition !== access.definition)
         throw Error(unavailable);
       const assertCurrent = async (readSignal: AbortSignal) => {
@@ -451,9 +440,19 @@ export function installAccountEmployeeToolGuard(
       exec.signal = active;
       let result;
       try {
-        result = shell
-          ? await options.current.run({ binding, signal: active }, next)
-          : await next();
+        result = access.ant
+          ? await options.antCollab!.executeTool(
+              access.agent,
+              exec.name,
+              active,
+              async (admitted) => {
+                exec.signal = admitted;
+                return next();
+              },
+            )
+          : shell
+            ? await options.current.run({ binding, signal: active }, next)
+            : await next();
       } finally {
         joined.abort();
         await supervision;
@@ -484,7 +483,7 @@ export async function installAccountEmployeeTools(
     lifetime: AbortSignal;
     antCollab?: Pick<
       ReturnType<typeof createAccountAntCollab>,
-      'definition' | 'assertToolExecution'
+      'definition' | 'executeTool'
     >;
   },
 ) {

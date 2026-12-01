@@ -157,14 +157,20 @@ function fixture(claimed = () => true) {
   const agents = new Map();
   const sessions = new Map();
   const teams = new Map();
+  const teamRelays = new Set();
   const delegations = observeDelegatedInputs(
     {
       on: (name, callback) => callbacks.set(name, callback),
       sessions,
-      get: (name) =>
-        name === 'agentTeams'
-          ? { tryMembership: (agent) => teams.get(agent) }
-          : undefined,
+      get(name) {
+        if (name === 'agentTeams')
+          return { tryMembership: (agent) => teams.get(agent) };
+        if (name === 'allriceAccountGuestReady')
+          return {
+            isAntRelay: (sender, recipient) =>
+              teamRelays.has(sender + ':' + recipient),
+          };
+      },
       agents: {
         get: (id) => agents.get(id),
         isOwnedBy: (id, parent) => agents.get(id)?.parent === parent,
@@ -234,6 +240,8 @@ function fixture(claimed = () => true) {
         delegations.claimed(agent.session, event.data, number)?.prompts,
       0,
       readDirect(agent.session),
+      (event, number) =>
+        delegations.isTeamRelay(agent.session, event.data, number),
     );
     return (
       origin && {
@@ -241,6 +249,7 @@ function fixture(claimed = () => true) {
         delegated: origin.delegated,
         ids: origin.prompts.map(({ requestId }) => requestId),
         inherited: origin.inherited.map(({ requestId }) => requestId),
+        ...(origin.teamRelay && { teamRelay: true }),
       }
     );
   }
@@ -251,6 +260,8 @@ function fixture(claimed = () => true) {
   }
   return {
     teams,
+    teamRelays,
+    antBusy: delegations.antBusy,
     agent,
     append,
     claimed: delegations.claimed,
@@ -379,7 +390,10 @@ it.each(['team', 'ordinary'])(
     const sender = f.createChild(root, 'sender');
     const receiver = f.createChild(root, 'receiver');
     f.teams.set(sender, { role: 'teammate', root });
-    if (kind === 'team') f.teams.set(receiver, { role: 'teammate', root });
+    if (kind === 'team') {
+      f.teams.set(receiver, { role: 'teammate', root });
+      f.teamRelays.add(sender.id + ':' + receiver.id);
+    }
     f.append(receiver, 'turn/end', { turn: 1 });
     f.append(receiver, 'turn/start', { turn: 2 });
     f.input(receiver, relay('sibling-relay', sender), 2);
@@ -388,6 +402,32 @@ it.each(['team', 'ordinary'])(
     );
   },
 );
+
+it('attributes a native Team relay that wakes its Lead to the original prompt', () => {
+  const f = fixture();
+  const lead = f.agent('lead');
+  f.openRoot(lead, 1, 'origin');
+  const child = f.createChild(lead, 'teammate');
+  f.teams.set(lead, { role: 'lead', root: lead });
+  f.teams.set(child, { role: 'teammate', root: lead });
+  f.teamRelays.add(child.id + ':' + lead.id);
+  f.emit('subagent/start', { id: child.id, runId: 'team', local: true });
+  expect(f.antBusy(lead.id)).toBe(true);
+  f.append(lead, 'turn/end', { turn: 1 });
+  f.append(lead, 'turn/start', { turn: 2 });
+  f.input(lead, relay('team-wake', child), 2);
+  expect(f.proof(lead, 2)).toEqual({
+    turn: 2,
+    delegated: true,
+    ids: ['origin'],
+    inherited: ['origin'],
+    teamRelay: true,
+  });
+  f.dispose(child);
+  expect(f.antBusy(lead.id)).toBe(true);
+  f.emit('subagent/end', { id: child.id, runId: 'team', local: true });
+  expect(f.antBusy(lead.id)).toBe(false);
+});
 
 it('allows a settlement notice only after its paired native activation ends', () => {
   const f = fixture();

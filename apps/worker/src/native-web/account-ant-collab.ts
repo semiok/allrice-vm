@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { TeamService } from '@deepseek-ai/dsh-experimental-agent-team';
@@ -16,9 +17,16 @@ type ToolAuthority = Readonly<{
     member: Agent,
     lead: Agent,
     signal: AbortSignal,
-  ): Promise<void>;
+  ): Promise<{ signal: AbortSignal; finish(): Promise<void> }>;
   signal: AbortSignal;
 }>;
+
+type TeamRelay = {
+  sender: string;
+  recipient: string;
+  signal: AbortSignal;
+  closed: boolean;
+};
 
 const defaultPreference = Object.freeze({ enabled: false, revision: 0 });
 const operationNames = [
@@ -47,6 +55,7 @@ function unavailable() {
 
 export type AntCollabStore = {
   get(id: string): AntCollabPreference | undefined;
+  reconcile(id: string): Promise<void>;
   compareAndSet(
     id: string,
     expectedRevision: number,
@@ -64,6 +73,7 @@ function attachAntTools(
   plugin: CordisPlugin,
   rootId: string,
   authority: ToolAuthority,
+  relay: AsyncLocalStorage<TeamRelay>,
   isEnabled: () => boolean,
 ) {
   const team = ctx.agentTeams;
@@ -131,7 +141,25 @@ function attachAntTools(
       requireMember(agent);
       const signal = AbortSignal.any([scopeSignal, request.signal]);
       signal.throwIfAborted();
-      return dispatch(() => team.sendMessage(agent, { ...request, signal }));
+      const recipient = team
+        .listMembers(agent)
+        .find(({ name }) => name === request.target);
+      if (!recipient) throw unavailable();
+      const proof = {
+        sender: agent.id,
+        recipient: recipient.id,
+        signal,
+        closed: false,
+      };
+      return dispatch(() =>
+        relay.run(proof, async () => {
+          try {
+            return await team.sendMessage(agent, { ...request, signal });
+          } finally {
+            proof.closed = true;
+          }
+        }),
+      );
     },
   };
   type Definitions = Map<string, ToolDefinition>;
@@ -179,12 +207,23 @@ function attachAntTools(
       if (!member(agent) || !isEnabled()) return;
       return definitions.get(agent)?.get(name);
     },
-    async assertExecution(agent: Agent, signal: AbortSignal) {
+    execute<T>(
+      agent: Agent,
+      signal: AbortSignal,
+      run: (active: AbortSignal) => Promise<T>,
+    ) {
       const { root } = requireMember(agent);
       const verified = AbortSignal.any([scopeSignal, signal]);
-      await authority.assertExecution(agent, root, verified);
-      verified.throwIfAborted();
-      requireMember(agent);
+      return dispatch(async () => {
+        const lease = await authority.assertExecution(agent, root, verified);
+        try {
+          lease.signal.throwIfAborted();
+          requireMember(agent);
+          return await run(lease.signal);
+        } finally {
+          await lease.finish();
+        }
+      });
     },
     close() {
       closing.abort();
@@ -210,9 +249,14 @@ export function createAccountAntCollab(
     ...authority,
     signal: AbortSignal.any([authority.signal, closing.signal]),
   };
+  const relay = new AsyncLocalStorage<TeamRelay>();
   const mounted = new Map<string, ReturnType<typeof attachAntTools>>();
   const pending = new Map<string, Promise<unknown>>();
-  const read = (rootId: string) => store.get(rootId) ?? defaultPreference;
+  const unknown = new Set<string>();
+  function read(rootId: string) {
+    if (unknown.has(rootId)) throw unavailable();
+    return store.get(rootId) ?? defaultPreference;
+  }
 
   async function serialize<T>(rootId: string, apply: () => Promise<T>) {
     const previous = pending.get(rootId);
@@ -234,7 +278,8 @@ export function createAccountAntCollab(
       plugin,
       rootId,
       active,
-      () => read(rootId).enabled,
+      relay,
+      () => !unknown.has(rootId) && read(rootId).enabled,
     );
     try {
       await scope.ready;
@@ -249,6 +294,11 @@ export function createAccountAntCollab(
 
   async function restore(rootId: string) {
     return serialize(rootId, async () => {
+      if (unknown.has(rootId)) {
+        await store.reconcile(rootId);
+        active.signal.throwIfAborted();
+        unknown.delete(rootId);
+      }
       if (read(rootId).enabled && !mounted.has(rootId)) await mount(rootId);
     });
   }
@@ -266,14 +316,21 @@ export function createAccountAntCollab(
       if (current.enabled === wanted.enabled) return current;
       const next = { enabled: wanted.enabled, revision: current.revision + 1 };
       const scope = wanted.enabled ? await mount(rootId) : mounted.get(rootId);
-      try {
-        caller.throwIfAborted();
-        await store.compareAndSet(rootId, current.revision, next);
-      } catch (error) {
+      if (caller.aborted) {
         if (wanted.enabled && scope) {
           mounted.delete(rootId);
           await scope.close();
         }
+        caller.throwIfAborted();
+      }
+      try {
+        await store.compareAndSet(rootId, current.revision, next);
+      } catch (error) {
+        // A backend can fail after replacing the record. Fence both directions
+        // until a fresh native-domain read and durable acknowledgement.
+        unknown.add(rootId);
+        mounted.delete(rootId);
+        await scope?.close();
         throw error;
       }
       if (!next.enabled && scope) {
@@ -289,22 +346,38 @@ export function createAccountAntCollab(
     read,
     set,
     restore,
+    isRelay(sender: string, recipient: string) {
+      const proof = relay.getStore();
+      return (
+        proof?.sender === sender &&
+        proof.recipient === recipient &&
+        !proof.closed &&
+        !proof.signal.aborted
+      );
+    },
     definition(agent: Agent, name: string) {
       const rootId = ctx.agentTeams.tryMembership(agent)?.root.id;
       return rootId ? mounted.get(rootId)?.definition(agent, name) : undefined;
     },
-    async assertToolExecution(agent: Agent, name: string, signal: AbortSignal) {
+    async executeTool<T>(
+      agent: Agent,
+      name: string,
+      signal: AbortSignal,
+      run: (active: AbortSignal) => Promise<T>,
+    ) {
       const rootId = ctx.agentTeams.tryMembership(agent)?.root.id;
       const scope = rootId ? mounted.get(rootId) : undefined;
       const definition = scope?.definition(agent, name);
       if (!scope || !definition || ctx.tools.get(name, agent) !== definition)
         throw unavailable();
-      await scope.assertExecution(agent, signal);
-      if (
-        scope.definition(agent, name) !== definition ||
-        ctx.tools.get(name, agent) !== definition
-      )
-        throw unavailable();
+      return scope.execute(agent, signal, (active) => {
+        if (
+          scope.definition(agent, name) !== definition ||
+          ctx.tools.get(name, agent) !== definition
+        )
+          throw unavailable();
+        return run(active);
+      });
     },
     async close() {
       closing.abort();

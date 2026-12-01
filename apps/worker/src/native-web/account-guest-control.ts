@@ -1,7 +1,7 @@
 import type { z as Zod } from 'zod';
 import { pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
-import { timingSafeEqual } from 'node:crypto';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import type {
   DEntryAccountHostKey,
@@ -34,6 +34,7 @@ import type AccountAttachmentStore from './account-attachment-store.js';
 type WriteCommand =
   | 'begin-a2-write'
   | 'finish-a2-write'
+  | 'finish-ant-collab'
   | 'begin-terminal-a2-write'
   | 'discard-terminal-a2-write'
   | 'begin-attachment'
@@ -372,55 +373,118 @@ export async function apply(ctx: Context, config: Configuration) {
     ).href
   );
   const { z } = nativeRequire('zod') as { z: typeof Zod };
-  const preferences = await ctx.storageDomain.open({
-    name: 'allrice-ant-collab',
-    version: 1,
-    tables: {
-      sessions: {
-        valueSchema: z.strictObject({
-          enabled: z.boolean(),
-          revision: z.int().nonnegative(),
-        }),
+  const openPreferences = () =>
+    ctx.storageDomain.open({
+      name: 'allrice-ant-collab',
+      version: 1,
+      tables: {
+        sessions: {
+          valueSchema: z.strictObject({
+            enabled: z.boolean(),
+            revision: z.int().nonnegative(),
+          }),
+        },
       },
-    },
-  });
-  const records = preferences.table('sessions');
+    });
+  let preferences = await openPreferences().catch(() => undefined);
+  // Reopening the shared file-backed domain and writes must not overlap.
+  const confirmed = new Map(preferences?.table('sessions').entries());
+  let stores = Promise.resolve();
+  function updatePreferences(write: () => Promise<void>) {
+    const result = stores.then(write);
+    stores = result.catch(() => {});
+    return result;
+  }
+  let readAntOrigin:
+    | ((id: string) => {
+        signal: AbortSignal;
+        rootSessionId: string;
+        requestId: string;
+        messageId: string;
+        cursor: number;
+      } | null)
+    | undefined;
+  let readAntBusy: ((lead?: string) => boolean) | undefined;
   const ant = createAccountAntCollab(
     ctx,
     teamTools,
     {
-      get: (id) => records.get(id) as AntCollabPreference | undefined,
-      async compareAndSet(id, expected, state) {
-        if ((records.get(id)?.revision ?? 0) !== expected)
-          throw Error('ANT_COLLAB_REVISION_CHANGED');
-        await records.put(id, state);
-      },
+      get: (id) => (preferences ? confirmed.get(id) : undefined),
+      compareAndSet: (id, expected, state) =>
+        updatePreferences(async () => {
+          if ((confirmed.get(id)?.revision ?? 0) !== expected)
+            throw Error('ANT_COLLAB_REVISION_CHANGED');
+          if (!preferences) throw Error('ANT_COLLAB_UNAVAILABLE');
+          await preferences.table('sessions').put(id, state);
+          confirmed.set(id, state);
+        }),
+      reconcile: (id) =>
+        updatePreferences(async () => {
+          await preferences?.close();
+          preferences = undefined;
+          preferences = await openPreferences();
+          const sessions = preferences.table('sessions');
+          const stored = sessions.get(id);
+          if (stored) {
+            await sessions.put(id, stored);
+            confirmed.set(id, stored);
+          } else {
+            confirmed.delete(id);
+          }
+        }),
     },
     {
       signal: closing.signal,
       async assertExecution(member, lead, signal) {
-        const response = await reverse(
-          'admit-ant-collab',
-          {
-            id: member.id,
-            lead: lead.id,
-          },
-          signal,
-        );
-        await response.body?.cancel();
-        signal.throwIfAborted();
-        if (!response.ok) throw Error('ANT_COLLAB_ADMISSION_REFUSED');
+        const proof = readAntOrigin?.(member.id);
+        if (!proof || proof.rootSessionId !== lead.id)
+          throw Error('ANT_COLLAB_ADMISSION_REFUSED');
+        const active = AbortSignal.any([signal, proof.signal]);
+        active.throwIfAborted();
+        const operationId = randomUUID();
+        const finish = () =>
+          submitAccountWriteReceipt(
+            (receiptSignal) =>
+              observeWrite(
+                'finish-ant-collab',
+                member.id,
+                operationId,
+                receiptSignal,
+              ),
+            closing.signal,
+          );
+        try {
+          const response = await reverse(
+            'admit-ant-collab',
+            {
+              id: member.id,
+              lead: lead.id,
+              operationId,
+              requestId: proof.requestId,
+              messageId: proof.messageId,
+              cursor: proof.cursor,
+            },
+            active,
+          );
+          await response.body?.cancel();
+          active.throwIfAborted();
+          if (!response.ok) throw Error('ANT_COLLAB_ADMISSION_REFUSED');
+          return { signal: active, finish };
+        } catch (error) {
+          await finish();
+          throw error;
+        }
       },
     },
   );
   ctx.on('agent/created', async ({ agent }) => {
     if (agent.session.header.parentSession === undefined)
-      await ant.restore(agent.id);
+      await ant.restore(agent.id).catch(() => {});
   });
   ctx.effect(() => async () => {
     closing.abort();
     await ant.close();
-    await preferences.close();
+    await preferences?.close();
   });
   const admitMemoryTools = await installAccountEmployeeTools(ctx, {
     antCollab: ant,
@@ -494,6 +558,11 @@ export async function apply(ctx: Context, config: Configuration) {
 
   const commands = {
     prove: async () => ({ host }),
+    'ant-busy': async (args: { lead?: string }) => {
+      if (args.lead !== undefined && typeof args.lead !== 'string')
+        throw Error('ANT_COLLAB_UNAVAILABLE');
+      return readAntBusy?.(args.lead) ?? true;
+    },
     'read-ant-collab': async (args: { id: string }, signal: AbortSignal) => {
       if (typeof args.id !== 'string') throw Error('ANT_COLLAB_UNAVAILABLE');
       const target = await readSession(args.id, signal);
@@ -967,6 +1036,20 @@ export async function apply(ctx: Context, config: Configuration) {
   });
   ctx.provide('allriceAccountGuestReady', {
     admitMemoryTools,
+    isAntRelay: ant.isRelay,
+    setAntProof(
+      read: NonNullable<typeof readAntOrigin>,
+      busy: NonNullable<typeof readAntBusy>,
+    ) {
+      readAntOrigin = read;
+      readAntBusy = busy;
+      return () => {
+        if (readAntOrigin === read) {
+          readAntOrigin = undefined;
+          readAntBusy = undefined;
+        }
+      };
+    },
     ...(config.modelSelection && { readModel }),
   });
   ctx.effect(() => () => closing.abort());

@@ -20,7 +20,13 @@ function fixture() {
     get: (name: string, agent: Agent) =>
       name === 'spawn_teammate' ? byAgent.get(agent) : undefined,
   });
-  const assertExecution = vi.fn(async () => {});
+  const finish = vi.fn(async () => {});
+  const assertExecution = vi.fn(
+    async (_agent: Agent, _lead: Agent, signal: AbortSignal) => ({
+      signal,
+      finish,
+    }),
+  );
   const spawnTeammate = vi.fn(async () => ({ member: 'spawned' }));
   const sendMessage = vi.fn(async () => ({ messageId: 'native-receipt' }));
   ctx.provide('agentTeams', {
@@ -28,6 +34,7 @@ function fixture() {
       live.has(agent) ? { root: agent, role: 'lead' } : undefined,
     spawnTeammate,
     sendMessage,
+    listMembers: () => [{ id: 'child', name: 'child' }],
     waitForChange(_agent: Agent, _timeout: number, signal: AbortSignal) {
       return new Promise((_, reject) => {
         signal.addEventListener('abort', () => reject(signal.reason), {
@@ -43,6 +50,7 @@ function fixture() {
       records.set(id, value);
     },
   );
+  const reconcile = vi.fn<(id: string) => Promise<void>>(async () => {});
   const generation = new AbortController();
   const service = createAccountAntCollab(
     ctx,
@@ -55,7 +63,7 @@ function fixture() {
         }
       },
     },
-    { get: (id) => records.get(id), compareAndSet },
+    { get: (id) => records.get(id), compareAndSet, reconcile },
     { assertExecution, signal: generation.signal },
   );
   const signals = {
@@ -77,8 +85,10 @@ function fixture() {
     a,
     b,
     assertExecution,
+    finish,
     byAgent,
     compareAndSet,
+    reconcile,
     records,
     generation,
     service,
@@ -106,17 +116,19 @@ describe('scoped native Ant Collaboration composition', () => {
         scope!.spawnTeammate(f.b, f.signals.spawn),
       ).rejects.toThrow();
       await expect(
-        f.service.assertToolExecution(
+        f.service.executeTool(
           f.b,
           'spawn_teammate',
           f.signals.spawn.signal,
+          async () => {},
         ),
       ).rejects.toThrow();
       expect(f.assertExecution).not.toHaveBeenCalled();
-      await f.service.assertToolExecution(
+      await f.service.executeTool(
         f.a,
         'spawn_teammate',
         f.signals.spawn.signal,
+        async () => {},
       );
       await expect(
         scope!.spawnTeammate(f.a, f.signals.spawn),
@@ -150,10 +162,11 @@ describe('scoped native Ant Collaboration composition', () => {
       ).rejects.toThrow();
       f.byAgent.set(f.a, {});
       await expect(
-        f.service.assertToolExecution(
+        f.service.executeTool(
           f.a,
           'spawn_teammate',
           f.signals.spawn.signal,
+          async () => {},
         ),
       ).rejects.toThrow();
       f.live.delete(f.a);
@@ -222,6 +235,71 @@ describe('scoped native Ant Collaboration composition', () => {
         f.service.set(f.a.id, { enabled: false, revision: 1 }),
       ).resolves.toEqual({ enabled: false, revision: 2 });
       await outcome;
+    } finally {
+      await f.service.close();
+    }
+  });
+  it('fences a lost disable acknowledgement until durable readback of the native preference', async () => {
+    const f = fixture();
+    try {
+      await f.service.set(f.a.id, { enabled: true, revision: 0 });
+      f.compareAndSet.mockRejectedValueOnce(Error('commit was not confirmed'));
+      await expect(
+        f.service.set(f.a.id, { enabled: false, revision: 1 }),
+      ).rejects.toThrow();
+      expect(() => f.service.read(f.a.id)).toThrow();
+      expect(f.service.definition(f.a, 'spawn_teammate')).toBeUndefined();
+      await expect(
+        f.service.executeTool(
+          f.a,
+          'spawn_teammate',
+          f.signals.spawn.signal,
+          async () => {},
+        ),
+      ).rejects.toThrow();
+      f.reconcile.mockImplementationOnce(async (id) => {
+        f.records.set(id, { enabled: false, revision: 2 });
+      });
+      await f.service.restore(f.a.id);
+      expect(f.service.read(f.a.id)).toEqual({ enabled: false, revision: 2 });
+      expect(f.service.definition(f.a, 'spawn_teammate')).toBeUndefined();
+    } finally {
+      await f.service.close();
+    }
+  });
+
+  it('holds disable until the admitted tool and its original write receipt are joined', async () => {
+    const f = fixture();
+    try {
+      await f.service.set(f.a.id, { enabled: true, revision: 0 });
+      let release!: () => void;
+      f.finish.mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            release = resolve;
+          }),
+      );
+      const invoked = vi.fn(async () => {});
+      const tool = f.service.executeTool(
+        f.a,
+        'spawn_teammate',
+        f.signals.spawn.signal,
+        invoked,
+      );
+      await vi.waitFor(() => expect(f.finish).toHaveBeenCalledOnce());
+      const completed = vi.fn();
+      const off = f.service
+        .set(f.a.id, { enabled: false, revision: 1 })
+        .then(completed);
+      await vi.waitFor(() =>
+        expect(f.service.read(f.a.id).enabled).toBe(false),
+      );
+      expect(completed).not.toHaveBeenCalled();
+      expect(invoked).toHaveBeenCalledOnce();
+      release();
+      await tool;
+      await off;
+      expect(completed).toHaveBeenCalledOnce();
     } finally {
       await f.service.close();
     }

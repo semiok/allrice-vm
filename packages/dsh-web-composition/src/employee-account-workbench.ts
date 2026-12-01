@@ -447,7 +447,21 @@ export function bindEmployeeAccountWorkbench(
       const selection = { getSnapshot: getSelected, subscribe };
       native.provide('allriceEmployeeAccountSelection', selection);
       if (port.antCollab)
-        bindEmployeeAntCollab(native, port.antCollab, selection);
+        bindEmployeeAntCollab(native, port.antCollab, {
+          subscribe,
+          getSnapshot() {
+            const root = activeRoot();
+            const id = nativeSelection.selected();
+            if (!root || !id) return null;
+            if (id === root.target.nativeSessionId) return selected;
+            const child = native.sessions.binding(id)?.session.getSnapshot()
+              .subagent?.address;
+            return child?.parentSessionId === root.target.nativeSessionId &&
+              child.childSessionId === id
+              ? selected
+              : null;
+          },
+        });
       if (port.loginSessionId) {
         bindEmployeeAccountPanels(native, port, selection);
         bindEmployeeAccountTaskQueue(native, port.loginSessionId, selection);

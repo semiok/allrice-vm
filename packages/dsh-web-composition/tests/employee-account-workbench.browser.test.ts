@@ -1468,7 +1468,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     signal: AbortSignal,
                   ) {
                     signal.throwIfAborted();
-                    if (!roots.some((root) => root.nativeSessionId === id))
+                    if (
+                      !directory.roots.some(
+                        (root) => root.nativeSessionId === id,
+                      )
+                    )
                       throw Error('Unexpected collaboration root');
                     const current = antPreferences.get(id) ?? {
                       enabled: false,
@@ -2313,25 +2317,46 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const nativeTeam = page.getByRole('button', {
             name: /智能体团队|Agent Team/,
           });
-          await antToggle.waitFor();
-          expect(await antToggle.getAttribute('aria-pressed')).toBe('false');
-          expect(await nativeTeam.count()).toBe(0);
-          await vi.waitFor(() => expect(antPreferences.size).toBe(0));
-          await antToggle.click();
-          await nativeTeam.waitFor({ state: 'visible' });
-          expect(await antToggle.getAttribute('aria-pressed')).toBe('true');
-          expect(antPreferences.get(roots[0]!.nativeSessionId)).toEqual({
-            enabled: true,
-            revision: 1,
-          });
-          expect(sockets).toEqual(['/api/v1/d-entry/account-mux']);
-          await antToggle.click();
-          await nativeTeam.waitFor({ state: 'hidden' });
-          expect(await antToggle.getAttribute('aria-pressed')).toBe('false');
-          expect(antPreferences.get(roots[0]!.nativeSessionId)).toEqual({
-            enabled: false,
-            revision: 2,
-          });
+          try {
+            await page
+              .getByRole('button', { name: '蚂蚁协作', pressed: false })
+              .waitFor();
+            expect(await antToggle.getAttribute('aria-pressed')).toBe('false');
+            expect(await nativeTeam.count()).toBe(0);
+            await vi.waitFor(() => expect(antPreferences.size).toBe(0));
+            await antToggle.click();
+            await nativeTeam.waitFor({ state: 'visible' });
+            expect(await antToggle.getAttribute('aria-pressed')).toBe('true');
+            expect(antPreferences.get(roots[0]!.nativeSessionId)).toEqual({
+              enabled: true,
+              revision: 1,
+            });
+            expect(sockets).toEqual(['/api/v1/d-entry/account-mux']);
+            await antToggle.click();
+            await nativeTeam.waitFor({ state: 'hidden' });
+            expect(await antToggle.getAttribute('aria-pressed')).toBe('false');
+            expect(antPreferences.get(roots[0]!.nativeSessionId)).toEqual({
+              enabled: false,
+              revision: 2,
+            });
+          } catch (cause) {
+            throw Error(
+              JSON.stringify({
+                calls: calls.filter(({ method }) =>
+                  method.startsWith('allrice-ant-collab/'),
+                ),
+                nativeTeamInProfile: state.bootstrap.profile.graph.entries.some(
+                  ({ id }) =>
+                    id === '@deepseek-ai/dsh-experimental-client-ui-agent-team',
+                ),
+                toggled: [...antPreferences.values()],
+                ui: await page.locator('body').ariaSnapshot(),
+                errors,
+                consoleErrors,
+              }),
+              { cause },
+            );
+          }
           await editor(roots[0]!).focus();
           await page.evaluate(() => window.__a6Observed!.openFiles());
           await visibleText(page, 'a-workspace-note.txt');

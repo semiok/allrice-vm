@@ -1849,6 +1849,29 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       ),
     ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
     expect(guest.accountMemoryPrompt).not.toHaveBeenCalled();
+    const wake = {
+      ...native,
+      sourceTurn: 2,
+      delegated: true,
+      inheritedPromptIndexes: [0],
+      prompts: [occurrence],
+    };
+    guest.readNativeAttemptFor.mockResolvedValue(wake);
+    await expect(
+      authorize(f.initial, selector, 'assistant', signal),
+    ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+    guest.readNativeAttemptFor.mockResolvedValue({
+      ...wake,
+      teamRootRelay: true,
+    });
+    const teamWake = await authorize(f.initial, selector, 'assistant', signal);
+    expect(teamWake.execution.runId).not.toBe(task.id);
+    expect(teamWake.context.sessionId).toBe(login.sessionId);
+    await expect(teamWake.assertAdmission(signal)).resolves.toBeUndefined();
+    guest.readNativeAttemptFor.mockResolvedValue({
+      ...native,
+      prompts: [occurrence],
+    });
     const admitted = await authorize(f.initial, selector, 'assistant', signal);
     expect(admitted.memoryPrompt).toBeUndefined();
     guest.readNativeAttemptFor.mockResolvedValue({

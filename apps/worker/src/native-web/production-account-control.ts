@@ -34,6 +34,7 @@ import {
   readDEntryEmployeeSessionOrigin,
   readDEntryEmployeeSessionRoot,
   readPersonVmWakeRoster,
+  readLockedDEntryTaskModelAdmission,
   recordDEntryA2Write,
   requireDEntryNativeIdentity,
   type DEntryAccountHostStore,
@@ -123,7 +124,12 @@ const reverseRequest = z.discriminatedUnion('command', [
   z.strictObject({
     command: z.literal('admit-ant-collab'),
     generation: z.uuid(),
-    args: z.strictObject({ id: nativeId, lead: nativeId }),
+    args: reverseWriteArgs.extend({
+      lead: nativeId,
+      requestId: nativeId,
+      messageId: nativeId,
+      cursor: z.int().nonnegative(),
+    }),
   }),
   z.strictObject({
     command: z.literal('register-child'),
@@ -141,7 +147,11 @@ const reverseRequest = z.discriminatedUnion('command', [
     args: reverseWriteArgs.extend({ issuedAt: z.int().positive() }),
   }),
   z.strictObject({
-    command: z.enum(['finish-a2-write', 'discard-terminal-a2-write']),
+    command: z.enum([
+      'finish-a2-write',
+      'finish-ant-collab',
+      'discard-terminal-a2-write',
+    ]),
     generation: z.uuid(),
     args: reverseWriteArgs,
   }),
@@ -374,6 +384,17 @@ export function createProductionStageAAccountControl(input: {
     return z.strictObject({ value: z.unknown() }).parse(raw).value;
   }
 
+  async function antBusy(
+    entry: Entry,
+    owner: NativeWebOwner,
+    signal: AbortSignal,
+    lead?: string,
+  ) {
+    return z
+      .boolean()
+      .parse(await call(entry, 'ant-busy', { lead }, signal, owner));
+  }
+
   function readInbox(
     entry: Entry,
     id: string,
@@ -572,7 +593,9 @@ export function createProductionStageAAccountControl(input: {
           state: complete ? 'known' : 'unknown',
           activeTurns: Number(work.has('turn') || work.has('goal')),
           activeJobs: Number(work.has('job') || work.has('schedule')),
-          activeSubtasks: Number(work.has('subagent')),
+          activeSubtasks: Number(
+            work.has('subagent') || (await antBusy(entry, owner, signal)),
+          ),
           pendingApprovals: 0,
         };
       },
@@ -1086,6 +1109,7 @@ export function createProductionStageAAccountControl(input: {
         quiet:
           activity.complete &&
           !activity.work.size &&
+          !(await antBusy(entry, owner, signal)) &&
           !catalog.some(({ status }) => status === 'active') &&
           entry.owner === owner &&
           offset + owner.nativeActivityRevision() === revision,
@@ -1357,7 +1381,11 @@ export function createProductionStageAAccountControl(input: {
           signal,
           task.nativeSessionId,
         );
-        if (!activity.complete || activity.work.size > 0)
+        if (
+          !activity.complete ||
+          activity.work.size > 0 ||
+          (await antBusy(entry, owner, signal, task.nativeSessionId))
+        )
           return { kind: 'unknown' };
         return {
           kind: fact.terminal,
@@ -1488,6 +1516,7 @@ export function createProductionStageAAccountControl(input: {
       if (!job || body.generation !== entry.host.generation) throw denied();
       const finishing =
         body.command === 'finish-a2-write' ||
+        body.command === 'finish-ant-collab' ||
         body.command === 'discard-terminal-a2-write' ||
         body.command === 'finish-attachment';
       const verify = async (active: AbortSignal) => {
@@ -1519,38 +1548,58 @@ export function createProductionStageAAccountControl(input: {
           await verify(active);
           if (body.command === 'admit-ant-collab') {
             if (!origin) throw denied();
-            const accepted = await input.store.withWriter(
-              entry.host,
-              async ({ tx }) => {
-                const root = await readDEntryEmployeeSessionRoot(
-                  tx,
-                  origin.binding,
-                );
-                if (!root || root.binding.nativeSessionId !== body.args.lead)
-                  throw denied();
-                await assertDEntryA2WriteOpen(tx, origin.binding);
-                const [activeTask] = await tx`
-                select q.id
-                from allrice_d_entry_task_queue q
-                join allrice_d_entry_account_execution_fences f
-                  on f.person_id=q.person_id and f.organization_id=q.organization_id
-                  and f.execution_id=q.id and f.generation=q.claim_generation
-                  and f.vm_id=q.vm_id and f.native_session_id=q.native_session_id
-                  and f.message_id=q.native_message_id and f.cursor=q.native_cursor
-                where q.person_id=${entry.host.personId} and q.organization_id=${entry.host.organizationId}
-                  and q.vm_id=${entry.host.vmId} and q.thread_id=${root.binding.threadId}
-                  and q.workspace_id=${root.binding.workspaceId} and q.employee_instance_id=${root.binding.employeeInstanceId}
-                  and q.native_session_id=${root.binding.nativeSessionId}
-                  and q.claim_generation=${entry.host.generation} and q.claim_epoch=${entry.host.leaseEpoch}
-                  and q.claim_instance_id=${entry.host.instanceId} and q.native_generation=${entry.host.generation}
-                  and q.native_epoch=${entry.host.leaseEpoch} and q.native_instance_id=${entry.host.instanceId}
-                  and q.state='running' and q.native_receipt_id is not null
-                  and f.stage in ('accepted','streaming') and f.superseded_by is null
-                for share of q,f`;
-                return Boolean(activeTask);
-              },
-            );
-            if (!accepted) throw denied();
+            const wanted = body.args;
+            await input.store.withWriter(entry.host, async ({ tx }) => {
+              await lockDEntryA2AttachmentOperation(tx, wanted.operationId);
+              active.throwIfAborted();
+              const root = await readDEntryEmployeeSessionRoot(
+                tx,
+                origin.binding,
+              );
+              if (!root || root.binding.nativeSessionId !== wanted.lead)
+                throw denied();
+              const task = await readLockedDEntryTaskModelAdmission(
+                tx,
+                entry.host,
+                root.binding,
+                'prompt',
+                wanted.messageId,
+                wanted.cursor,
+              );
+              if (
+                !task?.login_session_id ||
+                task.request_id !== wanted.requestId
+              )
+                throw denied();
+              const context: RequestContext = {
+                requestId: randomUUID(),
+                sessionId: task.login_session_id,
+                actor: { type: 'user', id: entry.host.personId },
+                organizationId: entry.host.organizationId,
+                workspaceId: root.binding.workspaceId,
+                memberships: [],
+                authenticatedAt: new Date().toISOString(),
+              };
+              await withDEntryBusinessAuthority(
+                {
+                  address: root.binding,
+                  host: entry.host,
+                  source: { kind: 'human', context },
+                },
+                active,
+                async (_scope, _tx, checked) => {
+                  checked.throwIfAborted();
+                  await recordDEntryA2Write(
+                    tx,
+                    entry.host,
+                    job.jobId,
+                    origin.binding,
+                    wanted.operationId,
+                  );
+                },
+                (use) => use(tx),
+              );
+            });
             await verify(active);
             response.writeHead(204).end();
             return;
@@ -1586,6 +1635,7 @@ export function createProductionStageAAccountControl(input: {
           }
           if (
             body.command === 'finish-a2-write' ||
+            body.command === 'finish-ant-collab' ||
             body.command === 'finish-attachment'
           ) {
             const attachment = body.command === 'finish-attachment';
@@ -1617,6 +1667,9 @@ export function createProductionStageAAccountControl(input: {
                   job.jobId,
                   id,
                   body.args.operationId,
+                  body.command === 'finish-ant-collab'
+                    ? 'possibly-committed'
+                    : undefined,
                 ),
               );
             }
@@ -1922,7 +1975,12 @@ export function createProductionStageAAccountControl(input: {
       signal,
       prior.nativeSessionId,
     );
-    if (!native.complete || native.work.size) return null;
+    if (
+      !native.complete ||
+      native.work.size ||
+      (await antBusy(entry, owner, signal, prior.nativeSessionId))
+    )
+      return null;
     // Terminal native state does not reconcile effects recorded elsewhere.
     // A5 must have settled the original Run and every related gateway attempt.
     const pending = await getDatabase().begin((tx) =>
