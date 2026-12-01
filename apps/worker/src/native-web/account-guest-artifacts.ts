@@ -21,6 +21,7 @@ export async function readStageAAccountGuestFiles(
     'linux-employee-seccomp.js',
   ];
   const workerModules = [
+    'account-ant-collab.js',
     'account-employee-tool-guard.js',
     'account-employee-workspaces.js',
     'account-guest-control.js',

@@ -1,4 +1,8 @@
-import { timingSafeEqual } from 'node:crypto';
+import type { Agent } from '@deepseek-ai/dsh-agent';
+import type { z as Zod } from 'zod';
+import { pathToFileURL } from 'node:url';
+import { createRequire } from 'node:module';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import type {
   DEntryAccountHostKey,
@@ -16,6 +20,8 @@ import {
 } from './account-employee-tool-guard.js';
 import type { AccountWorkspaceIdentity } from './account-employee-workspaces.js';
 import { createStageAAccountGuest } from './account-guest-runtime.js';
+import { createAccountAntCollab } from './account-ant-collab.js';
+import type { AntCollabPreference } from './account-ant-collab.js';
 import { assertNativeEmployeeAgent } from './employee-session-native.js';
 import {
   activatePendingAccountRecovery,
@@ -38,6 +44,7 @@ import {
 type WriteCommand =
   | 'begin-a2-write'
   | 'finish-a2-write'
+  | 'finish-ant-collab'
   | 'begin-terminal-a2-write'
   | 'discard-terminal-a2-write'
   | 'begin-attachment'
@@ -47,6 +54,8 @@ type WriteCommand =
 export const name = 'allrice-account-guest-control';
 export const inject = [
   'agentPresets',
+  'agentTeams',
+  'storageDomain',
   'agents',
   'attachments',
   'connection',
@@ -58,6 +67,7 @@ export const inject = [
   'shellEnv',
   'subprocess',
   'systemPrompt',
+  'subagents',
   'tools',
   'userQuestions',
   'workingDirectory',
@@ -226,13 +236,19 @@ export async function apply(ctx: Context, config: Configuration) {
     throw Error('D_ENTRY_ACCOUNT_GUEST_PROVIDER_UNAVAILABLE');
 
   function reverse(
-    command: 'read-session' | 'read-model' | 'register-child' | WriteCommand,
+    command:
+      | 'read-session'
+      | 'read-model'
+      | 'register-child'
+      | 'admit-ant-collab'
+      | WriteCommand,
     args: object,
     signal: AbortSignal,
   ) {
     // A2 joins still need to settle the original receipt during retirement.
     const active =
       command === 'finish-a2-write' ||
+      command === 'finish-ant-collab' ||
       command === 'finish-attachment' ||
       command === 'discard-terminal-a2-write'
         ? signal
@@ -369,7 +385,199 @@ export async function apply(ctx: Context, config: Configuration) {
       );
     },
   });
+  const nativeRequire = createRequire(config.cliPath);
+  const teamTools = await import(
+    pathToFileURL(
+      nativeRequire.resolve('@deepseek-ai/dsh-experimental-tool-agent-team'),
+    ).href
+  );
+  const { z } = nativeRequire('zod') as { z: typeof Zod };
+  const openPreferences = () =>
+    ctx.storageDomain.open({
+      name: 'allrice-ant-collab',
+      version: 1,
+      tables: {
+        sessions: {
+          valueSchema: z.strictObject({
+            enabled: z.boolean(),
+            revision: z.int().nonnegative(),
+          }),
+        },
+      },
+    });
+  let preferences = await openPreferences().catch(() => undefined);
+  // Reopening the shared file-backed domain and writes must not overlap.
+  const confirmed = new Map(preferences?.table('sessions').entries());
+  let stores = Promise.resolve();
+  function updatePreferences(write: () => Promise<void>) {
+    const result = stores.then(write);
+    stores = result.catch(() => {});
+    return result;
+  }
+  let readAntOrigin:
+    | ((id: string) => {
+        signal: AbortSignal;
+        rootSessionId: string;
+        requestId: string;
+        messageId: string;
+        cursor: number;
+      } | null)
+    | undefined;
+  let readAntBusy:
+    ((lead?: string) => { busy: boolean; revision: number }) | undefined;
+  let readAntChildren: ((lead: string) => readonly SessionId[]) | undefined;
+  let drainAntChildren:
+    | ((
+        lead: string,
+        drain: (ids: readonly SessionId[]) => Promise<void>,
+      ) => Promise<void>)
+    | undefined;
+  const families = new Map<string, Set<() => Promise<void>>>();
+  const pendingFamilyJoins = new Set<Promise<void>>();
+
+  async function finishFamily(lead: Agent, finish: () => Promise<void>) {
+    if (!readAntChildren || !readAntBusy)
+      throw Error('ANT_COLLAB_JOIN_UNCONFIRMED');
+    if (!readAntChildren(lead.id).length) {
+      if (readAntBusy(lead.id).busy) throw Error('ANT_COLLAB_JOIN_UNCONFIRMED');
+      return finish();
+    }
+    const owned = families.get(lead.id);
+    if (owned) {
+      owned.add(finish);
+      return;
+    }
+    const receipts = new Set([finish]);
+    families.set(lead.id, receipts);
+    const join = (async () => {
+      let withdrawing = false;
+      try {
+        for (;;) {
+          if (!readAntChildren || !readAntBusy || !drainAntChildren)
+            throw Error('ANT_COLLAB_JOIN_UNCONFIRMED');
+          const children = readAntChildren(lead.id);
+          if (!children.length) {
+            if (readAntBusy(lead.id).busy)
+              throw Error('ANT_COLLAB_JOIN_UNCONFIRMED');
+            break;
+          }
+          if (!withdrawing) {
+            const allowed =
+              !closing.signal.aborted &&
+              (await readSession(lead.id, AbortSignal.timeout(700)).catch(
+                () => null,
+              ));
+            withdrawing = !allowed;
+          }
+          if (withdrawing) {
+            // Rejection cannot settle a receipt, even if the native
+            // registry stops showing the activation afterward.
+            await drainAntChildren(lead.id, (ids) =>
+              ctx.subagents.drainChildren(lead, ids),
+            );
+          }
+          await delay(250, undefined, { ref: false });
+        }
+      } finally {
+        families.delete(lead.id);
+      }
+      await Promise.allSettled([...receipts].map((complete) => complete()));
+    })();
+    pendingFamilyJoins.add(join);
+    void join
+      .catch(() => ctx.logger.warn('Native Team activation join unconfirmed'))
+      .finally(() => pendingFamilyJoins.delete(join));
+  }
+  const ant = createAccountAntCollab(
+    ctx,
+    teamTools,
+    {
+      get: (id) => (preferences ? confirmed.get(id) : undefined),
+      compareAndSet: (id, expected, state) =>
+        updatePreferences(async () => {
+          if ((confirmed.get(id)?.revision ?? 0) !== expected)
+            throw Error('ANT_COLLAB_REVISION_CHANGED');
+          if (!preferences) throw Error('ANT_COLLAB_UNAVAILABLE');
+          await preferences.table('sessions').put(id, state);
+          confirmed.set(id, state);
+        }),
+      reconcile: (id) =>
+        updatePreferences(async () => {
+          await preferences?.close();
+          preferences = undefined;
+          preferences = await openPreferences();
+          const sessions = preferences.table('sessions');
+          const stored = sessions.get(id);
+          if (stored) {
+            await sessions.put(id, stored);
+            confirmed.set(id, stored);
+          } else {
+            confirmed.delete(id);
+          }
+        }),
+    },
+    {
+      signal: closing.signal,
+      async assertExecution(member, lead, signal, name) {
+        const proof = readAntOrigin?.(member.id);
+        if (!proof || proof.rootSessionId !== lead.id)
+          throw Error('ANT_COLLAB_ADMISSION_REFUSED');
+        const active = AbortSignal.any([signal, proof.signal]);
+        active.throwIfAborted();
+        const operationId = randomUUID();
+        const finish = () =>
+          submitAccountWriteReceipt(
+            (receiptSignal) =>
+              observeWrite(
+                'finish-ant-collab',
+                member.id,
+                operationId,
+                receiptSignal,
+              ),
+            closing.signal,
+          );
+        try {
+          const response = await reverse(
+            'admit-ant-collab',
+            {
+              id: member.id,
+              lead: lead.id,
+              operationId,
+              requestId: proof.requestId,
+              messageId: proof.messageId,
+              cursor: proof.cursor,
+            },
+            active,
+          );
+          await response.body?.cancel();
+          active.throwIfAborted();
+          if (!response.ok) throw Error('ANT_COLLAB_ADMISSION_REFUSED');
+          return {
+            signal: active,
+            finish:
+              name === 'spawn_teammate' || name === 'send_message'
+                ? () => finishFamily(lead, finish)
+                : finish,
+          };
+        } catch (error) {
+          await finish();
+          throw error;
+        }
+      },
+    },
+  );
+  ctx.on('agent/created', async ({ agent }) => {
+    if (agent.session.header.parentSession === undefined)
+      await ant.restore(agent.id).catch(() => {});
+  });
+  ctx.effect(() => async () => {
+    closing.abort();
+    await ant.close();
+    await Promise.allSettled(pendingFamilyJoins);
+    await preferences?.close();
+  });
   const admitMemoryTools = await installAccountEmployeeTools(ctx, {
+    antCollab: ant,
     modules: await loadAccountEmployeeToolModules(config.cliPath),
     plugins: config.plugins,
     linux: guest.linux,
@@ -442,12 +650,47 @@ export async function apply(ctx: Context, config: Configuration) {
     prove: async () => ({
       host,
       providers:
+        readAntBusy &&
         hasAccountTerminalProvider(ctx) &&
         typeof (ctx.attachments as AccountAttachmentStore).publish ===
           'function'
           ? accountGuestProviderProof
           : null,
     }),
+    'ant-busy': async (args: { lead?: string }) => {
+      if (args.lead !== undefined && typeof args.lead !== 'string')
+        throw Error('ANT_COLLAB_UNAVAILABLE');
+      if (!readAntBusy) throw Error('ANT_COLLAB_UNAVAILABLE');
+      return readAntBusy(args.lead);
+    },
+    'read-ant-collab': async (args: { id: string }, signal: AbortSignal) => {
+      if (typeof args.id !== 'string') throw Error('ANT_COLLAB_UNAVAILABLE');
+      const target = await readSession(args.id, signal);
+      if (!target || target.binding.parentNativeSessionId !== null)
+        throw Error('ANT_COLLAB_UNAVAILABLE');
+      await ant.restore(args.id);
+      signal.throwIfAborted();
+      if (!preferences) throw Error('ANT_COLLAB_UNAVAILABLE');
+      return ant.read(args.id);
+    },
+    'set-ant-collab': async (
+      args: { id: string; state: AntCollabPreference },
+      signal: AbortSignal,
+    ) => {
+      if (typeof args.id !== 'string') throw Error('ANT_COLLAB_UNAVAILABLE');
+      const target = await readSession(args.id, signal);
+      if (
+        !preferences ||
+        !target ||
+        target.binding.parentNativeSessionId !== null
+      )
+        throw Error('ANT_COLLAB_UNAVAILABLE');
+      const state = z
+        .strictObject({ enabled: z.boolean(), revision: z.int().nonnegative() })
+        .parse(args.state);
+      signal.throwIfAborted();
+      return ant.set(args.id, state, signal);
+    },
     'workspace-enroll': (args: AccountWorkspaceIdentity, signal: AbortSignal) =>
       guest.enrollEmployee(args, signal),
     workspace: (args: { id: string }, signal: AbortSignal) =>
@@ -971,6 +1214,26 @@ export async function apply(ctx: Context, config: Configuration) {
   });
   ctx.provide('allriceAccountGuestReady', {
     admitMemoryTools,
+    isAntRelay: ant.isRelay,
+    setAntProof(
+      read: NonNullable<typeof readAntOrigin>,
+      busy: NonNullable<typeof readAntBusy>,
+      children: NonNullable<typeof readAntChildren>,
+      drain: NonNullable<typeof drainAntChildren>,
+    ) {
+      readAntOrigin = read;
+      readAntBusy = busy;
+      readAntChildren = children;
+      drainAntChildren = drain;
+      return () => {
+        if (readAntOrigin === read) {
+          readAntOrigin = undefined;
+          readAntBusy = undefined;
+          readAntChildren = undefined;
+          drainAntChildren = undefined;
+        }
+      };
+    },
     async deliveryRoot(id: string, signal: AbortSignal) {
       const current = await readSession(id, signal);
       const binding = current?.binding;

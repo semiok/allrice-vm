@@ -1993,21 +1993,71 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       ),
     ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
     expect(guest.accountMemoryPrompt).not.toHaveBeenCalled();
+    const wake = {
+      ...native,
+      sourceTurn: 2,
+      delegated: true,
+      inheritedPromptIndexes: [0],
+      prompts: [occurrence],
+    };
+    const adoptedObservation = {
+      request: null,
+      human: {
+        occurrence,
+        kind: 'ordinary-human-message',
+        sequence: 0,
+        digest: 'sha256:' + '1'.repeat(64),
+      },
+      proofState: 'adopted',
+    } as const;
+    guest.readNativeAttemptFor.mockResolvedValue(wake);
+    await expect(
+      authorize(f.initial, selector, 'assistant', signal),
+    ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+    guest.readNativeAttemptFor.mockResolvedValue({
+      ...wake,
+      teamRootRelay: true,
+      observation: adoptedObservation,
+    });
+    const teamWake = await authorize(f.initial, selector, 'assistant', signal);
+    expect(teamWake.execution.runId).not.toBe(task.id);
+    expect(teamWake.context.sessionId).toBe(login.sessionId);
+    expect(teamWake.memoryPrompt).toBeUndefined();
+    expect(guest.accountMemoryPrompt).not.toHaveBeenCalled();
+    await expect(teamWake.assertAdmission(signal)).resolves.toBeUndefined();
+    const writeTeamFrame = vi.fn(async () => {});
+    const dispatchTeamFrame = (tx: TransactionSql) =>
+      withDEntryAccountFirstModelDispatch(
+        teamWake.context,
+        f.a,
+        signal,
+        writeTeamFrame,
+        tx,
+        () => teamWake.lockAdmission(signal, tx),
+      );
+    await isolated.db.begin(dispatchTeamFrame);
+    const rollbackTeamClaim = Error('restore original Team task claim');
+    await expect(
+      isolated.db.begin(async (tx) => {
+        await tx`update allrice_d_entry_task_queue
+          set claim_id=${randomUUID()} where id=${task.id}`;
+        await expect(dispatchTeamFrame(tx)).rejects.toMatchObject({
+          code: 'AUTHORIZATION_DENIED',
+        });
+        throw rollbackTeamClaim;
+      }),
+    ).rejects.toBe(rollbackTeamClaim);
+    expect(writeTeamFrame).toHaveBeenCalledOnce();
+    guest.readNativeAttemptFor.mockResolvedValue({
+      ...native,
+      prompts: [occurrence],
+    });
     const admitted = await authorize(f.initial, selector, 'assistant', signal);
     expect(admitted.memoryPrompt).toBeUndefined();
     guest.readNativeAttemptFor.mockResolvedValue({
       ...native,
       prompts: [occurrence],
-      observation: {
-        request: null,
-        human: {
-          occurrence,
-          kind: 'ordinary-human-message',
-          sequence: 0,
-          digest: 'sha256:' + '1'.repeat(64),
-        },
-        proofState: 'adopted',
-      },
+      observation: adoptedObservation,
     });
     const withMemory = await authorize(
       f.initial,
@@ -2075,6 +2125,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     await expect(binding.assertCanIssue(signal)).rejects.toMatchObject({
       code: 'authorization_denied',
     });
+    await expect(isolated.db.begin(dispatchTeamFrame)).rejects.toMatchObject({
+      code: 'authorization_denied',
+    });
+    expect(writeTeamFrame).toHaveBeenCalledOnce();
   });
 
   it.each(['schedule', 'mixed'] as const)(

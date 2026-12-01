@@ -156,10 +156,21 @@ function fixture(claimed = () => true) {
   const callbacks = new Map();
   const agents = new Map();
   const sessions = new Map();
+  const teams = new Map();
+  const teamRelays = new Set();
   const delegations = observeDelegatedInputs(
     {
       on: (name, callback) => callbacks.set(name, callback),
       sessions,
+      get(name) {
+        if (name === 'agentTeams')
+          return { tryMembership: (agent) => teams.get(agent) };
+        if (name === 'allriceAccountGuestReady')
+          return {
+            isAntRelay: (sender, recipient) =>
+              teamRelays.has(sender + ':' + recipient),
+          };
+      },
       agents: {
         get: (id) => agents.get(id),
         isOwnedBy: (id, parent) => agents.get(id)?.parent === parent,
@@ -229,6 +240,8 @@ function fixture(claimed = () => true) {
         delegations.claimed(agent.session, event.data, number)?.prompts,
       0,
       readDirect(agent.session),
+      (event, number) =>
+        delegations.isTeamRelay(agent.session, event.data, number),
     );
     return (
       origin && {
@@ -236,6 +249,7 @@ function fixture(claimed = () => true) {
         delegated: origin.delegated,
         ids: origin.prompts.map(({ requestId }) => requestId),
         inherited: origin.inherited.map(({ requestId }) => requestId),
+        ...(origin.teamRelay && { teamRelay: true }),
       }
     );
   }
@@ -245,6 +259,10 @@ function fixture(claimed = () => true) {
     emit('agent/disposed', { agent });
   }
   return {
+    teams,
+    teamRelays,
+    antBusy: delegations.antBusy,
+    drainAntChildren: delegations.drainAntChildren,
     agent,
     append,
     claimed: delegations.claimed,
@@ -363,6 +381,104 @@ it('binds an inbox relay to its accepted sender origin when the child resumes la
   f.input(child, { id: 'later', source: { kind: 'user' } }, 3);
   expect(f.proof(child, 3)).toBeNull();
 });
+
+it.each(['team', 'ordinary'])(
+  'requires actual native membership for a %s sibling relay',
+  (kind) => {
+    const f = fixture();
+    const root = f.agent('root');
+    f.openRoot(root, 1, 'origin');
+    const sender = f.createChild(root, 'sender');
+    const receiver = f.createChild(root, 'receiver');
+    f.teams.set(sender, { role: 'teammate', root });
+    if (kind === 'team') {
+      f.teams.set(receiver, { role: 'teammate', root });
+      f.teamRelays.add(sender.id + ':' + receiver.id);
+    }
+    f.append(receiver, 'turn/end', { turn: 1 });
+    f.append(receiver, 'turn/start', { turn: 2 });
+    f.input(receiver, relay('sibling-relay', sender), 2);
+    expect(f.proof(receiver, 2)?.ids).toEqual(
+      kind === 'team' ? ['origin'] : undefined,
+    );
+  },
+);
+
+it.each(['completed', 'model-error', 'ambiguous-error', 'missing-disposal'])(
+  'attributes a native Team relay that wakes its Lead to the original prompt and tracks %s teardown',
+  (outcome) => {
+    const f = fixture();
+    const lead = f.agent('lead');
+    f.openRoot(lead, 1, 'origin');
+    const child = f.createChild(lead, 'teammate');
+    f.teams.set(lead, { role: 'lead', root: lead });
+    f.teams.set(child, { role: 'teammate', root: lead });
+    f.teamRelays.add(child.id + ':' + lead.id);
+    f.emit('subagent/start', { id: child.id, runId: 'team', local: true });
+    expect(f.antBusy(lead.id)).toMatchObject({ busy: true });
+    f.append(lead, 'turn/end', { turn: 1 });
+    f.append(lead, 'turn/start', { turn: 2 });
+    f.input(lead, relay('team-wake', child), 2);
+    expect(f.proof(lead, 2)).toEqual({
+      turn: 2,
+      delegated: true,
+      ids: ['origin'],
+      inherited: ['origin'],
+      teamRelay: true,
+    });
+    if (outcome !== 'missing-disposal') f.dispose(child);
+    expect(f.antBusy(lead.id)).toMatchObject({ busy: true });
+    f.emit('subagent/end', {
+      id: child.id,
+      runId: 'team',
+      local: true,
+      stopReason: outcome.endsWith('-error') ? 'error' : 'completed',
+      ...(outcome === 'model-error' && {
+        lastAssistantMessage: [{ type: 'text', text: 'partial model output' }],
+      }),
+    });
+    expect(f.antBusy(lead.id)).toEqual({
+      busy: outcome === 'missing-disposal' || outcome === 'ambiguous-error',
+      revision: 2,
+    });
+  },
+);
+
+it.each([true, false])(
+  'uses the exact native drain result (success=%s) to settle an ambiguous child end',
+  async (success) => {
+    const f = fixture();
+    const lead = f.agent('lead');
+    const child = f.createChild(lead, 'teammate');
+    f.teams.set(child, { role: 'teammate', root: lead });
+    f.emit('subagent/start', { id: child.id, runId: 'team', local: true });
+    const native = Promise.withResolvers();
+    const draining = f.drainAntChildren(lead.id, (ids) => {
+      expect(ids).toEqual([child.id]);
+      return native.promise;
+    });
+    f.dispose(child);
+    f.emit('subagent/end', {
+      id: child.id,
+      runId: 'team',
+      local: true,
+      stopReason: 'error',
+    });
+    expect(f.antBusy(lead.id).busy).toBe(true);
+    if (success) {
+      native.resolve();
+      await draining;
+    } else {
+      native.reject(Error('native teardown failed'));
+      await expect(draining).rejects.toThrow('native teardown failed');
+      await f.drainAntChildren(lead.id, () => {
+        throw Error('no exact activation');
+      });
+    }
+    expect(f.antBusy(lead.id).busy).toBe(!success);
+    expect(f.antBusy('other').busy).toBe(false);
+  },
+);
 
 it('allows a settlement notice only after its paired native activation ends', () => {
   const f = fixture();

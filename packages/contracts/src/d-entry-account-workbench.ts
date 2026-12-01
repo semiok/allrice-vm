@@ -15,8 +15,8 @@ import { z } from 'zod';
  * workspace file operations are separate from conversation attachments. */
 export const accountPreviewMaxBytes = 32 * 1024 * 1024;
 
-export const accountNativeProfileRestrictions = Object.freeze(
-  [
+export const accountNativeProfileRestrictions = Object.freeze([
+  ...[
     'bash-sandbox',
     'workspace-changes',
     'file-reference-local',
@@ -26,7 +26,20 @@ export const accountNativeProfileRestrictions = Object.freeze(
     'cordis-client-runner',
     'ui-cordis',
   ].map((id) => Object.freeze({ id, disabled: true })),
-);
+  // Keep the two stock controls for ordinary agents as Host defaults. Native
+  // Team tools can shadow them only in an enrolled Agent's own scope.
+  { id: 'tool-subagent-control', disabled: false },
+  { id: 'tool-subagent-list-agents', disabled: false },
+  {
+    insert: [
+      { id: 'agent-team', name: '@deepseek-ai/dsh-experimental-agent-team' },
+      {
+        id: 'ui-agent-team',
+        name: '@deepseek-ai/dsh-experimental-client-ui-agent-team',
+      },
+    ],
+  },
+]);
 
 const employeeVersion = z.object({
   id: UuidSchema,
@@ -139,10 +152,25 @@ const inlineImagePrompt = z
   })
   .passthrough();
 
+export const accountAntCollabStateSchema = z.strictObject({
+  enabled: z.boolean(),
+  revision: z.int().nonnegative(),
+});
+
+export const accountAntCollabEndpointSchema = z.enum([
+  'allrice-ant-collab/read',
+  'allrice-ant-collab/set',
+]);
+
+export const accountRpcEndpointSchema = z.union([
+  accountAntCollabEndpointSchema,
+  DEntryPageUnarySchema,
+]);
+
 export const accountRpcSchema = z
   .strictObject({
     accountId: UuidSchema,
-    endpoint: DEntryPageUnarySchema,
+    endpoint: accountRpcEndpointSchema,
     envelope: z.string().max(accountPromptMaxEnvelopeBytes),
   })
   .refine(({ endpoint, envelope }) => {
