@@ -32,6 +32,8 @@ export const integrationShards = {
     'business',
   ],
 };
+export const standaloneBrowserPartitionStep =
+  'Verify complete browser partitions including both standalone shards';
 const previousBrowserShards = [
   ...layoutShards,
   'standalone',
@@ -52,11 +54,7 @@ export function shardsForGate(gate, job) {
     return undefined;
   }
   if (gate === 'tenant-workbench-browser') {
-    if (
-      names.includes(
-        'Verify complete browser partitions including both standalone shards',
-      )
-    )
+    if (names.includes(standaloneBrowserPartitionStep))
       return integrationShards[gate];
     if (names.includes('Verify complete browser and PostgreSQL partitions'))
       return integrationShards[gate]
@@ -273,13 +271,39 @@ export function verifyStandalonePartitions(attempt, files, inventory) {
         ? [expected, ...inventory.standalone]
         : [expected];
     const batches = verifyBrowserBatches(attempt, files, shard, planned);
-    const native = batches.filter((batch) => batch.group === 'browser');
+    const collected = batches.filter((batch) => batch.group === 'browser');
     if (
-      native.length !== 1 ||
-      native[0].shard !== shard ||
-      JSON.stringify(native[0].expected) !== JSON.stringify(expected)
+      collected.length !== 1 ||
+      collected[0].shard !== shard ||
+      JSON.stringify(collected[0].expected) !== JSON.stringify(expected)
     )
       throw Error('Unexpected standalone browser assignment: ' + shard);
+    for (const path of batchesForShard(
+      'tenant-workbench-browser',
+      shard,
+      attempt,
+      files,
+    )) {
+      const batch = files[path + 'batch.json'];
+      const report = files[path + 'vitest.json'];
+      const prefix = batch.root + '/';
+      if (
+        typeof batch.root !== 'string' ||
+        !batch.root.startsWith('/') ||
+        report?.success !== true ||
+        !Array.isArray(report.testResults) ||
+        JSON.stringify(
+          report.testResults
+            .map((test) =>
+              typeof test?.name === 'string' && test.name.startsWith(prefix)
+                ? test.name.slice(prefix.length)
+                : null,
+            )
+            .sort(),
+        ) !== JSON.stringify(batch.expected)
+      )
+        throw Error('Mismatched standalone Vitest files: ' + path);
+    }
   }
 }
 

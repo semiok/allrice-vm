@@ -18,8 +18,13 @@ import {
   integrationShards,
   shardArtifact,
   shardsForGate,
+  standaloneBrowserPartitionStep,
 } from './ci-shard-evidence.mjs';
-import { validationShard } from './ci-test-partitions.mjs';
+import {
+  standaloneShard,
+  standaloneShards,
+  validationShard,
+} from './ci-test-partitions.mjs';
 import { gates, summarize } from './nightly-ci-summary.mjs';
 
 const sha = 'a'.repeat(40);
@@ -149,8 +154,7 @@ it('requires separately archived evidence from every exact-head shard', () => {
         .steps.push({
           name: {
             validate: 'Verify complete validate partitions',
-            'tenant-workbench-browser':
-              'Verify complete browser partitions including both standalone shards',
+            'tenant-workbench-browser': standaloneBrowserPartitionStep,
             'developer-bootstrap': 'Verify complete bootstrap partitions',
           }[gate]!,
           number: 1,
@@ -190,6 +194,71 @@ it('requires separately archived evidence from every exact-head shard', () => {
       );
     }
     if (gate === 'tenant-workbench-browser') {
+      const plan = {
+        head: sha,
+        additions: {
+          browser: [
+            'apps/web/app/chatflow/brand-media.browser.test.ts',
+            'apps/web/app/chatflow/field-focus.browser.test.ts',
+          ],
+        },
+        standalone: [
+          ['carrier.test.ts'],
+          ['credentials.test.ts'],
+          ['history.test.ts'],
+        ],
+      };
+      Object.assign(collection.files, { 'inventory.json': plan });
+      expect(summarize(data).evidenceProblems).toContain(
+        `${gate}: Incomplete standalone-a browser batches`,
+      );
+      for (const shard of standaloneShards) {
+        const artifact = shardArtifact(gate, shard, 1);
+        const automatic = plan.additions.browser.filter(
+          (file) => standaloneShard(file) === shard,
+        );
+        const expected =
+          shard === 'standalone-a'
+            ? [automatic, ...plan.standalone]
+            : [automatic];
+        Object.assign(collection.files, {
+          [artifact + '/shard-manifest.json']: {
+            head: sha,
+            batches: expected.map((_, index) => `explicit-${123 + index}`),
+          },
+        });
+        expected.forEach((paths, index) => {
+          const prefix = artifact + `/explicit-${123 + index}/`;
+          Object.assign(
+            collection.files,
+            Object.fromEntries(
+              files.map(([path, value]) => [
+                prefix + path.split('/').at(-1),
+                value,
+              ]),
+            ),
+            {
+              [prefix + 'batch.json']: {
+                head: sha,
+                expected: paths,
+                root: '/checkout',
+                partial: false,
+                shard,
+                group: index === 0 ? 'browser' : null,
+              },
+              [prefix + 'vitest.json']: {
+                success: true,
+                testResults: paths.map((path) => ({
+                  name: '/checkout/' + path,
+                  assertionResults: [
+                    { fullName: 'suite case', status: 'passed' },
+                  ],
+                })),
+              },
+            },
+          );
+        });
+      }
       expect(summarize(data)).toMatchObject({
         status: 'failure',
         evidenceComplete: false,

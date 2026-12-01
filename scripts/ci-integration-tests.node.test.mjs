@@ -194,9 +194,14 @@ it('requires both standalone partitions and all three original explicit batches'
     batches.forEach((expected, index) => {
       evidence[`${prefix}/batch-${index}/batch.json`] = {
         expected,
+        root: '/checkout',
         shard,
         partial: false,
         group: index === 0 ? 'browser' : null,
+      };
+      evidence[`${prefix}/batch-${index}/vitest.json`] = {
+        success: true,
+        testResults: expected.map((name) => ({ name: '/checkout/' + name })),
       };
     });
   }
@@ -211,6 +216,18 @@ it('requires both standalone partitions and all three original explicit batches'
     /Unexpected standalone browser assignment/,
   );
   b.shard = 'standalone-b';
+  const reportPath =
+    'ci-shard-tenant-workbench-browser-standalone-b-1/batch-0/vitest.json';
+  const original = evidence[reportPath];
+  evidence[reportPath] =
+    evidence[
+      'ci-shard-tenant-workbench-browser-standalone-a-1/batch-0/vitest.json'
+    ];
+  assert.throws(
+    () => verifyStandalonePartitions(1, evidence, plan),
+    /Mismatched standalone Vitest files/,
+  );
+  evidence[reportPath] = original;
   const a =
     evidence[
       'ci-shard-tenant-workbench-browser-standalone-a-1/shard-manifest.json'
