@@ -3,6 +3,8 @@ import { on } from 'node:events';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Duplex } from 'node:stream';
 import {
+  DEntryDelegationStatusRequestSchema,
+  DEntryDelegationStatusSchema,
   DEntrySelectionInputSchema,
   DEntrySessionChangeResultSchema,
   accountAttachmentBinary,
@@ -60,6 +62,7 @@ const inputs = {
     selection: DEntrySelectionInputSchema,
   }),
   status: accountStatusSchema.extend({ organizationId }),
+  delegation: DEntryDelegationStatusRequestSchema.extend({ organizationId }),
   'first-entry': accountFirstEntryRequest.extend({ organizationId }),
   retire: accountStatusSchema.extend({ organizationId }),
   select: accountSelectSchema.extend({ organizationId }),
@@ -89,6 +92,11 @@ export interface DEntryAccountDocument {
     context: RequestContext,
     signal: AbortSignal,
   ): Promise<DEntryAccountDirectory>;
+  delegationStatus?(
+    context: RequestContext,
+    id: string,
+    signal: AbortSignal,
+  ): Promise<z.infer<typeof DEntryDelegationStatusSchema>>;
   select(
     context: RequestContext,
     input: z.infer<typeof accountSelectSchema>,
@@ -513,6 +521,15 @@ export function createDEntryAccountWorkbenchHandlers(
         const result = directory(await document.directory(login, active));
         await current(active);
         json(response, result);
+      } else if (operation === 'delegation') {
+        const { id, workspaceId } = inputs.delegation.parse(body);
+        if (workspaceId !== document.scope.workspaceId) throw denied();
+        if (!document.delegationStatus) throw unavailable();
+        const status = DEntryDelegationStatusSchema.parse(
+          await document.delegationStatus(login, id, active),
+        );
+        await current(active);
+        json(response, status);
       } else if (operation === 'select') {
         const { accountId, selection, operationId } = inputs.select.parse(body);
         const input = { accountId, selection, operationId };

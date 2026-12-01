@@ -1,4 +1,6 @@
 import {
+  DEntryDelegationStatusRequestSchema,
+  DEntryDelegationStatusSchema,
   DEntrySelectionInputSchema,
   UuidSchema,
   accountAttachmentBinary,
@@ -164,6 +166,21 @@ export async function controlAccountWorkbench(
           throw new DataAccessError('authorization_denied');
         const applied = await requestAccountWorkbench(input, operation, fields);
         return reply(new Response(null, { status: applied.status }));
+      }
+      case 'delegation': {
+        const fields = DEntryDelegationStatusRequestSchema.parse(
+          await request.json(),
+        );
+        if (
+          input.context.workspaceId &&
+          input.context.workspaceId !== fields.workspaceId
+        )
+          throw new DataAccessError('authorization_denied');
+        const status = await readDEntryWorkerJson(
+          await requestAccountWorkbench(input, operation, fields),
+          DEntryDelegationStatusSchema.parse,
+        );
+        return reply(Response.json(status));
       }
       case 'status': {
         const fields = accountStatusSchema.parse(await request.json());

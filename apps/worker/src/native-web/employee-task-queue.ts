@@ -165,7 +165,7 @@ export function createEmployeeTaskDispatcher(input: {
     )
       throw new DataAccessError('authorization_denied');
     const { binding, preset } = origin;
-    if (!checkpoint && task.source === 'prompt') {
+    if (!checkpoint && task.source !== 'schedule') {
       if (!task.loginSessionId)
         throw new DataAccessError('authorization_denied');
       // All authority comes from the original live login row and A1's current

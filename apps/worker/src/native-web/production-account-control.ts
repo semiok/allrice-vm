@@ -11,6 +11,8 @@ import {
 } from './account-model-selection.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
+  DEntryDelegationOriginSchema,
+  DEntryDelegationStatusSchema,
   DEntryEmployeeSessionBindingSchema,
   sameDEntryAccountHost,
   sameDEntryAccountVm,
@@ -24,8 +26,10 @@ import {
   dEntryBusinessRootDigest,
   finishDEntryA2Write,
   getDatabase,
+  getEmployeeInstance,
   hasUnsettledDEntryRootEffects,
   lockDEntryA2AttachmentOperation,
+  openDEntryAccountThread,
   pinDEntryEmployeeSession,
   readContentPrincipal,
   readCurrentPersonVmWakeEmployee,
@@ -34,6 +38,7 @@ import {
   readPersonVmWakeRoster,
   recordDEntryA2Write,
   requireDEntryNativeIdentity,
+  requireDEntryDelegationIssuer,
   type DEntryAccountHostStore,
   type DEntryTaskClaim,
   withDEntryBusinessAuthority,
@@ -106,7 +111,24 @@ const reverseWriteArgs = z.strictObject({
   id: nativeId,
   operationId: z.uuid(),
 });
+const delegationRequest = z.discriminatedUnion('operation', [
+  z.strictObject({ operation: z.literal('list') }),
+  z.strictObject({
+    operation: z.literal('delegate'),
+    employeeInstanceId: z.uuid(),
+    instructions: z.string().trim().min(1).max(1000),
+  }),
+]);
 const reverseRequest = z.discriminatedUnion('command', [
+  z.strictObject({
+    command: z.literal('delegate'),
+    generation: z.uuid(),
+    args: z.strictObject({
+      id: nativeId,
+      callId: nativeId,
+      request: delegationRequest,
+    }),
+  }),
   z.strictObject({
     command: z.literal('read-session'),
     generation: z.uuid(),
@@ -328,6 +350,222 @@ export function createProductionStageAAccountControl(input: {
       readCurrentPersonVmWakeEmployee(tx, entry.host, row.employeeInstanceId),
     );
     return employee?.workspaceId === row.workspaceId ? origin : null;
+  }
+
+  async function delegate(
+    entry: Entry,
+    id: string,
+    callId: string,
+    request: z.infer<typeof delegationRequest>,
+    signal: AbortSignal,
+  ) {
+    const { host, guest, owner } = entry;
+    if (!guest?.enrollEmployee || !owner) throw unavailable();
+    const issuer = await input.store.withWriter(host, async ({ tx }) => {
+      const [running] = await tx<{ id: string }[]>`
+        select id from allrice_d_entry_task_queue
+        where person_id=${host.personId} and organization_id=${host.organizationId}
+          and vm_id=${host.vmId} and native_session_id=${id} and source='prompt'
+          and state='running' and claim_generation=${host.generation}
+        for share`;
+      if (!running) throw denied();
+      const proof = { runId: running.id, nativeSessionId: id, callId };
+      const current = await requireDEntryDelegationIssuer(tx, host, proof);
+      return { ...current, proof };
+    });
+    if (request.operation === 'list') {
+      const colleagues = await getDatabase().begin(async (tx) => {
+        const roster = await readCurrentPersonVmWakeRoster(tx, host, signal);
+        if (!roster) throw unavailable();
+        const visible = [];
+        for (const employee of roster.entries) {
+          if (employee.employeeInstanceId === issuer.binding.employeeInstanceId)
+            continue;
+          const context = {
+            ...issuer.context,
+            workspaceId: employee.workspaceId,
+          };
+          if (!(await readContentPrincipal(context, tx, true))?.writable)
+            continue;
+          const { id, profile } = await getEmployeeInstance(
+            context,
+            employee.employeeInstanceId,
+            tx,
+          );
+          visible.push({ id, name: profile.name });
+        }
+        return visible;
+      });
+      signal.throwIfAborted();
+      return { colleagues };
+    }
+    const target = await getDatabase().begin((tx) =>
+      readCurrentPersonVmWakeEmployee(tx, host, request.employeeInstanceId),
+    );
+    if (
+      !target ||
+      target.employeeInstanceId === issuer.binding.employeeInstanceId
+    )
+      throw denied();
+    const context = { ...issuer.context, workspaceId: target.workspaceId };
+    // Stable on the verified source Run and tool invocation, independent of
+    // the model-selected recipient. A conflicting replay cannot fork a thread.
+    const digest = createHash('sha256')
+      .update(
+        JSON.stringify(['allrice-delegation', issuer.proof.runId, callId]),
+      )
+      .digest();
+    const requestId = digest.toString('hex');
+    digest[6] = (digest[6]! & 0x0f) | 0x80;
+    digest[8] = (digest[8]! & 0x3f) | 0x80;
+    const hex = digest.toString('hex', 0, 16);
+    const operationId = [
+      hex.slice(0, 8),
+      hex.slice(8, 12),
+      hex.slice(12, 16),
+      hex.slice(16, 20),
+      hex.slice(20),
+    ].join('-');
+    const selection = await openDEntryAccountThread(
+      context,
+      {
+        workspaceId: target.workspaceId,
+        employeeInstanceId: target.employeeInstanceId,
+      },
+      operationId,
+      signal,
+    );
+    const identity = await requireDEntryNativeIdentity(context, selection);
+    const nativeWorkspaceId = await guest.enrollEmployee(
+      context,
+      identity,
+      signal,
+    );
+    const root = await createEmployeeSessionAuthority(
+      guest.sessions,
+      host,
+      true,
+    ).open(
+      context,
+      host,
+      {
+        ...selection,
+        personId: host.personId,
+        organizationId: host.organizationId,
+        vmId: host.vmId,
+        nativeWorkspaceId,
+        cwd: '/work/employees/' + selection.employeeInstanceId,
+      },
+      signal,
+    );
+    const task = await taskRuntime(entry, guest, owner).enqueueDelegation(
+      root.nativeSessionId,
+      {
+        requestId,
+        input: {
+          delegation: issuer.proof,
+          request: {
+            sessionId: root.nativeSessionId,
+            requestId,
+            mode: 'queue',
+            content: [{ type: 'text', text: request.instructions }],
+          },
+        },
+      },
+      signal,
+    );
+    return { delegationId: task.id, state: task.state };
+  }
+
+  async function delegationStatus(
+    entry: Entry,
+    owner: NativeWebOwner,
+    context: RequestContext,
+    id: string,
+    signal: AbortSignal,
+  ) {
+    const { host } = entry;
+    async function read() {
+      return input.store.withWriter(host, async ({ tx }) => {
+        const [row] = await tx<
+          {
+            id: string;
+            state: string;
+            native_session_id: string;
+            workspace_id: string;
+            employee_instance_id: string;
+            thread_id: string;
+            request_id: string;
+            native_message_id: string | null;
+            input: { delegation: unknown };
+          }[]
+        >`
+          select q.id,q.state,q.native_session_id,q.workspace_id,q.employee_instance_id,
+            q.thread_id,q.request_id,q.native_message_id,q.input
+          from allrice_d_entry_task_queue q
+          where q.id=${id} and q.source='delegation' and q.vm_id=${host.vmId}
+            and q.organization_id=${host.organizationId} and q.person_id=${host.personId}
+          for share`;
+        if (!row) throw denied();
+        const proof = DEntryDelegationOriginSchema.parse(row.input.delegation);
+        const issuer = await readDEntryEmployeeSessionOrigin(
+          address(entry, proof.nativeSessionId),
+          tx,
+        );
+        if (!issuer || issuer.binding.workspaceId !== context.workspaceId)
+          throw denied();
+        for (const target of [
+          issuer.binding,
+          {
+            workspaceId: row.workspace_id,
+            employeeInstanceId: row.employee_instance_id,
+            threadId: row.thread_id,
+          },
+        ]) {
+          const current = { ...context, workspaceId: target.workspaceId };
+          if (!(await readContentPrincipal(current, tx, true))?.writable)
+            throw denied();
+          await getEmployeeInstance(current, target.employeeInstanceId, tx);
+          const [thread] = await tx`select id from allrice_chat_sessions
+            where id=${target.threadId} and organization_id=${host.organizationId}
+              and workspace_id=${target.workspaceId} and owner_id=${host.personId}
+              and employee_instance_id=${target.employeeInstanceId}
+              and visibility='private' and archived_at is null for share`;
+          if (!thread) throw denied();
+        }
+        return row;
+      });
+    }
+    const row = await read();
+    let result: string | null = null;
+    if (row.state === 'succeeded' && row.native_message_id) {
+      result = z
+        .string()
+        .max(2048)
+        .nullable()
+        .parse(
+          await call(
+            entry,
+            'read-delegation-result',
+            {
+              id: row.native_session_id,
+              messageId: row.native_message_id,
+              requestId: row.request_id,
+            },
+            signal,
+            owner,
+          ),
+        );
+      await read();
+    }
+    return DEntryDelegationStatusSchema.parse({
+      id: row.id,
+      state: row.state,
+      workspaceId: row.workspace_id,
+      employeeInstanceId: row.employee_instance_id,
+      threadId: row.thread_id,
+      ...(result !== null && { result }),
+    });
   }
 
   function withAccountSessionAuthority<T>(
@@ -1175,13 +1413,21 @@ export function createProductionStageAAccountControl(input: {
     const verify = (signal: AbortSignal) => assertCarrier(entry, owner, signal);
     const nativeInbox: DEntryTaskNativeInbox = {
       async send(task, signal) {
-        if (task.source !== 'prompt' || !task.attempt || !owner.modelAdapterId)
+        if (
+          task.source === 'schedule' ||
+          !task.attempt ||
+          !owner.modelAdapterId
+        )
           throw unavailable();
         const binding = await taskOrigin(entry, task);
         const prompt = TYPERT_REMOTE.methods['session/prompt']
           .input({ strict: true })
           .create()
-          .parse(task.input);
+          .parse(
+            task.source === 'delegation'
+              ? { request: task.input.request }
+              : task.input,
+          );
         const files = prompt.request.content.filter(
           (part) => part.type === 'file',
         );
@@ -1324,8 +1570,8 @@ export function createProductionStageAAccountControl(input: {
           task.nativeSessionId,
           {
             messageId: attempt.messageId,
-            source: task.source,
-            ...(task.source === 'prompt' && { requestId: task.requestId }),
+            source: task.source === 'schedule' ? 'schedule' : 'prompt',
+            ...(task.source !== 'schedule' && { requestId: task.requestId }),
           },
           signal,
           owner,
@@ -1663,6 +1909,19 @@ export function createProductionStageAAccountControl(input: {
           const latest = await currentOrigin(entry, id);
           if (!latest) throw denied();
           let value = latest.binding;
+          if (body.command === 'delegate') {
+            const receipt = await delegate(
+              entry,
+              id,
+              body.args.callId,
+              body.args.request,
+              active,
+            );
+            await verify(active);
+            response.writeHead(200, { 'content-type': 'application/json' });
+            response.end(JSON.stringify(receipt));
+            return;
+          }
           if (body.command === 'read-model') {
             const adapter = entry.adapter;
             const option = adapter?.accountModelSelection;
@@ -2155,6 +2414,22 @@ export function createProductionStageAAccountControl(input: {
             if (grant.begin) await Promise.allSettled([grant.begin]);
             else uploads.delete(operationId);
           }
+        },
+        async delegationStatus(
+          context: RequestContext,
+          id: string,
+          signal: AbortSignal,
+        ) {
+          await assertCurrent(context, signal);
+          const status = await delegationStatus(
+            entry,
+            owner,
+            context,
+            id,
+            signal,
+          );
+          await assertCurrent(context, signal);
+          return status;
         },
         task: taskRuntime(entry, guest, owner),
         assertCurrent,

@@ -2,15 +2,18 @@ import { randomUUID } from 'node:crypto';
 import type { Sql, TransactionSql } from 'postgres';
 import {
   D_ENTRY_DEFAULT_ACTIVE_TASK_LIMIT,
+  DEntryDelegationOriginSchema,
   DEntryTaskActiveLimitSchema,
   DEntryTaskEnqueueSchema,
   DEntryTaskQueueCursorSchema,
   DEntryTaskQueueViewSchema,
   UuidSchema,
+  type DEntryAccountHostKey,
   type DEntryEmployeeSessionAddress,
   type DEntryEmployeeSessionBinding,
   type DEntryTaskEnqueue,
   type DEntryTaskQueueState,
+  type DEntryTaskSource,
   type RequestContext,
 } from '@allrice/contracts';
 import type { PersonVmBinding } from '@allrice/person-vm';
@@ -21,9 +24,10 @@ import { hasUnsettledDEntryRootEffects } from './d-entry-business-authority.ts';
 import { assertDEntryCutoverAdmission } from './d-entry-account-cutover.ts';
 import { readDEntryEmployeeSessionOrigin } from './d-entry-employee-session.ts';
 import { DataAccessError } from './data.ts';
+import { requireDEntryDelegationIssuer } from './d-entry-delegation.ts';
 import { getEmployeeInstance } from './employees/employee-instances.ts';
 
-type Source = 'prompt' | 'schedule';
+type Source = DEntryTaskSource;
 type Row = {
   id: string;
   position: string;
@@ -764,6 +768,40 @@ export function createDEntryTaskQueue(
             binding.employeeInstanceId,
             tx,
           );
+          return context.sessionId;
+        },
+        signal,
+      );
+    },
+
+    enqueueDelegation(
+      host: DEntryAccountHostKey,
+      address: DEntryEmployeeSessionAddress,
+      input: DEntryTaskEnqueue,
+      signal: AbortSignal,
+    ) {
+      const origin = DEntryDelegationOriginSchema.parse(input.input.delegation);
+      return enqueue(
+        address,
+        input,
+        'delegation',
+        async (tx, binding) => {
+          await assertDEntryAccountHostWriter(tx, host, options.requireCutover);
+          const issuer = await requireDEntryDelegationIssuer(tx, host, origin);
+          if (
+            binding.vmId !== host.vmId ||
+            binding.organizationId !== host.organizationId ||
+            binding.personId !== host.personId ||
+            binding.employeeInstanceId === issuer.binding.employeeInstanceId
+          )
+            return deny();
+          const context = {
+            ...issuer.context,
+            workspaceId: binding.workspaceId,
+          };
+          if (!(await readContentPrincipal(context, tx, true))?.writable)
+            return deny();
+          await getEmployeeInstance(context, binding.employeeInstanceId, tx);
           return context.sessionId;
         },
         signal,

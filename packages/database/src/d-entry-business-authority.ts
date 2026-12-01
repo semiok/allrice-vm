@@ -7,6 +7,7 @@ import {
   type DEntryEmployeeSessionAddress,
   type DEntryEmployeeSessionBinding,
   type DEntryIdentity,
+  type DEntryDelegationOrigin,
   type EmployeeFileMentionPin,
   type StorageObject,
   type RequestContext,
@@ -50,6 +51,12 @@ export type DEntryExecutionSubject =
 export type DEntryBusinessSource =
   | Readonly<{ kind: 'human'; context: RequestContext }>
   | Readonly<{ kind: 'resume'; runId: string }>
+  | Readonly<{
+      kind: 'delegation';
+      loginSessionId: string;
+      executionId: string;
+      issuer: DEntryDelegationOrigin;
+    }>
   | Readonly<{
       kind: 'child';
       parentSessionId: string;
@@ -121,6 +128,7 @@ type RunOrigin = {
   employee: DEntryEmployeeBusinessOrigin;
   source:
     | { kind: 'human'; loginSessionId: string }
+    | Extract<DEntryBusinessSource, { kind: 'delegation' }>
     | {
         kind: 'child';
         parentRunId: string;
@@ -333,11 +341,31 @@ export async function withDEntryBusinessAuthority<T>(
       if (source.kind === 'schedule-admission' && !source.occurrenceId)
         return deny();
     }
+    const loginSessionId =
+      source.kind === 'human'
+        ? source.context.sessionId
+        : source.kind === 'delegation'
+          ? source.loginSessionId
+          : undefined;
+    if (source.kind === 'delegation') {
+      if (session.parentNativeSessionId !== null) return deny();
+      const [delivery] = await tx`
+        select id from allrice_d_entry_task_queue
+        where id=${source.executionId} and source='delegation'
+          and person_id=${session.personId} and organization_id=${session.organizationId}
+          and workspace_id=${session.workspaceId} and employee_instance_id=${session.employeeInstanceId}
+          and vm_id=${session.vmId} and thread_id=${session.threadId}
+          and native_session_id=${session.nativeSessionId}
+          and login_session_id=${source.loginSessionId}
+          and input->'delegation'=${tx.json(source.issuer)}
+        for share`;
+      if (!delivery) return deny();
+    }
     const principal: ContentIdentity = {
       actor: { type: 'user', id: session.personId },
       organizationId: session.organizationId,
       workspaceId: session.workspaceId,
-      ...(source.kind === 'human' && { sessionId: source.context.sessionId }),
+      sessionId: loginSessionId,
     };
     if (!(await readContentPrincipal(principal, tx, true))?.writable)
       return deny();
@@ -386,9 +414,26 @@ export async function withDEntryBusinessAuthority<T>(
       session,
       rootNativeSessionId: root.binding.nativeSessionId,
     };
+    async function assertDelegatedLogin(old: RunOrigin) {
+      if (
+        old.source.kind === 'delegation' &&
+        !(
+          await readContentPrincipal(
+            {
+              ...principal,
+              sessionId: old.source.loginSessionId,
+            },
+            tx,
+            true,
+          )
+        )?.writable
+      )
+        return deny();
+    }
     if (source.kind === 'resume') {
       const old = await readRunOrigin(tx, source.runId, session, true);
       if (!sameOrigin(origin, old.employee)) return deny();
+      await assertDelegatedLogin(old);
       const [ledger] = await tx<{ unsettled: boolean }[]>`
         select ${unsettledDEntryModelAttempts(
           tx,
@@ -411,6 +456,7 @@ export async function withDEntryBusinessAuthority<T>(
       const old = await readRunOrigin(tx, source.parentRunId, session, false);
       if (!sameOrigin({ ...origin, session: parent.binding }, old.employee))
         return deny();
+      await assertDelegatedLogin(old);
       if (!source.inheritedRequestIds.length) return deny();
       const [accepted] = await tx`
         select id from allrice_run_events

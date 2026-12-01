@@ -463,6 +463,7 @@ export async function installAccountEmployeeTools(
     writes: AccountEmployeeWriteObservation;
     readCurrent: ReadCurrent;
     lifetime: AbortSignal;
+    delegationTool?: ToolDefinition;
   },
 ) {
   const current = new AsyncLocalStorage<ShellAuthority>();
@@ -515,6 +516,13 @@ export async function installAccountEmployeeTools(
       // dynamic service subscription so the dependency cannot deadlock startup.
       ctx.inject(['schedule'], (scope) => mount(scope, pkg, names));
     } else await mount(ctx, pkg, names);
+  }
+  if (input.delegationTool) {
+    const tool = input.delegationTool;
+    if (ctx.tools.get(tool.name)) throw Error(unavailable);
+    ctx.tools.register(tool);
+    if (ctx.tools.get(tool.name) !== tool) throw Error(unavailable);
+    admitted.set(tool.name, tool);
   }
   return function admitMemoryTools(tools: readonly ToolDefinition[]) {
     const names = [

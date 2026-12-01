@@ -14,6 +14,8 @@ import {
   readPlatformModelSettings,
   readDEntrySessionArchivePage,
   requireDEntryAccountSessionChangeRoot,
+  recordDEntryBusinessRunOrigin,
+  withDEntryBusinessAuthority,
   createDEntryTaskQueue,
   createEmployeeInstance,
   createSession,
@@ -426,6 +428,146 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     expect(await a.finish()).toBe(true);
     expect(await f.state(a.task.id)).toBe('succeeded');
     expect(await stage()).toEqual([{ stage: 'finished' }]);
+  });
+
+  it('queues a colleague at quota one and bills the independently admitted B Session', async () => {
+    const f = await setup();
+    await openModelGate();
+    const { db } = isolated;
+    const queue = createDEntryTaskQueue(db, f.hostStore);
+    await queue.configureAccount(f.initial.personId, 1);
+    const a = await f.prompt(f.a);
+    const admit = async () => {
+      const reserved = (await queue.reserve(f.initial))!;
+      const armed = (await queue.arm(f.initial, reserved, 'dispatch'))!;
+      const observed = acceptance(armed);
+      expect(await queue.accepted(f.initial, armed, observed)).toBe(true);
+      return { armed, observed };
+    };
+    const parent = await admit();
+    expect(parent.armed.id).toBe(a.id);
+    const issuer = {
+      runId: a.id,
+      nativeSessionId: f.a.nativeSessionId,
+      callId: randomUUID(),
+    };
+    const submit = {
+      requestId: randomUUID(),
+      input: { delegation: issuer, request: { content: [] } },
+    };
+    // A queue receipt alone cannot authorize a tool invocation.
+    await expect(
+      queue.enqueueDelegation(f.initial, f.b, submit, signal),
+    ).rejects.toMatchObject({ code: 'authorization_denied' });
+    await db`insert into allrice_runs (id,organization_id,workspace_id,owner_id,state,execution_spec)
+      values (${a.id},${f.initial.organizationId},${f.a.workspaceId},${f.initial.personId},'running','{}')`;
+    await db`insert into allrice_d_entry_business_run_origins (run_id,origin)
+      values (${a.id},${db.json({
+        employee: { session: f.a, rootNativeSessionId: f.a.nativeSessionId },
+        source: { kind: 'human', loginSessionId: f.context.sessionId },
+      })})`;
+    await expect(
+      queue.enqueueDelegation(f.initial, f.a, submit, signal),
+    ).rejects.toMatchObject({ code: 'authorization_denied' });
+    const target = await queue.enqueueDelegation(
+      f.initial,
+      f.b,
+      submit,
+      signal,
+    );
+    expect(target.state).toBe('queued');
+    expect(
+      await queue.enqueueDelegation(f.initial, f.b, submit, signal),
+    ).toEqual(target);
+    await expect(
+      queue.enqueueDelegation(
+        f.initial,
+        f.b,
+        {
+          ...submit,
+          input: { ...submit.input, request: { content: ['different'] } },
+        },
+        signal,
+      ),
+    ).rejects.toThrow('D_ENTRY_TASK_REQUEST_CONFLICT');
+    expect(await queue.reserve(f.initial)).toBeNull();
+    expect(await f.state(a.id)).toBe('running');
+    // A returns and settles before B can acquire the sole permit.
+    await db`update allrice_runs set state='succeeded' where id=${a.id}`;
+    expect(
+      await queue.terminal(
+        f.initial,
+        parent.armed,
+        'succeeded',
+        parent.observed.receiptId,
+        parent.observed,
+      ),
+    ).toBe(true);
+    const child = await admit();
+    expect(child.armed).toMatchObject({
+      id: target.id,
+      employeeInstanceId: f.b.employeeInstanceId,
+      nativeSessionId: f.b.nativeSessionId,
+      source: 'delegation',
+      loginSessionId: f.context.sessionId,
+    });
+    expect(
+      await queue.readModelAdmission(
+        f.initial,
+        f.b,
+        'prompt',
+        child.observed.messageId,
+        child.observed.cursor,
+      ),
+    ).toBeNull();
+    expect(
+      await queue.readModelAdmission(
+        f.initial,
+        f.b,
+        'delegation',
+        child.observed.messageId,
+        child.observed.cursor,
+      ),
+    ).toMatchObject({ id: target.id });
+
+    // Retiring A after B's acceptance leaves B current and independently billed.
+    await db`update allrice_chat_sessions set archived_at=clock_timestamp() where id=${f.a.threadId}`;
+    const source = {
+      kind: 'delegation',
+      issuer,
+      loginSessionId: f.context.sessionId,
+      executionId: target.id,
+    } as const;
+    const request = { address: f.b, host: f.initial, source };
+    await withDEntryBusinessAuthority(request, signal, async (scope, tx) => {
+      expect(scope.origin.session.preset).toEqual(f.b.preset);
+      expect(scope.memoryScope.instanceId).toBe(f.b.employeeInstanceId);
+      await tx`insert into allrice_runs (id,organization_id,workspace_id,owner_id,state,execution_spec)
+        values (${target.id},${f.initial.organizationId},${f.b.workspaceId},${f.initial.personId},'running',${tx.json(
+          {
+            generation: '4.0',
+            employeeInstanceId: f.b.employeeInstanceId,
+            threadId: f.b.threadId,
+            vmId: f.b.vmId,
+            rootSessionId: f.b.nativeSessionId,
+          },
+        )})`;
+      await recordDEntryBusinessRunOrigin(tx, scope, target.id, source);
+    });
+    expect(
+      await db`select origin from allrice_d_entry_business_run_origins where run_id=${target.id}`,
+    ).toMatchObject([
+      {
+        origin: {
+          source,
+          employee: { session: { employeeInstanceId: f.b.employeeInstanceId } },
+        },
+      },
+    ]);
+    await revokeSession(f.login.token);
+    await expect(
+      withDEntryBusinessAuthority(request, signal, async () => {}),
+    ).rejects.toMatchObject({ code: 'authorization_denied' });
   });
 
   it('shares N across employees and schedules, admits the oldest eligible task and serializes a Session', async () => {

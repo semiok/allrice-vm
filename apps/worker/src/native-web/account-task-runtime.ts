@@ -122,6 +122,18 @@ export function createAccountTaskRuntime(input: {
     revoked: lifetime,
     business,
     finish: dispatcher.finish,
+    enqueueDelegation(
+      sessionId: string,
+      command: DEntryTaskEnqueue,
+      signal: AbortSignal,
+    ) {
+      return queue.enqueueDelegation(
+        input.host,
+        address(sessionId),
+        command,
+        AbortSignal.any([signal, lifetime]),
+      );
+    },
     async close() {
       closing.abort();
       await done;

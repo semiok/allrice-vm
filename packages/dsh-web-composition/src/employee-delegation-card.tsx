@@ -1,0 +1,95 @@
+import type { Context } from '@deepseek-ai/cordis';
+import { Button, Tag } from '@deepseek-ai/dsh-client-ui-primitives';
+import type { ToolCallViewProps } from '@deepseek-ai/dsh-client-ui-tool/client';
+import {
+  DEntryDelegationToolName,
+  UuidSchema,
+  type DEntryDelegationStatus,
+} from '@allrice/contracts';
+import { useEffect, useState } from 'react';
+
+const labels = {
+  queued: '已受理，排队中',
+  reserved: '正在准备',
+  dispatching: '正在交给同事',
+  running: '同事处理中',
+  recovering: '正在恢复',
+  uncertain: '结果待核对',
+  succeeded: '已完成',
+  failed: '未完成',
+  cancelled: '已取消',
+} as const;
+
+export function bindEmployeeDelegationCard(
+  ctx: Context,
+  read: (id: string, signal: AbortSignal) => Promise<DEntryDelegationStatus>,
+  open: (target: DEntryDelegationStatus) => void,
+  lifetime: AbortSignal,
+) {
+  function Receipt({ id }: { id: string }) {
+    const [status, setStatus] = useState<DEntryDelegationStatus>();
+    const [failed, setFailed] = useState(false);
+    useEffect(() => {
+      const stop = new AbortController();
+      const active = AbortSignal.any([stop.signal, lifetime]);
+      let timer: number | undefined;
+      let retry = 1500;
+      async function refresh() {
+        if (active.aborted) return;
+        try {
+          const current = await read(id, active);
+          if (active.aborted || current.id !== id) return;
+          setStatus(current);
+          setFailed(false);
+          retry = 1500;
+          if (['succeeded', 'failed', 'cancelled'].includes(current.state))
+            return;
+        } catch {
+          if (active.aborted) return;
+          setStatus(undefined);
+          setFailed(true);
+          retry = Math.min(retry * 2, 15_000);
+        }
+        timer = window.setTimeout(refresh, retry);
+      }
+      void refresh();
+      return () => {
+        stop.abort();
+        window.clearTimeout(timer);
+      };
+    }, [id]);
+    return (
+      <div>
+        <Tag>
+          {failed ? '暂时无法查看委派' : labels[status?.state ?? 'queued']}
+        </Tag>
+        {status?.result && <p>{status.result}</p>}
+        {status && (
+          <Button size="sm" onClick={() => open(status)}>
+            打开同事的会话
+          </Button>
+        )}
+      </div>
+    );
+  }
+  function Card(props: ToolCallViewProps) {
+    const { phase, block } = props;
+    if (phase !== 'result') return <Tag>正在受理</Tag>;
+    const meta = block.meta;
+    const id = UuidSchema.safeParse(
+      meta && typeof meta === 'object' && 'delegationId' in meta
+        ? meta.delegationId
+        : undefined,
+    );
+    if (id.success && !block.isError)
+      return <Receipt key={id.data} id={id.data} />;
+    return <Tag>{block.isError ? '委派未受理' : '已查询可委派的同事'}</Tag>;
+  }
+
+  ctx.slots.inject('tool.call.toolview', () =>
+    ctx.slots.register(
+      { name: 'tool.call.toolview', key: DEntryDelegationToolName },
+      Card,
+    ),
+  );
+}

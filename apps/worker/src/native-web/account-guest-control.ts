@@ -8,6 +8,7 @@ import type {
 import type * as LinuxAccount from '@allrice/person-vm/linux-account-guest';
 import type { Context } from '@deepseek-ai/cordis';
 import type { PresetDefinition } from '@deepseek-ai/dsh-agent-preset-registry';
+import type { ToolDefinition } from '@deepseek-ai/dsh-tools';
 import type { SessionId } from '@deepseek-ai/dsh-session/types';
 import {
   accountEmployeePresetTools,
@@ -160,6 +161,43 @@ export function nativeInboxFacts(
   };
 }
 
+/** Only the completed native turn containing this queue message contributes
+ * result text. Later turns, inherited history, reasoning and tool output do not. */
+export function nativeDelegationResult(
+  inspection: Parameters<typeof nativeInboxFacts>[0],
+  messageId: string,
+  requestId: string,
+) {
+  if (
+    nativeInboxFacts(inspection, { messageId, requestId, source: 'prompt' })
+      ?.terminal !== 'succeeded'
+  )
+    return null;
+  const events = inspection.events.slice(inspection.inheritedEventCount);
+  const input = events.findIndex(
+    (event) => event.type === 'user/message' && event.data.id === messageId,
+  );
+  if (input < 0) return null;
+  for (
+    let index = input + 1, result: string | null = null;
+    index < events.length;
+    index++
+  ) {
+    const event = events[index]!;
+    if (event.type === 'turn/end') return result;
+    if (event.type === 'turn/start') return null;
+    if (event.type === 'assistant/message' && !event.data.interrupted) {
+      const text = event.data.message.content
+        .filter((part) => part.type === 'text')
+        .map((part) => part.text)
+        .join('\n')
+        .trim();
+      if (text) result = text.slice(0, 2048);
+    }
+  }
+  return null;
+}
+
 function matches(expected: string, supplied: string | null) {
   return (
     supplied !== null &&
@@ -226,7 +264,12 @@ export async function apply(ctx: Context, config: Configuration) {
     throw Error('D_ENTRY_ACCOUNT_GUEST_PROVIDER_UNAVAILABLE');
 
   function reverse(
-    command: 'read-session' | 'read-model' | 'register-child' | WriteCommand,
+    command:
+      | 'read-session'
+      | 'read-model'
+      | 'register-child'
+      | 'delegate'
+      | WriteCommand,
     args: object,
     signal: AbortSignal,
   ) {
@@ -369,9 +412,47 @@ export async function apply(ctx: Context, config: Configuration) {
       );
     },
   });
+  const delegationTool: ToolDefinition = {
+    name: 'delegate_to_colleague',
+    description:
+      'List available colleagues or hand a self-contained task to a colleague in a separate conversation. Delegation returns a durable acceptance immediately. Do not wait for the colleague to finish.',
+    parameters: {
+      type: 'object',
+      required: ['operation'],
+      additionalProperties: false,
+      properties: {
+        operation: { enum: ['list', 'delegate'] },
+        employeeInstanceId: { type: 'string' },
+        instructions: { type: 'string', minLength: 1, maxLength: 1000 },
+      },
+    },
+    output: {
+      schema: { type: 'object' },
+      render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+      presentationMeta: (_args, value) => value,
+    },
+    async execute(args, { agent, callId, signal }) {
+      const origin = agent && (await readSession(agent.id, signal));
+      if (!agent || !origin || origin.binding.parentNativeSessionId !== null)
+        throw Error('D_ENTRY_DELEGATION_DENIED');
+      assertNativeEmployeeAgent(ctx, agent, origin.binding);
+      const active = AbortSignal.any([signal, AbortSignal.timeout(12_000)]);
+      const response = await reverse(
+        'delegate',
+        { id: agent.id, callId, request: args },
+        active,
+      );
+      if (!response.ok) {
+        await response.body?.cancel();
+        throw Error('D_ENTRY_DELEGATION_DENIED');
+      }
+      return response.json() as Promise<unknown>;
+    },
+  };
   const admitMemoryTools = await installAccountEmployeeTools(ctx, {
     modules: await loadAccountEmployeeToolModules(config.cliPath),
     plugins: config.plugins,
+    delegationTool,
     linux: guest.linux,
     writes: {
       register(id, operationId, signal) {
@@ -579,6 +660,23 @@ export async function apply(ctx: Context, config: Configuration) {
       )
         throw Error('D_ENTRY_ACCOUNT_FILE_SCOPE_DENIED');
       return JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown;
+    },
+    'read-delegation-result': async (
+      {
+        id,
+        messageId,
+        requestId,
+      }: { id: string; messageId: string; requestId: string },
+      signal: AbortSignal,
+    ) => {
+      const origin = await readSession(id, signal);
+      if (!origin || origin.binding.parentNativeSessionId !== null)
+        throw Error('D_ENTRY_DELEGATION_DENIED');
+      return nativeDelegationResult(
+        await ctx.sessionController.inspect(id as SessionId, signal),
+        messageId,
+        requestId,
+      );
     },
     'has-attachment-receipts': async (
       { id, receipts }: { id: string; receipts: string[] },

@@ -6,6 +6,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-sidebar-right/client';
 import {
   DEntrySelectionInputSchema,
   type DEntrySelectionInput,
+  type DEntryDelegationStatus,
 } from '@allrice/contracts';
 import {
   employeeChoice,
@@ -29,6 +30,7 @@ import { readEmployeePluginGrant } from './employee-plugin-carrier-http';
 import { bindEmployeeAccountPanels } from './employee-account-panels';
 import { bindEmployeeAutomations } from './employee-automations';
 import { bindEmployeeAccountTaskQueue } from './employee-account-task-queue';
+import { bindEmployeeDelegationCard } from './employee-delegation-card';
 
 export interface EmployeeAccountActiveRoot {
   readonly root: AccountWorkbenchRoot;
@@ -58,6 +60,10 @@ export interface EmployeeAccountWorkbenchPort {
     selection: DEntrySelectionInput,
     options: { readonly create: boolean; readonly signal: AbortSignal },
   ): Promise<string>;
+  readDelegation?(
+    id: string,
+    signal: AbortSignal,
+  ): Promise<DEntryDelegationStatus>;
   /** Right-panel/settings owners use the current committed grant. */
   bindWorkspaceContributions?(
     ctx: Context,
@@ -439,6 +445,27 @@ export function bindEmployeeAccountWorkbench(
       bindEmployeeBrandMedia(native);
       const selection = { getSnapshot: getSelected, subscribe };
       native.provide('allriceEmployeeAccountSelection', selection);
+      if (port.readDelegation)
+        bindEmployeeDelegationCard(
+          native,
+          port.readDelegation,
+          (target) => {
+            if (
+              port.getDirectory()?.workspace.workspaceId === target.workspaceId
+            )
+              select(target, false);
+            else
+              location.assign(
+                '/chatflow/4.0?' +
+                  new URLSearchParams({
+                    workspaceId: target.workspaceId,
+                    employeeInstanceId: target.employeeInstanceId,
+                    threadId: target.threadId,
+                  }),
+              );
+          },
+          active,
+        );
       if (port.loginSessionId) {
         bindEmployeeAccountPanels(native, port, selection);
         bindEmployeeAccountTaskQueue(native, port.loginSessionId, selection);

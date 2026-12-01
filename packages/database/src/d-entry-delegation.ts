@@ -1,0 +1,68 @@
+import {
+  DEntryDelegationOriginSchema,
+  type DEntryAccountHostKey,
+  type DEntryDelegationOrigin,
+  type RequestContext,
+} from '@allrice/contracts';
+import type { TransactionSql } from 'postgres';
+import { readContentPrincipal } from './content-maintenance.ts';
+import { DataAccessError } from './data.ts';
+import { readDEntryEmployeeSessionOrigin } from './d-entry-employee-session.ts';
+import { getEmployeeInstance } from './employees/employee-instances.ts';
+
+/** Only a genuine human turn on the issuing generation can submit work. The
+ * accepted task subsequently lives under the recipient and the original login. */
+export async function requireDEntryDelegationIssuer(
+  tx: TransactionSql,
+  host: DEntryAccountHostKey,
+  input: DEntryDelegationOrigin,
+) {
+  const origin = DEntryDelegationOriginSchema.parse(input);
+  const [row] = await tx<{ workspace_id: string; login_session_id: string }[]>`
+    select q.workspace_id, q.login_session_id
+    from allrice_d_entry_task_queue q
+    join allrice_d_entry_business_run_origins b on b.run_id=q.id
+    join allrice_runs r on r.id=q.id
+    join allrice_chat_sessions s on s.id=q.thread_id
+    where q.id=${origin.runId} and q.native_session_id=${origin.nativeSessionId}
+      and q.person_id=${host.personId} and q.organization_id=${host.organizationId}
+      and q.vm_id=${host.vmId} and q.source='prompt'
+      and q.native_message_id is not null
+      and q.state='running' and r.state='running'
+      and q.claim_generation=${host.generation} and q.native_generation=${host.generation}
+      and q.claim_instance_id=${host.instanceId} and q.claim_epoch=${host.leaseEpoch}
+      and r.organization_id=q.organization_id and r.owner_id=q.person_id
+      and r.workspace_id=q.workspace_id
+      and s.organization_id=q.organization_id and s.workspace_id=q.workspace_id
+      and s.owner_id=q.person_id and s.employee_instance_id=q.employee_instance_id
+      and s.archived_at is null and s.visibility='private' and s.execution_generation='4.0'
+      and b.origin->'source'->>'kind'='human'
+      and b.origin->'source'->>'loginSessionId'=q.login_session_id::text
+      and b.origin->'employee'->>'rootNativeSessionId'=q.native_session_id
+      and b.origin->'employee'->'session'->>'employeeInstanceId'=q.employee_instance_id::text
+      and b.origin->'employee'->'session'->>'threadId'=q.thread_id::text
+    for share of q,r,b,s`;
+  if (!row) throw new DataAccessError('authorization_denied');
+  const context: RequestContext = {
+    actor: { type: 'user', id: host.personId },
+    requestId: origin.runId,
+    sessionId: row.login_session_id,
+    organizationId: host.organizationId,
+    workspaceId: row.workspace_id,
+    memberships: [],
+    authenticatedAt: new Date().toISOString(),
+  };
+  const native = await readDEntryEmployeeSessionOrigin(
+    { ...host, nativeSessionId: origin.nativeSessionId },
+    tx,
+  );
+  if (
+    !native ||
+    native.binding.parentNativeSessionId !== null ||
+    native.binding.workspaceId !== row.workspace_id ||
+    !(await readContentPrincipal(context, tx, true))?.writable
+  )
+    throw new DataAccessError('authorization_denied');
+  await getEmployeeInstance(context, native.binding.employeeInstanceId, tx);
+  return { context, binding: native.binding };
+}

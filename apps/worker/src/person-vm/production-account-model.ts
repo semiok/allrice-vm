@@ -1,6 +1,7 @@
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { setTimeout as wait } from 'node:timers/promises';
 import {
+  DEntryDelegationOriginSchema,
   sameDEntryAccountHost,
   sameDEntryAccountVm,
   type DEntryAccountHostKey,
@@ -282,8 +283,8 @@ export function createProductionAccountModel(
         active,
       );
     }
-    const readAdmission = (tx?: BusinessTransaction) =>
-      queue.readModelAdmission(
+    const readAdmission = async (tx?: BusinessTransaction) =>
+      (await queue.readModelAdmission(
         key,
         root.binding,
         sourceKind,
@@ -291,7 +292,18 @@ export function createProductionAccountModel(
         attempt.cursor,
         tx,
         scheduleTurn,
-      );
+      )) ??
+      (sourceKind === 'prompt'
+        ? await queue.readModelAdmission(
+            key,
+            root.binding,
+            'delegation',
+            messageId,
+            attempt.cursor,
+            tx,
+            scheduleTurn,
+          )
+        : null);
     // The native turn can reach Llm before the A4 dispatch callback persists
     // its genuine acceptance. Wait only for that original receipt.
     const receiving = AbortSignal.any([active, AbortSignal.timeout(5_000)]);
@@ -311,7 +323,15 @@ export function createProductionAccountModel(
     const context = task.loginSessionId
       ? { ...selector, sessionId: task.loginSessionId }
       : selector;
-    source ??= { kind: 'human', context };
+    source ??=
+      task.source === 'delegation'
+        ? {
+            kind: 'delegation',
+            issuer: DEntryDelegationOriginSchema.parse(task.input.delegation),
+            loginSessionId: context.sessionId,
+            executionId: task.id,
+          }
+        : { kind: 'human', context };
     let runId = task.id;
     if (parent && prompted) {
       // The authenticated child carries the exact inherited native input.
@@ -351,7 +371,7 @@ export function createProductionAccountModel(
         actor: selector.actor,
         organizationId: selector.organizationId,
         workspaceId: selector.workspaceId,
-        ...(source.kind === 'human' && { sessionId: context.sessionId }),
+        ...(task.loginSessionId && { sessionId: task.loginSessionId }),
       },
       session.employeeInstanceId,
     );
@@ -432,7 +452,7 @@ export function createProductionAccountModel(
       readAttempt,
       memoryPrompt:
         kind === 'assistant' &&
-        source.kind === 'human' &&
+        (source.kind === 'human' || source.kind === 'delegation') &&
         !messages &&
         prompted &&
         attempt.observation?.proofState === 'adopted'

@@ -26,7 +26,42 @@ export const DEntryTaskQueueStateSchema = z.enum([
 ]);
 export type DEntryTaskQueueState = z.infer<typeof DEntryTaskQueueStateSchema>;
 
-const source = z.enum(['prompt', 'schedule']);
+export const DEntryTaskSourceSchema = z.enum([
+  'prompt',
+  'schedule',
+  'delegation',
+]);
+export type DEntryTaskSource = z.infer<typeof DEntryTaskSourceSchema>;
+
+export const DEntryDelegationOriginSchema = z.strictObject({
+  runId: UuidSchema,
+  nativeSessionId: z.string().min(1).max(256),
+  callId: z.string().min(1).max(256),
+});
+export type DEntryDelegationOrigin = z.infer<
+  typeof DEntryDelegationOriginSchema
+>;
+
+export const DEntryDelegationStatusRequestSchema = z.strictObject({
+  accountId: UuidSchema,
+  workspaceId: UuidSchema,
+  id: UuidSchema,
+});
+
+export const DEntryDelegationToolName = 'delegate_to_colleague';
+
+export const DEntryDelegationStatusSchema = z.strictObject({
+  id: UuidSchema,
+  state: DEntryTaskQueueStateSchema,
+  workspaceId: UuidSchema,
+  employeeInstanceId: UuidSchema,
+  threadId: UuidSchema,
+  result: z.string().max(2048).optional(),
+});
+export type DEntryDelegationStatus = z.infer<
+  typeof DEntryDelegationStatusSchema
+>;
+
 export const DEntryTaskQueueViewSchema = z.strictObject({
   activeLimit: DEntryTaskActiveLimitSchema,
   tasks: z.array(
@@ -35,7 +70,7 @@ export const DEntryTaskQueueViewSchema = z.strictObject({
       workspaceId: UuidSchema,
       employeeInstanceId: UuidSchema,
       threadId: UuidSchema,
-      source,
+      source: DEntryTaskSourceSchema,
       state: DEntryTaskQueueStateSchema,
       enqueuedAt: TimestampSchema,
     }),
