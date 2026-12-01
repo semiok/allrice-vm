@@ -499,6 +499,9 @@ export function apply(ctx, config) {
                 ...permissionPatches,
               ])
             : []),
+          // rc.2 applies this Host-owned overlay after profile and home patches.
+          { id: 'session-log-deepseek', disabled: true },
+          { id: 'ui-settings-session-log', disabled: true },
         ]),
         mode: 0o600,
       },

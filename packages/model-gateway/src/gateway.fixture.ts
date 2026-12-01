@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer } from 'node:http';
 import type { Server, ServerResponse } from 'node:http';
+import { zstdDecompressSync } from 'node:zlib';
 import { Context } from '@deepseek-ai/cordis';
 import Llm, { LlmError } from '@deepseek-ai/dsh-llm';
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm';
@@ -426,6 +427,7 @@ export async function upstreamFixture(
   const requests: {
     url: string;
     body: Record<string, unknown>;
+    encoding?: string;
     response: ServerResponse;
   }[] = [];
   const waits = new Map<number, ReturnType<typeof deferred<void>>>();
@@ -461,13 +463,13 @@ export async function upstreamFixture(
         response.end('{}');
         return;
       }
-      const body = bytes.length
-        ? (JSON.parse(Buffer.concat(bytes).toString('utf8')) as Record<
-            string,
-            unknown
-          >)
+      const encoding = request.headers['content-encoding'];
+      const wire = Buffer.concat(bytes);
+      const json = encoding === 'zstd' ? zstdDecompressSync(wire) : wire;
+      const body = json.length
+        ? (JSON.parse(json.toString('utf8')) as Record<string, unknown>)
         : {};
-      requests.push({ url: request.url!, body, response });
+      requests.push({ url: request.url!, body, encoding, response });
       waits.get(requests.length)?.resolve();
       if (options.disconnectBeforeHeaders) {
         response.destroy();

@@ -1211,7 +1211,7 @@ suite('MET268 formal PG host with gateway HTTP/native composition', () => {
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({
       kind: 'model',
-      protocol: 'opaque',
+      protocol: 'openai-chat-completions',
       dispatchObserved: true,
       httpStatus: null,
       outcome: 'canceled',
