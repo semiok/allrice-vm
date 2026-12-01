@@ -103,7 +103,9 @@ it(
     expect(ids).toContain('@deepseek-ai/dsh-client-ui-sidebar-files');
     expect(ids).toContain('@deepseek-ai/dsh-client-ui-sidebar-terminal');
     expect(ids).toContain('@deepseek-ai/dsh-client-ui-sidebar-documentpreview');
-    expect(ids).not.toContain('@deepseek-ai/dsh-client-ui-settings-session-log');
+    expect(ids).not.toContain(
+      '@deepseek-ai/dsh-client-ui-settings-session-log',
+    );
     const scopeId = randomUUID();
     const native = f.owner.acquirePrincipal(
       {
