@@ -581,14 +581,22 @@ export async function apply(ctx: Context, config: Configuration) {
       return JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown;
     },
     'has-attachment-receipts': async (
-      { id, receipts }: { id: string; receipts: string[] },
+      {
+        binding,
+        receipts,
+      }: { binding: DEntryEmployeeSessionBinding; receipts: string[] },
       signal: AbortSignal,
     ) => {
+      const id = binding?.nativeSessionId;
       const sessionId = id as SessionId;
       if (
         typeof id !== 'string' ||
         !id ||
         id.length > 256 ||
+        binding.organizationId !== host.organizationId ||
+        binding.personId !== host.personId ||
+        binding.vmId !== host.vmId ||
+        binding.parentNativeSessionId !== null ||
         !Array.isArray(receipts) ||
         receipts.length > 32 ||
         !receipts.every(
@@ -596,17 +604,16 @@ export async function apply(ctx: Context, config: Configuration) {
         )
       )
         throw Error('D_ENTRY_ATTACHMENT_RECEIPT_DENIED');
-      const origin = await readSession(id, signal);
-      if (!origin || origin.binding.parentNativeSessionId !== null)
-        throw Error('D_ENTRY_ATTACHMENT_RECEIPT_DENIED');
+      signal.throwIfAborted();
       const live = ctx.agents.get(sessionId);
-      return Boolean(
-        live &&
-        receipts.every((receipt) =>
-          ctx.fileUploads.resolve(
-            live,
-            receipt as Parameters<Context['fileUploads']['resolve']>[1],
-          ),
+      if (!live) return false;
+      // The Worker supplies its current A1 binding over the Host-only
+      // channel. Confirm the exact live agent and that root's receipts here.
+      assertNativeEmployeeAgent(ctx, live, binding);
+      return receipts.every((receipt) =>
+        ctx.fileUploads.resolve(
+          live,
+          receipt as Parameters<Context['fileUploads']['resolve']>[1],
         ),
       );
     },

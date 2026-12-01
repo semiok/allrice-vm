@@ -52,6 +52,7 @@ import { ApiSessionNotFound } from '@deepseek-ai/dsh-api-session-controller';
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
 import { z } from 'zod';
 import { nativeSessionActiveFailure } from '../d-entry/session-change.js';
+import { isCertainNativePromptRejection } from '../d-entry/principal-control.js';
 import {
   readReleasedGuestProfile,
   readWorkerEmployeeWebSeal,
@@ -1210,8 +1211,7 @@ export function createProductionStageAAccountControl(input: {
     const nativeInbox: DEntryTaskNativeInbox = {
       async send(task, signal) {
         const { attempt } = task;
-        if (task.source !== 'prompt' || !attempt || !owner.modelAdapterId)
-          throw unavailable();
+        if (task.source !== 'prompt' || !attempt) throw unavailable();
         const noAcceptance = (retryable: boolean) => ({
           kind: 'not-accepted' as const,
           executionId: task.id,
@@ -1220,7 +1220,10 @@ export function createProductionStageAAccountControl(input: {
           retryable,
         });
         let offered = false;
+        let rejected = false;
+        let receipt: DEntryTaskInboxReceipt | undefined;
         try {
+          if (!owner.modelAdapterId) throw denied();
           const binding = await taskOrigin(entry, task);
           const prompt = TYPERT_REMOTE.methods['session/prompt']
             .input({ strict: true })
@@ -1246,7 +1249,7 @@ export function createProductionStageAAccountControl(input: {
                     entry,
                     'has-attachment-receipts',
                     {
-                      id: binding.nativeSessionId,
+                      binding,
                       receipts: receipts.slice(offset, offset + 32),
                     },
                     signal,
@@ -1307,19 +1310,24 @@ export function createProductionStageAAccountControl(input: {
               memory ? owner.revoked : signal,
               memory,
             );
-            let accepted = false;
             try {
               await waitForPromptFact(observer.ready, signal);
               signal.throwIfAborted();
               offered = true;
-              await scope.invoke(
-                {
-                  endpoint: 'session/prompt',
-                  scopeId,
-                  args: prompt,
-                },
-                signal,
-              );
+              const invocation = {
+                endpoint: 'session/prompt',
+                scopeId,
+                args: prompt,
+              } as const;
+              await scope.invoke(invocation, signal).catch((error: unknown) => {
+                rejected =
+                  !!error &&
+                  typeof error === 'object' &&
+                  'code' in error &&
+                  typeof error.code === 'string' &&
+                  isCertainNativePromptRejection(invocation, error.code);
+                throw error;
+              });
               const messageId = await observer.readInsertedMessageId(signal);
               if (!messageId) throw unavailable();
               const fact = await readInbox(
@@ -1334,8 +1342,7 @@ export function createProductionStageAAccountControl(input: {
                 owner,
               );
               if (!fact || fact.messageId !== messageId) throw unavailable();
-              accepted = true;
-              return {
+              receipt = {
                 kind: 'accepted',
                 executionId: task.id,
                 attemptId: attempt.attemptId,
@@ -1343,14 +1350,37 @@ export function createProductionStageAAccountControl(input: {
                 messageId,
                 cursor: fact.cursor,
               };
+              return receipt;
             } finally {
-              if (!accepted || !memory) await observer.close();
+              if (!receipt || !memory) await observer.close();
             }
           } finally {
             await instance.close();
           }
         } catch (error) {
-          if (offered) throw error;
+          if (receipt) {
+            console.warn(
+              '[person-vm] native prompt principal join unconfirmed',
+              {
+                executionId: task.id,
+              },
+            );
+            // The scope remains tracked by the owner. Its missing close ACK
+            // cannot invalidate the positively witnessed inbox write.
+            return receipt;
+          }
+          if (offered && !rejected) throw error;
+          const timedOut =
+            error instanceof DOMException && error.name === 'TimeoutError';
+          const retryable =
+            !offered &&
+            (timedOut ||
+              (error instanceof PersonVmError &&
+                [
+                  'PROVIDER_FAILED',
+                  'RUNTIME_NOT_READY',
+                  'LEASE_CONFLICT',
+                ].includes(error.code)));
           // The scope is still tracked independently if its join failed.
           // There is no inbox effect to hold this task's slot for.
           console.warn('[person-vm] native prompt preparation failed', {
@@ -1358,11 +1388,11 @@ export function createProductionStageAAccountControl(input: {
             code:
               error instanceof PersonVmError
                 ? error.code
-                : error instanceof DOMException && error.name === 'TimeoutError'
+                : timedOut
                   ? 'TIMEOUT'
                   : 'PROMPT_PREPARATION_FAILED',
           });
-          return noAcceptance(false);
+          return noAcceptance(retryable);
         }
       },
       async observe(task, signal) {
