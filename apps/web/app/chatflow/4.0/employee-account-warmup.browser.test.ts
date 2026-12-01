@@ -18,10 +18,7 @@ const packets = [
 ];
 const css = directory + 'managed/employee-account-entry.css';
 const publicAssets = new Map([
-  ...packets.map((path) => [
-    path,
-    'globalThis.unexpectedBundleExecution = true;',
-  ]),
+  ...packets.map((path) => [path, 'fetch("/unexpected-execution");']),
   [entry, 'document.querySelector("textarea").disabled = false;'],
   [css, 'textarea { color: black }'],
 ]);
@@ -130,6 +127,7 @@ suite('4.1 account entry cache warmup', () => {
           }
         });
         const context = await browser.newContext();
+        let phase = 'setup';
         try {
           await new Promise<void>((resolve) =>
             server.listen(0, '127.0.0.1', resolve),
@@ -143,13 +141,28 @@ suite('4.1 account entry cache warmup', () => {
             { name: 'session', value: 'fixture', url: origin },
           ]);
           const page = await context.newPage();
-          await page.goto(origin + '/open', { waitUntil: 'domcontentloaded' });
+          const network = await context.newCDPSession(page);
+          await network.send('Network.enable');
+          const pending = new Map<string, string>();
+          const completed = new Set<string>();
+          network.on('Network.requestWillBeSent', ({ requestId, request }) => {
+            const path = new URL(request.url).pathname;
+            if (publicAssets.has(path)) pending.set(requestId, path);
+          });
+          network.on('Network.loadingFinished', ({ requestId }) => {
+            const path = pending.get(requestId);
+            if (path) completed.add(path);
+          });
+          phase = 'opening the waiting document';
+          page.setDefaultTimeout(5000);
+          await page.goto(origin + '/open', { waitUntil: 'commit' });
           if (first) {
             const button = page.getByRole('button', { name: '新建会话' });
             await button.waitFor();
             expect(downloads).toHaveLength(0);
             await button.click();
           }
+          phase = 'checking navigation and warm downloads';
           await expect
             .poll(() => starts)
             .toEqual([first ? 'create' : 'document']);
@@ -160,21 +173,9 @@ suite('4.1 account entry cache warmup', () => {
           expect(downloads.every(({ cookie }) => cookie === undefined)).toBe(
             true,
           );
-          expect(
-            await page.evaluate(
-              () => 'unexpectedBundleExecution' in globalThis,
-            ),
-          ).toBe(false);
-          const urls = [...publicAssets.keys()].map((path) => origin + path);
-          await page.waitForFunction(
-            (urls) =>
-              urls.every((url) =>
-                performance
-                  .getEntriesByName(url, 'resource')
-                  .some((entry) => entry.duration > 0),
-              ),
-            urls,
-          );
+          phase = 'waiting for the public bytes to finish';
+          await expect.poll(() => completed.size).toBe(publicAssets.size);
+          phase = 'checking the admitted document and cache reuse';
           create.resolve();
           account.resolve();
           await expect
@@ -185,6 +186,11 @@ suite('4.1 account entry cache warmup', () => {
           expect(starts).toEqual(first ? ['create', 'document'] : ['document']);
           expect(downloads).toHaveLength(publicAssets.size);
           expect(unexpected).toEqual([]);
+        } catch (cause) {
+          throw Error(
+            `first=${first} phase=${phase} started=${starts} paths=${downloads.map(({ path }) => path)}`,
+            { cause },
+          );
         } finally {
           create.resolve();
           account.resolve();
