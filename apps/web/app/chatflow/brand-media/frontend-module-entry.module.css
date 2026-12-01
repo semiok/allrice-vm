@@ -1,0 +1,39 @@
+.header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--dsw-alias-border-l4);
+  flex-wrap: wrap;
+}
+/* Approved in-capability picker card and bottom actions. */
+.picker {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-height: 100%;
+}
+.selectionCard {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 4px;
+  padding: 14px;
+  border: 1px solid var(--dsw-alias-border-l4);
+  border-radius: var(--dsw-radius-md);
+}
+.selectionCard p {
+  margin: 0 0 0 24px;
+}
+.pickerFooter {
+  margin-top: auto;
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 14px;
+}
+
+@media (max-width: 700px) {
+  .header {
+    gap: 6px;
+  }
+}

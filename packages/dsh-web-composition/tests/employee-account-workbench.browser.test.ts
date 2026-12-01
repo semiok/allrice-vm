@@ -1,6 +1,7 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { on, once } from 'node:events';
+import { PassThrough } from 'node:stream';
 import { createServer } from 'node:http';
 import type { AddressInfo, Socket } from 'node:net';
 import { createRequire } from 'node:module';
@@ -12,12 +13,13 @@ import { chromium, type Page, type APIResponse } from 'playwright-core';
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { bootInjections } from '@deepseek-ai/dsh-client-modules';
+import { createProductionAccountCarrier } from '../../../apps/worker/src/native-web/production-account-carrier';
 import {
-  createProductionAccountCarrier,
-  projectAccountCatalog,
-} from '../../../apps/worker/src/native-web/production-account-carrier';
-import { dEntryEmployeeAgentPresetId } from '@allrice/contracts';
+  accountNativeProfileRestrictions,
+  dEntryEmployeeAgentPresetId,
+} from '@allrice/contracts';
 import type {
+  DEntryPageInput,
   DEntryPageNativeCall,
   DEntryPageNativeResult,
 } from '../../d-entry-principal/src/types';
@@ -25,6 +27,7 @@ import * as releasedProfile from '../../../apps/worker/src/d-entry/released-prof
 import {
   authenticateSession,
   claimDEntryEmployeeSessionRoot,
+  closeDEntryAuthorityFeeds,
   createChatSession,
   createDEntryAccountHostStore,
   createDEntryCutoverGateStore,
@@ -33,11 +36,20 @@ import {
   createSession,
   dEntryReleasePolicyKey,
   pinDEntryEmployeeSession,
+  readDEntryAccountDirectory,
   readDEntryEmployeeSessionOrigin,
+  readDEntryAccountModelSelection,
+  readPlatformModelSettings,
+  withDEntryAccountModelPoolDispatch,
+  subscribeDEntryEmployeeArchive,
 } from '../../database/src/index';
 import * as database from '../../database/src/core/client';
 import { createRunAuthorityFixture } from '../../database/src/run-authority.fixture';
-import { createRuntimeFixtureDatabase } from '../../database/src/runtime.fixture';
+import {
+  createRuntimeFixtureDatabase,
+  runtimeFixtureStorage,
+} from '../../database/src/runtime.fixture';
+import * as storage from '../../../apps/web/lib/storage/runtime';
 import {
   accountBootstrapSchema,
   type AccountDirectory,
@@ -46,6 +58,7 @@ import { createDEntryNativeGateway } from '../../../apps/web/server/d-entry-nati
 import {
   createDEntryAccountWorkbenchHandlers,
   type DEntryAccountDocument,
+  type DEntryAccountWorkbenchOwner,
 } from '../../../apps/worker/src/d-entry/account-workbench-http';
 import { routeDEntryAccountWorkbenchRpc } from '../../../apps/worker/src/d-entry/account-workbench-owner';
 import { createAccountTaskRuntime } from '../../../apps/worker/src/native-web/account-task-runtime';
@@ -53,6 +66,40 @@ import { employeeWebKernelOptions } from '../build-web-entry.mjs';
 import type { startEmployeeAccountWebEntry } from '../src/employee-account-entry';
 import type { EmployeeAccountWorkbenchPort } from '../src/employee-account-workbench';
 import { startInstalledProfile } from './installed-profile';
+import {
+  accountReply,
+  chooseAccountLightAppearance,
+  expectAccountSurfaceLight,
+  expectRenamedAccountSession,
+  renameAccountSessionFromConversation,
+} from './account-presentation.browser-cases';
+import { createBrowserArtifacts } from './browser-artifacts';
+import {
+  exerciseAccountBrandMedia,
+  serveAccountBrandMedia,
+} from './fixtures/account-brand-media-browser';
+
+import { brandMediaRelease } from '@allrice/contracts';
+import { AsyncLocalStorage } from 'node:async_hooks';
+
+// Substitute only Next's request-local Cookie transport. The Web routes use
+// the real authentication adapter, opaque session token and PostgreSQL rows.
+const browserCookie = vi.hoisted(() => ({
+  get: (): string | undefined => undefined,
+}));
+vi.mock('../../../apps/web/node_modules/next/headers.js', () => ({
+  async cookies() {
+    return {
+      get(name: string) {
+        const value = browserCookie.get();
+        if (name === 'allrice_session' && value) return { value };
+        return undefined;
+      },
+    };
+  },
+}));
+const accountCookie = new AsyncLocalStorage<string>();
+browserCookie.get = () => accountCookie.getStore();
 
 declare global {
   interface Window {
@@ -74,6 +121,8 @@ declare global {
       selections: { threadId: string; at: number }[];
       setTheme(mode: 'light' | 'dark'): void;
       openMain(): void;
+      openFiles(): void;
+      openTerminal(): void;
       cancelNavigation(): void;
       inspect(): unknown;
       generation(): number | null;
@@ -832,11 +881,15 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 import.meta.url,
               ),
               patch: [
+                ...accountNativeProfileRestrictions.filter(
+                  ({ id }) =>
+                    id === 'cordis-client-runner' || id === 'ui-cordis',
+                ),
                 {
                   id: 'agent-default-model',
                   config: {
-                    provider: 'account-workbench-fixture',
-                    model: 'workbench-model',
+                    provider: 'openai-codex',
+                    model: 'gpt-6.2-sol',
                   },
                 },
               ],
@@ -857,6 +910,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         let isolated:
           Awaited<ReturnType<typeof createRuntimeFixtureDatabase>> | undefined;
         let databaseMock: { mockRestore(): void } | undefined;
+        let storageMock: { mockRestore(): void } | undefined;
         let taskRuntime:
           ReturnType<typeof createAccountTaskRuntime> | undefined;
         let modelCarrier:
@@ -885,6 +939,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const page = await browser.newPage({
             viewport: { width: 1440, height: 900 },
             reducedMotion: 'reduce',
+            acceptDownloads: true,
+            timezoneId: 'UTC',
+          });
+          // rc.2 has a rename shortcut for Windows Web, but no Linux Web
+          // binding. Use the same supported platform on every test runner.
+          await page.addInitScript(() => {
+            Object.defineProperty(navigator, 'platform', { value: 'Win32' });
           });
           page.setDefaultTimeout(7000);
           await page.goto(host.authUrl);
@@ -918,8 +979,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           let authorityStatus = 200;
           let holdReconnect = false;
           const exchanges: string[] = [];
-          const eventReadyFrames: { native: unknown; projected: unknown }[] =
-            [];
+          const nativeEventFrames: unknown[] = [];
+          const browserEventFrames: unknown[] = [];
+          const directoryWatchErrors: string[] = [];
+          let terminalOutput = '';
           await new Promise<void>((resolve) =>
             listener.listen(0, '127.0.0.1', resolve),
           );
@@ -972,7 +1035,22 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             ownSchemaOnly: true,
           });
           const db = isolated.db;
+          storageMock = vi
+            .spyOn(storage, 'getStorageAdapter')
+            .mockReturnValue(runtimeFixtureStorage(db));
+          vi.stubEnv('DATABASE_URL', process.env.ALLRICE_TEST_DATABASE_URL);
           databaseMock = vi.spyOn(database, 'getDatabase').mockReturnValue(db);
+          const {
+            configuration: { connectionId },
+          } = await readPlatformModelSettings(db);
+          await db`update allrice_model_connections set status='ready' where id=${connectionId}`;
+          await db`insert into allrice_model_catalog_entries
+            (id,provider_id,model,display_name,reasoning_efforts,default_reasoning_effort,input_modalities,output_modalities,enabled,stability)
+            select ${randomUUID()},provider_id,'gpt-6.2-sol','GPT-6.2 Sol','["high"]'::jsonb,'high',
+              '["text"]'::jsonb,'["text"]'::jsonb,true,'production'
+            from allrice_model_connections where id=${connectionId}
+            on conflict (provider_id,model) do update set enabled=true`;
+          await db`update allrice_model_catalog_entries set enabled=false where model='gpt-6-luna'`;
           const tenant = await createRunAuthorityFixture(db, {
             configure: false,
           });
@@ -1035,6 +1113,31 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               },
               { executionGeneration: '4.0' },
             );
+            if (native.employee === 'b')
+              await db.begin(async (tx) => {
+                const [assignment] = await tx<{ employee_id: string }[]>`
+                  select a.employee_id from allrice_chat_sessions t
+                  join allrice_employee_assignments a on t.employee_assignment_id=a.id
+                  where t.id=${threadId}`;
+                const policy =
+                  await tx`insert into allrice_employee_model_policies
+                  (employee_id, organization_id, workspace_id, connection_id,
+                    model_catalog_entry_id, reasoning_effort, updated_by,
+                    fallback_policy, fallback_targets, fallback_on)
+                  select ${assignment!.employee_id}, ${organizationId}, ${workspaceId},
+                    c.id, m.id, 'high', ${viewerId}, 'explicit',
+                    jsonb_build_array(jsonb_build_object('connectionId', c.id,
+                      'modelCatalogEntryId', fallback.id, 'reasoningEffort', 'high')),
+                    '["timeout"]'::jsonb
+                  from allrice_model_connections c
+                  join allrice_model_catalog_entries m
+                    on c.provider_id=m.provider_id and m.model='gpt-6.2-sol'
+                  join allrice_model_catalog_entries fallback
+                    on c.provider_id=fallback.provider_id and fallback.model='gpt-6.1-sol'
+                  where c.id=${connectionId}
+                  returning employee_id`;
+                expect(policy).toHaveLength(1);
+              });
             const target = {
               organizationId,
               workspaceId,
@@ -1219,40 +1322,107 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           };
           const token = 'account_browser_fixture_session';
           const revoked = new AbortController();
+          const heldAppearance: {
+            current?: {
+              loginId: string;
+              acquired: () => void;
+              release: Promise<void>;
+            };
+          } = {};
+          const guestStatuses: { method: string; status: number }[] = [];
+          async function guestRpc(method: string, args: object) {
+            const rpcId = randomUUID();
+            const result = await page.request.post(
+              host.origin + '/api/' + method,
+              {
+                data: {
+                  type: 'client-request',
+                  rpcId,
+                  method,
+                  payload: { args },
+                },
+                headers: { origin: host.origin },
+              },
+            );
+            guestStatuses.push({ method, status: result.status() });
+            expect(result.status()).toBe(200);
+            const response = await result.json();
+            expect(response).toMatchObject({
+              type: 'server-response',
+              rpcId,
+              result: { ok: true },
+            });
+            return response.result.value;
+          }
+          const guestSessions = async () =>
+            z
+              .object({ items: z.array(z.object({ sessionId: z.string() })) })
+              .parse(await guestRpc('session/list', { _request: {} }))
+              .items.map(({ sessionId }) => sessionId)
+              .sort();
+          const originalGuestSessions = await guestSessions();
+          const nativeRpcProbe = new AsyncLocalStorage<
+            DEntryPageNativeCall[]
+          >();
           const sendNativeRpc = vi.fn(
             async (
               call: DEntryPageNativeCall,
               signal: AbortSignal,
             ): Promise<DEntryPageNativeResult> => {
+              nativeRpcProbe.getStore()?.push(call);
               signal.throwIfAborted();
-              const rpcId = randomUUID();
-              const result = await page.request.post(
-                host.origin + '/api/' + call.endpoint,
-                {
-                  data: {
-                    type: 'client-request',
-                    rpcId,
-                    method: call.endpoint,
-                    payload: { args: call.args },
-                  },
-                  headers: { origin: host.origin },
-                },
-              );
-              expect(result.status()).toBe(200);
-              const response = await result.json();
-              expect(response).toMatchObject({
-                type: 'server-response',
-                rpcId,
-                result: { ok: true },
-              });
               return {
                 kind: 'page',
                 endpoint: call.endpoint,
-                value: response.result.value,
+                value: await guestRpc(call.endpoint, call.args),
                 attachments: [],
               };
             },
           );
+          async function* streamNative(
+            call: { scopeId: string; endpoint: string; args: unknown },
+            signal: AbortSignal,
+          ) {
+            const native = new nativeConnect(
+              host.origin.replace('http:', 'ws:') + '/api/remote.mux',
+              {
+                headers: { cookie: cookies, origin: host.origin },
+              },
+            );
+            const streamId = randomUUID();
+            try {
+              const replies = on(native, 'message', {
+                signal,
+                close: ['close'],
+              });
+              await once(native, 'open', { signal });
+              native.send(
+                JSON.stringify({
+                  type: 'open',
+                  streamId,
+                  endpoint: call.endpoint,
+                  payload: { args: call.args },
+                }),
+              );
+              for await (const [bytes] of replies) {
+                const frame = JSON.parse(bytes.toString('utf8'));
+                if (frame.streamId !== streamId) continue;
+                if (frame.type === 'error')
+                  throw Error('Native fixture stream denied');
+                if (frame.type === 'end') return;
+                if (frame.type === 'item') {
+                  if (
+                    call.endpoint === '$events' &&
+                    frame.value.type === 'ready'
+                  )
+                    nativeEventFrames.push(frame.value);
+                  yield { scopeId: call.scopeId, value: frame.value };
+                }
+              }
+            } finally {
+              native.terminate();
+            }
+          }
           type NativeOpen = Parameters<
             typeof createProductionAccountCarrier
           >[0];
@@ -1282,6 +1452,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               async () =>
                 ({
                   host: hostKey,
+                  adapter: {
+                    provider: 'openai-codex',
+                    model: 'gpt-6.2-sol',
+                    accountModelSelection: { connectionId },
+                  },
                   jobId,
                   revoked: revoked.signal,
                   assertCurrent: async (
@@ -1289,6 +1464,77 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     signal: AbortSignal,
                   ) => signal.throwIfAborted(),
                   task: runtime,
+                  async listWorkspaceDirectory(
+                    _login: typeof context,
+                    id: string,
+                    path: string,
+                    signal: AbortSignal,
+                  ) {
+                    signal.throwIfAborted();
+                    const row = roots.find(
+                      ({ nativeSessionId }) => nativeSessionId === id,
+                    );
+                    if (!row) throw Error('Unexpected file listing root');
+                    const result = await sendNativeRpc(
+                      {
+                        kind: 'page',
+                        scopeId: randomUUID(),
+                        endpoint: 'workspaceFiles/list',
+                        args: { workspaceFileScopeId: id, path },
+                      },
+                      signal,
+                    );
+                    return result.value;
+                  },
+                  async authorizePreview(
+                    _login: typeof context,
+                    _id: string,
+                    { path }: { path: string },
+                  ) {
+                    return {
+                      absolute: join(
+                        host.root,
+                        'fixture-plugin',
+                        'employee-a',
+                        basename(path),
+                      ),
+                    };
+                  },
+                  async readWorkspacePreview(
+                    _login: typeof context,
+                    id: string,
+                    { path, mode }: { path: string; mode: string },
+                    signal: AbortSignal,
+                  ) {
+                    signal.throwIfAborted();
+                    if (
+                      id !== roots[0]!.nativeSessionId ||
+                      !['second-note.txt', 'pixel.png'].includes(basename(path))
+                    )
+                      return null;
+                    const absolutePath = join(
+                      host.root,
+                      'fixture-plugin',
+                      'employee-a',
+                      basename(path),
+                    );
+                    const bytes = await readFile(absolutePath, { signal });
+                    const header = Buffer.from(
+                      JSON.stringify({
+                        bytes: bytes.length,
+                        version: 'fixture-version',
+                        eof: true,
+                        lines: mode === 'text' ? 1 : 0,
+                      }) + '\n',
+                    );
+                    return {
+                      absolutePath,
+                      data:
+                        mode === 'stat'
+                          ? header
+                          : Buffer.concat([header, bytes]),
+                    };
+                  },
                   async assertAttachmentAccess(
                     _login: typeof context,
                     id: string,
@@ -1301,11 +1547,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   async uploadAttachment(
                     _login: typeof context,
                     { sessionId, name }: { sessionId: string; name?: string },
-                    data: AsyncIterable<Uint8Array>,
+                    data: (intake: AbortSignal) => AsyncIterable<Uint8Array>,
                     signal: AbortSignal,
                   ) {
                     const chunks: Uint8Array[] = [];
-                    for await (const chunk of data) chunks.push(chunk);
+                    for await (const chunk of data(signal)) chunks.push(chunk);
                     signal.throwIfAborted();
                     const url = new URL(
                       '/api/session/uploadFileBinary',
@@ -1325,12 +1571,111 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   },
 
                   owner: {
-                    acquirePrincipal() {
+                    acquirePrincipal(
+                      _issue: unknown,
+                      _signal: AbortSignal,
+                      login: typeof context,
+                    ) {
+                      const hold =
+                        heldAppearance.current?.loginId === login.sessionId
+                          ? heldAppearance.current
+                          : undefined;
                       return {
-                        run: async () => ({
-                          revoked: revoked.signal,
-                          invokePage: sendNativeRpc,
-                        }),
+                        run: async () => {
+                          hold?.acquired();
+                          await hold?.release;
+                          return {
+                            revoked: revoked.signal,
+                            invokePage: sendNativeRpc,
+                            streamPage(
+                              call: DEntryPageNativeCall,
+                              signal: AbortSignal,
+                            ) {
+                              if (call.endpoint !== 'terminal/attach')
+                                return streamNative(call, signal);
+                              const native = new nativeConnect(
+                                host.origin.replace('http:', 'ws:') +
+                                  '/api/remote.mux',
+                                {
+                                  headers: {
+                                    cookie: cookies,
+                                    origin: host.origin,
+                                  },
+                                },
+                              );
+                              const streamId = randomUUID();
+                              return {
+                                send(command: DEntryPageInput) {
+                                  native.send(
+                                    JSON.stringify(
+                                      command.type === 'input-end'
+                                        ? { type: 'end', streamId }
+                                        : {
+                                            type: 'item',
+                                            streamId,
+                                            value: command.value,
+                                          },
+                                    ),
+                                  );
+                                },
+                                async *[Symbol.asyncIterator]() {
+                                  const stop = () => native.terminate();
+                                  signal.addEventListener('abort', stop, {
+                                    once: true,
+                                  });
+                                  try {
+                                    signal.throwIfAborted();
+                                    const replies = on(native, 'message', {
+                                      signal,
+                                      close: ['close'],
+                                    });
+                                    await once(native, 'open', { signal });
+                                    native.send(
+                                      JSON.stringify({
+                                        type: 'open',
+                                        streamId,
+                                        endpoint: call.endpoint,
+                                        payload: { args: call.args },
+                                      }),
+                                    );
+                                    for await (const [raw] of replies) {
+                                      const frame = JSON.parse(raw.toString());
+                                      if (frame.streamId !== streamId) continue;
+                                      if (frame.type === 'end') return;
+                                      if (frame.type === 'error')
+                                        throw frame.error;
+                                      if (frame.type !== 'item') continue;
+                                      if (typeof frame.value?.data === 'string')
+                                        terminalOutput += frame.value.data;
+                                      yield {
+                                        scopeId: call.scopeId,
+                                        value: frame.value,
+                                      };
+                                    }
+                                  } finally {
+                                    signal.removeEventListener('abort', stop);
+                                    native.terminate();
+                                  }
+                                },
+                              };
+                            },
+                            stream: (
+                              call: {
+                                scopeId: string;
+                                payload: { args: unknown };
+                              },
+                              signal: AbortSignal,
+                            ) =>
+                              streamNative(
+                                {
+                                  scopeId: call.scopeId,
+                                  endpoint: '$events',
+                                  args: call.payload.args,
+                                },
+                                signal,
+                              ),
+                          };
+                        },
                         close: async () => {},
                       };
                     },
@@ -1348,6 +1693,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             published.mockRestore();
             seal.mockRestore();
           }
+          const explicitCreates: Array<(typeof directory.roots)[number]> = [];
+          const localeRevisions: number[] = [];
           const accountDocument: DEntryAccountDocument = {
             scope: {
               accountId: state.bootstrap.accountId,
@@ -1360,37 +1707,74 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             revoked: revoked.signal,
             assertCurrent: async (_login, signal) => signal.throwIfAborted(),
             directory: async () => directory,
-            async select(_login, { selection }) {
+            async select(_login, { selection, operationId }) {
               const target = directory.roots.find(
                 (root) =>
                   root.employeeInstanceId === selection.employeeInstanceId &&
                   (!selection.threadId || root.threadId === selection.threadId),
               );
               if (!target) throw Error('Missing fixture session');
-              return { threadId: target.threadId, directory };
+              if (!operationId) {
+                modelCarrier!.setSelection?.(target);
+                return { threadId: target.threadId, directory };
+              }
+              const source = await readDEntryEmployeeSessionOrigin(target);
+              if (!source) throw Error('Missing fixture root binding');
+              const created = z.object({ sessionId: z.string() }).parse(
+                await guestRpc('session/create', {
+                  request: {
+                    workspaceId: target.nativeWorkspaceId,
+                    agentPreset: 'standard',
+                  },
+                }),
+              );
+              const { id: threadId } = await createChatSession(
+                context,
+                {
+                  workspaceId,
+                  employeeInstanceId: target.employeeInstanceId,
+                  title: '新会话',
+                },
+                { executionGeneration: '4.0' },
+              );
+              const root = {
+                ...target,
+                threadId,
+                nativeSessionId: created.sessionId,
+              };
+              const { cwd, preset } = source.binding;
+              await db.begin(async (tx) => {
+                const claimed = await claimDEntryEmployeeSessionRoot(
+                  tx,
+                  { ...root, cwd },
+                  { ...preset, instructions: 'Synthetic browser employee' },
+                );
+                expect(claimed).toBeTruthy();
+                await pinDEntryEmployeeSession(tx, {
+                  ...root,
+                  cwd,
+                  preset,
+                  parentNativeSessionId: null,
+                });
+              });
+              const previous = directory.workspace.sessions.find(
+                ({ id }) => id === target.threadId,
+              )!;
+              directory.workspace.sessions.push({
+                ...previous,
+                id: threadId,
+                title: '新会话',
+              });
+              directory.roots.push(root);
+              directory.revision++;
+              modelCarrier?.setSelection?.(root);
+              explicitCreates.push(root);
+              return { threadId, directory };
             },
             rpc: routeDEntryAccountWorkbenchRpc({
               task: runtime,
               async rpc(login, input, signal) {
-                const { endpoint, envelope } = input;
-                if (endpoint === 'session/modelCatalog')
-                  return modelCarrier!.rpc(login, input, signal);
-                const result = await page.request.post(
-                  host.origin + '/api/' + endpoint,
-                  {
-                    data: envelope,
-                    headers: {
-                      'content-type': 'application/json',
-                      origin: host.origin,
-                    },
-                  },
-                );
-                return new Response(new Uint8Array(await result.body()), {
-                  status: result.status(),
-                  headers: {
-                    'content-type': result.headers()['content-type']!,
-                  },
-                });
+                return modelCarrier!.rpc(login, input, signal);
               },
             }),
             uploadAttachment: modelCarrier!.uploadAttachment,
@@ -1402,12 +1786,67 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 throw Error('Native fixture bundle unavailable');
               return new Uint8Array(await result.body());
             },
-            async mux({ incoming, send, signal }) {
+            async mux(socket) {
+              const { incoming, send, signal, publish } = socket;
+              const publishDirectory = async () => {
+                const titles = await db<{ id: string; title: string }[]>`
+                  select id, title from allrice_chat_sessions
+                  where id in ${db(directory.roots.map((root) => root.threadId))}
+                `;
+                const sessions = directory.workspace.sessions.map(
+                  (session) => ({
+                    ...session,
+                    title:
+                      titles.find(({ id }) => id === session.id)?.title ??
+                      session.title,
+                  }),
+                );
+                directory.workspace.sessions = sessions;
+                await publish({
+                  ...directory,
+                  revision: ++directory.revision,
+                });
+              };
+              const unsubscribe = await subscribeDEntryEmployeeArchive(
+                { organizationId, personId: viewerId },
+                async () => {},
+                signal,
+                publishDirectory,
+                publishDirectory,
+              );
+              const ownedFrames = new PassThrough({ objectMode: true });
+              const streams = new Set<string>();
+              const eventStreams = new Set<string>();
+              const directoryWatchStreams = new Set<string>();
+              const controlled = modelCarrier!.mux({
+                ...socket,
+                incoming: ownedFrames,
+                async send(text, assertObserved) {
+                  const frame = JSON.parse(text);
+                  const value = frame.value;
+                  if (
+                    frame.type === 'error' &&
+                    directoryWatchStreams.has(frame.streamId)
+                  )
+                    directoryWatchErrors.push(frame.error.code);
+                  if (
+                    frame.type === 'item' &&
+                    eventStreams.has(frame.streamId)
+                  ) {
+                    if (value?.type === 'ready') browserEventFrames.push(value);
+                    if (
+                      value?.event === 'settings/document-updated' &&
+                      value.args[0] === 'locale'
+                    )
+                      localeRevisions.push(value.args[1]);
+                  }
+                  await send(text, assertObserved);
+                },
+              });
+              void controlled.catch(() => {});
               const native = new nativeConnect(
                 host.origin.replace('http:', 'ws:') + '/api/remote.mux',
-                {
-                  headers: { cookie: cookies, origin: host.origin },
-                },
+                { headers: { cookie: cookies, origin: host.origin } },
               );
               wire = native;
               const stop = () => native.terminate();
@@ -1418,11 +1857,26 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   close: ['close'],
                 });
                 await once(native, 'open', { signal });
-                const eventStreams = new Set<string>();
                 const write = async () => {
                   for await (const frame of incoming) {
-                    if (frame.type === 'open' && frame.endpoint === '$events')
-                      eventStreams.add(frame.streamId);
+                    if (frame.type === 'open') {
+                      if (frame.endpoint === '$events')
+                        eventStreams.add(frame.streamId);
+                      if (frame.endpoint === 'workspaceFiles/changes')
+                        directoryWatchStreams.add(frame.streamId);
+                      if (
+                        frame.endpoint === '$events' ||
+                        frame.endpoint === 'workspace/follow' ||
+                        frame.endpoint === 'session/control' ||
+                        frame.endpoint === 'workspaceFiles/changes' ||
+                        frame.endpoint.startsWith('terminal/')
+                      )
+                        streams.add(frame.streamId);
+                    }
+                    if (streams.has(frame.streamId)) {
+                      ownedFrames.write(frame);
+                      continue;
+                    }
                     await new Promise<void>((resolve, reject) =>
                       native.send(JSON.stringify(frame), (error?: Error) =>
                         error ? reject(error) : resolve(),
@@ -1434,35 +1888,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   for await (const [bytes, binary] of replies) {
                     if (binary || !Buffer.isBuffer(bytes))
                       throw Error('Unexpected native frame');
-                    const text = bytes.toString('utf8');
-                    const frame = JSON.parse(text);
-                    if (
-                      frame.type === 'item' &&
-                      eventStreams.has(frame.streamId)
-                    ) {
-                      const value = projectAccountCatalog(
-                        '$events',
-                        frame.value,
-                        directory,
-                      );
-                      if (
-                        frame.value &&
-                        typeof frame.value === 'object' &&
-                        'type' in frame.value &&
-                        frame.value.type === 'ready'
-                      ) {
-                        eventReadyFrames.push({
-                          native: frame.value,
-                          projected: value,
-                        });
-                      }
-                      if (value !== undefined)
-                        await send(JSON.stringify({ ...frame, value }));
-                    } else await send(text);
+                    await send(bytes.toString('utf8'));
                   }
                 };
                 await Promise.race([write(), read()]);
               } finally {
+                ownedFrames.end();
                 signal.removeEventListener('abort', stop);
                 await new Promise<void>((resolve) => {
                   if (native.readyState === nativeConnect.CLOSED)
@@ -1470,11 +1901,33 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   native.once('close', resolve);
                   native.terminate();
                 });
+                try {
+                  await controlled;
+                } finally {
+                  await unsubscribe();
+                }
               }
             },
           };
-          const owner = {
-            bootstrap: async () => state.bootstrap,
+          const owner: DEntryAccountWorkbenchOwner = {
+            bootstrap: async (login, selection, signal) => {
+              const initial = {
+                ...selection,
+                threadId: selection.threadId ?? threadId,
+              };
+              const snapshot = await readDEntryAccountDirectory(
+                login,
+                initial,
+                vmId,
+                signal,
+                { allowArchivedAnchor: true },
+              );
+              return {
+                ...state.bootstrap,
+                initial,
+                directory: { ...snapshot, revision: directory.revision },
+              };
+            },
             lookup: (id: string) =>
               id === accountDocument.scope.accountId
                 ? accountDocument
@@ -1561,7 +2014,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 const opened = await workerPost(
                   'bootstrap',
                   {
-                    selection: state.bootstrap.initial,
+                    selection: {
+                      workspaceId:
+                        url.searchParams.get('workspaceId') ?? workspaceId,
+                      employeeInstanceId:
+                        url.searchParams.get('employeeInstanceId') ??
+                        employeeInstanceId,
+                      threadId: url.searchParams.get('threadId') ?? threadId,
+                    },
                   },
                   session,
                 );
@@ -1648,6 +2108,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   upload.status,
                 );
               }
+              if (
+                await accountCookie.run(
+                  session === token ? login.token : '',
+                  () => serveAccountBrandMedia(url, request, response),
+                )
+              )
+                return;
               if (url.pathname.startsWith('/api/v1/d-entry/account/')) {
                 const operation = url.pathname.slice(
                   '/api/v1/d-entry/account/'.length,
@@ -1656,17 +2123,17 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   return send('{}', 'application/json', authorityStatus);
                 const input: Buffer[] = [];
                 for await (const chunk of request) input.push(chunk);
-                const result = await workerPost(
-                  operation,
-                  JSON.parse(Buffer.concat(input).toString('utf8')),
-                  session,
+                const fields = JSON.parse(
+                  Buffer.concat(input).toString('utf8'),
                 );
-                return send(
-                  Buffer.from(await result.arrayBuffer()),
+                const result = await workerPost(operation, fields, session);
+                const bytes = Buffer.from(await result.arrayBuffer());
+                const contentType =
                   result.headers.get('content-type') ??
-                    'application/octet-stream',
-                  result.status,
-                );
+                  'application/octet-stream';
+                if (operation === 'rpc')
+                  await recordRpc(fields, result.status, bytes, contentType);
+                return send(bytes, contentType, result.status);
               }
               return send('{}', 'application/json', 403);
             };
@@ -1682,6 +2149,121 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           );
           const errors: string[] = [];
           const consoleErrors: string[] = [];
+          let phase = 'first';
+          const calls: Array<{
+            phase: string;
+            method: string;
+            status: number;
+            details?: unknown;
+            wireOk?: boolean;
+            wireFailure?: string;
+          }> = [];
+          const recordReply = z.object({
+            type: z.literal('server-response'),
+            rpcId: z.string(),
+            result: z.object({
+              ok: z.boolean(),
+              value: z.unknown().optional(),
+              error: z
+                .object({ code: z.string(), message: z.string() })
+                .optional(),
+            }),
+          });
+          const binaryPreviewReply = z.object({
+            attachments: z.tuple([
+              z.object({
+                path: z.tuple([z.literal('data')]),
+                codec: z.literal('bytes'),
+                part: z.string().min(1),
+              }),
+            ]),
+            result: z.object({
+              ok: z.literal(true),
+              value: z.object({
+                bytes: z.int().nonnegative(),
+                offset: z.int().nonnegative(),
+                eof: z.boolean(),
+              }),
+            }),
+          });
+          async function recordRpc(
+            { endpoint, envelope }: { endpoint: string; envelope: string },
+            status: number,
+            bytes: Buffer,
+            contentType: string,
+          ) {
+            const request = JSON.parse(envelope);
+            let details: unknown;
+            if (endpoint === 'settings/mutate') {
+              const { ns, ops } = request.payload.args;
+              details = {
+                ns,
+                paths: ops.map(({ path }: { path: string[] }) => path),
+              };
+            }
+            if (endpoint === 'session/create')
+              details = Object.keys(request.payload.args.request);
+            const call: (typeof calls)[number] = {
+              phase,
+              method: endpoint,
+              status,
+              details,
+            };
+            calls.push(call);
+            if (status !== 200) return;
+            // Read the exact bytes sent to Chromium. CDP may discard a body
+            // after a navigation even though this HTTP reply completed.
+            let wireEnvelope: unknown;
+            if (contentType.startsWith('multipart/form-data; boundary=')) {
+              const form = await new Response(new Uint8Array(bytes), {
+                headers: { 'content-type': contentType },
+              }).formData();
+              const header = form.get('metadata');
+              wireEnvelope =
+                typeof header === 'string' ? JSON.parse(header) : null;
+              const binary = binaryPreviewReply.safeParse(wireEnvelope);
+              if (endpoint !== 'workspaceFiles/readBytes' || !binary.success) {
+                call.wireFailure = 'bad-attachment';
+                return;
+              }
+              const attachment = form.get(binary.data.attachments[0].part);
+              const { bytes: total, offset, eof } = binary.data.result.value;
+              const range = request.payload.args.options.range;
+              if (
+                !(attachment instanceof Blob) ||
+                offset !== (range?.offset ?? 0) ||
+                attachment.size >
+                  Math.min(
+                    range?.length ?? total,
+                    Math.max(0, total - offset),
+                  ) ||
+                eof !== offset + attachment.size >= total
+              ) {
+                call.wireFailure = 'bad-attachment';
+                return;
+              }
+            } else wireEnvelope = JSON.parse(bytes.toString('utf8'));
+            const reply = recordReply.safeParse(wireEnvelope);
+            if (!reply.success) call.wireFailure = 'bad-envelope';
+            else if (!reply.data.result.ok)
+              call.wireFailure = reply.data.result.error?.code;
+            call.wireOk =
+              reply.success &&
+              reply.data.rpcId === request.rpcId &&
+              (endpoint === 'session/prompt' && phase === 'switch'
+                ? !reply.data.result.ok &&
+                  reply.data.result.error?.code === 'gateway/unavailable' &&
+                  reply.data.result.error.message === 'ENTRY_ACTION_UNAVAILABLE'
+                : reply.data.result.ok) &&
+              (endpoint !== 'session/create' ||
+                z
+                  .object({
+                    sessionId: z.literal(
+                      request.payload.args.request.sessionId,
+                    ),
+                  })
+                  .safeParse(reply.data.result.value).success);
+          }
           page.on('pageerror', (error) => errors.push(error.message));
           page.on('console', (message) => {
             if (message.type() === 'error') consoleErrors.push(message.text());
@@ -1704,6 +2286,94 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 { cause },
               );
             });
+          await editor(roots[0]!).focus();
+          await page.evaluate(() => window.__a6Observed!.openFiles());
+          await visibleText(page, 'a-workspace-note.txt');
+          await vi.waitFor(() =>
+            expect(directoryWatchErrors).toContain(
+              'workspace-file/watch-unsupported',
+            ),
+          );
+          expect(
+            await page
+              .getByText('b-workspace-note.txt', { exact: true })
+              .count(),
+          ).toBe(0);
+          const files = join(host.root, 'fixture-plugin', 'employee-a');
+          await writeFile(
+            join(files, 'second-note.txt'),
+            'File added after the first list',
+          );
+          await page.getByRole('button', { name: /重新读取|Reload/ }).click();
+          await visibleText(page, 'second-note.txt');
+          await page.getByText('second-note.txt', { exact: true }).click();
+          await visibleText(page, 'File added after the first list');
+          await page
+            .getByRole('tab', { name: /second-note\.txt/ })
+            .getByRole('button', { name: '关闭', exact: true })
+            .click();
+          await writeFile(
+            join(files, 'pixel.png'),
+            Buffer.from(
+              'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a1v8AAAAASUVORK5CYII=',
+              'base64',
+            ),
+          );
+          await editor(roots[0]!).focus();
+          await page.evaluate(() => window.__a6Observed!.openFiles());
+          await page.getByRole('button', { name: /重新读取|Reload/ }).click();
+          await page.getByText('pixel.png', { exact: true }).click();
+          await page.waitForFunction(() => {
+            const image = document.querySelector<HTMLImageElement>(
+              '[data-image-preview] img',
+            );
+            return image?.naturalWidth === 1;
+          });
+          await page
+            .getByRole('tab', { name: /pixel\.png/ })
+            .getByRole('button', { name: '关闭', exact: true })
+            .click();
+          const filesTab = page.getByRole('tab', { name: /^文件/ });
+          await filesTab
+            .getByRole('button', { name: '关闭', exact: true })
+            .click();
+          await filesTab.waitFor({ state: 'hidden' });
+          await editor(roots[0]!).focus();
+          await page.evaluate(() => window.__a6Observed!.openTerminal());
+          const terminal = page.locator('.xterm-helper-textarea');
+          await terminal
+            .waitFor({ state: 'attached' })
+            .catch(async (cause: unknown) => {
+              throw new Error(
+                JSON.stringify({
+                  ui: await page.locator('body').ariaSnapshot(),
+                  nativeTerminalRequests: sendNativeRpc.mock.calls
+                    .filter(([call]) => call.endpoint.startsWith('terminal/'))
+                    .map(([call]) => call.endpoint),
+                  nativeTerminalErrors: errors.slice(-10),
+                }),
+                { cause },
+              );
+            });
+          // The textarea is mounted before the native attach stream starts.
+          // Wait for the shell to send output before sending the first input.
+          await vi.waitFor(() => expect(terminalOutput).not.toBe(''), {
+            timeout: 5000,
+          });
+          await terminal.focus();
+          await page.keyboard.type("ls; printf 'TERMINAL_%s\\n' APPLIED");
+          await page.keyboard.press('Enter');
+          await vi.waitFor(
+            () => expect(terminalOutput).toMatch(/TERMINAL_APPLIED/),
+            { timeout: 5000 },
+          );
+          await page.keyboard.type('exit');
+          await page.keyboard.press('Enter');
+          const terminalTab = page.getByRole('tab', { selected: true });
+          await terminalTab
+            .getByRole('button', { name: '关闭', exact: true })
+            .click();
+          await terminalTab.waitFor({ state: 'hidden' });
           const attachment = page.waitForResponse(
             (reply) =>
               new URL(reply.url()).pathname ===
@@ -1730,17 +2400,60 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             () => window.__a6Observed?.generation() ?? null,
           );
           const initialGeneration = await generation.jsonValue();
-          expect(eventReadyFrames).toHaveLength(1);
+          expect(browserEventFrames).toHaveLength(1);
+          await chooseAccountLightAppearance(page);
           // The actual rc.2 menu should receive its catalog through the
           // account carrier. Catalog ingress confers no write authority.
           await page
             .getByRole('button', { name: /请选择模型|选择模型，当前/ })
             .click();
-          await page.getByRole('menuitem', { name: /^模型/ }).click();
+          try {
+            const stages = page.getByRole('menuitem', { name: /^模型/ });
+            const models = page.getByRole('menuitemradio', {
+              name: 'GPT-6.2 Sol',
+            });
+            await stages.or(models).first().waitFor();
+            if (await stages.isVisible()) await stages.click();
+            await models.waitFor();
+          } catch (error) {
+            throw Error(
+              JSON.stringify({
+                ui: await page.locator('body').ariaSnapshot(),
+                consoleErrors,
+              }),
+              { cause: error },
+            );
+          }
+          expect(
+            await page
+              .getByRole('menuitemradio', { name: 'GPT-6 Luna' })
+              .count(),
+          ).toBe(0);
           await page
-            .getByRole('menuitemradio', { name: 'Workbench fixture' })
+            .getByRole('menuitemradio', { name: 'GPT-6.1 Sol' })
+            .click();
+          await page
+            .getByRole('button', { name: /选择模型，当前.*GPT-6\.1 Sol/ })
             .waitFor();
-          await page.keyboard.press('Escape');
+          expect(
+            await db`select employee_instance_id,model from allrice_d_entry_account_model_selections`,
+          ).toEqual([
+            { employee_instance_id: employeeInstanceId, model: 'gpt-6.1-sol' },
+          ]);
+          const freshThread = await createChatSession(
+            context,
+            { workspaceId, employeeInstanceId, title: '同员工第二个对话' },
+            { executionGeneration: '4.0' },
+          );
+          await expect(
+            readDEntryAccountModelSelection({
+              ...directory.roots[0]!,
+              threadId: freshThread.id,
+            }),
+          ).resolves.toMatchObject({ selected: { model: 'gpt-6.1-sol' } });
+          await expect(
+            readDEntryAccountModelSelection(directory.roots[1]!),
+          ).resolves.toBeNull();
           expect(
             sendNativeRpc.mock.calls.some(
               ([call]) =>
@@ -1763,24 +2476,162 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               },
               active,
             );
-          const catalogCalls = sendNativeRpc.mock.calls.length;
+          // Browser traffic shares the same owner. Only count guest calls
+          // originating from the direct negative probes below.
+          const rejectedNativeCalls: DEntryPageNativeCall[] = [];
+          const requestRejectedRpc = (endpoint: string, args: object) =>
+            nativeRpcProbe.run(rejectedNativeCalls, () =>
+              requestModel(endpoint, args),
+            );
           await expect(
-            requestModel('session/modelCatalog', { unexpected: true }),
+            requestRejectedRpc('session/modelCatalog', { unexpected: true }),
           ).rejects.toThrow();
-          await expect(
-            requestModel('session/selectModel', {
+          const rejected = await requestRejectedRpc('session/selectModel', {
+            request: {
+              sessionId: roots[0]!.nativeSessionId,
+              provider: 'openai-codex',
+              model: 'gpt-6-luna',
+            },
+          });
+          expect(await rejected.json()).toMatchObject({
+            result: { ok: false },
+          });
+          const liveCatalogCalls: DEntryPageNativeCall[] = [];
+          const [foreignModel, liveCatalog] = await Promise.all([
+            requestRejectedRpc('session/selectModel', {
               request: {
-                sessionId: roots[0]!.nativeSessionId,
-                provider: 'account-workbench-fixture',
-                model: 'workbench-model',
+                sessionId: randomUUID(),
+                provider: 'openai-codex',
+                model: 'gpt-6.1-sol',
+              },
+            }),
+            nativeRpcProbe.run(liveCatalogCalls, () =>
+              requestModel('session/modelCatalog', {}),
+            ),
+          ]);
+          expect(await foreignModel.json()).toMatchObject({
+            result: { ok: false },
+          });
+          expect(await liveCatalog.json()).toMatchObject({
+            result: { ok: true },
+          });
+          expect(
+            liveCatalogCalls.map(({ endpoint, args }) => ({ endpoint, args })),
+          ).toEqual([{ endpoint: 'session/modelCatalog', args: {} }]);
+          const fallbackChoice = {
+            model: 'gpt-6.1-sol',
+            reasoningEffort: 'high',
+          };
+          const fallbackSelection = await requestRejectedRpc(
+            'session/selectModel',
+            {
+              request: {
+                sessionId: roots[1]!.nativeSessionId,
+                provider: 'openai-codex',
+                ...fallbackChoice,
+              },
+            },
+          );
+          expect(await fallbackSelection.json()).toMatchObject({
+            result: { ok: false },
+          });
+          const sendFallback = vi.fn();
+          await expect(
+            withDEntryAccountModelPoolDispatch(
+              directory.roots[1]!,
+              { connectionId, ...fallbackChoice },
+              active,
+              sendFallback,
+            ),
+          ).rejects.toMatchObject({ code: 'authorization_denied' });
+          expect(sendFallback).not.toHaveBeenCalled();
+          await expect(
+            requestRejectedRpc('session/create', {
+              request: {
+                sessionId: randomUUID(),
+                workspaceId: roots[0]!.nativeWorkspaceId,
               },
             }),
           ).rejects.toMatchObject({ code: 'authorization_denied' });
-          expect(sendNativeRpc).toHaveBeenCalledTimes(catalogCalls);
+          await expect(
+            requestRejectedRpc('session/create', {
+              request: { workspaceId: roots[1]!.nativeWorkspaceId },
+            }),
+          ).rejects.toMatchObject({ code: 'authorization_denied' });
+          await expect(
+            requestRejectedRpc('settings/mutate', {
+              ns: 'agent-default-model',
+              ops: [{ op: 'set', path: ['model'], value: 'fixture' }],
+              expectedRevision: 0,
+            }),
+          ).rejects.toThrow();
+          await expect(
+            requestRejectedRpc('commands/list', { agentId: randomUUID() }),
+          ).rejects.toMatchObject({ code: 'authorization_denied' });
+          await expect(
+            requestRejectedRpc('schedule/list', {
+              request: { sessionId: randomUUID() },
+            }),
+          ).rejects.toMatchObject({ code: 'authorization_denied' });
+          await expect(
+            requestRejectedRpc('schedule/list', { request: { sessionId: '' } }),
+          ).rejects.toMatchObject({ code: 'authorization_denied' });
+          expect(rejectedNativeCalls).toEqual([]);
+          phase = 'settings';
+          await page.getByRole('button', { name: '设置', exact: true }).click();
+          const settings = page.getByRole('dialog', {
+            name: '设置',
+            exact: true,
+          });
+          await settings.getByText('外观', { exact: true }).waitFor();
+          await page.keyboard.press('Escape');
+          await settings.waitFor({ state: 'hidden' });
+          phase = 'plugin';
+          if (
+            !(await page
+              .getByRole('button', { name: /能力/ })
+              .first()
+              .isVisible())
+          ) {
+            const sidebar = page.getByRole('button', {
+              name: '打开右侧边栏',
+              exact: true,
+            });
+            if (await sidebar.isVisible()) await sidebar.click();
+          }
+          try {
+            await page.getByRole('button', { name: /能力/ }).first().click();
+          } catch (error) {
+            console.log(
+              'ACCOUNT-RPC-INVENTORY-PARTIAL',
+              JSON.stringify({
+                calls,
+                errors,
+                consoleErrors,
+                ui: await page.locator('body').ariaSnapshot(),
+              }),
+            );
+            throw error;
+          }
+          phase = 'switch';
           await page
             .getByRole('treeitem', { name: /数据分析.*个工作/ })
             .click();
           await editor(roots[1]!).waitFor();
+          await page
+            .getByRole('button', {
+              name: /请选择模型|选择模型，当前/,
+            })
+            .click();
+          const modelStage = page.getByRole('menuitem', { name: /^模型/ });
+          if (await modelStage.isVisible()) await modelStage.click();
+          await page
+            .getByRole('menuitemradio', { name: 'GPT-6.2 Sol' })
+            .waitFor();
+          await page
+            .getByRole('menuitemradio', { name: 'GPT-6.1 Sol' })
+            .waitFor({ state: 'hidden' });
+          await page.keyboard.press('Escape');
           const queue = page.getByLabel('任务队列', { exact: true });
           await queue.getByText('排队中', { exact: true }).waitFor();
           await queue
@@ -1790,8 +2641,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const states = (id: string) =>
             db`select state from allrice_d_entry_task_queue where id=${id}`;
           expect(await states(queued.id)).toEqual([{ state: 'cancelled' }]);
+          await expectAccountSurfaceLight(page);
           await page.evaluate(() => history.back());
           await editor(roots[0]!).waitFor();
+          await page
+            .getByRole('button', { name: /选择模型，当前.*GPT-6\.1 Sol/ })
+            .waitFor();
           await page.evaluate(() => history.forward());
           await editor(roots[1]!).waitFor();
           await editor(roots[1]!).fill('请整理这周的数据。');
@@ -1838,15 +2693,18 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           }
           const artifacts = process.env.ALLRICE_COMPOSITION_TEST_ARTIFACT_DIR;
           if (artifacts) {
+            const viewport = page.viewportSize()!;
             for (const width of [1440, 390]) {
               await page.setViewportSize({
                 width,
                 height: width === 1440 ? 900 : 844,
               });
-              for (const theme of ['light', 'dark'] as const) {
-                await page.evaluate(
-                  (theme) => window.__a6Observed!.setTheme(theme),
-                  theme,
+              for (const theme of ['dark', 'light'] as const) {
+                await accountReply(page, 'settings/mutate', () =>
+                  page.evaluate(
+                    (theme) => window.__a6Observed!.setTheme(theme),
+                    theme,
+                  ),
                 );
                 await page.waitForFunction(
                   (theme) =>
@@ -1866,7 +2724,114 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 });
               }
             }
+            await page.setViewportSize(viewport);
           }
+          const label = process.env.ALLRICE_RUN_PLUGIN_ARTIFACTS;
+          const brandArtifacts = label
+            ? await createBrowserArtifacts(
+                join(process.env.HOME!, '..', 'evidence', label),
+              )
+            : undefined;
+          if (brandArtifacts)
+            console.info(
+              'Account BrandMedia Chromium evidence:',
+              brandArtifacts,
+              browser.version(),
+            );
+          const title = '账号工作台品牌选题';
+          const sourceRun = randomUUID();
+          const userMessage = randomUUID();
+          const assistantMessage = randomUUID();
+          await db.begin(async (tx) => {
+            // Model execution is outside this check. Give the saved topic an
+            // existing run owned by the exact employee and thread under test.
+            await tx`insert into allrice_runs(id,organization_id,workspace_id,owner_id,state)
+              values (${sourceRun},${organizationId},${workspaceId},${viewerId},'succeeded')`;
+            await tx`insert into allrice_messages
+              (id,organization_id,workspace_id,session_id,owner_id,role,content)
+              values (${userMessage},${organizationId},${workspaceId},${pendingB.threadId},
+                ${viewerId},'user','{"text":"整理选题","citations":[]}'),
+                (${assistantMessage},${organizationId},${workspaceId},${pendingB.threadId},
+                ${viewerId},'assistant','{"text":"合成选题","citations":[]}')`;
+            await tx`insert into allrice_employee_runs
+              (run_id,organization_id,workspace_id,owner_id,employee_assignment_id,
+                employee_version_id,session_id,user_message_id,assistant_message_id,
+                status,provider_snapshot,prompt_snapshot,execution_snapshot)
+              select ${sourceRun},organization_id,workspace_id,owner_id,
+                employee_assignment_id,employee_version_id,id,${userMessage},${assistantMessage},
+                'succeeded','{}','{}','{}'
+              from allrice_chat_sessions where id=${pendingB.threadId}`;
+            await tx`insert into allrice_brand_media_topics
+              (id,organization_id,workspace_id,owner_id,instance_id,candidate,direction,source_run_id)
+              values (${randomUUID()},${organizationId},${workspaceId},${viewerId},
+                ${pendingB.employeeInstanceId},${db.json({ title, summary: '合成选题' })},
+                '品牌账号工作台验收',${sourceRun})`;
+          });
+          await page.setViewportSize({ width: 1440, height: 900 });
+          await exerciseAccountBrandMedia({
+            page,
+            editor: editor(roots[1]!),
+            instanceId: pendingB.employeeInstanceId,
+            title,
+            async capture(state) {
+              if (!brandArtifacts) return;
+              for (const width of [1440, 390]) {
+                await page.setViewportSize({
+                  width,
+                  height: width === 1440 ? 900 : 844,
+                });
+                for (const theme of ['light', 'dark'] as const) {
+                  await page.evaluate(
+                    (theme) => window.__a6Observed!.setTheme(theme),
+                    theme,
+                  );
+                  await page.waitForFunction(
+                    (dark) =>
+                      document.body.hasAttribute('data-ds-dark-theme') === dark,
+                    theme === 'dark',
+                  );
+                  await page.evaluate(() => document.fonts.ready);
+                  expect(
+                    await page.evaluate(
+                      () => document.documentElement.scrollWidth,
+                    ),
+                  ).toBe(width);
+                  await page.screenshot({
+                    animations: 'disabled',
+                    path: join(
+                      brandArtifacts,
+                      state + '-' + width + '-' + theme + '.png',
+                    ),
+                  });
+                }
+              }
+              await page.setViewportSize({ width: 1440, height: 900 });
+              await page.evaluate(() => window.__a6Observed!.setTheme('light'));
+            },
+            async revoke() {
+              expect(
+                await db`update allrice_employee_module_bindings
+                set revoked_at=clock_timestamp(),revision=revision+1
+                where organization_id=${organizationId} and workspace_id=${workspaceId}
+                  and owner_id=${viewerId} and instance_id=${pendingB.employeeInstanceId}
+                  and module_id=${brandMediaRelease.moduleId}
+                returning revision`,
+              ).toEqual([{ revision: 2 }]);
+            },
+          }).catch(async (cause: unknown) => {
+            throw Error(
+              JSON.stringify({
+                browser: browser?.version(),
+                ui: await page.locator('body').ariaSnapshot(),
+                exchanges,
+                consoleErrors,
+                errors,
+              }),
+              { cause },
+            );
+          });
+          expect(sockets).toEqual(['/api/v1/d-entry/account-mux']);
+          expect(await page.locator('iframe').count()).toBe(0);
           expect(wire).toBeDefined();
           await page.evaluate(() => {
             const stylesheet = document.querySelector<HTMLLinkElement>(
@@ -1906,17 +2871,211 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             return current != null && current !== prior;
           }, initialGeneration);
           expect(sockets).toHaveLength(2);
-          expect(eventReadyFrames).toHaveLength(2);
-          for (const { native, projected } of eventReadyFrames)
-            expect(projected).toEqual(native);
-          expect(eventReadyFrames[1]?.native).not.toEqual(
-            eventReadyFrames[0]?.native,
+          expect(browserEventFrames).toHaveLength(2);
+          expect(browserEventFrames).toEqual(nativeEventFrames);
+          expect(browserEventFrames[1]).not.toEqual(browserEventFrames[0]);
+          await expectAccountSurfaceLight(page);
+          // Give the conversation a genuine rc.2 turn before using the
+          // native rename shortcut, which is disabled on blank sessions.
+          await writeFile(join(host.root, 'fixture-plugin', 'release-b'), '');
+          await sendNativeRpc(
+            {
+              kind: 'page',
+              scopeId: 'seed-conversation',
+              endpoint: 'session/prompt',
+              args: {
+                request: {
+                  sessionId: pendingB.nativeSessionId,
+                  requestId: randomUUID(),
+                  mode: 'queue',
+                  content: [{ type: 'text', text: '已开始的会话' }],
+                },
+              },
+            },
+            active,
           );
+          await page.getByText(/A6-b-complete/).waitFor();
+          const renamedTitle = '账号工作台改名验收';
+          await renameAccountSessionFromConversation(page, renamedTitle);
+          await expect(
+            db`select title from allrice_chat_sessions where id=${pendingB.threadId}`,
+          ).resolves.toEqual([{ title: renamedTitle }]);
+          authorityStatus = 200;
+          holdReconnect = false;
+          phase = 'refresh';
+          await page.reload();
+          await editor(roots[1]!).waitFor();
+          await expectAccountSurfaceLight(page);
+          await expectRenamedAccountSession(page, renamedTitle);
+          expect(
+            await db`select count(*)::int as roots from allrice_d_entry_employee_sessions where person_id=${viewerId}`,
+          ).toEqual([{ roots: 2 }]);
+          expect(await guestSessions()).toEqual(originalGuestSessions);
+          // Exercise actual origin-storage denial in the top-level account
+          // document. This does not model a particular browser extension.
+          await page.addInitScript(() => {
+            for (const key of ['localStorage', 'sessionStorage'])
+              Object.defineProperty(window, key, {
+                get() {
+                  throw new DOMException(
+                    'Storage is unavailable',
+                    'SecurityError',
+                  );
+                },
+              });
+          });
+          phase = 'storage-denied';
+          await page.reload();
+          await editor(roots[1]!).waitFor();
+          const beforeNew = await guestSessions();
+          expect(beforeNew).toEqual(originalGuestSessions);
+          phase = 'explicit-new';
+          await page
+            .getByRole('button', { name: /和 产品策划 开新会话/ })
+            .click();
+          await vi.waitFor(() => expect(explicitCreates).toHaveLength(1));
+          const created = explicitCreates[0]!;
+          expect(created.employeeInstanceId).toBe(employeeInstanceId);
+          expect(created.threadId).not.toBe(threadId);
+          await page.waitForURL(
+            (url) => url.searchParams.get('threadId') === created.threadId,
+          );
+          await page
+            .locator(
+              `[data-conversation-session="${created.nativeSessionId}"] [data-composer-input][contenteditable="true"]`,
+            )
+            .waitFor();
+          expect(await guestSessions()).toEqual(
+            [...originalGuestSessions, created.nativeSessionId].sort(),
+          );
+          expect(guestStatuses.filter(({ status }) => status !== 200)).toEqual(
+            [],
+          );
+          expect(
+            calls.filter(
+              ({ status, wireOk }) => status !== 200 || wireOk !== true,
+            ),
+            JSON.stringify({ calls, consoleErrors }),
+          ).toEqual([]);
+          expect(
+            calls.some(({ method }) =>
+              method.startsWith('dynamicCordisRunner/'),
+            ),
+          ).toBe(false);
+          const createdEditor = page.locator(
+            `[data-conversation-session="${created.nativeSessionId}"] [data-composer-input][contenteditable="true"]`,
+          );
+          const selectedModel = page.getByRole('button', {
+            name: /选择模型，当前.*GPT-6\.1 Sol/,
+          });
+          await selectedModel.waitFor();
+          phase = 'model-refresh';
+          expect((await page.reload())?.status()).toBe(200);
+          await createdEditor.waitFor();
+          await selectedModel.waitFor();
+          const previousLocaleRevision = localeRevisions.at(-1) ?? -1;
+          phase = 'locale-change';
+          const localeResult = await page.evaluate(async () => {
+            const transport = (
+              window as Window & {
+                __DSH_TRANSPORT__?: {
+                  fetch(input: string, options: RequestInit): Promise<Response>;
+                };
+              }
+            ).__DSH_TRANSPORT__;
+            if (!transport) throw Error('Missing account transport');
+            const reply = await transport.fetch('api/settings/mutate', {
+              method: 'POST',
+              body: JSON.stringify({
+                type: 'client-request',
+                method: 'settings/mutate',
+                rpcId: crypto.randomUUID(),
+                payload: {
+                  args: {
+                    ns: 'locale',
+                    ops: [{ op: 'set', path: ['preference'], value: 'en' }],
+                  },
+                },
+              }),
+            });
+            return (await reply.json()).result;
+          });
+          expect(localeResult).toMatchObject({ ok: true });
+          await vi.waitFor(() =>
+            expect(localeRevisions.at(-1) ?? -1).toBeGreaterThan(
+              previousLocaleRevision,
+            ),
+          );
+          expect(calls).toEqual(
+            expect.arrayContaining([
+              expect.objectContaining({
+                method: 'session/create',
+                wireOk: true,
+              }),
+              expect.objectContaining({
+                method: 'commands/list',
+                wireOk: true,
+              }),
+              expect.objectContaining({
+                method: 'schedule/list',
+                wireOk: true,
+              }),
+              expect.objectContaining({
+                method: 'settings/mutate',
+                wireOk: true,
+              }),
+            ]),
+          );
+          const appearanceLogin = await createSession(viewerId);
+          const acquired = Promise.withResolvers<void>();
+          const release = Promise.withResolvers<void>();
+          heldAppearance.current = {
+            loginId: appearanceLogin.id,
+            acquired: acquired.resolve,
+            release: release.promise,
+          };
+          const revokedThemeCalls: DEntryPageNativeCall[] = [];
+          const blocked = nativeRpcProbe.run(revokedThemeCalls, () =>
+            modelCarrier!.rpc(
+              { ...context, sessionId: appearanceLogin.id },
+              {
+                accountId: state.bootstrap.accountId,
+                endpoint: 'settings/mutate',
+                envelope: JSON.stringify({
+                  type: 'client-request',
+                  rpcId: randomUUID(),
+                  method: 'settings/mutate',
+                  payload: {
+                    args: {
+                      ns: 'ui-theme',
+                      ops: [{ op: 'set', path: ['preference'], value: 'dark' }],
+                    },
+                  },
+                }),
+              },
+              active,
+            ),
+          );
+          try {
+            await Promise.race([
+              acquired.promise,
+              blocked.then(() => {
+                throw Error('Theme write completed before the revocation gate');
+              }),
+            ]);
+            await db`update allrice_sessions set revoked_at=now() where id=${appearanceLogin.id}`;
+          } finally {
+            release.resolve();
+          }
+          expect(await (await blocked).json()).toMatchObject({
+            result: { ok: false },
+          });
+          expect(revokedThemeCalls).toEqual([]);
           revoked.abort();
           await page.waitForURL(
             (url) => url.searchParams.get('openError') === 'denied',
           );
-          await editor(roots[1]!).waitFor({ state: 'hidden' });
+          await createdEditor.waitFor({ state: 'hidden' });
           expect(errors).toEqual([]);
         } finally {
           allowReconnect.resolve();
@@ -1940,8 +3099,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             try {
               await taskRuntime?.close();
             } finally {
-              databaseMock?.mockRestore();
-              await isolated?.close();
+              try {
+                await closeDEntryAuthorityFeeds();
+              } finally {
+                vi.unstubAllEnvs();
+                storageMock?.mockRestore();
+                databaseMock?.mockRestore();
+                await isolated?.close();
+              }
             }
           }
         }

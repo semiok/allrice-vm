@@ -1,6 +1,8 @@
+import { randomUUID } from 'node:crypto';
 import {
   DEntryAccountWorkbenchRootSchema,
   hasDEntryPersonRelease,
+  type DEntryAccountHostKey,
   type DEntryIdentity,
   type DEntrySelectionInput,
   type RequestContext,
@@ -9,7 +11,11 @@ import type { TransactionSql } from 'postgres';
 import { getDatabase } from './core/client.ts';
 import { readContentPrincipal } from './content-maintenance.ts';
 import { createAssignedChatSession } from './workspace/service.ts';
-import { getEmployeeInstance } from './employees/employee-instances.ts';
+import {
+  createEmployeeInstance,
+  getEmployeeInstance,
+} from './employees/employee-instances.ts';
+import { readNativeWebEmployeeIds } from './employees/native-web-roster.ts';
 import { assertDEntryCutoverAdmission } from './d-entry-account-cutover.ts';
 import { DataAccessError } from './data.ts';
 import {
@@ -19,6 +25,133 @@ import {
 import { readDEntryReleasePolicy } from './d-entry-release-policy.ts';
 
 const denied = () => new DataAccessError('authorization_denied');
+
+/** First use is account-wide. An archived employee or a prior create audit
+ * keeps a later empty workspace on the manual creation path. */
+export function isDEntryFirstEmployee(
+  context: RequestContext,
+  workspaceId: string,
+  signal?: AbortSignal,
+  transaction?: TransactionSql,
+) {
+  if (transaction)
+    return firstEmployeeAvailable(
+      context,
+      workspaceId,
+      transaction,
+      true,
+      signal,
+    );
+  return getDatabase().begin((tx) =>
+    firstEmployeeAvailable(context, workspaceId, tx, false, signal),
+  );
+}
+
+async function firstEmployeeAvailable(
+  context: RequestContext,
+  workspaceId: string,
+  tx: TransactionSql,
+  lock: boolean,
+  signal?: AbortSignal,
+) {
+  signal?.throwIfAborted();
+  if (
+    context.actor.type !== 'user' ||
+    !context.sessionId ||
+    (context.workspaceId && context.workspaceId !== workspaceId)
+  )
+    throw denied();
+  const scope = { ...context, workspaceId };
+  const owner = {
+    personId: context.actor.id,
+    organizationId: context.organizationId,
+  };
+  await assertDEntryCutoverAdmission(tx, 'account');
+  if (
+    !(await readContentPrincipal(scope, tx, lock ? 'update_user' : false))
+      ?.writable ||
+    !hasDEntryPersonRelease(await readDEntryReleasePolicy(tx, lock), owner)
+  )
+    throw denied();
+  const [history] = await tx`select 1 where exists (
+      select 1 from allrice_employee_instances
+      where organization_id=${owner.organizationId} and owner_id=${owner.personId}
+    ) or exists (
+      select 1 from allrice_audit_events where organization_id=${owner.organizationId}
+        and actor_id=${owner.personId} and action='employee.instance.create'
+        and resource_type='employee_instance' and decision='allowed'
+    )`;
+  const available =
+    !history &&
+    !(await readNativeWebEmployeeIds(tx, owner, false, signal)).size;
+  signal?.throwIfAborted();
+  return available;
+}
+
+/** The existing employee writer and first private thread share the per-user
+ * admission lock and one commit. A lost reply returns to ordinary discovery. */
+export function createDEntryFirstEmployee(
+  context: RequestContext,
+  workspaceId: string,
+  host: DEntryAccountHostKey,
+  jobId: string,
+  signal: AbortSignal,
+) {
+  return getDatabase().begin(async (tx) => {
+    if (!(await firstEmployeeAvailable(context, workspaceId, tx, true, signal)))
+      return null;
+    if (
+      host.personId !== context.actor.id ||
+      host.organizationId !== context.organizationId
+    )
+      throw denied();
+    const [ready] =
+      await tx`select h.generation from allrice_d_entry_account_hosts h
+      join person_virtual_machines v using (person_id,organization_id,vm_id,instance_id,lease_epoch)
+      where h.person_id=${host.personId} and h.organization_id=${host.organizationId}
+        and h.vm_id=${host.vmId} and h.instance_id=${host.instanceId}
+        and h.lease_epoch=${host.leaseEpoch} and h.generation=${host.generation}
+        and h.job_id=${jobId} and h.phase='running' and v.phase='running'
+        and v.lease_owner is null
+      for share of h,v nowait`;
+    if (!ready) throw new DataAccessError('not_found');
+    const scope = { ...context, workspaceId };
+    const employee = await createEmployeeInstance(
+      scope,
+      {
+        requestId: randomUUID(),
+        workspaceId,
+        expectedOwnerId: scope.actor.id,
+        profile: {
+          name: 'AI 员工',
+          appearance: {
+            accentColor: 'blue',
+            avatarType: 'initials',
+            avatarValue: 'A',
+          },
+        },
+      },
+      tx,
+    );
+    const thread = await createAssignedChatSession(
+      scope,
+      {
+        workspaceId,
+        employeeInstanceId: employee.id,
+        employeeAssignmentId: employee.assignmentId,
+        title: '新建对话',
+      },
+      { executionGeneration: '4.0' },
+      tx,
+    );
+    signal.throwIfAborted();
+    return {
+      workspaceId,
+      employeeInstanceId: employee.id,
+      threadId: thread.id,
+    };
+  });
+}
 
 function readExistingAccountThread(
   tx: TransactionSql,

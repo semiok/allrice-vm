@@ -11,6 +11,7 @@ import {
   employeeGuestDirectory,
   enrolledLinuxAccountEmployeeIds,
   linuxAccountWorkspaceUid,
+  provisionLinuxEmployeeHostLayout,
   provisionLinuxEmployeeLayout,
 } from './linux-employee-layout.ts';
 
@@ -38,6 +39,8 @@ export async function provisionLinuxAccountGuest(
   signal?: AbortSignal,
 ) {
   const layouts = employeeIds.map(linuxAccountEmployeeLayout);
+  if (!layouts.length)
+    provisionLinuxEmployeeHostLayout(signal ?? new AbortController().signal);
   if (
     new Set(layouts.map(({ previousAccountUid }) => previousAccountUid))
       .size !== layouts.length
@@ -179,7 +182,7 @@ export function createLinuxAccountGuest(input: {
         worker = admitted;
         workers.add(admitted);
         const execution = await admitted.start(request, access);
-        if (peers.length) {
+        if (peers.length || request.entry === 'pty') {
           const watch = AbortSignal.any([access, stopWatching.signal]);
           supervision = (async () => {
             try {

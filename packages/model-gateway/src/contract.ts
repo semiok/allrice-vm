@@ -49,6 +49,11 @@ export type ModelCallBinding = ModelRouteKey &
     }>;
     executionGeneration: string;
     gatewayRelease: string;
+    /** Assigned by the account Host from a committed employee selection. */
+    accountModelSelection?: Readonly<{
+      connectionId: string;
+      reasoningEffort: 'low' | 'medium' | 'high' | 'xhigh';
+    }>;
   }>;
 
 /** Trusted routing input for issuance. A future resolver can apply a session
@@ -72,6 +77,16 @@ export interface ModelGatewayAuthority {
     binding: ModelCallBinding,
     signal: AbortSignal,
     dispatch: (signal: AbortSignal) => Promise<void>,
+    transaction?: Sql,
+  ): Promise<void>;
+  /** Holds live browser authority and applicable model-pool grants through the
+   * first write, joining the trusted-context transaction if present. */
+  withAccountModelDispatch?(
+    binding: ModelCallBinding,
+    signal: AbortSignal,
+    authority: ModelDispatchAuthority | void,
+    reasoningEffort: GatewayModelInput['reasoningEffort'],
+    dispatch: (transaction?: Sql) => Promise<void>,
     transaction?: Sql,
   ): Promise<void>;
   /** Trusted continuously watched exact call evidence, established at redeem.
@@ -156,6 +171,15 @@ export type DshGatewayRoute = ModelRouteKey &
     /** Host approved for this exact route. Only for a supported provider/model capability. */
     hostedWebSearch?: true;
   }>;
+export type ModelPredispatchFailure = (
+  stage:
+    | 'prepare-call'
+    | 'watch-capacity'
+    | 'attempt-authorization'
+    | 'register-attempt'
+    | 'dispatch-authorization',
+  error: unknown,
+) => void;
 export interface GatewayProvider {
   readonly hostedWebSearch?: ModelRouteKey;
   /** Require a confirmed native transport close on every cancellation. */
@@ -181,6 +205,7 @@ export interface GatewayProvider {
     binding: ModelCallBinding,
     input: GatewayModelInput,
     signal: AbortSignal,
+    onPredispatchFailure?: ModelPredispatchFailure,
   ): AsyncIterable<StreamChunk>;
   /** Fixed host configuration recognizes its model and refresh endpoints;
    * never select credentials, owners or arbitrary destinations from guest data.

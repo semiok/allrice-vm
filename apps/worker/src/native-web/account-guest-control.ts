@@ -23,11 +23,23 @@ import {
   type PendingAccountRecovery,
 } from './account-pending-recovery.js';
 
+import {
+  accountGuestProviderProof,
+  hasAccountTerminalProvider,
+  installAccountTerminalBroker,
+} from './account-terminal-provider.js';
 import type AccountAttachmentStore from './account-attachment-store.js';
+import {
+  AccountAttachmentFailure,
+  attachmentErrorType,
+  logAccountAttachment,
+} from './attachment-diagnostics.js';
 
 type WriteCommand =
   | 'begin-a2-write'
   | 'finish-a2-write'
+  | 'begin-terminal-a2-write'
+  | 'discard-terminal-a2-write'
   | 'begin-attachment'
   | 'publish-attachment'
   | 'finish-attachment';
@@ -44,6 +56,7 @@ export const inject = [
   'sessionProjections',
   'sessions',
   'shellEnv',
+  'subprocess',
   'systemPrompt',
   'tools',
   'userQuestions',
@@ -61,8 +74,16 @@ type Configuration = {
   cliPath: string;
   reverseOrigin: string;
   attachmentUploadMaxBytes: number;
+  previewMaxBytes: number;
   egressCapability: string;
   secret: string;
+  modelSelection?: true;
+};
+
+type AccountModel = {
+  provider: 'openai-codex';
+  model: string;
+  reasoningEffort: string;
 };
 
 type Facts = Readonly<{
@@ -153,6 +174,7 @@ function matches(expected: string, supplied: string | null) {
 export async function submitAccountWriteReceipt(
   send: (signal: AbortSignal) => Promise<void>,
   lifetime: AbortSignal,
+  waitForRetries = false,
 ): Promise<void> {
   async function resend() {
     for (let wait = 125; ; wait = Math.min(wait * 2, 5_000)) {
@@ -176,6 +198,11 @@ export async function submitAccountWriteReceipt(
     // One final delivery can still use the original egress during retirement.
     await send(AbortSignal.timeout(3_000));
   } catch (error) {
+    if (waitForRetries && !lifetime.aborted) {
+      await resend();
+      lifetime.throwIfAborted();
+      return;
+    }
     if (!lifetime.aborted)
       void resend().catch(() =>
         console.warn('[d-entry-a2] namespace receipt delivery unconfirmed'),
@@ -185,21 +212,29 @@ export async function submitAccountWriteReceipt(
 }
 
 export async function apply(ctx: Context, config: Configuration) {
-  const linuxHome = '/run/allrice-stage-a/linux-account-guest.js';
+  const linuxHome = new URL('./linux-account-guest.js', import.meta.url).href;
   const linux: typeof LinuxAccount = await import(linuxHome);
   const closing = new AbortController();
   const { host, secret, reverseOrigin, egressCapability } = config;
   if (!/^[0-9a-f]{64}$/.test(secret))
     throw Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE');
+  const attachments = ctx.attachments as AccountAttachmentStore;
+  if (
+    typeof attachments.publish !== 'function' ||
+    !hasAccountTerminalProvider(ctx)
+  )
+    throw Error('D_ENTRY_ACCOUNT_GUEST_PROVIDER_UNAVAILABLE');
 
   function reverse(
-    command: 'read-session' | 'register-child' | WriteCommand,
+    command: 'read-session' | 'read-model' | 'register-child' | WriteCommand,
     args: object,
     signal: AbortSignal,
   ) {
     // A2 joins still need to settle the original receipt during retirement.
     const active =
-      command === 'finish-a2-write' || command === 'finish-attachment'
+      command === 'finish-a2-write' ||
+      command === 'finish-attachment' ||
+      command === 'discard-terminal-a2-write'
         ? signal
         : AbortSignal.any([signal, closing.signal]);
     active.throwIfAborted();
@@ -214,6 +249,20 @@ export async function apply(ctx: Context, config: Configuration) {
       },
       body: JSON.stringify({ generation: host.generation, command, args }),
     });
+  }
+
+  async function readModel(id: string, signal?: AbortSignal) {
+    const deadline = AbortSignal.timeout(3_000);
+    const active = signal ? AbortSignal.any([signal, deadline]) : deadline;
+    const response = await reverse('read-model', { id }, active);
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+    }
+    const selected = (await response.json()) as AccountModel | null;
+    active.throwIfAborted();
+    closing.signal.throwIfAborted();
+    return selected;
   }
 
   async function readSession(
@@ -248,7 +297,15 @@ export async function apply(ctx: Context, config: Configuration) {
     operationId: string,
     signal: AbortSignal,
   ) {
-    const response = await reverse(command, { id, operationId }, signal);
+    const response = await reverse(
+      command,
+      {
+        id,
+        operationId,
+        ...(command === 'begin-terminal-a2-write' && { issuedAt: Date.now() }),
+      },
+      signal,
+    );
     if (response.status !== 204) {
       await response.body?.cancel();
       throw Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE');
@@ -276,6 +333,40 @@ export async function apply(ctx: Context, config: Configuration) {
       const binding = (await response.json()) as DEntryEmployeeSessionBinding;
       signal.throwIfAborted();
       return binding;
+    },
+  });
+  installAccountTerminalBroker(ctx, {
+    guest: guest.linux,
+    lifetime: closing.signal,
+    async authorize(id, cwd, signal) {
+      const origin = await readSession(id, signal);
+      const agent = ctx.agents.get(id as SessionId);
+      if (
+        !origin ||
+        !agent ||
+        origin.binding.parentNativeSessionId !== null ||
+        origin.binding.cwd !== cwd
+      )
+        throw Error('D_ENTRY_ACCOUNT_TERMINAL_DENIED');
+      assertNativeEmployeeAgent(ctx, agent, origin.binding);
+    },
+    register(id, operationId, signal) {
+      return observeWrite('begin-terminal-a2-write', id, operationId, signal);
+    },
+    discard(id, operationId) {
+      return submitAccountWriteReceipt(
+        (signal) =>
+          observeWrite('discard-terminal-a2-write', id, operationId, signal),
+        closing.signal,
+        true,
+      );
+    },
+    finish(id, operationId) {
+      return submitAccountWriteReceipt(
+        (signal) => observeWrite('finish-a2-write', id, operationId, signal),
+        closing.signal,
+        true,
+      );
     },
   });
   const admitMemoryTools = await installAccountEmployeeTools(ctx, {
@@ -348,7 +439,15 @@ export async function apply(ctx: Context, config: Configuration) {
   }
 
   const commands = {
-    prove: async () => ({ host }),
+    prove: async () => ({
+      host,
+      providers:
+        hasAccountTerminalProvider(ctx) &&
+        typeof (ctx.attachments as AccountAttachmentStore).publish ===
+          'function'
+          ? accountGuestProviderProof
+          : null,
+    }),
     'workspace-enroll': (args: AccountWorkspaceIdentity, signal: AbortSignal) =>
       guest.enrollEmployee(args, signal),
     workspace: (args: { id: string }, signal: AbortSignal) =>
@@ -438,6 +537,49 @@ export async function apply(ctx: Context, config: Configuration) {
       return { messageId, cursor: args.cursor };
     },
 
+    'list-workspace-files': async (
+      { id, path }: { id: string; path: string },
+      signal: AbortSignal,
+    ) => {
+      if (
+        typeof id !== 'string' ||
+        !id ||
+        id.length > 256 ||
+        typeof path !== 'string'
+      )
+        throw Error('D_ENTRY_ACCOUNT_FILE_SCOPE_DENIED');
+      const session = await readSession(id, signal);
+      if (!session || session.binding.parentNativeSessionId !== null)
+        throw Error('D_ENTRY_ACCOUNT_FILE_SCOPE_DENIED');
+      const execution = await guest.linux.run(
+        id,
+        { entry: 'native-list', path },
+        signal,
+      );
+      execution.stdin.end();
+      const chunks: Uint8Array[] = [];
+      const collect = async () => {
+        for await (const chunk of execution.stdout)
+          chunks.push(chunk as Uint8Array);
+      };
+      const drainDiagnostics = async () => {
+        for await (const chunk of execution.stderr) void chunk;
+      };
+      const [exit, output, diagnostics] = await Promise.allSettled([
+        execution.done,
+        collect(),
+        drainDiagnostics(),
+      ]);
+      signal.throwIfAborted();
+      if (exit.status === 'rejected') throw exit.reason;
+      if (
+        exit.value.code !== 0 ||
+        output.status !== 'fulfilled' ||
+        diagnostics.status !== 'fulfilled'
+      )
+        throw Error('D_ENTRY_ACCOUNT_FILE_SCOPE_DENIED');
+      return JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown;
+    },
     'has-attachment-receipts': async (
       { id, receipts }: { id: string; receipts: string[] },
       signal: AbortSignal,
@@ -484,6 +626,26 @@ export async function apply(ctx: Context, config: Configuration) {
         throw Error('D_ENTRY_ACCOUNT_NATIVE_INBOX_UNCONFIRMED');
       signal.throwIfAborted();
       return facts;
+    },
+    'sync-model': async (args: { id: string }, signal: AbortSignal) => {
+      if (!config.modelSelection || typeof args.id !== 'string' || !args.id)
+        throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+      const selected = await readModel(args.id, signal);
+      signal.throwIfAborted();
+      if (selected) {
+        const id = args.id as SessionId;
+        // The Worker committed the employee's preference before this private
+        // replay. Native prompt admission and its history see the same choice.
+        await ctx.sessionController.selectModel({ ...selected, sessionId: id });
+        const live = ctx.sessions.get(id);
+        if (
+          !live ||
+          !(await ctx.sessions.flush(live)) ||
+          live !== ctx.sessions.get(id)
+        )
+          throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+      }
+      return null;
     },
   };
   type Command = keyof typeof commands;
@@ -539,6 +701,111 @@ export async function apply(ctx: Context, config: Configuration) {
       }
     },
   });
+  let previews = 0;
+  ctx.connection.fetch.register({
+    path: '/api/allrice-account/preview',
+    methods: ['POST'],
+    requestBody: 'buffered',
+    async fetch(request) {
+      if (
+        !matches(secret, request.headers.get('x-allrice-account-control')) ||
+        closing.signal.aborted
+      )
+        return new Response(null, { status: 404 });
+      const input = (await request.json()) as {
+        generation?: unknown;
+        id?: unknown;
+        path?: unknown;
+        mode?: unknown;
+        offset?: unknown;
+        length?: unknown;
+      };
+      if (
+        input.generation !== host.generation ||
+        typeof input.id !== 'string' ||
+        !input.id ||
+        input.id.length > 256 ||
+        typeof input.path !== 'string' ||
+        !input.path ||
+        input.path.length > 512 ||
+        (input.mode !== 'stat' &&
+          input.mode !== 'text' &&
+          input.mode !== 'bytes' &&
+          input.mode !== 'whole') ||
+        typeof input.offset !== 'number' ||
+        typeof input.length !== 'number'
+      )
+        return new Response(null, { status: 404 });
+      if (previews >= 2) return new Response(null, { status: 429 });
+      previews++;
+      const stop = new AbortController();
+      const signal = AbortSignal.any([
+        request.signal,
+        closing.signal,
+        stop.signal,
+      ]);
+      try {
+        const origin = await readSession(input.id, signal);
+        if (!origin || origin.binding.parentNativeSessionId !== null)
+          return new Response(null, { status: 404 });
+        const execution = await guest.linux.run(
+          input.id,
+          {
+            entry: 'native-preview',
+            mode: input.mode,
+            offset: input.offset,
+            length: input.length,
+            path: input.path,
+          },
+          signal,
+        );
+        execution.stdin.end();
+        const chunks: Buffer[] = [];
+        let length = 0;
+        let tooLarge = false;
+        const collect = async () => {
+          for await (const chunk of execution.stdout) {
+            length += chunk.byteLength;
+            if (length > config.previewMaxBytes + 512) {
+              tooLarge = true;
+              stop.abort();
+              break;
+            }
+            chunks.push(chunk);
+          }
+        };
+        const drain = async () => {
+          for await (const chunk of execution.stderr) void chunk;
+        };
+        const [exit, output, diagnostics] = await Promise.allSettled([
+          execution.done,
+          collect(),
+          drain(),
+        ]);
+        if (exit.status === 'rejected') throw exit.reason;
+        if (tooLarge) return new Response(null, { status: 413 });
+        signal.throwIfAborted();
+        if (
+          exit.value.code !== 0 ||
+          output.status !== 'fulfilled' ||
+          diagnostics.status !== 'fulfilled'
+        )
+          return new Response(null, { status: 404 });
+        const current = await readSession(input.id, signal);
+        if (
+          !current ||
+          current.binding.employeeInstanceId !==
+            origin.binding.employeeInstanceId
+        )
+          return new Response(null, { status: 404 });
+        return new Response(new Uint8Array(Buffer.concat(chunks, length)), {
+          headers: { 'content-type': 'application/octet-stream' },
+        });
+      } finally {
+        previews--;
+      }
+    },
+  });
   const uploading = new Set<string>();
   ctx.connection.fetch.register({
     path: '/api/allrice-account/attachment',
@@ -564,10 +831,20 @@ export async function apply(ctx: Context, config: Configuration) {
         !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/.test(operationId)
       )
         return new Response(null, { status: 400 });
+      const requestId = operationId;
       const signal = AbortSignal.any([request.signal, closing.signal]);
-      const origin = await readSession(id, signal);
+      function reply(status: number, stage: string, errorType: string) {
+        logAccountAttachment(requestId, stage, status, errorType);
+        return new Response(null, { status });
+      }
+      let origin: Awaited<ReturnType<typeof readSession>>;
+      try {
+        origin = await readSession(id, signal);
+      } catch (error) {
+        return reply(503, 'guest-admission', attachmentErrorType(error));
+      }
       if (!origin || origin.binding.parentNativeSessionId !== null)
-        return new Response(null, { status: 404 });
+        return reply(404, 'guest-admission', 'session-denied');
       async function* chunks(body: ReadableStream<Uint8Array>) {
         const reader = body.getReader();
         let bytes = 0;
@@ -583,7 +860,7 @@ export async function apply(ctx: Context, config: Configuration) {
             if (piece.done) return;
             bytes += piece.value.length;
             if (bytes > config.attachmentUploadMaxBytes)
-              throw Error('D_ENTRY_ATTACHMENT_SIZE_EXCEEDED');
+              throw new AccountAttachmentFailure('byte-limit', 413);
             yield piece.value;
           }
         } finally {
@@ -592,43 +869,103 @@ export async function apply(ctx: Context, config: Configuration) {
         }
       }
       if (uploading.has(operationId))
-        return new Response(null, { status: 409 });
+        return reply(409, 'guest-admission', 'duplicate-operation');
       uploading.add(operationId);
+      async function observeAttachmentWrite(
+        command:
+          'begin-attachment' | 'publish-attachment' | 'finish-attachment',
+        active: AbortSignal,
+      ) {
+        const response = await reverse(
+          command,
+          { id, operationId: requestId },
+          active,
+        );
+        logAccountAttachment(
+          requestId,
+          command,
+          response.status,
+          response.status !== 204 ? 'write-authority-unconfirmed' : undefined,
+        );
+        await response.body?.cancel();
+        if (response.status !== 204)
+          throw new AccountAttachmentFailure('guest-http', response.status);
+      }
+      logAccountAttachment(operationId, 'guest-admission', undefined);
+      let stage = 'begin-attachment';
+      let outcome: Response;
       try {
-        await observeWrite('begin-attachment', id, operationId, signal);
+        await observeAttachmentWrite('begin-attachment', signal);
+        stage = 'guest-native-upload';
         const value = await ctx.fileUploads.uploadStream({
           sessionId: id as SessionId,
           data: chunks(request.body),
           signal,
           ...(name === null ? {} : { name }),
         });
+        stage = 'guest-publish';
         const current = await readSession(id, signal);
         if (
           !current ||
           current.binding.employeeInstanceId !==
             origin.binding.employeeInstanceId
         )
-          return new Response(null, { status: 404 });
-        const attachments = ctx.attachments as AccountAttachmentStore;
-        await attachments.publish(
-          value.file,
-          () => observeWrite('publish-attachment', id, operationId, signal),
-          signal,
-        );
-        return Response.json({ ok: true, value });
-      } finally {
-        try {
-          await submitAccountWriteReceipt(
-            (active) =>
-              observeWrite('finish-attachment', id, operationId, active),
-            closing.signal,
+          outcome = reply(404, stage, 'session-denied');
+        else {
+          await attachments.publish(
+            value.file,
+            () => observeAttachmentWrite('publish-attachment', signal),
+            signal,
           );
-        } finally {
-          uploading.delete(operationId);
+          outcome = Response.json({ ok: true, value });
         }
+      } catch (error) {
+        const errorType = attachmentErrorType(error);
+        const status =
+          error instanceof AccountAttachmentFailure &&
+          (error.status === 404 || error.status === 409 || error.status === 413)
+            ? error.status
+            : errorType === 'session/not-found'
+              ? 404
+              : errorType === 'session/attachment-invalid'
+                ? 400
+                : 503;
+        outcome = reply(status, stage, errorType);
       }
+      try {
+        await submitAccountWriteReceipt(
+          (active) => observeAttachmentWrite('finish-attachment', active),
+          closing.signal,
+        );
+      } catch (error) {
+        const failed = reply(503, 'guest-join', attachmentErrorType(error));
+        if (outcome.ok) outcome = failed;
+      } finally {
+        uploading.delete(operationId);
+      }
+      if (outcome.ok) logAccountAttachment(operationId, 'guest-response', 200);
+      return outcome;
     },
   });
-  ctx.provide('allriceAccountGuestReady', { admitMemoryTools });
+  ctx.provide('allriceAccountGuestReady', {
+    admitMemoryTools,
+    async deliveryRoot(id: string, signal: AbortSignal) {
+      const current = await readSession(id, signal);
+      const binding = current?.binding;
+      if (
+        !binding ||
+        binding.personId !== host.personId ||
+        binding.organizationId !== host.organizationId ||
+        binding.vmId !== host.vmId ||
+        binding.cwd !== '/work/employees/' + binding.employeeInstanceId ||
+        (await guest.employeeWorkspace(binding.employeeInstanceId, signal)) !==
+          binding.nativeWorkspaceId
+      )
+        throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+      signal.throwIfAborted();
+      return binding.cwd;
+    },
+    ...(config.modelSelection && { readModel }),
+  });
   ctx.effect(() => () => closing.abort());
 }

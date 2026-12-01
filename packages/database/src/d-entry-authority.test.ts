@@ -11,6 +11,10 @@ import {
   watchDEntryIdentityAuthority,
   watchDEntryPrincipalAuthority,
 } from './d-entry-authority.ts';
+import {
+  dEntryAuthorityChannel,
+  dEntrySessionTitleChannel,
+} from './d-entry-authority-channel.ts';
 
 type ClientDouble = EventEmitter & {
   connect: ReturnType<typeof vi.fn>;
@@ -103,6 +107,44 @@ const feed = () => {
 };
 
 describe('authority subscription lifecycle (driver double; not PG commit proof)', () => {
+  it('delivers session title hints without notifying authority subscriptions', async () => {
+    const changed = vi.fn();
+    const sessionTitleChanged = vi.fn();
+    const source = feed();
+    const detach = await source.subscribe(
+      { changed, sessionTitleChanged, lost: vi.fn() },
+      new AbortController().signal,
+    );
+    try {
+      const hint = {
+        schema: 'isolated',
+        table: 'allrice_chat_sessions',
+        id: identity.threadId,
+        organizationId: identity.organizationId,
+        workspaceId: identity.workspaceId,
+        personId: identity.personId,
+      };
+      const client = state.clients[0]!;
+      expect(client.query).toHaveBeenCalledWith(
+        `LISTEN ${dEntrySessionTitleChannel}`,
+      );
+      client.emit('notification', {
+        channel: dEntrySessionTitleChannel,
+        payload: JSON.stringify(hint),
+      });
+      expect(sessionTitleChanged).toHaveBeenCalledExactlyOnceWith(hint);
+      expect(changed).not.toHaveBeenCalled();
+      client.emit('notification', {
+        channel: dEntryAuthorityChannel,
+        payload: JSON.stringify(hint),
+      });
+      expect(changed).toHaveBeenCalledExactlyOnceWith(hint);
+      expect(sessionTitleChanged).toHaveBeenCalledOnce();
+    } finally {
+      detach();
+    }
+  });
+
   it('fences native page follow synchronously on matching authority and VM hints', async () => {
     const watcher = await watchDEntryNativeAuthority(
       context,

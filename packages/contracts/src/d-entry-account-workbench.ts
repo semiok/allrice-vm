@@ -13,19 +13,18 @@ import { z } from 'zod';
 
 /** Shared by the account Host launch and released profile capture. General
  * workspace file operations are separate from conversation attachments. */
+export const accountPreviewMaxBytes = 32 * 1024 * 1024;
+
 export const accountNativeProfileRestrictions = Object.freeze(
   [
     'bash-sandbox',
-    'terminal-controller',
-    'ui-sidebar-terminal',
-    'workspace-files',
     'workspace-changes',
-    'ui-sidebar-files',
-    'ui-sidebar-documentpreview',
     'file-reference-local',
     'office-to-pdf',
     'mcp-resources',
     'ui-settings-shell',
+    'cordis-client-runner',
+    'ui-cordis',
   ].map((id) => Object.freeze({ id, disabled: true })),
 );
 
@@ -107,6 +106,8 @@ export const accountSocketQuerySchema = z.strictObject({
 
 export const accountAttachmentUploadPath = 'api/session/uploadFileBinary';
 export const accountAttachmentBinary = 'application/octet-stream';
+export const accountAttachmentRequestIdHeader =
+  'x-allrice-attachment-request-id';
 export const accountAttachmentMaxBytes = 50 * 1024 * 1024;
 export const accountAttachmentQuerySchema = z.strictObject({
   sessionId: z.string().min(1).max(256),
@@ -200,4 +201,34 @@ export const accountFrameSchema = z.discriminatedUnion('type', [
 ]);
 
 export type DEntryAccountBootstrap = z.infer<typeof accountBootstrapSchema>;
+export const accountPreparationRequest = z.strictObject({
+  selection: DEntrySelectionInputSchema.extend({ threadId: UuidSchema }),
+  retry: z.literal(true).optional(),
+});
+export const accountPreparationResult = z.strictObject({
+  state: z.enum(['preparing', 'ready', 'failed']),
+});
+export const accountFirstEntryRequest = z.strictObject({
+  workspaceId: UuidSchema,
+  phase: z.enum(['prepare', 'create']),
+  retry: z.literal(true).optional(),
+  proofId: UuidSchema.optional(),
+});
+export const accountFirstEntryResult = z.discriminatedUnion('state', [
+  z.strictObject({
+    state: z.enum(['preparing', 'existing', 'failed']),
+  }),
+  z.strictObject({
+    state: z.literal('ready'),
+    proofId: UuidSchema,
+  }),
+  z.strictObject({
+    state: z.literal('created'),
+    selection: z.strictObject({
+      workspaceId: UuidSchema,
+      employeeInstanceId: UuidSchema,
+      threadId: UuidSchema,
+    }),
+  }),
+]);
 export type DEntryAccountDirectory = z.infer<typeof accountDirectorySchema>;

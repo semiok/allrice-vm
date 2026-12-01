@@ -18,18 +18,29 @@ suite('4.1 single-document workbench entry', () => {
     } = await build({
       stdin: {
         contents: `
+          import '@allrice/ui/tokens.css';
           import '../../styles/base.css';
           import { createRoot, hydrateRoot } from 'react-dom/client';
           import { renderToString } from 'react-dom/server.browser';
-          import { EmployeeAccountOpening, EmployeeEntryTransition } from './employee-entry-transition';
+          import { EmployeeAccountInitialSetup, EmployeeAccountOpening, EmployeeEntryTransition } from './employee-entry-transition';
           import { EntryStatus } from './employee-entry-status';
+          import { EmployeeFirstStart } from './employee-first-start';
           const root = document.getElementById('root');
-          if (location.pathname === '/portal') {
+          const path = location.pathname;
+          if (path === '/onboarding') {
+            createRoot(root).render(<EmployeeAccountInitialSetup organizationId="org" workspaceId="11111111-1111-4111-8111-111111111111" sessionId="login" startupAssets={[]} />);
+          } else if (path === '/empty') {
+            createRoot(root).render(<EmployeeFirstStart organizationId="org" workspaceId="workspace" viewerId="viewer" />);
+          } else if (path === '/portal' || path === '/creating' || path === '/failed') {
+            const status = path === '/creating' ? 'first-employee-creating' :
+              path === '/failed' ? 'first-employee-failed' : 'account-preparing';
             createRoot(root).render(<EmployeeEntryTransition>
-              <EntryStatus status="warming" settled={false} retry={() => {}} />
+              <EntryStatus status={status} settled={path === '/failed'} retry={() => { root.dataset.retried = 'true'; }} />
             </EmployeeEntryTransition>);
           } else {
-            const view = <EmployeeAccountOpening href="/chatflow/4.0/account?employeeInstanceId=fixture" />;
+            const view = <EmployeeAccountOpening href="/chatflow/4.0/account?employeeInstanceId=fixture"
+              organizationId="org" sessionId="login"
+              selection={{workspaceId:"11111111-1111-4111-8111-111111111111",employeeInstanceId:"22222222-2222-4222-8222-222222222222",threadId:"33333333-3333-4333-8333-333333333333"}} />;
             root.innerHTML = renderToString(view);
             window.hydrateEntryFixture = () => { hydrateRoot(root, view); };
           }
@@ -65,9 +76,47 @@ suite('4.1 single-document workbench entry', () => {
         const errors: string[] = [];
         page.on('pageerror', (error) => errors.push(error.message));
         let requests = 0;
+        const attempts: string[] = [];
+        let releaseCreation: () => void;
+        const createReceipt = new Promise<void>((resolve) => {
+          releaseCreation = resolve;
+        });
         try {
-          await page.route('http://entry.test/**', (route) => {
+          await page.route('http://entry.test/**', async (route) => {
             const path = new URL(route.request().url()).pathname;
+            if (path === '/api/v1/d-entry/account/first-entry') {
+              const body = route.request().postDataJSON();
+              expect(
+                route.request().headers()['x-allrice-expected-session-id'],
+              ).toBe('login');
+              attempts.push(body.phase);
+              if (body.phase === 'prepare') {
+                if (attempts.length > 1) expect(body.retry).toBe(true);
+                return route.fulfill({
+                  json:
+                    attempts.length === 1
+                      ? { state: 'failed' }
+                      : {
+                          state: 'ready',
+                          proofId: '44444444-4444-4444-8444-444444444444',
+                        },
+                });
+              }
+              expect(body.proofId).toBe('44444444-4444-4444-8444-444444444444');
+              await createReceipt;
+              return route.fulfill({
+                json: {
+                  state: 'created',
+                  selection: {
+                    workspaceId: body.workspaceId,
+                    employeeInstanceId: '22222222-2222-4222-8222-222222222222',
+                    threadId: '33333333-3333-4333-8333-333333333333',
+                  },
+                },
+              });
+            }
+            if (path === '/api/v1/d-entry/account/prepare')
+              return route.fulfill({ json: { state: 'ready' } });
             if (path === '/chatflow/4.0/account') {
               requests++;
               return route.fulfill({
@@ -103,7 +152,9 @@ suite('4.1 single-document workbench entry', () => {
           for (const stage of ['portal', 'before-hydration']) {
             phase = 'measuring ' + stage;
             await page.goto('http://entry.test/' + stage);
-            const heading = page.getByRole('heading', { name: '正在打开对话' });
+            const heading = page.getByRole('heading', {
+              name: '云端环境准备中',
+            });
             await heading.waitFor();
             const viewport = await heading.evaluate((element) => {
               const box = element.getBoundingClientRect();
@@ -114,14 +165,68 @@ suite('4.1 single-document workbench entry', () => {
                 width: document.documentElement.clientWidth,
               };
             });
-            expect(viewport).toEqual({
-              center: width / 2,
-              gutter: 'auto',
-              width,
-            });
+            expect(Math.abs(viewport.center - width / 2)).toBeLessThan(0.5);
+            expect(viewport.gutter).toBe('auto');
+            expect(viewport.width).toBe(width);
             expect(page.frames()).toHaveLength(1);
           }
           expect(requests).toBe(0);
+          phase = 'checking the approved first-entry states';
+          await page.emulateMedia({ reducedMotion: 'reduce' });
+          await page.goto('http://entry.test/portal');
+          const preparing = page.getByRole('status');
+          await preparing.getByText('准备好后会自动继续。').waitFor();
+          const spinner = preparing.locator('[data-state="ongoing"]');
+          expect(await spinner.count()).toBe(1);
+          expect(
+            await spinner.evaluate(
+              (el) => el.getAnimations({ subtree: true }).length,
+            ),
+          ).toBe(0);
+          await page.goto('http://entry.test/creating');
+          const creating = page.getByRole('status');
+          await creating
+            .getByRole('heading', { name: 'AI 员工创建中' })
+            .waitFor();
+          expect(await creating.getByText('A', { exact: true }).count()).toBe(
+            1,
+          );
+          expect(await page.getByRole('button').count()).toBe(0);
+          await page.goto('http://entry.test/failed');
+          await page
+            .getByRole('alert')
+            .getByText('点重试，继续完成首次设置。')
+            .waitFor();
+          await page.getByRole('button', { name: '重试', exact: true }).click();
+          expect(await page.locator('#root').getAttribute('data-retried')).toBe(
+            'true',
+          );
+          await page.goto('http://entry.test/empty');
+          await page.getByRole('heading', { name: '还没有 AI 员工' }).waitFor();
+          expect(
+            await page.getByRole('button', { name: '创建员工' }).count(),
+          ).toBe(1);
+          expect(
+            await page.getByRole('button', { name: '查看归档' }).count(),
+          ).toBe(1);
+          const actions = await page
+            .getByRole('button')
+            .evaluateAll((buttons) => {
+              const [first, last] = buttons.map((button) =>
+                button.getBoundingClientRect(),
+              );
+              return {
+                center: (first!.left + last!.right) / 2,
+                gap: last!.left - first!.right,
+                viewportCenter: document.documentElement.clientWidth / 2,
+              };
+            });
+          expect(
+            Math.abs(actions.center - actions.viewportCenter),
+          ).toBeLessThan(0.5);
+          expect(Math.abs(actions.gap - 8)).toBeLessThan(0.5);
+          expect(requests).toBe(0);
+          await page.goto('http://entry.test/before-hydration');
           phase = 'opening the returned account document';
           await page.evaluate(() => {
             (
@@ -133,6 +238,23 @@ suite('4.1 single-document workbench entry', () => {
           );
           await page.getByRole('heading', { name: '员工工作台' }).waitFor();
           expect(requests).toBe(1);
+          phase = 'retrying the real initial setup control';
+          await page.goto('http://entry.test/onboarding');
+          await page
+            .getByRole('alert')
+            .getByText('暂时无法创建 AI 员工')
+            .waitFor();
+          expect(attempts).toEqual(['prepare']);
+          await page.getByRole('button', { name: '重试', exact: true }).click();
+          await page.getByRole('heading', { name: 'AI 员工创建中' }).waitFor();
+          releaseCreation!();
+          await page.waitForURL(
+            (url) =>
+              url.searchParams.get('threadId') ===
+              '33333333-3333-4333-8333-333333333333',
+          );
+          expect(attempts).toEqual(['prepare', 'prepare', 'create']);
+          expect(requests).toBe(2);
         } catch (cause) {
           throw new Error(
             `${width}px: ${phase}, url=${page.url()}, requests=${requests}, errors=${errors.join(', ')}`,

@@ -308,6 +308,7 @@ export async function pinLinuxEmployeeWorkspace(
   cwd: string,
   uid: number,
   signal: AbortSignal,
+  useEnrolledDirectory = false,
 ) {
   signal.throwIfAborted();
   const flags =
@@ -321,9 +322,13 @@ export async function pinLinuxEmployeeWorkspace(
       stat.mode & 0o7077n
     )
       denyLinuxEmployee('pinned workspace ownership');
-    await inspectWorkspaceTree(root.fd, uid, signal);
+    const identity = stat.dev + ':' + stat.ino;
+    // Account enrollment already audited ownership and link counts. The
+    // directory-only primitive only reads names and unfollowed entry types.
+    if (!useEnrolledDirectory || enrolledAccountRoots.get(cwd) !== identity)
+      await inspectWorkspaceTree(root.fd, uid, signal);
     signal.throwIfAborted();
-    return { root, identity: stat.dev + ':' + stat.ino };
+    return { root, identity };
   } catch (error) {
     await root.close();
     throw error;
@@ -405,12 +410,8 @@ async function prepareAccountWorkspace(
 /** Provision only under the person VM's exact work volume and root-owned
  * directories. Called by the trusted Guest bootstrap, outside the DSH tool
  * context. The volume and these paths are reserved for the 4.1 layout. */
-export async function provisionLinuxEmployeeLayout(
-  layout: LinuxEmployeeLayout,
-  signal = new AbortController().signal,
-) {
+export function provisionLinuxEmployeeHostLayout(signal: AbortSignal) {
   signal.throwIfAborted();
-  const cwd = employeeGuestDirectory(layout.employeeId);
   const { mounts, work } = requireGuest();
   linuxEmployeeRuntimeMounts(mounts);
   const {
@@ -472,6 +473,15 @@ export async function provisionLinuxEmployeeLayout(
     actual.ino !== backing.ino
   )
     denyLinuxEmployee('private mount provenance');
+  signal.throwIfAborted();
+}
+
+export async function provisionLinuxEmployeeLayout(
+  layout: LinuxEmployeeLayout,
+  signal = new AbortController().signal,
+) {
+  const cwd = employeeGuestDirectory(layout.employeeId);
+  provisionLinuxEmployeeHostLayout(signal);
   checkEmployeeUid(layout);
   await prepareAccountWorkspace(cwd, layout, signal);
 }

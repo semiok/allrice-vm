@@ -1286,9 +1286,20 @@ export class PersonVmService
         throw new PersonVmError('LEASE_LOST');
       await this.pingRunning(current, active);
     };
-    await check(signal);
-    await afterStart(binding, check, signal, context);
-    await check(signal);
+    try {
+      await check(signal);
+      await afterStart(binding, check, signal, context);
+      await check(signal);
+    } catch (cause) {
+      try {
+        await this.options.runtime?.retireAfterAccountStartFailure?.(binding);
+      } catch (cleanup) {
+        throw new PersonVmError('CLEANUP_INCOMPLETE', {
+          cause: new AggregateError([cause, cleanup]),
+        });
+      }
+      throw cause;
+    }
   }
 
   /** Host-only retained resume. The claim and the sessionless authority read

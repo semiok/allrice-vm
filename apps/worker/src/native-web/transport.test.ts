@@ -1,6 +1,8 @@
 import { Agent, ClientRequest, createServer, IncomingMessage } from 'node:http';
+import { randomUUID } from 'node:crypto';
 import type { ServerResponse } from 'node:http';
 import { once } from 'node:events';
+import { setTimeout as delay } from 'node:timers/promises';
 import type { Duplex } from 'node:stream';
 import type { Socket } from 'node:net';
 import WebSocket from 'ws';
@@ -117,6 +119,81 @@ it('keeps the native index exchange private and separate from API and resource r
     ['/plugins/', undefined],
   ]);
 });
+
+it.each([false, true])(
+  'keeps a correlated Guest rejection without logging its body (early: %s)',
+  async (early) => {
+    const diagnostics = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const operationId = randomUUID();
+    let received = Buffer.alloc(0);
+    let guestOperation: string | null = null;
+    const server = createServer(async (request, response) => {
+      const url = new URL(request.url!, 'http://fixture');
+      if (url.pathname === '/connect') {
+        response
+          .writeHead(302, {
+            location: './api/remote.mux',
+            'set-cookie': 'fixture-api=owner; HttpOnly',
+          })
+          .end();
+        return;
+      }
+      guestOperation = url.searchParams.get('operationId');
+      if (early) {
+        const [chunk] = await once(request, 'data');
+        received = Buffer.from(chunk as Uint8Array);
+        response.writeHead(413).end('fixture sensitive error body');
+        return;
+      }
+      const chunks = [];
+      for await (const chunk of request)
+        chunks.push(Buffer.from(chunk as Uint8Array));
+      received = Buffer.concat(chunks);
+      response.writeHead(413).end('fixture sensitive error body');
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    const signal = AbortSignal.timeout(5_000);
+    const transport = nativeWebTransport(origin, signal, () => {});
+    cleanup.push(async () => {
+      await transport.close();
+      server.closeAllConnections();
+      await new Promise<void>((done) => server.close(() => done()));
+    });
+    await transport.authenticate(origin + '/?token=fixture-only');
+    async function* file(intake: AbortSignal) {
+      yield Uint8Array.from([0, 255, 1]);
+      if (early) await delay(15_000, undefined, { signal: intake });
+      yield Uint8Array.of(2);
+    }
+    await expect(
+      transport.uploadAccountAttachment(
+        'fixture-control',
+        {
+          sessionId: randomUUID(),
+          operationId,
+          name: 'fixture-private-name.txt',
+        },
+        file,
+        signal,
+      ),
+    ).rejects.toMatchObject({ type: 'guest-http', status: 413 });
+    expect(guestOperation).toBe(operationId);
+    expect(received).toEqual(Buffer.from(early ? [0, 255, 1] : [0, 255, 1, 2]));
+    expect(diagnostics.mock.calls).toEqual([
+      [
+        '[d-entry-account-attachment]',
+        {
+          requestId: operationId,
+          stage: 'worker-guest',
+          status: 413,
+          errorType: 'guest-http',
+        },
+      ],
+    ]);
+  },
+);
 
 it('leaves room for retained session previews while keeping bounded native reads', async () => {
   let body = JSON.stringify({ preview: 'x'.repeat(nativeIndexByteLimit) });
@@ -589,13 +666,17 @@ it.each(['http', 'invalid-upgrade', 'reset'] as const)(
     await once(server, 'listening');
     const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
     const lost = latch(),
+      close = vi.fn(),
       observations: ReturnType<typeof nativeSetupError>[] = [];
     const sources: string[] = [];
     const headers: number[] = [];
     const transport = nativeWebTransport(
       origin,
       new AbortController().signal,
-      () => lost.resolve(),
+      (diagnostic) => {
+        close(diagnostic);
+        lost.resolve();
+      },
       (error, status, failed, source) => {
         if (!failed && source === 'websocket' && status !== undefined)
           headers.push(status);
@@ -616,6 +697,11 @@ it.each(['http', 'invalid-upgrade', 'reset'] as const)(
       origin.replace('http:', 'ws:') + '/api/remote.mux',
     );
     await lost.promise;
+    expect(close).toHaveBeenCalledExactlyOnceWith({
+      error: expect.any(Error),
+      closeCode: 1006,
+      httpStatus: headers[0],
+    });
     expect(sources).toEqual(['websocket']);
     expect(headers).toEqual(
       kind === 'reset' ? [] : [kind === 'invalid-upgrade' ? 101 : 404],

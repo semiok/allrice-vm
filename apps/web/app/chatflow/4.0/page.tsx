@@ -1,25 +1,64 @@
 import { DEntrySelectionInputSchema, UuidSchema } from '@allrice/contracts';
-import { headers } from 'next/headers';
+import { cookies, headers } from 'next/headers';
 import { redirect } from 'next/navigation';
 import {
   DataAccessError,
+  EmployeeInstanceError,
   IdentityError,
   findExistingDEntryAccountThread,
+  isDEntryFirstEmployee,
   preparePersonNativeWebRoster,
+  requireDEntryNativeIdentity,
 } from '@allrice/database';
 import {
   findDEntryCreationWorkspace,
   findDEntryEmployee,
 } from '../../../lib/d-entry/entry-threads';
+import { readStartupProfileAssetUrls } from '../../../lib/d-entry/released-profile-assets';
+import {
+  accountSelectionCookie,
+  readAccountSelection,
+} from '../../../lib/d-entry/account-selection';
+import { primeAccountEntry } from '../../../lib/d-entry/account-workbench-http';
 import { getRequestContext } from '../../../lib/identity/session';
 import { EmployeeFirstStart } from './employee-first-start';
 import { EmployeeAccountUnavailable } from './employee-entry-status';
 import {
   EmployeeAccountFirstConversation,
+  EmployeeAccountInitialSetup,
   EmployeeAccountOpening,
 } from './employee-entry-transition';
 
 export const dynamic = 'force-dynamic';
+
+async function restoreSelection(
+  context: NonNullable<Awaited<ReturnType<typeof getRequestContext>>>,
+) {
+  if (context.actor.type !== 'user') return null;
+  const key = accountSelectionCookie(context.organizationId, context.actor.id);
+  const saved = readAccountSelection((await cookies()).get(key)?.value);
+  if (
+    !saved ||
+    (context.workspaceId && context.workspaceId !== saved.workspaceId)
+  )
+    return null;
+  try {
+    await requireDEntryNativeIdentity(context, saved);
+    return saved;
+  } catch (error) {
+    if (
+      (error instanceof DataAccessError || error instanceof IdentityError) &&
+      ['authorization_denied', 'not_found'].some((code) => code === error.code)
+    )
+      return null;
+    if (
+      error instanceof EmployeeInstanceError &&
+      error.code === 'instance_archived'
+    )
+      return null;
+    throw error;
+  }
+}
 
 export default async function EmployeeNativeEntryPage({
   searchParams,
@@ -86,7 +125,9 @@ export default async function EmployeeNativeEntryPage({
     )
       return <EmployeeAccountUnavailable status="denied" />;
     try {
-      let selection = await findDEntryEmployee(context);
+      let selection =
+        (await restoreSelection(context)) ??
+        (await findDEntryEmployee(context));
       if (!selection && context.actor.type === 'user') {
         const workspaceId = await findDEntryCreationWorkspace(context);
         if (workspaceId) {
@@ -98,15 +139,39 @@ export default async function EmployeeNativeEntryPage({
                 !context.workspaceId ||
                 entry.workspaceId === context.workspaceId,
             )
-          )
-            return (
-              <EmployeeFirstStart
-                organizationId={context.organizationId}
-                workspaceId={workspaceId}
-                viewerId={context.actor.id}
-              />
-            );
-          selection = await findDEntryEmployee(context);
+          ) {
+            if (!entries.length && context.sessionId) {
+              if (await isDEntryFirstEmployee(context, workspaceId)) {
+                const [startupAssets] = await Promise.all([
+                  readStartupProfileAssetUrls(undefined, 'account'),
+                  primeAccountEntry(
+                    { ...context, workspaceId },
+                    {
+                      workspaceId,
+                      phase: 'prepare',
+                    },
+                  ),
+                ]);
+                return (
+                  <EmployeeAccountInitialSetup
+                    organizationId={context.organizationId}
+                    workspaceId={workspaceId}
+                    sessionId={context.sessionId}
+                    startupAssets={startupAssets}
+                  />
+                );
+              }
+              selection = await findDEntryEmployee(context);
+            }
+            if (!selection)
+              return (
+                <EmployeeFirstStart
+                  organizationId={context.organizationId}
+                  workspaceId={workspaceId}
+                  viewerId={context.actor.id}
+                />
+              );
+          } else selection = await findDEntryEmployee(context);
         }
       }
       if (!selection)
@@ -136,6 +201,10 @@ export default async function EmployeeNativeEntryPage({
             selection={selection.data}
             organizationId={auth.context.organizationId}
             sessionId={auth.context.sessionId}
+            startupAssets={await readStartupProfileAssetUrls(
+              undefined,
+              'account',
+            )}
           />
         );
     } catch (error) {
@@ -149,5 +218,32 @@ export default async function EmployeeNativeEntryPage({
       );
     }
   }
-  return <EmployeeAccountOpening href={'/chatflow/4.0/account?' + query} />;
+  const threadId = query.get('threadId');
+  const { organizationId, sessionId } = auth.context;
+  if (
+    !threadId ||
+    !sessionId ||
+    (auth.context.workspaceId &&
+      auth.context.workspaceId !== selection.data.workspaceId)
+  )
+    return <EmployeeAccountUnavailable status="denied" />;
+  const existing = { ...selection.data, threadId };
+  const [startupAssets] = await Promise.all([
+    readStartupProfileAssetUrls(undefined, 'account'),
+    primeAccountEntry(
+      { ...auth.context, workspaceId: existing.workspaceId },
+      {
+        selection: existing,
+      },
+    ),
+  ]);
+  return (
+    <EmployeeAccountOpening
+      href={'/chatflow/4.0/account?' + query}
+      selection={existing}
+      organizationId={organizationId}
+      sessionId={sessionId}
+      startupAssets={startupAssets}
+    />
+  );
 }

@@ -134,6 +134,7 @@ function toolbarRasterBudgets(
   scope: PanelPixelScope,
   actual: PanelRasterControls,
   expected: PanelRasterControls,
+  macChromium: boolean,
 ) {
   const budgets: RasterEdgeBudget[] = [];
   const matching = (name: keyof PanelRasterControls) => {
@@ -149,23 +150,31 @@ function toolbarRasterBudgets(
     return control;
   };
   const files = scope.panel === 'files' && scope.viewport?.width === 390;
+  // CI 46640663101 also saw the empty-list repaint on Linux. The original
+  // PNGs differ only at the matching search icon and picker corners.
+  const emptyFiles = scope.panel === 'files' && scope.state === 'empty';
+  const macEmptyFiles = macChromium && emptyFiles;
   const materials = scope.panel === 'materials' && scope.state === 'denied';
   const search = matching('searchField');
   const icon = matching('searchIcon');
   // Linux CI 45773071205/45783199036 and the locked Chromium on M5
   // vary only at these SVG and rounded-border edges. Paint and geometry
   // must agree before a control can contribute any permitted pixels.
-  if (search && icon && (materials || (files && scope.state !== 'denied'))) {
+  if (
+    search &&
+    icon &&
+    (materials || emptyFiles || (files && scope.state !== 'denied'))
+  ) {
     const { x, y } = icon;
     budgets.push({
       rectangles: [[x + 2, y + 1, x + 11, y + 3]],
-      maxPixels: 13,
-      maxRgbDelta: scope.theme === 'dark' ? 27 : 21,
+      maxPixels: macEmptyFiles ? 9 : 13,
+      maxRgbDelta: macEmptyFiles ? 14 : scope.theme === 'dark' ? 27 : 21,
     });
   }
-  if (!files) return budgets;
+  if (!files && !emptyFiles) return budgets;
   const hasRows = scope.state === 'list' || scope.state === 'longname';
-  if (search) {
+  if (files && search) {
     const { x, y, width, height } = search;
     const right = x + width;
     const bottom = y + height;
@@ -200,14 +209,14 @@ function toolbarRasterBudgets(
         maxPixels: 15,
         maxRgbDelta: 9,
       });
-    if (hasRows)
+    if (hasRows || emptyFiles)
       budgets.push({
         rectangles: [
           [x + 4, bottom - 3, x + 7, bottom - 1],
           [right - 6, bottom - 5, right - 2, bottom - 2],
         ],
         maxPixels: 11,
-        maxRgbDelta: 8,
+        maxRgbDelta: emptyFiles ? 3 : 8,
       });
   }
   return budgets;
@@ -293,12 +302,13 @@ export function compareApprovedPanelPixels(
     actualSha256 === reviewed.pair[2]
       ? { id: reviewed.id, sourceRunId: reviewed.sourceRunId }
       : null;
+  const macChromium = browser.userAgent.includes('(Macintosh;');
   const rasterBudgets =
     !exception &&
     pixels.dimensionsMatch &&
     pixels.changedPixels !== 0 &&
     browser.version === '151.0.7922.34' &&
-    (linuxChromium || browser.userAgent.includes('(Macintosh;')) &&
+    (linuxChromium || macChromium) &&
     scope.mode === 'rev2-panel' &&
     scope.viewport?.height === 1000 &&
     (scope.viewport.width === 390 || scope.viewport.width === 1440) &&
@@ -307,7 +317,12 @@ export function compareApprovedPanelPixels(
     scope.expectedCapture === 'rev2-element' &&
     scope.actualCapture === 'native-element' &&
     controls
-      ? toolbarRasterBudgets(scope, controls.actual, controls.expected)
+      ? toolbarRasterBudgets(
+          scope,
+          controls.actual,
+          controls.expected,
+          macChromium,
+        )
       : [];
   const referenceRasterization =
     rasterBudgets.length > 0 &&

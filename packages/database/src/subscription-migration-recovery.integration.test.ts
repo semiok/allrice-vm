@@ -1,5 +1,5 @@
 import * as capabilityRegistry from './capabilities/capability-registry.ts';
-import * as platformModels from './providers/platform-model-settings.ts';
+import * as modelPool from './providers/model-pool.ts';
 import * as organizationContext from './employees/organization-context.ts';
 import * as employeeInstances from './employees/employee-instances.ts';
 import * as employeeRuntimeContent from './employees/employee-runtime-content.ts';
@@ -29,6 +29,7 @@ import {
 import {
   RouteDecisionSchema,
   resolveSubscriptionSnapshot,
+  SessionModelSnapshotSchema,
   type CodexSubscriptionQuotaSnapshot,
 } from '@allrice/contracts';
 import { createP27CodexWorkerFixture } from '../../../scripts/acceptance/runtime/p27-codex-worker-fixture.ts';
@@ -160,15 +161,17 @@ integration('subscription incremental migration and cold SQL readers', () => {
     await fixture.db.unsafe(
       await migration('0121_codex_subscription_slots.sql'),
     );
-    const expectNoExecutionGeneration = async () => {
-      const [checkpoint] = await fixture.db`select not exists(
-        select 1 from information_schema.columns
-        where table_schema=current_schema() and table_name='allrice_chat_sessions'
-          and column_name='execution_generation'
-      ) as absent`;
-      expect(checkpoint).toEqual({ absent: true });
+    const expectHistoricalSchema = async () => {
+      const futureColumns = await fixture.db`
+        select column_name from information_schema.columns
+        where table_schema=current_schema()
+          and (table_name, column_name) in (
+            ('allrice_chat_sessions', 'execution_generation'),
+            ('allrice_employee_model_policies', 'implicit_default')
+          )`;
+      expect(futureColumns).toEqual([]);
     };
-    await expectNoExecutionGeneration();
+    await expectHistoricalSchema();
     // This seed represents a Run created by the 0096 binary, before company
     // profiles existed. Only omit that future optional snapshot field while
     // constructing legacy data; all subscription readers/writers remain real.
@@ -238,21 +241,56 @@ integration('subscription incremental migration and cold SQL readers', () => {
         workflows: [],
         knowledge: [],
       });
-    // Seed a 0096-era Run without adding the later platform-settings table.
-    // Only this historical fixture uses a synthetic configuration read.
+    // The 0096 snapshot used a seeded employee policy. The current session
+    // freezer also writes 0267's account default flag; isolate that writer at
+    // this historical seed and persist a real 0031 session snapshot.
     const legacyModels = vi
-      .spyOn(platformModels, 'readPlatformModelSettings')
-      .mockResolvedValueOnce({
-        revision: 1,
-        updatedAt: new Date().toISOString(),
-        configuration: {
+      .spyOn(modelPool, 'freezeSessionModelSnapshot')
+      .mockImplementationOnce(async (input) => {
+        expect(input).toMatchObject({
+          organizationId: fixture.organizationId,
+          workspaceId: fixture.workspaceId,
+          employeeVersionId: fixture.employeeVersionId,
+        });
+        const [policy] = await fixture.db`
+          select revision from allrice_employee_model_policies
+          where organization_id=${input.organizationId}
+            and workspace_id=${input.workspaceId}
+            and employee_id=${fixture.employeeId}
+            and connection_id=${fixture.connectionId}
+            and model_catalog_entry_id=${fixture.catalogId}`;
+        const snapshot = SessionModelSnapshotSchema.parse({
+          schemaVersion: 1,
+          sessionId: input.sessionId,
+          employeeId: fixture.employeeId,
+          policyRevision: policy?.revision,
           connectionId: fixture.connectionId,
-          workModel: 'gpt-5.6-luna',
+          modelCatalogEntryId: fixture.catalogId,
+          harness: 'dsh',
+          provider: 'openai-codex',
+          authMode: 'chatgpt_subscription',
+          model: 'gpt-5.6-luna',
           reasoningEffort: 'low',
-          timeoutMs: fixture.runLimits.timeoutMs,
-          imageModel: 'gpt-image-2.5-flare',
-          imagesEnabled: false,
-        },
+          credentialReference: 'deployment:codex-default',
+          baseUrl: null,
+          fallbackPolicy: 'disabled',
+          fallbackTargets: [],
+          fallbackOn: [],
+          runLimits: fixture.runLimits,
+          resolvedFallbacks: [],
+          frozenAt: new Date().toISOString(),
+        });
+        await fixture.db`
+          insert into allrice_session_model_snapshots (
+            session_id, organization_id, workspace_id, employee_id,
+            policy_revision, connection_id, model_catalog_entry_id, snapshot,
+            frozen_at
+          ) values (
+            ${snapshot.sessionId}, ${input.organizationId}, ${input.workspaceId},
+            ${snapshot.employeeId}, ${snapshot.policyRevision}, ${snapshot.connectionId},
+            ${snapshot.modelCatalogEntryId}, ${fixture.db.json(snapshot)}, ${snapshot.frozenAt}
+          )`;
+        return snapshot;
       });
     // Observe the real functions without replacing their implementation. Old
     // SQL data preparation must not enter today's post-0249 admission path.
@@ -261,7 +299,7 @@ integration('subscription incremental migration and cold SQL readers', () => {
     const currentStart = vi.spyOn(queue, 'startClaimedJob');
     try {
       task = await fixture.prepareOrdinaryTask('Migration fixture. No model.');
-      await expectNoExecutionGeneration();
+      await expectHistoricalSchema();
       expect(currentEnqueue).not.toHaveBeenCalled();
       expect(currentClaim).not.toHaveBeenCalled();
       expect(currentStart).not.toHaveBeenCalled();
@@ -409,6 +447,7 @@ integration('subscription incremental migration and cold SQL readers', () => {
       expect(
         task.binding.executionSnapshot.capabilitySnapshot.bindings.toolNames,
       ).not.toContain('workspace.employee.profile.update');
+      expect(legacyModels).toHaveBeenCalledTimes(1);
       expect(legacyInstance).toHaveBeenCalledTimes(1);
       expect(legacyCapabilities).toHaveBeenCalledTimes(1);
       expect(legacyContent).toHaveBeenCalledTimes(1);

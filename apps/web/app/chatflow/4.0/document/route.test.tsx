@@ -114,10 +114,17 @@ beforeEach(() => {
   authenticated.mockReset().mockResolvedValue(context);
   requestAccount
     .mockReset()
-    .mockImplementation(async () => Response.json(admission()));
+    .mockImplementation(async (_input, operation) =>
+      Response.json(operation === 'prepare' ? { state: 'ready' } : admission()),
+    );
   releasedAssets.mockReset().mockResolvedValue({
     root: '/_next/static/dsh-profile/' + stamp + '/',
     bundles: [],
+    startup: [
+      '/_next/static/dsh-profile/' + stamp + '/managed/chunk.js',
+      '/_next/static/dsh-profile/' + stamp + '/bundles/' + stamp + '.js',
+      '/api/v1/d-entry/account/bootstrap',
+    ],
     paths: new Set([
       'native/assets/index-BxpfOGf3.css',
       'native/assets/vendor-DV2921Zo.css',
@@ -156,14 +163,44 @@ it('redirects an expired login before contacting the account Host', async () => 
   expect(requestAccount).not.toHaveBeenCalled();
 });
 
+it('redirects a cold document to the preparation page without asking for assets or a carrier', async () => {
+  requestAccount.mockResolvedValueOnce(Response.json({ state: 'preparing' }));
+  const response = await account(request());
+  expect(response.status).toBe(307);
+  expect(response.headers.get('location')).toBe(
+    '/chatflow/4.0?' + new URLSearchParams(selection),
+  );
+  expect(await response.text()).toBe('');
+  expect(response.headers.get('cache-control')).toBe('private, no-store');
+  expect(releasedAssets).not.toHaveBeenCalled();
+});
+
+it('returns to waiting if the Host changes after the first ready check', async () => {
+  requestAccount
+    .mockResolvedValueOnce(Response.json({ state: 'ready' }))
+    .mockResolvedValueOnce(
+      Response.json({ state: 'preparing' }, { status: 202 }),
+    );
+  const response = await account(request());
+  expect(response.status).toBe(307);
+  expect(response.headers.get('location')).toBe(
+    '/chatflow/4.0?' + new URLSearchParams(selection),
+  );
+  expect(releasedAssets).not.toHaveBeenCalled();
+});
+
 it('requires the current login scope and sealed assets before publishing the top-level document', async () => {
   const original = request();
   const response = await account(original);
-  expect(requestAccount).toHaveBeenCalledExactlyOnceWith(
+  expect(requestAccount.mock.calls.map(([, operation]) => operation)).toEqual([
+    'prepare',
+    'bootstrap',
+  ]);
+  expect(requestAccount).toHaveBeenLastCalledWith(
     {
       context,
       token: 'the-original-login-session',
-      signal: original.signal,
+      signal: expect.any(AbortSignal),
     },
     'bootstrap',
     { selection },
@@ -175,13 +212,22 @@ it('requires the current login scope and sealed assets before publishing the top
   );
   const html = await response.text();
   expect(html).toContain('/managed/employee-account-entry.js');
+  expect(html).toContain(
+    '<link rel="modulepreload" href="/_next/static/dsh-profile/' +
+      stamp +
+      '/managed/chunk.js">',
+  );
+  expect(html).not.toContain('/bundles/');
+  expect(html).not.toContain('/api/v1/d-entry/account/bootstrap');
   expect(html).toContain('allrice-account-bootstrap');
   expect(html).not.toContain('<iframe');
   expect(html).not.toContain('<script>workspace title');
 
   const foreign = admission();
   foreign.directory.workspace.viewerId = vmId;
-  requestAccount.mockResolvedValueOnce(Response.json(foreign));
+  requestAccount
+    .mockResolvedValueOnce(Response.json({ state: 'ready' }))
+    .mockResolvedValueOnce(Response.json(foreign));
   const denied = await account(request());
   expect(denied.headers.get('location')).toContain('openError=denied');
   expect(await denied.text()).toBe('');

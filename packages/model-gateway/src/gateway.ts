@@ -15,7 +15,9 @@ import type {
   GatewayModelInput,
   GatewayProvider,
   ModelDispatchAuthority,
+  ModelPredispatchFailure,
 } from './contract.ts';
+import { PersonVmError } from '@allrice/person-vm';
 import type {
   PersonVmAdmissionPermit,
   PersonVmBinding,
@@ -225,6 +227,92 @@ export type PreparedModelReferences = {
   ): Promise<void>;
 };
 
+// Use only fixed diagnostics. Native errors can include prompt text, payloads
+// or credentials in their message, cause or a provider-supplied code.
+const nativeDiagnosticCodes = new Set([
+  'ABORTED',
+  'AUTH',
+  'INVALID_CREDENTIAL',
+  'INVALID_MODEL_CONTEXT',
+  'INVALID_MODEL_INFO',
+  'INVALID_MODEL_MAX_TOKENS',
+  'INVALID_MODEL_REASONING',
+  'INVALID_PREPARED_CALL',
+  'MISSING_CREDENTIAL',
+  'NO_ADAPTER',
+  'NO_CREDENTIAL_STORE',
+  'TIMEOUT',
+  'TRANSPORT',
+  'UNKNOWN_MODEL',
+  'UNSUPPORTED_CONTENT',
+  'UNSUPPORTED_OPTION',
+  'UNSUPPORTED_REASONING_EFFORT',
+]);
+const localDiagnosticCodes = new Set([
+  'D_ENTRY_AUTHORITY_CLOSED',
+  'D_ENTRY_AUTHORITY_DISCONNECTED',
+  'D_ENTRY_AUTHORITY_FENCE_TIMEOUT',
+  'D_ENTRY_FOLLOW_AUTHORITY_EXPIRED',
+  'D_ENTRY_FOLLOW_AUTHORITY_PENDING',
+  'model_gateway_client_disconnected',
+  'model_gateway_binding_revoked',
+]);
+function diagnosticCode(error: unknown): string {
+  if (error instanceof ModelGatewayError || error instanceof PersonVmError)
+    return error.code;
+  if (
+    error instanceof LlmError &&
+    nativeDiagnosticCodes.has(error.failure.code)
+  )
+    return error.failure.code;
+  if (error instanceof DOMException) {
+    if (error.name === 'AbortError') return 'ABORTED';
+    if (error.name === 'TimeoutError') return 'TIMEOUT';
+  }
+  if (error instanceof Error) {
+    if (localDiagnosticCodes.has(error.message)) return error.message;
+    if ('code' in error && error.code === 'authorization_denied')
+      return 'AUTHORIZATION_DENIED';
+    if (
+      'code' in error &&
+      typeof error.code === 'string' &&
+      /^[0-9][0-9A-Z]{4}$/.test(error.code) &&
+      error.name === 'PostgresError'
+    )
+      return error.code;
+    if (error instanceof TypeError) return 'TYPE_ERROR';
+  }
+  return 'UNKNOWN';
+}
+
+function hasModelPayload(chunk: StreamChunk) {
+  switch (chunk.type) {
+    case 'block-start':
+    case 'usage':
+    case 'finish':
+      return false;
+    case 'text-delta':
+    case 'reasoning-delta':
+      return chunk.text.trim().length > 0;
+    case 'tool-call-delta':
+      return Boolean(
+        chunk.id.trim() || chunk.name?.trim() || chunk.argumentsDelta.trim(),
+      );
+    case 'block-end': {
+      const { block } = chunk;
+      if (block.type === 'text' || block.type === 'reasoning')
+        return block.text.trim().length > 0;
+      if (block.type === 'tool-call')
+        return Boolean(
+          block.id.trim() || block.name.trim() || block.arguments.trim(),
+        );
+      return true;
+    }
+    default:
+      return true;
+  }
+}
+
 /** Inert until a trusted host explicitly creates and mounts it. */
 export function createModelGateway(options: {
   ownerId: string;
@@ -353,6 +441,27 @@ export function createModelGateway(options: {
         response.end();
         return;
       }
+      let callId: string | undefined;
+      let diagnosed = false;
+      const reportFailure = (
+        stage:
+          | Parameters<ModelPredispatchFailure>[0]
+          | 'delivery-authorization'
+          | 'provider-stream',
+        error: unknown,
+      ) => {
+        if (diagnosed) return;
+        diagnosed = true;
+        try {
+          console.warn('[model-gateway] request checkpoint failed', {
+            stage,
+            code: diagnosticCode(error),
+            ...(callId && { callId }),
+          });
+        } catch {
+          // A diagnostic must leave transport and admission cleanup reachable.
+        }
+      };
       let delivery: AbortSignal | undefined;
       let ownedDelivery: ReturnType<
         NonNullable<ModelGatewayAuthority['openDelivery']>
@@ -364,7 +473,8 @@ export function createModelGateway(options: {
         );
         delivery =
           ownedDelivery?.signal ?? options.authority.deliverySignal?.(binding);
-      } catch {
+      } catch (error) {
+        reportFailure('delivery-authorization', error);
         response.writeHead(403).end();
         return;
       }
@@ -378,15 +488,23 @@ export function createModelGateway(options: {
         controller.signal,
         ...(delivery ? [delivery] : []),
       ]);
-      const assertDelivery = async (active: AbortSignal) => {
-        active.throwIfAborted();
-        const observed = options.authority.assertDeliveryObserved;
-        if (delivery && observed) {
-          delivery.throwIfAborted();
-          await observed(binding, active);
-          delivery.throwIfAborted();
+      const assertDelivery = async (
+        active: AbortSignal,
+        observingFrames = true,
+      ) => {
+        try {
           active.throwIfAborted();
-        } else await assertCurrent(active);
+          const observed = options.authority.assertDeliveryObserved;
+          if (delivery && observed && (!ownedDelivery || observingFrames)) {
+            delivery.throwIfAborted();
+            await observed(binding, active);
+            delivery.throwIfAborted();
+            active.throwIfAborted();
+          } else await assertCurrent(active);
+        } catch (error) {
+          if (!joinedDelivery) reportFailure('delivery-authorization', error);
+          throw error;
+        }
       };
       const key = vmKey(binding.vm);
       let finish!: () => void;
@@ -444,13 +562,13 @@ export function createModelGateway(options: {
                 throw new ModelGatewayError('BINDING_INVALID');
               let trustedContext: string | undefined;
               if (options.readTrustedContext && !received.purpose) {
-                await assertDelivery(signal);
+                await assertDelivery(signal, false);
                 trustedContext = await options.readTrustedContext(
                   binding,
                   signal,
                   'seal',
                 );
-                await assertDelivery(signal);
+                await assertDelivery(signal, false);
               }
               const references = received.purpose
                 ? undefined
@@ -459,7 +577,7 @@ export function createModelGateway(options: {
                     received.messages,
                     signal,
                   );
-              if (references) await assertDelivery(signal);
+              if (references) await assertDelivery(signal, false);
               signal.throwIfAborted();
               const withSystem = trustedContext
                 ? {
@@ -485,7 +603,11 @@ export function createModelGateway(options: {
                 typeof options.provider === 'function'
                   ? options.provider(binding)
                   : options.provider;
-              const callId = await options.store.claimCall(binding, digest);
+              callId = await options.store.claimCall(binding, digest);
+              const accountDispatch =
+                ownedDelivery || binding.provider === 'openai-codex'
+                  ? options.authority.withAccountModelDispatch
+                  : undefined;
               transport = createMeteredTransport({
                 ...options,
                 provider,
@@ -494,6 +616,12 @@ export function createModelGateway(options: {
                 signal,
                 assertCurrent,
                 activate,
+                onPredispatchFailure: reportFailure,
+                // Observe at a real capacity wait or before connecting.
+                // Neither should charge the lease for native preparation.
+                observeModelDelivery: ownedDelivery
+                  ? (active) => assertDelivery(active)
+                  : undefined,
                 withScheduledDispatch: options.authority.withScheduledDispatch
                   ? (active, dispatch, transaction) =>
                       options.authority.withScheduledDispatch!(
@@ -506,18 +634,30 @@ export function createModelGateway(options: {
                 withContextCurrent:
                   trustedContext === undefined &&
                   !references &&
-                  !binding.native.scheduledMessageIds
+                  !binding.native.scheduledMessageIds &&
+                  !accountDispatch
                     ? undefined
                     : async (active, authority, dispatch) => {
+                        const wire = (transaction?: Sql) =>
+                          accountDispatch
+                            ? accountDispatch(
+                                binding,
+                                active,
+                                authority,
+                                input.reasoningEffort,
+                                dispatch,
+                                transaction,
+                              )
+                            : dispatch(transaction);
                         const send = (transaction?: Sql) =>
                           references
                             ? references.withCurrent(
                                 active,
                                 authority,
-                                (joined) => dispatch(joined ?? transaction),
+                                (joined) => wire(joined ?? transaction),
                                 transaction,
                               )
-                            : dispatch(transaction);
+                            : wire(transaction);
                         if (trustedContext === undefined) return send();
                         if (!options.withTrustedContext)
                           throw new ModelGatewayError('AUTHORIZATION_DENIED');
@@ -539,7 +679,12 @@ export function createModelGateway(options: {
                       },
               });
               iterator = transport.run(() => {
-                const source = provider.stream(binding, input, signal);
+                const source = provider.stream(
+                  binding,
+                  input,
+                  signal,
+                  reportFailure,
+                );
                 return source[Symbol.asyncIterator]();
               });
               response.writeHead(200, {
@@ -551,14 +696,33 @@ export function createModelGateway(options: {
               });
               let terminal:
                 Extract<StreamChunk, { type: 'finish' }> | undefined;
+              let observingFrames = false;
+              let deliveredPayload = false;
               for (;;) {
-                await assertDelivery(signal);
-                const result = await transport.run(() => iterator!.next());
+                await assertDelivery(signal, observingFrames);
+                const result = await transport
+                  .run(() => iterator!.next())
+                  .catch((error: unknown) => {
+                    if (!transport!.hasStartedAttempt)
+                      reportFailure('provider-stream', error);
+                    throw error;
+                  });
                 if (result.done) {
                   exhausted = true;
                   break;
                 }
+                if (
+                  ownedDelivery &&
+                  !deliveredPayload &&
+                  hasModelPayload(result.value)
+                ) {
+                  // A committed revocation can beat its notification to the
+                  // first payload. Read live authority before using the lease.
+                  await assertDelivery(signal, false);
+                  deliveredPayload = true;
+                }
                 await assertDelivery(signal);
+                observingFrames = true;
                 if (result.value.type === 'finish') terminal = result.value;
                 // Never forward provider-synthesized zeros, nor announce success
                 // before the actual upstream body and durable receipt have settled.
@@ -577,6 +741,14 @@ export function createModelGateway(options: {
                   terminal.reason.kind === 'aborted')
               ) {
                 const failure = terminal.reason.failure;
+                if (!last)
+                  reportFailure(
+                    'provider-stream',
+                    new LlmError(
+                      'Native provider ended before dispatch',
+                      failure.code,
+                    ),
+                  );
                 terminalReply = {
                   ...terminal,
                   reason: {

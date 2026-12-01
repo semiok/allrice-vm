@@ -7,6 +7,10 @@ import {
 import type { PersonVmRuntimePort } from '@allrice/person-vm';
 import type { ManagedHostService } from '@allrice/egress-gateway';
 import type { ModelCallBinding } from '@allrice/model-gateway';
+import {
+  withDEntryAccountFirstModelDispatch,
+  withDEntryAccountModelPoolDispatch,
+} from '@allrice/database';
 import type { ReadProductionModelImage } from './production-model-images.js';
 import {
   installProductionDEntrySource,
@@ -59,7 +63,13 @@ export interface ProductionNativeModelExecution {
       confirmTransportStopped: ModelRuntime['confirmTransportStopped'];
       scoped?: Pick<
         ProductionModelRouting,
-        'select' | 'assertCurrent' | 'guestCatalog' | 'applies'
+        | 'select'
+        | 'assertCurrent'
+        | 'guestCatalog'
+        | 'applies'
+        | 'accountModelSelection'
+        | 'allowsAccountSelection'
+        | 'accountModelPin'
       >;
       bindReference(call: ModelCallBinding, signal: AbortSignal): void;
       issueCall: CallReferences['issue'];
@@ -111,10 +121,74 @@ export function createProductionPersonVmSources(
             throw new ModelGatewayError('AUTHORIZATION_DENIED');
           return native.readModelImage(...args);
         },
+        host.account !== undefined,
       );
       const modelRuntime = routing.fallback;
       const modelLifetime = routing.scoped ? lifetime : modelRuntime.revoked;
-      const authority = execution.authority;
+      const accountModels = routing.accountModelSelection;
+      const authority: ProductionNativeModelExecution['authority'] =
+        host.account
+          ? {
+              ...execution.authority,
+              async withAccountModelDispatch(
+                call,
+                signal,
+                transport,
+                requestedEffort,
+                send,
+                transaction,
+              ) {
+                const workspaceId = call.context.workspaceId;
+                const codex =
+                  call.provider === 'openai-codex'
+                    ? transport?.codex
+                    : undefined;
+                if (
+                  !workspaceId ||
+                  (call.provider === 'openai-codex' && !codex)
+                )
+                  throw new ModelGatewayError('AUTHORIZATION_DENIED');
+                const target = {
+                  threadId: call.allriceThreadRef,
+                  organizationId: call.vm.organizationId,
+                  personId: call.vm.personId,
+                  workspaceId,
+                  employeeInstanceId: call.employeeInstanceId,
+                  codex,
+                };
+                const write = (
+                  tx: Parameters<
+                    typeof withDEntryAccountFirstModelDispatch
+                  >[4] = transaction,
+                ) =>
+                  withDEntryAccountFirstModelDispatch(
+                    call.native.scheduledOnly ? undefined : call.context,
+                    target,
+                    signal,
+                    () => send(transaction),
+                    tx,
+                  );
+                if (call.provider !== 'openai-codex' || !accountModels)
+                  return write();
+                if (codex?.connectionId !== accountModels.connectionId)
+                  throw new ModelGatewayError('AUTHORIZATION_DENIED');
+                await withDEntryAccountModelPoolDispatch(
+                  target,
+                  {
+                    connectionId: accountModels.connectionId,
+                    model: call.model,
+                    reasoningEffort:
+                      call.accountModelSelection?.reasoningEffort ??
+                      requestedEffort ??
+                      accountModels.reasoningEffort,
+                  },
+                  signal,
+                  write,
+                  transaction,
+                );
+              },
+            }
+          : execution.authority;
       const calls = createNativeModelCallReferences(authority, modelLifetime);
       let entry: ReturnType<typeof installProductionDEntrySource> | undefined;
       try {
@@ -122,10 +196,7 @@ export function createProductionPersonVmSources(
           startup,
           modelAuthority: authority,
           accountHost: host.account !== undefined,
-          modelRoute: routing.scoped
-            ? (call) =>
-                sameModelRoute(call, routing.select(call.vm, call.native))
-            : modelRuntime.route,
+          modelRoute: routing.matches,
           lifetime,
         });
         const provider = createHostSearchProvider(process.env.DEEPSEEK_API_KEY);

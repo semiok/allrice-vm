@@ -14,6 +14,7 @@ import type {
   GatewayProvider,
   ModelDispatchAuthority,
   ModelAttemptReceipt,
+  ModelPredispatchFailure,
 } from './contract.ts';
 import { unknownUsage, WireUsageObserver } from './usage.ts';
 import {
@@ -200,6 +201,8 @@ export function createMeteredTransport(options: {
     authority: ModelDispatchAuthority | void,
     dispatch: (transaction?: Sql) => Promise<void>,
   ): Promise<void>;
+  onPredispatchFailure?: ModelPredispatchFailure;
+  observeModelDelivery?(signal: AbortSignal): Promise<void>;
   activate(): Promise<void>;
 }) {
   const controller = new AbortController();
@@ -210,6 +213,7 @@ export function createMeteredTransport(options: {
   let ledgerFailure: unknown;
   let closureKnown = true;
   let stopped = false;
+  let hasStartedAttempt = false;
   const scope: FetchScope = {
     async authTransaction(operation) {
       if (stopped) throw new ModelGatewayError('ADMISSION_CLOSED');
@@ -315,6 +319,8 @@ export function createMeteredTransport(options: {
             resolveDone();
           }
         })());
+      let registrationStage: Parameters<ModelPredispatchFailure>[0] =
+        'watch-capacity';
       try {
         // Listen first, then atomically try admission: a release between those
         // operations is remembered, so a waiter cannot lose its wakeup.
@@ -324,18 +330,27 @@ export function createMeteredTransport(options: {
             : null;
         try {
           for (;;) {
+            registrationStage = 'attempt-authorization';
             requestSignal.throwIfAborted();
             if (!refreshing) await options.assertCurrent(requestSignal);
+            registrationStage = 'register-attempt';
             if (await options.store.tryStartAttempt(attempt)) {
               started = true;
+              hasStartedAttempt = true;
               break;
             }
             if (!watch) throw new ModelGatewayError('LEDGER_UNAVAILABLE');
+            registrationStage = 'watch-capacity';
+            // Real capacity waiting already follows native preparation. Keep
+            // this waiter revocable without timing preparation itself.
+            if (!refreshing)
+              await options.observeModelDelivery?.(requestSignal);
             await watch.wait();
           }
         } finally {
           await watch?.close();
         }
+        registrationStage = 'dispatch-authorization';
         // Current epoch/membership may have changed while the intent committed.
         if (!refreshing) await options.assertCurrent(requestSignal);
         requestSignal.throwIfAborted();
@@ -411,6 +426,9 @@ export function createMeteredTransport(options: {
         };
         const authority =
           await options.provider.assertDispatchCurrent?.(requestSignal);
+        // Preparation and intent are complete. Observe revocation during a
+        // slow connect, while the first write still has a separate grant check.
+        if (!refreshing) await options.observeModelDelivery?.(requestSignal);
         const scheduled =
           classification.kind === 'model' &&
           options.binding.native.scheduledMessageIds !== undefined;
@@ -469,6 +487,8 @@ export function createMeteredTransport(options: {
             // after obtaining the socket. It writes neither headers nor body
             // while the first nonempty chunk is withheld.
             await waitForWire(nativeClose.headersReady, sending, requestSignal);
+            if (!refreshing)
+              await options.observeModelDelivery?.(requestSignal);
             await options.withContextCurrent(
               requestSignal,
               authority,
@@ -665,6 +685,8 @@ export function createMeteredTransport(options: {
           headers,
         });
       } catch (error) {
+        if (!dispatched)
+          options.onPredispatchFailure?.(registrationStage, error);
         // A rejected fetch before response headers is not itself proof that
         // the dispatched request stopped. Use the same real native close facts
         // as the reader path; keep unknown wire facts and its exact slot.
@@ -687,6 +709,9 @@ export function createMeteredTransport(options: {
     },
   };
   return {
+    get hasStartedAttempt() {
+      return hasStartedAttempt;
+    },
     /** Actual transport/transaction settlement, independent of a failed
      * receipt write. Read only after drain has joined its owned callbacks. */
     get joinKnown() {

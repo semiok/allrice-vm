@@ -56,7 +56,7 @@ export async function collectProfileArtifacts({
         id: 'web-runtime',
         config: { openBrowser: false, printUrl: false, surfaceContext: true },
       },
-      ...(terminalEnabled || profileRestrictions.length
+      ...(terminalEnabled
         ? []
         : [
             { id: 'terminal-controller', disabled: true },

@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type postgres from 'postgres';
@@ -554,6 +555,36 @@ export class PostgresPersonVmStore implements PersonVmStore {
         const active = AbortSignal.any([signal, session.signal]);
         const key = `person-vm:disk-pool:${kind}:${namespace}`;
         let locked = false;
+        let primary: { error: unknown } | undefined;
+        async function release() {
+          const errors: unknown[] = [];
+          try {
+            if (locked && !session.connectionFailure) {
+              const [released] = await session.query(
+                () =>
+                  sql`select pg_advisory_unlock(hashtextextended(${key},0)) as unlocked`,
+              );
+              if (released?.unlocked !== true)
+                throw Error(
+                  'Physical disk-pool lock release was not confirmed',
+                );
+            }
+          } catch (error) {
+            errors.push(error);
+          }
+          try {
+            await session.end();
+          } catch (error) {
+            errors.push(error);
+          }
+          if (errors.length)
+            throw new PersonVmError('CLEANUP_INCOMPLETE', {
+              cause: new AggregateError(
+                primary ? [primary.error, ...errors] : errors,
+                'Physical disk-pool lock cleanup failed',
+              ),
+            });
+        }
         try {
           do {
             active.throwIfAborted();
@@ -588,16 +619,11 @@ export class PostgresPersonVmStore implements PersonVmStore {
           });
           active.throwIfAborted();
           return result;
+        } catch (error) {
+          primary = { error };
+          throw error;
         } finally {
-          try {
-            if (locked && !session.connectionFailure)
-              await session.query(
-                () =>
-                  sql`select pg_advisory_unlock(hashtextextended(${key},0))`,
-              );
-          } finally {
-            await session.end();
-          }
+          await release();
         }
       },
     };
@@ -680,6 +706,66 @@ export class PostgresPersonVmStore implements PersonVmStore {
     const session = new VmSqlSession(this.openSql());
     try {
       return await hasUnjoinedIdleStop(session, binding);
+    } finally {
+      await session.end();
+    }
+  }
+
+  /** Restoring a host-local listener uses the lifecycle mutex but never
+   * writes a durable physical lease. Losing this Worker cannot strand one. */
+  async withRunningGatewayFence<T>(
+    binding: PersonVmBinding,
+    signal: AbortSignal,
+    work: (row: VmRecord, scope: PersonVmStartingScope) => Promise<T>,
+  ): Promise<T> {
+    signal.throwIfAborted();
+    const session = new VmSqlSession(this.openSql());
+    const active = AbortSignal.any([signal, session.signal]);
+    const sql = session.client;
+    const personId = binding.personId.toLowerCase();
+    const read = async () => {
+      active.throwIfAborted();
+      const [stored] = await session.query(
+        () =>
+          sql`select * from person_virtual_machines where person_id=${personId}`,
+      );
+      assertAdmissionStateOpen(stored);
+      const row = stored && fromRow(stored);
+      if (
+        !row?.instanceId ||
+        row.vmId !== binding.vmId ||
+        row.organizationId !== binding.organizationId ||
+        row.instanceId !== binding.instanceId ||
+        row.leaseEpoch !== binding.leaseEpoch ||
+        row.phase !== 'running' ||
+        row.leaseOwner !== null ||
+        !row.diskRetained ||
+        !row.nativeCreated
+      )
+        throw new PersonVmError('LEASE_LOST');
+      active.throwIfAborted();
+      return row;
+    };
+    try {
+      const [lock] = await session.query(
+        () =>
+          sql`select pg_try_advisory_lock(hashtextextended(${'person-vm:' + personId},0)) as locked`,
+      );
+      if (!lock?.locked) throw new PersonVmError('LEASE_CONFLICT');
+      const before = await read();
+      return await work(before, {
+        binding: bindingOf(before),
+        signal: active,
+        async assertCurrent() {
+          const current = await read();
+          if (
+            current.diskTier !== before.diskTier ||
+            !isDeepStrictEqual(current.egressReceipt, before.egressReceipt) ||
+            !isDeepStrictEqual(current.gatewayPorts, before.gatewayPorts)
+          )
+            throw new PersonVmError('LEASE_LOST');
+        },
+      });
     } finally {
       await session.end();
     }

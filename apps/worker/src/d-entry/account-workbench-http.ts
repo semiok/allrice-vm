@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { on } from 'node:events';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Duplex } from 'node:stream';
@@ -7,9 +8,14 @@ import {
   accountAttachmentBinary,
   accountAttachmentMaxBytes,
   accountAttachmentQuerySchema,
+  accountAttachmentRequestIdHeader,
   accountBootstrapSchema,
   accountBundleSchema,
   accountDirectorySchema,
+  accountFirstEntryRequest,
+  accountPreparationRequest,
+  accountPreparationResult,
+  accountFirstEntryResult,
   accountFramePrefix,
   accountPromptMaxEnvelopeBytes,
   accountRpcSchema,
@@ -28,6 +34,7 @@ import {
   assertDEntryCutoverOpen,
   DataAccessError,
 } from '@allrice/database';
+import { PersonVmError } from '@allrice/person-vm';
 import { parseRemoteStreamClientMessage } from '@deepseek-ai/dsh-api-gateway/stream-protocol';
 import { clientRequestSchema } from '@deepseek-ai/dsh-client-connection';
 import { D_ENTRY_PAGE_UPLINK_BYTES } from '@allrice/d-entry-principal/types';
@@ -38,7 +45,15 @@ import {
   dEntryHttpProblem,
   sendDEntryHttpProblem,
 } from './http.js';
+import { previewRelease } from '../native-web/account-preview-release.js';
 import { DEntryNativeUnavailable } from './native-owner.js';
+import { joinsAccountPresentationWrite } from '../native-web/account-presentation-rpc.js';
+import {
+  AccountAttachmentFailure,
+  attachmentErrorType,
+  logAccountAttachment,
+  type AccountAttachmentBody,
+} from '../native-web/attachment-diagnostics.js';
 
 const prefix = '/internal/d-entry/account/';
 const organizationId = UuidSchema;
@@ -48,6 +63,8 @@ const inputs = {
     selection: DEntrySelectionInputSchema,
   }),
   status: accountStatusSchema.extend({ organizationId }),
+  prepare: accountPreparationRequest.extend({ organizationId }),
+  'first-entry': accountFirstEntryRequest.extend({ organizationId }),
   retire: accountStatusSchema.extend({ organizationId }),
   select: accountSelectSchema.extend({ organizationId }),
   rpc: accountRpcSchema.safeExtend({ organizationId }),
@@ -59,6 +76,18 @@ type Scope = z.infer<typeof accountSocketQuerySchema>;
 
 const unavailable = () => new DEntryNativeUnavailable();
 const denied = () => new DataAccessError('authorization_denied');
+export function accountNeedsPreparation(error: unknown) {
+  return (
+    error instanceof DEntryNativeUnavailable ||
+    (error instanceof PersonVmError &&
+      (error.code === 'LEASE_CONFLICT' ||
+        error.code === 'LEASE_LOST' ||
+        error.code === 'NOT_FOUND' ||
+        error.code === 'EGRESS_UNAVAILABLE' ||
+        error.code === 'RUNTIME_NOT_READY'))
+  );
+}
+
 type MaybeAsync<T> = T | Promise<T>;
 
 /** Host-owned document on one exact A3 generation. The native port supplies
@@ -96,7 +125,7 @@ export interface DEntryAccountDocument {
   uploadAttachment?(
     context: RequestContext,
     request: z.infer<typeof accountAttachmentQuerySchema>,
-    body: AsyncIterable<Uint8Array>,
+    body: AccountAttachmentBody,
     signal: AbortSignal,
   ): Promise<unknown>;
   bundle(
@@ -118,6 +147,16 @@ export interface DEntryAccountDocument {
 }
 
 export interface DEntryAccountWorkbenchOwner {
+  prepare?(
+    context: RequestContext,
+    fields: z.infer<typeof accountPreparationRequest>,
+    signal: AbortSignal,
+  ): Promise<z.infer<typeof accountPreparationResult>>;
+  firstEntry?(
+    context: RequestContext,
+    fields: z.infer<typeof accountFirstEntryRequest>,
+    signal: AbortSignal,
+  ): Promise<z.infer<typeof accountFirstEntryResult>>;
   bootstrap(
     context: RequestContext,
     selection: z.infer<typeof DEntrySelectionInputSchema>,
@@ -163,8 +202,8 @@ function assertDirectory(
     throw denied();
 }
 
-function json(response: ServerResponse, value: unknown) {
-  response.writeHead(200, {
+function json(response: ServerResponse, value: unknown, status = 200) {
+  response.writeHead(status, {
     'content-type': 'application/json',
     'cache-control': 'private, no-store',
   });
@@ -189,23 +228,24 @@ async function readBody(
 }
 
 async function* attachmentBody(request: IncomingMessage, signal: AbortSignal) {
-  const cancel = () => {
-    if (!request.complete) request.destroy();
-  };
   signal.throwIfAborted();
-  signal.addEventListener('abort', cancel, { once: true });
-  try {
-    let size = 0;
-    for await (const chunk of request.iterator({ destroyOnReturn: false })) {
-      signal.throwIfAborted();
-      const bytes = Buffer.from(chunk as Uint8Array);
-      size += bytes.length;
-      if (size > accountAttachmentMaxBytes) throw denied();
-      yield bytes;
-    }
-  } finally {
-    signal.removeEventListener('abort', cancel);
+  if (request.readableEnded && request.complete) return;
+  let size = 0;
+  // Interrupt a blocked read without destroying the incoming HTTP socket.
+  // It still has to carry any definitive rejection back to Web.
+  for await (const [chunk] of on(request, 'data', {
+    close: ['end', 'close'],
+    highWaterMark: 1,
+    signal,
+  })) {
+    signal.throwIfAborted();
+    const bytes = Buffer.from(chunk as Uint8Array);
+    size += bytes.length;
+    if (size > accountAttachmentMaxBytes)
+      throw new AccountAttachmentFailure('byte-limit', 413);
+    yield bytes;
   }
+  if (!request.complete) throw new AccountAttachmentFailure('transport');
 }
 
 export function createDEntryAccountWorkbenchHandlers(
@@ -319,6 +359,9 @@ export function createDEntryAccountWorkbenchHandlers(
       (!pathname.startsWith(prefix) || !Object.hasOwn(inputs, operation))
     )
       return false;
+    const attachmentRequestId = upload ? randomUUID() : undefined;
+    if (attachmentRequestId)
+      response.setHeader(accountAttachmentRequestIdHeader, attachmentRequestId);
     const stop = new AbortController();
     const close = () => stop.abort();
     response.once('close', close);
@@ -334,7 +377,7 @@ export function createDEntryAccountWorkbenchHandlers(
       const token = dEntryBearer(request);
       if (!(await dependencies.authenticate(token)))
         throw new DataAccessError('authentication_required');
-      if (upload) {
+      if (attachmentRequestId) {
         if (request.headers['content-type'] !== accountAttachmentBinary)
           throw denied();
         const url = new URL(pathname, 'http://worker.invalid');
@@ -360,14 +403,21 @@ export function createDEntryAccountWorkbenchHandlers(
         );
         const login = await current(active);
         if (!document.uploadAttachment) throw denied();
-        const receipt = await document.uploadAttachment(
-          login,
-          fields,
-          attachmentBody(request, active),
-          active,
-        );
-        await current(active);
-        json(response, receipt);
+        active.addEventListener('abort', cancelBody, { once: true });
+        try {
+          const receipt = await document.uploadAttachment(
+            { ...login, requestId: attachmentRequestId },
+            fields,
+            (intake) =>
+              attachmentBody(request, AbortSignal.any([active, intake])),
+            active,
+          );
+          await current(active);
+          logAccountAttachment(attachmentRequestId, 'worker-http', 200);
+          json(response, receipt);
+        } finally {
+          active.removeEventListener('abort', cancelBody);
+        }
         return true;
       }
       const body = await readBody(
@@ -379,6 +429,50 @@ export function createDEntryAccountWorkbenchHandlers(
       );
       const owner = dependencies.owner();
       if (!owner) throw unavailable();
+      if (operation === 'first-entry') {
+        const { organizationId, ...fields } = inputs[operation].parse(body);
+        const login = await context(
+          token,
+          organizationId,
+          fields.workspaceId,
+          signal,
+        );
+        await dependencies.assertOpen();
+        if (!owner.firstEntry) throw unavailable();
+        const value = accountFirstEntryResult.parse(
+          await owner.firstEntry(login, fields, signal),
+        );
+        await context(token, organizationId, fields.workspaceId, signal);
+        if (
+          value.state === 'created' &&
+          value.selection.workspaceId !== fields.workspaceId
+        )
+          throw denied();
+        json(response, value);
+        return true;
+      }
+      if (operation === 'prepare') {
+        const { organizationId, ...fields } = inputs.prepare.parse(body);
+        const login = await context(
+          token,
+          organizationId,
+          fields.selection.workspaceId,
+          signal,
+        );
+        await dependencies.assertOpen();
+        if (!owner.prepare) throw unavailable();
+        const value = accountPreparationResult.parse(
+          await owner.prepare(login, fields, signal),
+        );
+        await context(
+          token,
+          organizationId,
+          fields.selection.workspaceId,
+          signal,
+        );
+        json(response, value);
+        return true;
+      }
       if (operation === 'bootstrap') {
         const { organizationId, selection } = inputs.bootstrap.parse(body);
         const login = await context(
@@ -388,46 +482,77 @@ export function createDEntryAccountWorkbenchHandlers(
           signal,
         );
         await dependencies.assertOpen();
-        const value = accountBootstrapSchema.parse(
-          await owner.bootstrap(login, selection, signal),
-        );
-        const admission = await enter(
-          owner,
-          token,
-          organizationId,
-          value.accountId,
-          signal,
-        );
-        const current = await admission.current(signal);
-        if (
-          value.initial.workspaceId !== selection.workspaceId ||
-          value.initial.workspaceId !== admission.document.scope.workspaceId ||
-          value.initial.employeeInstanceId !== selection.employeeInstanceId ||
-          (selection.threadId &&
-            value.initial.threadId !== selection.threadId) ||
-          value.vmId !== admission.document.vmId ||
-          !value.directory.roots.some(
-            (root) =>
-              root.threadId === value.initial.threadId &&
-              root.employeeInstanceId === selection.employeeInstanceId,
+        if (owner.prepare) {
+          const fields = accountPreparationRequest.parse({ selection });
+          const value = accountPreparationResult.parse(
+            await owner.prepare(login, fields, signal),
+          );
+          if (value.state !== 'ready') {
+            json(response, value, 202);
+            return true;
+          }
+        }
+        try {
+          const value = accountBootstrapSchema.parse(
+            await owner.bootstrap(login, selection, signal),
+          );
+          const admission = await enter(
+            owner,
+            token,
+            organizationId,
+            value.accountId,
+            signal,
+          );
+          const current = await admission.current(signal);
+          if (
+            value.initial.workspaceId !== selection.workspaceId ||
+            value.initial.workspaceId !==
+              admission.document.scope.workspaceId ||
+            value.initial.employeeInstanceId !== selection.employeeInstanceId ||
+            (selection.threadId &&
+              value.initial.threadId !== selection.threadId) ||
+            value.vmId !== admission.document.vmId ||
+            !value.directory.roots.some(
+              (root) =>
+                root.threadId === value.initial.threadId &&
+                root.employeeInstanceId === selection.employeeInstanceId,
+            )
           )
-        )
-          throw denied();
-        assertDirectory(
-          value.directory,
-          admission.document.scope,
-          current.actor.id,
-          value.vmId,
-        );
-        json(response, value);
-        return true;
+            throw denied();
+          assertDirectory(
+            value.directory,
+            admission.document.scope,
+            current.actor.id,
+            value.vmId,
+          );
+          json(response, value);
+          return true;
+        } catch (error) {
+          if (!owner.prepare || !accountNeedsPreparation(error)) throw error;
+          const fields = accountPreparationRequest.parse({ selection });
+          const next = accountPreparationResult.parse(
+            await owner.prepare(login, fields, signal),
+          );
+          if (next.state === 'ready') {
+            if (
+              !(error instanceof PersonVmError) ||
+              (error.code !== 'LEASE_LOST' && error.code !== 'LEASE_CONFLICT')
+            )
+              throw error;
+            // The previous generation lost the document while a replacement
+            // became ready. Let the next navigation acquire the current one.
+            json(response, { state: 'preparing' }, 202);
+          } else json(response, next, 202);
+          return true;
+        }
       }
 
       const { organizationId, accountId } = inputs[operation].parse(body);
-      // Once a session mutation is admitted, join its original native write
-      // and projection even if the browser goes away.
+      const rpc = operation === 'rpc' ? inputs.rpc.parse(body) : undefined;
+      // Join admitted session and appearance writes even if the browser leaves.
       const operationSignal =
-        operation === 'session-change'
+        operation === 'session-change' ||
+        (rpc && joinsAccountPresentationWrite(rpc))
           ? AbortSignal.any([service, AbortSignal.timeout(60_000)])
           : signal;
       signal.throwIfAborted();
@@ -492,29 +617,44 @@ export function createDEntryAccountWorkbenchHandlers(
         );
         await current(active);
         if (!response.destroyed) json(response, result);
-      } else if (operation === 'rpc') {
-        const { accountId, endpoint, envelope } = inputs.rpc.parse(body);
+      } else if (rpc) {
+        const { accountId, endpoint, envelope } = rpc;
         const input = { accountId, endpoint, envelope };
         const message = clientRequestSchema.parse(JSON.parse(input.envelope));
         if (message.method !== input.endpoint) throw denied();
         const reply = await document.rpc(login, input, active);
-        // Complete the admitted response before writing bytes. Neither a
-        // redirect nor upstream auth material crosses the browser boundary.
-        if (reply.status >= 300 && reply.status < 400) throw unavailable();
-        const contentType = reply.headers.get('content-type') ?? '';
-        if (
-          contentType !== 'application/json' &&
-          !contentType.startsWith('multipart/form-data; boundary=')
-        )
-          throw unavailable();
-        const bytes = Buffer.from(await reply.arrayBuffer());
-        await current(active);
-        response
-          .writeHead(reply.status, {
-            'content-type': contentType,
-            'cache-control': 'private, no-store',
-          })
-          .end(bytes);
+        const guard = previewRelease.get(reply);
+        let writing = false;
+        const release = () => {
+          response.off('close', release);
+          if (previewRelease.delete(reply)) guard?.release();
+        };
+        try {
+          // Complete the admitted response before writing bytes. Neither a
+          // redirect nor upstream auth material crosses the browser boundary.
+          if (reply.status >= 300 && reply.status < 400) throw unavailable();
+          const contentType = reply.headers.get('content-type') ?? '';
+          if (
+            contentType !== 'application/json' &&
+            !contentType.startsWith('multipart/form-data; boundary=')
+          )
+            throw unavailable();
+          const bytes = Buffer.from(await reply.arrayBuffer());
+          await current(active);
+          await guard?.verify(active);
+          active.throwIfAborted();
+          if (response.destroyed) return true;
+          if (guard) response.once('close', release);
+          response
+            .writeHead(reply.status, {
+              'content-type': contentType,
+              'cache-control': 'private, no-store',
+            })
+            .end(bytes, guard ? release : undefined);
+          writing = Boolean(guard);
+        } finally {
+          if (!writing) release();
+        }
       } else {
         const { accountId, reference, revision } = inputs.bundle.parse(body);
         const input = { accountId, reference, revision };
@@ -528,7 +668,19 @@ export function createDEntryAccountWorkbenchHandlers(
           .end(Buffer.from(bytes));
       }
     } catch (error) {
-      sendDEntryHttpProblem(response, error);
+      if (!attachmentRequestId) {
+        sendDEntryHttpProblem(response, error);
+      } else {
+        if (!request.complete && !response.headersSent)
+          response.setHeader('connection', 'close');
+        logAccountAttachment(
+          attachmentRequestId,
+          'worker-http',
+          dEntryHttpProblem(error).status,
+          attachmentErrorType(error),
+        );
+        sendDEntryHttpProblem(response, error, attachmentRequestId);
+      }
     } finally {
       response.off('close', close);
       signal.removeEventListener('abort', cancelBody);
@@ -655,7 +807,7 @@ export function createDEntryAccountWorkbenchHandlers(
         );
       }
       async function publish(value: DEntryAccountDirectory) {
-        const login = await current(active);
+        const login = await current(active, { observe: true });
         const directory = accountDirectorySchema.parse(value);
         assertDirectory(directory, scope, login.actor.id, admitted.vmId);
         await send(
@@ -680,7 +832,8 @@ export function createDEntryAccountWorkbenchHandlers(
           incoming,
           publish,
           async send(frame, assertObserved) {
-            if (!assertObserved) await currentOrClose(active);
+            if (!assertObserved)
+              await currentOrClose(active, { observe: true });
             if (frame.startsWith(accountFramePrefix)) throw denied();
             active.throwIfAborted();
             if (dependencies.owner() !== owner) throw unavailable();

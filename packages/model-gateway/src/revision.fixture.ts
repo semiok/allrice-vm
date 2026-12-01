@@ -187,6 +187,7 @@ export async function responsesFixture(
     holdFailedBody?: boolean;
     failuresBeforeSuccess?: number;
     onRequestBody?(body: Buffer, contentEncoding: string | undefined): void;
+    beforeSse?(): Promise<void>;
   } = {},
 ) {
   const requests: string[] = [];
@@ -208,6 +209,8 @@ export async function responsesFixture(
         active--;
         closed.get(++closedCount)?.resolve();
       });
+      if (options.beforeSse) await options.beforeSse();
+      if (response.destroyed) return;
       response.writeHead(200, { 'content-type': 'text/event-stream' });
       const event = (type: string, value: object) =>
         response.write(

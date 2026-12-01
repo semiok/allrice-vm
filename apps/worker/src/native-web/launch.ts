@@ -8,6 +8,7 @@ import type { LlmResolvedModelInfo } from '@deepseek-ai/dsh-llm';
 import {
   accountAttachmentMaxBytes,
   accountPromptImageBytes,
+  accountPreviewMaxBytes,
   accountNativeProfileRestrictions,
   DEntrySelectionInputSchema,
   type DEntryEmployeePresetSnapshot,
@@ -35,6 +36,7 @@ import {
   nativeSearchToolPatches,
 } from './search-tools.js';
 import { nativeEmployeePersonaPatches } from './employee-instructions.js';
+import { readStageAAccountGuestFiles } from './account-guest-artifacts.js';
 import { productionNativeMemoryToolDefinitions } from '../person-vm/production-native-memory.js';
 
 /** Trusted host configuration for an ALREADY published loopback endpoint. No
@@ -51,15 +53,23 @@ export type NativeWebConfiguration = Readonly<{
   terminalEnabled?: boolean;
   employeeInstructions?: string;
   nativeMemoryEnabled?: boolean;
-  principalProfile: NativePrincipalProfile;
-  account?: Readonly<{
-    host: DEntryAccountHostKey;
-    profiles: readonly NativePrincipalProfile[];
-    presets: readonly DEntryEmployeePresetSnapshot[];
-    seal: { runtimeDigest: string; bwrapSha256: string };
-    secret: string;
-  }>;
-}>;
+  deferWorkspace?: true;
+}> &
+  (
+    | Readonly<{
+        principalProfile: NativePrincipalProfile;
+        account?: never;
+      }>
+    | Readonly<{
+        account: Readonly<{
+          host: DEntryAccountHostKey;
+          profiles: readonly NativePrincipalProfile[];
+          presets: readonly DEntryEmployeePresetSnapshot[];
+          seal: { runtimeDigest: string; bwrapSha256: string };
+          secret: string;
+        }>;
+      }>
+  );
 
 type NativePrincipalProfile = Pick<
   DEntryIdentity,
@@ -82,6 +92,7 @@ export type NativeWebModelAdapter = Readonly<{
   provider: string;
   model: string;
   modelInfo: LlmResolvedModelInfo;
+  accountModelSelection?: Readonly<{ connectionId: string }>;
   scoped?: Readonly<{
     rules: readonly ScopedModelRule[];
     compaction?: ModelRouteKey;
@@ -120,7 +131,7 @@ async function managedModelFiles(directory: string, cliPath: string) {
       contents: `import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 const require = createRequire(${JSON.stringify(cliPath)});
-export const { LlmAdapter, LlmError } = await import(
+export const { LlmAdapter, LlmError, ReasoningEffortId } = await import(
   pathToFileURL(require.resolve('@deepseek-ai/dsh-llm')).href
 );
 `,
@@ -200,6 +211,7 @@ export async function prepareNativeWebLaunch(
   )
     throw new PersonVmError('PROVIDER_FAILED');
   const directory = `${config.dshHome}/native-web`;
+  const accountModules = directory + '/account-host';
   const profileDirectory = `${config.dshHome}/profiles/allrice-web`;
   if (
     !profile.some(({ path }) => path === 'package.json') ||
@@ -256,6 +268,7 @@ export async function prepareNativeWebLaunch(
     'utf8',
   );
   const modelOwner = `${directory}/owner-with-model.mjs`;
+  const accountModelDefault = `${directory}/account-model-default.mjs`;
   const searchPlugin = `${directory}/allrice-managed-web-search.mjs`;
   const searchSource = modelAdapter
     ? await readFile(
@@ -305,7 +318,7 @@ export async function prepareNativeWebLaunch(
     const { host, profiles, presets, seal, secret } = config.account;
     accountEntry = {
       id: 'allrice-account-guest-control',
-      name: 'file:///run/allrice-stage-a/account-guest-control.js',
+      name: `file://${accountModules}/account-guest-control.js`,
       config: {
         host,
         seal,
@@ -319,7 +332,9 @@ export async function prepareNativeWebLaunch(
         cliPath: config.cliPath,
         reverseOrigin: modelAdapter.origin,
         attachmentUploadMaxBytes: accountAttachmentMaxBytes,
+        previewMaxBytes: accountPreviewMaxBytes,
         egressCapability: modelAdapter.capability,
+        ...(modelAdapter.accountModelSelection && { modelSelection: true }),
       },
     };
   }
@@ -327,6 +342,9 @@ export async function prepareNativeWebLaunch(
     binding: Object.freeze(principalBinding),
     auth,
     files: Object.freeze([
+      ...(config.account
+        ? await readStageAAccountGuestFiles(accountModules)
+        : []),
       { path: plugin, contents: ownerSource, mode: 0o600 },
       ...(config.employeeInstructions !== undefined
         ? [
@@ -379,7 +397,26 @@ export function apply(ctx, config) {
     },
     observeManagedSearchCalls,
     selectScopedModel,
+    ${config.account ? "readAccountModel: ctx.get('allriceAccountGuestReady')?.readModel," : ''}
   });
+}
+`,
+            },
+          ]
+        : []),
+      ...(config.account && modelAdapter?.accountModelSelection
+        ? [
+            {
+              path: accountModelDefault,
+              mode: 0o600,
+              contents: `import { createRequire } from 'node:module';
+import { pathToFileURL } from 'node:url';
+export async function apply(ctx, { cliPath, ...selection }) {
+  const require = createRequire(createRequire(cliPath).resolve('@deepseek-ai/dsh-base'));
+  const { default: DefaultModel } = await import(pathToFileURL(require.resolve('@deepseek-ai/dsh-agent-default-model')).href);
+  // Mounted programmatically, so rc.2 has no shared profile entry to edit
+  // when the Session Controller installs the Session-local selection.
+  await ctx.plugin(DefaultModel, selection).await();
 }
 `,
             },
@@ -418,7 +455,9 @@ export function apply(ctx, config) {
                 id: 'allrice-current-principal',
                 name: `file://${principalPlugin}`,
                 config: {
-                  profile: config.account?.profiles ?? config.principalProfile,
+                  profile: config.account
+                    ? config.account.profiles
+                    : config.principalProfile,
                   binding: principalBinding,
                   moduleBase: config.cliPath,
                 },
@@ -431,6 +470,7 @@ export function apply(ctx, config) {
                   nonce: auth.nonce,
                   baseUrl: auth.origin,
                   workdir: config.workdir,
+                  ...(config.deferWorkspace && { deferWorkspace: true }),
                   ...(modelAdapter
                     ? {
                         modelAdapter: {
@@ -461,13 +501,37 @@ export function apply(ctx, config) {
           ...(config.account
             ? [
                 ...accountNativeProfileRestrictions,
+                // A named rc.2 patch checks the existing package name. It
+                // cannot replace it. Mount the account providers separately.
+                { id: 'subprocess', disabled: true },
+                { id: 'attachment-local', disabled: true },
                 {
-                  id: 'attachment-local',
-                  name: 'file:///run/allrice-stage-a/account-attachment-store.js',
+                  insert: [
+                    {
+                      id: 'allrice-account-subprocess',
+                      name: `file://${accountModules}/account-terminal-provider.js`,
+                      config: { cliPath: config.cliPath },
+                    },
+                    {
+                      id: 'allrice-account-attachment-store',
+                      name: `file://${accountModules}/account-attachment-store.js`,
+                      config: {
+                        dshHome: config.dshHome,
+                        maxImageBytes: accountPromptImageBytes,
+                        maxMessageImageBytes: accountPromptImageBytes,
+                      },
+                    },
+                  ],
+                },
+                {
+                  id: 'terminal-controller',
                   config: {
-                    dshHome: config.dshHome,
-                    maxImageBytes: accountPromptImageBytes,
-                    maxMessageImageBytes: accountPromptImageBytes,
+                    shell: {
+                      path: '/bin/bash',
+                      name: 'Bash',
+                      args: ['--noprofile', '--norc'],
+                    },
+                    shellCandidates: [],
                   },
                 },
               ]
@@ -479,13 +543,34 @@ export function apply(ctx, config) {
                 { id: 'llm-pi-ai', disabled: true },
                 { id: 'schedule', inject: ['allriceManagedScheduleReady'] },
                 { id: 'web-search-deepseek', disabled: true },
-                {
-                  id: 'agent-default-model',
-                  config: {
-                    provider: modelAdapter.provider,
-                    model: modelAdapter.model,
-                  },
-                },
+                ...(config.account && modelAdapter.accountModelSelection
+                  ? [
+                      { id: 'agent-default-model', disabled: true },
+                      {
+                        insert: [
+                          {
+                            id: 'allrice-account-model-default',
+                            name: `file://${accountModelDefault}`,
+                            config: {
+                              cliPath: config.cliPath,
+                              provider: modelAdapter.provider,
+                              model: modelAdapter.model,
+                              reasoningEffort:
+                                modelAdapter.modelInfo.reasoning?.defaultEffort,
+                            },
+                          },
+                        ],
+                      },
+                    ]
+                  : [
+                      {
+                        id: 'agent-default-model',
+                        config: {
+                          provider: modelAdapter.provider,
+                          model: modelAdapter.model,
+                        },
+                      },
+                    ]),
               ]
             : []),
           ...skillPatches,

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   sameDEntryAccountHost,
   type DEntryAccountBootstrap,
@@ -12,17 +13,22 @@ import {
   authorizeSessionHistoryOwner,
   DataAccessError,
   EmployeeInstanceError,
+  createDEntryFirstEmployee,
+  isDEntryFirstEmployee,
   openDEntryAccountThread,
   readDEntryAccountDirectory,
   requireDEntryNativeIdentity,
   subscribeDEntryEmployeeArchive,
   writeDEntryAccountSessionMetadata,
 } from '@allrice/database';
+import { PersonVmError } from '@allrice/person-vm';
+import { joinsAccountPresentationWrite } from '../native-web/account-presentation-rpc.js';
 import type { createStageAAccountPersonVm } from '../native-web/account-runtime.js';
 import type { createAccountTaskRuntime } from '../native-web/account-task-runtime.js';
-import type {
-  DEntryAccountDocument,
-  DEntryAccountWorkbenchOwner,
+import {
+  accountNeedsPreparation,
+  type DEntryAccountDocument,
+  type DEntryAccountWorkbenchOwner,
 } from './account-workbench-http.js';
 import { DEntryNativeUnavailable } from './native-owner.js';
 import { nativeSessionActiveFailure } from './session-change.js';
@@ -77,6 +83,10 @@ export function createStageAAccountWorkbenchOwner(input: {
     identity: DEntryIdentity,
     signal: AbortSignal,
   ) => Promise<unknown>;
+  startFirstVm?: (
+    context: RequestContext,
+    signal: AbortSignal,
+  ) => Promise<unknown>;
   lifetime: AbortSignal;
 }) {
   const closing = new AbortController();
@@ -84,8 +94,222 @@ export function createStageAAccountWorkbenchOwner(input: {
   const documents = new Map<string, DEntryAccountDocument>();
   const joined = new Set<Promise<void>>();
   const { runtime } = input;
+  const setups = new Map<
+    string,
+    {
+      state: 'preparing' | 'ready' | 'failed';
+      expires: number;
+      proofId: string;
+      logins: Set<string>;
+      ready?: { host: DEntryAccountHostKey; jobId: string };
+    }
+  >();
+
+  const preparations = new Map<
+    string,
+    { state: 'preparing' | 'failed'; login: string; threadId: string }
+  >();
+
+  async function readyHost(context: RequestContext, signal: AbortSignal) {
+    const binding = await runtime.service.resolve(context, signal);
+    const control = await runtime.runningControl(binding, signal);
+    return { binding, control };
+  }
+
+  async function startAfterLease(
+    signal: AbortSignal,
+    start: () => Promise<unknown>,
+  ) {
+    for (;;) {
+      signal.throwIfAborted();
+      try {
+        await start();
+        return;
+      } catch (error) {
+        if (
+          !(error instanceof PersonVmError) ||
+          error.code !== 'LEASE_CONFLICT'
+        )
+          throw error;
+        // A wake can be admitted while an idle stop still owns the VM lease.
+        await delay(1000, undefined, { signal, ref: false });
+      }
+    }
+  }
+
+  async function firstHost(context: RequestContext, signal: AbortSignal) {
+    const binding = await runtime.service.resolve(context, signal);
+    await runtime.service.assertCurrentBinding(context, binding, signal);
+    return runtime.runningControl(binding, signal);
+  }
 
   const owner: DEntryAccountWorkbenchOwner = {
+    async firstEntry(context, fields, signal) {
+      const caller = AbortSignal.any([signal, lifetime]);
+      const workspaceId = fields.workspaceId;
+      if (
+        context.actor.type !== 'user' ||
+        !context.sessionId ||
+        context.workspaceId !== workspaceId
+      )
+        throw denied();
+      const key = context.organizationId + ':' + context.actor.id;
+      const login = context.sessionId + ':' + workspaceId;
+      if (!(await isDEntryFirstEmployee(context, workspaceId, caller))) {
+        setups.delete(key);
+        return { state: 'existing' };
+      }
+      const prior = setups.get(key);
+      if (fields.phase === 'create') {
+        if (
+          !prior?.ready ||
+          prior.expires <= Date.now() ||
+          prior.proofId !== fields.proofId ||
+          !prior.logins.has(login)
+        )
+          throw denied();
+        const host = await firstHost(context, caller);
+        if (
+          !sameDEntryAccountHost(host.host, prior.ready.host) ||
+          host.jobId !== prior.ready.jobId
+        )
+          throw new DEntryNativeUnavailable();
+        const selection = await createDEntryFirstEmployee(
+          context,
+          workspaceId,
+          host.host,
+          host.jobId,
+          host.revoked ? AbortSignal.any([caller, host.revoked]) : caller,
+        );
+        return selection
+          ? { state: 'created', selection }
+          : { state: 'existing' };
+      }
+      const start = input.startFirstVm;
+      if (!start) throw new DEntryNativeUnavailable();
+      if (prior?.state === 'preparing') return { state: prior.state };
+      if (prior && prior.expires > Date.now()) {
+        if (prior.ready) {
+          const current = fields.retry
+            ? await firstHost(context, caller).catch(() => null)
+            : prior.ready;
+          const physical = current
+            ? null
+            : await runtime.service.read(context, caller).catch(() => null);
+          caller.throwIfAborted();
+          if (setups.get(key) !== prior) return { state: 'preparing' };
+          if (
+            current
+              ? sameDEntryAccountHost(current.host, prior.ready.host) &&
+                current.jobId === prior.ready.jobId
+              : !physical ||
+                physical.phase === 'running' ||
+                physical.phase === 'starting'
+          ) {
+            prior.logins.add(login);
+            return { state: 'ready', proofId: prior.proofId };
+          }
+        } else if (!fields.retry) return { state: 'failed' };
+      }
+      const attempt: NonNullable<typeof prior> = {
+        state: 'preparing',
+        expires: 0,
+        proofId: randomUUID(),
+        logins: new Set(),
+      };
+      setups.set(key, attempt);
+      const boot = AbortSignal.any([lifetime, AbortSignal.timeout(300_000)]);
+      const task = (async () => {
+        try {
+          await startAfterLease(boot, () => start(context, boot));
+          const { host, jobId } = await firstHost(context, boot);
+          attempt.ready = { host, jobId };
+          attempt.state = 'ready';
+        } catch {
+          attempt.state = 'failed';
+        } finally {
+          attempt.expires = Date.now() + 60_000;
+          setTimeout(() => {
+            if (setups.get(key) === attempt) setups.delete(key);
+          }, 60_000).unref();
+        }
+      })();
+      joined.add(task);
+      void task.then(() => joined.delete(task));
+      return { state: 'preparing' };
+    },
+    async prepare(context, { selection, retry }, signal) {
+      const caller = AbortSignal.any([signal, lifetime]);
+      if (!context.sessionId || context.workspaceId !== selection.workspaceId)
+        throw denied();
+      const identity = await requireDEntryNativeIdentity(
+        context,
+        selection,
+      ).catch((error: unknown) => {
+        if (
+          error instanceof EmployeeInstanceError &&
+          error.code === 'instance_archived'
+        )
+          throw new DataAccessError('not_found');
+        throw error;
+      });
+      caller.throwIfAborted();
+      const key = identity.organizationId + ':' + identity.personId;
+      if (preparations.get(key)?.state === 'preparing')
+        return { state: 'preparing' };
+      try {
+        await readyHost(context, caller);
+        caller.throwIfAborted();
+        return { state: 'ready' };
+      } catch (error) {
+        caller.throwIfAborted();
+        if (!accountNeedsPreparation(error)) throw error;
+      }
+      const prior = preparations.get(key);
+      if (prior?.state === 'preparing') return { state: 'preparing' };
+      if (
+        prior?.login === context.sessionId &&
+        prior.threadId === selection.threadId &&
+        !retry
+      )
+        return { state: 'failed' };
+
+      const attempt: NonNullable<typeof prior> = {
+        state: 'preparing',
+        login: context.sessionId,
+        threadId: selection.threadId,
+      };
+      preparations.set(key, attempt);
+      const start = input.startVm;
+      // The admitted tenant and login travel to the Worker owner. The HTTP
+      // connection owns only its observation, including on a cold document GET.
+      const boot = AbortSignal.any([lifetime, AbortSignal.timeout(300_000)]);
+      const task = (async () => {
+        try {
+          await startAfterLease(boot, () =>
+            start
+              ? start(context, identity, boot)
+              : runtime.service.start(context, boot),
+          );
+          preparations.delete(key);
+        } catch (error) {
+          if (lifetime.aborted) {
+            preparations.delete(key);
+            return;
+          }
+          attempt.state = 'failed';
+          console.warn('[d-entry] account preparation failed', {
+            code: error instanceof PersonVmError ? error.code : 'UNAVAILABLE',
+          });
+          setTimeout(() => {
+            if (preparations.get(key) === attempt) preparations.delete(key);
+          }, 60_000).unref();
+        }
+      })();
+      joined.add(task);
+      void task.then(() => joined.delete(task));
+      return { state: 'preparing' };
+    },
     async bootstrap(context, selection, signal) {
       const caller = AbortSignal.any([signal, lifetime]);
       caller.throwIfAborted();
@@ -96,12 +320,7 @@ export function createStageAAccountWorkbenchOwner(input: {
         caller,
       );
       const identity = await requireDEntryNativeIdentity(context, initial);
-      // No employee-selected DSH launch. The existing VM authority starts
-      // physical compute and the A3 runtime establishes one account job.
-      if (input.startVm) await input.startVm(context, identity, caller);
-      else await runtime.service.start(context, caller);
-      const binding = await runtime.service.resolve(context, caller);
-      const control = await runtime.runningControl(binding, caller);
+      const { binding, control } = await readyHost(context, caller);
       const root = await runtime.openWorkbenchRoot(
         context,
         binding,
@@ -133,6 +352,13 @@ export function createStageAAccountWorkbenchOwner(input: {
       let detachTimer: ReturnType<typeof setTimeout> | undefined;
       let retiring = false;
       const writes = new Set<Promise<unknown>>();
+      const rpc = routeDEntryAccountWorkbenchRpc(carrier);
+      function trackWrite<T>(operation: Promise<T>) {
+        writes.add(operation);
+        const settled = () => writes.delete(operation);
+        void operation.then(settled, settled);
+        return operation;
+      }
       function dispose() {
         clearTimeout(detachTimer);
         detachTimer = undefined;
@@ -257,7 +483,9 @@ export function createStageAAccountWorkbenchOwner(input: {
             );
             await assertCurrent(next, signal);
             // Read by the newly authorized selection. Avoid returning a root
-            // for a later, concurrent change of focus.
+            // for a later, concurrent change of focus. Reserve the revision
+            // before reading so a later title refresh outranks this snapshot.
+            const mark = ++revision;
             const snapshot = await readDEntryAccountDirectory(
               next,
               chosen,
@@ -270,7 +498,7 @@ export function createStageAAccountWorkbenchOwner(input: {
             carrier.setSelection?.(root);
             return {
               threadId: chosen.threadId,
-              directory: { revision: ++revision, ...snapshot },
+              directory: { revision: mark, ...snapshot },
             };
           },
           changeSession(next, { selection, change }, signal) {
@@ -354,30 +582,38 @@ export function createStageAAccountWorkbenchOwner(input: {
                 ? { state: 'active', activity: result.activity }
                 : { state: 'changed', session: await session() };
             })();
-            writes.add(operation);
-            const joined = () => writes.delete(operation);
-            void operation.then(joined, joined);
-            return operation;
+            return trackWrite(operation);
           },
-          rpc: routeDEntryAccountWorkbenchRpc(carrier),
+          rpc(next, request, signal) {
+            if (!joinsAccountPresentationWrite(request))
+              return rpc(next, request, signal);
+            if (retiring) throw denied();
+            return trackWrite(rpc(next, request, signal));
+          },
           ...(carrier.uploadAttachment && {
             uploadAttachment: carrier.uploadAttachment,
           }),
           bundle: (request, active) => carrier.bundle(request, active),
           async mux(request) {
+            const publishDirectory = async () => {
+              const current = await request.current(request.signal, {
+                observe: true,
+              });
+              await request.publish(await directory(current, request.signal));
+            };
             const unsubscribe = await subscribeDEntryEmployeeArchive(
               identity,
               async () => {},
               request.signal,
-              async () => {
-                const current = await request.current(request.signal);
-                await request.publish(await directory(current, request.signal));
-              },
+              publishDirectory,
+              publishDirectory,
             );
             try {
               // A change between the upgrade snapshot and LISTEN is covered
               // by the first read after the subscription is live.
-              const current = await request.current(request.signal);
+              const current = await request.current(request.signal, {
+                observe: true,
+              });
               await request.publish(await directory(current, request.signal));
               await carrier.mux(request);
             } finally {
@@ -412,6 +648,8 @@ export function createStageAAccountWorkbenchOwner(input: {
     async close() {
       closing.abort();
       await Promise.all([...joined]);
+      setups.clear();
+      preparations.clear();
     },
   });
 }

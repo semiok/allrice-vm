@@ -1,0 +1,242 @@
+import { readFile } from 'node:fs/promises';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import type { Locator, Page } from 'playwright-core';
+import { expect } from 'vitest';
+import {
+  GET as readModules,
+  POST as addModule,
+} from '../../../../apps/web/app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/modules/route';
+import { GET as readBrandMedia } from '../../../../apps/web/app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/route';
+import { GET as readCatalog } from '../../../../apps/web/app/api/v1/employee-instances/[id]/modules/route';
+import {
+  GET as readWorkspace,
+  POST as command,
+} from '../../../../apps/web/app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/workspace/route';
+import { GET as context } from '../../../../apps/web/app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/workspace/context/route';
+import { GET as events } from '../../../../apps/web/app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/workspace/events/route';
+import { POST as upload } from '../../../../apps/web/app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/workspace/files/route';
+import { GET as fileInfo } from '../../../../apps/web/app/api/v1/workbench/files/[id]/route';
+import { GET as readScenes } from '../../../../apps/web/app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/scene-skills/route';
+import { GET as readSkills } from '../../../../apps/web/app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/skills/route';
+import { GET as preview } from '../../../../apps/web/app/api/v1/workbench/files/[id]/preview/route';
+import { GET as download } from '../../../../apps/web/app/api/v1/workbench/files/[id]/download/route';
+
+// The account harness forwards these same-origin requests to the actual Web
+// routes. A directly connected rc.2 Guest never receives the business request.
+export async function serveAccountBrandMedia(
+  url: URL,
+  incoming: IncomingMessage,
+  outgoing: ServerResponse,
+) {
+  const panel =
+    /^\/api\/v1\/d-entry\/panels\/([^/]+)\/(modules|scene-skills|skills|brand-media(?:\/workspace(?:\/(?:context|events|files))?)?)$/.exec(
+      url.pathname,
+    );
+  const catalog = /^\/api\/v1\/employee-instances\/([^/]+)\/modules$/.exec(
+    url.pathname,
+  );
+  const file =
+    /^\/api\/v1\/workbench\/files\/([^/]+)(?:\/(preview|download))?$/.exec(
+      url.pathname,
+    );
+  if (!panel && !catalog && !file) return false;
+
+  const active = new AbortController();
+  outgoing.once('close', () => active.abort());
+  const headers = new Headers();
+  for (const [name, value] of Object.entries(incoming.headers))
+    if (value)
+      headers.set(name, Array.isArray(value) ? value.join(', ') : value);
+  const chunks: Buffer[] = [];
+  if (incoming.method === 'POST')
+    for await (const chunk of incoming) chunks.push(chunk);
+
+  const request = new Request(url, {
+    method: incoming.method,
+    headers,
+    body: chunks.length ? Buffer.concat(chunks) : undefined,
+    signal: active.signal,
+  });
+  const dispatch = () => {
+    if (panel) {
+      const route = {
+        params: Promise.resolve({ panelEmployeeInstanceId: panel[1]! }),
+      };
+      switch (panel[2]) {
+        case 'modules':
+          return (incoming.method === 'POST' ? addModule : readModules)(
+            request,
+            route,
+          );
+        case 'scene-skills':
+          return readScenes(request, route);
+        case 'skills':
+          return readSkills(request, route);
+        case 'brand-media':
+          return readBrandMedia(request, route);
+        case 'brand-media/workspace/context':
+          return context(request, route);
+        case 'brand-media/workspace/events':
+          return events(request, route);
+        case 'brand-media/workspace/files':
+          return upload(request, route);
+        default:
+          return (incoming.method === 'POST' ? command : readWorkspace)(
+            request,
+            route,
+          );
+      }
+    }
+    const route = { params: Promise.resolve({ id: (catalog ?? file)![1]! }) };
+    if (catalog) return readCatalog(request, route);
+    switch (file![2]) {
+      case 'preview':
+        return preview(request, route);
+      case 'download':
+        return download(request, route);
+      default:
+        return fileInfo(request, route);
+    }
+  };
+  const response = await dispatch();
+  if (active.signal.aborted) {
+    await response.body?.cancel();
+    return true;
+  }
+  outgoing.writeHead(response.status, Object.fromEntries(response.headers));
+  if (!response.body) outgoing.end();
+  else {
+    try {
+      await pipeline(
+        Readable.fromWeb(
+          response.body as Parameters<typeof Readable.fromWeb>[0],
+        ),
+        outgoing,
+        { signal: active.signal },
+      );
+    } catch (error) {
+      if (!active.signal.aborted) throw error;
+    }
+  }
+  return true;
+}
+
+export async function exerciseAccountBrandMedia({
+  page,
+  editor,
+  instanceId,
+  title,
+  capture,
+  revoke,
+}: {
+  page: Page;
+  editor: Locator;
+  instanceId: string;
+  title: string;
+  capture: (state: 'empty' | 'installed' | 'workspace') => Promise<void>;
+  revoke: () => Promise<void>;
+}) {
+  const button = page.getByRole('button', { name: /^能力/ });
+  const dock = page.locator('[data-employee-capabilities]');
+  const pluginSection = dock.getByRole('region', { name: /^插件(?: |$)/ });
+  const launch = pluginSection.getByRole('button', { name: '打开 品牌自媒体' });
+  const workspace = page.getByRole('main', { name: '品牌自媒体工作区' });
+  await editor.fill('保留这份尚未发送的账号草稿。');
+  const before = await editor.innerHTML();
+  await button.click();
+  await dock.waitFor();
+  await capture('empty');
+  await pluginSection.getByText('还没有插件').waitFor();
+  const add = pluginSection.getByRole('button', { name: '添加插件' });
+  const picker = dock.getByRole('region', { name: '选择插件' });
+  await add.click();
+  const back = picker.getByRole('button', { name: '返回插件列表' });
+  await expect
+    .poll(() => back.evaluate((element) => element === document.activeElement))
+    .toBe(true);
+  await page.keyboard.press('Escape');
+  await expect
+    .poll(() => add.evaluate((element) => element === document.activeElement))
+    .toBe(true);
+  await add.click();
+  await picker.getByRole('checkbox', { name: '品牌自媒体' }).check();
+  const installed = page.waitForResponse(
+    (reply) =>
+      reply.request().method() === 'POST' &&
+      new URL(reply.url()).pathname ===
+        '/api/v1/d-entry/panels/' + instanceId + '/modules',
+  );
+  await picker.getByRole('button', { name: '添加', exact: true }).click();
+  const installedReply = await installed;
+  expect(installedReply.status(), await installedReply.text()).toBe(200);
+  await launch.waitFor();
+  await capture('installed');
+  await launch.click();
+  await workspace.getByRole('tab', { name: '选题库' }).click();
+  const topic = workspace.getByRole('button', {
+    name: '创建稿件',
+    exact: true,
+  });
+  await topic.click();
+  await page
+    .getByRole('dialog')
+    .getByRole('button', { name: '创建稿件', exact: true })
+    .click();
+  await workspace.getByRole('heading', { name: title, exact: true }).waitFor();
+  const name = '品牌账号工作台验收.txt';
+  const bytes = Buffer.from('账号主区通过授权接口下载这份原件。');
+  await workspace.getByRole('button', { name: '上传参考资料' }).click();
+  const dialog = page.getByRole('dialog');
+  await dialog
+    .locator('input[type="file"]')
+    .setInputFiles({ name, mimeType: 'text/plain', buffer: bytes });
+  await dialog.getByRole('button', { name: '添加', exact: true }).click();
+  await workspace.getByRole('button', { name: '预览 ' + name }).click();
+  await page
+    .getByRole('dialog', { name: '稿件预览' })
+    .getByText(bytes.toString())
+    .waitFor();
+  await page.keyboard.press('Escape');
+  await page.getByRole('dialog').waitFor({ state: 'hidden' });
+  const received = page.waitForEvent('download');
+  await workspace.getByRole('button', { name: '下载 ' + name }).click();
+  const file = await received;
+  expect(file.suggestedFilename()).toBe(name);
+  expect(await readFile((await file.path())!)).toEqual(bytes);
+  await capture('workspace');
+  await workspace.getByRole('button', { name: '排期', exact: true }).click();
+  const planned = new Date(Date.now() + 7 * 86400000)
+    .toISOString()
+    .slice(0, 16);
+  await page.getByLabel('发布时间').fill(planned);
+  await dialog.getByRole('button', { name: '保存排期' }).click();
+  await workspace.getByText('排期已保存。', { exact: true }).waitFor();
+  await dialog.waitFor({ state: 'hidden' });
+  // The public main slot handles Escape when it owns keyboard focus.
+  await workspace.getByRole('button', { name: '返回聊天' }).focus();
+  await page.keyboard.press('Escape');
+  await workspace.waitFor({ state: 'hidden' });
+  expect(await editor.innerHTML()).toBe(before);
+
+  if (!(await dock.isVisible())) await button.click();
+  await launch.click();
+  await workspace.getByRole('tab', { name: '文章库' }).click();
+  await workspace.getByRole('button', { name: title, exact: true }).click();
+  await workspace.getByRole('button', { name: '排期', exact: true }).click();
+  await page.getByRole('dialog', { name: '修改排期' }).waitFor();
+  await revoke();
+  await workspace.waitFor({ state: 'hidden' });
+  await page
+    .getByRole('dialog', { name: '修改排期' })
+    .waitFor({ state: 'hidden' });
+  expect(await editor.innerHTML()).toBe(before);
+  if (!(await dock.isVisible())) await button.click();
+  await pluginSection.getByText('还没有插件').waitFor();
+  expect(await launch.count()).toBe(0);
+  await add.click();
+  await picker.getByText('暂无可添加的插件', { exact: true }).waitFor();
+  await back.click();
+  await page.keyboard.press('Escape');
+}

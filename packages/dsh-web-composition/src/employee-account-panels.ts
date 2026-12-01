@@ -292,6 +292,7 @@ export function bindEmployeeAccountPanels(
         children: null,
         pluginAction: createElement(EmployeeBrandMediaLauncher, {
           key: scopeKey,
+          employeeName: employeeLabel(view) ?? employeeName,
           selection: { scope: view.root.target, signal: view.signal },
           active: tabSignal,
           carrier: () => ctx.get('allriceEmployeePluginCarrier'),

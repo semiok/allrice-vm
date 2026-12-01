@@ -2,15 +2,6 @@
   min-height: 0;
   overflow: hidden;
 }
-.loading {
-  margin: 0 16px;
-}
-.loading > div {
-  height: 52px;
-  margin: 12px 0;
-  border-radius: 8px;
-  background: var(--ar-surface-subtle);
-}
 .toast {
   position: fixed;
   bottom: 20px;

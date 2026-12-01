@@ -4,8 +4,11 @@ import { createServer, request } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import type { RequestContext } from '@allrice/contracts';
 import { DataAccessError, type authenticateSession } from '@allrice/database';
+import { PersonVmError } from '@allrice/person-vm';
 import { deferred } from '../../../../packages/d-entry-principal/test/host-fixture.js';
 import { WebSocket } from 'ws';
+import { previewRelease } from '../native-web/account-preview-release.js';
+import { AccountAttachmentFailure } from '../native-web/attachment-diagnostics.js';
 import { expect, it, vi } from 'vitest';
 import {
   createDEntryAccountWorkbenchHandlers,
@@ -59,7 +62,8 @@ async function fixture(t: {
     NonNullable<DEntryAccountDocument['uploadAttachment']>
   >(async (_context, request, body) => {
     const chunks: Uint8Array[] = [];
-    for await (const bytes of body) chunks.push(bytes);
+    for await (const bytes of body(new AbortController().signal))
+      chunks.push(bytes);
     return {
       ok: true,
       sessionId: request.sessionId,
@@ -104,7 +108,9 @@ async function fixture(t: {
       },
     },
   );
+  const responseClosed = vi.fn();
   const server = createServer(async (request, response) => {
+    response.once('close', responseClosed);
     if (!(await route.handle(request, response))) response.writeHead(404).end();
   });
   server.on('upgrade', (request, socket, head) => {
@@ -118,13 +124,20 @@ async function fixture(t: {
       server.close((error) => (error ? reject(error) : resolve())),
     );
   });
-  function post(op: string, body: object, authorization = bearer) {
+  function post(
+    op: string,
+    body: object,
+    authorization = bearer,
+    signal?: AbortSignal,
+  ) {
     return fetch('http://' + host + '/internal/d-entry/account/' + op, {
       method: 'POST',
+      signal: signal ?? null,
       headers: { authorization, 'content-type': 'application/json' },
       body: JSON.stringify({
         organizationId: scope.organizationId,
-        accountId: scope.accountId,
+        ...(op !== 'bootstrap' &&
+          op !== 'prepare' && { accountId: scope.accountId }),
         ...body,
       }),
     });
@@ -157,6 +170,7 @@ async function fixture(t: {
     return peer;
   }
   return {
+    owner,
     scope,
     directory,
     revoke,
@@ -171,6 +185,7 @@ async function fixture(t: {
     attachmentUrl,
     bearer,
     post,
+    responseClosed,
     connect,
     setConnected,
     retire,
@@ -179,6 +194,52 @@ async function fixture(t: {
     },
   };
 }
+
+it('answers cold document and status requests without publishing the native document', async (t) => {
+  const f = await fixture(t);
+  const prepare = vi.fn<NonNullable<DEntryAccountWorkbenchOwner['prepare']>>(
+    async () => ({ state: 'preparing' }),
+  );
+  const bootstrap = vi.spyOn(f.owner, 'bootstrap');
+  f.owner.prepare = prepare;
+  const selection = {
+    workspaceId: f.scope.workspaceId,
+    employeeInstanceId: randomUUID(),
+    threadId: randomUUID(),
+  };
+
+  const document = await f.post('bootstrap', { selection });
+  expect(document.status).toBe(202);
+  expect(await document.json()).toEqual({ state: 'preparing' });
+  const poll = await f.post('prepare', { selection });
+  expect(poll.status).toBe(200);
+  expect(await poll.json()).toEqual({ state: 'preparing' });
+  expect(prepare).toHaveBeenCalledTimes(2);
+  expect(bootstrap).not.toHaveBeenCalled();
+
+  f.freeze();
+  const revoked = await f.post('prepare', { selection });
+  expect(revoked.status).toBe(404);
+  expect(prepare).toHaveBeenCalledTimes(2);
+});
+
+it('retries document admission after the ready Host changes generations', async (t) => {
+  const f = await fixture(t);
+  f.owner.prepare = vi.fn(async () => ({ state: 'ready' as const }));
+  vi.spyOn(f.owner, 'bootstrap').mockRejectedValueOnce(
+    new PersonVmError('LEASE_LOST'),
+  );
+  const response = await f.post('bootstrap', {
+    selection: {
+      workspaceId: f.scope.workspaceId,
+      employeeInstanceId: randomUUID(),
+      threadId: randomUUID(),
+    },
+  });
+  expect(response.status).toBe(202);
+  expect(await response.json()).toEqual({ state: 'preparing' });
+  expect(f.owner.prepare).toHaveBeenCalledTimes(2);
+});
 
 it('uses the same account ID and exact original login for directory and native RPC', async (t) => {
   const f = await fixture(t);
@@ -217,11 +278,70 @@ it('uses the same account ID and exact original login for directory and native R
   ).toBe(404);
 });
 
+it.for([
+  {
+    endpoint: 'session/rename',
+    args: { request: { sessionId: 'native-root', title: 'Title' } },
+  },
+  {
+    endpoint: 'settings/mutate',
+    args: {
+      ns: 'ui-theme',
+      ops: [{ op: 'set', path: ['preference'], value: 'light' }],
+    },
+  },
+])(
+  'joins an admitted $endpoint after the client disconnects while retaining the document fence',
+  async ({ endpoint, args }, t) => {
+    const f = await fixture(t);
+    const admitted = deferred<AbortSignal>();
+    const finish = deferred<void>();
+    const client = new AbortController();
+    f.rpc.mockImplementationOnce(async (_context, _request, signal) => {
+      admitted.resolve(signal);
+      await finish.promise;
+      signal.throwIfAborted();
+      return Response.json({ native: true });
+    });
+    const reply = f.post(
+      'rpc',
+      {
+        endpoint,
+        envelope: JSON.stringify({
+          type: 'client-request',
+          method: endpoint,
+          rpcId: 'fixture-write',
+          payload: { args },
+        }),
+      },
+      undefined,
+      client.signal,
+    );
+    const disconnected = expect(reply).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    try {
+      const write = await admitted.promise;
+      client.abort();
+      await disconnected;
+      await vi.waitFor(() => expect(f.responseClosed).toHaveBeenCalledOnce());
+      expect(write.aborted).toBe(false);
+      f.revoke.abort();
+      expect(write.aborted).toBe(true);
+    } finally {
+      finish.resolve();
+    }
+  },
+);
+
 it('publishes one directory on the account socket, rejects the second physical peer, and revokes the original', async (t) => {
   const f = await fixture(t);
   const first = f.connect();
   const [data] = await once(first, 'message');
   expect(data.toString()).toContain('allrice-account-v1 {"type":"directory"');
+  expect(f.authenticate.mock.calls.at(-1)?.[3]).toEqual({
+    recordActivity: false,
+  });
   const second = f.connect();
   await expect(once(second, 'open')).rejects.toThrow('404');
   expect(f.setConnected.mock.calls).toEqual([[true]]);
@@ -351,6 +471,72 @@ it('relays exact native upload bytes only for the admitted login and cutover', a
   expect(f.uploadAttachment).toHaveBeenCalledOnce();
 });
 
+it('reuses the server-minted attachment request ID in the response and Worker context', async (t) => {
+  const f = await fixture(t);
+  const sessionId = randomUUID();
+  const callerId = randomUUID();
+  const response = await fetch(f.attachmentUrl(sessionId), {
+    method: 'POST',
+    headers: {
+      authorization: f.bearer,
+      'content-type': 'application/octet-stream',
+      'x-allrice-attachment-request-id': callerId,
+    },
+    body: Uint8Array.from([0, 255, 1, 2]),
+  });
+  const requestId = response.headers.get('x-allrice-attachment-request-id');
+  expect(response.status).toBe(200);
+  expect(requestId).toMatch(/^[0-9a-f-]{36}$/);
+  expect(requestId).not.toBe(callerId);
+  expect(f.uploadAttachment.mock.calls[0]?.[0].requestId).toBe(requestId);
+  const refused = await f.upload(
+    sessionId,
+    'Bearer fixture-another-web-session',
+  );
+  expect(refused.status).toBe(404);
+  expect(await refused.json()).toMatchObject({
+    error: {
+      requestId: refused.headers.get('x-allrice-attachment-request-id'),
+    },
+  });
+});
+
+it('sends a definitive upload rejection while the browser still has to send bytes', async (t) => {
+  const f = await fixture(t);
+  f.uploadAttachment.mockImplementationOnce(
+    async (_context, _request, body) => {
+      const cutoff = new AbortController();
+      const source = body(cutoff.signal)[Symbol.asyncIterator]();
+      expect(await source.next()).toMatchObject({
+        value: Buffer.from('first'),
+      });
+      const waiting = source.next();
+      cutoff.abort();
+      await expect(waiting).rejects.toMatchObject({ name: 'AbortError' });
+      throw new AccountAttachmentFailure('guest-http', 404);
+    },
+  );
+  const sending = request(f.attachmentUrl(randomUUID()), {
+    method: 'POST',
+    headers: {
+      authorization: f.bearer,
+      'content-type': 'application/octet-stream',
+    },
+  });
+  t.onTestFinished(async () => {
+    sending.destroy();
+  });
+  const response = once(sending, 'response', {
+    signal: AbortSignal.timeout(2000),
+  });
+  sending.write('first');
+  const [reply] = await response;
+  expect(reply.statusCode).toBe(404);
+  expect(reply.headers['connection']).toBe('close');
+  reply.resume();
+  await once(reply, 'end');
+});
+
 it('joins a stalled upload when access to its document is withdrawn', async (t) => {
   const f = await fixture(t);
   const read = deferred<void>();
@@ -358,7 +544,7 @@ it('joins a stalled upload when access to its document is withdrawn', async (t) 
   f.uploadAttachment.mockImplementationOnce(
     async (_context, _request, body) => {
       try {
-        for await (const chunk of body) {
+        for await (const chunk of body(new AbortController().signal)) {
           expect(chunk).toEqual(Buffer.from('first'));
           read.resolve();
         }
@@ -413,4 +599,49 @@ it('admits large prompt envelopes while keeping the ordinary RPC budget', async 
   expect((await post('session/prompt')).status).toBe(200);
   expect((await post('session/page')).status).toBe(400);
   expect(f.rpc).toHaveBeenCalledOnce();
+});
+
+it('drops buffered preview bytes when the source authority is lost before publication', async (t) => {
+  const f = await fixture(t);
+  const started = deferred<void>();
+  const permit = deferred<void>();
+  let authorized = true;
+  const release = vi.fn();
+  const reply = new Response(
+    new ReadableStream({
+      async start(controller) {
+        started.resolve();
+        await permit.promise;
+        controller.enqueue(Buffer.from('synthetic private preview bytes'));
+        controller.close();
+      },
+    }),
+    { headers: { 'content-type': 'multipart/form-data; boundary=fixture' } },
+  );
+  previewRelease.set(reply, {
+    async verify() {
+      if (!authorized) throw new DataAccessError('authorization_denied');
+    },
+    release,
+  });
+  f.rpc.mockResolvedValueOnce(reply);
+  const result = f.post('rpc', {
+    endpoint: 'workspaceFiles/readBytes',
+    envelope: JSON.stringify({
+      type: 'client-request',
+      rpcId: randomUUID(),
+      method: 'workspaceFiles/readBytes',
+      payload: { args: {} },
+    }),
+  });
+  await started.promise;
+  await vi.waitFor(() => expect(f.rpc).toHaveBeenCalledOnce());
+  authorized = false;
+  permit.resolve();
+  const withheld = await result;
+  expect(withheld.status).toBe(404);
+  expect(await withheld.text()).not.toContain(
+    'synthetic private preview bytes',
+  );
+  expect(release).toHaveBeenCalledOnce();
 });

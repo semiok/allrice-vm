@@ -17,7 +17,10 @@ import {
 import { basename, dirname, isAbsolute, join, normalize, sep } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { PersonVmError } from './contract.ts';
-import { DiskPoolForegroundDeferred } from './disk-pool-platform.ts';
+import {
+  DiskPoolBudgetExceeded,
+  DiskPoolForegroundDeferred,
+} from './disk-pool-platform.ts';
 import {
   missing,
   publishDiskPoolRecord,
@@ -808,6 +811,11 @@ export async function seedPublicImageCache(
         throw new PublicImageCacheBudgetExceeded(failure.error.capacity, {
           cause,
         });
+      if (failure?.error instanceof DiskPoolBudgetExceeded)
+        throw new DiskPoolBudgetExceeded(failure.error.capacity, {
+          cause,
+          fixed: failure.error.fixed,
+        });
       if (failure?.error instanceof DiskPoolForegroundDeferred)
         throw new DiskPoolForegroundDeferred({ cause });
       throw cause;
@@ -818,6 +826,7 @@ export async function seedPublicImageCache(
     if (!budget) signal.throwIfAborted();
     if (
       error instanceof PublicImageCacheBudgetExceeded ||
+      error instanceof DiskPoolBudgetExceeded ||
       error instanceof DiskPoolForegroundDeferred
     )
       throw error;

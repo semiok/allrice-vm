@@ -1680,32 +1680,59 @@ function managedModelRoute(select, rules, fallback, session) {
   );
 }
 
-export function managedModelRequest(select, rules, fallback, lifetime) {
+export function managedModelRequest(
+  select,
+  rules,
+  fallback,
+  lifetime,
+  readAccountModel,
+) {
   return async ({ agent, signal }, next) => {
     const config = await next();
     signal.throwIfAborted();
     lifetime.throwIfAborted();
-    const route = managedModelRoute(select, rules, fallback, agent.session);
+    const selected =
+      agent.session.header.origin !== 'subagent'
+        ? await readAccountModel?.(agent.session.id, signal)
+        : undefined;
+    const route =
+      selected ?? managedModelRoute(select, rules, fallback, agent.session);
     // Controls chosen for an unrelated model are not portable.
     return config.provider === route.provider && config.model === route.model
-      ? config
+      ? selected
+        ? { ...config, ...selected }
+        : config
       : route;
   };
 }
 
-export function managedModelPrompt(select, rules, fallback, lifetime) {
+export function managedModelPrompt(
+  select,
+  rules,
+  fallback,
+  lifetime,
+  readAccountModel,
+) {
   return async (_assembly, context, next) => {
     const prompt = await next();
     context.signal?.throwIfAborted();
     lifetime.throwIfAborted();
     if (!context.agent) return prompt;
-    const route = managedModelRoute(
-      select,
-      rules,
-      fallback,
-      context.agent.session,
-    );
-    return { ...prompt, variables: { ...prompt.variables, ...route } };
+    const selected =
+      context.agent.session.header.origin !== 'subagent'
+        ? await readAccountModel?.(context.agent.session.id, context.signal)
+        : undefined;
+    const route =
+      selected ??
+      managedModelRoute(select, rules, fallback, context.agent.session);
+    return {
+      ...prompt,
+      variables: {
+        ...prompt.variables,
+        provider: route.provider,
+        model: route.model,
+      },
+    };
   };
 }
 
@@ -1752,6 +1779,7 @@ export function applyNativeWebOwner(
     nonce,
     baseUrl,
     workdir,
+    deferWorkspace,
     commandMemoryPlugin,
     modelAdapter,
   } = config;
@@ -1785,6 +1813,7 @@ export function applyNativeWebOwner(
     value?.nonce === nonce &&
     value?.baseUrl === baseUrl &&
     value?.workdir === workdir &&
+    value?.deferWorkspace === deferWorkspace &&
     value?.commandMemoryPlugin === commandMemoryPlugin &&
     JSON.stringify(value?.modelAdapter) === JSON.stringify(modelAdapter);
   const entry = fiber.entry;
@@ -1960,8 +1989,9 @@ export function applyNativeWebOwner(
         async (scope) => {
           if (!current()) return;
           const modelCalls = new Map();
+          const account = ctx.get('allriceAccountGuestReady');
           const delivery = observeNativeDeliveries(scope, {
-            root: workdir,
+            root: account?.deliveryRoot ?? workdir,
             lifetime: signal,
             current,
             unwrap: original,
@@ -1975,7 +2005,7 @@ export function applyNativeWebOwner(
               scope,
               modelAdapter.memoryTools,
             );
-            ctx.get('allriceAccountGuestReady')?.admitMemoryTools(definitions);
+            account?.admitMemoryTools(definitions);
           }
           const delegations = observeDelegatedInputs(
             scope,
@@ -2330,6 +2360,7 @@ export function applyNativeWebOwner(
                   scoped.rules,
                   { provider, model },
                   signal,
+                  managed?.readAccountModel,
                 ),
                 outer,
               ),
@@ -2340,6 +2371,7 @@ export function applyNativeWebOwner(
                   scoped.rules,
                   { provider, model },
                   signal,
+                  managed?.readAccountModel,
                 ),
                 outer,
               ),
@@ -2394,18 +2426,19 @@ export function applyNativeWebOwner(
         throw Error('Native managed model was not installed');
     }
     if (!current()) return;
-    publicationStage = 'workspace';
-    workspace = await ctx.workspaceRegistry.create(workdir);
-    // The native registry's first-run import predates sessions created by the
-    // old Worker. Repair membership using this employee Host's own headers.
-    const accounted = new Set(workspace.sessionIds);
-    for (const { header } of await ctx.sessionPersistence.list({ signal })) {
-      if (!current()) return;
-      if (
-        (header.cwd === workdir || header.cwd === workspace.path) &&
-        !accounted.has(header.id)
-      )
-        await workspace.attachSession(header.id);
+    if (!deferWorkspace) {
+      publicationStage = 'workspace';
+      workspace = await ctx.workspaceRegistry.create(workdir);
+      // Repair native workspace membership for retained session headers.
+      const accounted = new Set(workspace.sessionIds);
+      for (const { header } of await ctx.sessionPersistence.list({ signal })) {
+        if (!current()) return;
+        if (
+          (header.cwd === workdir || header.cwd === workspace.path) &&
+          !accounted.has(header.id)
+        )
+          await workspace.attachSession(header.id);
+      }
     }
     if (!current()) return;
     if (modelAdapter !== undefined) {

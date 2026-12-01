@@ -25,6 +25,12 @@ export function apply(ctx) {
 
   class FixtureModel extends LlmAdapter {
     async listModels(provider) {
+      if (provider === 'openai-codex')
+        return [
+          { provider, id: 'gpt-6.2-sol', name: 'GPT-6.2 Sol' },
+          { provider, id: 'gpt-6.1-sol', name: 'GPT-6.1 Sol' },
+          { provider, id: 'gpt-6-luna', name: 'GPT-6 Luna' },
+        ];
       return [{ provider, id: 'workbench-model', name: 'Workbench fixture' }];
     }
 
@@ -60,7 +66,10 @@ export function apply(ctx) {
   }
 
   ctx.effect(() =>
-    ctx.llm.registerAdapter(['account-workbench-fixture'], new FixtureModel()),
+    ctx.llm.registerAdapter(
+      ['account-workbench-fixture', 'openai-codex'],
+      new FixtureModel(),
+    ),
   );
   ctx.effect(() => {
     void (async () => {
@@ -68,6 +77,11 @@ export function apply(ctx) {
       for (const employee of ['a', 'b']) {
         const cwd = join(fixture, 'employee-' + employee);
         await mkdir(cwd);
+        await writeFile(
+          join(cwd, employee + '-workspace-note.txt'),
+          'Visible file',
+        );
+        await mkdir(join(cwd, 'notes'));
         const workspace = await ctx.workspaceRegistry.create(
           cwd,
           '员工 ' + employee,

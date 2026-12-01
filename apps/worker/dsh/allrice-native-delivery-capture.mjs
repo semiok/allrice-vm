@@ -270,7 +270,7 @@ export function observeNativeDeliveries(
         scope.fs,
         exec.arguments?.files,
         cwd,
-        root,
+        typeof root === 'function' ? await root(session.id, signal) : root,
         signal,
       );
       const result = await next();
