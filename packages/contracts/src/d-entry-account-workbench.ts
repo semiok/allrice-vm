@@ -25,6 +25,8 @@ export const accountNativeProfileRestrictions = Object.freeze(
     'office-to-pdf',
     'mcp-resources',
     'ui-settings-shell',
+    'cordis-client-runner',
+    'ui-cordis',
   ].map((id) => Object.freeze({ id, disabled: true })),
 );
 

@@ -24,6 +24,19 @@ export type AccountWorkDiskTemplate = Readonly<{
   sha256: string;
 }>;
 
+export type AccountWorkDiskSeed = Readonly<{
+  templateSha256: string;
+  inode: string;
+  size: string;
+  mtimeNs: string;
+  ctimeNs: string;
+}>;
+
+type CopyGuard = {
+  checkpoint(): Promise<void>;
+  beforeWrite(bytes: bigint): Promise<void>;
+};
+
 const chunkSize = 1024 ** 2;
 const stagingName = '.allrice-work-4.1-staging';
 
@@ -60,17 +73,33 @@ function sameVersion(a: BigIntStats, b: BigIntStats) {
   );
 }
 
+function seedIdentity(
+  info: BigIntStats,
+  templateSha256: string,
+): AccountWorkDiskSeed {
+  return {
+    templateSha256,
+    inode: String(info.ino),
+    size: String(info.size),
+    mtimeNs: String(info.mtimeNs),
+    ctimeNs: String(info.ctimeNs),
+  };
+}
+
 async function readImage(
   file: FileHandle,
   size: number,
   signal: AbortSignal,
   destination?: FileHandle,
+  guard?: CopyGuard,
 ) {
   const hash = createHash('sha256');
   const chunk = Buffer.alloc(chunkSize);
   const zero = Buffer.alloc(chunkSize);
+  let writeBytes = 0n;
   for (let offset = 0; offset < size;) {
     signal.throwIfAborted();
+    if (guard) await guard.checkpoint();
     const { bytesRead } = await file.read(
       chunk,
       0,
@@ -81,7 +110,10 @@ async function readImage(
     const bytes = chunk.subarray(0, bytesRead);
     hash.update(bytes);
     // The source is a sparse disk image. Keep holes in each account copy.
-    if (destination && !bytes.equals(zero.subarray(0, bytesRead))) {
+    const populated = !bytes.equals(zero.subarray(0, bytesRead));
+    if (populated) writeBytes += BigInt(bytesRead);
+    if (destination && populated) {
+      if (guard) await guard.beforeWrite(BigInt(bytes.length));
       for (let written = 0; written < bytesRead;) {
         signal.throwIfAborted();
         const result = await destination.write(
@@ -93,11 +125,12 @@ async function readImage(
         if (!result.bytesWritten) invalid();
         written += result.bytesWritten;
       }
+      if (guard) await destination.sync();
     }
     offset += bytesRead;
   }
   signal.throwIfAborted();
-  return hash.digest('hex');
+  return { sha256: hash.digest('hex'), writeBytes };
 }
 
 async function syncDirectory(path: string) {
@@ -163,13 +196,9 @@ export function createAccountWorkDiskProvisioner(
     }
   }
 
-  async function mounted(
-    binding: PersonVmBinding,
-    mount: string,
-    signal: AbortSignal,
-  ) {
-    const provisioned = await disk.inspect(binding.vmId, signal);
-    if (provisioned.state !== 'ready' || provisioned.disk.vmId !== binding.vmId)
+  async function mounted(vmId: string, mount: string, signal: AbortSignal) {
+    const provisioned = await disk.inspect(vmId, signal);
+    if (provisioned.state !== 'ready' || provisioned.disk.vmId !== vmId)
       return invalid();
     const observation = await disk.inspectMount(provisioned.disk, signal);
     if (
@@ -185,135 +214,183 @@ export function createAccountWorkDiskProvisioner(
     return { directory, image: observation.image };
   }
 
-  return {
-    async verifyTemplate(signal: AbortSignal) {
-      await withTemplate(signal, async (file, size) => {
-        if ((await readImage(file, size, signal)) !== template.sha256)
+  async function prepare(
+    vmId: string,
+    mount: string,
+    signal: AbortSignal,
+    assertCurrent: () => Promise<void>,
+    seed?: AccountWorkDiskSeed,
+    copyGuard?: CopyGuard,
+  ): Promise<AccountWorkDiskSeed> {
+    await assertCurrent();
+    const before = await mounted(vmId, mount, signal);
+    const target = join(mount, ACCOUNT_WORK_DISK_NAME);
+    const stage = join(mount, stagingName);
+    const pending = join(stage, 'image');
+    const staging = await statIfPresent(stage);
+    if (
+      staging &&
+      (!staging.isDirectory() ||
+        !owner(staging, 0o700n) ||
+        staging.dev !== before.directory.dev ||
+        (await realpath(stage)) !== stage ||
+        (await readdir(stage)).some((entry) => entry !== 'image'))
+    )
+      invalid();
+
+    const existing = await statIfPresent(target);
+    const temporary = staging && (await statIfPresent(pending));
+    if (
+      temporary &&
+      (!temporary.isFile() ||
+        !owner(temporary, 0o600n) ||
+        temporary.dev !== before.directory.dev ||
+        (temporary.nlink !== 1n &&
+          !(
+            existing &&
+            temporary.nlink === 2n &&
+            sameFile(existing, temporary)
+          )))
+    )
+      invalid();
+
+    async function assertMountCurrent() {
+      await assertCurrent();
+      const actual = await mounted(vmId, mount, signal);
+      if (
+        !sameFile(before.directory, actual.directory) ||
+        !isDeepStrictEqual(before.image, actual.image)
+      )
+        invalid();
+      await assertCurrent();
+      signal.throwIfAborted();
+    }
+
+    if (existing) {
+      const linked = Boolean(temporary && sameFile(existing, temporary));
+      const file = await open(
+        target,
+        constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+      );
+      try {
+        const actual = await file.stat({ bigint: true });
+        if (
+          !actual.isFile() ||
+          !owner(actual, 0o600n) ||
+          !sameFile(actual, existing) ||
+          actual.dev !== before.directory.dev ||
+          actual.size > BigInt(capacityBytes) ||
+          actual.nlink !== (linked ? 2n : 1n) ||
+          // A bound, unchanged seed keeps its original template across releases.
+          ((!seed ||
+            staging ||
+            !isDeepStrictEqual(
+              seedIdentity(actual, seed.templateSha256),
+              seed,
+            )) &&
+            (
+              await readImage(
+                file,
+                Number(actual.size),
+                signal,
+                undefined,
+                copyGuard,
+              )
+            ).sha256 !== template.sha256)
+        )
           invalid();
+        await assertMountCurrent();
+        if (!sameVersion(actual, await lstat(target, { bigint: true })))
+          invalid();
+        // Recover the sole private link left by a lost process after publish.
+        if (temporary) await unlink(pending);
+        if (staging) await rmdir(stage);
+        await syncDirectory(mount);
+      } finally {
+        await file.close();
+      }
+      return seedIdentity(
+        await lstat(target, { bigint: true }),
+        template.sha256,
+      );
+    }
+
+    await assertMountCurrent();
+    if (copyGuard) await copyGuard.beforeWrite(0n);
+    if (temporary) await unlink(pending);
+    if (!staging) await mkdir(stage, { mode: 0o700 });
+    const output = await open(
+      pending,
+      constants.O_WRONLY |
+        constants.O_CREAT |
+        constants.O_EXCL |
+        constants.O_NOFOLLOW,
+      0o600,
+    );
+    try {
+      await withTemplate(signal, async (source, size) => {
+        const { sha256 } = await readImage(
+          source,
+          size,
+          signal,
+          output,
+          copyGuard,
+        );
+        if (sha256 !== template.sha256) invalid();
+        await output.truncate(size);
+        await output.sync();
+      });
+      await assertMountCurrent();
+      const written = await output.stat({ bigint: true });
+      if (
+        written.dev !== before.directory.dev ||
+        !owner(written, 0o600n) ||
+        written.nlink !== 1n ||
+        !sameVersion(written, await lstat(pending, { bigint: true }))
+      )
+        invalid();
+      // link does not replace a pre-existing path. Both references are on
+      // the verified encrypted volume even if the process exits here.
+      if (copyGuard) await copyGuard.beforeWrite(0n);
+      await link(pending, target);
+      await unlink(pending);
+      await rmdir(stage);
+      await syncDirectory(mount);
+      await assertMountCurrent();
+    } finally {
+      await output.close();
+    }
+    return seedIdentity(await lstat(target, { bigint: true }), template.sha256);
+  }
+
+  return {
+    verifyTemplate(signal: AbortSignal) {
+      return withTemplate(signal, async (file, size) => {
+        const { sha256, writeBytes } = await readImage(file, size, signal);
+        if (sha256 !== template.sha256) invalid();
+        return writeBytes;
       });
     },
 
-    /** Caller holds the exact physical startup lease and has proved native
-     * absence. Existing used work images are consumed by the retained path. */
+    seedAnonymous(
+      ref: string,
+      mount: string,
+      signal: AbortSignal,
+      guard: CopyGuard,
+    ) {
+      return prepare(ref, mount, signal, guard.checkpoint, undefined, guard);
+    },
+
+    /** Caller holds the physical startup lease and has proved native absence.
+     * A seed comes only from the same bound APFS image and key's pool record. */
     async provision(
       binding: PersonVmBinding,
       mount: string,
       signal: AbortSignal,
       assertCurrent: () => Promise<void>,
+      seed?: AccountWorkDiskSeed,
     ) {
-      await assertCurrent();
-      const before = await mounted(binding, mount, signal);
-      const target = join(mount, ACCOUNT_WORK_DISK_NAME);
-      const stage = join(mount, stagingName);
-      const pending = join(stage, 'image');
-      const staging = await statIfPresent(stage);
-      if (
-        staging &&
-        (!staging.isDirectory() ||
-          !owner(staging, 0o700n) ||
-          staging.dev !== before.directory.dev ||
-          (await realpath(stage)) !== stage ||
-          (await readdir(stage)).some((entry) => entry !== 'image'))
-      )
-        invalid();
-
-      const existing = await statIfPresent(target);
-      const temporary = staging && (await statIfPresent(pending));
-      if (
-        temporary &&
-        (!temporary.isFile() ||
-          !owner(temporary, 0o600n) ||
-          temporary.dev !== before.directory.dev ||
-          (temporary.nlink !== 1n &&
-            !(
-              existing &&
-              temporary.nlink === 2n &&
-              sameFile(existing, temporary)
-            )))
-      )
-        invalid();
-
-      async function assertMountCurrent() {
-        await assertCurrent();
-        const actual = await mounted(binding, mount, signal);
-        if (
-          !sameFile(before.directory, actual.directory) ||
-          !isDeepStrictEqual(before.image, actual.image)
-        )
-          invalid();
-        await assertCurrent();
-        signal.throwIfAborted();
-      }
-
-      if (existing) {
-        const linked = Boolean(temporary && sameFile(existing, temporary));
-        const file = await open(
-          target,
-          constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
-        );
-        try {
-          const actual = await file.stat({ bigint: true });
-          if (
-            !actual.isFile() ||
-            !owner(actual, 0o600n) ||
-            !sameFile(actual, existing) ||
-            actual.dev !== before.directory.dev ||
-            actual.size > BigInt(capacityBytes) ||
-            actual.nlink !== (linked ? 2n : 1n) ||
-            (await readImage(file, Number(actual.size), signal)) !==
-              template.sha256
-          )
-            invalid();
-          await assertMountCurrent();
-          if (!sameVersion(actual, await lstat(target, { bigint: true })))
-            invalid();
-          // Recover the sole private link left by a lost process after publish.
-          if (temporary) await unlink(pending);
-          if (staging) await rmdir(stage);
-          await syncDirectory(mount);
-        } finally {
-          await file.close();
-        }
-        return;
-      }
-
-      await assertMountCurrent();
-      if (temporary) await unlink(pending);
-      if (!staging) await mkdir(stage, { mode: 0o700 });
-      const output = await open(
-        pending,
-        constants.O_WRONLY |
-          constants.O_CREAT |
-          constants.O_EXCL |
-          constants.O_NOFOLLOW,
-        0o600,
-      );
-      try {
-        await withTemplate(signal, async (source, size) => {
-          const checksum = await readImage(source, size, signal, output);
-          if (checksum !== template.sha256) invalid();
-          await output.truncate(size);
-          await output.sync();
-        });
-        await assertMountCurrent();
-        const written = await output.stat({ bigint: true });
-        if (
-          written.dev !== before.directory.dev ||
-          !owner(written, 0o600n) ||
-          written.nlink !== 1n ||
-          !sameVersion(written, await lstat(pending, { bigint: true }))
-        )
-          invalid();
-        // link does not replace a pre-existing path. Both references are on
-        // the verified encrypted volume even if the process exits here.
-        await link(pending, target);
-        await unlink(pending);
-        await rmdir(stage);
-        await syncDirectory(mount);
-        await assertMountCurrent();
-      } finally {
-        await output.close();
-      }
+      await prepare(binding.vmId, mount, signal, assertCurrent, seed);
     },
   };
 }
