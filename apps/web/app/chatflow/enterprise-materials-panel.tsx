@@ -40,6 +40,7 @@ import { ReferenceSnapshotPreview } from './workbench-reference-preview';
 import { WorkbenchIcon } from './workbench-modules';
 import { WorkbenchFileIcon } from './workbench-file-icon';
 import { WorkbenchPanelAlert } from './workbench-panel-alert';
+import { WorkbenchListLoading } from './workbench-list-loading';
 import {
   referencePublicationLink,
   clearReferencePublicationLocation,
@@ -717,7 +718,7 @@ export function EnterpriseMaterialsPanel(props: {
               </Button>
             </WorkbenchPanelAlert>
           ) : !catalog ? (
-            <MaterialLoading />
+            <WorkbenchListLoading label="正在读取企业资料" />
           ) : (
             <div
               className={nativeFiles.body}
@@ -827,22 +828,14 @@ export function EnterpriseMaterialsPanel(props: {
                   </p>
                 </div>
               )}
-              {visibleStatus?.loading && <MaterialLoading />}
+              {visibleStatus?.loading && (
+                <WorkbenchListLoading label="正在读取企业资料" />
+              )}
             </div>
           )}
         </>
       )}
     </section>
-  );
-}
-
-function MaterialLoading() {
-  return (
-    <div className={css.loading} role="status" aria-label="正在读取企业资料">
-      <div />
-      <div />
-      <div />
-    </div>
   );
 }
 

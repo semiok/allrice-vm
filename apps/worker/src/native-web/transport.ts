@@ -47,7 +47,11 @@ export type NativeOwnedUnary =
 export function nativeWebTransport(
   origin: string,
   signal: AbortSignal,
-  lost: () => void,
+  lost: (diagnostic: {
+    error: unknown;
+    closeCode: number;
+    httpStatus: number | undefined;
+  }) => void,
   observeStartup?: (
     error: unknown,
     status: number | undefined,
@@ -545,6 +549,7 @@ export function nativeWebTransport(
         throw new PersonVmError('PROVIDER_FAILED');
       let socket: WebSocket;
       let responseStatus: number | undefined;
+      let socketError: unknown;
       try {
         socket = new WebSocket(url, {
           agent,
@@ -571,12 +576,13 @@ export function nativeWebTransport(
         throw new PersonVmError('PROVIDER_FAILED');
       }
       websockets.add(socket);
-      socket.on('error', (error) =>
-        observe(error, responseStatus, true, 'websocket'),
-      );
+      socket.on('error', (error) => {
+        socketError ??= error;
+        observe(error, responseStatus, true, 'websocket');
+      });
       joined(
         new Promise((done) =>
-          socket.once('close', () => {
+          socket.once('close', (closeCode) => {
             websockets.delete(socket);
             if (!closing) {
               observe(
@@ -585,7 +591,11 @@ export function nativeWebTransport(
                 true,
                 'websocket',
               );
-              lost();
+              lost({
+                error: socketError,
+                closeCode,
+                httpStatus: responseStatus,
+              });
             }
             done();
           }),

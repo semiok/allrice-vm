@@ -1,6 +1,13 @@
 'use client';
 
-import { useEffect, useRef, type ReactNode } from 'react';
+import {
+  createContext,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
 import {
   EmployeeSkillsHost,
   useEmployeeSkillsHostView,
@@ -19,6 +26,12 @@ type CapabilitiesBodyProps = {
   children: ReactNode;
   workflow?: ReactNode;
 };
+
+const PluginLayer = createContext<((layer: ReactNode) => void) | null>(null);
+
+export function useEmployeeCapabilitiesPluginLayer() {
+  return useContext(PluginLayer);
+}
 
 /** The native Dock owns navigation/focus. Both placements use the same Skill
  * reader, list and detail components. */
@@ -58,10 +71,11 @@ function EmployeeCapabilitiesBody({
   const listFocus = useRef<HTMLElement | null>(null);
   const hadLayer = useRef(false);
   const skills = useEmployeeSkillsHostView();
+  const [pluginLayer, setPluginLayer] = useState<ReactNode>(null);
   const skillLayer =
     showSkills && !skills?.layer?.small ? skills?.layer : undefined;
   const layerKey = skillLayer?.navigationKey;
-  const hasLayer = Boolean(layer || skillLayer);
+  const hasLayer = Boolean(layer || skillLayer || pluginLayer);
   useCapabilityEscape(content, Boolean(active && skillLayer), () => {
     if (skillLayer && !skillLayer.blocked) skillLayer.onBack();
   });
@@ -70,7 +84,7 @@ function EmployeeCapabilitiesBody({
     if (active) read.current();
   }, [active, scopeKey]);
   useEffect(() => {
-    if (active && layerKey)
+    if (active && (layerKey || pluginLayer))
       content.current
         ?.querySelector<HTMLElement>('[data-modal-autofocus]')
         ?.focus({ preventScroll: true });
@@ -86,7 +100,7 @@ function EmployeeCapabilitiesBody({
         )?.focus({ preventScroll: true });
     }
     hadLayer.current = hasLayer;
-  }, [active, layerKey, hasLayer]);
+  }, [active, layerKey, pluginLayer, hasLayer]);
   return (
     <section
       className={css.panel}
@@ -102,24 +116,29 @@ function EmployeeCapabilitiesBody({
           <p>{workflow ? '工作场景和技能' : '插件、工作场景和技能'}</p>
         </div>
       </header>
-      <div
-        ref={content}
-        tabIndex={-1}
-        className={css.content}
-        onFocusCapture={(event) => {
-          if (!hasLayer && event.target instanceof HTMLElement)
-            listFocus.current = event.target;
-        }}
-      >
-        {layer || skillLayer ? (
-          <div className={css.layer}>{layer ?? skillLayer?.content}</div>
-        ) : (
-          <div className={css.body}>
-            {workflow}
-            {children}
-          </div>
-        )}
-      </div>
+      <PluginLayer.Provider value={setPluginLayer}>
+        <div
+          ref={content}
+          tabIndex={-1}
+          className={css.content}
+          onFocusCapture={(event) => {
+            if (!hasLayer && event.target instanceof HTMLElement)
+              listFocus.current = event.target;
+          }}
+        >
+          {layer || skillLayer ? (
+            <div className={css.layer}>{layer ?? skillLayer?.content}</div>
+          ) : (
+            <>
+              <div className={css.body} hidden={Boolean(pluginLayer)}>
+                {workflow}
+                {children}
+              </div>
+              {pluginLayer && <div className={css.layer}>{pluginLayer}</div>}
+            </>
+          )}
+        </div>
+      </PluginLayer.Provider>
     </section>
   );
 }
