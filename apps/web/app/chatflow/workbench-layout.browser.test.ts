@@ -4116,9 +4116,10 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
         ),
       )
       .toBe('[]');
-    expect(f.state.updateReads).toBe(1);
+    const baselineReads = f.state.updateReads;
+    expect(baselineReads).toBeGreaterThan(0);
     evidence.mark('baseline-persisted-observed', {
-      updateReads: f.state.updateReads,
+      updateReads: baselineReads,
     });
     f.state.files.push({
       id: id(9901),
@@ -4143,6 +4144,7 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
       .getByRole('button', { name: '交付成果，1 项新增', exact: true })
       .waitFor();
     evidence.mark('file-unread-badge-visible');
+    expect(f.state.updateReads).toBeGreaterThan(baselineReads);
     expect(
       await header.getByRole('button', { name: /记忆，.*项新增/ }).count(),
     ).toBe(0);

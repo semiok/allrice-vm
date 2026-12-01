@@ -455,7 +455,7 @@ suite('U1 S1 standalone employee Skill display candidate', () => {
             mark('disabled');
             await f.page.getByLabel('禁用打开', { exact: true }).check();
             const disabled = root.getByRole('button', {
-              name: '打开插件',
+              name: '打开插件 品牌内容',
               exact: true,
             });
             expect(await disabled.isDisabled()).toBe(true);

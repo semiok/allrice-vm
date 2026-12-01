@@ -2346,6 +2346,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 { cause },
               );
             });
+          // The textarea is mounted before the native attach stream starts.
+          // Wait for the shell to send output before sending the first input.
+          await vi.waitFor(() => expect(terminalOutput).not.toBe(''), {
+            timeout: 5000,
+          });
           await terminal.focus();
           await page.keyboard.type("ls; printf 'TERMINAL_%s\\n' APPLIED");
           await page.keyboard.press('Enter');
