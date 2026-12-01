@@ -869,7 +869,10 @@ export function createProductionPersonVmHost(input: {
                 providers!.resolveLaunchProfile(organizationId).memoryMiB,
             },
       );
-      if (budget === undefined && (await store.hasUnreleasedExpandedCapacity()))
+      if (
+        budget === undefined &&
+        (await store.hasUnreleasedExpandedCapacity(lifetime))
+      )
         throw new PersonVmError('RUNTIME_NOT_READY');
       if (budget !== undefined) capacityStore = store;
       const employeeRuntime = createProductionEmployeeRuntime(

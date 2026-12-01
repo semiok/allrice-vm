@@ -547,8 +547,15 @@ export class PostgresPersonVmStore implements PersonVmStore {
     )
       throw new PersonVmError('PROVIDER_FAILED');
   }
-  async hasUnreleasedExpandedCapacity() {
+  async hasUnreleasedExpandedCapacity(signal?: AbortSignal) {
+    signal?.throwIfAborted();
     const sql = this.openSql();
+    let closing: Promise<void> | undefined;
+    const close = () => (closing ??= sql.end({ timeout: 0 }));
+    const abort = () => {
+      void close().catch(() => {});
+    };
+    signal?.addEventListener('abort', abort, { once: true });
     try {
       const [row] = await sql`select exists (
         select 1 from person_virtual_machines vm
@@ -557,9 +564,11 @@ export class PostgresPersonVmStore implements PersonVmStore {
       ) as expanded`;
       if (typeof row?.expanded !== 'boolean')
         throw new PersonVmError('PROVIDER_FAILED');
+      signal?.throwIfAborted();
       return row.expanded;
     } finally {
-      await sql.end();
+      signal?.removeEventListener('abort', abort);
+      await close();
     }
   }
   /** Admission and physical ownership must use the SAME trusted factory/DB.

@@ -1235,7 +1235,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     signal: AbortSignal,
   ) {
     signal.throwIfAborted();
-    if (this.options.restartMemory) this.restartMemoryPolicy();
+    if (this.options.restartMemory) this.restartMemoryPolicy(binding);
     const paths = await this.readAttachedPaths(binding, mount, true);
     if (
       !/\b0\.7\.16\b/.test(
