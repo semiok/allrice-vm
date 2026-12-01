@@ -650,6 +650,7 @@ export async function apply(ctx: Context, config: Configuration) {
     prove: async () => ({
       host,
       providers:
+        readAntBusy &&
         hasAccountTerminalProvider(ctx) &&
         typeof (ctx.attachments as AccountAttachmentStore).publish ===
           'function'

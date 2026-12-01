@@ -8,6 +8,33 @@ import {
   nativeInboxFacts,
   submitAccountWriteReceipt,
 } from './account-guest-control.js';
+import { requireAccountGuestProviders } from './production-account-control.js';
+
+it('joins a retained attachment-only Guest before replacing it for Team control', async () => {
+  const stopped = Promise.withResolvers<void>();
+  const stop = vi.fn(() => stopped.promise);
+  await expect(
+    requireAccountGuestProviders(
+      { providers: 'account-attachment-a2-terminal-team-v2' },
+      stop,
+    ),
+  ).resolves.toBeUndefined();
+  expect(stop).not.toHaveBeenCalled();
+
+  const settled = vi.fn();
+  const incompatible = requireAccountGuestProviders(
+    { providers: 'account-attachment-a2-terminal-v1' },
+    stop,
+  ).catch(settled);
+  await Promise.resolve();
+  expect(stop).toHaveBeenCalledOnce();
+  expect(settled).not.toHaveBeenCalled();
+  stopped.resolve();
+  await incompatible;
+  expect(settled).toHaveBeenCalledWith(
+    expect.objectContaining({ code: 'RUNTIME_NOT_READY' }),
+  );
+});
 
 const prompt = createUserMessage({
   content: [{ type: 'text', text: 'original input' }],

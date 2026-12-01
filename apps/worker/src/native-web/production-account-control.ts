@@ -98,6 +98,22 @@ import {
 const home = '/var/lib/allrice/host-private/dsh';
 const denied = () => new DataAccessError('authorization_denied');
 const unavailable = () => new PersonVmError('RUNTIME_NOT_READY');
+
+export async function requireAccountGuestProviders(
+  evidence: object,
+  stopExactJob: () => Promise<unknown>,
+) {
+  if (
+    'providers' in evidence &&
+    evidence.providers === accountGuestProviderProof
+  )
+    return;
+  // A retained Host may precede this Worker. Join only the authenticated
+  // managed job, so A3 can replace it without reusing incompatible controls.
+  await stopExactJob();
+  throw unavailable();
+}
+
 const nativeId = z.string().min(1).max(256);
 const inboxFacts = z.strictObject({
   messageId: nativeId,
@@ -693,15 +709,9 @@ export function createProductionStageAAccountControl(input: {
       )
         throw unavailable();
       await exact();
-      if (
-        !('providers' in evidence) ||
-        evidence.providers !== accountGuestProviderProof
-      ) {
-        // An authenticated old Host can survive a Worker restart. Replace
-        // only its exact managed job and let A3 observe the positive join.
-        await job.cancelAndWait(active);
-        throw unavailable();
-      }
+      await requireAccountGuestProviders(evidence, () =>
+        job.cancelAndWait(active),
+      );
     } catch (error) {
       await owner.releaseUnpublishedAccountCarrier(host);
       throw error;
