@@ -14,6 +14,7 @@ import {
   type EgressProvisioner,
   type EgressRequest,
   type EgressResponse,
+  type GuestEgressAccess,
   type ManagedHostService,
 } from './contract.js';
 import { createVmPublicProxy } from './public-proxy.js';
@@ -409,12 +410,35 @@ export function createEgressGateway(
     }
   }
   const port: PersonVmEgressPort & {
+    prepare(
+      binding: PersonVmBinding,
+      preparation: { gatewayPorts: readonly number[]; mount: string },
+      signal: AbortSignal,
+      retained?: {
+        receipt: PersonVmEgressReceipt;
+        verify?: (access: GuestEgressAccess) => Promise<void>;
+      },
+    ): Promise<PersonVmEgressReceipt>;
+    restore(
+      receipt: PersonVmEgressReceipt,
+      mount: string,
+      signal: AbortSignal,
+      verify?: (access: GuestEgressAccess) => Promise<void>,
+    ): Promise<PersonVmEgressReceipt>;
     retireFailedPrepare(
       binding: PersonVmBinding,
       signal: AbortSignal,
     ): Promise<void>;
   } = {
-    prepare(bindingInput, preparation, signal) {
+    prepare(
+      bindingInput,
+      preparation,
+      signal,
+      retained?: {
+        receipt: PersonVmEgressReceipt;
+        verify?: (access: GuestEgressAccess) => Promise<void>;
+      },
+    ) {
       const binding = Object.freeze({ ...bindingInput });
       const gatewayPorts = Object.freeze([...preparation.gatewayPorts]);
       const mount = preparation.mount;
@@ -428,6 +452,8 @@ export function createEgressGateway(
             // It reuses the actual allocated receipt, never allocates again.
             if (
               previous.installedMount !== mount ||
+              (retained &&
+                retained.receipt.bindingId !== previous.receipt.bindingId) ||
               (gatewayPorts.length > 0 &&
                 (gatewayPorts.length !== previous.receipt.gatewayPorts.length ||
                   gatewayPorts.some(
@@ -437,7 +463,10 @@ export function createEgressGateway(
               throw new EgressError('POLICY_INVALID');
             return previous.receipt;
           }
-          if (binding.leaseEpoch <= previous.receipt.binding.leaseEpoch)
+          if (
+            retained ||
+            binding.leaseEpoch <= previous.receipt.binding.leaseEpoch
+          )
             throw new EgressError('STALE_BINDING');
           await retire(previous, signal);
         }
@@ -462,14 +491,31 @@ export function createEgressGateway(
             (gatewayPorts.length !== 1 || gatewayPorts[0] !== endpoint.port))
         )
           throw new EgressError('POLICY_INVALID');
+        const recovery =
+          retained &&
+          (await options.provisioner.readRetained?.(
+            binding,
+            mount,
+            origin.origin,
+            signal,
+          ));
+        if (
+          retained &&
+          (!recovery ||
+            Boolean(recovery.access.publicProxyUrl) !==
+              Boolean(options.publicProxy))
+        )
+          throw new EgressError('UNAVAILABLE');
         let receipt = Object.freeze({
           binding,
-          bindingId: randomUUID(),
+          bindingId: retained?.receipt.bindingId ?? randomUUID(),
           gatewayPorts: Object.freeze([endpoint.port]),
         });
         const state: BindingState = {
           receipt,
-          capability: randomBytes(32).toString('base64url'),
+          capability:
+            recovery?.access.capability ??
+            randomBytes(32).toString('base64url'),
           controller: new AbortController(),
           inflight: new Set(),
           active: false,
@@ -491,6 +537,9 @@ export function createEgressGateway(
             },
             (signal, transfer) =>
               admitPublicProxy(state.receipt.binding, signal, transfer),
+            recovery?.access.publicProxyUrl
+              ? new URL(recovery.access.publicProxyUrl).password
+              : undefined,
           );
         }
         function ownRequest(work: () => Promise<void>) {
@@ -628,10 +677,13 @@ export function createEgressGateway(
         try {
           await new Promise<void>((resolve, reject) => {
             state.server.once('error', reject);
-            state.server.listen(endpoint.port, endpoint.host, () => {
-              state.server.off('error', reject);
-              resolve();
-            });
+            state.server.listen(
+              { port: endpoint.port, host: endpoint.host, exclusive: true },
+              () => {
+                state.server.off('error', reject);
+                resolve();
+              },
+            );
           });
           const address = state.server.address();
           if (
@@ -652,27 +704,38 @@ export function createEgressGateway(
           });
           state.receipt = receipt;
           state.origin = origin.origin;
-          await options.provisioner.install(
-            binding,
-            mount,
-            {
-              origin: origin.origin,
-              capability: state.capability,
-              ...(state.publicProxy
-                ? {
-                    publicProxyUrl: state.publicProxy.authorizationUrl(
-                      origin.origin,
-                    ),
-                  }
-                : {}),
-            },
-            signal,
-          );
+          if (recovery) {
+            await retained?.verify?.(recovery.access);
+            await recovery.claim(signal);
+          } else
+            await options.provisioner.install(
+              binding,
+              mount,
+              {
+                origin: origin.origin,
+                capability: state.capability,
+                ...(state.publicProxy
+                  ? {
+                      publicProxyUrl: state.publicProxy.authorizationUrl(
+                        origin.origin,
+                      ),
+                    }
+                  : {}),
+              },
+              signal,
+            );
           signal.throwIfAborted();
           state.installedMount = mount;
           state.active = true;
           return receipt;
         } catch (error) {
+          if (recovery) {
+            state.controller.abort(error);
+            recovery.abandon();
+            await close(state.server);
+            if (states.get(binding.vmId) === state) states.delete(binding.vmId);
+            throw error;
+          }
           try {
             await retire(state, options.prepareRollbackSignal?.() ?? signal);
           } catch (cleanup) {
@@ -682,6 +745,24 @@ export function createEgressGateway(
           throw error;
         }
       });
+    },
+    async restore(receipt, mount, signal, verify) {
+      const [portNumber] = receipt.gatewayPorts;
+      if (
+        !receipt.bindingId ||
+        receipt.gatewayPorts.length !== 1 ||
+        !portNumber ||
+        !Number.isInteger(portNumber) ||
+        portNumber < 1 ||
+        portNumber > 65535
+      )
+        throw new EgressError('POLICY_INVALID');
+      return port.prepare(
+        receipt.binding,
+        { gatewayPorts: receipt.gatewayPorts, mount },
+        signal,
+        { receipt, verify },
+      );
     },
     retireFailedPrepare(binding, signal) {
       return serial(binding.vmId, async () => {

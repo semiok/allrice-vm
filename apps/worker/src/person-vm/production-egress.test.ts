@@ -151,8 +151,70 @@ it('stages a private epoch proxy file with a credential separate from the manage
     mode: 0o600,
   });
   expect(JSON.stringify(plan.env).includes(proxy.password)).toBe(false);
+  expect(plan.files).toContainEqual({
+    path: expect.stringMatching(/\/managed-access\.sha256$/),
+    contents:
+      createHash('sha256').update(stored.access.capability).digest('hex') +
+      '\n',
+    mode: 0o600,
+  });
   expect(plan.env).not.toHaveProperty('PIP_CONFIG_FILE');
   expect(plan.env).not.toHaveProperty('npm_config_userconfig');
+  await readHttp();
+});
+
+it('reclaims the exact running VM gateway after Worker loss without rotating Guest credentials', async () => {
+  const previous = await prepare(gateway(installation, true));
+  const retainedPath = await installedFile();
+  const retained = await fs.readFile(retainedPath);
+  await previous.value.revoke(previous.receipt, 'stop', signal());
+  // The original process is gone. Restore the exact file left by a crash;
+  // its normal revocation would have removed it.
+  await fs.writeFile(retainedPath, retained, { mode: 0o600 });
+  const nextOwner = createProductionEgressInstallation(f.loaded, signal());
+  cleanup.push(() => nextOwner.close());
+  const next = gateway(nextOwner, true);
+  const original = JSON.parse(retained.toString()).access;
+  const verify = vi.fn(async (access: unknown) => {
+    expect(access).toEqual(original);
+  });
+  await expect(
+    next.restore(previous.receipt, mount, signal(), async () => {
+      throw Error('Guest proof mismatch');
+    }),
+  ).rejects.toThrow('Guest proof mismatch');
+  await expect(fs.readFile(retainedPath)).resolves.toEqual(retained);
+  await expect(
+    next.restore(previous.receipt, mount, signal(), verify),
+  ).resolves.toEqual(previous.receipt);
+  expect(verify).toHaveBeenCalledOnce();
+  cleanup.push(() => next.revoke(previous.receipt, 'stop', signal()));
+  expect(await fs.readFile(retainedPath)).toEqual(retained);
+  await expect(nextOwner.readAccess(binding, signal())).resolves.toEqual({
+    origin: original.origin,
+    capability: original.capability,
+  });
+  const plan = await nextOwner.memoryGuestPlan(binding, signal());
+  expect(
+    plan.files.find(({ path }) => path === plan.env.ALLRICE_PUBLIC_PROXY_CONFIG)
+      ?.contents,
+  ).toContain(original.publicProxyUrl);
+  await readHttp();
+  await expect(
+    next.restore(
+      {
+        ...previous.receipt,
+        binding: { ...binding, leaseEpoch: binding.leaseEpoch + 1 },
+      },
+      mount,
+      signal(),
+    ),
+  ).rejects.toHaveProperty('code', 'STALE_BINDING');
+  await expect(fs.readFile(retainedPath)).resolves.toEqual(retained);
+  const other = { ...binding, personId: randomUUID(), vmId: randomUUID() };
+  await expect(
+    next.restore({ ...previous.receipt, binding: other }, mount, signal()),
+  ).rejects.toBeDefined();
   await readHttp();
 });
 
