@@ -23,6 +23,19 @@
   color: var(--ar-text-secondary);
 }
 
+.setupStatus p {
+  color: var(--dsw-alias-label-secondary, var(--ar-text-secondary));
+  font: var(--ar-font-body);
+}
+
+.setupActions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--ar-space-2);
+  margin-block-start: var(--ar-space-4);
+}
+
 .setupIndicator {
   display: grid;
   place-items: center;

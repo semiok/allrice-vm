@@ -18,6 +18,7 @@ suite('4.1 single-document workbench entry', () => {
     } = await build({
       stdin: {
         contents: `
+          import '@allrice/ui/tokens.css';
           import '../../styles/base.css';
           import { createRoot, hydrateRoot } from 'react-dom/client';
           import { renderToString } from 'react-dom/server.browser';
@@ -166,6 +167,22 @@ suite('4.1 single-document workbench entry', () => {
           expect(
             await page.getByRole('button', { name: '查看归档' }).count(),
           ).toBe(1);
+          const actions = await page
+            .getByRole('button')
+            .evaluateAll((buttons) => {
+              const [first, last] = buttons.map((button) =>
+                button.getBoundingClientRect(),
+              );
+              return {
+                center: (first!.left + last!.right) / 2,
+                gap: last!.left - first!.right,
+                viewportCenter: document.documentElement.clientWidth / 2,
+              };
+            });
+          expect(
+            Math.abs(actions.center - actions.viewportCenter),
+          ).toBeLessThan(0.5);
+          expect(Math.abs(actions.gap - 8)).toBeLessThan(0.5);
           expect(requests).toBe(0);
           await page.goto('http://entry.test/before-hydration');
           phase = 'opening the returned account document';

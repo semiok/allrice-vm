@@ -95,6 +95,10 @@ export function EntryStatus({
   ].includes(status);
   const failedOpening = status === 'failed' || status === 'asset-timeout';
   const failedCreation = status === 'first-employee-failed';
+  const setup =
+    status === 'account-preparing' ||
+    status === 'first-employee-creating' ||
+    failedCreation;
   const resumable =
     status === 'cancelled' ||
     status === 'restart-confirmation' ||
@@ -115,7 +119,12 @@ export function EntryStatus({
       'unknown',
     ].includes(status);
   return (
-    <div className={styles.status} ref={surface}>
+    <div
+      className={
+        setup ? `${styles.status} ${styles.setupStatus}` : styles.status
+      }
+      ref={surface}
+    >
       <section>
         <div role={attention ? 'alert' : 'status'} aria-atomic="true">
           {starting && <StateDot state="ongoing" size={28} />}
