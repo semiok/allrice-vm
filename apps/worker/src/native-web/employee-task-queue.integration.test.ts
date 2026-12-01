@@ -10,6 +10,8 @@ import {
   findExistingDEntryAccountThread,
   openDEntryAccountThread,
   readDEntryAccountDirectory,
+  readDEntryAccountModelPool,
+  readPlatformModelSettings,
   readDEntrySessionArchivePage,
   requireDEntryAccountSessionChangeRoot,
   createDEntryTaskQueue,
@@ -18,6 +20,8 @@ import {
   DataAccessError,
   dEntryReleasePolicyKey,
   revokeSession,
+  saveDEntryAccountModelSelection,
+  withDEntryAccountModelPoolDispatch,
   writeDEntryAccountSessionMetadata,
   type DEntryTaskClaim,
   type DEntryTaskHostAuthority,
@@ -1696,6 +1700,60 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     }
   }
 
+  it('locks the current employee model grant through the first upstream write', async () => {
+    const f = await setup();
+    await openModelGate();
+    const db = isolated.db;
+    const {
+      configuration: { connectionId },
+    } = await readPlatformModelSettings(db);
+    await db`update allrice_model_connections set status='ready' where id=${connectionId}`;
+    const chosen = {
+      provider: 'openai-codex',
+      model: 'gpt-6.1-sol',
+      reasoningEffort: 'high',
+    };
+    const scopes = await readDEntryAccountModelPool(f.a, db);
+    expect(scopes.some(({ model }) => model === chosen.model)).toBe(true);
+    const entered = deferred();
+    const finish = deferred();
+    const send = vi.fn(async () => {
+      entered.resolve();
+      await finish.promise;
+    });
+    const route = {
+      connectionId,
+      model: chosen.model,
+      reasoningEffort: chosen.reasoningEffort,
+    };
+    const wire = withDEntryAccountModelPoolDispatch(f.a, route, signal, send);
+    const ready = await Promise.race([
+      entered.promise.then(() => true),
+      wire.then(() => false),
+    ]);
+    expect(ready).toBe(true);
+    try {
+      await expect(
+        db.begin(async (tx) => {
+          await tx`set local lock_timeout = '100ms'`;
+          await tx`update allrice_model_catalog_entries set enabled=false where model=${chosen.model}`;
+        }),
+      ).rejects.toMatchObject({ code: '55P03' });
+    } finally {
+      finish.resolve();
+      await wire;
+    }
+    await db`update allrice_model_catalog_entries set enabled=false where model=${chosen.model}`;
+    try {
+      await expect(
+        withDEntryAccountModelPoolDispatch(f.a, route, signal, send),
+      ).rejects.toMatchObject({ code: 'authorization_denied' });
+      expect(send).toHaveBeenCalledTimes(1);
+    } finally {
+      await db`update allrice_model_catalog_entries set enabled=true where model=${chosen.model}`;
+    }
+  });
+
   it('requires exact A3/A4 native acceptance and applies A5 to the production account model', async () => {
     const f = await setup();
     await openModelGate();
@@ -1978,7 +2036,29 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         return issue(active);
       };
       const issueCall = vi.fn(async () => 'fixture-reference');
-      const selection = { provider: 'deepseek' as const, model: 'fixture' };
+      const fallback = { provider: 'deepseek' as const, model: 'fixture' };
+      const connectionId = human
+        ? (await readPlatformModelSettings(isolated.db)).configuration
+            .connectionId
+        : undefined;
+      const selection = connectionId
+        ? {
+            provider: 'openai-codex',
+            model: 'gpt-6.1-sol',
+            reasoningEffort: 'high',
+          }
+        : fallback;
+      if (connectionId) {
+        await isolated.db`update allrice_model_connections set status='ready' where id=${connectionId}`;
+        await saveDEntryAccountModelSelection(
+          f.context,
+          f.initial,
+          f.a,
+          connectionId,
+          selection,
+          signal,
+        );
+      }
       const attached = await execution.attach(
         {
           lifetime: lifetime.signal,
@@ -1999,7 +2079,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         {
           routeRevoked: lifetime.signal,
           route: {
-            ...selection,
+            ...fallback,
             transport: 'sse',
             classify: () => null,
           },
@@ -2008,16 +2088,31 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           issueCall,
           confirmTransportStopped: vi.fn(),
           readModelMetadata: vi.fn(),
+          ...(connectionId && {
+            scoped: {
+              accountModelSelection: { connectionId, reasoningEffort: 'high' },
+              allowsAccountSelection: () => true,
+              accountModelPin: () => undefined,
+
+              select: () => fallback,
+              assertCurrent: async () => lifetime.signal,
+              guestCatalog: vi.fn(),
+              applies: () => false,
+            },
+          }),
         },
       );
 
-      async function issue() {
+      async function issue(
+        route: { provider: string; model: string } = selection,
+      ) {
         const content = Buffer.from(
           JSON.stringify({
             sessionId: f.a.nativeSessionId,
             adapterId: guest.modelAdapterId,
             recipient: 'e'.repeat(43),
-            ...selection,
+            provider: route.provider,
+            model: route.model,
           }),
         );
         const request = Object.assign(Readable.from([content]), {
@@ -2050,7 +2145,21 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           uncertain: 0,
         });
         adopted = [first.native];
+        if (connectionId) {
+          await expect(issue(fallback)).rejects.toMatchObject({
+            code: 'AUTHORIZATION_DENIED',
+          });
+        }
         await expect(issue()).resolves.toBe(200);
+        expect(reserveNativeModelCall.mock.calls[0]?.[0]).toMatchObject({
+          provider: selection.provider,
+          model: selection.model,
+          employeeInstanceId: f.a.employeeInstanceId,
+          allriceThreadRef: f.a.threadId,
+          ...(connectionId && {
+            accountModelSelection: { connectionId, reasoningEffort: 'high' },
+          }),
+        });
         const runId = reserveNativeModelCall.mock.calls[0]![0].execution.runId;
         if (human) expect(runId).toBe(human.id);
         const found = await queue.readModelAdmission(

@@ -7,6 +7,7 @@ import {
 import type { PersonVmRuntimePort } from '@allrice/person-vm';
 import type { ManagedHostService } from '@allrice/egress-gateway';
 import type { ModelCallBinding } from '@allrice/model-gateway';
+import { withDEntryAccountModelPoolDispatch } from '@allrice/database';
 import type { ReadProductionModelImage } from './production-model-images.js';
 import {
   installProductionDEntrySource,
@@ -59,7 +60,13 @@ export interface ProductionNativeModelExecution {
       confirmTransportStopped: ModelRuntime['confirmTransportStopped'];
       scoped?: Pick<
         ProductionModelRouting,
-        'select' | 'assertCurrent' | 'guestCatalog' | 'applies'
+        | 'select'
+        | 'assertCurrent'
+        | 'guestCatalog'
+        | 'applies'
+        | 'accountModelSelection'
+        | 'allowsAccountSelection'
+        | 'accountModelPin'
       >;
       bindReference(call: ModelCallBinding, signal: AbortSignal): void;
       issueCall: CallReferences['issue'];
@@ -111,10 +118,52 @@ export function createProductionPersonVmSources(
             throw new ModelGatewayError('AUTHORIZATION_DENIED');
           return native.readModelImage(...args);
         },
+        host.account !== undefined,
       );
       const modelRuntime = routing.fallback;
       const modelLifetime = routing.scoped ? lifetime : modelRuntime.revoked;
-      const authority = execution.authority;
+      const accountModels = routing.accountModelSelection;
+      const authority: ProductionNativeModelExecution['authority'] =
+        accountModels
+          ? {
+              ...execution.authority,
+              async withAccountModelDispatch(
+                call,
+                signal,
+                transport,
+                requestedEffort,
+                send,
+                transaction,
+              ) {
+                if (
+                  transport?.codex?.connectionId !==
+                    accountModels.connectionId ||
+                  !call.context.workspaceId
+                )
+                  throw new ModelGatewayError('AUTHORIZATION_DENIED');
+                await withDEntryAccountModelPoolDispatch(
+                  {
+                    threadId: call.allriceThreadRef,
+                    organizationId: call.vm.organizationId,
+                    personId: call.vm.personId,
+                    workspaceId: call.context.workspaceId,
+                    employeeInstanceId: call.employeeInstanceId,
+                  },
+                  {
+                    connectionId: accountModels.connectionId,
+                    model: call.model,
+                    reasoningEffort:
+                      call.accountModelSelection?.reasoningEffort ??
+                      requestedEffort ??
+                      accountModels.reasoningEffort,
+                  },
+                  signal,
+                  () => send(transaction),
+                  transaction,
+                );
+              },
+            }
+          : execution.authority;
       const calls = createNativeModelCallReferences(authority, modelLifetime);
       let entry: ReturnType<typeof installProductionDEntrySource> | undefined;
       try {
@@ -122,10 +171,7 @@ export function createProductionPersonVmSources(
           startup,
           modelAuthority: authority,
           accountHost: host.account !== undefined,
-          modelRoute: routing.scoped
-            ? (call) =>
-                sameModelRoute(call, routing.select(call.vm, call.native))
-            : modelRuntime.route,
+          modelRoute: routing.matches,
           lifetime,
         });
         const provider = createHostSearchProvider(process.env.DEEPSEEK_API_KEY);

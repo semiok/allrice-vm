@@ -460,6 +460,8 @@ export async function createProductionCodexRuntime(
   return Object.freeze({
     llm,
     route,
+    connectionId,
+    reasoningEffort,
     readCatalogModelMetadata,
     async readModelMetadata(signal: AbortSignal) {
       return (await current(signal)).modelMetadata;

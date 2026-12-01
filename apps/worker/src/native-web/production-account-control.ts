@@ -5,6 +5,10 @@ import {
   randomUUID,
   timingSafeEqual,
 } from 'node:crypto';
+import {
+  accountModelSelectionEnabled,
+  resolveAccountModelRoute,
+} from './account-model-selection.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   DEntryEmployeeSessionBindingSchema,
@@ -105,6 +109,11 @@ const reverseRequest = z.discriminatedUnion('command', [
     }),
   }),
   z.strictObject({
+    command: z.literal('read-model'),
+    generation: z.uuid(),
+    args: z.strictObject({ id: nativeId }),
+  }),
+  z.strictObject({
     command: z.literal('register-child'),
     generation: z.uuid(),
     args: z.strictObject({ parent: nativeId, id: nativeId }),
@@ -145,6 +154,7 @@ type Entry = {
   host: DEntryAccountHostKey;
   secret: string;
   launch: NativeWebLaunch;
+  adapter?: NativeWebModelAdapter;
   web: WebGuest;
   stop: AbortController;
   profiles: Map<string, EmployeeProfile>;
@@ -828,6 +838,7 @@ export function createProductionStageAAccountControl(input: {
         host,
         web,
         launch,
+        adapter,
         secret,
         stop: new AbortController(),
         profiles: new Map(
@@ -887,6 +898,7 @@ export function createProductionStageAAccountControl(input: {
             secret: z.string().regex(/^[0-9a-f]{64}$/),
             nonce: z.uuid(),
             modelAdapterId: z.string().regex(/^[0-9a-f]{64}$/),
+            modelSelection: z.literal(true).optional(),
             origin: z.literal(origin),
           })
           .safeParse(await web.readRetainedControl(active));
@@ -910,12 +922,18 @@ export function createProductionStageAAccountControl(input: {
         const roster = await getDatabase().begin((tx) =>
           readCurrentPersonVmWakeRoster(tx, host, active),
         );
+        // A previous Guest can still be adopted without a refreshed model
+        // catalog. Only a Guest launched with model sync needs this adapter.
+        const adapter = recovered.data.modelSelection
+          ? await input.prepareGuestModelAdapter(host, active)
+          : undefined;
         if (!roster || entries.has(host.personId)) throw unavailable();
         const entry: Entry = {
           unpublished: true,
           host,
           web,
           job,
+          adapter,
           secret: recovered.data.secret,
           stop: new AbortController(),
           profiles: new Map(
@@ -1184,6 +1202,14 @@ export function createProductionStageAAccountControl(input: {
           let accepted = false;
           try {
             await waitForPromptFact(observer.ready, signal);
+            if (entry.adapter?.accountModelSelection)
+              await call(
+                entry,
+                'sync-model',
+                { id: binding.nativeSessionId },
+                signal,
+                owner,
+              );
             await scope.invoke(
               {
                 endpoint: 'session/prompt',
@@ -1542,6 +1568,25 @@ export function createProductionStageAAccountControl(input: {
           const latest = await currentOrigin(entry, id);
           if (!latest) throw denied();
           let value = latest.binding;
+          if (body.command === 'read-model') {
+            const adapter = entry.adapter;
+            const option = adapter?.accountModelSelection;
+            const selected =
+              adapter &&
+              option &&
+              value.parentNativeSessionId === null &&
+              accountModelSelectionEnabled(adapter, value.nativeSessionId)
+                ? await resolveAccountModelRoute(value, option.connectionId, {
+                    provider: adapter.provider,
+                    model: adapter.model,
+                    reasoningEffort: adapter.modelInfo.reasoning?.defaultEffort,
+                  })
+                : null;
+            await verify(active);
+            response.writeHead(200, { 'content-type': 'application/json' });
+            response.end(JSON.stringify(selected));
+            return;
+          }
           if (body.command === 'begin-a2-write') {
             if (uploads.has(body.args.operationId)) throw denied();
             await input.store.withWriter(entry.host, ({ tx }) =>
@@ -1804,6 +1849,7 @@ export function createProductionStageAAccountControl(input: {
         jobId: args.jobId,
         binding: entry.host,
         owner,
+        adapter: entry.adapter,
         revoked: guest.revoked,
         sessions: guest.sessions,
         employeeWorkspace: guest.employeeWorkspace,

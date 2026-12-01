@@ -82,6 +82,7 @@ export type NativeWebModelAdapter = Readonly<{
   provider: string;
   model: string;
   modelInfo: LlmResolvedModelInfo;
+  accountModelSelection?: Readonly<{ connectionId: string }>;
   scoped?: Readonly<{
     rules: readonly ScopedModelRule[];
     compaction?: ModelRouteKey;
@@ -120,7 +121,7 @@ async function managedModelFiles(directory: string, cliPath: string) {
       contents: `import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 const require = createRequire(${JSON.stringify(cliPath)});
-export const { LlmAdapter, LlmError } = await import(
+export const { LlmAdapter, LlmError, ReasoningEffortId } = await import(
   pathToFileURL(require.resolve('@deepseek-ai/dsh-llm')).href
 );
 `,
@@ -256,6 +257,7 @@ export async function prepareNativeWebLaunch(
     'utf8',
   );
   const modelOwner = `${directory}/owner-with-model.mjs`;
+  const accountModelDefault = `${directory}/account-model-default.mjs`;
   const searchPlugin = `${directory}/allrice-managed-web-search.mjs`;
   const searchSource = modelAdapter
     ? await readFile(
@@ -320,6 +322,7 @@ export async function prepareNativeWebLaunch(
         reverseOrigin: modelAdapter.origin,
         attachmentUploadMaxBytes: accountAttachmentMaxBytes,
         egressCapability: modelAdapter.capability,
+        ...(modelAdapter.accountModelSelection && { modelSelection: true }),
       },
     };
   }
@@ -379,7 +382,26 @@ export function apply(ctx, config) {
     },
     observeManagedSearchCalls,
     selectScopedModel,
+    ${config.account ? "readAccountModel: ctx.get('allriceAccountGuestReady')?.readModel," : ''}
   });
+}
+`,
+            },
+          ]
+        : []),
+      ...(config.account && modelAdapter?.accountModelSelection
+        ? [
+            {
+              path: accountModelDefault,
+              mode: 0o600,
+              contents: `import { createRequire } from 'node:module';
+import { pathToFileURL } from 'node:url';
+export async function apply(ctx, { cliPath, ...selection }) {
+  const require = createRequire(createRequire(cliPath).resolve('@deepseek-ai/dsh-base'));
+  const { default: DefaultModel } = await import(pathToFileURL(require.resolve('@deepseek-ai/dsh-agent-default-model')).href);
+  // Mounted programmatically, so rc.2 has no shared profile entry to edit
+  // when the Session Controller installs the Session-local selection.
+  await ctx.plugin(DefaultModel, selection).await();
 }
 `,
             },
@@ -479,13 +501,34 @@ export function apply(ctx, config) {
                 { id: 'llm-pi-ai', disabled: true },
                 { id: 'schedule', inject: ['allriceManagedScheduleReady'] },
                 { id: 'web-search-deepseek', disabled: true },
-                {
-                  id: 'agent-default-model',
-                  config: {
-                    provider: modelAdapter.provider,
-                    model: modelAdapter.model,
-                  },
-                },
+                ...(config.account && modelAdapter.accountModelSelection
+                  ? [
+                      { id: 'agent-default-model', disabled: true },
+                      {
+                        insert: [
+                          {
+                            id: 'allrice-account-model-default',
+                            name: `file://${accountModelDefault}`,
+                            config: {
+                              cliPath: config.cliPath,
+                              provider: modelAdapter.provider,
+                              model: modelAdapter.model,
+                              reasoningEffort:
+                                modelAdapter.modelInfo.reasoning?.defaultEffort,
+                            },
+                          },
+                        ],
+                      },
+                    ]
+                  : [
+                      {
+                        id: 'agent-default-model',
+                        config: {
+                          provider: modelAdapter.provider,
+                          model: modelAdapter.model,
+                        },
+                      },
+                    ]),
               ]
             : []),
           ...skillPatches,

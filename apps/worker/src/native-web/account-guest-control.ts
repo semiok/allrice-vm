@@ -63,6 +63,13 @@ type Configuration = {
   attachmentUploadMaxBytes: number;
   egressCapability: string;
   secret: string;
+  modelSelection?: true;
+};
+
+type AccountModel = {
+  provider: 'openai-codex';
+  model: string;
+  reasoningEffort: string;
 };
 
 type Facts = Readonly<{
@@ -193,7 +200,7 @@ export async function apply(ctx: Context, config: Configuration) {
     throw Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE');
 
   function reverse(
-    command: 'read-session' | 'register-child' | WriteCommand,
+    command: 'read-session' | 'read-model' | 'register-child' | WriteCommand,
     args: object,
     signal: AbortSignal,
   ) {
@@ -214,6 +221,20 @@ export async function apply(ctx: Context, config: Configuration) {
       },
       body: JSON.stringify({ generation: host.generation, command, args }),
     });
+  }
+
+  async function readModel(id: string, signal?: AbortSignal) {
+    const deadline = AbortSignal.timeout(3_000);
+    const active = signal ? AbortSignal.any([signal, deadline]) : deadline;
+    const response = await reverse('read-model', { id }, active);
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+    }
+    const selected = (await response.json()) as AccountModel | null;
+    active.throwIfAborted();
+    closing.signal.throwIfAborted();
+    return selected;
   }
 
   async function readSession(
@@ -528,6 +549,26 @@ export async function apply(ctx: Context, config: Configuration) {
       signal.throwIfAborted();
       return facts;
     },
+    'sync-model': async (args: { id: string }, signal: AbortSignal) => {
+      if (!config.modelSelection || typeof args.id !== 'string' || !args.id)
+        throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+      const selected = await readModel(args.id, signal);
+      signal.throwIfAborted();
+      if (selected) {
+        const id = args.id as SessionId;
+        // The Worker committed the employee's preference before this private
+        // replay. Native prompt admission and its history see the same choice.
+        await ctx.sessionController.selectModel({ ...selected, sessionId: id });
+        const live = ctx.sessions.get(id);
+        if (
+          !live ||
+          !(await ctx.sessions.flush(live)) ||
+          live !== ctx.sessions.get(id)
+        )
+          throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+      }
+      return null;
+    },
   };
   type Command = keyof typeof commands;
 
@@ -672,6 +713,9 @@ export async function apply(ctx: Context, config: Configuration) {
       }
     },
   });
-  ctx.provide('allriceAccountGuestReady', { admitMemoryTools });
+  ctx.provide('allriceAccountGuestReady', {
+    admitMemoryTools,
+    ...(config.modelSelection && { readModel }),
+  });
   ctx.effect(() => () => closing.abort());
 }
