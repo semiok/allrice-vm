@@ -1,6 +1,4 @@
-import { createHash } from 'node:crypto';
-
-export const validationShards = ['native', 'unit-1', 'unit-2', 'unit-3'];
+export const validationShards = ['native', 'unit'];
 // These deterministic scenario files live outside the native path rules.
 // The registry coverage test keeps the bare-Node collector aligned with them.
 const qualityFiles = new Set([
@@ -21,8 +19,37 @@ export function validationShard(file) {
     /(?:[/.-]native(?:[.-]|$)|\/dsh-[^/]*\.test\.)/.test(file)
   )
     return 'native';
-  const bucket = createHash('sha256').update(file).digest()[0] % 3;
-  return validationShards[bucket + 1];
+  return 'unit';
+}
+
+const dispatchDelivery =
+  'apps/worker/test/p25/run-delivery-worker.integration.test.ts';
+const dispatchFiles = new Set([
+  'packages/database/src/assistant-configuration-retirement.integration.test.ts',
+  'packages/database/src/route-usage-unknown.integration.test.ts',
+  'apps/web/lib/execution/native-subagent-authorized-query.integration.test.mjs',
+]);
+
+export function dispatchShard(file) {
+  if (file === dispatchDelivery) return 'dispatch-b';
+  if (dispatchFiles.has(file) || file.startsWith('apps/worker/test/p25/'))
+    return 'dispatch';
+}
+
+// These seven suites accounted for 470 of the 850 test seconds on the
+// original PostgreSQL runner. The other runner keeps the explicit UI batches.
+const postgresSecond = new Set([
+  'packages/database/src/native-schedule-monthly.integration.test.ts',
+  'apps/web/lib/reference-publications.integration.test.ts',
+  'apps/web/lib/brand-media.integration.test.ts',
+  'packages/person-vm/src/admission.integration.test.ts',
+  'apps/worker/src/person-vm/production-delete.integration.test.ts',
+  'packages/database/src/approval-migration-runner.integration.test.ts',
+  'packages/database/src/met150-chat-stability.integration.test.ts',
+]);
+
+export function postgresShard(file) {
+  return postgresSecond.has(file) ? 'postgres-b' : 'postgres';
 }
 
 export const layoutFile =

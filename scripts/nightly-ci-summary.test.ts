@@ -136,14 +136,16 @@ it('requires separately archived evidence from every exact-head shard', () => {
   const data = fixture();
   data.jobs.push({ ...data.jobs[0]!, name: 'pr-scope', id: 99 });
   for (const [gate, shards] of Object.entries(integrationShards)) {
-    if (gate !== 'developer-bootstrap') {
+    {
       data.jobs
         .find((job) => job.name === gate)!
         .steps.push({
-          name:
-            gate === 'validate'
-              ? 'Require successful validate shards'
-              : 'Verify complete browser partitions',
+          name: {
+            validate: 'Verify complete validate partitions',
+            'tenant-workbench-browser':
+              'Verify complete browser and PostgreSQL partitions',
+            'developer-bootstrap': 'Verify complete bootstrap partitions',
+          }[gate]!,
           number: 1,
           conclusion: 'success',
           completed_at: '2026-11-30T10:01:00Z',
@@ -706,28 +708,46 @@ it.each([
 it('schedules the four gates with all test shards and preserves push/PR baselines', () => {
   const workflow = parse(readFileSync('.github/workflows/ci.yml', 'utf8'));
   for (const gate of gates) expect(workflow.jobs[gate]).toBeDefined();
-  for (const [gate, shardJob] of [
-    ['validate', 'validate-tests'],
-    ['tenant-workbench-browser', 'tenant-workbench-shards'],
-    ['developer-bootstrap', 'developer-bootstrap-shards'],
+  for (const [gate, ordinary, priority] of [
+    ['validate', 'validate-tests', null],
+    [
+      'tenant-workbench-browser',
+      'tenant-workbench-shards',
+      'tenant-workbench-priority',
+    ],
+    [
+      'developer-bootstrap',
+      'developer-bootstrap-shards',
+      'developer-bootstrap-priority',
+    ],
   ]) {
-    const shards = workflow.jobs[shardJob];
-    expect(shards['runs-on']).toBe('ubuntu-latest');
-    expect(shards.strategy['fail-fast']).toBe(false);
-    expect(shards.strategy.matrix.shard).toEqual(
-      integrationShards[gate as keyof typeof integrationShards],
+    const jobs = [priority, ordinary].filter(
+      (name): name is string => name !== null,
     );
-    expect(workflow.jobs[gate].needs).toContain(shardJob);
+    for (const name of jobs) {
+      const job = workflow.jobs[name];
+      expect(job['runs-on']).toBe('ubuntu-latest');
+      expect(job.strategy['fail-fast']).toBe(false);
+      expect(job.needs.includes('ci-test-plan')).toBe(name === ordinary);
+      expect(workflow.jobs[gate].needs).toContain(name);
+    }
     expect(
-      workflow.jobs[gate].steps.map((step: { name?: string }) => step.name),
-    ).toContain(
-      {
-        validate: 'Require successful validate shards',
-        'tenant-workbench-browser': 'Verify complete browser partitions',
-        'developer-bootstrap': 'Require successful integration shards',
-      }[gate],
+      jobs.flatMap((name) => workflow.jobs[name].strategy.matrix.shard).sort(),
+    ).toEqual(
+      [...integrationShards[gate as keyof typeof integrationShards]].sort(),
     );
+    expect(workflow.jobs[gate].needs).toContain('ci-test-plan');
   }
+  expect(workflow.jobs['ci-test-plan'].needs).toEqual([
+    'pr-scope',
+    'ci-build-inputs',
+  ]);
+  expect(
+    workflow.jobs['tenant-workbench-priority'].strategy.matrix.shard,
+  ).toEqual(['standalone', 'postgres', 'postgres-b']);
+  expect(
+    workflow.jobs['developer-bootstrap-priority'].strategy.matrix.shard,
+  ).toEqual(['dispatch', 'dispatch-b', 'schedules']);
   expect(workflow.on.schedule).toEqual([{ cron: '23 18 * * *' }]);
   expect(workflow.concurrency.group).toContain('github.event_name');
   expect(workflow.concurrency.group).toContain('github.run_id');

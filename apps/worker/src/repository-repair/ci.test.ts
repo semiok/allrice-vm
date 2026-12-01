@@ -9,7 +9,12 @@ import {
   repositoryRequiredChecks,
   platformRepository,
 } from '@allrice/database/technical-contracts';
-import { ciShardJobs, inspectRepositoryCi, legacyCiShardJobs } from './ci.js';
+import {
+  ciShardJobs,
+  inspectRepositoryCi,
+  legacyCiShardJobs,
+  previousCiShardJobs,
+} from './ci.js';
 import { readRepositoryCiArtifact } from './ci-artifact.js';
 import type { FixedRepositoryGithub } from './github.js';
 import type { repositoryPublicationStore } from './publisher.js';
@@ -194,16 +199,45 @@ async function fixture() {
   };
 }
 
-function shardJobs(f: Awaited<ReturnType<typeof fixture>>, legacy = false) {
+function shardJobs(
+  f: Awaited<ReturnType<typeof fixture>>,
+  topology: 'current' | 'previous' | 'legacy' = 'current',
+) {
   const validate = f.jobs.find((job) => job.name === 'validate')!;
-  if (!legacy)
+  if (topology !== 'legacy')
     validate.steps = [
       ...validate.steps.filter(
         ({ name }) => name !== 'Build all workspace production packages',
       ),
-      { name: 'Require successful validate shards', conclusion: 'success' },
+      {
+        name:
+          topology === 'previous'
+            ? 'Require successful validate shards'
+            : 'Verify complete validate partitions',
+        conclusion: 'success',
+      },
     ];
-  return (legacy ? legacyCiShardJobs : ciShardJobs).map((name, index) => ({
+  if (topology === 'current') {
+    f.jobs
+      .find(({ name }) => name === 'tenant-workbench-browser')!
+      .steps.push({
+        name: 'Verify complete browser and PostgreSQL partitions',
+        conclusion: 'success',
+      });
+    f.jobs
+      .find(({ name }) => name === 'developer-bootstrap')!
+      .steps.push({
+        name: 'Verify complete bootstrap partitions',
+        conclusion: 'success',
+      });
+  }
+  const names =
+    topology === 'legacy'
+      ? legacyCiShardJobs
+      : topology === 'previous'
+        ? previousCiShardJobs
+        : ciShardJobs;
+  return names.map((name, index) => ({
     ...validate,
     id: 400 + index,
     name,
@@ -219,7 +253,14 @@ function shardJobs(f: Awaited<ReturnType<typeof fixture>>, legacy = false) {
               conclusion: 'success',
             },
           ]
-        : [],
+        : name === 'ci-test-plan'
+          ? [
+              {
+                name: 'Check environment-aware integration collection',
+                conclusion: 'success',
+              },
+            ]
+          : [],
   }));
 }
 
@@ -236,11 +277,14 @@ describe('original CI identity and complete build receipts', () => {
     const declared = [
       'pr-scope',
       'ci-build-inputs',
+      'ci-test-plan',
       jobs['validate-static'].name,
     ];
     for (const [job, gate] of [
       ['validate-tests', 'validate'],
+      ['tenant-workbench-priority', 'tenant-workbench-browser'],
       ['tenant-workbench-shards', 'tenant-workbench-browser'],
+      ['developer-bootstrap-priority', 'developer-bootstrap'],
       ['developer-bootstrap-shards', 'developer-bootstrap'],
     ] as const) {
       expect(jobs[job].name).toBe(gate + ' / ${{ matrix.shard }}');
@@ -259,8 +303,7 @@ describe('original CI identity and complete build receipts', () => {
     async (status, expected) => {
       const f = await fixture();
       const shards = shardJobs(f);
-      shards.find((job) => job.name === 'validate / unit-2')!.conclusion =
-        status;
+      shards.find((job) => job.name === 'validate / unit')!.conclusion = status;
       f.methods.workflowJobs.mockResolvedValueOnce([
         ...f.jobs,
         ...shards.filter(({ conclusion }) => conclusion !== 'missing'),
@@ -270,20 +313,29 @@ describe('original CI identity and complete build receipts', () => {
       expect(outcome.evidence).toHaveLength(expected === 'passed' ? 4 : 0);
     },
   );
-  it('continues to accept the original complete sharded topology and validate build', async () => {
-    const f = await fixture();
-    f.methods.workflowJobs.mockResolvedValueOnce([
-      ...f.jobs,
-      ...shardJobs(f, true),
-    ]);
-    const outcome = await f.inspect();
-    expect(outcome.observation).toMatchObject({ state: 'passed' });
-    expect(outcome.evidence).toHaveLength(4);
-  });
+  it.each(['legacy', 'previous'] as const)(
+    'continues to accept the %s complete sharded topology',
+    async (topology) => {
+      const f = await fixture();
+      f.methods.workflowJobs.mockResolvedValueOnce([
+        ...f.jobs,
+        ...shardJobs(f, topology),
+      ]);
+      const outcome = await f.inspect();
+      expect(outcome.observation).toMatchObject({ state: 'passed' });
+      expect(outcome.evidence).toHaveLength(4);
+    },
+  );
   it.each([
     ['ci-build-inputs', 'Build all workspace production packages'],
     ['ci-build-inputs', 'Inventory actual production build outputs'],
-    ['validate', 'Require successful validate shards'],
+    ['ci-test-plan', 'Check environment-aware integration collection'],
+    ['validate', 'Verify complete validate partitions'],
+    [
+      'tenant-workbench-browser',
+      'Verify complete browser and PostgreSQL partitions',
+    ],
+    ['developer-bootstrap', 'Verify complete bootstrap partitions'],
   ])(
     'requires the original %s step %s before accepting receipts',
     async (jobName, stepName) => {

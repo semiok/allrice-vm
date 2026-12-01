@@ -26,7 +26,7 @@ const nightlyRepository = 'semiok/allrice-vm';
 const nightlyRepositoryId = 1469490636;
 const collectionGates = gates.filter((gate) => gate !== 'compose-smoke');
 const gateForShard = (name) =>
-  name === 'ci-build-inputs'
+  ['ci-build-inputs', 'ci-test-plan'].includes(name)
     ? 'validate'
     : Object.keys(integrationShards).find((gate) =>
         name.startsWith(gate + ' / '),

@@ -19,12 +19,15 @@ import { stringify } from 'yaml';
 import { auditInstances, inventory } from './ci-integration-tests.mjs';
 import {
   shardArtifact,
+  verifyDatabasePartitions,
   verifyLayoutPartitions,
   verifyValidationPartitions,
 } from './ci-shard-evidence.mjs';
 import {
+  dispatchShard,
   layoutFile,
   layoutShards,
+  postgresShard,
   validationShard,
   validationShards,
 } from './ci-test-partitions.mjs';
@@ -58,8 +61,70 @@ it('requires the whole validate file inventory exactly once', () => {
     };
   }
   verifyValidationPartitions(1, receipts, files);
-  receipts['ci-shard-validate-unit-1-1/unit-1-batch/batch.json'].expected.pop();
-  assert.throws(() => verifyValidationPartitions(1, receipts, files), /unit-1/);
+  receipts['ci-shard-validate-unit-1/unit-batch/batch.json'].expected.pop();
+  assert.throws(() => verifyValidationPartitions(1, receipts, files), /unit/);
+});
+
+it('checks both database splits against the complete test inventory', () => {
+  const inventory = {
+    files: [
+      'apps/worker/test/p25/run-delivery-worker.integration.test.ts',
+      'packages/database/src/route-usage-unknown.integration.test.ts',
+    ],
+    additions: {
+      db: [
+        'packages/database/src/native-schedule-monthly.integration.test.ts',
+        'packages/database/src/new.integration.test.ts',
+      ],
+    },
+  };
+  for (const [gate, group, names, files, assign] of [
+    [
+      'tenant-workbench-browser',
+      'db',
+      ['postgres', 'postgres-b'],
+      inventory.additions.db,
+      postgresShard,
+    ],
+    [
+      'developer-bootstrap',
+      'dispatch',
+      ['dispatch', 'dispatch-b'],
+      inventory.files,
+      dispatchShard,
+    ],
+  ]) {
+    const originals = Object.fromEntries(
+      names.flatMap((shard) => {
+        const artifact = shardArtifact(gate, shard, 1);
+        return [
+          [
+            artifact + '/shard-manifest.json',
+            { batches: [group + '-fixture'] },
+          ],
+          [
+            artifact + '/' + group + '-fixture/batch.json',
+            {
+              group,
+              shard,
+              expected: files.filter((file) => assign(file) === shard),
+              partial: false,
+            },
+          ],
+        ];
+      }),
+    );
+    verifyDatabasePartitions(gate, 1, originals, inventory);
+    const last =
+      originals[
+        shardArtifact(gate, names[1], 1) + '/' + group + '-fixture/batch.json'
+      ];
+    last.expected = files.filter((file) => assign(file) === names[0]);
+    assert.throws(
+      () => verifyDatabasePartitions(gate, 1, originals, inventory),
+      /Incomplete database partition/,
+    );
+  }
 });
 
 it('requires complementary layout cases and an identical collected inventory', () => {

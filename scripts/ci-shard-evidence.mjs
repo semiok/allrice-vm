@@ -3,9 +3,11 @@ import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
+  dispatchShard,
   layoutFile,
   layoutPattern,
   layoutShards,
+  postgresShard,
   validationShard,
   validationShards,
 } from './ci-test-partitions.mjs';
@@ -15,26 +17,50 @@ export const integrationShards = {
   'tenant-workbench-browser': [
     ...layoutShards,
     'standalone',
-    'companions',
     'mixed',
     'tenant-admin',
     'postgres',
+    'postgres-b',
   ],
-  'developer-bootstrap': ['setup', 'dispatch', 'schedules', 'business'],
+  'developer-bootstrap': [
+    'setup',
+    'dispatch',
+    'dispatch-b',
+    'schedules',
+    'business',
+  ],
 };
+const previousBrowserShards = [
+  ...layoutShards,
+  'standalone',
+  'companions',
+  'mixed',
+  'tenant-admin',
+  'postgres',
+];
 const originalBrowserShards = ['layout', 'standalone', 'mixed', 'postgres'];
+const previousBootstrapShards = ['setup', 'dispatch', 'schedules', 'business'];
 export function shardsForGate(gate, job) {
-  const steps = job?.steps ?? [];
-  if (
-    gate === 'validate' &&
-    !steps.some((step) => step.name === 'Require successful validate shards')
-  )
+  const names = (job?.steps ?? []).map((step) => step.name);
+  if (gate === 'validate') {
+    if (names.includes('Verify complete validate partitions'))
+      return validationShards;
+    if (names.includes('Require successful validate shards'))
+      return ['native', 'unit-1', 'unit-2', 'unit-3'];
     return undefined;
-  if (
-    gate === 'tenant-workbench-browser' &&
-    !steps.some((step) => step.name === 'Verify complete browser partitions')
-  )
+  }
+  if (gate === 'tenant-workbench-browser') {
+    if (names.includes('Verify complete browser and PostgreSQL partitions'))
+      return integrationShards[gate];
+    if (names.includes('Verify complete browser partitions'))
+      return previousBrowserShards;
     return originalBrowserShards;
+  }
+  if (
+    gate === 'developer-bootstrap' &&
+    !names.includes('Verify complete bootstrap partitions')
+  )
+    return previousBootstrapShards;
   return integrationShards[gate];
 }
 
@@ -49,7 +75,7 @@ const batchRecords = [
   'vitest.json',
 ];
 const batchDirectory =
-  /^(?:explicit|browser(?:\+db)?|db|native|unit-[123]|layout)-[\w-]+$/;
+  /^(?:explicit|browser(?:\+db)?|db|dispatch|native|unit(?:-[123])?|layout)-[\w-]+$/;
 const shardRecords = [
   'shard-before.json',
   'shard-source.json',
@@ -177,6 +203,30 @@ export function verifyLayoutPartitions(attempt, files) {
   }
 }
 
+export function verifyDatabasePartitions(gate, attempt, files, inventory) {
+  const postgres = gate === 'tenant-workbench-browser';
+  const group = postgres ? 'db' : 'dispatch';
+  const partitionFor = postgres ? postgresShard : dispatchShard;
+  const planned = postgres ? inventory.additions.db : inventory.files;
+  const shards = postgres
+    ? ['postgres', 'postgres-b']
+    : ['dispatch', 'dispatch-b'];
+  for (const shard of shards) {
+    const batches = batchesForShard(gate, shard, attempt, files)
+      .map((prefix) => files[prefix + 'batch.json'])
+      .filter((batch) => batch?.group === group);
+    const expected = planned.filter((file) => partitionFor(file) === shard);
+    if (
+      batches.length !== 1 ||
+      !expected.length ||
+      batches[0].shard !== shard ||
+      batches[0].partial ||
+      JSON.stringify(batches[0].expected) !== JSON.stringify(expected)
+    )
+      throw Error('Incomplete database partition: ' + shard);
+  }
+}
+
 if (
   process.argv[1] &&
   pathToFileURL(process.argv[1]).href === import.meta.url
@@ -251,15 +301,17 @@ if (
           throw Error('Incomplete or mismatched CI shard batch: ' + prefix);
       }
     }
-    if (gate === 'tenant-workbench-browser')
-      verifyLayoutPartitions(Number(attempt), files);
+    const inventory = JSON.parse(
+      readFileSync(join(root, 'inventory.json'), 'utf8'),
+    );
+    if (inventory.head !== head)
+      throw Error('Mismatched test inventory source');
     if (gate === 'validate') {
-      const inventory = JSON.parse(
-        readFileSync(join(root, 'inventory.json'), 'utf8'),
-      );
-      if (inventory.head !== head)
-        throw Error('Mismatched validate inventory source');
       verifyValidationPartitions(Number(attempt), files, inventory.files);
+    } else {
+      if (gate === 'tenant-workbench-browser')
+        verifyLayoutPartitions(Number(attempt), files);
+      verifyDatabasePartitions(gate, Number(attempt), files, inventory);
     }
   }
 }
