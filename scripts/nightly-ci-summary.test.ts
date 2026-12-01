@@ -791,6 +791,35 @@ it('schedules the four gates with all test shards and preserves push/PR baseline
   expect(summary.jobs.summarize.steps.at(-1).if).toBe('always()');
 });
 
+it('runs the evidence verifier only after every prerequisite succeeded', () => {
+  const workflow = parse(readFileSync('.github/workflows/ci.yml', 'utf8'));
+  for (const gate of gates.filter((gate) => gate !== 'compose-smoke')) {
+    const step = workflow.jobs[gate].steps.find((item: { run?: string }) =>
+      item.run?.includes('node scripts/ci-shard-evidence.mjs'),
+    );
+    const successful = Object.fromEntries(
+      Object.keys(step.env).map((key) => [key, 'success']),
+    );
+    const run = (results: Record<string, string>) =>
+      spawnSync(
+        'bash',
+        ['-e', '-c', `node() { echo verifier; }\n${step.run}`],
+        {
+          env: { ...process.env, ...results },
+          encoding: 'utf8',
+        },
+      );
+    for (const key of Object.keys(successful)) {
+      const result = run({ ...successful, [key]: 'failure' });
+      expect(result.status, `${gate}: ${key}`).toBe(1);
+      expect(result.stdout).toBe('');
+    }
+    const result = run(successful);
+    expect(result.status).toBe(0);
+    expect(result.stdout.trim()).toBe('verifier');
+  }
+});
+
 it('keeps the quality registry and public Host fixtures on the native shard', () => {
   for (const scenario of qualityRegressionScenarios) {
     if (scenario.group !== 'native') continue;

@@ -242,6 +242,10 @@ export const inspectRepositoryCi: RepositoryCiInspector = async (
           workspace!,
           'Build workspace production dependencies',
         ) ||
+        !successfulStep(
+          workspace!,
+          'Verify workspace build source before archiving',
+        ) ||
         !successfulStep(web, 'Build production Web package') ||
         !successfulStep(web, 'Inventory actual production build outputs')
       )

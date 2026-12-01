@@ -243,7 +243,10 @@ function shardJobs(
     name,
     steps: (name === 'ci-build-inputs'
       ? topology === 'current'
-        ? ['Build workspace production dependencies']
+        ? [
+            'Build workspace production dependencies',
+            'Verify workspace build source before archiving',
+          ]
         : [
             'Build all workspace production packages',
             'Inventory actual production build outputs',
@@ -328,6 +331,7 @@ describe('original CI identity and complete build receipts', () => {
   );
   it.each([
     ['ci-build-inputs', 'Build workspace production dependencies'],
+    ['ci-build-inputs', 'Verify workspace build source before archiving'],
     ['tenant-workbench-browser / mixed', 'Build production Web package'],
     [
       'tenant-workbench-browser / mixed',

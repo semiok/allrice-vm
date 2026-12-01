@@ -387,7 +387,10 @@ jobs:
           MIXED: ${{ needs.tenant-workbench-mixed.result }}
           PLAN: ${{ needs.ci-test-plan.result }}
         run: |
-          test "$RESULT" = success && test "$PRIORITY" = success && test "$MIXED" = success && test "$PLAN" = success
+          test "$RESULT" = success
+          test "$PRIORITY" = success
+          test "$MIXED" = success
+          test "$PLAN" = success
           node scripts/ci-shard-evidence.mjs "$GITHUB_JOB" "$GITHUB_RUN_ATTEMPT"
       - name: Record complete original CI gate
         run: node scripts/acceptance/platform/repository-ci.mjs finish --capture=.local/repository-ci/source.json --output=.local/repository-ci/receipt.json
@@ -418,11 +421,17 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
+      - name: Capture workspace build source before install
+        run: node scripts/acceptance/platform/repository-ci.mjs capture --output="$RUNNER_TEMP/ci-build-before.json"
       - run: pnpm install --frozen-lockfile
       - name: Build workspace production dependencies
         run: |
           pnpm -r --filter './apps/*' --filter './packages/*' --filter '!@allrice/web' --if-present run build
           test ! -e apps/web/.next/BUILD_ID
+      - name: Verify workspace build source before archiving
+        run: |
+          node scripts/acceptance/platform/repository-ci.mjs capture --output="$RUNNER_TEMP/ci-build-after.json"
+          cmp "$RUNNER_TEMP/ci-build-before.json" "$RUNNER_TEMP/ci-build-after.json"
       - name: Archive installed workspace and build outputs
         run: bash scripts/ci-build-inputs.sh pack
         env:
@@ -689,7 +698,8 @@ jobs:
           RESULT: ${{ needs.validate-tests.result }}
           PLAN: ${{ needs.ci-test-plan.result }}
         run: |
-          test "$RESULT" = success && test "$PLAN" = success
+          test "$RESULT" = success
+          test "$PLAN" = success
           node scripts/ci-shard-evidence.mjs "$GITHUB_JOB" "$GITHUB_RUN_ATTEMPT"
       - name: Record complete original CI gate
         if: needs.pr-scope.outputs.mode == 'full'
@@ -1036,7 +1046,9 @@ jobs:
           PRIORITY: ${{ needs.developer-bootstrap-priority.result }}
           PLAN: ${{ needs.ci-test-plan.result }}
         run: |
-          test "$RESULT" = success && test "$PRIORITY" = success && test "$PLAN" = success
+          test "$RESULT" = success
+          test "$PRIORITY" = success
+          test "$PLAN" = success
           node scripts/ci-shard-evidence.mjs "$GITHUB_JOB" "$GITHUB_RUN_ATTEMPT"
       - name: Record complete original CI gate
         run: node scripts/acceptance/platform/repository-ci.mjs finish --capture=.local/repository-ci/source.json --output=.local/repository-ci/receipt.json
