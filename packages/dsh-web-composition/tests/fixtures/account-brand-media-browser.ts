@@ -213,6 +213,9 @@ export async function exerciseAccountBrandMedia({
   await page.getByLabel('发布时间').fill(planned);
   await dialog.getByRole('button', { name: '保存排期' }).click();
   await workspace.getByText('排期已保存。', { exact: true }).waitFor();
+  await dialog.waitFor({ state: 'hidden' });
+  // The public main slot handles Escape when it owns keyboard focus.
+  await workspace.getByRole('button', { name: '返回聊天' }).focus();
   await page.keyboard.press('Escape');
   await workspace.waitFor({ state: 'hidden' });
   expect(await editor.innerHTML()).toBe(before);
