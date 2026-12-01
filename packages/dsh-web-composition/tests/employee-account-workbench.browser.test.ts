@@ -2085,6 +2085,23 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 .optional(),
             }),
           });
+          const binaryPreviewReply = z.object({
+            attachments: z.tuple([
+              z.object({
+                path: z.tuple([z.literal('data')]),
+                codec: z.literal('bytes'),
+                part: z.string().min(1),
+              }),
+            ]),
+            result: z.object({
+              ok: z.literal(true),
+              value: z.object({
+                bytes: z.int().nonnegative(),
+                offset: z.int().nonnegative(),
+                eof: z.boolean(),
+              }),
+            }),
+          });
           async function recordRpc(
             { endpoint, envelope }: { endpoint: string; envelope: string },
             status: number,
@@ -2112,25 +2129,37 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             if (status !== 200) return;
             // Read the exact bytes sent to Chromium. CDP may discard a body
             // after a navigation even though this HTTP reply completed.
-            let metadata: string;
+            let wireEnvelope: unknown;
             if (contentType.startsWith('multipart/form-data; boundary=')) {
               const form = await new Response(new Uint8Array(bytes), {
                 headers: { 'content-type': contentType },
               }).formData();
               const header = form.get('metadata');
-              const attachment = form.get('bytes-0');
+              wireEnvelope =
+                typeof header === 'string' ? JSON.parse(header) : null;
+              const binary = binaryPreviewReply.safeParse(wireEnvelope);
+              if (endpoint !== 'workspaceFiles/readBytes' || !binary.success) {
+                call.wireFailure = 'bad-attachment';
+                return;
+              }
+              const attachment = form.get(binary.data.attachments[0].part);
+              const { bytes: total, offset, eof } = binary.data.result.value;
+              const range = request.payload.args.options.range;
               if (
-                endpoint !== 'workspaceFiles/readBytes' ||
-                typeof header !== 'string' ||
                 !(attachment instanceof Blob) ||
-                attachment.size === 0
+                offset !== (range?.offset ?? 0) ||
+                attachment.size >
+                  Math.min(
+                    range?.length ?? total,
+                    Math.max(0, total - offset),
+                  ) ||
+                eof !== offset + attachment.size >= total
               ) {
                 call.wireFailure = 'bad-attachment';
                 return;
               }
-              metadata = header;
-            } else metadata = bytes.toString('utf8');
-            const reply = recordReply.safeParse(JSON.parse(metadata));
+            } else wireEnvelope = JSON.parse(bytes.toString('utf8'));
+            const reply = recordReply.safeParse(wireEnvelope);
             if (!reply.success) call.wireFailure = 'bad-envelope';
             else if (!reply.data.result.ok)
               call.wireFailure = reply.data.result.error?.code;
