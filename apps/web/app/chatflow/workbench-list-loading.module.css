@@ -4,6 +4,6 @@
 .loading > div {
   height: 52px;
   margin: 12px 0;
-  border-radius: 8px;
+  border-radius: var(--dsw-radius-sm);
   background: var(--ar-surface-subtle);
 }
