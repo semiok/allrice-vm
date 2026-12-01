@@ -192,6 +192,11 @@ export function EmployeeSidebarView({
       {groups.map((group) => {
         const employee = employeeChoice(workspace, group.key);
         const profile = employeeChoiceProfile(workspace, group.key);
+        const hasDetails = !!(
+          employee?.instanceId ||
+          profile ||
+          group.sessionCount
+        );
         const color = employee?.currentVersion.manifest.appearance?.accentColor;
         const accent = employeeAccent(group.label, color);
         const history = sessions.filter(
@@ -274,7 +279,7 @@ export function EmployeeSidebarView({
                       {session.title}
                     </Button>
                   ))}
-                  {onDetails && (profile || group.sessionCount > 0) && (
+                  {onDetails && hasDetails && (
                     <Button
                       size="sm"
                       type="button"
@@ -359,7 +364,7 @@ export function EmployeeSidebarView({
                     </Button>
                   </Tooltip>
                 )}
-                {onDetails && (profile || group.sessionCount > 0) && (
+                {onDetails && hasDetails && (
                   <Button
                     size="sm"
                     type="button"
