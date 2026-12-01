@@ -7,6 +7,7 @@ import {
 import type { EmployeeAccountWorkbenchPort } from '../../../../packages/dsh-web-composition/src/employee-account-workbench';
 import type { AccountDocumentTransport } from './account-workbench-transport';
 import { createAccountDirectory } from './account-workbench-directory';
+import { findAccountWorkbenchRoot } from './account-workbench';
 import {
   accountFramePrefix,
   accountFrameSchema,
@@ -60,6 +61,7 @@ export function createAccountWorkbenchBrowser(
   let socket: WebSocket | undefined;
   let closed: Promise<void> | undefined;
   let scheduleRead = 0;
+  let initialRestoration = true;
   let restoreVisibility: (() => void) | undefined;
   let reconnectCheck: AbortController | undefined;
 
@@ -214,6 +216,7 @@ export function createAccountWorkbenchBrowser(
     },
     openThread,
     onSelectionCommitted(selection, replace) {
+      initialRestoration = false;
       const url = new URL(location.href);
       url.search = new URLSearchParams(
         Object.entries(selection).filter(
@@ -288,6 +291,46 @@ export function createAccountWorkbenchBrowser(
     }
   }
 
+  function nameRestoredSession(envelope: string) {
+    if (!initialRestoration) return envelope;
+    const candidate = dEntryNativeRequestEnvelope.safeParse(
+      JSON.parse(envelope),
+    );
+    if (!candidate.success || candidate.data.method !== 'session/create')
+      return envelope;
+    const { args } = candidate.data.payload;
+    const restored = args.request;
+    if (
+      !restored ||
+      typeof restored !== 'object' ||
+      Array.isArray(restored) ||
+      'cwd' in restored ||
+      'sessionId' in restored
+    )
+      return envelope;
+    const root = findAccountWorkbenchRoot(
+      directory.principal,
+      directory.getDirectory(),
+      bootstrap.initial,
+    );
+    if (!root) return envelope;
+    // rc.2 can ask for a new default blank when browser storage is absent.
+    // An admitted account document already has a root, so restore that ID.
+    return JSON.stringify({
+      ...candidate.data,
+      payload: {
+        args: {
+          ...args,
+          request: {
+            ...restored,
+            workspaceId: root.target.nativeWorkspaceId,
+            sessionId: root.target.nativeSessionId,
+          },
+        },
+      },
+    });
+  }
+
   const profileTransport: AccountDocumentTransport = {
     transport: {
       fetch(input, init) {
@@ -305,7 +348,13 @@ export function createAccountWorkbenchBrowser(
           return readScheduleCatalog(init.body, init.signal);
         return request(
           'rpc',
-          { endpoint: endpoint.data, envelope: init.body },
+          {
+            endpoint: endpoint.data,
+            envelope:
+              endpoint.data === 'session/create'
+                ? nameRestoredSession(init.body)
+                : init.body,
+          },
           init.signal,
         );
       },
