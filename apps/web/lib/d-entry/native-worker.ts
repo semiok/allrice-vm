@@ -1,3 +1,4 @@
+import { addAbortListener } from 'node:events';
 import {
   ApiErrorSchema,
   accountAttachmentBinary,
@@ -110,6 +111,7 @@ export function requestAccountWorkbench(
   operation:
     | 'bootstrap'
     | 'first-entry'
+    | 'prepare'
     | 'select'
     | 'rpc'
     | 'bundle'
@@ -119,23 +121,74 @@ export function requestAccountWorkbench(
     | 'session-change',
   fields: Record<string, unknown>,
 ) {
-  input.signal.throwIfAborted();
-  return requestWorker(
-    input.signal,
-    new URL('/internal/d-entry/account/' + operation, workerBase()),
-    {
-      method: 'POST',
-      headers: {
-        authorization: 'Bearer ' + input.token,
-        'content-type': 'application/json',
-      },
-      body: JSON.stringify({
-        ...fields,
-        organizationId: input.context.organizationId,
-      }),
-    },
-    { short: operation === 'first-entry', allowExpired: operation === 'rpc' },
+  const preparation =
+    operation === 'prepare' ||
+    (operation === 'first-entry' && fields.phase === 'prepare');
+  if (!preparation) input.signal.throwIfAborted();
+  const target = new URL(
+    '/internal/d-entry/account/' + operation,
+    workerBase(),
   );
+  const init = {
+    method: 'POST',
+    headers: {
+      authorization: 'Bearer ' + input.token,
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({
+      ...fields,
+      organizationId: input.context.organizationId,
+    }),
+  };
+  if (preparation) {
+    // Once the Web entry has sent the admitted request, a tab disconnect or a
+    // short status deadline ends only the observer. The Worker can still
+    // verify its authority and take ownership of the physical startup.
+    const upstream = requestWorker(
+      AbortSignal.timeout(prewarmHttpTimeoutMs),
+      target,
+      init,
+    );
+    const observing = AbortSignal.any([
+      input.signal,
+      AbortSignal.timeout(4_000),
+    ]);
+    return new Promise<Response>((resolve, reject) => {
+      const listener = addAbortListener(observing, () => {
+        reject(
+          new DEntryDependencyUnavailable('native-route', {
+            cause: observing.reason,
+          }),
+        );
+      });
+      void upstream
+        .then(async (response) => {
+          if (observing.aborted) {
+            await response.body?.cancel().catch(() => {});
+            return;
+          }
+          // This short endpoint returns a small, complete JSON acknowledgement.
+          // Keep the observer deadline until the response body has arrived.
+          const bytes = await response.arrayBuffer();
+          if (!observing.aborted)
+            resolve(
+              new Response(bytes, {
+                status: response.status,
+                headers: { 'content-type': 'application/json' },
+              }),
+            );
+        })
+        .catch(reject)
+        .finally(() => listener[Symbol.dispose]());
+    });
+  }
+  return requestWorker(input.signal, target, init, {
+    timeoutMs:
+      operation === 'bootstrap' || operation === 'first-entry'
+        ? 4_000
+        : undefined,
+    allowExpired: operation === 'rpc',
+  });
 }
 
 export function requestAccountAttachment(
@@ -193,14 +246,20 @@ async function requestWorker(
   signal: AbortSignal,
   url: URL,
   init: RequestInit,
-  options: { short?: boolean; allowExpired?: boolean } = {},
+  options: {
+    short?: boolean;
+    timeoutMs?: number | undefined;
+    allowExpired?: boolean;
+  } = {},
 ) {
+  const timeoutMs =
+    options.timeoutMs ?? (options.short ? prewarmHttpTimeoutMs : undefined);
   const response = await fetch(url, {
     ...init,
     redirect: 'error',
     cache: 'no-store',
-    signal: options.short
-      ? AbortSignal.any([signal, AbortSignal.timeout(prewarmHttpTimeoutMs)])
+    signal: timeoutMs
+      ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
       : signal,
   }).catch((error) => {
     signal.throwIfAborted();
