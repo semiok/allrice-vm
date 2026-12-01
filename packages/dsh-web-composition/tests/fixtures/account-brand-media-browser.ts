@@ -17,6 +17,9 @@ import {
 import { GET as context } from '../../../../apps/web/app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/workspace/context/route';
 import { GET as events } from '../../../../apps/web/app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/workspace/events/route';
 import { POST as upload } from '../../../../apps/web/app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/workspace/files/route';
+import { GET as fileInfo } from '../../../../apps/web/app/api/v1/workbench/files/[id]/route';
+import { GET as readScenes } from '../../../../apps/web/app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/scene-skills/route';
+import { GET as readSkills } from '../../../../apps/web/app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/skills/route';
 import { GET as preview } from '../../../../apps/web/app/api/v1/workbench/files/[id]/preview/route';
 import { GET as download } from '../../../../apps/web/app/api/v1/workbench/files/[id]/download/route';
 
@@ -28,14 +31,14 @@ export async function serveAccountBrandMedia(
   outgoing: ServerResponse,
 ) {
   const panel =
-    /^\/api\/v1\/d-entry\/panels\/([^/]+)\/(modules|brand-media(?:\/workspace(?:\/(?:context|events|files))?)?)$/.exec(
+    /^\/api\/v1\/d-entry\/panels\/([^/]+)\/(modules|scene-skills|skills|brand-media(?:\/workspace(?:\/(?:context|events|files))?)?)$/.exec(
       url.pathname,
     );
   const catalog = /^\/api\/v1\/employee-instances\/([^/]+)\/modules$/.exec(
     url.pathname,
   );
   const file =
-    /^\/api\/v1\/workbench\/files\/([^/]+)\/(preview|download)$/.exec(
+    /^\/api\/v1\/workbench\/files\/([^/]+)(?:\/(preview|download))?$/.exec(
       url.pathname,
     );
   if (!panel && !catalog && !file) return false;
@@ -67,6 +70,10 @@ export async function serveAccountBrandMedia(
             request,
             route,
           );
+        case 'scene-skills':
+          return readScenes(request, route);
+        case 'skills':
+          return readSkills(request, route);
         case 'brand-media':
           return readBrandMedia(request, route);
         case 'brand-media/workspace/context':
@@ -84,7 +91,14 @@ export async function serveAccountBrandMedia(
     }
     const route = { params: Promise.resolve({ id: (catalog ?? file)![1]! }) };
     if (catalog) return readCatalog(request, route);
-    return (file![2] === 'preview' ? preview : download)(request, route);
+    switch (file![2]) {
+      case 'preview':
+        return preview(request, route);
+      case 'download':
+        return download(request, route);
+      default:
+        return fileInfo(request, route);
+    }
   };
   const response = await dispatch();
   if (active.signal.aborted) {
