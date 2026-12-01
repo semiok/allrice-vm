@@ -1661,7 +1661,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               const controlled = modelCarrier!.mux({
                 ...socket,
                 incoming: ownedFrames,
-                async send(text) {
+                async send(text, assertObserved) {
                   const frame = JSON.parse(text);
                   const value = frame.value;
                   if (
@@ -1680,7 +1680,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     )
                       localeRevisions.push(value.args[1]);
                   }
-                  await send(text);
+                  await send(text, assertObserved);
                 },
               });
               void controlled.catch(() => {});
@@ -2117,7 +2117,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           );
           await page.keyboard.type('exit');
           await page.keyboard.press('Enter');
-          const terminalTab = page.getByRole('tab', { name: /^终端/ });
+          const terminalTab = page.getByRole('tab', { selected: true });
           await terminalTab
             .getByRole('button', { name: '关闭', exact: true })
             .click();
