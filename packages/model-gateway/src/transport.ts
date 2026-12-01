@@ -203,6 +203,7 @@ export function createMeteredTransport(options: {
   ): Promise<void>;
   onPredispatchFailure?: ModelPredispatchFailure;
   observeModelDelivery?(signal: AbortSignal): Promise<void>;
+  canDispatchModel?(): boolean;
   activate(): Promise<void>;
 }) {
   const controller = new AbortController();
@@ -487,41 +488,57 @@ export function createMeteredTransport(options: {
             // after obtaining the socket. It writes neither headers nor body
             // while the first nonempty chunk is withheld.
             await waitForWire(nativeClose.headersReady, sending, requestSignal);
-            if (!refreshing)
-              await options.observeModelDelivery?.(requestSignal);
-            await options.withContextCurrent(
-              requestSignal,
-              authority,
-              (transaction) => {
-                const writeFirst = async (active: AbortSignal) => {
-                  active.throwIfAborted();
-                  authority?.assertCurrent();
-                  if (authorized)
-                    throw new ModelGatewayError('AUTHORIZATION_DENIED');
-                  authorized = true;
-                  releaseBody();
-                  try {
-                    await waitForWire(
-                      nativeClose.bodyWritten,
-                      sending,
-                      AbortSignal.any([active, AbortSignal.timeout(3000)]),
-                    );
-                  } catch (error) {
-                    // Stop the wire before unwinding the SQL locks.
-                    contextStop.abort(error);
-                    throw error;
-                  }
-                };
-                if (!scheduled) return writeFirst(requestSignal);
-                if (!options.withScheduledDispatch)
-                  throw new ModelGatewayError('AUTHORIZATION_DENIED');
-                return options.withScheduledDispatch(
-                  requestSignal,
-                  writeFirst,
-                  transaction,
+            const proofPending = Error('D_ENTRY_FOLLOW_AUTHORITY_PENDING');
+            const writeFirst = async (active: AbortSignal) => {
+              active.throwIfAborted();
+              if (options.canDispatchModel?.() === false) throw proofPending;
+              authority?.assertCurrent();
+              if (authorized)
+                throw new ModelGatewayError('AUTHORIZATION_DENIED');
+              authorized = true;
+              releaseBody();
+              try {
+                await waitForWire(
+                  nativeClose.bodyWritten,
+                  sending,
+                  AbortSignal.any([active, AbortSignal.timeout(3000)]),
                 );
-              },
-            );
+              } catch (error) {
+                // Stop the wire before unwinding the SQL locks.
+                contextStop.abort(error);
+                throw error;
+              }
+            };
+            for (let retry = false; ; retry = true) {
+              await options.observeModelDelivery?.(requestSignal);
+              try {
+                await options.withContextCurrent(
+                  requestSignal,
+                  authority,
+                  (transaction) => {
+                    if (!scheduled) return writeFirst(requestSignal);
+                    if (!options.withScheduledDispatch)
+                      throw new ModelGatewayError('AUTHORIZATION_DENIED');
+                    return options.withScheduledDispatch(
+                      requestSignal,
+                      writeFirst,
+                      transaction,
+                    );
+                  },
+                );
+                break;
+              } catch (error) {
+                // A pending delivery proof is retried once after the locked
+                // grant rolls back. Once body release begins, never retry.
+                if (
+                  retry ||
+                  error !== proofPending ||
+                  authorized ||
+                  nativeClose.wroteBody
+                )
+                  throw error;
+              }
+            }
             if (!nativeClose.wroteBody)
               throw new ModelGatewayError('AUTHORIZATION_DENIED');
             dispatched = true;
@@ -538,6 +555,8 @@ export function createMeteredTransport(options: {
         } else {
           if (scheduled) throw new ModelGatewayError('UNSUPPORTED_UPSTREAM');
           requestSignal.throwIfAborted();
+          if (!refreshing && options.canDispatchModel?.() === false)
+            throw Error('D_ENTRY_FOLLOW_AUTHORITY_PENDING');
           authority?.assertCurrent();
           dispatched = true;
           response = await send(dispatchInit);
@@ -687,18 +706,25 @@ export function createMeteredTransport(options: {
       } catch (error) {
         if (!dispatched)
           options.onPredispatchFailure?.(registrationStage, error);
-        // A rejected fetch before response headers is not itself proof that
-        // the dispatched request stopped. Use the same real native close facts
-        // as the reader path; keep unknown wire facts and its exact slot.
-        if (dispatched && !transportJoined) {
-          transportJoined = await confirmedClose();
+        // A held first write can already own a socket when refused. A fetch
+        // rejection proves neither that socket nor a dispatched request joined.
+        const refusedSocket =
+          !dispatched && !!contextStop && nativeClose.attachedSocket;
+        const mustJoin = dispatched || refusedSocket;
+        if (mustJoin && !transportJoined) {
+          transportJoined = refusedSocket
+            ? await nativeClose.waitForSettlement(
+                AbortSignal.timeout(3_000),
+                true,
+              )
+            : await confirmedClose();
           if (!transportJoined) {
             closureKnown = false;
             ledgerFailure ??= error;
           }
         }
         await finish(
-          dispatched && !transportJoined
+          mustJoin && !transportJoined
             ? 'unknown'
             : callerSignal.aborted
               ? 'canceled'

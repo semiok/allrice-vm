@@ -6,7 +6,9 @@ type RequestClose = {
   complete: boolean;
   socket?: Socket;
   settled: Promise<void>;
+  closed: Promise<void>;
   onSettled(): void;
+  onSocketClose(): void;
   onHeaders(): void;
   onBody(): void;
 };
@@ -34,12 +36,21 @@ export function installNativeCloseObserver(): () => void {
     const settled = new Promise<void>((resolve) => {
       onSettled = resolve;
     });
+    let onClosed!: () => void;
+    const closed = new Promise<void>((resolve) => {
+      onClosed = resolve;
+    });
     // Wire admission attaches only to the first native request in this
     // exact fetch. Native close still follows every observed request.
     const entry = {
       complete: false,
       settled,
+      closed,
       onSettled,
+      onSocketClose() {
+        onClosed();
+        onSettled();
+      },
       onHeaders: observation.requests.size ? () => {} : observation.onHeaders,
       onBody: observation.requests.size ? () => {} : observation.onBody,
     };
@@ -52,8 +63,8 @@ export function installNativeCloseObserver(): () => void {
     if (!entry) return;
     entry.socket = socket;
     entry.onHeaders();
-    if (socket.closed) entry.onSettled();
-    else socket.once('close', entry.onSettled);
+    if (socket.closed) entry.onSocketClose();
+    else socket.once('close', entry.onSocketClose);
   };
   const onBody = (message: unknown) => {
     requests.get((message as { request: object }).request)?.onBody();
@@ -87,9 +98,13 @@ export function observeNativeClose() {
     markWritten = resolve;
   });
   let wroteBody = false;
+  let attachedSocket = false;
   const observation: Observation = {
     requests: new Map(),
-    onHeaders: markReady,
+    onHeaders() {
+      attachedSocket = true;
+      markReady();
+    },
     onBody() {
       wroteBody = true;
       markWritten();
@@ -100,6 +115,9 @@ export function observeNativeClose() {
     bodyWritten,
     get wroteBody() {
       return wroteBody;
+    },
+    get attachedSocket() {
+      return attachedSocket;
     },
     run<T>(operation: () => T): T {
       return dispatches.run(observation, operation);
@@ -117,15 +135,18 @@ export function observeNativeClose() {
     },
     /** A null Web body may be available at headers before the actual HTTP
      * response ends. Join its raw completion or confirmed cancellation. */
-    async waitForSettlement(signal: AbortSignal): Promise<boolean> {
+    async waitForSettlement(
+      signal: AbortSignal,
+      requireClose = false,
+    ): Promise<boolean> {
       if (!observation.requests.size) return false;
       for (const entry of observation.requests.values()) {
-        if (entry.complete) continue;
+        if (entry.complete && !requireClose) continue;
         if (!entry.socket || signal.aborted) return false;
         const known = await new Promise<boolean>((resolve) => {
           const abort = () => resolve(false);
           signal.addEventListener('abort', abort, { once: true });
-          void entry.settled.then(() => {
+          void (requireClose ? entry.closed : entry.settled).then(() => {
             signal.removeEventListener('abort', abort);
             resolve(true);
           });
@@ -137,7 +158,7 @@ export function observeNativeClose() {
     dispose() {
       for (const [request, entry] of observation.requests) {
         requests.delete(request);
-        entry.socket?.off('close', entry.onSettled);
+        entry.socket?.off('close', entry.onSocketClose);
       }
       observation.requests.clear();
     },

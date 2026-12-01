@@ -22,12 +22,13 @@ import { join } from 'node:path';
 import { zstdDecompressSync } from 'node:zlib';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { createProductionCodexRuntime } from './production-codex-runtime.js';
-import { openFollowAuthority } from '../d-entry/follow-authority.js';
+import { openAccountStreamAuthority } from '../d-entry/account-stream-authority.js';
 
 const state = vi.hoisted(() => ({
   settings: vi.fn<typeof readPlatformModelSettings>(),
   statementTimeout: vi.fn(async () => []),
   endSlotRead: vi.fn(async () => {}),
+  subscribe: vi.fn(),
   subscription:
     vi.fn<
       (
@@ -51,6 +52,7 @@ vi.mock('@allrice/database', () => ({
             )) as typeof state.subscription),
   }),
   readPlatformModelSettings: state.settings,
+  subscribeDEntryScopedChanges: state.subscribe,
 }));
 vi.mock('../codex-subscription-home.js', () => ({
   codexSubscriptionHome: () => state.home,
@@ -626,12 +628,17 @@ it('refuses to register retired Codex IDs as new scoped routes', async () => {
 
 it.each([
   'stream',
+  'stream-renewal-before-fix',
+  'stream-renewal',
   'memory',
+  'memory-slow-first-proof-before-fix',
+  'memory-slow-first-proof',
+  'memory-renewal-under-first-write-lock',
   'memory-logout',
   'memory-logout-settled',
   'memory-logout-notify-delayed',
 ] as const)(
-  'does not expire account delivery while preparing the first real Codex %s request',
+  'keeps account delivery fenced through preparation and authorization renewal for real Codex %s',
   async (kind) => {
     const marker = 'synthetic account memory index';
     const held = deferred();
@@ -639,6 +646,17 @@ it.each([
     const accountWrite = deferred();
     const releaseAccountWrite = deferred();
     const gateJoined = deferred();
+    const renewing = deferred();
+    const releaseRenewal = deferred();
+    const pendingDelivery = deferred();
+    const wireRolledBack = deferred();
+    const releaseRollback = deferred();
+    const retryWire = kind === 'memory-renewal-under-first-write-lock';
+    const oldRenewal = kind === 'stream-renewal-before-fix';
+    const oldFirstProof = kind === 'memory-slow-first-proof-before-fix';
+    const legacy = oldRenewal || oldFirstProof;
+    const slowRenewal = kind === 'stream-renewal' || oldRenewal;
+    const memory = kind !== 'stream' && !slowRenewal;
     const delayedNotice = kind === 'memory-logout-notify-delayed';
     const revokes =
       kind === 'memory-logout' ||
@@ -646,6 +664,7 @@ it.each([
       delayedNotice;
     let change: (() => void) | undefined;
     let revoked = false;
+    let wireGrants = 0;
     const access = [
       'fixture',
       Buffer.from(
@@ -665,11 +684,11 @@ it.each([
           encoding === 'zstd' ? zstdDecompressSync(body) : body
         ).toString();
         expect(JSON.parse(text)).toMatchObject({ model: 'gpt-6.2-sol' });
-        expect(text.includes(marker)).toBe(kind !== 'stream');
+        expect(text.includes(marker)).toBe(memory);
         // Both direct and context-gated dispatch observe authority before SSE.
         expect(verify).toHaveBeenCalled();
       },
-      ...(revokes && {
+      ...((revokes || slowRenewal) && {
         async beforeSse() {
           held.resolve();
           await releaseResponse.promise;
@@ -705,15 +724,36 @@ it.each([
       return host.llm.prepareCall(config, signal);
     };
     const stopped = controller();
-    let observed: ReturnType<typeof openFollowAuthority> | undefined;
+    let deliveryLifetime: AbortSignal | undefined;
+    let observed: ReturnType<typeof openAccountStreamAuthority> | undefined;
+    let canDispatch: (() => boolean) | undefined;
+    let checks = 0;
     const verify = vi.fn(async (signal: AbortSignal) => {
       // A follow read cannot finish while this retained Host's proof read is
       // held. The real 950 ms delivery deadline used to abort before intent.
       if (inPreparation) await completePreparation.promise;
+      checks++;
+      if ((slowRenewal || retryWire) && checks === 2) {
+        renewing.resolve();
+        await releaseRenewal.promise;
+      }
+      if ((kind === 'memory-slow-first-proof' || oldFirstProof) && checks === 1)
+        await delay(1_050, undefined, { signal });
       signal.throwIfAborted();
       if (revoked) throw Error('D_ENTRY_AUTHORITY_DISCONNECTED');
     });
     const call = modelBinding();
+    state.subscribe.mockImplementationOnce(
+      async (_identity, _login, _signal, notified: () => void) => {
+        change = notified;
+        return {
+          close() {},
+          async throughCommit(active: AbortSignal) {
+            active.throwIfAborted();
+          },
+        };
+      },
+    );
     const gateway = await gatewayFixture({
       binding: {
         ...call,
@@ -729,9 +769,13 @@ it.each([
         host.scopeStream,
       ),
       authority: {
-        openDelivery() {
+        openDelivery(_binding, lifetime) {
+          deliveryLifetime = lifetime;
           return {
             signal: stopped.signal,
+            canDispatch() {
+              return canDispatch?.() ?? false;
+            },
             async close() {
               const lease = await observed?.catch(() => undefined);
               await lease?.close();
@@ -739,47 +783,59 @@ it.each([
           };
         },
         async assertDeliveryObserved(_binding, signal) {
-          observed ??= openFollowAuthority(
+          observed ??= openAccountStreamAuthority(
             {
-              subscribe(listener) {
-                change = listener;
-                return () => {
-                  change = undefined;
-                };
-              },
-              async observeThroughCommit(active) {
-                active.throwIfAborted();
-              },
+              organizationId: call.vm.organizationId,
+              workspaceId: call.context.workspaceId!,
+              personId: call.vm.personId,
+              employeeInstanceId: call.employeeInstanceId,
+              employeeVersionId: call.employeeRelease,
+              employeeRevision: 1,
+              threadId: call.allriceThreadRef,
             },
-            signal,
+            call.context.sessionId,
+            deliveryLifetime!,
             verify,
-            {
-              refreshMs: 650,
-              expiresMs: 950,
-              lost: (error) => stopped.abort(error),
-            },
+            (error) => stopped.abort(error),
+            legacy ? undefined : { modelDelivery: true },
           );
           const lease = await observed;
+          if (slowRenewal && lease.pending()) pendingDelivery.resolve();
           while (lease.pending()) await lease.pending();
+          signal.throwIfAborted();
           lease.assertCurrent();
+          canDispatch = lease.canDispatch;
         },
         async assertCall(_binding, signal) {
           signal.throwIfAborted();
           if (revoked && delayedNotice) throw Error('D_ENTRY_AUTHORITY_CLOSED');
         },
-        ...(revokes && {
-          async withAccountModelDispatch(
-            _binding,
-            _signal,
-            _authority,
-            _effort,
-            dispatch,
-          ) {
-            await dispatch();
+        async withAccountModelDispatch(
+          _binding,
+          _signal,
+          _authority,
+          _effort,
+          dispatch,
+        ) {
+          wireGrants++;
+          if (retryWire && wireGrants === 1) {
             accountWrite.resolve();
             await releaseAccountWrite.promise;
-          },
-        }),
+          }
+          try {
+            await dispatch();
+          } catch (error) {
+            if (retryWire && wireGrants === 1) {
+              wireRolledBack.resolve();
+              await releaseRollback.promise;
+            }
+            throw error;
+          }
+          if (revokes) {
+            accountWrite.resolve();
+            await releaseAccountWrite.promise;
+          }
+        },
         async authorizeUsage() {
           throw Error('unexpected usage request');
         },
@@ -787,7 +843,7 @@ it.each([
           throw Error('unexpected reconciliation request');
         },
       },
-      ...(kind !== 'stream' && {
+      ...(memory && {
         readTrustedContext: async () => marker,
         async withTrustedContext(_binding, _signal, _authority, dispatch) {
           await dispatch(marker);
@@ -795,7 +851,12 @@ it.each([
         },
       }),
     });
-    const stream = gateway.collect({
+    const countWrites: (() => number)[] = [];
+    gateway.server.prependListener('request', (_request, response) => {
+      const write = vi.spyOn(response, 'write');
+      countWrites.push(() => write.mock.calls.length);
+    });
+    const output = gateway.adapter.stream({
       ...gateway.input(),
       messages: [
         {
@@ -804,12 +865,70 @@ it.each([
         },
       ],
     });
+    const received: Awaited<ReturnType<typeof gateway.collect>> = [];
+    const stream = (async () => {
+      for await (const frame of output) received.push(frame);
+      return received;
+    })();
     try {
       await preparing.promise;
       expect(gateway.store.calls.size).toBe(1);
       expect(gateway.store.rows.size).toBe(0);
       await delay(1_050);
       completePreparation.resolve();
+      if (retryWire) {
+        await Promise.race([
+          Promise.all([accountWrite.promise, renewing.promise]),
+          stream.then(() => {
+            throw Error('The stream ended before the first grant could renew');
+          }),
+        ]);
+        await delay(425);
+        releaseAccountWrite.resolve();
+        await Promise.race([
+          wireRolledBack.promise,
+          stream.then(() => {
+            throw Error('The stream ended before the first grant rolled back');
+          }),
+        ]);
+        expect(sse.requests).toHaveLength(0);
+        releaseRenewal.resolve();
+        await observed;
+        expect(wireGrants).toBe(1);
+        releaseRollback.resolve();
+      }
+      if (slowRenewal) {
+        await Promise.race([
+          Promise.all([held.promise, renewing.promise]),
+          stream.then(() => {
+            throw Error('The stream ended before renewal');
+          }),
+        ]);
+        await delay(425);
+        if (legacy) {
+          expect(stopped.signal.reason).toMatchObject({
+            message: 'D_ENTRY_FOLLOW_AUTHORITY_EXPIRED',
+          });
+          releaseRenewal.resolve();
+          expect(await stream).not.toContainEqual(
+            expect.objectContaining({ type: 'text-delta' }),
+          );
+          expect([...gateway.store.rows.values()]).toMatchObject([
+            { kind: 'model', dispatchObserved: true, outcome: 'canceled' },
+          ]);
+          return;
+        }
+        releaseResponse.resolve();
+        await Promise.race([
+          pendingDelivery.promise,
+          stream.then(() => {
+            throw Error('The stream ended while delivery was fenced');
+          }),
+        ]);
+        expect(countWrites.map((count) => count())).toEqual([0]);
+        expect(stopped.signal.aborted).toBe(false);
+        releaseRenewal.resolve();
+      }
       if (revokes) {
         await Promise.race([
           Promise.all([held.promise, accountWrite.promise]),
@@ -842,6 +961,19 @@ it.each([
         return;
       }
       const chunks = await stream;
+      if (oldFirstProof) {
+        expect(stopped.signal.reason).toMatchObject({
+          message: 'D_ENTRY_FOLLOW_AUTHORITY_EXPIRED',
+        });
+        expect(chunks).not.toContainEqual(
+          expect.objectContaining({ type: 'text-delta' }),
+        );
+        expect(sse.requests).toHaveLength(0);
+        expect([...gateway.store.rows.values()]).toMatchObject([
+          { kind: 'model', dispatchObserved: false, outcome: 'canceled' },
+        ]);
+        return;
+      }
       expect(chunks).toContainEqual(
         expect.objectContaining({ type: 'text-delta' }),
       );
@@ -850,6 +982,7 @@ it.each([
         reason: { kind: 'stop' },
       });
       expect(sse.requests).toHaveLength(1);
+      expect(wireGrants).toBe(retryWire ? 2 : 1);
       expect([...gateway.store.rows.values()]).toMatchObject([
         {
           kind: 'model',
@@ -862,6 +995,8 @@ it.each([
     } finally {
       completePreparation.resolve();
       releaseAccountWrite.resolve();
+      releaseRenewal.resolve();
+      releaseRollback.resolve();
       releaseResponse.resolve();
       await Promise.allSettled([stream, gateway.close()]);
       await Promise.all([sse.close(), host.close()]);

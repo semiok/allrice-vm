@@ -302,12 +302,31 @@ export function createProductionAccountModel(
     // The native turn can reach Llm before the A4 dispatch callback persists
     // its genuine acceptance. Wait only for that original receipt.
     const receiving = AbortSignal.any([active, AbortSignal.timeout(5_000)]);
-    let task = await readAdmission();
+    async function readOriginalAcceptance() {
+      receiving.throwIfAborted();
+      try {
+        return await readAdmission();
+      } catch (error) {
+        // A contended read is inconclusive while the original human receipt
+        // is still allowed to arrive. Never retry a known refusal.
+        if (
+          !scheduledOnly &&
+          error instanceof Error &&
+          error.name === 'PostgresError' &&
+          'code' in error &&
+          error.code === '55P03'
+        )
+          return null;
+        throw error;
+      }
+    }
+    let task = await readOriginalAcceptance();
     while (!task && !scheduledOnly) {
       await wait(30, undefined, { signal: receiving, ref: false });
       await assertHostCurrent(receiving);
-      task = await readAdmission();
+      task = await readOriginalAcceptance();
     }
+    receiving.throwIfAborted();
     if (
       !task ||
       (prompted &&
@@ -376,16 +395,29 @@ export function createProductionAccountModel(
       threadId: session.threadId,
     };
     const exactTaskId = task.id;
-    const assertAdmission = async (
-      signal: AbortSignal,
-      tx?: BusinessTransaction,
-    ) => {
-      await assertHostCurrent(signal, tx);
+    const exactClaimId = task.claimId;
+    async function assertTask(signal: AbortSignal, tx?: BusinessTransaction) {
       const current = await readAdmission(tx);
-      if (current?.id !== exactTaskId || current.claimId !== task.claimId)
+      if (current?.id !== exactTaskId || current.claimId !== exactClaimId)
         return denied();
       signal.throwIfAborted();
-    };
+    }
+    async function assertAdmission(
+      signal: AbortSignal,
+      tx?: BusinessTransaction,
+    ) {
+      await assertHostCurrent(signal, tx);
+      await assertTask(signal, tx);
+    }
+    async function lockAdmission(signal: AbortSignal, tx: BusinessTransaction) {
+      // The live proof already authenticated this carrier. The installed
+      // Guest loses its signal before replacement. Keep the first-write pin
+      // on the bounded transaction without a second shared-pool lookup.
+      const active = AbortSignal.any([signal, guest.revoked]);
+      active.throwIfAborted();
+      await assertDEntryAccountHostWriter(tx, key, true);
+      await assertTask(active, tx);
+    }
     const business = createProductionDEntryBusiness({
       host: binding,
       lifetime: guest.revoked,
@@ -441,6 +473,7 @@ export function createProductionAccountModel(
       address,
       assertHostCurrent,
       assertAdmission,
+      lockAdmission,
       readAttempt,
       memoryPrompt:
         kind === 'assistant' &&

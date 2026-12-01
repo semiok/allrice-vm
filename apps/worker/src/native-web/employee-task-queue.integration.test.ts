@@ -22,6 +22,7 @@ import {
   revokeSession,
   saveDEntryAccountModelSelection,
   withDEntryAccountModelPoolDispatch,
+  withDEntryAccountFirstModelDispatch,
   writeDEntryAccountSessionMetadata,
   type DEntryTaskClaim,
   type DEntryTaskHostAuthority,
@@ -1999,6 +2000,16 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       inheritedPromptIndexes: [0],
       prompts: [occurrence],
     };
+    const adoptedObservation = {
+      request: null,
+      human: {
+        occurrence,
+        kind: 'ordinary-human-message',
+        sequence: 0,
+        digest: 'sha256:' + '1'.repeat(64),
+      },
+      proofState: 'adopted',
+    } as const;
     guest.readNativeAttemptFor.mockResolvedValue(wake);
     await expect(
       authorize(f.initial, selector, 'assistant', signal),
@@ -2006,11 +2017,37 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     guest.readNativeAttemptFor.mockResolvedValue({
       ...wake,
       teamRootRelay: true,
+      observation: adoptedObservation,
     });
     const teamWake = await authorize(f.initial, selector, 'assistant', signal);
     expect(teamWake.execution.runId).not.toBe(task.id);
     expect(teamWake.context.sessionId).toBe(login.sessionId);
+    expect(teamWake.memoryPrompt).toBeUndefined();
+    expect(guest.accountMemoryPrompt).not.toHaveBeenCalled();
     await expect(teamWake.assertAdmission(signal)).resolves.toBeUndefined();
+    const writeTeamFrame = vi.fn(async () => {});
+    const dispatchTeamFrame = (tx: TransactionSql) =>
+      withDEntryAccountFirstModelDispatch(
+        teamWake.context,
+        f.a,
+        signal,
+        writeTeamFrame,
+        tx,
+        () => teamWake.lockAdmission(signal, tx),
+      );
+    await isolated.db.begin(dispatchTeamFrame);
+    const rollbackTeamClaim = Error('restore original Team task claim');
+    await expect(
+      isolated.db.begin(async (tx) => {
+        await tx`update allrice_d_entry_task_queue
+          set claim_id=${randomUUID()} where id=${task.id}`;
+        await expect(dispatchTeamFrame(tx)).rejects.toMatchObject({
+          code: 'AUTHORIZATION_DENIED',
+        });
+        throw rollbackTeamClaim;
+      }),
+    ).rejects.toBe(rollbackTeamClaim);
+    expect(writeTeamFrame).toHaveBeenCalledOnce();
     guest.readNativeAttemptFor.mockResolvedValue({
       ...native,
       prompts: [occurrence],
@@ -2020,16 +2057,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     guest.readNativeAttemptFor.mockResolvedValue({
       ...native,
       prompts: [occurrence],
-      observation: {
-        request: null,
-        human: {
-          occurrence,
-          kind: 'ordinary-human-message',
-          sequence: 0,
-          digest: 'sha256:' + '1'.repeat(64),
-        },
-        proofState: 'adopted',
-      },
+      observation: adoptedObservation,
     });
     const withMemory = await authorize(
       f.initial,
@@ -2044,6 +2072,31 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     );
     expect(admitted.execution.runId).toBe(task.id);
     expect(admitted.context.sessionId).toBe(login.sessionId);
+    const locked = deferred();
+    const release = deferred();
+    const blocker = isolated.db.begin(async (tx) => {
+      await tx`select id from allrice_d_entry_task_queue where id=${task.id} for update`;
+      locked.resolve();
+      await release.promise;
+    });
+    try {
+      await locked.promise;
+      await expect(admitted.assertAdmission(signal)).rejects.toMatchObject({
+        code: '55P03',
+      });
+      const arriving = expect(
+        authorize(f.initial, selector, 'assistant', signal),
+      ).resolves.toMatchObject({ execution: { runId: task.id } });
+      // Hold past one lock budget while staying within original admission's
+      // acceptance window. The eventual read must still be for this claim.
+      await new Promise<void>((resolve) => setTimeout(resolve, 650));
+      release.resolve();
+      await arriving;
+    } finally {
+      release.resolve();
+      await blocker;
+    }
+    await expect(admitted.assertAdmission(signal)).resolves.toBeUndefined();
     const binding = await admitted.bind(
       {
         context: admitted.context,
@@ -2072,6 +2125,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     await expect(binding.assertCanIssue(signal)).rejects.toMatchObject({
       code: 'authorization_denied',
     });
+    await expect(isolated.db.begin(dispatchTeamFrame)).rejects.toMatchObject({
+      code: 'authorization_denied',
+    });
+    expect(writeTeamFrame).toHaveBeenCalledOnce();
   });
 
   it.each(['schedule', 'mixed'] as const)(
@@ -2326,8 +2383,44 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             accountModelSelection: { connectionId, reasoningEffort: 'high' },
           }),
         });
-        const runId = reserveNativeModelCall.mock.calls[0]![0].execution.runId;
+        const modelCall = reserveNativeModelCall.mock.calls[0]![0];
+        const runId = modelCall.execution.runId;
         if (human) expect(runId).toBe(human.id);
+        const redeemed = new AbortController();
+        attached.redeem!(modelCall, redeemed.signal);
+        try {
+          const write = vi.fn(async () => {});
+          const grant = (tx: TransactionSql) =>
+            withDEntryAccountFirstModelDispatch(
+              human ? f.context : undefined,
+              f.a,
+              redeemed.signal,
+              write,
+              tx,
+              (locked) =>
+                execution.authority.lockAccountExecution!(
+                  modelCall,
+                  redeemed.signal,
+                  locked,
+                ),
+            );
+          await isolated.db.begin(grant);
+          expect(write).toHaveBeenCalledOnce();
+          const rollback = Error('restore the exact fixture fence');
+          await expect(
+            isolated.db.begin(async (tx) => {
+              await tx`delete from allrice_d_entry_account_execution_fences
+                where execution_id=${runId}`;
+              await expect(grant(tx)).rejects.toMatchObject({
+                code: 'AUTHORIZATION_DENIED',
+              });
+              throw rollback;
+            }),
+          ).rejects.toBe(rollback);
+          expect(write).toHaveBeenCalledOnce();
+        } finally {
+          redeemed.abort();
+        }
         const found = await queue.readModelAdmission(
           f.initial,
           f.a,
