@@ -216,9 +216,10 @@ it('requires separately archived evidence from every exact-head shard', () => {
     (original) => original.name === `integration-collection-${gate}-1`,
   )!;
   const artifact = shardArtifact(gate, 'setup', 1);
+  const unknown = shardArtifact(gate, 'unknown', 1);
   for (const path of [
     `${artifact}/explicit-extra/vitest.json`,
-    `${shardArtifact(gate, 'unknown', 1)}/explicit-extra/batch.json`,
+    `${unknown}/shard-manifest.json`,
   ]) {
     Object.assign(collection.files, { [path]: { success: false } });
     expect(summarize(data)).toMatchObject({
@@ -229,6 +230,29 @@ it('requires separately archived evidence from every exact-head shard', () => {
     });
     Reflect.deleteProperty(collection.files, path);
   }
+  Object.assign(collection.files, {
+    [`${unknown}/explicit-extra/batch.json`]: { head: sha },
+    [`${unknown}/explicit-extra/receipt.json`]: { head: sha },
+    [`${unknown}/explicit-extra/vitest.json`]: {
+      success: false,
+      testResults: [
+        {
+          name: 'unlisted.test.ts',
+          assertionResults: [
+            { fullName: 'unlisted failure', status: 'failed' },
+          ],
+        },
+      ],
+    },
+  });
+  expect(summarize(data)).toMatchObject({
+    status: 'failure',
+    failureKind: 'evidence',
+    failedTests: [],
+  });
+  for (const path of Object.keys(collection.files))
+    if (path.startsWith(unknown + '/'))
+      Reflect.deleteProperty(collection.files, path);
   for (const rootLockChecksum of ['sha256:' + '9'.repeat(64), undefined]) {
     const mismatched = { ...source, rootLockChecksum };
     Object.assign(collection.files, {
@@ -255,6 +279,17 @@ it('requires separately archived evidence from every exact-head shard', () => {
     `${gate}: original complete gate receipt missing or mismatched`,
     `${gate} / setup: missing or unsuccessful original shard job`,
   ]);
+  const differentSource = {
+    ...source,
+    materialDigest: source.rootLockChecksum,
+  };
+  Object.assign(collection.files, {
+    [artifact + '/shard-before.json']: differentSource,
+    [artifact + '/shard-source.json']: differentSource,
+  });
+  expect(summarize(data).evidenceProblems).toContain(
+    `${gate}: original shard sources disagree`,
+  );
 });
 
 it('rejects an original attempt from the old repository ID', () => {

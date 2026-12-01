@@ -19,12 +19,19 @@ const batchRecords = [
   'vitest.json',
 ];
 const batchDirectory = /^(?:explicit|browser(?:\+db)?|db)-[\w-]+$/;
+const shardRecords = [
+  'shard-before.json',
+  'shard-source.json',
+  'shard-manifest.json',
+];
 
-export function missingShardCollections(gate, attempt, files, head) {
-  const missing = [];
+export function inspectShardCollections(gate, attempt, files, head) {
+  const problems = [];
   const declared = new Set();
+  const batchPaths = [];
   for (const shard of integrationShards[gate]) {
     const artifact = shardArtifact(gate, shard, attempt);
+    for (const record of shardRecords) declared.add(artifact + '/' + record);
     const manifest = files[artifact + '/shard-manifest.json'];
     if (
       manifest?.head !== head ||
@@ -35,20 +42,23 @@ export function missingShardCollections(gate, attempt, files, head) {
         (path) => typeof path === 'string' && batchDirectory.test(path),
       )
     ) {
-      missing.push(artifact + '/shard-manifest.json');
+      problems.push(artifact + '/shard-manifest.json');
       continue;
     }
-    for (const path of manifest.batches)
+    for (const path of manifest.batches) {
+      batchPaths.push(artifact + '/' + path + '/batch.json');
       for (const record of batchRecords) {
         const key = artifact + '/' + path + '/' + record;
         declared.add(key);
-        if (!files[key]) missing.push(key);
+        if (!files[key]) problems.push(key);
       }
+    }
   }
+  const recognized = new Set([...batchRecords, ...shardRecords]);
   for (const path of Object.keys(files))
-    if (batchRecords.includes(path.split('/').at(-1)) && !declared.has(path))
-      missing.push(path + ' (unlisted)');
-  return missing;
+    if (recognized.has(path.split('/').at(-1)) && !declared.has(path))
+      problems.push(path + ' (unlisted)');
+  return { problems, batchPaths };
 }
 
 if (
@@ -74,7 +84,7 @@ if (
     const files = Object.fromEntries(
       paths
         .filter((path) =>
-          [...batchRecords, 'shard-manifest.json'].some((name) =>
+          [...batchRecords, ...shardRecords].some((name) =>
             path.endsWith('/' + name),
           ),
         )
@@ -83,9 +93,16 @@ if (
           JSON.parse(readFileSync(join(root, path), 'utf8')),
         ]),
     );
-    const missing = missingShardCollections(gate, Number(attempt), files, head);
-    if (missing.length)
-      throw Error('Missing CI shard originals: ' + missing.join(', '));
+    const { problems } = inspectShardCollections(
+      gate,
+      Number(attempt),
+      files,
+      head,
+    );
+    if (problems.length)
+      throw Error(
+        'Missing or unexpected CI shard originals: ' + problems.join(', '),
+      );
     const source = readFileSync('.local/repository-ci/source.json', 'utf8');
     for (const shard of integrationShards[gate]) {
       const artifact = shardArtifact(gate, shard, attempt);

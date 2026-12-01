@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import {
   integrationShards,
-  missingShardCollections,
+  inspectShardCollections,
   shardArtifact,
 } from './ci-shard-evidence.mjs';
 
@@ -202,7 +202,9 @@ export function summarize({
       const collection = originals.find(
         (item) => item.name === `integration-collection-${gate}-1`,
       );
+      let batches;
       if (shardedRun && integrationShards[gate]) {
+        const snapshots = [];
         for (const shard of integrationShards[gate]) {
           const name = gate + ' / ' + shard;
           const matches = gateJobs.filter((item) => item.name === name);
@@ -225,18 +227,28 @@ export function summarize({
             problems.push(
               `${name}: missing or mismatched original shard source`,
             );
+          else snapshots.push(before);
         }
-        for (const name of missingShardCollections(
+        if (
+          snapshots.some((source) => !isDeepStrictEqual(source, snapshots[0]))
+        )
+          problems.push(`${gate}: original shard sources disagree`);
+        const inspection = inspectShardCollections(
           gate,
           1,
           collection?.files ?? {},
           trigger.head_sha,
-        ))
+        );
+        for (const name of inspection.problems)
           problems.push(`${name}: original test batches missing`);
+        batches = inspection.batchPaths.filter(
+          (path) => collection?.files[path],
+        );
+      } else {
+        batches = Object.keys(collection?.files ?? {}).filter((path) =>
+          path.endsWith('/batch.json'),
+        );
       }
-      const batches = Object.keys(collection?.files ?? {}).filter((path) =>
-        path.endsWith('/batch.json'),
-      );
       if (!batches.length)
         problems.push(`${gate}: original test batches missing`);
       for (const path of batches) {

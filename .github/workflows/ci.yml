@@ -285,7 +285,9 @@ jobs:
         run: |
           node scripts/acceptance/platform/repository-ci.mjs capture --output=.local/integration-collection/shard-source.json
           cmp .local/integration-collection/shard-before.json .local/integration-collection/shard-source.json
-          node scripts/ci-shard-evidence.mjs record
+      - name: Record original shard batch locations
+        if: ${{ !cancelled() && steps.shard-source.outcome == 'success' }}
+        run: node scripts/ci-shard-evidence.mjs record
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -754,7 +756,9 @@ jobs:
         run: |
           node scripts/acceptance/platform/repository-ci.mjs capture --output=.local/integration-collection/shard-source.json
           cmp .local/integration-collection/shard-before.json .local/integration-collection/shard-source.json
-          node scripts/ci-shard-evidence.mjs record
+      - name: Record original shard batch locations
+        if: ${{ !cancelled() && steps.shard-source.outcome == 'success' }}
+        run: node scripts/ci-shard-evidence.mjs record
       - uses: actions/upload-artifact@v4
         if: always()
         with:
