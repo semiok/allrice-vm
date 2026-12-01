@@ -138,7 +138,7 @@ export default async function EmployeeNativeEntryPage({
                 !context.workspaceId ||
                 entry.workspaceId === context.workspaceId,
             )
-          )
+          ) {
             if (
               !entries.length &&
               context.sessionId &&
@@ -155,13 +155,14 @@ export default async function EmployeeNativeEntryPage({
                   )}
                 />
               );
-          return (
-            <EmployeeFirstStart
-              organizationId={context.organizationId}
-              workspaceId={workspaceId}
-              viewerId={context.actor.id}
-            />
-          );
+            return (
+              <EmployeeFirstStart
+                organizationId={context.organizationId}
+                workspaceId={workspaceId}
+                viewerId={context.actor.id}
+              />
+            );
+          }
           selection = await findDEntryEmployee(context);
         }
       }
