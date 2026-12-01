@@ -116,6 +116,27 @@ export function createStageAAccountWorkbenchOwner(input: {
     return { binding, control };
   }
 
+  async function startAfterLease(
+    signal: AbortSignal,
+    start: () => Promise<unknown>,
+  ) {
+    for (;;) {
+      signal.throwIfAborted();
+      try {
+        await start();
+        return;
+      } catch (error) {
+        if (
+          !(error instanceof PersonVmError) ||
+          error.code !== 'LEASE_CONFLICT'
+        )
+          throw error;
+        // A wake can be admitted while an idle stop still owns the VM lease.
+        await delay(1000, undefined, { signal, ref: false });
+      }
+    }
+  }
+
   async function firstHost(context: RequestContext, signal: AbortSignal) {
     const binding = await runtime.service.resolve(context, signal);
     await runtime.service.assertCurrentBinding(context, binding, signal);
@@ -200,7 +221,7 @@ export function createStageAAccountWorkbenchOwner(input: {
       const boot = AbortSignal.any([lifetime, AbortSignal.timeout(300_000)]);
       const task = (async () => {
         try {
-          await start(context, boot);
+          await startAfterLease(boot, () => start(context, boot));
           const { host, jobId } = await firstHost(context, boot);
           attempt.ready = { host, jobId };
           attempt.state = 'ready';
@@ -221,7 +242,17 @@ export function createStageAAccountWorkbenchOwner(input: {
       const caller = AbortSignal.any([signal, lifetime]);
       if (!context.sessionId || context.workspaceId !== selection.workspaceId)
         throw denied();
-      const identity = await requireDEntryNativeIdentity(context, selection);
+      const identity = await requireDEntryNativeIdentity(
+        context,
+        selection,
+      ).catch((error: unknown) => {
+        if (
+          error instanceof EmployeeInstanceError &&
+          error.code === 'instance_archived'
+        )
+          throw new DataAccessError('not_found');
+        throw error;
+      });
       caller.throwIfAborted();
       const key = identity.organizationId + ':' + identity.personId;
       if (preparations.get(key)?.state === 'preparing')
@@ -255,23 +286,11 @@ export function createStageAAccountWorkbenchOwner(input: {
       const boot = AbortSignal.any([lifetime, AbortSignal.timeout(300_000)]);
       const task = (async () => {
         try {
-          for (;;) {
-            boot.throwIfAborted();
-            try {
-              if (start) await start(context, identity, boot);
-              else await runtime.service.start(context, boot);
-              break;
-            } catch (error) {
-              if (
-                !(error instanceof PersonVmError) ||
-                error.code !== 'LEASE_CONFLICT'
-              )
-                throw error;
-              // An accepted wake can arrive while idle stop is joining. The
-              // demand survives that lease and does not need another HTTP poll.
-              await delay(1000, undefined, { signal: boot, ref: false });
-            }
-          }
+          await startAfterLease(boot, () =>
+            start
+              ? start(context, identity, boot)
+              : runtime.service.start(context, boot),
+          );
           preparations.delete(key);
         } catch (error) {
           if (lifetime.aborted) {

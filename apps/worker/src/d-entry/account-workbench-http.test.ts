@@ -4,6 +4,7 @@ import { createServer, request } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import type { RequestContext } from '@allrice/contracts';
 import { DataAccessError, type authenticateSession } from '@allrice/database';
+import { PersonVmError } from '@allrice/person-vm';
 import { deferred } from '../../../../packages/d-entry-principal/test/host-fixture.js';
 import { WebSocket } from 'ws';
 import { previewRelease } from '../native-web/account-preview-release.js';
@@ -218,6 +219,24 @@ it('answers cold document and status requests without publishing the native docu
   const revoked = await f.post('prepare', { selection });
   expect(revoked.status).toBe(404);
   expect(prepare).toHaveBeenCalledTimes(2);
+});
+
+it('retries document admission after the ready Host changes generations', async (t) => {
+  const f = await fixture(t);
+  f.owner.prepare = vi.fn(async () => ({ state: 'ready' as const }));
+  vi.spyOn(f.owner, 'bootstrap').mockRejectedValueOnce(
+    new PersonVmError('LEASE_LOST'),
+  );
+  const response = await f.post('bootstrap', {
+    selection: {
+      workspaceId: f.scope.workspaceId,
+      employeeInstanceId: randomUUID(),
+      threadId: randomUUID(),
+    },
+  });
+  expect(response.status).toBe(202);
+  expect(await response.json()).toEqual({ state: 'preparing' });
+  expect(f.owner.prepare).toHaveBeenCalledTimes(2);
 });
 
 it('uses the same account ID and exact original login for directory and native RPC', async (t) => {

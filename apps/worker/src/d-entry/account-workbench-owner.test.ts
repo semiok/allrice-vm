@@ -14,6 +14,7 @@ import { deferred } from './native-entry.fixture.js';
 vi.mock('@allrice/database', async (original) => ({
   ...(await original<typeof database>()),
   openDEntryAccountThread: vi.fn(),
+  isDEntryFirstEmployee: vi.fn(),
   requireDEntryNativeIdentity: vi.fn(),
   readDEntryAccountDirectory: vi.fn(),
 }));
@@ -103,6 +104,7 @@ async function fixture() {
   const owner = createStageAAccountWorkbenchOwner({
     runtime,
     lifetime,
+    startFirstVm: start,
     openCarrier: async () => ({
       host,
       jobId,
@@ -221,6 +223,39 @@ it('keeps the wake demand after idle stop owns the VM lease and the page disconn
     expect(f.start).toHaveBeenCalledTimes(2);
   } finally {
     vi.mocked(database.requireDEntryNativeIdentity).mockReset();
+    await f.owner.close();
+  }
+});
+
+it('keeps a first-entry wake through an idle lease without waiting for a second request', async () => {
+  const f = await fixture();
+  if (!f.owner.firstEntry) throw Error('Missing first entry');
+  const request = new AbortController();
+  const resumed = deferred<void>();
+  f.start
+    .mockRejectedValueOnce(new PersonVmError('LEASE_CONFLICT'))
+    .mockImplementationOnce(async (context, signal) => {
+      expect(context.sessionId).toBe(f.context.sessionId);
+      expect(signal.aborted).toBe(false);
+      resumed.resolve();
+    });
+  vi.mocked(database.isDEntryFirstEmployee).mockResolvedValue(true);
+  try {
+    await expect(
+      f.owner.firstEntry(
+        f.context,
+        {
+          workspaceId: f.root.workspaceId,
+          phase: 'prepare',
+        },
+        request.signal,
+      ),
+    ).resolves.toEqual({ state: 'preparing' });
+    request.abort();
+    await resumed.promise;
+    expect(f.start).toHaveBeenCalledTimes(2);
+  } finally {
+    vi.mocked(database.isDEntryFirstEmployee).mockReset();
     await f.owner.close();
   }
 });

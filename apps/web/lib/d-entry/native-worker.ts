@@ -161,10 +161,23 @@ export function requestAccountWorkbench(
         );
       });
       void upstream
-        .then((response) => {
-          if (observing.aborted) void response.body?.cancel().catch(() => {});
-          else resolve(response);
-        }, reject)
+        .then(async (response) => {
+          if (observing.aborted) {
+            await response.body?.cancel().catch(() => {});
+            return;
+          }
+          // This short endpoint returns a small, complete JSON acknowledgement.
+          // Keep the observer deadline until the response body has arrived.
+          const bytes = await response.arrayBuffer();
+          if (!observing.aborted)
+            resolve(
+              new Response(bytes, {
+                status: response.status,
+                headers: { 'content-type': 'application/json' },
+              }),
+            );
+        })
+        .catch(reject)
         .finally(() => listener[Symbol.dispose]());
     });
   }

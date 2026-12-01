@@ -514,8 +514,16 @@ export function createDEntryAccountWorkbenchHandlers(
           const next = accountPreparationResult.parse(
             await owner.prepare(login, fields, signal),
           );
-          if (next.state === 'ready') throw error;
-          json(response, next, 202);
+          if (next.state === 'ready') {
+            if (
+              !(error instanceof PersonVmError) ||
+              (error.code !== 'LEASE_LOST' && error.code !== 'LEASE_CONFLICT')
+            )
+              throw error;
+            // The previous generation lost the document while a replacement
+            // became ready. Let the next navigation acquire the current one.
+            json(response, { state: 'preparing' }, 202);
+          } else json(response, next, 202);
           return true;
         }
       }
