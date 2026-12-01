@@ -116,7 +116,10 @@ export type NativeModelAttemptKind =
   'assistant' | 'compaction' | 'session-title';
 
 const nativeTerminalInventory = z.array(
-  z.object({ id: z.string().min(1).max(128) }),
+  z.object({
+    id: z.string().min(1).max(128),
+    state: z.enum(['running', 'exited', 'failed']).optional(),
+  }),
 );
 
 const scheduledMessages = z
@@ -1585,7 +1588,14 @@ export async function openNativeWebOwner(input: {
                     const ids = new Set(terminals.map(({ id }) => id));
                     if (ids.size !== terminals.length)
                       throw new PersonVmError('PROVIDER_FAILED');
-                    return ids;
+                    if (!input.account) return ids;
+                    // Account provider publishes exit only after the A2
+                    // namespace join and Worker write receipt both settle.
+                    return new Set(
+                      terminals
+                        .filter(({ state }) => state !== 'exited')
+                        .map(({ id }) => id),
+                    );
                   },
                   signal,
                   sessions,

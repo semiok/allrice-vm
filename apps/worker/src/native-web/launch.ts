@@ -484,6 +484,22 @@ export async function apply(ctx, { cliPath, ...selection }) {
             ? [
                 ...accountNativeProfileRestrictions,
                 {
+                  id: 'subprocess',
+                  name: 'file:///run/allrice-stage-a/account-terminal-provider.js',
+                  config: { cliPath: config.cliPath },
+                },
+                {
+                  id: 'terminal-controller',
+                  config: {
+                    shell: {
+                      path: '/bin/bash',
+                      name: 'Bash',
+                      args: ['--noprofile', '--norc'],
+                    },
+                    shellCandidates: [],
+                  },
+                },
+                {
                   id: 'attachment-local',
                   name: 'file:///run/allrice-stage-a/account-attachment-store.js',
                   config: {

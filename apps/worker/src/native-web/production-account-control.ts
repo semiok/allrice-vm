@@ -124,7 +124,12 @@ const reverseRequest = z.discriminatedUnion('command', [
     args: reverseWriteArgs,
   }),
   z.strictObject({
-    command: z.literal('finish-a2-write'),
+    command: z.literal('begin-terminal-a2-write'),
+    generation: z.uuid(),
+    args: reverseWriteArgs.extend({ issuedAt: z.int().positive() }),
+  }),
+  z.strictObject({
+    command: z.enum(['finish-a2-write', 'discard-terminal-a2-write']),
     generation: z.uuid(),
     args: reverseWriteArgs,
   }),
@@ -168,6 +173,10 @@ type Entry = {
   model?: Awaited<ReturnType<ProductionAccountModelOwner['currentModel']>>;
   tasks?: ReturnType<typeof createAccountTaskRuntime>;
   retiring?: Promise<void>;
+  terminalAdmission?: {
+    pending: Map<string, Promise<void>>;
+    discarded: Map<string, number>;
+  };
 };
 
 export function createProductionStageAAccountControl(input: {
@@ -186,6 +195,7 @@ export function createProductionStageAAccountControl(input: {
     publicOrigin: string;
     cliPath: string;
     startupTimeoutMs: number;
+    terminalEnabled: boolean;
     cleanupTimeoutMs: number;
     nativeMemoryEnabled: boolean;
   };
@@ -207,6 +217,24 @@ export function createProductionStageAAccountControl(input: {
     }
   >();
   const previousOwners = new Map<string, Promise<void>>();
+
+  const terminalRegistrationMs = 120_000;
+  const terminalClockSkewMs = 30_000;
+  function terminalAdmissions(entry: Entry) {
+    const terminals = (entry.terminalAdmission ??= {
+      pending: new Map(),
+      discarded: new Map(),
+    });
+    const now = Date.now();
+    for (const [operationId, until] of terminals.discarded)
+      if (until <= now) terminals.discarded.delete(operationId);
+    return terminals;
+  }
+  function assertTerminalRegistrationFresh(issuedAt: number) {
+    const age = Date.now() - issuedAt;
+    if (age >= terminalRegistrationMs || age < -terminalClockSkewMs)
+      throw denied();
+  }
 
   async function assertPhysical(binding: PersonVmBinding, signal: AbortSignal) {
     signal.throwIfAborted();
@@ -812,6 +840,7 @@ export function createProductionStageAAccountControl(input: {
             workdir: '/work/employees/' + current.employeeInstanceId,
             cliPath: configuration.cliPath,
             startupTimeoutMs: configuration.startupTimeoutMs,
+            terminalEnabled: configuration.terminalEnabled,
             nativeMemoryEnabled: configuration.nativeMemoryEnabled,
             principalProfile: current,
             account: {
@@ -1447,6 +1476,7 @@ export function createProductionStageAAccountControl(input: {
       if (!job || body.generation !== entry.host.generation) throw denied();
       const finishing =
         body.command === 'finish-a2-write' ||
+        body.command === 'discard-terminal-a2-write' ||
         body.command === 'finish-attachment';
       const verify = async (active: AbortSignal) => {
         if (!finishing) return assertExact(entry, active, true);
@@ -1475,6 +1505,35 @@ export function createProductionStageAAccountControl(input: {
         assertCurrent: verify,
         async dispatch(response, active) {
           await verify(active);
+          if (body.command === 'discard-terminal-a2-write') {
+            const { operationId } = body.args;
+            const terminals = terminalAdmissions(entry);
+            const pending = terminals.pending.get(operationId);
+            if (
+              !pending &&
+              !terminals.discarded.has(operationId) &&
+              terminals.discarded.size >= 1024
+            )
+              throw denied();
+            terminals.discarded.set(
+              operationId,
+              Date.now() + terminalRegistrationMs + terminalClockSkewMs,
+            );
+            if (pending) await Promise.allSettled([pending]);
+            await getDatabase().begin((tx) =>
+              finishDEntryA2Write(
+                tx,
+                entry.host,
+                job.jobId,
+                id,
+                operationId,
+                'possibly-committed',
+              ),
+            );
+            active.throwIfAborted();
+            response.writeHead(204).end();
+            return;
+          }
           if (
             body.command === 'finish-a2-write' ||
             body.command === 'finish-attachment'
@@ -1585,6 +1644,42 @@ export function createProductionStageAAccountControl(input: {
             await verify(active);
             response.writeHead(200, { 'content-type': 'application/json' });
             response.end(JSON.stringify(selected));
+            return;
+          }
+          if (body.command === 'begin-terminal-a2-write') {
+            const { operationId, issuedAt } = body.args;
+            assertTerminalRegistrationFresh(issuedAt);
+            const terminals = terminalAdmissions(entry);
+            if (
+              uploads.has(operationId) ||
+              terminals.pending.has(operationId) ||
+              terminals.pending.size >= 32 ||
+              terminals.discarded.has(operationId) ||
+              terminals.discarded.size >= 1024
+            )
+              throw denied();
+            const begin = input.store.withWriter(entry.host, async ({ tx }) => {
+              active.throwIfAborted();
+              await lockDEntryA2AttachmentOperation(tx, operationId);
+              active.throwIfAborted();
+              if (terminals.discarded.has(operationId)) throw denied();
+              await recordDEntryA2Write(
+                tx,
+                entry.host,
+                job.jobId,
+                value,
+                operationId,
+              );
+            });
+            terminals.pending.set(operationId, begin);
+            try {
+              await begin;
+              await verify(active);
+              if (terminals.discarded.has(operationId)) throw denied();
+              response.writeHead(204).end();
+            } finally {
+              terminals.pending.delete(operationId);
+            }
             return;
           }
           if (body.command === 'begin-a2-write') {

@@ -19,6 +19,7 @@ import {
   dEntryEmployeeAgentPresetId,
 } from '@allrice/contracts';
 import type {
+  DEntryPageInput,
   DEntryPageNativeCall,
   DEntryPageNativeResult,
 } from '../../d-entry-principal/src/types';
@@ -121,6 +122,7 @@ declare global {
       setTheme(mode: 'light' | 'dark'): void;
       openMain(): void;
       openFiles(): void;
+      openTerminal(): void;
       cancelNavigation(): void;
       inspect(): unknown;
       generation(): number | null;
@@ -975,6 +977,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const nativeEventFrames: unknown[] = [];
           const browserEventFrames: unknown[] = [];
           const directoryWatchErrors: string[] = [];
+          let terminalOutput = '';
           await new Promise<void>((resolve) =>
             listener.listen(0, '127.0.0.1', resolve),
           );
@@ -1526,7 +1529,78 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                           return {
                             revoked: revoked.signal,
                             invokePage: sendNativeRpc,
-                            streamPage: streamNative,
+                            streamPage(
+                              call: DEntryPageNativeCall,
+                              signal: AbortSignal,
+                            ) {
+                              if (call.endpoint !== 'terminal/attach')
+                                return streamNative(call, signal);
+                              const native = new nativeConnect(
+                                host.origin.replace('http:', 'ws:') +
+                                  '/api/remote.mux',
+                                {
+                                  headers: {
+                                    cookie: cookies,
+                                    origin: host.origin,
+                                  },
+                                },
+                              );
+                              const streamId = randomUUID();
+                              return {
+                                send(command: DEntryPageInput) {
+                                  native.send(
+                                    JSON.stringify(
+                                      command.type === 'input-end'
+                                        ? { type: 'end', streamId }
+                                        : {
+                                            type: 'item',
+                                            streamId,
+                                            value: command.value,
+                                          },
+                                    ),
+                                  );
+                                },
+                                async *[Symbol.asyncIterator]() {
+                                  const stop = () => native.terminate();
+                                  signal.addEventListener('abort', stop, {
+                                    once: true,
+                                  });
+                                  try {
+                                    signal.throwIfAborted();
+                                    const replies = on(native, 'message', {
+                                      signal,
+                                      close: ['close'],
+                                    });
+                                    await once(native, 'open', { signal });
+                                    native.send(
+                                      JSON.stringify({
+                                        type: 'open',
+                                        streamId,
+                                        endpoint: call.endpoint,
+                                        payload: { args: call.args },
+                                      }),
+                                    );
+                                    for await (const [raw] of replies) {
+                                      const frame = JSON.parse(raw.toString());
+                                      if (frame.streamId !== streamId) continue;
+                                      if (frame.type === 'end') return;
+                                      if (frame.type === 'error')
+                                        throw frame.error;
+                                      if (frame.type !== 'item') continue;
+                                      if (typeof frame.value?.data === 'string')
+                                        terminalOutput += frame.value.data;
+                                      yield {
+                                        scopeId: call.scopeId,
+                                        value: frame.value,
+                                      };
+                                    }
+                                  } finally {
+                                    signal.removeEventListener('abort', stop);
+                                    native.terminate();
+                                  }
+                                },
+                              };
+                            },
                             stream: (
                               call: {
                                 scopeId: string;
@@ -1689,7 +1763,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               const controlled = modelCarrier!.mux({
                 ...socket,
                 incoming: ownedFrames,
-                async send(text) {
+                async send(text, assertObserved) {
                   const frame = JSON.parse(text);
                   const value = frame.value;
                   if (
@@ -1708,7 +1782,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     )
                       localeRevisions.push(value.args[1]);
                   }
-                  await send(text);
+                  await send(text, assertObserved);
                 },
               });
               void controlled.catch(() => {});
@@ -1736,7 +1810,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                         frame.endpoint === '$events' ||
                         frame.endpoint === 'workspace/follow' ||
                         frame.endpoint === 'session/control' ||
-                        frame.endpoint === 'workspaceFiles/changes'
+                        frame.endpoint === 'workspaceFiles/changes' ||
+                        frame.endpoint.startsWith('terminal/')
                       )
                         streams.add(frame.streamId);
                     }
@@ -2134,6 +2209,37 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             .getByRole('button', { name: '关闭', exact: true })
             .click();
           await filesTab.waitFor({ state: 'hidden' });
+          await editor(roots[0]!).focus();
+          await page.evaluate(() => window.__a6Observed!.openTerminal());
+          const terminal = page.locator('.xterm-helper-textarea');
+          await terminal
+            .waitFor({ state: 'attached' })
+            .catch(async (cause: unknown) => {
+              throw new Error(
+                JSON.stringify({
+                  ui: await page.locator('body').ariaSnapshot(),
+                  nativeTerminalRequests: sendNativeRpc.mock.calls
+                    .filter(([call]) => call.endpoint.startsWith('terminal/'))
+                    .map(([call]) => call.endpoint),
+                  nativeTerminalErrors: errors.slice(-10),
+                }),
+                { cause },
+              );
+            });
+          await terminal.focus();
+          await page.keyboard.type("ls; printf 'TERMINAL_%s\\n' APPLIED");
+          await page.keyboard.press('Enter');
+          await vi.waitFor(
+            () => expect(terminalOutput).toMatch(/TERMINAL_APPLIED/),
+            { timeout: 5000 },
+          );
+          await page.keyboard.type('exit');
+          await page.keyboard.press('Enter');
+          const terminalTab = page.getByRole('tab', { selected: true });
+          await terminalTab
+            .getByRole('button', { name: '关闭', exact: true })
+            .click();
+          await terminalTab.waitFor({ state: 'hidden' });
           const attachment = page.waitForResponse(
             (reply) =>
               new URL(reply.url()).pathname ===
