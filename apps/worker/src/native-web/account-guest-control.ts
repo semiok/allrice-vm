@@ -156,6 +156,7 @@ function matches(expected: string, supplied: string | null) {
 export async function submitAccountWriteReceipt(
   send: (signal: AbortSignal) => Promise<void>,
   lifetime: AbortSignal,
+  waitForRetries = false,
 ): Promise<void> {
   async function resend() {
     for (let wait = 125; ; wait = Math.min(wait * 2, 5_000)) {
@@ -179,6 +180,11 @@ export async function submitAccountWriteReceipt(
     // One final delivery can still use the original egress during retirement.
     await send(AbortSignal.timeout(3_000));
   } catch (error) {
+    if (waitForRetries && !lifetime.aborted) {
+      await resend();
+      lifetime.throwIfAborted();
+      return;
+    }
     if (!lifetime.aborted)
       void resend().catch(() =>
         console.warn('[d-entry-a2] namespace receipt delivery unconfirmed'),
@@ -253,7 +259,15 @@ export async function apply(ctx: Context, config: Configuration) {
     operationId: string,
     signal: AbortSignal,
   ) {
-    const response = await reverse(command, { id, operationId }, signal);
+    const response = await reverse(
+      command,
+      {
+        id,
+        operationId,
+        ...(command === 'begin-terminal-a2-write' && { issuedAt: Date.now() }),
+      },
+      signal,
+    );
     if (response.status !== 204) {
       await response.body?.cancel();
       throw Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE');
@@ -306,12 +320,14 @@ export async function apply(ctx: Context, config: Configuration) {
         (signal) =>
           observeWrite('discard-terminal-a2-write', id, operationId, signal),
         closing.signal,
+        true,
       );
     },
     finish(id, operationId) {
       return submitAccountWriteReceipt(
         (signal) => observeWrite('finish-a2-write', id, operationId, signal),
         closing.signal,
+        true,
       );
     },
   });

@@ -860,6 +860,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         let isolated:
           Awaited<ReturnType<typeof createRuntimeFixtureDatabase>> | undefined;
         let databaseMock: { mockRestore(): void } | undefined;
+        const previousAuthorityDatabase = process.env.DATABASE_URL;
         let taskRuntime:
           ReturnType<typeof createAccountTaskRuntime> | undefined;
         let modelCarrier:
@@ -976,6 +977,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             ownSchemaOnly: true,
           });
           const db = isolated.db;
+          process.env.DATABASE_URL = process.env.ALLRICE_TEST_DATABASE_URL!;
           databaseMock = vi.spyOn(database, 'getDatabase').mockReturnValue(db);
           const tenant = await createRunAuthorityFixture(db, {
             configure: false,
@@ -2154,8 +2156,15 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             try {
               await taskRuntime?.close();
             } finally {
-              databaseMock?.mockRestore();
-              await isolated?.close();
+              try {
+                await database.closeDEntryAuthorityFeeds();
+              } finally {
+                databaseMock?.mockRestore();
+                if (previousAuthorityDatabase === undefined)
+                  delete process.env.DATABASE_URL;
+                else process.env.DATABASE_URL = previousAuthorityDatabase;
+                await isolated?.close();
+              }
             }
           }
         }

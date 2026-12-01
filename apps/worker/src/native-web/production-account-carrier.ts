@@ -957,42 +957,60 @@ export function createProductionAccountCarrier(
                       target.proof,
                       child,
                       async (scope, scopeId, active) => {
-                        const stream = scope.streamPage(
-                          { kind: 'page', scopeId, endpoint, args },
+                        const authority = await openAccountStreamAuthority(
+                          target.proof.identity,
+                          context.sessionId,
                           active,
-                        );
-                        if (record.terminalUplink) {
-                          record.input = async (frame) => {
-                            const login = await socket.current(active);
+                          async (signal) => {
+                            const login = await socket.current(signal, {
+                              observe: true,
+                            });
                             const next = await authorizeTerminal(
                               login,
                               sessionId,
-                              active,
+                              signal,
                             );
                             if (next.bindingRef !== target.bindingRef)
                               throw denied();
-                            active.throwIfAborted();
-                            stream.send(frame);
-                          };
-                        }
-                        for await (const item of stream) {
-                          const login = await socket.current(active);
-                          const next = await authorizeTerminal(
-                            login,
-                            sessionId,
+                          },
+                          (error) => streamStop.abort(error),
+                        );
+                        try {
+                          const stream = scope.streamPage(
+                            { kind: 'page', scopeId, endpoint, args },
                             active,
                           );
-                          if (
-                            item.scopeId !== scopeId ||
-                            next.bindingRef !== target.bindingRef
-                          )
-                            throw denied();
-                          active.throwIfAborted();
-                          await send({
-                            type: 'item',
-                            streamId,
-                            value: item.value,
-                          });
+                          const admit = async () => {
+                            let pending;
+                            while ((pending = authority.pending()))
+                              await pending;
+                            assertDelivery();
+                          };
+                          function assertDelivery() {
+                            active.throwIfAborted();
+                            authority.assertCurrent();
+                          }
+                          if (record.terminalUplink) {
+                            record.input = async (frame) => {
+                              await admit();
+                              assertDelivery();
+                              stream.send(frame);
+                            };
+                          }
+                          for await (const item of stream) {
+                            if (
+                              item.scopeId !== scopeId ||
+                              !isRemoteJsonValue(item.value)
+                            )
+                              throw denied();
+                            await admit();
+                            await send(
+                              { type: 'item', streamId, value: item.value },
+                              assertDelivery,
+                            );
+                          }
+                        } finally {
+                          await authority.close();
                         }
                       },
                     );

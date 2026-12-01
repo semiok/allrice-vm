@@ -104,9 +104,14 @@ const reverseRequest = z.discriminatedUnion('command', [
     args: z.strictObject({ parent: nativeId, id: nativeId }),
   }),
   z.strictObject({
-    command: z.enum(['begin-a2-write', 'begin-terminal-a2-write']),
+    command: z.literal('begin-a2-write'),
     generation: z.uuid(),
     args: reverseWriteArgs,
+  }),
+  z.strictObject({
+    command: z.literal('begin-terminal-a2-write'),
+    generation: z.uuid(),
+    args: reverseWriteArgs.extend({ issuedAt: z.int().positive() }),
   }),
   z.strictObject({
     command: z.enum(['finish-a2-write', 'discard-terminal-a2-write']),
@@ -150,7 +155,7 @@ type Entry = {
   retiring?: Promise<void>;
   terminalAdmission?: {
     pending: Map<string, Promise<void>>;
-    discarded: Set<string>;
+    discarded: Map<string, number>;
   };
 };
 
@@ -184,6 +189,24 @@ export function createProductionStageAAccountControl(input: {
       begin?: Promise<void>;
     }
   >();
+
+  const terminalRegistrationMs = 120_000;
+  const terminalClockSkewMs = 30_000;
+  function terminalAdmissions(entry: Entry) {
+    const terminals = (entry.terminalAdmission ??= {
+      pending: new Map(),
+      discarded: new Map(),
+    });
+    const now = Date.now();
+    for (const [operationId, until] of terminals.discarded)
+      if (until <= now) terminals.discarded.delete(operationId);
+    return terminals;
+  }
+  function assertTerminalRegistrationFresh(issuedAt: number) {
+    const age = Date.now() - issuedAt;
+    if (age >= terminalRegistrationMs || age < -terminalClockSkewMs)
+      throw denied();
+  }
 
   async function assertPhysical(binding: PersonVmBinding, signal: AbortSignal) {
     signal.throwIfAborted();
@@ -1178,12 +1201,18 @@ export function createProductionStageAAccountControl(input: {
           await verify(active);
           if (body.command === 'discard-terminal-a2-write') {
             const { operationId } = body.args;
-            const terminals = (entry.terminalAdmission ??= {
-              pending: new Map(),
-              discarded: new Set(),
-            });
-            terminals.discarded.add(operationId);
+            const terminals = terminalAdmissions(entry);
             const pending = terminals.pending.get(operationId);
+            if (
+              !pending &&
+              !terminals.discarded.has(operationId) &&
+              terminals.discarded.size >= 1024
+            )
+              throw denied();
+            terminals.discarded.set(
+              operationId,
+              Date.now() + terminalRegistrationMs + terminalClockSkewMs,
+            );
             if (pending) await Promise.allSettled([pending]);
             await getDatabase().begin((tx) =>
               finishDEntryA2Write(
@@ -1292,19 +1321,20 @@ export function createProductionStageAAccountControl(input: {
           if (!latest) throw denied();
           let value = latest.binding;
           if (body.command === 'begin-terminal-a2-write') {
-            const { operationId } = body.args;
-            const terminals = (entry.terminalAdmission ??= {
-              pending: new Map(),
-              discarded: new Set(),
-            });
+            const { operationId, issuedAt } = body.args;
+            assertTerminalRegistrationFresh(issuedAt);
+            const terminals = terminalAdmissions(entry);
             if (
               uploads.has(operationId) ||
               terminals.pending.has(operationId) ||
+              terminals.pending.size >= 32 ||
               terminals.discarded.has(operationId) ||
               terminals.discarded.size >= 1024
             )
               throw denied();
             const begin = input.store.withWriter(entry.host, async ({ tx }) => {
+              active.throwIfAborted();
+              await lockDEntryA2AttachmentOperation(tx, operationId);
               active.throwIfAborted();
               if (terminals.discarded.has(operationId)) throw denied();
               await recordDEntryA2Write(
