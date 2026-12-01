@@ -21,7 +21,9 @@ export const accountThemeUpdateArgs = z.strictObject({
 
 const rename = TYPERT_REMOTE.methods['session/rename'];
 const renameInput = rename.input({ strict: true }).create();
-const renameResult = rename.result.create();
+const renameResult = rename.result
+  .create()
+  .pipe(z.object({ title: z.string(), seq: z.number() }));
 
 export async function renameAccountSession(
   context: RequestContext,

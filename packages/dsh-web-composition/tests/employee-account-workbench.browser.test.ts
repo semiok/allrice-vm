@@ -34,6 +34,7 @@ import {
   dEntryReleasePolicyKey,
   pinDEntryEmployeeSession,
   readDEntryEmployeeSessionOrigin,
+  subscribeDEntryEmployeeArchive,
 } from '../../database/src/index';
 import * as database from '../../database/src/core/client';
 import { createRunAuthorityFixture } from '../../database/src/run-authority.fixture';
@@ -53,6 +54,12 @@ import { employeeWebKernelOptions } from '../build-web-entry.mjs';
 import type { startEmployeeAccountWebEntry } from '../src/employee-account-entry';
 import type { EmployeeAccountWorkbenchPort } from '../src/employee-account-workbench';
 import { startInstalledProfile } from './installed-profile';
+import {
+  chooseAccountLightAppearance,
+  expectAccountSurfaceLight,
+  expectRenamedAccountSession,
+  renameAccountSessionFromConversation,
+} from './account-presentation.browser-cases';
 
 declare global {
   interface Window {
@@ -1313,6 +1320,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             published.mockRestore();
             seal.mockRestore();
           }
+          const presentationEndpoints = new Set([
+            'settings/update',
+            'session/rename',
+          ]);
           const accountDocument: DEntryAccountDocument = {
             scope: {
               accountId: state.bootstrap.accountId,
@@ -1337,6 +1348,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             rpc: routeDEntryAccountWorkbenchRpc({
               task: runtime,
               async rpc(login, input, signal) {
+                if (presentationEndpoints.has(input.endpoint))
+                  return modelCarrier!.rpc(login, input, signal);
                 const { endpoint, envelope } = input;
                 if (endpoint === 'session/modelCatalog')
                   return modelCarrier!.rpc(login, input, signal);
@@ -1366,7 +1379,31 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 throw Error('Native fixture bundle unavailable');
               return new Uint8Array(await result.body());
             },
-            async mux({ incoming, send, signal }) {
+            async mux({ incoming, send, signal, publish }) {
+              const unsubscribe = await subscribeDEntryEmployeeArchive(
+                { organizationId, personId: viewerId },
+                async () => {},
+                signal,
+                async () => {
+                  const titles = await db<{ id: string; title: string }[]>`
+                    select id, title from allrice_chat_sessions
+                    where id in ${db(directory.roots.map((root) => root.threadId))}
+                  `;
+                  const sessions = directory.workspace.sessions.map(
+                    (session) => ({
+                      ...session,
+                      title:
+                        titles.find(({ id }) => id === session.id)?.title ??
+                        session.title,
+                    }),
+                  );
+                  directory.workspace.sessions = sessions;
+                  await publish({
+                    ...directory,
+                    revision: ++directory.revision,
+                  });
+                },
+              );
               const native = new nativeConnect(
                 host.origin.replace('http:', 'ws:') + '/api/remote.mux',
                 {
@@ -1427,6 +1464,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 };
                 await Promise.race([write(), read()]);
               } finally {
+                await unsubscribe();
                 signal.removeEventListener('abort', stop);
                 await new Promise<void>((resolve) => {
                   if (native.readyState === nativeConnect.CLOSED)
@@ -1651,6 +1689,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           );
           const initialGeneration = await generation.jsonValue();
           expect(eventReadyFrames).toHaveLength(1);
+          await chooseAccountLightAppearance(page);
           // The actual rc.2 menu should receive its catalog through the
           // account carrier. Catalog ingress confers no write authority.
           await page
@@ -1701,6 +1740,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             .getByRole('treeitem', { name: /数据分析.*个工作/ })
             .click();
           await editor(roots[1]!).waitFor();
+          await expectAccountSurfaceLight(page);
           const queue = page.getByLabel('任务队列', { exact: true });
           await queue.getByText('排队中', { exact: true }).waitFor();
           await queue
@@ -1832,6 +1872,18 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           expect(eventReadyFrames[1]?.native).not.toEqual(
             eventReadyFrames[0]?.native,
           );
+          await expectAccountSurfaceLight(page);
+          const renamedTitle = '账号工作台改名验收';
+          await renameAccountSessionFromConversation(page, renamedTitle);
+          await expect(
+            db`select title from allrice_chat_sessions where id=${pendingB.threadId}`,
+          ).resolves.toEqual([{ title: renamedTitle }]);
+          await page.reload();
+          await expectAccountSurfaceLight(page);
+          await page
+            .getByRole('treeitem', { name: renamedTitle, exact: true })
+            .click();
+          await expectRenamedAccountSession(page, renamedTitle);
           revoked.abort();
           await page.waitForURL(
             (url) => url.searchParams.get('openError') === 'denied',
