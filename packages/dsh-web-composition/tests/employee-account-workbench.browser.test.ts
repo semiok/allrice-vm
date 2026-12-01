@@ -37,6 +37,7 @@ import {
   readDEntryEmployeeSessionOrigin,
 } from '../../database/src/index';
 import * as database from '../../database/src/core/client';
+import { closeDEntryAuthorityFeeds } from '../../database/src/d-entry-authority';
 import { createRunAuthorityFixture } from '../../database/src/run-authority.fixture';
 import { createRuntimeFixtureDatabase } from '../../database/src/runtime.fixture';
 import {
@@ -2157,7 +2158,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await taskRuntime?.close();
             } finally {
               try {
-                await database.closeDEntryAuthorityFeeds();
+                await closeDEntryAuthorityFeeds();
               } finally {
                 databaseMock?.mockRestore();
                 if (previousAuthorityDatabase === undefined)
