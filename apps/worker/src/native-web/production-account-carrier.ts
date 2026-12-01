@@ -48,6 +48,7 @@ import {
   accountPreviewResult,
   isAccountPreviewEndpoint,
 } from './account-workspace-preview.js';
+import { previewRelease } from './account-preview-release.js';
 import { accountDirectoryRequest } from './account-workspace-sidebar.js';
 
 const denied = () => new DataAccessError('authorization_denied');
@@ -246,6 +247,7 @@ export function createProductionAccountCarrier(
     typeof createProductionStageAAccountControl
   >['openNativeDocument'],
 ): OpenAccountNativeCarrier {
+  const activePreviews = new Map<string, number>();
   return async (input) => {
     const native = await openNativeDocument(input);
     const closing = new AbortController();
@@ -548,7 +550,17 @@ export function createProductionAccountCarrier(
             const { method, payload, rpcId } = message;
             if (method !== request.endpoint) throw denied();
             if (isAccountPreviewEndpoint(method)) {
+              const key = native.host.generation;
+              let release: (() => void) | undefined;
               try {
+                const count = activePreviews.get(key) ?? 0;
+                if (count >= 2) throw denied();
+                activePreviews.set(key, count + 1);
+                release = () => {
+                  const remaining = (activePreviews.get(key) ?? 1) - 1;
+                  if (remaining) activePreviews.set(key, remaining);
+                  else activePreviews.delete(key);
+                };
                 const preview = accountPreviewRequest(method, payload);
                 const target = await authorize(
                   context,
@@ -563,7 +575,24 @@ export function createProductionAccountCarrier(
                   preview,
                   signal,
                 );
-                return accountPreviewResult(rpcId, preview, snapshot);
+                const result = accountPreviewResult(rpcId, preview, snapshot);
+                previewRelease.set(result, {
+                  verify: async (active) => {
+                    const final = AbortSignal.any([active, signal]);
+                    const next = await native.authorizePreview(
+                      context,
+                      target.rootNativeSessionId,
+                      preview,
+                      final,
+                    );
+                    if (snapshot && next.absolute !== snapshot.absolutePath)
+                      throw denied();
+                    final.throwIfAborted();
+                  },
+                  release,
+                });
+                release = undefined;
+                return result;
               } catch (error) {
                 signal.throwIfAborted();
                 return Response.json({
@@ -571,6 +600,8 @@ export function createProductionAccountCarrier(
                   rpcId,
                   result: { ok: false, error: pageRemoteFailure(error) },
                 });
+              } finally {
+                release?.();
               }
             }
             if (method === 'workspaceFiles/list') {

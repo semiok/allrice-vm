@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { z } from 'zod';
 import { posix } from 'node:path';
 import { accountPreviewMaxBytes } from '@allrice/contracts';
 import { DataAccessError } from '@allrice/database';
@@ -21,7 +21,7 @@ export function isAccountPreviewEndpoint(
   return Object.hasOwn(endpoints, endpoint);
 }
 
-function validateSpelling(path: string) {
+function validateSpelling(path: string, fromBase = false) {
   if (
     !path ||
     path.length > 512 ||
@@ -34,7 +34,11 @@ function validateSpelling(path: string) {
     (path.startsWith('/') ? path.slice(1) : path)
       .split('/')
       .some(
-        (part) => !part || part === '.' || part === '..' || part.includes('\\'),
+        (part) =>
+          !part ||
+          (!fromBase && (part === '.' || part === '..')) ||
+          part.includes('\\') ||
+          part.includes(':'),
       )
   )
     throw deny();
@@ -61,11 +65,14 @@ export function accountPreviewPath(
       throw deny();
     return { absolute, relative };
   };
-  const base =
-    baseFile === undefined
-      ? cwd
-      : posix.dirname(resolve(cwd, baseFile).absolute);
-  return resolve(base, path);
+  if (baseFile === undefined) return resolve(cwd, path);
+  const base = resolve(cwd, baseFile);
+  if (path.startsWith('/')) throw deny();
+  validateSpelling(path, true);
+  const target = resolve(cwd, posix.join(posix.dirname(base.absolute), path));
+  if (target.relative.split('/')[0] !== base.relative.split('/')[0])
+    throw deny();
+  return { ...target, baseRelative: base.relative };
 }
 
 export function accountPreviewRequest(
@@ -98,6 +105,7 @@ export function accountPreviewRequest(
     );
     return {
       method,
+      mode: range === undefined ? ('whole' as const) : ('bytes' as const),
       sessionId: args.workspaceFileScopeId,
       path: args.path,
       baseFile,
@@ -115,6 +123,7 @@ export function accountPreviewRequest(
     checkWindow(offset, length, 1, 5000);
     return {
       method,
+      mode: 'text',
       sessionId: args.workspaceFileScopeId,
       path: args.path,
       baseFile: undefined,
@@ -128,12 +137,15 @@ export function accountPreviewRequest(
     .parse(payload.args);
   return {
     method,
+    mode: 'stat',
+    offset: 0,
+    length: 1,
     sessionId: args.workspaceFileScopeId,
     path: args.path,
     baseFile: undefined,
   } as const;
 }
-type PreviewRequest = ReturnType<typeof accountPreviewRequest>;
+export type AccountPreviewRequest = ReturnType<typeof accountPreviewRequest>;
 
 function checkWindow(
   offset: number,
@@ -152,9 +164,16 @@ function checkWindow(
     throw deny();
 }
 
+const snapshotHeader = z.strictObject({
+  bytes: z.int().nonnegative(),
+  version: z.string().min(1).max(200),
+  eof: z.boolean(),
+  lines: z.int().min(0).max(5000),
+});
+
 export function accountPreviewResult(
   rpcId: string,
-  request: PreviewRequest,
+  request: AccountPreviewRequest,
   snapshot: { absolutePath: string; data: Buffer } | null,
 ) {
   const failure = (code: string, message: string) =>
@@ -163,68 +182,41 @@ export function accountPreviewResult(
       rpcId,
       result: {
         ok: false,
-        error: {
-          code,
-          message,
-          details: { path: request.path },
-        },
+        error: { code, message, details: { path: request.path } },
       },
     });
   if (!snapshot) return failure('workspace-file/not-found', 'File not found.');
   const { data, absolutePath } = snapshot;
-  const stat = {
-    absolutePath,
-    version: createHash('sha256').update(data).digest('hex'),
-    bytes: data.length,
-  };
-  if (request.method === 'workspaceFiles/stat')
-    return encodeResult(rpcId, stat, []);
+  const separator = data.indexOf(10);
+  if (separator < 0 || separator > 512) throw deny();
+  const { bytes, version, eof, lines } = snapshotHeader.parse(
+    JSON.parse(data.toString('utf8', 0, separator)),
+  );
+  const window = data.subarray(separator + 1);
+  const stat = { absolutePath, version, bytes };
   const { offset, length } = request;
-  if (request.method === 'workspaceFiles/readBytes') {
-    const part = data.subarray(offset, offset + length);
-    return encodeResult(
-      rpcId,
-      { ...stat, offset, eof: offset + part.length >= data.length, data: null },
-      [{ path: ['data'], bytes: part }],
-    );
+  if (request.method === 'workspaceFiles/stat') {
+    if (window.length) throw deny();
+    return encodeResult(rpcId, stat, []);
   }
+  if (request.method === 'workspaceFiles/readBytes') {
+    if (
+      window.length > Math.min(length, Math.max(0, bytes - offset)) ||
+      eof !== offset + window.length >= bytes
+    )
+      throw deny();
+    return encodeResult(rpcId, { ...stat, offset, eof, data: null }, [
+      { path: ['data'], bytes: window },
+    ]);
+  }
+  if (window.length > 2 * 1024 * 1024 || lines > length) throw deny();
   let text: string;
   try {
-    text = new TextDecoder('utf-8', { fatal: true }).decode(data);
+    text = new TextDecoder('utf-8', { fatal: true }).decode(window);
   } catch {
     return failure('workspace-file/not-text', 'The file is not UTF-8 text.');
   }
   if (text.includes('\0'))
     return failure('workspace-file/not-text', 'The file is not UTF-8 text.');
-  let start = 0;
-  let index = 1;
-  while (index < offset && start < text.length) {
-    const newline = text.indexOf('\n', start);
-    start = newline === -1 ? text.length : newline + 1;
-    index += 1;
-  }
-  const page = [];
-  while (page.length < length && start < text.length) {
-    const newline = text.indexOf('\n', start);
-    const end = newline === -1 ? text.length : newline;
-    page.push(text.slice(start, end));
-    start = newline === -1 ? end : end + 1;
-  }
-  const contents = page.join('\n');
-  if (Buffer.byteLength(contents) > 2 * 1024 * 1024)
-    return failure(
-      'workspace-file/too-large',
-      'The selected page exceeds the preview limit.',
-    );
-  return encodeResult(
-    rpcId,
-    {
-      ...stat,
-      offset,
-      text: contents,
-      lines: page.length,
-      eof: start >= text.length,
-    },
-    [],
-  );
+  return encodeResult(rpcId, { ...stat, offset, text, lines, eof }, []);
 }

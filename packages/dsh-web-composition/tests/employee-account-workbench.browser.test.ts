@@ -1312,27 +1312,53 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     );
                     return result.value;
                   },
+                  async authorizePreview(
+                    _login: typeof context,
+                    _id: string,
+                    { path }: { path: string },
+                  ) {
+                    return {
+                      absolute: join(
+                        host.root,
+                        'fixture-plugin',
+                        'employee-a',
+                        basename(path),
+                      ),
+                    };
+                  },
                   async readWorkspacePreview(
                     _login: typeof context,
                     id: string,
-                    { path }: { path: string },
+                    { path, mode }: { path: string; mode: string },
                     signal: AbortSignal,
                   ) {
                     signal.throwIfAborted();
                     if (
                       id !== roots[0]!.nativeSessionId ||
-                      basename(path) !== 'second-note.txt'
+                      !['second-note.txt', 'pixel.png'].includes(basename(path))
                     )
                       return null;
                     const absolutePath = join(
                       host.root,
                       'fixture-plugin',
                       'employee-a',
-                      'second-note.txt',
+                      basename(path),
+                    );
+                    const bytes = await readFile(absolutePath, { signal });
+                    const header = Buffer.from(
+                      JSON.stringify({
+                        bytes: bytes.length,
+                        version: 'fixture-version',
+                        eof: true,
+                        lines: mode === 'text' ? 1 : 0,
+                      }) + '\n',
                     );
                     return {
                       absolutePath,
-                      data: await readFile(absolutePath, { signal }),
+                      data:
+                        mode === 'stat'
+                          ? header
+                          : Buffer.concat([header, bytes]),
                     };
                   },
                   async assertAttachmentAccess(
@@ -1812,6 +1838,24 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await visibleText(page, 'second-note.txt');
           await page.getByText('second-note.txt', { exact: true }).click();
           await visibleText(page, 'File added after the first list');
+          await writeFile(
+            join(files, 'pixel.png'),
+            Buffer.from(
+              'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a1v8AAAAASUVORK5CYII=',
+              'base64',
+            ),
+          );
+          await editor(roots[0]!).focus();
+          await page.evaluate(() => window.__a6Observed!.openFiles());
+          await page.getByRole('button', { name: /重新读取|Reload/ }).click();
+          await page.getByText('pixel.png', { exact: true }).click();
+          await page.waitForFunction(() => {
+            const image = document.querySelector<HTMLImageElement>(
+              '[data-image-preview] img',
+            );
+            return image?.naturalWidth === 1;
+          });
+
           const attachment = page.waitForResponse(
             (reply) =>
               new URL(reply.url()).pathname ===

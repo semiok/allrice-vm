@@ -8,13 +8,22 @@ import {
 const a = '/work/employees/00000000-0000-1111-8888-111111111111';
 const b = '/work/employees/00000000-0000-1111-8888-222222222222';
 
+function frame(bytes: number, data: Buffer, eof = true, lines = 0) {
+  return Buffer.concat([
+    Buffer.from(
+      JSON.stringify({ bytes, version: 'fixture-version', eof, lines }) + '\n',
+    ),
+    data,
+  ]);
+}
+
 it('resolves relative and explicit account workspace paths without accepting path escape', () => {
   expect(accountPreviewPath(a, 'report.md').absolute).toBe(a + '/report.md');
   expect(accountPreviewPath(a, b + '/figures/chart.png').absolute).toBe(
     b + '/figures/chart.png',
   );
   expect(
-    accountPreviewPath(a, 'chart.png', b + '/figures/report.md').absolute,
+    accountPreviewPath(a, './chart.png', b + '/figures/report.md').absolute,
   ).toBe(b + '/figures/chart.png');
   for (const path of [
     '/etc/passwd',
@@ -48,7 +57,7 @@ it('validates the stock binary codec and transports the exact range in its attac
   ).toThrow();
   const result = await accountPreviewResult('rpc', request, {
     absolutePath: a + '/file.png',
-    data: Buffer.from([0, 1, 255, 9]),
+    data: frame(4, Buffer.from([1, 255]), false),
   }).formData();
   expect(JSON.parse(result.get('metadata') as string)).toMatchObject({
     result: {
@@ -68,10 +77,13 @@ it('uses 1-based native text pages and a shared freshness token for the captured
   const args = { workspaceFileScopeId: 'session', path: 'file.md' };
   const file = {
     absolutePath: a + '/file.md',
-    data: Buffer.from('one\ntwo\nthree\n'),
+    data: frame(14, Buffer.from('two\nthree'), true, 2),
   };
   const statRequest = accountPreviewRequest('workspaceFiles/stat', { args });
-  const stat = await accountPreviewResult('rpc', statRequest, file).json();
+  const stat = await accountPreviewResult('rpc', statRequest, {
+    ...file,
+    data: frame(14, Buffer.alloc(0)),
+  }).json();
   const request = accountPreviewRequest('workspaceFiles/read', {
     args: { ...args, range: { offset: 2, limit: 2 } },
   });
@@ -85,7 +97,7 @@ it('uses 1-based native text pages and a shared freshness token for the captured
   });
   const binary = await accountPreviewResult('rpc', request, {
     ...file,
-    data: Buffer.from([0]),
+    data: frame(1, Buffer.from([0]), true, 1),
   }).json();
   expect(binary.result.error.code).toBe('workspace-file/not-text');
 });

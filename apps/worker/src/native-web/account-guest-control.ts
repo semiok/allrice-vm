@@ -598,6 +598,9 @@ export async function apply(ctx: Context, config: Configuration) {
         generation?: unknown;
         id?: unknown;
         path?: unknown;
+        mode?: unknown;
+        offset?: unknown;
+        length?: unknown;
       };
       if (
         input.generation !== host.generation ||
@@ -606,7 +609,13 @@ export async function apply(ctx: Context, config: Configuration) {
         input.id.length > 256 ||
         typeof input.path !== 'string' ||
         !input.path ||
-        input.path.length > 512
+        input.path.length > 512 ||
+        (input.mode !== 'stat' &&
+          input.mode !== 'text' &&
+          input.mode !== 'bytes' &&
+          input.mode !== 'whole') ||
+        typeof input.offset !== 'number' ||
+        typeof input.length !== 'number'
       )
         return new Response(null, { status: 404 });
       if (previews >= 2) return new Response(null, { status: 429 });
@@ -624,8 +633,10 @@ export async function apply(ctx: Context, config: Configuration) {
         const execution = await guest.linux.run(
           input.id,
           {
-            entry: 'native-file',
-            view: 'account-employees',
+            entry: 'native-preview',
+            mode: input.mode,
+            offset: input.offset,
+            length: input.length,
             path: input.path,
           },
           signal,
@@ -637,7 +648,7 @@ export async function apply(ctx: Context, config: Configuration) {
         const collect = async () => {
           for await (const chunk of execution.stdout) {
             length += chunk.byteLength;
-            if (length > config.previewMaxBytes) {
+            if (length > config.previewMaxBytes + 512) {
               tooLarge = true;
               stop.abort();
               break;

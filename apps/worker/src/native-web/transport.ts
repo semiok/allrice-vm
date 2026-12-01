@@ -428,7 +428,7 @@ export function nativeWebTransport(
         new URL('api/allrice-account/preview', origin),
         caller,
         {
-          maxBytes: accountPreviewMaxBytes,
+          maxBytes: accountPreviewMaxBytes + 512,
           credential: 'api',
           body,
           headers: { 'x-allrice-account-control': secret },
