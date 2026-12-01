@@ -135,9 +135,9 @@ export async function buildAccountVolumes(output, workMiB) {
     const manifest =
       JSON.stringify(accountVolumeManifest(workMiB, probeSha256, workSha256)) +
       '\n';
-    writeFileSync(join(stage, accountVolumeManifestName), manifest, {
-      mode: 0o444,
-    });
+    const manifestPath = join(stage, accountVolumeManifestName);
+    writeFileSync(manifestPath, manifest, { mode: 0o444 });
+    chmodSync(manifestPath, 0o444);
     // Reserve the name exclusively and replace only our own empty directory.
     // Both images and their manifest become visible in one rename.
     mkdirSync(root, { mode: 0o700 });
