@@ -21,9 +21,7 @@ export const accountThemeUpdateArgs = z.strictObject({
 
 const rename = TYPERT_REMOTE.methods['session/rename'];
 const renameInput = rename.input({ strict: true }).create();
-const renameResult = rename.result
-  .create()
-  .pipe(z.object({ title: z.string(), seq: z.number() }));
+const renameResult = rename.result.create();
 
 export async function renameAccountSession(
   context: RequestContext,
@@ -40,7 +38,7 @@ export async function renameAccountSession(
     throw new DataAccessError('authorization_denied');
   const change = DEntrySessionChangeSchema.parse({ title: request.title });
   if (!('title' in change)) throw new DataAccessError('authorization_denied');
-  let reply: z.infer<typeof renameResult> | undefined;
+  let reply: ReturnType<typeof renameResult.parse> | undefined;
   await writeDEntryAccountSessionMetadata(
     context,
     { threadId, workspaceId, employeeInstanceId },

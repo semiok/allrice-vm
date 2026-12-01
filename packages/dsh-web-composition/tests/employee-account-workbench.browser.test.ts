@@ -1476,7 +1476,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             },
           };
           const owner = {
-            bootstrap: async () => state.bootstrap,
+            bootstrap: async () => ({ ...state.bootstrap, directory }),
             lookup: (id: string) =>
               id === accountDocument.scope.accountId
                 ? accountDocument
@@ -1873,12 +1873,33 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             eventReadyFrames[0]?.native,
           );
           await expectAccountSurfaceLight(page);
+          // Give the conversation a genuine rc.2 turn before using the
+          // native rename shortcut, which is disabled on blank sessions.
+          await writeFile(join(host.root, 'fixture-plugin', 'release-b'), '');
+          await sendNativeRpc(
+            {
+              kind: 'page',
+              scopeId: 'seed-conversation',
+              endpoint: 'session/prompt',
+              args: {
+                request: {
+                  sessionId: pendingB.nativeSessionId,
+                  requestId: randomUUID(),
+                  mode: 'queue',
+                  content: [{ type: 'text', text: '已开始的会话' }],
+                },
+              },
+            },
+            active,
+          );
+          await page.getByText(/A6-b-complete/).waitFor();
           const renamedTitle = '账号工作台改名验收';
           await renameAccountSessionFromConversation(page, renamedTitle);
           await expect(
             db`select title from allrice_chat_sessions where id=${pendingB.threadId}`,
           ).resolves.toEqual([{ title: renamedTitle }]);
           await page.reload();
+          await editor(roots[0]!).waitFor();
           await expectAccountSurfaceLight(page);
           await page
             .getByRole('treeitem', { name: renamedTitle, exact: true })
