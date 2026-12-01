@@ -520,16 +520,6 @@ export function createModelGateway(options: {
             let terminalReply: StreamChunk | undefined;
             let operationFailure: unknown;
             let operationFailed = false;
-            let deliveryStarted: Promise<void> | undefined;
-            const observeModelDispatch = () => {
-              if (!ownedDelivery || deliveryStarted) return;
-              // Do not spend the delivery lease preparing this request. Start
-              // it when the wire is owned, including a slow first response.
-              deliveryStarted = assertDelivery(signal);
-              void deliveryStarted.catch((error: unknown) => {
-                if (!joinedDelivery) controller.abort(error);
-              });
-            };
             try {
               const received = await readInput(request, signal);
               const kind = binding.native.attemptKind;
@@ -595,7 +585,11 @@ export function createModelGateway(options: {
                 assertCurrent,
                 activate,
                 onPredispatchFailure: reportFailure,
-                onModelDispatch: observeModelDispatch,
+                // Start the delivery lease once the attempt is admitted and
+                // the transport is ready for its first authorized write.
+                beforeModelWrite: ownedDelivery
+                  ? (active) => assertDelivery(active)
+                  : undefined,
                 withScheduledDispatch: options.authority.withScheduledDispatch
                   ? (active, dispatch, transaction) =>
                       options.authority.withScheduledDispatch!(
@@ -818,7 +812,6 @@ export function createModelGateway(options: {
               }
               try {
                 await closeDelivery();
-                await deliveryStarted?.catch(() => {});
               } catch (error) {
                 joined = false;
                 joinFailure ??= error;

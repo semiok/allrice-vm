@@ -1339,6 +1339,7 @@ it.each([
   ['delivery-authorization', 'D_ENTRY_FOLLOW_AUTHORITY_EXPIRED'],
   ['prepare-call', 'UNSUPPORTED_REASONING_EFFORT'],
   ['register-attempt', '40001'],
+  ['dispatch-authorization', '55P03'],
 ] as const)(
   'logs a redacted %s failure for an already claimed call',
   async (stage, code) => {
@@ -1383,7 +1384,18 @@ it.each([
     );
     try {
       const f = await gatewayFixture({
-        provider: native,
+        provider:
+          stage === 'dispatch-authorization'
+            ? {
+                ...native,
+                async assertDispatchCurrent() {
+                  throw Object.assign(Error(secret), {
+                    name: 'PostgresError',
+                    code,
+                  });
+                },
+              }
+            : native,
         store,
         binding: { ...modelBinding(), provider, model },
         authority: {
@@ -1420,7 +1432,11 @@ it.each([
         },
       });
       expect(store.calls.size).toBe(1);
-      expect(store.rows.size).toBe(0);
+      if (stage === 'dispatch-authorization')
+        expect([...store.rows.values()]).toMatchObject([
+          { dispatchObserved: false, httpStatus: null },
+        ]);
+      else expect(store.rows.size).toBe(0);
       expect(upstream.requests).toHaveLength(0);
       expect(logged).toHaveBeenCalledExactlyOnceWith(
         '[model-gateway] request checkpoint failed',
@@ -1503,5 +1519,61 @@ it('does not start a delivery proof while the Host is still preparing the first 
   } finally {
     release.resolve();
     await collect;
+  }
+});
+
+it('blocks a first model write when the account changes after the attempt is registered', async () => {
+  const upstream = await upstreamFixture();
+  cleanup.push(upstream.close);
+  const native = await nativeProviderFixture(upstream.url);
+  cleanup.push(native.close);
+  const reached = deferred();
+  const release = deferred();
+  const close = vi.fn(async () => {});
+  let revoked = false;
+  const f = await gatewayFixture({
+    provider: {
+      ...native.provider,
+      async assertDispatchCurrent() {
+        reached.resolve();
+        await release.promise;
+      },
+    },
+    authority: {
+      async assertCall(_binding, signal) {
+        signal.throwIfAborted();
+      },
+      openDelivery: () => ({ signal: new AbortController().signal, close }),
+      async assertDeliveryObserved(_binding, signal) {
+        signal.throwIfAborted();
+        if (revoked) throw new ModelGatewayError('AUTHORIZATION_DENIED');
+      },
+      async authorizeUsage() {
+        throw Error('unexpected usage request');
+      },
+      async confirmOwnerStopped() {
+        throw Error('unexpected reconciliation request');
+      },
+    },
+  });
+  cleanup.push(f.close);
+  const response = f.collect();
+  try {
+    await reached.promise;
+    expect(f.store.rows.size).toBe(1);
+    revoked = true;
+    release.resolve();
+    expect((await response).at(-1)).toMatchObject({
+      type: 'finish',
+      reason: { kind: 'error', failure: { code: 'AUTHORIZATION_DENIED' } },
+    });
+    expect(upstream.requests).toHaveLength(0);
+    expect([...f.store.rows.values()]).toMatchObject([
+      { dispatchObserved: false, httpStatus: null },
+    ]);
+    expect(close).toHaveBeenCalledOnce();
+  } finally {
+    release.resolve();
+    await response;
   }
 });

@@ -7,7 +7,10 @@ import {
 import type { PersonVmRuntimePort } from '@allrice/person-vm';
 import type { ManagedHostService } from '@allrice/egress-gateway';
 import type { ModelCallBinding } from '@allrice/model-gateway';
-import { withDEntryAccountModelPoolDispatch } from '@allrice/database';
+import {
+  readContentPrincipal,
+  withDEntryAccountModelPoolDispatch,
+} from '@allrice/database';
 import type { ReadProductionModelImage } from './production-model-images.js';
 import {
   installProductionDEntrySource,
@@ -158,7 +161,20 @@ export function createProductionPersonVmSources(
                       accountModels.reasoningEffort,
                   },
                   signal,
-                  () => send(transaction),
+                  async (tx) => {
+                    // Browser logout and membership withdrawal serialize with
+                    // the owned first write, even when opening the socket took
+                    // longer than the earlier advisory authority read.
+                    if (
+                      !call.native.scheduledOnly &&
+                      (!call.context.sessionId ||
+                        !(await readContentPrincipal(call.context, tx, true))
+                          ?.writable)
+                    )
+                      throw new ModelGatewayError('AUTHORIZATION_DENIED');
+                    signal.throwIfAborted();
+                    return send(transaction);
+                  },
                   transaction,
                 );
               },

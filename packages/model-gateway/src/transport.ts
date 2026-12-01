@@ -202,7 +202,7 @@ export function createMeteredTransport(options: {
     dispatch: (transaction?: Sql) => Promise<void>,
   ): Promise<void>;
   onPredispatchFailure?: ModelPredispatchFailure;
-  onModelDispatch?(): void;
+  beforeModelWrite?(signal: AbortSignal): Promise<void>;
   activate(): Promise<void>;
 }) {
   const controller = new AbortController();
@@ -346,6 +346,7 @@ export function createMeteredTransport(options: {
         } finally {
           await watch?.close();
         }
+        registrationStage = 'dispatch-authorization';
         // Current epoch/membership may have changed while the intent committed.
         if (!refreshing) await options.assertCurrent(requestSignal);
         requestSignal.throwIfAborted();
@@ -479,6 +480,7 @@ export function createMeteredTransport(options: {
             // after obtaining the socket. It writes neither headers nor body
             // while the first nonempty chunk is withheld.
             await waitForWire(nativeClose.headersReady, sending, requestSignal);
+            if (!refreshing) await options.beforeModelWrite?.(requestSignal);
             await options.withContextCurrent(
               requestSignal,
               authority,
@@ -515,7 +517,6 @@ export function createMeteredTransport(options: {
             if (!nativeClose.wroteBody)
               throw new ModelGatewayError('AUTHORIZATION_DENIED');
             dispatched = true;
-            options.onModelDispatch?.();
           } catch (error) {
             contextStop.abort(error);
             releaseBody();
@@ -528,10 +529,10 @@ export function createMeteredTransport(options: {
           response = await sending;
         } else {
           if (scheduled) throw new ModelGatewayError('UNSUPPORTED_UPSTREAM');
+          if (!refreshing) await options.beforeModelWrite?.(requestSignal);
           requestSignal.throwIfAborted();
           authority?.assertCurrent();
           dispatched = true;
-          if (!refreshing) options.onModelDispatch?.();
           response = await send(dispatchInit);
         }
         status = response.status;
@@ -677,7 +678,8 @@ export function createMeteredTransport(options: {
           headers,
         });
       } catch (error) {
-        if (!started) options.onPredispatchFailure?.(registrationStage, error);
+        if (!dispatched)
+          options.onPredispatchFailure?.(registrationStage, error);
         // A rejected fetch before response headers is not itself proof that
         // the dispatched request stopped. Use the same real native close facts
         // as the reader path; keep unknown wire facts and its exact slot.

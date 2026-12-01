@@ -174,7 +174,8 @@ export type ModelPredispatchFailure = (
     | 'prepare-call'
     | 'watch-capacity'
     | 'attempt-authorization'
-    | 'register-attempt',
+    | 'register-attempt'
+    | 'dispatch-authorization',
   error: unknown,
 ) => void;
 export interface GatewayProvider {
