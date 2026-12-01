@@ -226,7 +226,7 @@ it('uses the same account ID and exact original login for directory and native R
   ).toBe(404);
 });
 
-it.each([
+it.for([
   {
     endpoint: 'session/rename',
     args: { request: { sessionId: 'native-root', title: 'Title' } },
