@@ -1285,6 +1285,7 @@ export function createProductionStageAAccountControl(input: {
       async observe(task, signal) {
         const attempt = task.attempt;
         if (
+          task.source === 'goal' ||
           !attempt?.messageId ||
           attempt.cursor === null ||
           !attempt.receiptId

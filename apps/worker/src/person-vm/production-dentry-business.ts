@@ -197,6 +197,10 @@ export function createProductionDEntryBusiness(input: {
       call.native.parentSessionId !== session.parentNativeSessionId ||
       (request.source.kind === 'human' &&
         call.context.sessionId !== request.source.context.sessionId) ||
+      (request.source.kind === 'goal' &&
+        (call.context.sessionId !== request.source.loginSessionId ||
+          call.native.attemptCursor === undefined ||
+          call.native.attemptCursor < request.source.message.cursor)) ||
       (request.source.kind === 'schedule' &&
         !call.native.scheduledMessageIds?.includes(request.source.messageId))
     )

@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto';
 import type { Sql, TransactionSql } from 'postgres';
 import {
   D_ENTRY_DEFAULT_ACTIVE_TASK_LIMIT,
+  DEntryGoalMessageSchema,
+  DEntryGoalRefSchema,
   DEntryTaskActiveLimitSchema,
   DEntryTaskEnqueueSchema,
   DEntryTaskQueueCursorSchema,
@@ -9,6 +11,7 @@ import {
   UuidSchema,
   type DEntryEmployeeSessionAddress,
   type DEntryEmployeeSessionBinding,
+  type DEntryGoalMessage,
   type DEntryTaskEnqueue,
   type DEntryTaskQueueState,
   type DEntryTaskSource,
@@ -497,6 +500,8 @@ export function createDEntryTaskQueue(
       confirmExternalEffects?: true;
       postpone?: true;
       goalOnly?: true;
+      goalMessage?: DEntryGoalMessage;
+      noGoalMessage?: true;
     } = {},
   ) {
     return hostTransaction(host, async (writer) => {
@@ -509,6 +514,12 @@ export function createDEntryTaskQueue(
           and vm_id=${host.vmId} and claim_instance_id=${host.instanceId} and claim_epoch=${host.leaseEpoch}
           and claim_generation=${host.generation} and state in ${tx(from)}
           ${options.goalOnly ? tx`and source='goal'` : tx``}
+          ${options.noGoalMessage ? tx`and native_message_id is null` : tx``}
+          ${
+            options.goalMessage
+              ? tx`and input->'goalRef'=${tx.json({ goalId: options.goalMessage.goalId, revision: options.goalMessage.revision })}`
+              : tx``
+          }
           ${options.matchAttemptOnly ? tx`` : tx`and claim_id=${ticket.claimId}`}
           and native_attempt_id is not distinct from ${ticket.attempt?.attemptId ?? null}::uuid
         for update`;
@@ -559,6 +570,7 @@ export function createDEntryTaskQueue(
               : tx``
           }
           ${release ? tx`claim_id=null,claim_instance_id=null,claim_epoch=null,claim_generation=null,` : tx``}
+          ${options.goalMessage ? tx`input=input || ${tx.json({ goal: options.goalMessage })},` : tx``}
           ${
             options.checkpoint
               ? tx`checkpoint=${tx.json(options.checkpoint)},`
@@ -680,12 +692,58 @@ export function createDEntryTaskQueue(
         await change(
           host,
           ticket,
-          ['dispatching', 'running', 'recovering'],
+          ['dispatching', 'running', 'recovering', 'uncertain'],
           'uncertain',
           {
             goalOnly: true,
           },
         ),
+      );
+    },
+
+    async acceptGoal(
+      host: DEntryTaskHost,
+      ticket: DEntryTaskClaim,
+      accepted: DEntryGoalMessage,
+      receiptId: string,
+    ) {
+      const goal = DEntryGoalMessageSchema.parse(accepted);
+      const acceptance = {
+        messageId: goal.messageId,
+        cursor: goal.cursor,
+        receiptId,
+      };
+      assertDEntryTaskNativeAcceptance(acceptance);
+      return Boolean(
+        await change(host, ticket, ['dispatching'], 'running', {
+          goalOnly: true,
+          goalMessage: goal,
+          receiptId,
+          acceptance,
+        }),
+      );
+    },
+
+    async recordGoalMutation(
+      host: DEntryTaskHost,
+      ticket: DEntryTaskClaim,
+      ref: { goalId: string; revision: number },
+    ) {
+      const goalRef = DEntryGoalRefSchema.parse(ref);
+      return Boolean(
+        await hostTransaction(host, async ({ tx }) => {
+          const [recorded] = await tx`update allrice_d_entry_task_queue
+            set input=input || ${tx.json({ goalRef })},updated_at=clock_timestamp()
+            where id=${ticket.id} and source='goal' and person_id=${host.personId}
+              and organization_id=${host.organizationId} and vm_id=${host.vmId}
+              and native_session_id=${ticket.nativeSessionId} and state='dispatching'
+              and claim_generation=${host.generation} and claim_instance_id=${host.instanceId}
+              and claim_epoch=${host.leaseEpoch} and claim_id=${ticket.claimId}
+              and native_attempt_id=${ticket.attempt?.attemptId ?? null}::uuid
+              and (not (input ? 'goalRef') or input->'goalRef'=${tx.json(goalRef)})
+            returning id`;
+          return recorded;
+        }),
       );
     },
 
@@ -702,6 +760,8 @@ export function createDEntryTaskQueue(
       return Boolean(
         await change(host, ticket, ['uncertain'], 'failed', {
           goalOnly: true,
+          receiptId,
+          noGoalMessage: true,
           notAcceptedReceiptId: receiptId,
           confirmExternalEffects: true,
         }),
@@ -1081,6 +1141,7 @@ export function createDEntryTaskQueue(
       ticket: DEntryTaskClaim,
       acceptance: DEntryTaskNativeAcceptance,
     ) {
+      if (ticket.source === 'goal') return false;
       assertDEntryTaskNativeAcceptance(acceptance);
       return Boolean(
         await change(host, ticket, ['dispatching', 'recovering'], 'running', {
@@ -1209,7 +1270,7 @@ export function createDEntryTaskQueue(
         >`select * from allrice_d_entry_task_queue
           where id=${taskId} and person_id=${host.personId} and organization_id=${host.organizationId}
             and vm_id=${host.vmId} and claim_instance_id=${host.instanceId} and claim_epoch=${host.leaseEpoch}
-            and claim_generation=${host.generation}
+            and claim_generation=${host.generation} and source<>'goal'
             and (state='uncertain'
               or (state in ('dispatching','recovering') and no_acceptance_retryable is not null)
               ${

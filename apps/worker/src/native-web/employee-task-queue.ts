@@ -413,9 +413,10 @@ export function createEmployeeTaskDispatcher(input: {
       active.throwIfAborted();
       const observedAttempts = (await queue.readActiveAttempts(host)).filter(
         (task) =>
-          task.state === 'running' ||
-          task.state === 'recovering' ||
-          task.state === 'uncertain',
+          task.source !== 'goal' &&
+          (task.state === 'running' ||
+            task.state === 'recovering' ||
+            task.state === 'uncertain'),
       );
       await Promise.all(
         observedAttempts.map(async (task) => {

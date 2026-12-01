@@ -3,6 +3,7 @@ import type {
   DEntryEmployeeSessionBinding,
   RequestContext,
 } from '@allrice/contracts';
+import { D_ENTRY_GOAL_MAX_ROUNDS } from '@allrice/contracts';
 import {
   DataAccessError,
   type DEntryTaskClaim,
@@ -11,9 +12,7 @@ import {
   type createDEntryTaskQueue,
 } from '@allrice/database';
 
-export const ACCOUNT_GOAL_MAX_ROUNDS = 16;
-
-const roundLimit = z.int().min(1).max(ACCOUNT_GOAL_MAX_ROUNDS);
+const roundLimit = z.int().min(1).max(D_ENTRY_GOAL_MAX_ROUNDS);
 const goalRef = z.strictObject({
   id: z.string().min(1),
   revision: z.int().positive(),
@@ -22,7 +21,7 @@ export const accountGoalMutation = z.discriminatedUnion('method', [
   z.strictObject({
     method: z.literal('goals/create'),
     objective: z.string().trim().min(1),
-    maxGoalRounds: roundLimit.default(ACCOUNT_GOAL_MAX_ROUNDS),
+    maxGoalRounds: roundLimit.default(D_ENTRY_GOAL_MAX_ROUNDS),
   }),
   z.strictObject({
     method: z.literal('goals/resume'),
@@ -62,7 +61,11 @@ export interface AccountGoalNative {
 
 type Queue = Pick<
   ReturnType<typeof createDEntryTaskQueue>,
-  'reserveGoal' | 'fenceGoalClose' | 'finishGoalWithoutMessage' | 'terminal'
+  | 'reserveGoal'
+  | 'fenceGoalClose'
+  | 'finishGoalWithoutMessage'
+  | 'terminal'
+  | 'recordGoalMutation'
 >;
 
 const denied = () => new DataAccessError('authorization_denied');
@@ -151,7 +154,7 @@ export function createAccountGoalActivation(input: {
         );
         if (!task) throw Error('D_ENTRY_GOAL_CAPACITY_UNAVAILABLE');
         const owned = task;
-        return input.withCurrent(active, async (signal) => {
+        const result = await input.withCurrent(active, async (signal) => {
           signal.throwIfAborted();
           if (parsed.method === 'goals/resume') {
             const current = await native.current(signal);
@@ -166,6 +169,15 @@ export function createAccountGoalActivation(input: {
           signal.throwIfAborted();
           return goalRef.parse(await native.mutate(parsed, owned, signal));
         });
+        active.throwIfAborted();
+        if (
+          !(await queue.recordGoalMutation(host, owned, {
+            goalId: result.id,
+            revision: result.revision,
+          }))
+        )
+          throw denied();
+        return result;
       })();
       void starting.catch(retire);
       return starting;
