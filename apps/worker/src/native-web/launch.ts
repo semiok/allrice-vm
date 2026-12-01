@@ -485,10 +485,27 @@ export async function apply(ctx, { cliPath, ...selection }) {
           ...(config.account
             ? [
                 ...accountNativeProfileRestrictions,
+                // A named rc.2 patch checks the existing package name. It
+                // cannot replace it. Mount the account providers separately.
+                { id: 'subprocess', disabled: true },
+                { id: 'attachment-local', disabled: true },
                 {
-                  id: 'subprocess',
-                  name: 'file:///run/allrice-stage-a/account-terminal-provider.js',
-                  config: { cliPath: config.cliPath },
+                  insert: [
+                    {
+                      id: 'allrice-account-subprocess',
+                      name: 'file:///run/allrice-stage-a/account-terminal-provider.js',
+                      config: { cliPath: config.cliPath },
+                    },
+                    {
+                      id: 'allrice-account-attachment-store',
+                      name: 'file:///run/allrice-stage-a/account-attachment-store.js',
+                      config: {
+                        dshHome: config.dshHome,
+                        maxImageBytes: accountPromptImageBytes,
+                        maxMessageImageBytes: accountPromptImageBytes,
+                      },
+                    },
+                  ],
                 },
                 {
                   id: 'terminal-controller',
@@ -499,15 +516,6 @@ export async function apply(ctx, { cliPath, ...selection }) {
                       args: ['--noprofile', '--norc'],
                     },
                     shellCandidates: [],
-                  },
-                },
-                {
-                  id: 'attachment-local',
-                  name: 'file:///run/allrice-stage-a/account-attachment-store.js',
-                  config: {
-                    dshHome: config.dshHome,
-                    maxImageBytes: accountPromptImageBytes,
-                    maxMessageImageBytes: accountPromptImageBytes,
                   },
                 },
               ]

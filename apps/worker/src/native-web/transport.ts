@@ -18,6 +18,11 @@ import type {
   RpcFetch,
 } from '@deepseek-ai/dsh-client-connection/client';
 import { PersonVmError } from '@allrice/person-vm';
+import {
+  AccountAttachmentFailure,
+  attachmentErrorType,
+  logAccountAttachment,
+} from './attachment-diagnostics.js';
 
 export const nativeIndexByteLimit = 1024 * 1024;
 // Interactive reads keep the public catalog budget, including session previews.
@@ -255,6 +260,7 @@ export function nativeWebTransport(
       streamBody?: AsyncIterable<Uint8Array>;
       headers?: Readonly<Record<string, string>>;
       onChunk?(chunk: Buffer): void;
+      transferFailure?(error: unknown, status?: number): Error;
     },
   ): Promise<{ data: Buffer; headers: IncomingHttpHeaders }> {
     const active = AbortSignal.any([signal, caller]);
@@ -278,9 +284,13 @@ export function nativeWebTransport(
       });
       const fail = (error?: unknown) => {
         if (failure) return failure.audit;
+        const transferFailure = bounds.transferFailure?.(
+          active.aborted ? active.reason : error,
+          responseStatus,
+        );
         const reason = active.aborted
           ? active.reason
-          : new PersonVmError('PROVIDER_FAILED');
+          : (transferFailure ?? new PersonVmError('PROVIDER_FAILED'));
         const audit = observe(active.aborted ? reason : error, responseStatus);
         failure = { reason, audit: audit || undefined };
         return audit;
@@ -403,7 +413,15 @@ export function nativeWebTransport(
       body: AsyncIterable<Uint8Array>,
       caller: AbortSignal,
     ) {
-      if (!cookie) throw new PersonVmError('PROVIDER_FAILED');
+      if (!cookie) {
+        logAccountAttachment(
+          input.operationId,
+          'worker-guest',
+          undefined,
+          'missing-native-cookie',
+        );
+        throw new AccountAttachmentFailure('transport');
+      }
       const url = new URL('api/allrice-account/attachment', origin);
       url.search = new URLSearchParams({
         sessionId: input.sessionId,
@@ -419,8 +437,35 @@ export function nativeWebTransport(
           'x-allrice-account-control': secret,
         },
         accepts: ({ statusCode }) => statusCode === 200,
+        transferFailure(error, status) {
+          const rejected = status !== undefined && status !== 200;
+          logAccountAttachment(
+            input.operationId,
+            'worker-guest',
+            status,
+            rejected ? 'guest-http' : attachmentErrorType(error),
+          );
+          return error instanceof AccountAttachmentFailure
+            ? error
+            : new AccountAttachmentFailure(
+                rejected ? 'guest-http' : 'transport',
+                status,
+              );
+        },
       });
-      return JSON.parse(data.toString('utf8')) as unknown;
+      try {
+        const value = JSON.parse(data.toString('utf8')) as unknown;
+        logAccountAttachment(input.operationId, 'worker-guest', 200);
+        return value;
+      } catch {
+        logAccountAttachment(
+          input.operationId,
+          'worker-guest',
+          200,
+          'invalid-receipt',
+        );
+        throw new AccountAttachmentFailure('invalid-receipt');
+      }
     },
     async readAccountPreview(
       secret: string,

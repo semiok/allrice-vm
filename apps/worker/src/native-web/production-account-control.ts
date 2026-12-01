@@ -2095,7 +2095,9 @@ export function createProductionStageAAccountControl(input: {
           signal: AbortSignal,
         ) {
           await assertCurrent(context, signal);
-          const operationId = randomUUID();
+          // The account HTTP route mints this ID after ignoring caller
+          // headers. The same ID follows the Guest's exact A2 write receipt.
+          const operationId = context.requestId;
           const grant: NonNullable<ReturnType<typeof uploads.get>> = {
             entry,
             context,

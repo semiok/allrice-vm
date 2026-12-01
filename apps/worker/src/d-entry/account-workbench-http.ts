@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { on } from 'node:events';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Duplex } from 'node:stream';
@@ -7,6 +8,7 @@ import {
   accountAttachmentBinary,
   accountAttachmentMaxBytes,
   accountAttachmentQuerySchema,
+  accountAttachmentRequestIdHeader,
   accountBootstrapSchema,
   accountBundleSchema,
   accountDirectorySchema,
@@ -41,6 +43,11 @@ import {
 import { previewRelease } from '../native-web/account-preview-release.js';
 import { DEntryNativeUnavailable } from './native-owner.js';
 import { joinsAccountPresentationWrite } from '../native-web/account-presentation-rpc.js';
+import {
+  AccountAttachmentFailure,
+  attachmentErrorType,
+  logAccountAttachment,
+} from '../native-web/attachment-diagnostics.js';
 
 const prefix = '/internal/d-entry/account/';
 const organizationId = UuidSchema;
@@ -202,7 +209,8 @@ async function* attachmentBody(request: IncomingMessage, signal: AbortSignal) {
       signal.throwIfAborted();
       const bytes = Buffer.from(chunk as Uint8Array);
       size += bytes.length;
-      if (size > accountAttachmentMaxBytes) throw denied();
+      if (size > accountAttachmentMaxBytes)
+        throw new AccountAttachmentFailure('byte-limit', 413);
       yield bytes;
     }
   } finally {
@@ -321,6 +329,9 @@ export function createDEntryAccountWorkbenchHandlers(
       (!pathname.startsWith(prefix) || !Object.hasOwn(inputs, operation))
     )
       return false;
+    const attachmentRequestId = upload ? randomUUID() : undefined;
+    if (attachmentRequestId)
+      response.setHeader(accountAttachmentRequestIdHeader, attachmentRequestId);
     const stop = new AbortController();
     const close = () => stop.abort();
     response.once('close', close);
@@ -336,7 +347,7 @@ export function createDEntryAccountWorkbenchHandlers(
       const token = dEntryBearer(request);
       if (!(await dependencies.authenticate(token)))
         throw new DataAccessError('authentication_required');
-      if (upload) {
+      if (attachmentRequestId) {
         if (request.headers['content-type'] !== accountAttachmentBinary)
           throw denied();
         const url = new URL(pathname, 'http://worker.invalid');
@@ -363,12 +374,13 @@ export function createDEntryAccountWorkbenchHandlers(
         const login = await current(active);
         if (!document.uploadAttachment) throw denied();
         const receipt = await document.uploadAttachment(
-          login,
+          { ...login, requestId: attachmentRequestId },
           fields,
           attachmentBody(request, active),
           active,
         );
         await current(active);
+        logAccountAttachment(attachmentRequestId, 'worker-http', 200);
         json(response, receipt);
         return true;
       }
@@ -546,7 +558,17 @@ export function createDEntryAccountWorkbenchHandlers(
           .end(Buffer.from(bytes));
       }
     } catch (error) {
-      sendDEntryHttpProblem(response, error);
+      if (!attachmentRequestId) {
+        sendDEntryHttpProblem(response, error);
+      } else {
+        logAccountAttachment(
+          attachmentRequestId,
+          'worker-http',
+          dEntryHttpProblem(error).status,
+          attachmentErrorType(error),
+        );
+        sendDEntryHttpProblem(response, error, attachmentRequestId);
+      }
     } finally {
       response.off('close', close);
       signal.removeEventListener('abort', cancelBody);

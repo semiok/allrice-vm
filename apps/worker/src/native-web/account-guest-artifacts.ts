@@ -25,6 +25,7 @@ export async function readStageAAccountGuestFiles(): Promise<
     'account-employee-workspaces.js',
     'account-guest-control.js',
     'account-attachment-store.js',
+    'attachment-diagnostics.js',
     'account-guest-runtime.js',
     'account-terminal-provider.js',
     'account-pending-recovery.js',

@@ -420,6 +420,36 @@ it('relays exact native upload bytes only for the admitted login and cutover', a
   expect(f.uploadAttachment).toHaveBeenCalledOnce();
 });
 
+it('reuses the server-minted attachment request ID in the response and Worker context', async (t) => {
+  const f = await fixture(t);
+  const sessionId = randomUUID();
+  const callerId = randomUUID();
+  const response = await fetch(f.attachmentUrl(sessionId), {
+    method: 'POST',
+    headers: {
+      authorization: f.bearer,
+      'content-type': 'application/octet-stream',
+      'x-allrice-attachment-request-id': callerId,
+    },
+    body: Uint8Array.from([0, 255, 1, 2]),
+  });
+  const requestId = response.headers.get('x-allrice-attachment-request-id');
+  expect(response.status).toBe(200);
+  expect(requestId).toMatch(/^[0-9a-f-]{36}$/);
+  expect(requestId).not.toBe(callerId);
+  expect(f.uploadAttachment.mock.calls[0]?.[0].requestId).toBe(requestId);
+  const refused = await f.upload(
+    sessionId,
+    'Bearer fixture-another-web-session',
+  );
+  expect(refused.status).toBe(404);
+  expect(await refused.json()).toMatchObject({
+    error: {
+      requestId: refused.headers.get('x-allrice-attachment-request-id'),
+    },
+  });
+});
+
 it('joins a stalled upload when access to its document is withdrawn', async (t) => {
   const f = await fixture(t);
   const read = deferred<void>();

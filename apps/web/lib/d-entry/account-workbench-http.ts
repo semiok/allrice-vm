@@ -3,6 +3,7 @@ import {
   UuidSchema,
   accountAttachmentBinary,
   accountAttachmentQuerySchema,
+  accountAttachmentRequestIdHeader,
 } from '@allrice/contracts';
 import { DataAccessError } from '@allrice/database';
 import { cookies } from 'next/headers';
@@ -114,10 +115,16 @@ export async function controlAccountWorkbench(
           query,
           request.body,
         );
+        const requestId = upload.headers.get(accountAttachmentRequestIdHeader);
         return reply(
           new Response(upload.body, {
             status: upload.status,
-            headers: { 'content-type': 'application/json' },
+            headers: {
+              'content-type': 'application/json',
+              ...(requestId && {
+                [accountAttachmentRequestIdHeader]: requestId,
+              }),
+            },
           }),
         );
       }
