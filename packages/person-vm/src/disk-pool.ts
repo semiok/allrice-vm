@@ -531,7 +531,9 @@ export class PersonVmDiskPool {
           spent >= reserveBytes ||
           beforeSeed.availableBytes < minimumFreeBytes + reserveBytes - spent
         )
-          throw new DiskPoolBudgetExceeded(beforeSeed);
+          throw new DiskPoolBudgetExceeded(beforeSeed, {
+            fixed: spent >= reserveBytes,
+          });
         await fill.assertOwned();
         await checkpoint();
         seed = await platform.seedPublicCache(
