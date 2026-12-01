@@ -683,7 +683,8 @@ export function createDEntryAccountWorkbenchHandlers(
           incoming,
           publish,
           async send(frame, assertObserved) {
-            if (!assertObserved) await currentOrClose(active);
+            if (!assertObserved)
+              await currentOrClose(active, { observe: true });
             if (frame.startsWith(accountFramePrefix)) throw denied();
             active.throwIfAborted();
             if (dependencies.owner() !== owner) throw unavailable();

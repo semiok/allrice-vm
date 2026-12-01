@@ -7,6 +7,7 @@ import {
 } from '@allrice/contracts';
 import {
   DataAccessError,
+  watchDEntryIdentityAuthority,
   writeDEntryAccountSessionMetadata,
 } from '@allrice/database';
 import type { DEntryPrincipalControlScope } from '@allrice/d-entry-principal/types';
@@ -55,6 +56,39 @@ export const accountThemeInvalidationArgs = z.tuple([
 const rename = TYPERT_REMOTE.methods['session/rename'];
 const renameInput = rename.input({ strict: true }).create();
 const renameResult = rename.result.create();
+
+export async function writeAccountTheme(
+  context: RequestContext,
+  identity: DEntryIdentity,
+  args: z.infer<typeof accountThemeMutationArgs>,
+  scope: DEntryPrincipalControlScope,
+  scopeId: string,
+  signal: AbortSignal,
+) {
+  const authority = await watchDEntryIdentityAuthority(
+    context,
+    {
+      workspaceId: identity.workspaceId,
+      employeeInstanceId: identity.employeeInstanceId,
+      threadId: identity.threadId,
+    },
+    identity,
+    signal,
+  );
+  try {
+    const active = AbortSignal.any([signal, authority.revoked]);
+    await authority.assertCurrent(active);
+    active.throwIfAborted();
+    const result = await scope.invokePage(
+      { kind: 'page', scopeId, endpoint: 'settings/mutate', args },
+      active,
+    );
+    active.throwIfAborted();
+    return result;
+  } finally {
+    await authority.close();
+  }
+}
 
 export async function renameAccountSession(
   context: RequestContext,

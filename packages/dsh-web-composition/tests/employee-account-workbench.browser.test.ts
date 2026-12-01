@@ -1231,6 +1231,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           };
           const token = 'account_browser_fixture_session';
           const revoked = new AbortController();
+          let heldAppearance:
+            | { loginId: string; acquired: () => void; release: Promise<void> }
+            | undefined;
           const sendNativeRpc = vi.fn(
             async (
               call: DEntryPageNativeCall,
@@ -1337,12 +1340,24 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   },
 
                   owner: {
-                    acquirePrincipal() {
+                    acquirePrincipal(
+                      _issue: unknown,
+                      _signal: AbortSignal,
+                      login: typeof context,
+                    ) {
+                      const hold =
+                        heldAppearance?.loginId === login.sessionId
+                          ? heldAppearance
+                          : undefined;
                       return {
-                        run: async () => ({
-                          revoked: revoked.signal,
-                          invokePage: sendNativeRpc,
-                        }),
+                        run: async () => {
+                          hold?.acquired();
+                          await hold?.release;
+                          return {
+                            revoked: revoked.signal,
+                            invokePage: sendNativeRpc,
+                          };
+                        },
                         close: async () => {},
                       };
                     },
@@ -2025,6 +2040,49 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await editor(roots[1]!).waitFor();
           await expectAccountSurfaceLight(page);
           await expectRenamedAccountSession(page, renamedTitle);
+          const appearanceLogin = await createSession(viewerId);
+          const acquired = Promise.withResolvers<void>();
+          const release = Promise.withResolvers<void>();
+          heldAppearance = {
+            loginId: appearanceLogin.id,
+            acquired: acquired.resolve,
+            release: release.promise,
+          };
+          const blocked = modelCarrier!.rpc(
+            { ...context, sessionId: appearanceLogin.id },
+            {
+              accountId: state.bootstrap.accountId,
+              endpoint: 'settings/mutate',
+              envelope: JSON.stringify({
+                type: 'client-request',
+                rpcId: randomUUID(),
+                method: 'settings/mutate',
+                payload: {
+                  args: {
+                    ns: 'ui-theme',
+                    ops: [{ op: 'set', path: ['preference'], value: 'dark' }],
+                  },
+                },
+              }),
+            },
+            active,
+          );
+          try {
+            await acquired.promise;
+            await db`update allrice_sessions set revoked_at=now() where id=${appearanceLogin.id}`;
+          } finally {
+            release.resolve();
+          }
+          expect(await (await blocked).json()).toMatchObject({
+            result: { ok: false },
+          });
+          expect(
+            sendNativeRpc.mock.calls.some(
+              ([call]) =>
+                call.endpoint === 'settings/mutate' &&
+                JSON.stringify(call.args).includes('"dark"'),
+            ),
+          ).toBe(false);
           revoked.abort();
           await page.waitForURL(
             (url) => url.searchParams.get('openError') === 'denied',

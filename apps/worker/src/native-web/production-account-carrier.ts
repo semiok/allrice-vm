@@ -48,6 +48,7 @@ import {
   accountThemeInvalidationArgs,
   accountThemeMutationArgs,
   renameAccountSession,
+  writeAccountTheme,
 } from './account-presentation-rpc.js';
 
 const denied = () => new DataAccessError('authorization_denied');
@@ -505,8 +506,12 @@ export function createProductionAccountCarrier(
       return use(context, facts, signal, async (scope, scopeId, active) => {
         try {
           const reply = theme
-            ? await scope.invokePage(
-                { kind: 'page', scopeId, endpoint: method, args: theme },
+            ? await writeAccountTheme(
+                context,
+                facts.identity,
+                theme,
+                scope,
+                scopeId,
                 active,
               )
             : {
@@ -917,7 +922,7 @@ export function createProductionAccountCarrier(
                             throw denied();
                           const current = authority
                             ? context
-                            : await socket.current(active);
+                            : await socket.current(active, { observe: true });
                           let value: JsonValue | undefined;
                           const confirm =
                             'confirmDelivery' in stream
