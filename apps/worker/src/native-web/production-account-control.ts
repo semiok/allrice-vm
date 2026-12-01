@@ -73,7 +73,10 @@ import {
   readAccountRecoveryPrompt,
 } from './production-account-recovery.js';
 import { createEmployeeSessionAuthority } from './employee-session-authority.js';
-import type { DEntryTaskNativeInbox } from './employee-task-queue.js';
+import type {
+  DEntryTaskInboxReceipt,
+  DEntryTaskNativeInbox,
+} from './employee-task-queue.js';
 import {
   nativeWebLaunchOnGuest,
   prepareNativeWebLaunch,
