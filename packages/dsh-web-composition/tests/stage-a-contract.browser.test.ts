@@ -11,6 +11,9 @@ declare global {
     __allriceStageAContract?: {
       hasSession(sessionId: string): boolean;
       openSession(sessionId: string): void;
+      files(sessionId: string): Promise<unknown>;
+      preview(sessionId: string): void;
+      terminal(sessionId: string): Promise<boolean>;
     };
   }
 }
@@ -240,7 +243,101 @@ suite('MET-299 Stage A public native upgrade contract', () => {
             .click();
           await transcript.waitFor({ state: 'visible' });
           expect(await nativeSidebar.getAttribute('aria-current')).toBeNull();
-          expect(carriers).toEqual(['/api/remote.mux']);
+
+          const sessionId = passed.original.sessionId;
+          const editor = page.locator(
+            '[data-composer-input][contenteditable="true"]',
+          );
+          await editor.fill('Stage A native attachment contract');
+          const png = Buffer.from(
+            'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4zcQOAAMAAQU0Nk5JAAAAAElFTkSuQmCC',
+            'base64',
+          );
+          const uploaded = page.waitForResponse(
+            (response) =>
+              new URL(response.url()).pathname ===
+                '/api/session/uploadFileBinary' &&
+              response.request().method() === 'POST',
+          );
+          await page.locator('input[type="file"]').setInputFiles([
+            { name: 'stage-a-pixel.png', mimeType: 'image/png', buffer: png },
+            {
+              name: 'stage-a-upload.txt',
+              mimeType: 'text/plain',
+              buffer: Buffer.from('Stage A original upload bytes\n'),
+            },
+          ]);
+          const upload = await uploaded;
+          expect(upload.status()).toBe(200);
+          expect(await upload.json()).toMatchObject({
+            ok: true,
+            value: {
+              receiptId: expect.any(String),
+              file: { name: 'stage-a-upload.txt' },
+            },
+          });
+          const send = page.getByRole('button', {
+            name: /^(发送消息|Send message)$/,
+          });
+          const sent = page.waitForResponse(
+            (response) =>
+              new URL(response.url()).pathname === '/api/session/prompt',
+          );
+          await send.click();
+          expect(await (await sent).json()).toMatchObject({
+            result: { ok: true, value: { accepted: true } },
+          });
+          await page
+            .getByText('Stage A native attachment contract', { exact: true })
+            .waitFor();
+          await page.reload();
+          await page.waitForFunction(
+            (id) => window.__allriceStageAContract?.hasSession(id),
+            sessionId,
+          );
+          await page.evaluate(
+            (id) => window.__allriceStageAContract!.openSession(id),
+            sessionId,
+          );
+          await page
+            .getByText('stage-a-upload.txt', { exact: true })
+            .first()
+            .waitFor();
+          expect(
+            await page.evaluate(
+              (id) => window.__allriceStageAContract!.files(id),
+              sessionId,
+            ),
+          ).toMatchObject({
+            listing: {
+              ok: true,
+              value: {
+                entries: expect.arrayContaining([
+                  expect.objectContaining({
+                    name: 'contract-note.md',
+                    type: 'file',
+                  }),
+                ]),
+              },
+            },
+            read: { ok: true, value: { text: '# Stage A native document' } },
+          });
+          await page.evaluate(
+            (id) => window.__allriceStageAContract!.preview(id),
+            sessionId,
+          );
+          await page
+            .getByText('Stage A native document', { exact: true })
+            .first()
+            .waitFor();
+          expect(
+            await page.evaluate(
+              (id) => window.__allriceStageAContract!.terminal(id),
+              sessionId,
+            ),
+          ).toBe(true);
+          // One native socket for each of the two documents (initial and reload).
+          expect(carriers).toEqual(['/api/remote.mux', '/api/remote.mux']);
           expect(page.frames()).toHaveLength(1);
         } finally {
           await browser.close();

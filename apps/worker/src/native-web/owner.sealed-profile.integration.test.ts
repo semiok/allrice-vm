@@ -69,7 +69,7 @@ function assertOneNativeLogin(startup: {
 }
 
 it(
-  'attests the real rc.2 account Host against its restricted release graph',
+  'attests the real rc.2 account Host and its shared native packages against the release graph',
   {
     timeout: 30_000,
   },
@@ -105,9 +105,11 @@ it(
       'client-ui-sidebar-documentpreview',
       'api-workspace-files',
       'api-terminal-controller',
-      'client-ui-settings-session-log',
     ])
-      expect(ids).not.toContain('@deepseek-ai/dsh-' + suffix);
+      expect(ids).toContain('@deepseek-ai/dsh-' + suffix);
+    expect(ids).not.toContain(
+      '@deepseek-ai/dsh-client-ui-settings-session-log',
+    );
   },
 );
 
