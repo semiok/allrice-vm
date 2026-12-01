@@ -42,6 +42,10 @@ import {
 import { scheduleEndpoints } from '../d-entry/schedules.js';
 import { readProductionAccountSchedule } from './production-account-schedules.js';
 import type { createProductionStageAAccountControl } from './production-account-control.js';
+import {
+  accountThemeUpdateArgs,
+  renameAccountSession,
+} from './account-presentation-rpc.js';
 
 const denied = () => new DataAccessError('authorization_denied');
 const jsonObject = z.record(z.string(), z.json());
@@ -535,15 +539,25 @@ export function createProductionAccountCarrier(
                 ...result,
               });
             }
-            if (!readSession.has(method) && !metadata.has(method))
+            const renaming = method === 'session/rename';
+            const changingTheme = method === 'settings/update';
+            if (
+              !renaming &&
+              !changingTheme &&
+              !readSession.has(method) &&
+              !metadata.has(method)
+            )
               throw denied();
             if (method === 'session/modelCatalog') noArgs.parse(payload);
-            const checked = readSession.has(method)
-              ? await invocation(context, method, payload, 'http', signal)
-              : undefined;
-            const args = jsonObject.parse(
-              DEntryPageRpcRequestSchema.shape.payload.parse(payload).args,
-            );
+            const checked =
+              renaming || readSession.has(method)
+                ? await invocation(context, method, payload, 'http', signal)
+                : undefined;
+            const parsed =
+              DEntryPageRpcRequestSchema.shape.payload.parse(payload).args;
+            const args = changingTheme
+              ? accountThemeUpdateArgs.parse(parsed)
+              : jsonObject.parse(parsed);
             const facts = checked
               ? (await authorize(context, checked.nativeSessionId, signal))
                   .proof
@@ -554,6 +568,20 @@ export function createProductionAccountCarrier(
               signal,
               async (scope, scopeId, active) => {
                 try {
+                  if (renaming) {
+                    const title = await renameAccountSession(
+                      context,
+                      native.host,
+                      facts,
+                      args,
+                      scope,
+                      scopeId,
+                      active,
+                    );
+                    await native.assertCurrent(context, active);
+                    active.throwIfAborted();
+                    return encodeResult(rpcId, title, []);
+                  }
                   if (method === 'session/attachment') {
                     const result = await scope.invoke(
                       {
