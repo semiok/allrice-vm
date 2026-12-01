@@ -267,8 +267,10 @@ describe('original CI identity and complete build receipts', () => {
       jobs['ci-build-inputs'].steps.some(
         (step: { name?: string; run?: string }) =>
           step.name === 'Build workspace production dependencies' &&
-          step.run ===
-            "pnpm -r --filter '!@allrice/web' --if-present run build",
+          step.run?.includes(
+            "pnpm -r --filter './apps/*' --filter './packages/*' --filter '!@allrice/web' --if-present run build",
+          ) &&
+          step.run.includes('test ! -e apps/web/.next/BUILD_ID'),
       ),
     ).toBe(true);
     const declared = [

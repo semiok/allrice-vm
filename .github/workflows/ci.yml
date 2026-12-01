@@ -420,7 +420,9 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - name: Build workspace production dependencies
-        run: pnpm -r --filter '!@allrice/web' --if-present run build
+        run: |
+          pnpm -r --filter './apps/*' --filter './packages/*' --filter '!@allrice/web' --if-present run build
+          test ! -e apps/web/.next/BUILD_ID
       - name: Archive installed workspace and build outputs
         run: bash scripts/ci-build-inputs.sh pack
         env:
