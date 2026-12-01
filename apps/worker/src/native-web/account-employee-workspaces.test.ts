@@ -95,16 +95,19 @@ it('does not grant after disposal begins, including a late native registration',
   const acknowledged = new Promise<void>((resolve) => {
     acknowledge = resolve;
   });
-  const entered = Promise.withResolvers<void>();
+  let enter!: () => void;
+  const entered = new Promise<void>((resolve) => {
+    enter = resolve;
+  });
   f.register.mockImplementationOnce(async (path) => {
-    entered.resolve();
+    enter();
     await acknowledged;
     const confirmed = { id: randomUUID(), path };
     f.native.set(path, confirmed);
     return confirmed;
   });
   const running = f.directory.enroll(a, active);
-  await entered.promise;
+  await entered;
   const joined = f.directory.close();
   acknowledge();
   await expect(running).rejects.toThrow('ACCOUNT_GUEST_WORKSPACE_MISMATCH');
@@ -125,12 +128,12 @@ it('cancels and joins an audit when its last authorized caller leaves', async ()
   );
   const abort = new AbortController();
   const opened = f.directory.enroll(employee, abort.signal);
-  const active = await entered.promise;
+  const active = await entered;
   const expired = Error('enrollment authorization expired');
   abort.abort(expired);
   expect(active.reason).toBe(expired);
   expect(f.register).not.toHaveBeenCalled();
-  joined.resolve();
+  join();
   await expect(opened).rejects.toBe(expired);
   expect(await f.directory.permits(employee, f.lifetime.signal)).toBe(false);
   await f.directory.close();

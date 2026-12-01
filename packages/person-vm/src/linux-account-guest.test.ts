@@ -148,8 +148,11 @@ it('retires the actual namespace when a mounted peer leaves current authority', 
   const peers = [peer, unauthorized];
   const f = writeFixture(peers);
   vi.mocked(enrolledLinuxAccountEmployeeIds).mockReturnValueOnce([peer]);
-  const result =
-    Promise.withResolvers<Awaited<LinuxEmployeeExecution['done']>>();
+  type Exit = Awaited<LinuxEmployeeExecution['done']>;
+  let complete!: (exit: Exit) => void;
+  const done = new Promise<Exit>((resolve) => {
+    complete = resolve;
+  });
   const closing = vi.fn(async () => {});
   vi.mocked(createLinuxEmployeeIsolation).mockImplementationOnce(
     ({ revoked, peerEmployeeIds }) => {
@@ -158,7 +161,7 @@ it('retires the actual namespace when a mounted peer leaves current authority', 
         revoked.addEventListener(
           'abort',
           () => {
-            result.resolve({ code: null, signal: 'SIGKILL', revoked: true });
+            complete({ code: null, signal: 'SIGKILL', revoked: true });
           },
           { once: true },
         );
@@ -166,12 +169,12 @@ it('retires the actual namespace when a mounted peer leaves current authority', 
           stdin: new PassThrough(),
           stdout: new PassThrough(),
           stderr: new PassThrough(),
-          done: result.promise,
+          done,
           async assertCurrent() {
             revoked.throwIfAborted();
           },
           async cancelAndWait() {
-            await result.promise;
+            await done;
           },
         };
       });
