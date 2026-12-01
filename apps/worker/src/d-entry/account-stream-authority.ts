@@ -3,9 +3,9 @@ import { subscribeDEntryScopedChanges } from '@allrice/database';
 import { openFollowAuthority } from './follow-authority.js';
 
 const deliveryLeaseMs = 950;
-// A model must keep its delivery closed while a new authorization crosses
-// PostgreSQL and the Guest. This is an I/O wait, never a usable predated proof.
-const modelProofWaitMs = 3_000;
+// Bound I/O across PostgreSQL and Guest during a pause in delivery. The
+// 950ms freshness requirement still applies to the successful proof.
+const deliveryProofWaitMs = 3_000;
 
 // Hints fence immediately. The deadline also covers authorities with no
 // notification (e.g. a cutover, exact task claim or Guest attempt changed).
@@ -18,6 +18,7 @@ export async function openAccountStreamAuthority(
   options?:
     | { boundStartup: true }
     | { pauseForRenewal: true }
+    | { workbenchDelivery: true }
     | { modelDelivery: true },
 ) {
   const stop = new AbortController();
@@ -30,7 +31,9 @@ export async function openAccountStreamAuthority(
   const expireStartup = () =>
     invalidate(Error('D_ENTRY_FOLLOW_AUTHORITY_EXPIRED'));
   const proofWaitMs =
-    options && 'modelDelivery' in options ? modelProofWaitMs : undefined;
+    options && ('modelDelivery' in options || 'workbenchDelivery' in options)
+      ? deliveryProofWaitMs
+      : undefined;
   const startupWaitMs =
     proofWaitMs ??
     (options && 'boundStartup' in options ? deliveryLeaseMs : undefined);
@@ -73,8 +76,7 @@ export async function openAccountStreamAuthority(
         refreshMs: 650,
         expiresMs: deliveryLeaseMs,
         allowPendingRenewal:
-          options &&
-          ('pauseForRenewal' in options || 'modelDelivery' in options)
+          options && ('pauseForRenewal' in options || proofWaitMs !== undefined)
             ? true
             : undefined,
         proofWaitMs,

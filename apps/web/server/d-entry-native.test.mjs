@@ -145,7 +145,7 @@ it('keeps a failed authenticated Worker probe unavailable and closes the per-req
   expect(f.worker.data.acquireMux).not.toHaveBeenCalled();
 });
 
-it('admits the account mux with business selectors and relays all native and authority frames in order', async () => {
+it.each([4403, 1012])('relays account mux close %i', async (closeCode) => {
   const f = await fixture();
   const worker = new WebSocketServer({ host: '127.0.0.1', port: 0 });
   await once(worker, 'listening');
@@ -197,17 +197,17 @@ it('admits the account mux with business selectors and relays all native and aut
   const done = new Promise((resolve) => {
     browser.on('message', (body) => {
       frames.push(body.toString());
-      if (frames.length === 2) resolve();
+      if (frames.length === (closeCode === 4403 ? 2 : 1)) resolve();
     });
   });
   peer.send('native reply frame');
-  peer.send('allrice-account-v1 {"type":"revoked"}');
+  if (closeCode === 4403) peer.send('allrice-account-v1 {"type":"revoked"}');
   const closed = once(browser, 'close');
-  peer.close(4403);
+  peer.close(closeCode);
   await done;
   expect(frames).toEqual([
     'native reply frame',
-    'allrice-account-v1 {"type":"revoked"}',
+    ...(closeCode === 4403 ? ['allrice-account-v1 {"type":"revoked"}'] : []),
   ]);
-  expect((await closed)[0]).toBe(4403);
+  expect((await closed)[0]).toBe(closeCode);
 });

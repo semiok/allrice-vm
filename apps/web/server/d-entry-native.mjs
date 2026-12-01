@@ -249,7 +249,7 @@ export function createDEntryNativeGateway({
           });
           workerClosed = new Promise((resolve) =>
             worker.once('close', (code) => {
-              if (account && [4401, 4403].includes(code))
+              if (account && [1012, 4401, 4403].includes(code))
                 accountCloseCode = code;
               resolve();
             }),

@@ -1453,7 +1453,7 @@ export function createProductionAccountCarrier(
                             record.reportLoss = true;
                             streamStop.abort(error);
                           },
-                          { pauseForRenewal: true },
+                          { workbenchDelivery: true },
                         );
                         try {
                           const stream = scope.streamPage(
@@ -1573,6 +1573,8 @@ export function createProductionAccountCarrier(
                         )
                           throw denied();
                       },
+                      undefined,
+                      { workbenchDelivery: true },
                     ));
                   await use(
                     context,

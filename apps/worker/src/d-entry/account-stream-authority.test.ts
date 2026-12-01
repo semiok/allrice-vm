@@ -296,6 +296,35 @@ it('shares the model startup deadline across the subscription and first proof', 
   }
 });
 
+it('holds workbench delivery during multiple slow reads caused by committed changes', async () => {
+  const f = fixture();
+  const watch = await f.open({ workbenchDelivery: true });
+  f.verify.mockImplementation(async (signal) => {
+    await new Promise<void>((resolve) => setTimeout(resolve, 425));
+    signal.throwIfAborted();
+  });
+  try {
+    await vi.advanceTimersByTimeAsync(1_000);
+    f.invalidate();
+    await vi.advanceTimersByTimeAsync(425);
+    f.invalidate();
+    const deliver = vi.fn(() => watch.assertCurrent());
+    const waiting = watch.pending()!.then(deliver);
+    await vi.advanceTimersByTimeAsync(499);
+    expect(deliver).not.toHaveBeenCalled();
+    expect(() => watch.assertCurrent()).toThrow('AUTHORITY_PENDING');
+    await vi.advanceTimersByTimeAsync(1);
+    await waiting;
+    expect(f.verify).toHaveBeenCalledTimes(4);
+    expect(deliver).toHaveBeenCalledOnce();
+    expect(f.lost).not.toHaveBeenCalled();
+  } finally {
+    const close = watch.close();
+    await vi.advanceTimersByTimeAsync(425);
+    await close;
+  }
+});
+
 it('does not start a queued model read after its renewal deadline', async () => {
   const f = fixture();
   const watch = await f.open({ modelDelivery: true });
@@ -336,28 +365,31 @@ it('holds model bytes until a renewed proof settles after the previous proof exp
   }
 });
 
-it('does not accept a model proof more than 950 ms old or write across a scoped hint', async () => {
-  const f = fixture();
-  let complete!: () => void;
-  f.verify.mockImplementationOnce(
-    () => new Promise<void>((resolve) => (complete = resolve)),
-  );
-  const opened = f.open({ modelDelivery: true });
-  await vi.advanceTimersByTimeAsync(1_050);
-  expect(f.lost).not.toHaveBeenCalled();
-  complete();
-  const watch = await opened;
-  try {
-    expect(f.verify).toHaveBeenCalledTimes(2);
-    const revoked = Error('logout after the first proof');
-    f.verify.mockRejectedValueOnce(revoked);
-    f.invalidate();
-    expect(watch.canDispatch()).toBe(false);
-    await expect(watch.pending()).rejects.toBe(revoked);
-  } finally {
-    await watch.close();
-  }
-});
+it.each([{ modelDelivery: true }, { workbenchDelivery: true }] as const)(
+  'rejects an aged proof and fences a new scope change (%j)',
+  async (options) => {
+    const f = fixture();
+    let complete!: () => void;
+    f.verify.mockImplementationOnce(
+      () => new Promise<void>((resolve) => (complete = resolve)),
+    );
+    const opened = f.open(options);
+    await vi.advanceTimersByTimeAsync(1_050);
+    expect(f.lost).not.toHaveBeenCalled();
+    complete();
+    const watch = await opened;
+    try {
+      expect(f.verify).toHaveBeenCalledTimes(2);
+      const revoked = Error('logout after the first proof');
+      f.verify.mockRejectedValueOnce(revoked);
+      f.invalidate();
+      expect(watch.canDispatch()).toBe(false);
+      await expect(watch.pending()).rejects.toBe(revoked);
+    } finally {
+      await watch.close();
+    }
+  },
+);
 
 it('ends a completely stalled model renewal at the bounded proof wait', async () => {
   const f = fixture();

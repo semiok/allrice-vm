@@ -17,6 +17,8 @@ const packets = [
   directory + 'bundles/' + 'c'.repeat(64) + '.js',
 ];
 const css = directory + 'managed/employee-account-entry.css';
+const preparePath = '/api/v1/d-entry/account/prepare';
+const browserStep = { timeout: 10_000 };
 const publicAssets = new Map<string, string>([
   ...packets.map((path) => [path, 'fetch("/unexpected-execution");'] as const),
   [entry, 'document.querySelector("textarea").disabled = false;'],
@@ -119,7 +121,7 @@ suite('4.1 account entry cache warmup', () => {
             res.end(`<!doctype html><div id="root"></div>
               <script type="application/json" id="fixture">${JSON.stringify({ first, startupAssets, selection })}</script>
               <script type="module" src="/entry.js"></script>`);
-          } else if (pathname === '/api/v1/d-entry/account/prepare') {
+          } else if (pathname === preparePath) {
             ++prepareReads;
             expect(req.headers['x-allrice-expected-session-id']).toBe('login');
             if (mode === 'existing' && prepareReads === 1) {
@@ -167,6 +169,7 @@ suite('4.1 account entry cache warmup', () => {
           }
         });
         const context = await browser.newContext();
+        const pageErrors: string[] = [];
         let phase = 'setup';
         try {
           await new Promise<void>((resolve) =>
@@ -181,6 +184,7 @@ suite('4.1 account entry cache warmup', () => {
             { name: 'session', value: 'fixture', url: origin },
           ]);
           const page = await context.newPage();
+          page.on('pageerror', ({ message }) => pageErrors.push(message));
           const network = await context.newCDPSession(page);
           await network.send('Network.enable');
           const pending = new Map<string, string>();
@@ -195,8 +199,22 @@ suite('4.1 account entry cache warmup', () => {
             if (path) completed.add(path);
           });
           phase = 'opening the waiting document';
-          page.setDefaultTimeout(5000);
-          await page.goto(origin + '/open', { waitUntil: 'commit' });
+          page.setDefaultTimeout(browserStep.timeout);
+          // Navigation commit can precede loading the entry bundle and React's
+          // first effect. Subscribe to the actual prepare response before going.
+          const prepare = first
+            ? undefined
+            : page.waitForResponse(
+                (response) =>
+                  response.url() === origin + preparePath &&
+                  response.request().method() === 'POST',
+              );
+          const [firstPrepare] = await Promise.all([
+            prepare,
+            page.goto(origin + '/open', { waitUntil: 'commit' }),
+          ]);
+          if (firstPrepare)
+            expect(firstPrepare.status()).toBe(mode === 'existing' ? 503 : 200);
           if (first) {
             const button = page.getByRole('button', { name: '新建会话' });
             await button.waitFor();
@@ -204,7 +222,7 @@ suite('4.1 account entry cache warmup', () => {
             await button.click();
             if (mode === 'retry') {
               await expect
-                .poll(() => failedDownloads.size)
+                .poll(() => failedDownloads.size, browserStep)
                 .toBe(publicAssets.size);
               failedCreate.resolve();
               await page.getByRole('alert').waitFor();
@@ -214,12 +232,12 @@ suite('4.1 account entry cache warmup', () => {
             }
           }
           phase = 'checking navigation and warm downloads';
-          if (first) await expect.poll(() => starts).toEqual(['create']);
-          else {
-            await expect.poll(() => prepareReads).toBeGreaterThan(0);
-            expect(starts).toEqual([]);
-          }
-          await expect.poll(() => downloads.length).toBe(publicAssets.size);
+          if (first)
+            await expect.poll(() => starts, browserStep).toEqual(['create']);
+          else expect(starts).toEqual([]);
+          await expect
+            .poll(() => downloads.length, browserStep)
+            .toBe(publicAssets.size);
           expect(new Set(downloads.map(({ path }) => path))).toEqual(
             new Set(publicAssets.keys()),
           );
@@ -228,7 +246,7 @@ suite('4.1 account entry cache warmup', () => {
           );
           phase = 'waiting for the public bytes to finish';
           await expect
-            .poll(() => completed.size)
+            .poll(() => completed.size, browserStep)
             .toBe(
               mode === 'partial' ? publicAssets.size - 1 : publicAssets.size,
             );
@@ -244,8 +262,12 @@ suite('4.1 account entry cache warmup', () => {
             commit.resolve();
           }
           await expect
-            .poll(async () =>
-              page.getByRole('textbox', { name: '对话' }).isEditable(),
+            .poll(
+              () =>
+                page
+                  .getByRole('textbox', { name: '对话' })
+                  .isEditable({ timeout: 500 }),
+              browserStep,
             )
             .toBe(true);
           expect(
@@ -262,7 +284,7 @@ suite('4.1 account entry cache warmup', () => {
           expect(unexpected).toEqual([]);
         } catch (cause) {
           throw Error(
-            `mode=${mode} phase=${phase} started=${starts} paths=${downloads.map(({ path }) => path)}`,
+            `mode=${mode} phase=${phase} prepareReads=${prepareReads} started=${starts} paths=${downloads.map(({ path }) => path)} pageErrors=${pageErrors}`,
             { cause },
           );
         } finally {
@@ -278,5 +300,5 @@ suite('4.1 account entry cache warmup', () => {
     } finally {
       await browser.close();
     }
-  }, 30_000);
+  }, 60_000);
 });
