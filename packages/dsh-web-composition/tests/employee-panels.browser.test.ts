@@ -41,7 +41,7 @@ import {
   compareApprovedPanelPixels,
   readPanelPixelBrowser,
 } from './employee-panels-pixel-approvals';
-import { projectPanelReferenceAlert } from './employee-panels-reference-origin';
+import { projectPanelReferenceRegion } from './employee-panels-reference-origin';
 import {
   createSyntheticPanelsData,
   panelsClock,
@@ -1472,28 +1472,49 @@ suite('installed native employee panels with synthetic business owner', () => {
                 if (kind === 'files' && value === 'loading') {
                   // Replay the approved materials skeleton in the pinned
                   // deliverables panel, keeping its old toolbar and scope.
-                  await referencePane.getByRole('status').evaluate((status) => {
-                    const list = status.parentElement!;
-                    const skeleton = document.createElement('div');
-                    skeleton.setAttribute('role', 'status');
-                    skeleton.setAttribute('aria-label', '正在读取交付成果');
-                    skeleton.style.margin = '0 16px';
-                    for (let i = 0; i < 3; i++) {
-                      const card = document.createElement('div');
-                      card.style.cssText =
-                        'height:52px;margin:12px 0;border-radius:8px;background:var(--ar-surface-subtle)';
-                      skeleton.append(card);
-                    }
-                    list.before(skeleton);
-                    list.hidden = true;
+                  const listRegion = await referencePane
+                    .getByRole('status')
+                    .evaluate((status) => {
+                      const list = status.parentElement!;
+                      const skeleton = document.createElement('div');
+                      skeleton.setAttribute('role', 'status');
+                      skeleton.setAttribute('aria-label', '正在读取交付成果');
+                      skeleton.style.margin = '0 16px';
+                      for (let i = 0; i < 3; i++) {
+                        const card = document.createElement('div');
+                        card.style.cssText =
+                          'height:52px;margin:12px 0;border-radius:8px;background:var(--ar-surface-subtle)';
+                        skeleton.append(card);
+                      }
+                      const pane = list
+                        .closest('section')!
+                        .getBoundingClientRect();
+                      const top = Math.floor(
+                        list.getBoundingClientRect().top - pane.top,
+                      );
+                      list.replaceWith(skeleton);
+                      return {
+                        x: 0,
+                        y: top,
+                        width: Math.round(pane.width),
+                        height: Math.round(pane.height) - top,
+                      };
+                    });
+                  const updated = await referencePane.screenshot({
+                    animations: 'disabled',
                   });
-                  expectedPng = await referencePane.screenshot({
-                    path: join(
+                  expectedPng = projectPanelReferenceRegion(
+                    historicalPng,
+                    updated,
+                    listRegion,
+                  );
+                  await writeFile(
+                    join(
                       artifacts,
                       `${prefix}-rev2-with-material-skeleton.png`,
                     ),
-                    animations: 'disabled',
-                  });
+                    expectedPng,
+                  );
                   return inspectContent(baseline, kind, true);
                 }
                 if (!nativeReloadReference)
@@ -1576,7 +1597,7 @@ suite('installed native employee panels with synthetic business owner', () => {
                   };
                   // Repainting the old Host's alert can also rerasterize its
                   // untouched toolbar. Compare those areas to the original.
-                  expectedPng = projectPanelReferenceAlert(
+                  expectedPng = projectPanelReferenceRegion(
                     historicalPng,
                     updated,
                     reloadAlert,
@@ -1592,7 +1613,7 @@ suite('installed native employee panels with synthetic business owner', () => {
                   });
                   alertNegatives.push({
                     reason: 'missing danger paint',
-                    png: projectPanelReferenceAlert(
+                    png: projectPanelReferenceRegion(
                       historicalPng,
                       noDangerPaint,
                       reloadAlert,
@@ -1617,7 +1638,7 @@ suite('installed native employee panels with synthetic business owner', () => {
                     });
                     alertNegatives.push({
                       reason: 'legacy reload button',
-                      png: projectPanelReferenceAlert(
+                      png: projectPanelReferenceRegion(
                         historicalPng,
                         oldReload,
                         reloadAlert,
