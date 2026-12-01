@@ -414,6 +414,7 @@ suite('real AllRice sidebar in installed native profiles', () => {
     legacyUrl: string;
   let readingAttempt: Record<string, unknown> | undefined;
   let personalCreationPage: Page | undefined;
+  let createdEmployeeDetailsPath: string | undefined;
 
   const open = async (view: Page, host: (typeof hosts)[number]) => {
     view.setDefaultTimeout(15_000);
@@ -422,8 +423,9 @@ suite('real AllRice sidebar in installed native profiles', () => {
       const path = new URL(request.url()).pathname;
       if (
         view === personalCreationPage &&
-        path === '/api/v1/employee-instances' &&
-        request.method() === 'POST'
+        ((path === '/api/v1/employee-instances' &&
+          request.method() === 'POST') ||
+          (path === createdEmployeeDetailsPath && request.method() === 'GET'))
       )
         return;
       if (path.startsWith('/api/v1/')) legacyRequests.push(path);
@@ -643,7 +645,8 @@ suite('real AllRice sidebar in installed native profiles', () => {
       },
     ];
     const instanceId = randomUUID();
-    const detailsEndpoint = `**/api/v1/employee-instances/${instanceId}/content?*`;
+    createdEmployeeDetailsPath = `/api/v1/employee-instances/${instanceId}/content`;
+    const detailsEndpoint = `**${createdEmployeeDetailsPath}?*`;
     const detailRequests: Request[] = [];
     await page.route(detailsEndpoint, (route) => {
       detailRequests.push(route.request());
@@ -664,6 +667,7 @@ suite('real AllRice sidebar in installed native profiles', () => {
     const createEndpoint = '**/api/v1/employee-instances';
     onTestFinished(async () => {
       personalCreationPage = undefined;
+      createdEmployeeDetailsPath = undefined;
       await page.unroute(createEndpoint);
       await page.unroute(detailsEndpoint);
       await page.evaluate(() =>
@@ -769,6 +773,9 @@ suite('real AllRice sidebar in installed native profiles', () => {
     expect(retries.slice(0, 2)).toEqual([first, first]);
     const card = sidebar.getByRole('region', { name: '资料助手', exact: true });
     await card.getByText('0 个工作', { exact: true }).waitFor();
+    await card.screenshot({
+      path: join(artifacts, 'created-employee-card.png'),
+    });
     const employeeDetails = page.getByRole('dialog', {
       name: '资料助手员工详情',
     });
@@ -776,6 +783,9 @@ suite('real AllRice sidebar in installed native profiles', () => {
       .getByRole('button', { name: '查看资料助手详情', exact: true })
       .click();
     await employeeDetails.waitFor();
+    await employeeDetails.screenshot({
+      path: join(artifacts, 'created-employee-details.png'),
+    });
     await employeeDetails
       .getByRole('button', { name: '关闭', exact: true })
       .click();
