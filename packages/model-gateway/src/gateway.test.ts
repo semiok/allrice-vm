@@ -1653,7 +1653,7 @@ it('blocks a first model write when the account changes after the attempt is reg
   }
 });
 
-it('rechecks before real content when an empty reasoning block comes first', async () => {
+it('rechecks before real content when whitespace and an empty reasoning block come first', async () => {
   const upstream = await upstreamFixture();
   cleanup.push(upstream.close);
   const native = await nativeProviderFixture(upstream.url);
@@ -1668,6 +1668,7 @@ it('rechecks before real content when an empty reasoning block comes first', asy
         for await (const chunk of native.provider.stream(...args)) {
           if (!framed && chunk.type === 'text-delta') {
             framed = true;
+            yield { type: 'reasoning-delta', index: 100, text: '\n\n' };
             yield {
               type: 'block-end',
               index: 100,

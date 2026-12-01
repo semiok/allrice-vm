@@ -293,10 +293,10 @@ function hasModelPayload(chunk: StreamChunk) {
       return false;
     case 'text-delta':
     case 'reasoning-delta':
-      return chunk.text.length > 0;
+      return chunk.text.trim().length > 0;
     case 'block-end':
       return chunk.block.type === 'text' || chunk.block.type === 'reasoning'
-        ? chunk.block.text.length > 0
+        ? chunk.block.text.trim().length > 0
         : true;
     default:
       return true;
