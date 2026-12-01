@@ -945,7 +945,6 @@ export function createProductionAccountCarrier(
                 terminalUplink?: boolean;
               }
             >();
-            const retiredTerminals = new Set<string>();
             const send = (value: unknown, assertObserved?: () => void) =>
               socket.send(JSON.stringify(value), assertObserved);
             try {
@@ -953,11 +952,12 @@ export function createProductionAccountCarrier(
                 signal.throwIfAborted();
                 if (frame.type !== 'open') {
                   const stream = streams.get(frame.streamId);
-                  if (!stream && retiredTerminals.has(frame.streamId)) continue;
-                  if (frame.type === 'cancel') stream?.stop.abort();
-                  else if (frame.type === 'item' && !stream?.terminalUplink)
+                  // The native mux drops frames for streams that already ended.
+                  if (!stream) continue;
+                  if (frame.type === 'cancel') stream.stop.abort();
+                  else if (frame.type === 'item' && !stream.terminalUplink)
                     throw denied();
-                  else if (stream?.terminalUplink) {
+                  else if (stream.terminalUplink) {
                     if (!stream.input) {
                       stream.stop.abort();
                       continue;
@@ -978,12 +978,7 @@ export function createProductionAccountCarrier(
                   continue;
                 }
                 const { streamId, endpoint, payload } = frame;
-                if (
-                  streams.has(streamId) ||
-                  retiredTerminals.has(streamId) ||
-                  streams.size >= 64
-                )
-                  throw denied();
+                if (streams.has(streamId) || streams.size >= 64) throw denied();
                 const streamStop = new AbortController();
                 const child = AbortSignal.any([signal, streamStop.signal]);
                 const record: {
@@ -1390,13 +1385,6 @@ export function createProductionAccountCarrier(
                 streams.set(streamId, record);
                 const done = () => {
                   streams.delete(streamId);
-                  if (record.terminalUplink) {
-                    retiredTerminals.add(streamId);
-                    if (retiredTerminals.size > 256)
-                      retiredTerminals.delete(
-                        retiredTerminals.values().next().value!,
-                      );
-                  }
                 };
                 void joined.then(done, (error: unknown) => {
                   done();
