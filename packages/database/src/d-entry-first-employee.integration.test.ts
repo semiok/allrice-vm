@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { expect, it, vi } from 'vitest';
 import * as database from './core/client.ts';
 import { createDEntryCutoverGateStore } from './d-entry-account-cutover.ts';
@@ -105,7 +106,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       expect(sessions).toEqual([
         { id: result.threadId, execution_generation: '4.0' },
       ]);
-      const target = { ...identity, workspaceId, ...result };
+      const target = { ...identity, ...result };
       const firstWrite = vi.fn(async () => {});
       const address = result.employeeInstanceId;
       await withDEntryAccountBrowserModelDispatch(
@@ -135,6 +136,30 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           ),
         ).rejects.toMatchObject({ code: '55P03' });
       });
+      let afterVisit: Promise<void> | undefined;
+      await db.begin(async (visit) => {
+        await visit`update allrice_sessions set last_seen_at=now() where id=${one.sessionId}`;
+        afterVisit = withDEntryAccountBrowserModelDispatch(
+          one,
+          target,
+          signal,
+          firstWrite,
+        );
+        void afterVisit.catch(() => {});
+        await delay(35);
+      });
+      await afterVisit;
+      await expect(
+        withDEntryAccountBrowserModelDispatch(
+          one,
+          {
+            ...target,
+            codex: { connectionId: randomUUID(), slot: 1, revision: '0' },
+          },
+          signal,
+          firstWrite,
+        ),
+      ).rejects.toMatchObject({ code: 'authorization_denied' });
       await revokeSession(logins[0]!.token);
       await expect(
         withDEntryAccountBrowserModelDispatch(one, target, signal, firstWrite),
@@ -144,7 +169,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       await expect(
         withDEntryAccountBrowserModelDispatch(two, target, signal, firstWrite),
       ).rejects.toMatchObject({ code: 'authorization_denied' });
-      expect(firstWrite).toHaveBeenCalledOnce();
+      expect(firstWrite).toHaveBeenCalledTimes(2);
       await db`update allrice_employee_assignments set active=true
         where id=(select assignment_id from allrice_employee_instances where id=${address})`;
       await db`update allrice_employee_instances set archived_at=now() where id=${result.employeeInstanceId}`;

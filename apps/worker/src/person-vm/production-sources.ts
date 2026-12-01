@@ -139,7 +139,14 @@ export function createProductionPersonVmSources(
                 transaction,
               ) {
                 const workspaceId = call.context.workspaceId;
-                if (!workspaceId)
+                const codex =
+                  call.provider === 'openai-codex'
+                    ? transport?.codex
+                    : undefined;
+                if (
+                  !workspaceId ||
+                  (call.provider === 'openai-codex' && !codex)
+                )
                   throw new ModelGatewayError('AUTHORIZATION_DENIED');
                 const target = {
                   threadId: call.allriceThreadRef,
@@ -147,6 +154,7 @@ export function createProductionPersonVmSources(
                   personId: call.vm.personId,
                   workspaceId,
                   employeeInstanceId: call.employeeInstanceId,
+                  codex,
                 };
                 const write = (
                   tx: Parameters<
@@ -164,9 +172,7 @@ export function createProductionPersonVmSources(
                       );
                 if (call.provider !== 'openai-codex' || !accountModels)
                   return write();
-                if (
-                  transport?.codex?.connectionId !== accountModels.connectionId
-                )
+                if (codex?.connectionId !== accountModels.connectionId)
                   throw new ModelGatewayError('AUTHORIZATION_DENIED');
                 await withDEntryAccountModelPoolDispatch(
                   target,

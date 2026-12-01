@@ -624,7 +624,12 @@ it('refuses to register retired Codex IDs as new scoped routes', async () => {
   ).rejects.toMatchObject({ code: 'BINDING_INVALID' });
 });
 
-it.each(['stream', 'memory', 'memory-logout'] as const)(
+it.each([
+  'stream',
+  'memory',
+  'memory-logout',
+  'memory-logout-settled',
+] as const)(
   'does not expire account delivery while preparing the first real Codex %s request',
   async (kind) => {
     const marker = 'synthetic account memory index';
@@ -632,6 +637,9 @@ it.each(['stream', 'memory', 'memory-logout'] as const)(
     const releaseResponse = deferred();
     const accountWrite = deferred();
     const releaseAccountWrite = deferred();
+    const gateJoined = deferred();
+    const revokes =
+      kind === 'memory-logout' || kind === 'memory-logout-settled';
     let change: (() => void) | undefined;
     let revoked = false;
     const access = [
@@ -657,7 +665,7 @@ it.each(['stream', 'memory', 'memory-logout'] as const)(
         // Both direct and context-gated dispatch observe authority before SSE.
         expect(verify).toHaveBeenCalled();
       },
-      ...(kind === 'memory-logout' && {
+      ...(revokes && {
         async beforeSse() {
           held.resolve();
           await releaseResponse.promise;
@@ -754,7 +762,7 @@ it.each(['stream', 'memory', 'memory-logout'] as const)(
         async assertCall(_binding, signal) {
           signal.throwIfAborted();
         },
-        ...(kind === 'memory-logout' && {
+        ...(revokes && {
           async withAccountModelDispatch(
             _binding,
             _signal,
@@ -778,6 +786,7 @@ it.each(['stream', 'memory', 'memory-logout'] as const)(
         readTrustedContext: async () => marker,
         async withTrustedContext(_binding, _signal, _authority, dispatch) {
           await dispatch(marker);
+          gateJoined.resolve();
         },
       }),
     });
@@ -796,13 +805,17 @@ it.each(['stream', 'memory', 'memory-logout'] as const)(
       expect(gateway.store.rows.size).toBe(0);
       await delay(1_050);
       completePreparation.resolve();
-      if (kind === 'memory-logout') {
+      if (revokes) {
         await Promise.race([
           Promise.all([held.promise, accountWrite.promise]),
           stream.then(() => {
             throw Error('The stream ended before the first write');
           }),
         ]);
+        if (kind === 'memory-logout-settled') {
+          releaseAccountWrite.resolve();
+          await gateJoined.promise;
+        }
         revoked = true;
         expect(change).toBeTypeOf('function');
         change!();

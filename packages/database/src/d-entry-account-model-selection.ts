@@ -11,6 +11,7 @@ import { z } from 'zod';
 import { getDatabase } from './core/client.ts';
 import { DataAccessError } from './data.ts';
 import { readContentPrincipal } from './content-maintenance.ts';
+import { lockNativeMemoryCodexDispatch } from './employee-memory-runtime.ts';
 import { assertDEntryAccountHostWriter } from './d-entry-account-host.ts';
 import { withDedicatedCallerTransaction } from './business-runtime/caller-transaction.ts';
 import {
@@ -247,7 +248,9 @@ export async function withDEntryAccountModelPoolDispatch(
 /** Pin browser, thread, and employee grants through the first provider write. */
 export async function withDEntryAccountBrowserModelDispatch(
   context: RequestContext,
-  target: ModelThread,
+  target: ModelThread & {
+    codex?: Parameters<typeof lockNativeMemoryCodexDispatch>[1];
+  },
   signal: AbortSignal,
   send: () => Promise<void>,
   transaction?: Sql,
@@ -258,9 +261,13 @@ export async function withDEntryAccountBrowserModelDispatch(
       context.actor.type !== 'user' ||
       context.actor.id !== target.personId ||
       context.organizationId !== target.organizationId ||
-      context.workspaceId !== target.workspaceId ||
-      !(await readContentPrincipal(context, tx, 'try_share'))?.writable
+      context.workspaceId !== target.workspaceId
     )
+      throw deny();
+    // Allow normal last-seen writes to finish without holding the provider
+    // socket through a stalled identity transaction.
+    await tx`set local lock_timeout = '250ms'`;
+    if (!(await readContentPrincipal(context, tx, true))?.writable)
       throw deny();
     // Read the operative rows, so archive or unassignment either wins first
     // or waits for the owned write. Refuse a contended gate without blocking.
@@ -279,6 +286,7 @@ export async function withDEntryAccountBrowserModelDispatch(
         and t.visibility='private' and t.execution_generation='4.0'
       for share of t,a,i nowait`;
     if (!thread) throw deny();
+    if (target.codex) await lockNativeMemoryCodexDispatch(tx, target.codex);
     signal.throwIfAborted();
     await send();
   }
