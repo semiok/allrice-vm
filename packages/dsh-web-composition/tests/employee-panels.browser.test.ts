@@ -41,7 +41,7 @@ import {
   compareApprovedPanelPixels,
   readPanelPixelBrowser,
 } from './employee-panels-pixel-approvals';
-import { projectPanelReferenceAlert } from './employee-panels-reference-origin';
+import { projectPanelReferenceRegion } from './employee-panels-reference-origin';
 import {
   createSyntheticPanelsData,
   panelsClock,
@@ -813,6 +813,143 @@ suite('installed native employee panels with synthetic business owner', () => {
     },
   );
 
+  it.each(['light', 'dark'] as const)(
+    'shows the materials skeleton and settles deliverable category reads in %s mode',
+    async (theme) => {
+      await command('setTheme', theme);
+      await page.waitForFunction(
+        (dark) => document.body.hasAttribute('data-ds-dark-theme') === dark,
+        theme === 'dark',
+      );
+      const shape = async (target: ReturnType<typeof body>, name: string) => {
+        const status = target.getByRole('status', { name, exact: true });
+        await status.waitFor();
+        const cards = await status
+          .locator(':scope > div')
+          .evaluateAll((nodes) =>
+            nodes.map((node) => {
+              const style = getComputedStyle(node);
+              return [style.height, style.borderRadius, style.backgroundColor];
+            }),
+          );
+        expect(cards).toHaveLength(3);
+        expect(await status.textContent()).toBe('');
+        return cards;
+      };
+
+      await open('materials');
+      const materials = body(page, 'materials');
+      state = 'loading';
+      await materials
+        .getByRole('button', { name: '全公司', exact: true })
+        .click();
+      const materialCards = await shape(materials, '正在读取企业资料');
+      const matchesMaterials = ({ route }: (typeof pending)[number]) =>
+        new URL(route.request().url()).pathname ===
+        '/api/v1/references/publications';
+      await expect.poll(() => pending.some(matchesMaterials)).toBe(true);
+      const materialRead = pending.splice(
+        pending.findIndex(matchesMaterials),
+        1,
+      )[0]!;
+      const data = createSyntheticPanelsData();
+      await materialRead.route.fulfill({ json: data.catalog });
+      materialRead.fixture.completed = true;
+      await contentReady(page, 'materials', 'list');
+      await materials
+        .getByRole('status', { name: '正在读取企业资料', exact: true })
+        .waitFor({ state: 'detached' });
+      state = 'list';
+
+      await open('files');
+      const files = body(page, 'files');
+      const pendingCatalog = async (
+        category: string,
+        cursor: string | null = null,
+      ) => {
+        const index = () =>
+          pending.findIndex(({ route }) => {
+            const { pathname, searchParams } = new URL(route.request().url());
+            return (
+              pathname === '/api/v1/workbench/files' &&
+              searchParams.get('category') === category &&
+              searchParams.get('cursor') === cursor
+            );
+          });
+        await expect.poll(index).toBeGreaterThanOrEqual(0);
+        return pending.splice(index(), 1)[0]!;
+      };
+      for (const [label, category] of [
+        ['员工交付', 'artifact'],
+        ['我的上传', 'upload'],
+        ['我的收藏', 'favorite'],
+        ['全部', 'all'],
+      ] as const) {
+        state = 'loading';
+        await files.getByRole('button', { name: label, exact: true }).click();
+        expect(await shape(files, '正在读取交付成果')).toEqual(materialCards);
+        expect(
+          await files.getByText('正在读取文件…', { exact: true }).count(),
+        ).toBe(0);
+        const { route, fixture } = await pendingCatalog(category);
+        if (category === 'favorite') {
+          await Promise.all([
+            catalogResponse(page, 'files', 'denied'),
+            route.fulfill({
+              status: 403,
+              headers: network.deny(fixture),
+              json: { error: { code: 'FORBIDDEN', message: '无权访问' } },
+            }),
+          ]);
+          fixture.completed = true;
+          await contentReady(page, 'files', 'denied');
+          await files
+            .getByRole('status', { name: '正在读取交付成果', exact: true })
+            .waitFor({ state: 'detached' });
+          state = 'list';
+          await Promise.all([
+            catalogResponse(page, 'files', state),
+            files
+              .getByRole('button', { name: '重新加载', exact: true })
+              .click(),
+          ]);
+        } else {
+          await route.fulfill({ json: data.files });
+          fixture.completed = true;
+        }
+        await contentReady(page, 'files', 'list');
+        await files
+          .getByRole('status', { name: '正在读取交付成果', exact: true })
+          .waitFor({ state: 'detached' });
+      }
+
+      // A same-filter refresh keeps its existing rows while the catalog is pending.
+      if (theme === 'light') {
+        const first = data.files.files[0]!;
+        const body = files.getByText(first.fileName, { exact: true }).first();
+        await body.waitFor();
+        state = 'loading';
+        await page.evaluate(() =>
+          window.dispatchEvent(new Event('allrice:workbench-files-changed')),
+        );
+        const refresh = await pendingCatalog('all');
+        await shape(files, '正在读取交付成果');
+        expect(await body.isVisible()).toBe(true);
+        await refresh.route.fulfill({
+          json: {
+            ...data.files,
+            files: [{ ...first, fileName: '刷新的交付文件.txt' }],
+            quotableFileIds: [first.objectId],
+          },
+        });
+        refresh.fixture.completed = true;
+        await files.getByText('刷新的交付文件.txt', { exact: true }).waitFor();
+        expect(await body.isVisible()).toBe(false);
+      }
+    },
+    60_000,
+  );
+
   it.each([1440, 390])(
     'uses the installed production reference bridge at %ipx',
     async (width) => {
@@ -1374,6 +1511,65 @@ suite('installed native employee panels with synthetic business owner', () => {
                 | { x: number; y: number; width: number; height: number }
                 | undefined;
               const expected = await (async () => {
+                if (kind === 'files' && value === 'loading') {
+                  // Replay the approved materials skeleton in the pinned
+                  // deliverables panel, keeping its old toolbar and scope.
+                  const original = await referencePane
+                    .getByRole('status')
+                    .elementHandle();
+                  try {
+                    const listRegion = await original.evaluate((status) => {
+                      const list = status.parentElement!;
+                      const skeleton = document.createElement('div');
+                      skeleton.dataset.referenceListLoading = '';
+                      skeleton.setAttribute('role', 'status');
+                      skeleton.setAttribute('aria-label', '正在读取交付成果');
+                      skeleton.style.margin = '0 16px';
+                      for (let i = 0; i < 3; i++) {
+                        const card = document.createElement('div');
+                        card.style.cssText =
+                          'height:52px;margin:12px 0;border-radius:8px;background:var(--ar-surface-subtle)';
+                        skeleton.append(card);
+                      }
+                      const pane = list
+                        .closest('section')!
+                        .getBoundingClientRect();
+                      const top = Math.floor(
+                        list.getBoundingClientRect().top - pane.top,
+                      );
+                      status.replaceWith(skeleton);
+                      return {
+                        x: 0,
+                        y: top,
+                        width: Math.round(pane.width),
+                        height: Math.round(pane.height) - top,
+                      };
+                    });
+                    const updated = await referencePane.screenshot({
+                      animations: 'disabled',
+                    });
+                    expectedPng = projectPanelReferenceRegion(
+                      historicalPng,
+                      updated,
+                      listRegion,
+                    );
+                    await writeFile(
+                      join(
+                        artifacts,
+                        `${prefix}-rev2-with-material-skeleton.png`,
+                      ),
+                      expectedPng,
+                    );
+                    return await inspectContent(baseline, kind, true);
+                  } finally {
+                    await original.evaluate((status) => {
+                      document
+                        .querySelector('[data-reference-list-loading]')
+                        ?.replaceWith(status);
+                    });
+                    await original.dispose();
+                  }
+                }
                 if (!nativeReloadReference)
                   return inspectContent(baseline, kind, true);
                 // Keep the pinned panel as the reference outside the alert.
@@ -1454,7 +1650,7 @@ suite('installed native employee panels with synthetic business owner', () => {
                   };
                   // Repainting the old Host's alert can also rerasterize its
                   // untouched toolbar. Compare those areas to the original.
-                  expectedPng = projectPanelReferenceAlert(
+                  expectedPng = projectPanelReferenceRegion(
                     historicalPng,
                     updated,
                     reloadAlert,
@@ -1470,7 +1666,7 @@ suite('installed native employee panels with synthetic business owner', () => {
                   });
                   alertNegatives.push({
                     reason: 'missing danger paint',
-                    png: projectPanelReferenceAlert(
+                    png: projectPanelReferenceRegion(
                       historicalPng,
                       noDangerPaint,
                       reloadAlert,
@@ -1495,7 +1691,7 @@ suite('installed native employee panels with synthetic business owner', () => {
                     });
                     alertNegatives.push({
                       reason: 'legacy reload button',
-                      png: projectPanelReferenceAlert(
+                      png: projectPanelReferenceRegion(
                         historicalPng,
                         oldReload,
                         reloadAlert,
