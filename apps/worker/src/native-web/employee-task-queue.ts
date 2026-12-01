@@ -297,8 +297,18 @@ export function createEmployeeTaskDispatcher(input: {
       // Keep a durable dispatching marker if the database is unreachable.
       // Preserve the original error even if recording uncertainty also fails.
       try {
-        if (invoked || checkpoint) await queue.uncertain(host, armed);
-        else {
+        if (invoked || checkpoint) {
+          await queue.uncertain(host, armed);
+          // The exact original receipt can be recovered from the joined
+          // delegation inbox. Keep the observer running after loss of its ACK.
+          if (
+            armed.source === 'delegation' &&
+            invoked &&
+            !checkpoint &&
+            !signal.aborted
+          )
+            return true;
+        } else {
           const proof = { retryable: !isDenied(error), receiptId: null };
           // The frozen VM may reject the A3 writer until idle stop unwinds.
           // Persist the local no-call proof first, without releasing quota.
@@ -440,6 +450,15 @@ export function createEmployeeTaskDispatcher(input: {
               // The next observation can retry this read on the same generation.
               return null;
             });
+          if (
+            observed?.kind === 'accepted' &&
+            task.source === 'delegation' &&
+            task.state === 'uncertain'
+          ) {
+            assertWitness(task, observed);
+            await queue.recoverDelegationAcceptance(host, task, observed);
+            return;
+          }
           if (observed?.kind !== 'succeeded' && observed?.kind !== 'failed')
             return;
           assertWitness(task, observed);

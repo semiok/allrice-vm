@@ -106,6 +106,7 @@ declare global {
     __a6Sockets: WebSocket[];
     __a6Admission: EmployeeAccountWorkbenchPort;
     __a6AdvanceDelegation(): void;
+    __a6PrepareDelegationTarget(): void;
     __a6Revoke(): void;
     __a6RevokeEmployee(employee: 'a' | 'b'): void;
     __a6RevokeReference(employee: 'a' | 'b'): void;
@@ -354,7 +355,24 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
             };
             window.__a6Revoke = () => controller.abort();
             let delegationStage = 0;
+            let currentDirectory = directory;
+            const listeners = new Set<() => void>();
             window.__a6AdvanceDelegation = () => delegationStage++;
+            window.__a6PrepareDelegationTarget = () => {
+              currentDirectory = {
+                ...directory,
+                roots: directory.roots.filter(
+                  ({ target }) => target.threadId !== 'reference-b',
+                ),
+                workspace: {
+                  ...directory.workspace,
+                  sessions: directory.workspace.sessions.filter(
+                    ({ id }) => id !== 'reference-b',
+                  ),
+                },
+              };
+              for (const listener of listeners) listener();
+            };
             window.__a6Admission = {
               principal: { organizationId: org, personId: person, vmId: vm },
               signal: controller.signal,
@@ -364,16 +382,21 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
                 threadId: 'thread-a',
               },
               sidebar: { createEmployee() {}, openEmployeeSettings() {} },
-              getDirectory: () => directory,
-              subscribeDirectory: () => () => {},
+              getDirectory: () => currentDirectory,
+              subscribeDirectory(listener) {
+                listeners.add(listener);
+                return () => listeners.delete(listener);
+              },
               async readDelegation(id) {
                 if (id !== '55555555-5555-4555-8555-555555555555')
                   throw Error('Unexpected native delegation receipt');
+                if (delegationStage === 3)
+                  throw Error('Recipient authority withdrawn');
                 return {
                   id,
                   workspaceId,
                   employeeInstanceId: 'b',
-                  threadId: 'thread-b',
+                  threadId: 'reference-b',
                   state:
                     delegationStage === 0
                       ? 'queued'
@@ -385,7 +408,20 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
                   }),
                 };
               },
-              async openThread(_selection, { create }) {
+              async openThread(selection, { create }) {
+                if (!create && selection.threadId === 'reference-b') {
+                  if (
+                    Object.keys(selection).length !== 3 ||
+                    selection.workspaceId !== workspaceId ||
+                    selection.employeeInstanceId !== 'b'
+                  )
+                    throw Error(
+                      'Delegation supplied fields outside the selection contract',
+                    );
+                  currentDirectory = directory;
+                  for (const listener of listeners) listener();
+                  return 'reference-b';
+                }
                 if (create && window.__a6Creation) {
                   window.__a6Creation.count++;
                   return window.__a6Creation.receipt.promise;
@@ -734,6 +770,7 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
             .first()
             .waitFor();
           expect(await modelRequests()).toEqual(['a', 'b', 'b']);
+          await page.evaluate(() => window.__a6PrepareDelegationTarget());
           await send(a.nativeSessionId, '把这一项委派给同事');
           const pendingDelegation = page.getByText('已受理，排队中', {
             exact: true,
@@ -742,9 +779,12 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
           await page
             .getByText('同事已受理这项委派。', { exact: true })
             .waitFor();
-          const turn = page
-            .getByRole('button', { name: /^已完成，用时/ })
-            .last();
+          const turnId = await pendingDelegation.evaluate((node) =>
+            node.closest('[data-chat-turn]')?.getAttribute('data-chat-turn'),
+          );
+          if (!turnId) throw Error('Native tool card was outside its turn');
+          const turn = page.locator(`button[data-turn-process="${turnId}"]`);
+          await turn.waitFor();
           if ((await turn.getAttribute('aria-expanded')) === 'false')
             await turn.click();
           const step = page
@@ -762,8 +802,14 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
           await page
             .getByText('同事完成了独立会话中的任务', { exact: true })
             .waitFor();
+          await page.evaluate(() => window.__a6AdvanceDelegation());
+          await page.getByText('暂时无法查看委派', { exact: true }).waitFor();
+          await page
+            .getByText('同事完成了独立会话中的任务', { exact: true })
+            .waitFor({ state: 'hidden' });
+          await page.evaluate(() => window.__a6AdvanceDelegation());
           await page.getByRole('button', { name: '打开同事的会话' }).click();
-          await editor(b.nativeSessionId).waitFor();
+          await editor(b.referenceNativeSessionId).waitFor();
           await page.setViewportSize({ width: 1440, height: 900 });
           await button('a').click();
           await editor(a.nativeSessionId).waitFor();

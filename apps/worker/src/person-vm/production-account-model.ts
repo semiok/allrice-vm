@@ -452,7 +452,7 @@ export function createProductionAccountModel(
       readAttempt,
       memoryPrompt:
         kind === 'assistant' &&
-        (source.kind === 'human' || source.kind === 'delegation') &&
+        source.kind === 'human' &&
         !messages &&
         prompted &&
         attempt.observation?.proofState === 'adopted'

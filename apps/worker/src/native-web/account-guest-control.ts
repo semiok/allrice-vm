@@ -161,6 +161,36 @@ export function nativeInboxFacts(
   };
 }
 
+export function nativeDelegationReceipt(
+  inspection: Parameters<typeof nativeInboxFacts>[0],
+  requestId: string,
+) {
+  if (!/^[a-f0-9]{64}$/.test(requestId)) return null;
+  const messages = new Set<string>();
+  for (const event of inspection.events.slice(inspection.inheritedEventCount)) {
+    const inputs =
+      event.type === 'agent/inbox/spliced'
+        ? event.data.inserted
+        : event.type === 'user/message'
+          ? [event.data]
+          : [];
+    for (const { id, source } of inputs) {
+      if (
+        source?.kind === 'user' &&
+        'rpcId' in source &&
+        source.rpcId === requestId
+      )
+        messages.add(id);
+    }
+  }
+  if (messages.size !== 1) return null;
+  return nativeInboxFacts(inspection, {
+    messageId: [...messages][0]!,
+    source: 'prompt',
+    requestId,
+  });
+}
+
 export function nativeDelegationIssuer(
   inspection: Parameters<typeof nativeInboxFacts>[0],
   callId: string,
@@ -482,16 +512,33 @@ export async function apply(ctx: Context, config: Configuration) {
         callId,
       );
       if (!messageId) throw Error('D_ENTRY_DELEGATION_DENIED');
-      const response = await reverse(
-        'delegate',
-        { id: agent.id, callId, messageId, request: args },
-        active,
-      );
-      if (!response.ok) {
-        await response.body?.cancel();
-        throw Error('D_ENTRY_DELEGATION_DENIED');
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const response = await reverse(
+            'delegate',
+            { id: agent.id, callId, messageId, request: args },
+            active,
+          );
+          if (response.ok) return (await response.json()) as unknown;
+          await response.body?.cancel();
+          if (response.status < 500 && attempt === 0)
+            throw Error('D_ENTRY_DELEGATION_DENIED');
+        } catch (error) {
+          // Caller cancellation has its original meaning. A failed receipt
+          // after a dispatched request may leave work in the durable queue.
+          signal.throwIfAborted();
+          if (
+            error instanceof Error &&
+            error.message === 'D_ENTRY_DELEGATION_DENIED'
+          )
+            throw error;
+        }
       }
-      return response.json() as Promise<unknown>;
+      return {
+        state: 'uncertain',
+        message:
+          'Could not confirm acceptance. The same task may already be queued. Do not change or resend the task to force another delivery.',
+      };
     },
   };
   const admitMemoryTools = await installAccountEmployeeTools(ctx, {
@@ -752,6 +799,23 @@ export async function apply(ctx: Context, config: Configuration) {
           ),
         ),
       );
+    },
+    'recover-delegation-inbox': async (
+      { id: target, requestId }: { id: string; requestId: string },
+      signal: AbortSignal,
+    ) => {
+      const id = target as SessionId;
+      const live = ctx.sessions.get(id);
+      const snapshot = await ctx.sessionController.inspect(id, signal);
+      const facts = nativeDelegationReceipt(snapshot, requestId);
+      if (!facts) return null;
+      if (
+        live &&
+        (!(await ctx.sessions.flush(live)) || live !== ctx.sessions.get(id))
+      )
+        throw Error('D_ENTRY_ACCOUNT_NATIVE_INBOX_UNCONFIRMED');
+      signal.throwIfAborted();
+      return facts;
     },
     'read-inbox': async (
       args: Parameters<typeof nativeInboxFacts>[1] & { id: string },

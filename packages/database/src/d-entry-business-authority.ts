@@ -179,8 +179,7 @@ export async function readDEntryBusinessMemoryRoot(
   if (!row) return null;
   const { session, rootNativeSessionId } = row.origin.employee;
   if (
-    (row.origin.source.kind !== 'human' &&
-      row.origin.source.kind !== 'delegation') ||
+    row.origin.source.kind !== 'human' ||
     session.nativeSessionId !== rootNativeSessionId ||
     session.employeeInstanceId !== identity.employeeInstanceId ||
     session.threadId !== identity.threadId
@@ -358,8 +357,7 @@ export async function withDEntryBusinessAuthority<T>(
           and vm_id=${session.vmId} and thread_id=${session.threadId}
           and native_session_id=${session.nativeSessionId}
           and login_session_id=${source.loginSessionId}
-          and input->'delegation'=${tx.json(source.issuer)}
-        for share`;
+          and input->'delegation'=${tx.json(source.issuer)}`;
       if (!delivery) return deny();
     }
     const principal: ContentIdentity = {

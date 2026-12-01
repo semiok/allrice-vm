@@ -37,6 +37,7 @@ import {
   readCurrentPersonVmWakeRoster,
   readDEntryEmployeeSessionOrigin,
   readPersonVmWakeRoster,
+  readPersonAutomationRoster,
   recordDEntryA2Write,
   requireDEntryNativeIdentity,
   requireDEntryDelegationIssuer,
@@ -379,30 +380,12 @@ export function createProductionStageAAccountControl(input: {
       return { ...current, proof };
     });
     if (request.operation === 'list') {
-      const colleagues = await getDatabase().begin(async (tx) => {
-        const roster = await readCurrentPersonVmWakeRoster(tx, host, signal);
-        if (!roster) throw unavailable();
-        const visible = [];
-        for (const employee of roster.entries) {
-          if (employee.employeeInstanceId === issuer.binding.employeeInstanceId)
-            continue;
-          const context = {
-            ...issuer.context,
-            workspaceId: employee.workspaceId,
-          };
-          if (!(await readContentPrincipal(context, tx, true))?.writable)
-            continue;
-          const { id, profile } = await getEmployeeInstance(
-            context,
-            employee.employeeInstanceId,
-            tx,
-          );
-          visible.push({ id, name: profile.name });
-        }
-        return visible;
-      });
-      signal.throwIfAborted();
-      return { colleagues };
+      const roster = await readPersonAutomationRoster(issuer.context, signal);
+      return {
+        colleagues: roster
+          .filter(({ id }) => id !== issuer.binding.employeeInstanceId)
+          .map(({ id, name }) => ({ id, name })),
+      };
     }
     const target = await getDatabase().begin((tx) =>
       readCurrentPersonVmWakeEmployee(tx, host, request.employeeInstanceId),
@@ -439,6 +422,9 @@ export function createProductionStageAAccountControl(input: {
       },
       operationId,
       signal,
+      async (tx) => {
+        await requireDEntryDelegationIssuer(tx, host, issuer.proof);
+      },
     );
     const identity = await requireDEntryNativeIdentity(context, selection);
     const nativeWorkspaceId = await guest.enrollEmployee(
@@ -1390,8 +1376,17 @@ export function createProductionStageAAccountControl(input: {
     },
   };
 
-  async function taskOrigin(entry: Entry, task: DEntryTaskClaim) {
-    const binding = (await currentOrigin(entry, task.nativeSessionId))?.binding;
+  async function taskOrigin(
+    entry: Entry,
+    task: DEntryTaskClaim,
+    receiptOnly = false,
+  ) {
+    const origin = receiptOnly
+      ? await readDEntryEmployeeSessionOrigin(
+          address(entry, task.nativeSessionId),
+        )
+      : await currentOrigin(entry, task.nativeSessionId);
+    const binding = origin?.binding;
     if (
       !binding ||
       binding.threadId !== task.threadId ||
@@ -1419,152 +1414,203 @@ export function createProductionStageAAccountControl(input: {
     const verify = (signal: AbortSignal) => assertCarrier(entry, owner, signal);
     const nativeInbox: DEntryTaskNativeInbox = {
       async send(task, signal) {
-        if (
-          task.source === 'schedule' ||
-          !task.attempt ||
-          !owner.modelAdapterId
-        )
-          throw unavailable();
-        const binding = await taskOrigin(entry, task);
-        const prompt = TYPERT_REMOTE.methods['session/prompt']
-          .input({ strict: true })
-          .create()
-          .parse(
-            task.source === 'delegation'
-              ? { request: task.input.request }
-              : task.input,
+        let sent = false;
+        try {
+          if (
+            task.source === 'schedule' ||
+            !task.attempt ||
+            !owner.modelAdapterId
+          )
+            throw unavailable();
+          const binding = await taskOrigin(entry, task);
+          const prompt = TYPERT_REMOTE.methods['session/prompt']
+            .input({ strict: true })
+            .create()
+            .parse(
+              task.source === 'delegation'
+                ? { request: task.input.request }
+                : task.input,
+            );
+          const files = prompt.request.content.filter(
+            (part) => part.type === 'file',
           );
-        const files = prompt.request.content.filter(
-          (part) => part.type === 'file',
-        );
-        if (files.length) {
-          const receipts = [
-            ...new Set(files.map(({ receiptId }) => receiptId)),
-          ];
-          // Native staged receipts are one-use and live-Session scoped. Loss
-          // during queueing requires a fresh upload. No prompt was dispatched.
-          let staged = true;
-          let retryable = false;
+          if (files.length) {
+            const receipts = [
+              ...new Set(files.map(({ receiptId }) => receiptId)),
+            ];
+            // Native staged receipts are one-use and live-Session scoped. Loss
+            // during queueing requires a fresh upload. No prompt was dispatched.
+            let staged = true;
+            let retryable = false;
+            try {
+              // Bound each control request without limiting the native prompt
+              // to one batch of attachments.
+              for (let offset = 0; offset < receipts.length; offset += 32) {
+                staged = z.boolean().parse(
+                  await call(
+                    entry,
+                    'has-attachment-receipts',
+                    {
+                      id: binding.nativeSessionId,
+                      receipts: receipts.slice(offset, offset + 32),
+                    },
+                    signal,
+                    owner,
+                  ),
+                );
+                if (!staged) break;
+              }
+            } catch {
+              // The read cannot have offered anything to the native inbox.
+              // Preserve the ticket for the existing A4 delayed retry.
+              staged = false;
+              retryable = true;
+            }
+            if (!staged) {
+              return {
+                kind: 'not-accepted',
+                executionId: task.id,
+                attemptId: task.attempt.attemptId,
+                receiptId: randomUUID(),
+                retryable,
+              };
+            }
+          }
+          const scopeId = randomUUID();
+          const instance = owner.acquirePrincipal(
+            {
+              scopeId,
+              access: 'execute',
+              identity: {
+                organizationId: binding.organizationId,
+                workspaceId: binding.workspaceId,
+                personId: binding.personId,
+                employeeInstanceId: binding.employeeInstanceId,
+                employeeRevision: binding.preset.employeeRevision,
+                employeeVersionId: binding.preset.employeeVersionId,
+                threadId: binding.threadId,
+              },
+              root: {
+                nativeSessionId: binding.nativeSessionId,
+                rootOriginDigest: dEntryBusinessRootDigest(binding),
+                rootBindingRef: binding.preset.agentPreset,
+              },
+            },
+            signal,
+          );
           try {
-            // Bound each control request without limiting the native prompt
-            // to one batch of attachments.
-            for (let offset = 0; offset < receipts.length; offset += 32) {
-              staged = z.boolean().parse(
+            const scope = await instance.run(signal);
+            const memory =
+              task.source === 'prompt' &&
+              input.configuration.nativeMemoryEnabled;
+            const observer = owner.observeAccountPrompt(
+              {
+                adapterId: owner.modelAdapterId,
+                scopeId,
+                requestId: task.requestId,
+                sessionId: binding.nativeSessionId,
+              },
+              memory ? owner.revoked : signal,
+              memory,
+            );
+            let accepted = false;
+            try {
+              await waitForPromptFact(observer.ready, signal);
+              if (entry.adapter?.accountModelSelection)
                 await call(
                   entry,
-                  'has-attachment-receipts',
-                  {
-                    id: binding.nativeSessionId,
-                    receipts: receipts.slice(offset, offset + 32),
-                  },
+                  'sync-model',
+                  { id: binding.nativeSessionId },
                   signal,
                   owner,
-                ),
+                );
+              sent = true;
+              await scope.invoke(
+                {
+                  endpoint: 'session/prompt',
+                  scopeId,
+                  args: prompt,
+                },
+                signal,
               );
-              if (!staged) break;
-            }
-          } catch {
-            // The read cannot have offered anything to the native inbox.
-            // Preserve the ticket for the existing A4 delayed retry.
-            staged = false;
-            retryable = true;
-          }
-          if (!staged) {
-            return {
-              kind: 'not-accepted',
-              executionId: task.id,
-              attemptId: task.attempt.attemptId,
-              receiptId: randomUUID(),
-              retryable,
-            };
-          }
-        }
-        const scopeId = randomUUID();
-        const instance = owner.acquirePrincipal(
-          {
-            scopeId,
-            access: 'execute',
-            identity: {
-              organizationId: binding.organizationId,
-              workspaceId: binding.workspaceId,
-              personId: binding.personId,
-              employeeInstanceId: binding.employeeInstanceId,
-              employeeRevision: binding.preset.employeeRevision,
-              employeeVersionId: binding.preset.employeeVersionId,
-              threadId: binding.threadId,
-            },
-            root: {
-              nativeSessionId: binding.nativeSessionId,
-              rootOriginDigest: dEntryBusinessRootDigest(binding),
-              rootBindingRef: binding.preset.agentPreset,
-            },
-          },
-          signal,
-        );
-        try {
-          const scope = await instance.run(signal);
-          const memory = input.configuration.nativeMemoryEnabled;
-          const observer = owner.observeAccountPrompt(
-            {
-              adapterId: owner.modelAdapterId,
-              scopeId,
-              requestId: task.requestId,
-              sessionId: binding.nativeSessionId,
-            },
-            memory ? owner.revoked : signal,
-            memory,
-          );
-          let accepted = false;
-          try {
-            await waitForPromptFact(observer.ready, signal);
-            if (entry.adapter?.accountModelSelection)
-              await call(
+              const messageId = await observer.readInsertedMessageId(signal);
+              if (!messageId) throw unavailable();
+              const fact = await readInbox(
                 entry,
-                'sync-model',
-                { id: binding.nativeSessionId },
+                task.nativeSessionId,
+                {
+                  requestId: task.requestId,
+                  messageId,
+                  source: 'prompt',
+                },
                 signal,
                 owner,
               );
-            await scope.invoke(
-              {
-                endpoint: 'session/prompt',
-                scopeId,
-                args: prompt,
-              },
-              signal,
-            );
-            const messageId = await observer.readInsertedMessageId(signal);
-            if (!messageId) throw unavailable();
-            const fact = await readInbox(
-              entry,
-              task.nativeSessionId,
-              {
-                requestId: task.requestId,
+              if (!fact || fact.messageId !== messageId) throw unavailable();
+              accepted = true;
+              return {
+                kind: 'accepted',
+                executionId: task.id,
+                attemptId: task.attempt.attemptId,
+                receiptId: messageId,
                 messageId,
-                source: 'prompt',
-              },
-              signal,
-              owner,
-            );
-            if (!fact || fact.messageId !== messageId) throw unavailable();
-            accepted = true;
-            return {
-              kind: 'accepted',
-              executionId: task.id,
-              attemptId: task.attempt.attemptId,
-              receiptId: messageId,
-              messageId,
-              cursor: fact.cursor,
-            };
+                cursor: fact.cursor,
+              };
+            } finally {
+              if (!accepted || !memory) await observer.close();
+            }
           } finally {
-            if (!accepted || !memory) await observer.close();
+            await instance.close();
           }
-        } finally {
-          await instance.close();
+        } catch (error) {
+          if (task.source !== 'delegation' || sent || !task.attempt)
+            throw error;
+          return {
+            kind: 'not-accepted',
+            executionId: task.id,
+            attemptId: task.attempt.attemptId,
+            receiptId: randomUUID(),
+            retryable: !(
+              error instanceof DataAccessError &&
+              error.code === 'authorization_denied'
+            ),
+          };
         }
       },
       async observe(task, signal) {
         const attempt = task.attempt;
+        if (
+          task.source === 'delegation' &&
+          task.state === 'uncertain' &&
+          attempt?.operation === 'dispatch' &&
+          !attempt.messageId &&
+          attempt.generation === entry.host.generation &&
+          attempt.leaseEpoch === entry.host.leaseEpoch &&
+          attempt.instanceId === entry.host.instanceId
+        ) {
+          await taskOrigin(entry, task, true);
+          const recovered = inboxFacts.nullable().parse(
+            await call(
+              entry,
+              'recover-delegation-inbox',
+              {
+                id: task.nativeSessionId,
+                requestId: task.requestId,
+              },
+              signal,
+              owner,
+            ),
+          );
+          if (recovered)
+            return {
+              kind: 'accepted',
+              executionId: task.id,
+              attemptId: attempt.attemptId,
+              receiptId: recovered.messageId,
+              messageId: recovered.messageId,
+              cursor: recovered.cursor,
+            };
+        }
         if (
           !attempt?.messageId ||
           attempt.cursor === null ||
@@ -1924,7 +1970,7 @@ export function createProductionStageAAccountControl(input: {
               body.args.request,
               active,
             );
-            await verify(active);
+            if (body.args.request.operation === 'list') await verify(active);
             response.writeHead(200, { 'content-type': 'application/json' });
             response.end(JSON.stringify(receipt));
             return;

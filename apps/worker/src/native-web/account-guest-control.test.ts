@@ -9,6 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { expect, it, vi } from 'vitest';
 import {
   nativeDelegationIssuer,
+  nativeDelegationReceipt,
   nativeDelegationResult,
   nativeInboxFacts,
   submitAccountWriteReceipt,
@@ -124,6 +125,42 @@ it('accepts only the direct native tool call in the current human turn', () => {
     nativeDelegationIssuer(
       log([...events, { ...completed, seq: SessionSeq(4) }]),
       callId,
+    ),
+  ).toBeNull();
+});
+
+it('finds one durable native input by its original delegation request without replay', () => {
+  const requestId = 'c'.repeat(64) as SessionRequestId;
+  const input = createUserMessage({
+    content: prompt.content,
+    source: { kind: 'user', rpcId: requestId },
+  });
+  const other = createUserMessage({
+    content: prompt.content,
+    source: { kind: 'user', rpcId: requestId },
+  });
+  const inserted: SessionEvent = {
+    ...insertion,
+    data: { ...insertion.data, inserted: [input] },
+  };
+  expect(nativeDelegationReceipt(log([inserted]), requestId)).toMatchObject({
+    messageId: input.id,
+    cursor: 0,
+  });
+  expect(nativeDelegationReceipt(log([inserted], 1), requestId)).toBeNull();
+  expect(nativeDelegationReceipt(log([inserted]), 'a'.repeat(64))).toBeNull();
+  expect(
+    nativeDelegationReceipt(
+      log([
+        {
+          ...inserted,
+          data: {
+            ...inserted.data,
+            inserted: [input, other],
+          },
+        },
+      ]),
+      requestId,
     ),
   ).toBeNull();
 });

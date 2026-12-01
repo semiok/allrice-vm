@@ -457,6 +457,17 @@ export function bindEmployeeAccountWorkbench(
               location.assign('/chatflow/4.0?' + new URLSearchParams(target));
           },
           active,
+          {
+            subscribe: port.subscribeDirectory,
+            getSnapshot: port.getDirectory,
+            canShow(target) {
+              const workspace = port.getDirectory()?.workspace;
+              return (
+                workspace?.workspaceId !== target.workspaceId ||
+                Boolean(employeeChoice(workspace, target.employeeInstanceId))
+              );
+            },
+          },
         );
       if (port.loginSessionId) {
         bindEmployeeAccountPanels(native, port, selection);

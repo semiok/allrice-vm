@@ -4,7 +4,7 @@ import {
   type DEntryDelegationOrigin,
   type RequestContext,
 } from '@allrice/contracts';
-import type { TransactionSql } from 'postgres';
+import type { Sql, TransactionSql } from 'postgres';
 import { readContentPrincipal } from './content-maintenance.ts';
 import { DataAccessError } from './data.ts';
 import { readDEntryEmployeeSessionOrigin } from './d-entry-employee-session.ts';
@@ -74,4 +74,22 @@ export async function requireDEntryDelegationIssuer(
     throw new DataAccessError('authorization_denied');
   await getEmployeeInstance(context, native.binding.employeeInstanceId, tx);
   return { context, binding: native.binding };
+}
+
+/** The account directory uses alias s for its chat Session row. The private
+ * provisional thread may be retried, but only an A4 receipt publishes it. */
+export function accountDelegationPublished(sql: Sql | TransactionSql) {
+  return sql`(
+    not exists (
+      select 1 from allrice_audit_events marker
+      where marker.organization_id=s.organization_id and marker.workspace_id=s.workspace_id
+        and marker.actor_id=s.owner_id and marker.resource_id=s.id
+        and marker.action='session.delegation.prepare' and marker.resource_type='chat_session'
+    ) or exists (
+      select 1 from allrice_d_entry_task_queue q
+      where q.organization_id=s.organization_id and q.workspace_id=s.workspace_id
+        and q.person_id=s.owner_id and q.thread_id=s.id
+        and q.employee_instance_id=s.employee_instance_id and q.source='delegation'
+    )
+  )`;
 }

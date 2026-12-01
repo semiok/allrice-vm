@@ -14,7 +14,6 @@ import {
   readPlatformModelSettings,
   readDEntrySessionArchivePage,
   requireDEntryAccountSessionChangeRoot,
-  readDEntryBusinessMemoryRoot,
   recordDEntryBusinessRunOrigin,
   withDEntryBusinessAuthority,
   createDEntryTaskQueue,
@@ -1796,13 +1795,48 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     await expect(
       queue.enqueueDelegation(f.initial, f.a, submit, signal),
     ).rejects.toMatchObject({ code: 'authorization_denied' });
-    const target = await queue.enqueueDelegation(
+    const provisional = await openDEntryAccountThread(
+      f.context,
+      {
+        workspaceId: f.b.workspaceId,
+        employeeInstanceId: f.b.employeeInstanceId,
+      },
+      randomUUID(),
+      signal,
+      async () => {},
+    );
+    const b = await f.sessionAuthority.open(
+      f.context,
       f.initial,
-      f.b,
-      submit,
+      {
+        ...f.b,
+        threadId: provisional.threadId,
+      },
       signal,
     );
+    const directory = () =>
+      readDEntryAccountDirectory(
+        f.context,
+        {
+          workspaceId: f.a.workspaceId,
+          employeeInstanceId: f.a.employeeInstanceId,
+          threadId: f.a.threadId,
+        },
+        f.initial.vmId,
+        signal,
+      );
+    expect(
+      (await directory()).workspace.sessions.some(
+        ({ id }) => id === b.threadId,
+      ),
+    ).toBe(false);
+    const target = await queue.enqueueDelegation(f.initial, b, submit, signal);
     expect(target.state).toBe('queued');
+    expect(
+      (await directory()).workspace.sessions.some(
+        ({ id }) => id === b.threadId,
+      ),
+    ).toBe(true);
     await expect(
       db`update allrice_d_entry_task_queue set login_session_id=null where id=${target.id}`,
     ).rejects.toMatchObject({
@@ -1813,13 +1847,39 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     ).rejects.toMatchObject({
       constraint_name: 'allrice_d_entry_task_queue_check',
     });
+    expect(await queue.enqueueDelegation(f.initial, b, submit, signal)).toEqual(
+      target,
+    );
     expect(
-      await queue.enqueueDelegation(f.initial, f.b, submit, signal),
+      await queue.enqueueDelegation(
+        f.initial,
+        b,
+        {
+          ...submit,
+          input: {
+            ...submit.input,
+            delegation: { ...issuer, callId: randomUUID() },
+          },
+        },
+        signal,
+      ),
     ).toEqual(target);
     await expect(
       queue.enqueueDelegation(
         f.initial,
-        f.b,
+        b,
+        {
+          ...submit,
+          requestId: randomUUID(),
+        },
+        signal,
+      ),
+    ).rejects.toThrow('D_ENTRY_TASK_REQUEST_CONFLICT');
+
+    await expect(
+      queue.enqueueDelegation(
+        f.initial,
+        b,
         {
           ...submit,
           input: { ...submit.input, request: { content: ['different'] } },
@@ -1829,7 +1889,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     ).rejects.toThrow('D_ENTRY_TASK_REQUEST_CONFLICT');
     const later = await queue.enqueueDelegation(
       f.initial,
-      f.b,
+      b,
       {
         ...submit,
         requestId: randomUUID(),
@@ -1853,18 +1913,39 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         parent.observed,
       ),
     ).toBe(true);
-    const child = await admit();
+    let observed: ReturnType<typeof acceptance> | undefined;
+    f.send.mockImplementationOnce(async (task) => {
+      observed = acceptance(task);
+      throw Error(
+        'Native joined the original dispatch but the receipt was lost',
+      );
+    });
+    const dispatcher = f.worker();
+    expect(await dispatcher.dispatchOne(signal)).toBe(true);
+    expect(await f.state(target.id)).toBe('uncertain');
+    expect(await queue.reserve(f.initial)).toBeNull();
+    if (!observed) throw Error('Missing exact native fixture receipt');
+    f.observe.mockResolvedValueOnce(observed);
+    await dispatcher.observeRunning(signal);
+    const child = {
+      armed: (await queue.readActiveAttempts(f.initial)).find(
+        ({ id }) => id === target.id,
+      )!,
+      observed,
+    };
+    expect(f.send).toHaveBeenCalledTimes(1);
+    f.send.mockClear();
     expect(child.armed).toMatchObject({
       id: target.id,
-      employeeInstanceId: f.b.employeeInstanceId,
-      nativeSessionId: f.b.nativeSessionId,
+      employeeInstanceId: b.employeeInstanceId,
+      nativeSessionId: b.nativeSessionId,
       source: 'delegation',
       loginSessionId: f.context.sessionId,
     });
     expect(
       await queue.readModelAdmission(
         f.initial,
-        f.b,
+        b,
         'prompt',
         child.observed.messageId,
         child.observed.cursor,
@@ -1873,7 +1954,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     expect(
       await queue.readModelAdmission(
         f.initial,
-        f.b,
+        b,
         'delegation',
         child.observed.messageId,
         child.observed.cursor,
@@ -1888,18 +1969,18 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       loginSessionId: f.context.sessionId,
       executionId: target.id,
     } as const;
-    const request = { address: f.b, host: f.initial, source };
+    const request = { address: b, host: f.initial, source };
     await withDEntryBusinessAuthority(request, signal, async (scope, tx) => {
-      expect(scope.origin.session.preset).toEqual(f.b.preset);
-      expect(scope.memoryScope.instanceId).toBe(f.b.employeeInstanceId);
+      expect(scope.origin.session.preset).toEqual(b.preset);
+      expect(scope.memoryScope.instanceId).toBe(b.employeeInstanceId);
       await tx`insert into allrice_runs (id,organization_id,workspace_id,owner_id,state,execution_spec)
-        values (${target.id},${f.initial.organizationId},${f.b.workspaceId},${f.initial.personId},'running',${tx.json(
+        values (${target.id},${f.initial.organizationId},${b.workspaceId},${f.initial.personId},'running',${tx.json(
           {
             generation: '4.0',
-            employeeInstanceId: f.b.employeeInstanceId,
-            threadId: f.b.threadId,
-            vmId: f.b.vmId,
-            rootSessionId: f.b.nativeSessionId,
+            employeeInstanceId: b.employeeInstanceId,
+            threadId: b.threadId,
+            vmId: b.vmId,
+            rootSessionId: b.nativeSessionId,
           },
         )})`;
       await recordDEntryBusinessRunOrigin(tx, scope, target.id, source);
@@ -1910,30 +1991,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       {
         origin: {
           source,
-          employee: { session: { employeeInstanceId: f.b.employeeInstanceId } },
+          employee: { session: { employeeInstanceId: b.employeeInstanceId } },
         },
       },
     ]);
-    const recipient = {
-      ...f.b,
-      employeeVersionId: f.b.preset.employeeVersionId,
-      employeeRevision: f.b.preset.employeeRevision,
-    };
-    await expect(
-      readDEntryBusinessMemoryRoot(db, recipient, target.id),
-    ).resolves.toMatchObject({
-      session: { employeeInstanceId: f.b.employeeInstanceId },
-    });
-    await expect(
-      readDEntryBusinessMemoryRoot(
-        db,
-        {
-          ...recipient,
-          employeeInstanceId: f.a.employeeInstanceId,
-        },
-        target.id,
-      ),
-    ).rejects.toMatchObject({ code: 'authorization_denied' });
     await db`update allrice_runs set state='succeeded' where id=${target.id}`;
     expect(
       await queue.terminal(

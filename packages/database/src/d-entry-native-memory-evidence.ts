@@ -252,24 +252,14 @@ export async function readLockedNativeMemoryExecutionEvidence(
         and lease_epoch=${original.vm.leaseEpoch} and phase='running'
         and job_id=${original.nativeOwnerRef} for share`;
     if (!host) return deny();
-    const taskHost = { ...original.vm, generation: host.generation };
-    const accepted =
-      (await readLockedDEntryTaskModelAdmission(
-        tx,
-        taskHost,
-        accountPin.session,
-        'prompt',
-        originOccurrence.messageId,
-        human.sequence,
-      )) ??
-      (await readLockedDEntryTaskModelAdmission(
-        tx,
-        taskHost,
-        accountPin.session,
-        'delegation',
-        originOccurrence.messageId,
-        human.sequence,
-      ));
+    const accepted = await readLockedDEntryTaskModelAdmission(
+      tx,
+      { ...original.vm, generation: host.generation },
+      accountPin.session,
+      'prompt',
+      originOccurrence.messageId,
+      human.sequence,
+    );
     if (
       accepted?.id !== runId ||
       accepted.request_id !== original.originalRequestId ||

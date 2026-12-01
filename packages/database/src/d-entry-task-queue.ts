@@ -460,6 +460,17 @@ export function createDEntryTaskQueue(
       >`update allrice_d_entry_task_quotas
         set next_position=next_position+1 where person_id=${binding.personId} returning next_position`;
       if (!quota) return deny();
+      if (source === 'delegation') {
+        const issuer = DEntryDelegationOriginSchema.parse(
+          input.input.delegation,
+        );
+        const [conflict] = await tx`select id from allrice_d_entry_task_queue
+          where person_id=${binding.personId} and organization_id=${binding.organizationId}
+            and source='delegation' and input->'delegation'->>'runId'=${issuer.runId}
+            and input->'delegation'->>'callId'=${issuer.callId} and request_id<>${input.requestId}`;
+        if (conflict) throw Error('D_ENTRY_TASK_REQUEST_CONFLICT');
+      }
+
       signal.throwIfAborted();
       const [inserted] = await tx<
         { id: string; state: DEntryTaskQueueState }[]
@@ -477,7 +488,11 @@ export function createDEntryTaskQueue(
         select id,state from allrice_d_entry_task_queue where person_id=${binding.personId}
           and organization_id=${binding.organizationId} and source=${source} and request_id=${input.requestId}
           and vm_id=${binding.vmId} and native_session_id=${binding.nativeSessionId}
-          and input=${tx.json(input.input)}`;
+          and ${
+            source === 'delegation'
+              ? tx`(input #- '{delegation,callId}') = (${tx.json(input.input)}::jsonb #- '{delegation,callId}')`
+              : tx`input=${tx.json(input.input)}`
+          }`;
       if (!prior) throw Error('D_ENTRY_TASK_REQUEST_CONFLICT');
       return prior;
     });
@@ -992,6 +1007,32 @@ export function createDEntryTaskQueue(
       assertDEntryTaskNativeAcceptance(acceptance);
       return Boolean(
         await change(host, ticket, ['dispatching', 'recovering'], 'running', {
+          acceptance,
+          receiptId: acceptance.receiptId,
+          clearCheckpoint: true,
+        }),
+      );
+    },
+
+    async recoverDelegationAcceptance(
+      host: DEntryTaskHost,
+      ticket: DEntryTaskClaim,
+      acceptance: DEntryTaskNativeAcceptance,
+    ) {
+      assertDEntryTaskNativeAcceptance(acceptance);
+      const attempt = ticket.attempt;
+      if (
+        ticket.source !== 'delegation' ||
+        ticket.state !== 'uncertain' ||
+        attempt?.operation !== 'dispatch' ||
+        attempt.messageId ||
+        attempt.generation !== host.generation ||
+        attempt.instanceId !== host.instanceId ||
+        attempt.leaseEpoch !== host.leaseEpoch
+      )
+        return false;
+      return Boolean(
+        await change(host, ticket, ['uncertain'], 'running', {
           acceptance,
           receiptId: acceptance.receiptId,
           clearCheckpoint: true,

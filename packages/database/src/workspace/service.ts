@@ -1,3 +1,4 @@
+import { accountDelegationPublished } from '../d-entry-delegation.ts';
 import { notifyNativeRosterInsert } from '../employees/native-roster-notification.ts';
 import { hasDEntryPersonRelease } from '@allrice/contracts';
 import {
@@ -855,7 +856,8 @@ async function readChatSessionPage(
               where origin.vm_id=${dEntry.accountVmId} and origin.thread_id=s.id
                 and origin.organization_id=s.organization_id and origin.workspace_id=s.workspace_id
                 and origin.person_id=s.owner_id and origin.employee_instance_id=s.employee_instance_id
-                and origin.parent_native_session_id is null)`
+                and origin.parent_native_session_id is null)
+              and ${accountDelegationPublished(sql)}`
           : sql`and s.d_entry_native_root->>'nativeSessionId' is not null`
       }
       ${dEntry.threadId ? sql`and s.id=${dEntry.threadId}` : sql``}
