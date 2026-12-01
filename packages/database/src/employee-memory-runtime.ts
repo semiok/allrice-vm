@@ -815,7 +815,7 @@ export function createNativeEmployeeMemoryHost() {
           b: runId,
         },
         signal,
-        workflowMemoryRuntime({ root: input }),
+        workflowMemoryRuntime({ root: input, dispatch: true }),
         {
           codex,
           start: (memoryIndexDocument, tx) =>

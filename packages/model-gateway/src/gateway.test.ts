@@ -1211,3 +1211,122 @@ describe.sequential(
     });
   },
 );
+
+it('joins account observation before releasing gateway admission and reporting the VM drain', async () => {
+  const entered = deferred();
+  const released = deferred();
+  const close = vi.fn(async () => {
+    entered.resolve();
+    await released.promise;
+  });
+  const f = await gatewayFixture({
+    provider: {
+      classify: () => ({ kind: 'model', protocol: 'openai-responses' }),
+      async *stream() {
+        yield nativeFailure('fixture');
+      },
+    },
+    authority: {
+      async assertCall(_binding, signal) {
+        signal.throwIfAborted();
+      },
+      openDelivery: () => ({ signal: new AbortController().signal, close }),
+      async assertDeliveryObserved(_binding, signal) {
+        signal.throwIfAborted();
+      },
+      async authorizeUsage() {
+        throw Error('unexpected usage request');
+      },
+      async confirmOwnerStopped() {
+        throw Error('unexpected reconciliation request');
+      },
+    },
+  });
+  cleanup.push(f.close);
+  const response = f.collect();
+  try {
+    await entered.promise;
+    expect(f.admission.records.size).toBe(1);
+    expect(f.admission.finished).toHaveLength(0);
+    const drained = vi.fn();
+    const revocation = f.gateway.revoke(f.binding.vm).then(drained);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(drained).not.toHaveBeenCalled();
+    released.resolve();
+    await revocation;
+    await response;
+    expect(close).toHaveBeenCalledOnce();
+    expect(f.admission.records.size).toBe(0);
+    expect(f.admission.finished).toHaveLength(1);
+  } finally {
+    released.resolve();
+    await response;
+  }
+});
+
+it.each(['logout', 'stalled authority'] as const)(
+  'does not send a buffered success after admission finishes (%s)',
+  async (failure) => {
+    const upstream = await upstreamFixture({ tools: true });
+    cleanup.push(upstream.close);
+    const native = await nativeProviderFixture(upstream.url);
+    cleanup.push(native.close);
+    const admission = new FixtureAdmission();
+    const finishing = deferred();
+    const release = deferred();
+    const complete = admission.finish.bind(admission);
+    vi.spyOn(admission, 'finish').mockImplementation(async (permit) => {
+      finishing.resolve();
+      await release.promise;
+      await complete(permit);
+    });
+    const close = vi.fn(async () => {});
+    let finishingCall = false;
+    const f = await gatewayFixture({
+      provider: native.provider,
+      admission,
+      authority: {
+        async assertCall(_binding, signal) {
+          signal.throwIfAborted();
+          if (!finishingCall) return;
+          if (failure === 'logout')
+            throw new ModelGatewayError('AUTHORIZATION_DENIED');
+          // An authority read that ignores cancellation cannot authorize a late terminal.
+          await new Promise<void>((resolve) => setTimeout(resolve, 1_025));
+        },
+        openDelivery: () => ({ signal: new AbortController().signal, close }),
+        async assertDeliveryObserved(_binding, signal) {
+          signal.throwIfAborted();
+        },
+        async authorizeUsage() {
+          throw Error('unexpected usage request');
+        },
+        async confirmOwnerStopped() {
+          throw Error('unexpected reconciliation request');
+        },
+      },
+    });
+    cleanup.push(f.close);
+    const response = f.collect();
+    try {
+      await finishing.promise;
+      expect(close).toHaveBeenCalledOnce();
+      finishingCall = true;
+    } finally {
+      release.resolve();
+    }
+    const events = await response;
+    expect(events.some(({ type }) => type === 'tool-call-delta')).toBe(true);
+    expect(events.filter(({ type }) => type === 'finish')).toEqual([
+      expect.objectContaining({
+        reason: expect.objectContaining({
+          kind: 'error',
+          failure: expect.objectContaining({
+            code:
+              failure === 'logout' ? 'AUTHORIZATION_DENIED' : 'PROVIDER_FAILED',
+          }),
+        }),
+      }),
+    ]);
+  },
+);
