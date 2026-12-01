@@ -24,6 +24,7 @@ import { clientRequestSchema } from '@deepseek-ai/dsh-client-connection';
 import { isRemoteJsonValue } from '@deepseek-ai/dsh-typert-protocol';
 import type { JsonValue } from '@deepseek-ai/dsh-util-values';
 import { z } from 'zod';
+import { DEntryNativeUnavailable } from '../d-entry/native-owner.js';
 import type { OpenAccountNativeCarrier } from '../d-entry/account-workbench-owner.js';
 import {
   controlTitleTargets,
@@ -554,7 +555,7 @@ export function createProductionAccountCarrier(
               let release: (() => void) | undefined;
               try {
                 const count = activePreviews.get(key) ?? 0;
-                if (count >= 2) throw denied();
+                if (count >= 2) throw new DEntryNativeUnavailable();
                 activePreviews.set(key, count + 1);
                 release = () => {
                   const remaining = (activePreviews.get(key) ?? 1) - 1;

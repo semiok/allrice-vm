@@ -1509,12 +1509,12 @@ export function createProductionStageAAccountControl(input: {
         guest.revoked?.throwIfAborted();
         await assertExact(entry, signal);
       };
-      async function authorizePreview(
+      const authorizePreview = async (
         context: RequestContext,
         rootSessionId: string,
         request: AccountPreviewRequest,
         signal: AbortSignal,
-      ) {
+      ): Promise<ReturnType<typeof accountPreviewPath>> => {
         await assertCurrent(context, signal);
         const path = await withAccountSessionAuthority(
           entry,
@@ -1540,7 +1540,7 @@ export function createProductionStageAAccountControl(input: {
         );
         await assertCurrent(context, signal);
         return path;
-      }
+      };
       await assertCurrent(args.context, args.signal);
       return {
         authorizePreview,

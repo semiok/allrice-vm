@@ -293,8 +293,10 @@ try {
     const stat = fs.fstatSync(file, { bigint: true });
     const versionOf = (value) =>
       [value.dev, value.ino, value.size, value.mtimeNs, value.ctimeNs].join(':');
-    if (!stat.isFile() || stat.nlink !== 1n || stat.size > BigInt(Number.MAX_SAFE_INTEGER))
-      throw Error('unsupported preview file');
+    if (!stat.isFile() || stat.nlink !== 1n)
+      throw Object.assign(Error('unsupported file'), { code: 'PREVIEW_KIND', kind: stat.isDirectory() ? 'directory' : 'other' });
+    if (stat.size > BigInt(Number.MAX_SAFE_INTEGER))
+      throw Object.assign(Error('file too large'), { code: 'PREVIEW_LIMIT', limit: Number.MAX_SAFE_INTEGER });
     const bytes = Number(stat.size);
     const offset = Number(rawOffset);
     const length = Number(rawLength);
@@ -304,7 +306,8 @@ try {
     let eof = true;
     let lines = 0;
     if (mode === 'bytes' || mode === 'whole') {
-      if (mode === 'whole' && bytes > length) throw Error('file too large');
+      if (mode === 'whole' && bytes > length)
+        throw Object.assign(Error('file too large'), { code: 'PREVIEW_LIMIT', limit: length });
       const count = Math.min(Math.max(0, bytes - offset), length);
       output = Buffer.alloc(count);
       for (let used = 0; used < count;) {
@@ -330,7 +333,7 @@ try {
           const finish = ends ? newline + 1 : read;
           if (line >= offset) {
             size += finish - start;
-            if (size > max + 1) throw Error('text page too large');
+            if (size > max + 1) throw Object.assign(Error('text page too large'), { code: 'PREVIEW_LIMIT', limit: max });
             parts.push(Buffer.from(chunk.subarray(start, finish)));
             if (ends) {
               lines++;
@@ -344,10 +347,10 @@ try {
           start = finish;
         }
       }
-      if (lineHasBytes) lines++;
+      if (lineHasBytes) { lines++; eof = true; }
       output = Buffer.concat(parts, size);
       if (output.at(-1) === 10) output = output.subarray(0, -1);
-      if (output.length > max) throw Error('text page too large');
+      if (output.length > max) throw Object.assign(Error('text page too large'), { code: 'PREVIEW_LIMIT', limit: max });
     }
     const after = fs.fstatSync(file, { bigint: true });
     if (after.nlink !== 1n || versionOf(after) !== version) throw Error('preview source changed');
@@ -370,7 +373,17 @@ try {
   fs.closeSync(file);
   if (used !== stat.size) throw Error('file size changed');
   process.stdout.write(bytes.subarray(0, used));
-} catch {
+} catch (error) {
+  if (process.argv[3]) {
+    let failure;
+    if (error.code === 'PREVIEW_LIMIT') failure = { error: 'too-large', limit: error.limit };
+    if (error.code === 'PREVIEW_KIND' || error.code === 'ELOOP')
+      failure = { error: 'not-regular-file', kind: error.kind ?? 'symlink' };
+    if (failure) {
+      process.stdout.write(JSON.stringify(failure) + '\n');
+      return;
+    }
+  }
   process.stderr.write('LINUX_EMPLOYEE_FILE_DENIED\n');
   process.exitCode = 1;
 }

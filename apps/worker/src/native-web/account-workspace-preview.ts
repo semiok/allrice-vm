@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { posix } from 'node:path';
 import { accountPreviewMaxBytes } from '@allrice/contracts';
 import { DataAccessError } from '@allrice/database';
+import { RemoteError } from '@deepseek-ai/dsh-typert-protocol';
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-workspace-files/remote';
 import { encodeResult } from '../d-entry/principal-page-rpc.js';
 
@@ -37,8 +38,7 @@ function validateSpelling(path: string, fromBase = false) {
         (part) =>
           !part ||
           (!fromBase && (part === '.' || part === '..')) ||
-          part.includes('\\') ||
-          part.includes(':'),
+          part.includes('\\'),
       )
   )
     throw deny();
@@ -48,7 +48,7 @@ export function accountPreviewPath(
   cwd: string,
   path: string,
   baseFile?: string,
-) {
+): { absolute: string; relative: string; baseRelative?: string } {
   const resolve = (relativeTo: string, requested: string) => {
     validateSpelling(requested);
     const absolute = requested.startsWith('/')
@@ -67,7 +67,7 @@ export function accountPreviewPath(
   };
   if (baseFile === undefined) return resolve(cwd, path);
   const base = resolve(cwd, baseFile);
-  if (path.startsWith('/')) throw deny();
+  if (path.startsWith('/') || path.split('/')[0]?.includes(':')) throw deny();
   validateSpelling(path, true);
   const target = resolve(cwd, posix.join(posix.dirname(base.absolute), path));
   if (target.relative.split('/')[0] !== base.relative.split('/')[0])
@@ -98,6 +98,7 @@ export function accountPreviewRequest(
         ? accountPreviewMaxBytes
         : (range.length ?? 2 * 1024 * 1024);
     checkWindow(
+      method,
       offset,
       length,
       0,
@@ -120,7 +121,7 @@ export function accountPreviewRequest(
       .parse(payload.args);
     const offset = args.range.offset ?? 1;
     const length = args.range.limit ?? 5000;
-    checkWindow(offset, length, 1, 5000);
+    checkWindow(method, offset, length, 1, 5000);
     return {
       method,
       mode: 'text',
@@ -148,6 +149,7 @@ export function accountPreviewRequest(
 export type AccountPreviewRequest = ReturnType<typeof accountPreviewRequest>;
 
 function checkWindow(
+  method: PreviewEndpoint,
   offset: number,
   length: number,
   minimum: number,
@@ -161,8 +163,20 @@ function checkWindow(
     length > maximum ||
     !Number.isSafeInteger(offset + length)
   )
-    throw deny();
+    throw new RemoteError(
+      'gateway/arguments-invalid',
+      'Invalid preview window.',
+      { endpoint: method, field: 'range' },
+    );
 }
+
+const refusedSnapshot = z.discriminatedUnion('error', [
+  z.strictObject({ error: z.literal('too-large'), limit: z.int().positive() }),
+  z.strictObject({
+    error: z.literal('not-regular-file'),
+    kind: z.enum(['directory', 'symlink', 'other']),
+  }),
+]);
 
 const snapshotHeader = z.strictObject({
   bytes: z.int().nonnegative(),
@@ -176,22 +190,40 @@ export function accountPreviewResult(
   request: AccountPreviewRequest,
   snapshot: { absolutePath: string; data: Buffer } | null,
 ) {
-  const failure = (code: string, message: string) =>
+  const failure = (
+    code: string,
+    message: string,
+    extra?: Record<string, string | number>,
+  ) =>
     Response.json({
       type: 'server-response',
       rpcId,
       result: {
         ok: false,
-        error: { code, message, details: { path: request.path } },
+        error: { code, message, details: { path: request.path, ...extra } },
       },
     });
   if (!snapshot) return failure('workspace-file/not-found', 'File not found.');
   const { data, absolutePath } = snapshot;
   const separator = data.indexOf(10);
   if (separator < 0 || separator > 512) throw deny();
-  const { bytes, version, eof, lines } = snapshotHeader.parse(
-    JSON.parse(data.toString('utf8', 0, separator)),
-  );
+  const header: unknown = JSON.parse(data.toString('utf8', 0, separator));
+  const refused = refusedSnapshot.safeParse(header);
+  if (refused.success) {
+    if (separator !== data.length - 1) throw deny();
+    return refused.data.error === 'too-large'
+      ? failure(
+          'workspace-file/too-large',
+          'The file exceeds the preview limit.',
+          { limit: refused.data.limit },
+        )
+      : failure(
+          'workspace-file/not-regular-file',
+          'The path is not a regular file.',
+          { kind: refused.data.kind },
+        );
+  }
+  const { bytes, version, eof, lines } = snapshotHeader.parse(header);
   const window = data.subarray(separator + 1);
   const stat = { absolutePath, version, bytes };
   const { offset, length } = request;
