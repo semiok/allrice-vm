@@ -58,6 +58,11 @@
   disabled: true
 - id: ui-plugin-manager
   disabled: true
+# Disable the official API's session-log uploader and its General setting.
+- id: session-log-deepseek
+  disabled: true
+- id: ui-settings-session-log
+  disabled: true
 # Disable both the native feedback and export actions, including their Hosts.
 - id: session-log-download
   disabled: true
