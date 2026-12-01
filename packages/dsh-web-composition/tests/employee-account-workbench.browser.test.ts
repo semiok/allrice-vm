@@ -1477,6 +1477,55 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     );
                     return result.value;
                   },
+                  async authorizePreview(
+                    _login: typeof context,
+                    _id: string,
+                    { path }: { path: string },
+                  ) {
+                    return {
+                      absolute: join(
+                        host.root,
+                        'fixture-plugin',
+                        'employee-a',
+                        basename(path),
+                      ),
+                    };
+                  },
+                  async readWorkspacePreview(
+                    _login: typeof context,
+                    id: string,
+                    { path, mode }: { path: string; mode: string },
+                    signal: AbortSignal,
+                  ) {
+                    signal.throwIfAborted();
+                    if (
+                      id !== roots[0]!.nativeSessionId ||
+                      !['second-note.txt', 'pixel.png'].includes(basename(path))
+                    )
+                      return null;
+                    const absolutePath = join(
+                      host.root,
+                      'fixture-plugin',
+                      'employee-a',
+                      basename(path),
+                    );
+                    const bytes = await readFile(absolutePath, { signal });
+                    const header = Buffer.from(
+                      JSON.stringify({
+                        bytes: bytes.length,
+                        version: 'fixture-version',
+                        eof: true,
+                        lines: mode === 'text' ? 1 : 0,
+                      }) + '\n',
+                    );
+                    return {
+                      absolutePath,
+                      data:
+                        mode === 'stat'
+                          ? header
+                          : Buffer.concat([header, bytes]),
+                    };
+                  },
                   async assertAttachmentAccess(
                     _login: typeof context,
                     id: string,
@@ -2070,14 +2119,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 );
                 const result = await workerPost(operation, fields, session);
                 const bytes = Buffer.from(await result.arrayBuffer());
-                if (operation === 'rpc')
-                  recordRpc(fields, result.status, bytes);
-                return send(
-                  bytes,
+                const contentType =
                   result.headers.get('content-type') ??
-                    'application/octet-stream',
-                  result.status,
-                );
+                  'application/octet-stream';
+                if (operation === 'rpc')
+                  await recordRpc(fields, result.status, bytes, contentType);
+                return send(bytes, contentType, result.status);
               }
               return send('{}', 'application/json', 403);
             };
@@ -2113,10 +2160,28 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 .optional(),
             }),
           });
-          function recordRpc(
+          const binaryPreviewReply = z.object({
+            attachments: z.tuple([
+              z.object({
+                path: z.tuple([z.literal('data')]),
+                codec: z.literal('bytes'),
+                part: z.string().min(1),
+              }),
+            ]),
+            result: z.object({
+              ok: z.literal(true),
+              value: z.object({
+                bytes: z.int().nonnegative(),
+                offset: z.int().nonnegative(),
+                eof: z.boolean(),
+              }),
+            }),
+          });
+          async function recordRpc(
             { endpoint, envelope }: { endpoint: string; envelope: string },
             status: number,
             bytes: Buffer,
+            contentType: string,
           ) {
             const request = JSON.parse(envelope);
             let details: unknown;
@@ -2139,9 +2204,37 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             if (status !== 200) return;
             // Read the exact bytes sent to Chromium. CDP may discard a body
             // after a navigation even though this HTTP reply completed.
-            const reply = recordReply.safeParse(
-              JSON.parse(bytes.toString('utf8')),
-            );
+            let wireEnvelope: unknown;
+            if (contentType.startsWith('multipart/form-data; boundary=')) {
+              const form = await new Response(new Uint8Array(bytes), {
+                headers: { 'content-type': contentType },
+              }).formData();
+              const header = form.get('metadata');
+              wireEnvelope =
+                typeof header === 'string' ? JSON.parse(header) : null;
+              const binary = binaryPreviewReply.safeParse(wireEnvelope);
+              if (endpoint !== 'workspaceFiles/readBytes' || !binary.success) {
+                call.wireFailure = 'bad-attachment';
+                return;
+              }
+              const attachment = form.get(binary.data.attachments[0].part);
+              const { bytes: total, offset, eof } = binary.data.result.value;
+              const range = request.payload.args.options.range;
+              if (
+                !(attachment instanceof Blob) ||
+                offset !== (range?.offset ?? 0) ||
+                attachment.size >
+                  Math.min(
+                    range?.length ?? total,
+                    Math.max(0, total - offset),
+                  ) ||
+                eof !== offset + attachment.size >= total
+              ) {
+                call.wireFailure = 'bad-attachment';
+                return;
+              }
+            } else wireEnvelope = JSON.parse(bytes.toString('utf8'));
+            const reply = recordReply.safeParse(wireEnvelope);
             if (!reply.success) call.wireFailure = 'bad-envelope';
             else if (!reply.data.result.ok)
               call.wireFailure = reply.data.result.error?.code;
@@ -2204,6 +2297,33 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           );
           await page.getByRole('button', { name: /重新读取|Reload/ }).click();
           await visibleText(page, 'second-note.txt');
+          await page.getByText('second-note.txt', { exact: true }).click();
+          await visibleText(page, 'File added after the first list');
+          await page
+            .getByRole('tab', { name: /second-note\.txt/ })
+            .getByRole('button', { name: '关闭', exact: true })
+            .click();
+          await writeFile(
+            join(files, 'pixel.png'),
+            Buffer.from(
+              'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a1v8AAAAASUVORK5CYII=',
+              'base64',
+            ),
+          );
+          await editor(roots[0]!).focus();
+          await page.evaluate(() => window.__a6Observed!.openFiles());
+          await page.getByRole('button', { name: /重新读取|Reload/ }).click();
+          await page.getByText('pixel.png', { exact: true }).click();
+          await page.waitForFunction(() => {
+            const image = document.querySelector<HTMLImageElement>(
+              '[data-image-preview] img',
+            );
+            return image?.naturalWidth === 1;
+          });
+          await page
+            .getByRole('tab', { name: /pixel\.png/ })
+            .getByRole('button', { name: '关闭', exact: true })
+            .click();
           const filesTab = page.getByRole('tab', { name: /^文件/ });
           await filesTab
             .getByRole('button', { name: '关闭', exact: true })

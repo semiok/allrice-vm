@@ -68,6 +68,12 @@ import {
   accountTerminalRequest,
   isAccountTerminalEndpoint,
 } from './account-terminal-rpc.js';
+import {
+  accountPreviewRequest,
+  accountPreviewResult,
+  isAccountPreviewEndpoint,
+} from './account-workspace-preview.js';
+import { previewRelease } from './account-preview-release.js';
 import { accountDirectoryRequest } from './account-workspace-sidebar.js';
 
 const denied = () => new DataAccessError('authorization_denied');
@@ -312,6 +318,7 @@ export function createProductionAccountCarrier(
       close(): Promise<void>;
     }>
   >();
+  const activePreviews = new Map<string, number>();
   return async (input) => {
     const native = await openNativeDocument(input);
     const closing = new AbortController();
@@ -1093,6 +1100,73 @@ export function createProductionAccountCarrier(
                   rpcId,
                   result: { ok: false, error: pageRemoteFailure(error) },
                 });
+              }
+            }
+            if (isAccountPreviewEndpoint(method)) {
+              const key = native.host.generation;
+              let release: (() => void) | undefined;
+              try {
+                const count = activePreviews.get(key) ?? 0;
+                if (count >= 2)
+                  return Response.json({
+                    type: 'server-response',
+                    rpcId,
+                    result: {
+                      ok: false,
+                      error: {
+                        code: 'gateway/unavailable',
+                        message: 'Preview capacity is busy. Retry shortly.',
+                        details: {},
+                      },
+                    },
+                  });
+                activePreviews.set(key, count + 1);
+                release = () => {
+                  const remaining = (activePreviews.get(key) ?? 1) - 1;
+                  if (remaining) activePreviews.set(key, remaining);
+                  else activePreviews.delete(key);
+                };
+                const preview = accountPreviewRequest(method, payload);
+                const target = await authorize(
+                  context,
+                  preview.sessionId,
+                  signal,
+                );
+                if (target.nativeSessionId !== target.rootNativeSessionId)
+                  throw denied();
+                const snapshot = await native.readWorkspacePreview(
+                  context,
+                  target.rootNativeSessionId,
+                  preview,
+                  signal,
+                );
+                const result = accountPreviewResult(rpcId, preview, snapshot);
+                previewRelease.set(result, {
+                  verify: async (active) => {
+                    const final = AbortSignal.any([active, signal]);
+                    const next = await native.authorizePreview(
+                      context,
+                      target.rootNativeSessionId,
+                      preview,
+                      final,
+                    );
+                    if (snapshot && next.absolute !== snapshot.absolutePath)
+                      throw denied();
+                    final.throwIfAborted();
+                  },
+                  release,
+                });
+                release = undefined;
+                return result;
+              } catch (error) {
+                signal.throwIfAborted();
+                return Response.json({
+                  type: 'server-response',
+                  rpcId,
+                  result: { ok: false, error: pageRemoteFailure(error) },
+                });
+              } finally {
+                release?.();
               }
             }
             if (method === 'workspaceFiles/list') {

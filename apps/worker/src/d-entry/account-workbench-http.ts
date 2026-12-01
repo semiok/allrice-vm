@@ -38,6 +38,7 @@ import {
   dEntryHttpProblem,
   sendDEntryHttpProblem,
 } from './http.js';
+import { previewRelease } from '../native-web/account-preview-release.js';
 import { DEntryNativeUnavailable } from './native-owner.js';
 import { joinsAccountPresentationWrite } from '../native-web/account-presentation-rpc.js';
 
@@ -500,24 +501,38 @@ export function createDEntryAccountWorkbenchHandlers(
         const message = clientRequestSchema.parse(JSON.parse(input.envelope));
         if (message.method !== input.endpoint) throw denied();
         const reply = await document.rpc(login, input, active);
-        // Complete the admitted response before writing bytes. Neither a
-        // redirect nor upstream auth material crosses the browser boundary.
-        if (reply.status >= 300 && reply.status < 400) throw unavailable();
-        const contentType = reply.headers.get('content-type') ?? '';
-        if (
-          contentType !== 'application/json' &&
-          !contentType.startsWith('multipart/form-data; boundary=')
-        )
-          throw unavailable();
-        const bytes = Buffer.from(await reply.arrayBuffer());
-        await current(active);
-        if (response.destroyed) return true;
-        response
-          .writeHead(reply.status, {
-            'content-type': contentType,
-            'cache-control': 'private, no-store',
-          })
-          .end(bytes);
+        const guard = previewRelease.get(reply);
+        let writing = false;
+        const release = () => {
+          response.off('close', release);
+          if (previewRelease.delete(reply)) guard?.release();
+        };
+        try {
+          // Complete the admitted response before writing bytes. Neither a
+          // redirect nor upstream auth material crosses the browser boundary.
+          if (reply.status >= 300 && reply.status < 400) throw unavailable();
+          const contentType = reply.headers.get('content-type') ?? '';
+          if (
+            contentType !== 'application/json' &&
+            !contentType.startsWith('multipart/form-data; boundary=')
+          )
+            throw unavailable();
+          const bytes = Buffer.from(await reply.arrayBuffer());
+          await current(active);
+          await guard?.verify(active);
+          active.throwIfAborted();
+          if (response.destroyed) return true;
+          if (guard) response.once('close', release);
+          response
+            .writeHead(reply.status, {
+              'content-type': contentType,
+              'cache-control': 'private, no-store',
+            })
+            .end(bytes, guard ? release : undefined);
+          writing = Boolean(guard);
+        } finally {
+          if (!writing) release();
+        }
       } else {
         const { accountId, reference, revision } = inputs.bundle.parse(body);
         const input = { accountId, reference, revision };

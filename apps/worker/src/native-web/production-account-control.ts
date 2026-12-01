@@ -77,6 +77,11 @@ import {
   type NativeWebLaunch,
   type NativeWebModelAdapter,
 } from './launch.js';
+import {
+  accountPreviewPath,
+  assertAccountPreviewBaseFile,
+  type AccountPreviewRequest,
+} from './account-workspace-preview.js';
 import { openNativeWebOwner, type NativeWebOwner } from './owner.js';
 import { waitForPromptFact } from './prompt-observation.js';
 
@@ -1938,8 +1943,41 @@ export function createProductionStageAAccountControl(input: {
           throw denied();
         await assertCarrier(entry, owner, signal);
       };
+      const authorizePreview = async (
+        context: RequestContext,
+        rootSessionId: string,
+        request: AccountPreviewRequest,
+        signal: AbortSignal,
+      ): Promise<ReturnType<typeof accountPreviewPath>> => {
+        await assertCurrent(context, signal);
+        const path = await withAccountSessionAuthority(
+          entry,
+          context,
+          rootSessionId,
+          signal,
+          async ({ origin }, tx) => {
+            await assertDEntryA2WriteOpen(tx, origin.session);
+            const result = accountPreviewPath(
+              origin.session.cwd,
+              request.path,
+              request.baseFile,
+            );
+            const employeeId = result.relative.split('/')[0]!;
+            const recipient = await readCurrentPersonVmWakeEmployee(
+              tx,
+              entry.host,
+              employeeId,
+            );
+            if (!recipient) throw denied();
+            return result;
+          },
+        );
+        await assertCurrent(context, signal);
+        return path;
+      };
       await assertCurrent(args.context, args.signal);
       return {
+        authorizePreview,
         host: entry.host,
         jobId: args.jobId,
         binding: entry.host,
@@ -1983,6 +2021,55 @@ export function createProductionStageAAccountControl(input: {
             throw denied();
           await assertCurrent(context, signal);
           return listing;
+        },
+        async readWorkspacePreview(
+          context: RequestContext,
+          rootSessionId: string,
+          request: AccountPreviewRequest,
+          signal: AbortSignal,
+        ) {
+          const path = await authorizePreview(
+            context,
+            rootSessionId,
+            request,
+            signal,
+          );
+          const read = (
+            relative: string,
+            mode: AccountPreviewRequest['mode'],
+            offset: number,
+            length: number,
+          ) =>
+            owner.readAccountPreview(
+              entry.secret,
+              JSON.stringify({
+                generation: entry.host.generation,
+                id: rootSessionId,
+                path: relative,
+                mode,
+                offset,
+                length,
+              }),
+              (active) => assertExact(entry, active),
+              signal,
+            );
+          if (path.baseRelative)
+            assertAccountPreviewBaseFile(
+              await read(path.baseRelative, 'stat', 0, 1),
+              request.baseFile ?? path.baseRelative,
+            );
+          const data = await read(
+            path.relative,
+            request.mode,
+            request.offset,
+            request.length,
+          );
+          if (
+            (await authorizePreview(context, rootSessionId, request, signal))
+              .absolute !== path.absolute
+          )
+            throw denied();
+          return data === null ? null : { absolutePath: path.absolute, data };
         },
         async assertAttachmentAccess(
           context: RequestContext,

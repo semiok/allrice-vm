@@ -376,6 +376,9 @@ importers:
       '@deepseek-ai/dsh-api-terminal-controller':
         specifier: 0.2.1-rc.2
         version: 0.2.1-rc.2(91a157e0440c940a78bd14be30df2261)
+      '@deepseek-ai/dsh-api-workspace-files':
+        specifier: 0.2.1-rc.2
+        version: 0.2.1-rc.2(@deepseek-ai/cordis@4.0.5)
       '@deepseek-ai/dsh-api-workspace-controller':
         specifier: 0.2.1-rc.2
         version: 0.2.1-rc.2(4eb52197d3979b30bae4432c87993adf)

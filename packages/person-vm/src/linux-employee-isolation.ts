@@ -40,6 +40,13 @@ export type LinuxEmployeeRequest =
   | Readonly<{ entry: Files; view: ReadView; path: string }>
   | Readonly<{ entry: 'native-list'; path: string }>
   | Readonly<{
+      entry: 'native-preview';
+      path: string;
+      mode: 'stat' | 'bytes' | 'whole' | 'text';
+      offset: number;
+      length: number;
+    }>
+  | Readonly<{
       entry: 'native-search';
       view: ReadView;
       text: string;
@@ -134,6 +141,7 @@ const requestFields = {
   mcp: ['entry', 'path'],
   'native-file': ['entry', 'view', 'path'],
   'native-list': ['entry', 'path'],
+  'native-preview': ['entry', 'path', 'mode', 'offset', 'length'],
   'native-search': ['entry', 'view', 'text'],
   attachment: ['entry', 'view', 'path'],
   delivery: ['entry', 'view', 'path'],
@@ -159,6 +167,19 @@ function checkedRequest(request: LinuxEmployeeRequest) {
       break;
     case 'native-list':
       if (operation.path !== '') childPath(operation.path);
+      break;
+    case 'native-preview':
+      childPath(operation.path);
+      if (
+        !['stat', 'bytes', 'whole', 'text'].includes(operation.mode) ||
+        !Number.isSafeInteger(operation.offset) ||
+        !Number.isSafeInteger(operation.length) ||
+        !Number.isSafeInteger(operation.offset + operation.length) ||
+        operation.offset < (operation.mode === 'text' ? 1 : 0) ||
+        operation.length < 1 ||
+        operation.length > (operation.mode === 'text' ? 5000 : 32 * 1024 * 1024)
+      )
+        denyLinuxEmployee('invalid native preview window');
       break;
     case 'native-search':
       viewRoot(operation.view, '');
@@ -211,6 +232,18 @@ function command(
         cwd,
         request.path === '' ? '' : childPath(request.path),
       ];
+    case 'native-preview':
+      return [
+        LINUX_EMPLOYEE_GUEST.node,
+        '-e',
+        readFileInView,
+        '--',
+        LINUX_EMPLOYEE_GUEST.employees,
+        childPath(request.path),
+        request.mode,
+        String(request.offset),
+        String(request.length),
+      ];
     case 'native-file':
     case 'attachment':
     case 'delivery':
@@ -239,9 +272,10 @@ function command(
 /** Fixed Guest code. Every component is opened relative to a pinned directory
  * FD. A symlink replacement can't redirect an already opened parent. */
 const readFileInView = String.raw`
+(() => {
 const fs = require('node:fs');
 try {
-  const [root, relative] = process.argv.slice(1);
+  const [root, relative, mode, rawOffset, rawLength] = process.argv.slice(1);
   const { O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK, O_RDONLY } = fs.constants;
   const flags = O_RDONLY | O_NOFOLLOW | O_NONBLOCK;
   const open = fs.openSync;
@@ -255,6 +289,76 @@ try {
   }
   const file = open('/proc/self/fd/' + dir + '/' + leaf, flags);
   fs.closeSync(dir);
+  if (mode) {
+    const stat = fs.fstatSync(file, { bigint: true });
+    const versionOf = (value) =>
+      [value.dev, value.ino, value.size, value.mtimeNs, value.ctimeNs].join(':');
+    if (!stat.isFile() || stat.nlink !== 1n)
+      throw Object.assign(Error('unsupported file'), { code: 'PREVIEW_KIND', kind: stat.isDirectory() ? 'directory' : 'other' });
+    if (stat.size > BigInt(Number.MAX_SAFE_INTEGER))
+      throw Object.assign(Error('file too large'), { code: 'PREVIEW_LIMIT', limit: Number.MAX_SAFE_INTEGER });
+    const bytes = Number(stat.size);
+    const offset = Number(rawOffset);
+    const length = Number(rawLength);
+    const max = 2 * 1024 * 1024;
+    const version = versionOf(stat);
+    let output = Buffer.alloc(0);
+    let eof = true;
+    let lines = 0;
+    if (mode === 'bytes' || mode === 'whole') {
+      if (mode === 'whole' && bytes > length)
+        throw Object.assign(Error('file too large'), { code: 'PREVIEW_LIMIT', limit: length });
+      const count = Math.min(Math.max(0, bytes - offset), length);
+      output = Buffer.alloc(count);
+      for (let used = 0; used < count;) {
+        const size = fs.readSync(file, output, used, count - used, offset + used);
+        if (!size) throw Error('preview source changed');
+        used += size;
+      }
+      eof = offset + count >= bytes;
+    } else if (mode === 'text') {
+      const chunk = Buffer.alloc(64 * 1024);
+      const parts = [];
+      let line = 1;
+      let size = 0;
+      let lineHasBytes = false;
+      for (let cursor = 0; cursor < bytes && lines < length;) {
+        const take = Math.min(bytes - cursor, chunk.length);
+        const read = fs.readSync(file, chunk, 0, take, cursor);
+        if (!read) throw Error('preview source changed');
+        cursor += read;
+        for (let start = 0; start < read && lines < length;) {
+          const newline = chunk.indexOf(10, start);
+          const ends = newline >= 0 && newline < read;
+          const finish = ends ? newline + 1 : read;
+          if (line >= offset) {
+            size += finish - start;
+            if (size > max + 1) throw Object.assign(Error('text page too large'), { code: 'PREVIEW_LIMIT', limit: max });
+            parts.push(Buffer.from(chunk.subarray(start, finish)));
+            if (ends) {
+              lines++;
+              eof = cursor - read + finish >= bytes;
+            } else lineHasBytes = true;
+          }
+          if (ends) {
+            line++;
+            lineHasBytes = false;
+          }
+          start = finish;
+        }
+      }
+      if (lineHasBytes) { lines++; eof = true; }
+      output = Buffer.concat(parts, size);
+      if (output.at(-1) === 10) output = output.subarray(0, -1);
+      if (output.length > max) throw Object.assign(Error('text page too large'), { code: 'PREVIEW_LIMIT', limit: max });
+    }
+    const after = fs.fstatSync(file, { bigint: true });
+    if (after.nlink !== 1n || versionOf(after) !== version) throw Error('preview source changed');
+    fs.closeSync(file);
+    process.stdout.write(JSON.stringify({ bytes, version, eof, lines }) + '\n');
+    process.stdout.write(output);
+    return;
+  }
   const stat = fs.fstatSync(file);
   const limit = 50 * 1024 * 1024;
   if (!stat.isFile() || stat.nlink > 1 || stat.size > limit)
@@ -269,10 +373,21 @@ try {
   fs.closeSync(file);
   if (used !== stat.size) throw Error('file size changed');
   process.stdout.write(bytes.subarray(0, used));
-} catch {
+} catch (error) {
+  if (process.argv[3]) {
+    let failure;
+    if (error.code === 'PREVIEW_LIMIT') failure = { error: 'too-large', limit: error.limit };
+    if (error.code === 'PREVIEW_KIND' || error.code === 'ELOOP')
+      failure = { error: 'not-regular-file', kind: error.kind ?? 'symlink' };
+    if (failure) {
+      process.stdout.write(JSON.stringify(failure) + '\n');
+      return;
+    }
+  }
   process.stderr.write('LINUX_EMPLOYEE_FILE_DENIED\n');
   process.exitCode = 1;
 }
+})();
 `;
 
 // The sidebar lists the Session's own mounted workspace. As with the file
@@ -779,7 +894,7 @@ export function createLinuxEmployeeIsolation(
   const lifetime = new AbortController();
   const running = new Set<Promise<unknown>>();
   const pins = new Map<
-    'native-list' | 'execution',
+    'read' | 'execution',
     ReturnType<typeof pinLinuxEmployeeWorkspace>
   >();
   let uncertain: unknown;
@@ -813,8 +928,8 @@ export function createLinuxEmployeeIsolation(
     const operation = checkedRequest(request);
     const accountView = layout.previousAccountUid !== undefined;
     if (
-      'view' in operation &&
-      operation.view === 'account-employees' &&
+      (operation.entry === 'native-preview' ||
+        ('view' in operation && operation.view === 'account-employees')) &&
       !accountView
     )
       denyLinuxEmployee('missing account workspace view');
@@ -854,14 +969,16 @@ export function createLinuxEmployeeIsolation(
     signal.throwIfAborted();
     const sources = checkLinuxEmployeeSources(layout, sealed);
     const pinMode =
-      operation.entry === 'native-list' ? 'native-list' : 'execution';
+      operation.entry === 'native-list' || operation.entry === 'native-preview'
+        ? 'read'
+        : 'execution';
     let audit = pins.get(pinMode);
     if (!audit) {
       const started = pinLinuxEmployeeWorkspace(
         sources.cwd,
         layout.uid,
         AbortSignal.any([lifetime.signal, authority.revoked]),
-        pinMode === 'native-list',
+        pinMode === 'read',
       );
       pins.set(pinMode, started);
       void started.catch((error: unknown) => {

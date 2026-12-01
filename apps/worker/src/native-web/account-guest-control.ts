@@ -64,6 +64,7 @@ type Configuration = {
   cliPath: string;
   reverseOrigin: string;
   attachmentUploadMaxBytes: number;
+  previewMaxBytes: number;
   egressCapability: string;
   secret: string;
   modelSelection?: true;
@@ -673,6 +674,111 @@ export async function apply(ctx: Context, config: Configuration) {
             { status: 409 },
           );
         return new Response(null, { status: 503 });
+      }
+    },
+  });
+  let previews = 0;
+  ctx.connection.fetch.register({
+    path: '/api/allrice-account/preview',
+    methods: ['POST'],
+    requestBody: 'buffered',
+    async fetch(request) {
+      if (
+        !matches(secret, request.headers.get('x-allrice-account-control')) ||
+        closing.signal.aborted
+      )
+        return new Response(null, { status: 404 });
+      const input = (await request.json()) as {
+        generation?: unknown;
+        id?: unknown;
+        path?: unknown;
+        mode?: unknown;
+        offset?: unknown;
+        length?: unknown;
+      };
+      if (
+        input.generation !== host.generation ||
+        typeof input.id !== 'string' ||
+        !input.id ||
+        input.id.length > 256 ||
+        typeof input.path !== 'string' ||
+        !input.path ||
+        input.path.length > 512 ||
+        (input.mode !== 'stat' &&
+          input.mode !== 'text' &&
+          input.mode !== 'bytes' &&
+          input.mode !== 'whole') ||
+        typeof input.offset !== 'number' ||
+        typeof input.length !== 'number'
+      )
+        return new Response(null, { status: 404 });
+      if (previews >= 2) return new Response(null, { status: 429 });
+      previews++;
+      const stop = new AbortController();
+      const signal = AbortSignal.any([
+        request.signal,
+        closing.signal,
+        stop.signal,
+      ]);
+      try {
+        const origin = await readSession(input.id, signal);
+        if (!origin || origin.binding.parentNativeSessionId !== null)
+          return new Response(null, { status: 404 });
+        const execution = await guest.linux.run(
+          input.id,
+          {
+            entry: 'native-preview',
+            mode: input.mode,
+            offset: input.offset,
+            length: input.length,
+            path: input.path,
+          },
+          signal,
+        );
+        execution.stdin.end();
+        const chunks: Buffer[] = [];
+        let length = 0;
+        let tooLarge = false;
+        const collect = async () => {
+          for await (const chunk of execution.stdout) {
+            length += chunk.byteLength;
+            if (length > config.previewMaxBytes + 512) {
+              tooLarge = true;
+              stop.abort();
+              break;
+            }
+            chunks.push(chunk);
+          }
+        };
+        const drain = async () => {
+          for await (const chunk of execution.stderr) void chunk;
+        };
+        const [exit, output, diagnostics] = await Promise.allSettled([
+          execution.done,
+          collect(),
+          drain(),
+        ]);
+        if (exit.status === 'rejected') throw exit.reason;
+        if (tooLarge) return new Response(null, { status: 413 });
+        signal.throwIfAborted();
+        if (
+          exit.value.code !== 0 ||
+          output.status !== 'fulfilled' ||
+          diagnostics.status !== 'fulfilled'
+        )
+          return new Response(null, { status: 404 });
+        const current = await readSession(input.id, signal);
+        if (
+          !current ||
+          current.binding.employeeInstanceId !==
+            origin.binding.employeeInstanceId
+        )
+          return new Response(null, { status: 404 });
+        return new Response(new Uint8Array(Buffer.concat(chunks, length)), {
+          headers: { 'content-type': 'application/octet-stream' },
+        });
+      } finally {
+        previews--;
       }
     },
   });

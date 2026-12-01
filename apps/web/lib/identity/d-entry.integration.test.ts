@@ -4451,6 +4451,7 @@ suite(
                   readSessions: unexpectedOwnerOperation,
                   readSessionsFor: unexpectedOwnerOperation,
                   readAccountControl: unexpectedOwnerOperation,
+                  readAccountPreview: unexpectedOwnerOperation,
                   uploadAccountAttachment: unexpectedOwnerOperation,
                   observeAccountPrompt: unexpectedOwnerOperation,
                   accountMemoryPrompt: unexpectedOwnerOperation,

@@ -6,6 +6,7 @@ import type { RequestContext } from '@allrice/contracts';
 import { DataAccessError, type authenticateSession } from '@allrice/database';
 import { deferred } from '../../../../packages/d-entry-principal/test/host-fixture.js';
 import { WebSocket } from 'ws';
+import { previewRelease } from '../native-web/account-preview-release.js';
 import { expect, it, vi } from 'vitest';
 import {
   createDEntryAccountWorkbenchHandlers,
@@ -481,4 +482,49 @@ it('admits large prompt envelopes while keeping the ordinary RPC budget', async 
   expect((await post('session/prompt')).status).toBe(200);
   expect((await post('session/page')).status).toBe(400);
   expect(f.rpc).toHaveBeenCalledOnce();
+});
+
+it('drops buffered preview bytes when the source authority is lost before publication', async (t) => {
+  const f = await fixture(t);
+  const started = deferred<void>();
+  const permit = deferred<void>();
+  let authorized = true;
+  const release = vi.fn();
+  const reply = new Response(
+    new ReadableStream({
+      async start(controller) {
+        started.resolve();
+        await permit.promise;
+        controller.enqueue(Buffer.from('synthetic private preview bytes'));
+        controller.close();
+      },
+    }),
+    { headers: { 'content-type': 'multipart/form-data; boundary=fixture' } },
+  );
+  previewRelease.set(reply, {
+    async verify() {
+      if (!authorized) throw new DataAccessError('authorization_denied');
+    },
+    release,
+  });
+  f.rpc.mockResolvedValueOnce(reply);
+  const result = f.post('rpc', {
+    endpoint: 'workspaceFiles/readBytes',
+    envelope: JSON.stringify({
+      type: 'client-request',
+      rpcId: randomUUID(),
+      method: 'workspaceFiles/readBytes',
+      payload: { args: {} },
+    }),
+  });
+  await started.promise;
+  await vi.waitFor(() => expect(f.rpc).toHaveBeenCalledOnce());
+  authorized = false;
+  permit.resolve();
+  const withheld = await result;
+  expect(withheld.status).toBe(404);
+  expect(await withheld.text()).not.toContain(
+    'synthetic private preview bytes',
+  );
+  expect(release).toHaveBeenCalledOnce();
 });
