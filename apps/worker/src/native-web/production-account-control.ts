@@ -758,11 +758,16 @@ export function createProductionStageAAccountControl(input: {
         guest.attachedMount,
       );
       const roster = await getDatabase().begin((tx) =>
-        readCurrentPersonVmWakeRoster(tx, host, signal),
+        readCurrentPersonVmWakeRoster(
+          tx,
+          host,
+          signal,
+          web.receipt.endpoints.length ? undefined : { allowEmpty: true },
+        ),
       );
       const current = roster?.entries[0];
       const port = web.receipt.slots?.[0] ?? web.receipt.endpoints[0];
-      if (!roster || !current || !port) throw unavailable();
+      if (!roster || !port) throw unavailable();
       const presets = await getDatabase()<
         {
           agentPreset: string;
@@ -794,11 +799,12 @@ export function createProductionStageAAccountControl(input: {
             guestPort: port.guestPort,
             dshHome: home,
             agentsHome: '/var/lib/allrice/host-private/agents',
-            workdir: '/work/employees/' + current.employeeInstanceId,
+            workdir: current
+              ? '/work/employees/' + current.employeeInstanceId
+              : home,
             cliPath: configuration.cliPath,
             startupTimeoutMs: configuration.startupTimeoutMs,
             nativeMemoryEnabled: configuration.nativeMemoryEnabled,
-            principalProfile: current,
             account: {
               host,
               profiles: roster.entries,
@@ -903,7 +909,12 @@ export function createProductionStageAAccountControl(input: {
         )
           throw unavailable();
         const roster = await getDatabase().begin((tx) =>
-          readCurrentPersonVmWakeRoster(tx, host, active),
+          readCurrentPersonVmWakeRoster(
+            tx,
+            host,
+            active,
+            web.receipt.endpoints.length ? undefined : { allowEmpty: true },
+          ),
         );
         if (!roster || entries.has(host.personId)) throw unavailable();
         const entry: Entry = {

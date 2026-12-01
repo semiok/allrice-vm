@@ -34,6 +34,7 @@ import {
   scheduleManagerSignal,
 } from './schedule-directory';
 import './account-workbench-status.css';
+import { saveAccountSelection } from './account-selection';
 
 const controls = '/api/v1/d-entry/account/';
 type ReleasedAssets = {
@@ -217,6 +218,7 @@ export function createAccountWorkbenchBrowser(
     openThread,
     onSelectionCommitted(selection, replace) {
       initialRestoration = false;
+      saveAccountSelection(organizationId, viewerId, selection);
       const url = new URL(location.href);
       url.search = new URLSearchParams(
         Object.entries(selection).filter(

@@ -513,7 +513,7 @@ export function createStageAAccountRuntime(input: {
       const employeeIds = web.receipt.endpoints.map(
         ({ employeeInstanceId }) => employeeInstanceId,
       );
-      if (!employeeIds.length) return unavailable();
+      if (!employeeIds.length) return;
       const job = await scope.launch({
         executable: '/usr/local/bin/node',
         args: [

@@ -3,6 +3,8 @@ import {
   UuidSchema,
   accountAttachmentBinary,
   accountAttachmentQuerySchema,
+  accountFirstEntryRequest,
+  accountFirstEntryResult,
 } from '@allrice/contracts';
 import { DataAccessError } from '@allrice/database';
 import { cookies } from 'next/headers';
@@ -101,6 +103,26 @@ export async function controlAccountWorkbench(
       throw new DataAccessError('authorization_denied');
     const input = await currentAccountRequest(request);
     switch (operation) {
+      case 'first-entry': {
+        const fields = accountFirstEntryRequest.parse(await request.json());
+        if (
+          request.headers.get('x-allrice-expected-session-id') !==
+            input.context.sessionId ||
+          (input.context.workspaceId &&
+            input.context.workspaceId !== fields.workspaceId)
+        )
+          throw new DataAccessError('authorization_denied');
+        const result = await readDEntryWorkerJson(
+          await requestAccountWorkbench(input, operation, fields),
+          accountFirstEntryResult.parse,
+        );
+        if (
+          result.state === 'created' &&
+          result.selection.workspaceId !== fields.workspaceId
+        )
+          throw new DataAccessError('authorization_denied');
+        return reply(Response.json(result));
+      }
       case 'attachment': {
         if (
           !request.body ||

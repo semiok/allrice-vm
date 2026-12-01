@@ -109,6 +109,7 @@ export function requestAccountWorkbench(
   input: Pick<WorkerRequest, 'token' | 'context' | 'signal'>,
   operation:
     | 'bootstrap'
+    | 'first-entry'
     | 'select'
     | 'rpc'
     | 'bundle'
@@ -132,7 +133,7 @@ export function requestAccountWorkbench(
         organizationId: input.context.organizationId,
       }),
     },
-    { allowExpired: operation === 'rpc' },
+    { short: operation === 'first-entry', allowExpired: operation === 'rpc' },
   );
 }
 

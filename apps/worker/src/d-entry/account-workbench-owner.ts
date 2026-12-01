@@ -12,6 +12,8 @@ import {
   authorizeSessionHistoryOwner,
   DataAccessError,
   EmployeeInstanceError,
+  createDEntryFirstEmployee,
+  isDEntryFirstEmployee,
   openDEntryAccountThread,
   readDEntryAccountDirectory,
   requireDEntryNativeIdentity,
@@ -77,6 +79,10 @@ export function createStageAAccountWorkbenchOwner(input: {
     identity: DEntryIdentity,
     signal: AbortSignal,
   ) => Promise<unknown>;
+  startFirstVm?: (
+    context: RequestContext,
+    signal: AbortSignal,
+  ) => Promise<unknown>;
   lifetime: AbortSignal;
 }) {
   const closing = new AbortController();
@@ -84,8 +90,75 @@ export function createStageAAccountWorkbenchOwner(input: {
   const documents = new Map<string, DEntryAccountDocument>();
   const joined = new Set<Promise<void>>();
   const { runtime } = input;
+  const setups = new Map<
+    string,
+    { state: 'preparing' | 'ready' | 'failed'; expires: number }
+  >();
+
+  async function firstHost(context: RequestContext, signal: AbortSignal) {
+    const binding = await runtime.service.resolve(context, signal);
+    await runtime.service.assertCurrentBinding(context, binding, signal);
+    return runtime.runningControl(binding, signal);
+  }
 
   const owner: DEntryAccountWorkbenchOwner = {
+    async firstEntry(context, fields, signal) {
+      const caller = AbortSignal.any([signal, lifetime]);
+      const workspaceId = fields.workspaceId;
+      if (
+        context.actor.type !== 'user' ||
+        !context.sessionId ||
+        context.workspaceId !== workspaceId
+      )
+        throw denied();
+      const key = context.organizationId + ':' + context.actor.id;
+      if (!(await isDEntryFirstEmployee(context, workspaceId, caller))) {
+        setups.delete(key);
+        return { state: 'existing' };
+      }
+      if (fields.phase === 'create') {
+        const host = await firstHost(context, caller);
+        const selection = await createDEntryFirstEmployee(
+          context,
+          workspaceId,
+          host.host,
+          host.jobId,
+          host.revoked ? AbortSignal.any([caller, host.revoked]) : caller,
+        );
+        return selection
+          ? { state: 'created', selection }
+          : { state: 'existing' };
+      }
+      const start = input.startFirstVm;
+      if (!start) throw new DEntryNativeUnavailable();
+      const prior = setups.get(key);
+      if (prior?.state === 'preparing') return { state: prior.state };
+      if (prior && prior.expires > Date.now() && !fields.retry)
+        return { state: prior.state };
+      const attempt = {
+        state: 'preparing' as 'preparing' | 'ready' | 'failed',
+        expires: 0,
+      };
+      setups.set(key, attempt);
+      const boot = AbortSignal.any([lifetime, AbortSignal.timeout(300_000)]);
+      const task = (async () => {
+        try {
+          await start(context, boot);
+          await firstHost(context, boot);
+          attempt.state = 'ready';
+        } catch {
+          attempt.state = 'failed';
+        } finally {
+          attempt.expires = Date.now() + 60_000;
+          setTimeout(() => {
+            if (setups.get(key) === attempt) setups.delete(key);
+          }, 60_000).unref();
+        }
+      })();
+      joined.add(task);
+      void task.then(() => joined.delete(task));
+      return { state: 'preparing' };
+    },
     async bootstrap(context, selection, signal) {
       const caller = AbortSignal.any([signal, lifetime]);
       caller.throwIfAborted();
@@ -412,6 +485,7 @@ export function createStageAAccountWorkbenchOwner(input: {
     async close() {
       closing.abort();
       await Promise.all([...joined]);
+      setups.clear();
     },
   });
 }

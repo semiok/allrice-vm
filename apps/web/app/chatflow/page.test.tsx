@@ -6,6 +6,7 @@ import EmployeeNativeEntryPage from './4.0/page';
 import { EmployeeFirstStart } from './4.0/employee-first-start';
 import {
   EmployeeAccountFirstConversation,
+  EmployeeAccountInitialSetup,
   EmployeeAccountOpening,
 } from './4.0/employee-entry-transition';
 
@@ -17,15 +18,21 @@ const entry = vi.hoisted(() => ({
   createWorkspace: vi.fn(),
   prepareRoster: vi.fn(),
   findThread: vi.fn(),
+  first: vi.fn(),
+  savedSelection: vi.fn(),
+  assertSelection: vi.fn(),
   startup: vi.fn(),
 }));
 vi.mock('@allrice/database', async (importOriginal) => ({
   ...(await importOriginal<typeof Database>()),
   preparePersonNativeWebRoster: entry.prepareRoster,
   findExistingDEntryAccountThread: entry.findThread,
+  isDEntryFirstEmployee: entry.first,
+  requireDEntryNativeIdentity: entry.assertSelection,
 }));
 vi.mock('./chatflow-client', () => ({ ChatFlowClient: () => null }));
 vi.mock('next/headers', () => ({
+  cookies: async () => ({ get: entry.savedSelection }),
   headers: async () => new Headers({ host: entry.host }),
 }));
 vi.mock('next/navigation', () => ({
@@ -152,6 +159,59 @@ describe('ChatFlow server local command capability', () => {
     const denied = await EmployeeNativeEntryPage(input);
     expect(denied.type).not.toBe(EmployeeFirstStart);
     expect(denied.props).toEqual({ status: 'selection-unavailable' });
+  });
+  it('auto-prepares the account only on first use', async () => {
+    const owner = {
+      actor: { type: 'user', id: 'owner' },
+      organizationId: 'organization',
+      sessionId: 'login',
+    };
+    entry.context.mockResolvedValue(owner);
+    entry.find.mockResolvedValue(null);
+    entry.prepareRoster.mockResolvedValue({ entries: [] });
+    entry.createWorkspace.mockResolvedValue('writable');
+    entry.first.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+    entry.startup.mockResolvedValue(['/sealed-account-entry']);
+    const input = { searchParams: Promise.resolve({}) };
+    const first = await EmployeeNativeEntryPage(input);
+    expect(first.type).toBe(EmployeeAccountInitialSetup);
+    expect(first.props).toMatchObject({
+      sessionId: 'login',
+      startupAssets: ['/sealed-account-entry'],
+    });
+    expect((await EmployeeNativeEntryPage(input)).type).toBe(
+      EmployeeFirstStart,
+    );
+  });
+  it('restores only the current person’s authorized last conversation', async () => {
+    const selected = {
+      workspaceId: '11111111-1111-4111-8111-111111111111',
+      employeeInstanceId: '22222222-2222-4222-8222-222222222222',
+      threadId: '33333333-3333-4333-8333-333333333333',
+    };
+    const owner = {
+      actor: { type: 'user', id: 'owner' },
+      organizationId: 'organization',
+    };
+    entry.context.mockResolvedValue(owner);
+    entry.savedSelection.mockReturnValue({
+      value: encodeURIComponent(JSON.stringify(selected)),
+    });
+    entry.assertSelection
+      .mockResolvedValueOnce(selected)
+      .mockRejectedValueOnce(new IdentityError('authorization_denied'));
+    const input = { searchParams: Promise.resolve({}) };
+    const restored = await EmployeeNativeEntryPage(input);
+    expect(restored.props.href).toBe(
+      '/chatflow/4.0/account?' + new URLSearchParams(selected),
+    );
+    expect(entry.savedSelection).toHaveBeenCalledWith(
+      'allrice4-selection-organization-owner',
+    );
+    expect(entry.assertSelection).toHaveBeenCalledWith(owner, selected);
+    expect(entry.find).not.toHaveBeenCalled();
+    await EmployeeNativeEntryPage(input);
+    expect(entry.find).toHaveBeenCalledWith(owner);
   });
   it('opens an existing assignment materialized during the zero employee check', async () => {
     const selected = {

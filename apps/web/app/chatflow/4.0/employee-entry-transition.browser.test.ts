@@ -22,12 +22,14 @@ suite('4.1 single-document workbench entry', () => {
           import '../../styles/base.css';
           import { createRoot, hydrateRoot } from 'react-dom/client';
           import { renderToString } from 'react-dom/server.browser';
-          import { EmployeeAccountOpening, EmployeeEntryTransition } from './employee-entry-transition';
+          import { EmployeeAccountInitialSetup, EmployeeAccountOpening, EmployeeEntryTransition } from './employee-entry-transition';
           import { EntryStatus } from './employee-entry-status';
           import { EmployeeFirstStart } from './employee-first-start';
           const root = document.getElementById('root');
           const path = location.pathname;
-          if (path === '/empty') {
+          if (path === '/onboarding') {
+            createRoot(root).render(<EmployeeAccountInitialSetup organizationId="org" workspaceId="11111111-1111-4111-8111-111111111111" sessionId="login" startupAssets={[]} />);
+          } else if (path === '/empty') {
             createRoot(root).render(<EmployeeFirstStart organizationId="org" workspaceId="workspace" viewerId="viewer" />);
           } else if (path === '/portal' || path === '/creating' || path === '/failed') {
             const status = path === '/creating' ? 'first-employee-creating' :
@@ -72,9 +74,38 @@ suite('4.1 single-document workbench entry', () => {
         const errors: string[] = [];
         page.on('pageerror', (error) => errors.push(error.message));
         let requests = 0;
+        const attempts: string[] = [];
+        let releaseCreation: () => void;
+        const createReceipt = new Promise<void>((resolve) => {
+          releaseCreation = resolve;
+        });
         try {
-          await page.route('http://entry.test/**', (route) => {
+          await page.route('http://entry.test/**', async (route) => {
             const path = new URL(route.request().url()).pathname;
+            if (path === '/api/v1/d-entry/account/first-entry') {
+              const body = route.request().postDataJSON();
+              expect(
+                route.request().headers()['x-allrice-expected-session-id'],
+              ).toBe('login');
+              attempts.push(body.phase);
+              if (body.phase === 'prepare') {
+                if (attempts.length > 1) expect(body.retry).toBe(true);
+                return route.fulfill({
+                  json: { state: attempts.length === 1 ? 'failed' : 'ready' },
+                });
+              }
+              await createReceipt;
+              return route.fulfill({
+                json: {
+                  state: 'created',
+                  selection: {
+                    workspaceId: body.workspaceId,
+                    employeeInstanceId: '22222222-2222-4222-8222-222222222222',
+                    threadId: '33333333-3333-4333-8333-333333333333',
+                  },
+                },
+              });
+            }
             if (path === '/chatflow/4.0/account') {
               requests++;
               return route.fulfill({
@@ -196,6 +227,23 @@ suite('4.1 single-document workbench entry', () => {
           );
           await page.getByRole('heading', { name: '员工工作台' }).waitFor();
           expect(requests).toBe(1);
+          phase = 'retrying the real initial setup control';
+          await page.goto('http://entry.test/onboarding');
+          await page
+            .getByRole('alert')
+            .getByText('暂时无法创建 AI 员工')
+            .waitFor();
+          expect(attempts).toEqual(['prepare']);
+          await page.getByRole('button', { name: '重试', exact: true }).click();
+          await page.getByRole('heading', { name: 'AI 员工创建中' }).waitFor();
+          releaseCreation!();
+          await page.waitForURL(
+            (url) =>
+              url.searchParams.get('threadId') ===
+              '33333333-3333-4333-8333-333333333333',
+          );
+          expect(attempts).toEqual(['prepare', 'prepare', 'create']);
+          expect(requests).toBe(2);
         } catch (cause) {
           throw new Error(
             `${width}px: ${phase}, url=${page.url()}, requests=${requests}, errors=${errors.join(', ')}`,
