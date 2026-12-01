@@ -1,3 +1,4 @@
+import type { Sql } from 'postgres';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createHash, randomUUID } from 'node:crypto';
 import { request } from 'node:http';
@@ -154,18 +155,31 @@ it.each([false, true])(
     store.beforeStart = async () => {
       active = !fenced;
     };
+    const transaction = {} as Sql;
+    const checkReferences = vi.fn();
     const withGoalDispatch = vi.fn<
       NonNullable<ModelGatewayAuthority['withGoalDispatch']>
     >(async (selected, signal, dispatch) => {
       expect(selected.native.goal).toEqual(goal);
       if (!active) throw new ModelGatewayError('AUTHORIZATION_DENIED');
-      await dispatch(signal);
+      await dispatch(signal, transaction);
     });
     const withScheduledDispatch = vi.fn();
     const f = await gatewayFixture({
       provider,
       store,
       binding: { ...binding, native: { ...binding.native, goal } },
+      async prepareReferences(_call, messages) {
+        return {
+          messages,
+          async withCurrent(signal, _authority, dispatch, current) {
+            expect(current).toBe(transaction);
+            signal.throwIfAborted();
+            checkReferences();
+            await dispatch(current);
+          },
+        };
+      },
       authority: {
         async assertCall(_binding, signal) {
           signal.throwIfAborted();
@@ -187,6 +201,7 @@ it.each([false, true])(
     await f.collect();
     expect(withGoalDispatch).toHaveBeenCalledTimes(1);
     expect(withScheduledDispatch).not.toHaveBeenCalled();
+    expect(checkReferences).toHaveBeenCalledTimes(fenced ? 0 : 1);
     expect(upstream.requests).toHaveLength(fenced ? 0 : 1);
     expect([...store.rows.values()]).toMatchObject([
       { dispatchObserved: !fenced },

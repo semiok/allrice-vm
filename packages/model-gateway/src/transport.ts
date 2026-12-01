@@ -195,10 +195,15 @@ export function createMeteredTransport(options: {
     dispatch: (signal: AbortSignal) => Promise<void>,
     transaction?: Sql,
   ): Promise<void>;
+  withGoalFirstWrite?(
+    signal: AbortSignal,
+    dispatch: (signal: AbortSignal, transaction: Sql) => Promise<void>,
+  ): Promise<void>;
   withContextCurrent?(
     signal: AbortSignal,
     authority: ModelDispatchAuthority | void,
     dispatch: (transaction?: Sql) => Promise<void>,
+    transaction?: Sql,
   ): Promise<void>;
   activate(): Promise<void>;
 }) {
@@ -411,10 +416,12 @@ export function createMeteredTransport(options: {
         };
         const authority =
           await options.provider.assertDispatchCurrent?.(requestSignal);
-        const requiresFirstWriteAuthority =
-          classification.kind === 'model' &&
-          (options.binding.native.scheduledMessageIds !== undefined ||
-            options.binding.native.goal !== undefined);
+        const modelWrite = classification.kind === 'model';
+        const goalWrite =
+          modelWrite && options.binding.native.goal !== undefined;
+        const scheduledWrite =
+          modelWrite &&
+          options.binding.native.scheduledMessageIds !== undefined;
         const send = (init: RequestInit) =>
           // Disable redirects and hidden 421 replay. Each later SDK fetch
           // gets its own durable attempt.
@@ -470,31 +477,37 @@ export function createMeteredTransport(options: {
             // after obtaining the socket. It writes neither headers nor body
             // while the first nonempty chunk is withheld.
             await waitForWire(nativeClose.headersReady, sending, requestSignal);
-            await options.withContextCurrent(
-              requestSignal,
-              authority,
-              (transaction) => {
-                const writeFirst = async (active: AbortSignal) => {
-                  active.throwIfAborted();
-                  authority?.assertCurrent();
-                  if (authorized)
-                    throw new ModelGatewayError('AUTHORIZATION_DENIED');
-                  authorized = true;
-                  releaseBody();
-                  try {
-                    await waitForWire(
-                      nativeClose.bodyWritten,
-                      sending,
-                      AbortSignal.any([active, AbortSignal.timeout(3000)]),
-                    );
-                  } catch (error) {
-                    // Stop the wire before unwinding the SQL locks.
-                    contextStop.abort(error);
-                    throw error;
-                  }
-                };
-                if (!requiresFirstWriteAuthority)
-                  return writeFirst(requestSignal);
+            const writeFirst = async (active: AbortSignal) => {
+              active.throwIfAborted();
+              authority?.assertCurrent();
+              if (authorized)
+                throw new ModelGatewayError('AUTHORIZATION_DENIED');
+              authorized = true;
+              releaseBody();
+              try {
+                await waitForWire(
+                  nativeClose.bodyWritten,
+                  sending,
+                  AbortSignal.any([active, AbortSignal.timeout(3000)]),
+                );
+              } catch (error) {
+                // Stop the wire before unwinding the SQL locks.
+                contextStop.abort(error);
+                throw error;
+              }
+            };
+            const withContext = options.withContextCurrent;
+            if (goalWrite) {
+              if (!options.withGoalFirstWrite)
+                throw new ModelGatewayError('AUTHORIZATION_DENIED');
+              // Goal acquires the A3/A4 fence before route or reference locks.
+              // All checks join that one transaction through the first write.
+              await options.withGoalFirstWrite(requestSignal, (active, tx) =>
+                withContext(active, authority, () => writeFirst(active), tx),
+              );
+            } else {
+              await withContext(requestSignal, authority, (transaction) => {
+                if (!scheduledWrite) return writeFirst(requestSignal);
                 if (!options.withFirstWriteAuthority)
                   throw new ModelGatewayError('AUTHORIZATION_DENIED');
                 return options.withFirstWriteAuthority(
@@ -502,8 +515,8 @@ export function createMeteredTransport(options: {
                   writeFirst,
                   transaction,
                 );
-              },
-            );
+              });
+            }
             if (!nativeClose.wroteBody)
               throw new ModelGatewayError('AUTHORIZATION_DENIED');
             dispatched = true;
@@ -518,7 +531,7 @@ export function createMeteredTransport(options: {
           }
           response = await sending;
         } else {
-          if (requiresFirstWriteAuthority)
+          if (goalWrite || scheduledWrite)
             throw new ModelGatewayError('UNSUPPORTED_UPSTREAM');
           requestSignal.throwIfAborted();
           authority?.assertCurrent();

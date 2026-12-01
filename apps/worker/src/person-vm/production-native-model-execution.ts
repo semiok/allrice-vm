@@ -625,9 +625,9 @@ export function createProductionNativeModelExecution(
           transaction,
         );
       },
-      async withGoalDispatch(call, signal, dispatch, transaction) {
+      async withGoalDispatch(call, signal, dispatch) {
         if (!installed) return reject();
-        await installed.withGoalDispatch(call, signal, dispatch, transaction);
+        await installed.withGoalDispatch(call, signal, dispatch);
       },
       deliverySignal(call) {
         if (!installed) return reject();
@@ -2178,19 +2178,13 @@ export function createProductionNativeModelExecution(
         call,
         signal,
         dispatch,
-        transaction,
       ) =>
         run(signal, async (active) => {
           const { profile, owned, route } = await readAuthorizedCall(
             call,
             active,
           );
-          if (
-            !owned.account?.goal ||
-            !owned.business ||
-            !owned.delivery ||
-            (transaction && !('savepoint' in transaction))
-          )
+          if (!owned.account?.goal || !owned.business || !owned.delivery)
             return reject();
           const locked = AbortSignal.any([
             active,
@@ -2198,15 +2192,14 @@ export function createProductionNativeModelExecution(
             profile.revoked,
             owned.delivery,
           ]);
-          await owned.business.withDispatch(
-            locked,
-            async (_tx, current) => {
-              if (calls.get(call.native.callId) !== owned) return reject();
-              current.throwIfAborted();
-              await dispatch(current);
-            },
-            transaction as BusinessTransaction | undefined,
-          );
+          await owned.business.withDispatch(locked, async (tx, current) => {
+            if (calls.get(call.native.callId) !== owned) return reject();
+            current.throwIfAborted();
+            await dispatch(
+              current,
+              tx as unknown as ReturnType<typeof getDatabase>,
+            );
+          });
         });
 
       const withScheduledDispatch: Installed['withScheduledDispatch'] = (

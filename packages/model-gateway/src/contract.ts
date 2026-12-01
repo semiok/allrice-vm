@@ -85,8 +85,7 @@ export interface ModelGatewayAuthority {
   withGoalDispatch?(
     binding: ModelCallBinding,
     signal: AbortSignal,
-    dispatch: (signal: AbortSignal) => Promise<void>,
-    transaction?: Sql,
+    dispatch: (signal: AbortSignal, transaction: Sql) => Promise<void>,
   ): Promise<void>;
   withAccountModelDispatch?(
     binding: ModelCallBinding,

@@ -490,11 +490,6 @@ export function createModelGateway(options: {
                 binding.provider === 'openai-codex'
                   ? options.authority.withAccountModelDispatch
                   : undefined;
-              const nativeDispatch = binding.native.goal
-                ? options.authority.withGoalDispatch?.bind(options.authority)
-                : options.authority.withScheduledDispatch?.bind(
-                    options.authority,
-                  );
               transport = createMeteredTransport({
                 ...options,
                 provider,
@@ -503,9 +498,22 @@ export function createModelGateway(options: {
                 signal,
                 assertCurrent,
                 activate,
-                withFirstWriteAuthority: nativeDispatch
+                withFirstWriteAuthority: options.authority.withScheduledDispatch
                   ? (active, dispatch, transaction) =>
-                      nativeDispatch(binding, active, dispatch, transaction)
+                      options.authority.withScheduledDispatch!(
+                        binding,
+                        active,
+                        dispatch,
+                        transaction,
+                      )
+                  : undefined,
+                withGoalFirstWrite: options.authority.withGoalDispatch
+                  ? (active, dispatch) =>
+                      options.authority.withGoalDispatch!(
+                        binding,
+                        active,
+                        dispatch,
+                      )
                   : undefined,
                 withContextCurrent:
                   trustedContext === undefined &&
@@ -514,7 +522,7 @@ export function createModelGateway(options: {
                   !binding.native.goal &&
                   !accountDispatch
                     ? undefined
-                    : async (active, authority, dispatch) => {
+                    : async (active, authority, dispatch, locked) => {
                         const wire = (transaction?: Sql) =>
                           accountDispatch
                             ? accountDispatch(
@@ -535,8 +543,8 @@ export function createModelGateway(options: {
                                 transaction,
                               )
                             : wire(transaction);
-                        if (trustedContext === undefined) return send();
-                        if (!options.withTrustedContext)
+                        if (trustedContext === undefined) return send(locked);
+                        if (locked || !options.withTrustedContext)
                           throw new ModelGatewayError('AUTHORIZATION_DENIED');
                         await options.withTrustedContext(
                           binding,

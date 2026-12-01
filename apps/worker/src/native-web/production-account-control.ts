@@ -1620,7 +1620,8 @@ export function createProductionStageAAccountControl(input: {
             if (
               !owner ||
               !entry.goalAvailable ||
-              !input.configuration.nativeGoalEnabled
+              (body.command !== 'record-goal-mutation' &&
+                !input.configuration.nativeGoalEnabled)
             )
               throw denied();
             const goals = goalRuntime(entry, owner);
