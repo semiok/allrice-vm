@@ -354,12 +354,25 @@ export function createModelGateway(options: {
         return;
       }
       let delivery: AbortSignal | undefined;
+      let ownedDelivery: ReturnType<
+        NonNullable<ModelGatewayAuthority['openDelivery']>
+      >;
       try {
-        delivery = options.authority.deliverySignal?.(binding);
+        ownedDelivery = options.authority.openDelivery?.(
+          binding,
+          AbortSignal.any([hostSignal, controller.signal]),
+        );
+        delivery =
+          ownedDelivery?.signal ?? options.authority.deliverySignal?.(binding);
       } catch {
         response.writeHead(403).end();
         return;
       }
+      let joinedDelivery: Promise<void> | undefined;
+      const closeDelivery = () =>
+        (joinedDelivery ??= Promise.resolve().then(() =>
+          ownedDelivery?.close(),
+        ));
       const signal = AbortSignal.any([
         hostSignal,
         controller.signal,
@@ -668,6 +681,12 @@ export function createModelGateway(options: {
                   joinFailure ??= error;
                 }
               }
+              try {
+                await closeDelivery();
+              } catch (error) {
+                joined = false;
+                joinFailure ??= error;
+              }
             }
             if (!joined) {
               const error = new ModelGatewayError('LEDGER_UNAVAILABLE', {
@@ -698,7 +717,22 @@ export function createModelGateway(options: {
               }
             : undefined,
         );
-        await assertCurrent(signal);
+        // Observation joined before admission released. Bound the fresh
+        // terminal check so an earlier SQL fact cannot authorize a late frame
+        // across a stalled Guest/route read.
+        const terminalBudgetMs = 950;
+        const terminalStartedAt = performance.now();
+        const terminalSignal = ownedDelivery
+          ? AbortSignal.any([signal, AbortSignal.timeout(terminalBudgetMs)])
+          : signal;
+        await assertCurrent(terminalSignal);
+        if (
+          ownedDelivery &&
+          performance.now() - terminalStartedAt >= terminalBudgetMs
+        )
+          throw new ModelGatewayError('AUTHORIZATION_DENIED');
+        // Once written, join the original transport's backpressure. An
+        // authority deadline must not append a second terminal after a write.
         await send(response, terminalReply, signal);
         response.end();
       } catch (error) {
@@ -738,9 +772,13 @@ export function createModelGateway(options: {
           );
         }
       } finally {
-        response.off('close', onClose);
-        active.delete(entry);
-        finish();
+        try {
+          if (!joinedDelivery) await closeDelivery();
+        } finally {
+          response.off('close', onClose);
+          active.delete(entry);
+          finish();
+        }
       }
     },
     async revoke(binding) {

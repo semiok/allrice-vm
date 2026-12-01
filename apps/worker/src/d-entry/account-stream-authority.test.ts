@@ -1,0 +1,162 @@
+import { randomUUID } from 'node:crypto';
+import { afterEach, expect, it, vi } from 'vitest';
+import { subscribeDEntryScopedChanges } from '@allrice/database';
+import { openAccountStreamAuthority } from './account-stream-authority.js';
+
+vi.mock('@allrice/database', () => ({
+  subscribeDEntryScopedChanges: vi.fn(),
+}));
+
+function fixture() {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+  const identity = {
+    organizationId: randomUUID(),
+    workspaceId: randomUUID(),
+    personId: randomUUID(),
+    employeeInstanceId: randomUUID(),
+    employeeRevision: 1,
+    employeeVersionId: randomUUID(),
+    threadId: randomUUID(),
+  };
+  const login = randomUUID();
+  const caller = new AbortController();
+  let change = () => {};
+  let disconnect: (error: unknown) => void = () => {};
+  const close = vi.fn();
+  const throughCommit = vi.fn(async () => {});
+  const verify = vi.fn(async (signal: AbortSignal) => signal.throwIfAborted());
+  const lost = vi.fn();
+  vi.mocked(subscribeDEntryScopedChanges).mockImplementationOnce(
+    async (requested, session, signal, notified, failed, threadId) => {
+      expect(requested).toBe(identity);
+      expect(session).toBe(login);
+      expect(threadId).toBe(identity.threadId);
+      expect(signal.aborted).toBe(false);
+      change = notified;
+      disconnect = failed;
+      return { close, throughCommit };
+    },
+  );
+  return {
+    caller,
+    open: () =>
+      openAccountStreamAuthority(identity, login, caller.signal, verify, lost),
+    verify,
+    close,
+    throughCommit,
+    invalidate: () => change(),
+    disconnect: (error: unknown) => disconnect(error),
+    lost,
+  };
+}
+
+afterEach(() => vi.useRealTimers());
+
+it('holds one verified proof while forwarding 120 ordered frames', async () => {
+  const f = fixture();
+  const watch = await f.open();
+  try {
+    for (let index = 0; index < 120; index++) {
+      expect(watch.pending()).toBeUndefined();
+      watch.assertCurrent();
+    }
+    expect(f.verify).toHaveBeenCalledTimes(1);
+    expect(f.throughCommit).toHaveBeenCalledTimes(1);
+  } finally {
+    await watch.close();
+  }
+  expect(f.close).toHaveBeenCalledTimes(1);
+  expect(f.lost).not.toHaveBeenCalled();
+});
+
+it.each(['employee archived', 'thread archived', 'logout', 'VM stopped'])(
+  'blocks before a queued frame can leave on %s',
+  async (reason) => {
+    const f = fixture();
+    const watch = await f.open();
+    const denied = Error(reason);
+    try {
+      f.verify.mockRejectedValueOnce(denied);
+      f.invalidate();
+      expect(() => watch.assertCurrent()).toThrow('AUTHORITY_PENDING');
+      await expect(watch.pending()).rejects.toBe(denied);
+      expect(watch.signal.reason).toBe(denied);
+      expect(f.lost).toHaveBeenCalledExactlyOnceWith(denied);
+      expect(performance.now()).toBeLessThan(1_000);
+    } finally {
+      await watch.close();
+    }
+  },
+);
+
+it('stops by 950 ms when a commit hint is missing and the renewal stalls', async () => {
+  const f = fixture();
+  const watch = await f.open();
+  let finish!: () => void;
+  f.verify.mockImplementationOnce(
+    () =>
+      new Promise<void>((resolve) => {
+        finish = resolve;
+      }),
+  );
+  try {
+    await vi.advanceTimersByTimeAsync(649);
+    watch.assertCurrent();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(f.verify).toHaveBeenCalledTimes(2);
+    expect(() => watch.assertCurrent()).toThrow('AUTHORITY_PENDING');
+    await vi.advanceTimersByTimeAsync(300);
+    expect(watch.signal.aborted).toBe(true);
+    expect(f.lost).toHaveBeenCalledOnce();
+    expect(() => watch.assertCurrent()).toThrow('AUTHORITY_EXPIRED');
+    expect(performance.now()).toBe(950);
+  } finally {
+    finish();
+    await watch.close();
+  }
+});
+
+it('retires immediately on a disconnected commit feed', async () => {
+  const f = fixture();
+  const watch = await f.open();
+  const error = Error('listener disconnected');
+  f.disconnect(error);
+  expect(() => watch.assertCurrent()).toThrow(error);
+  await watch.close();
+  expect(f.close).toHaveBeenCalledOnce();
+  expect(f.lost).toHaveBeenCalledExactlyOnceWith(error);
+});
+
+it('retires immediately with the original document', async () => {
+  const next = fixture();
+  const document = await next.open();
+  next.caller.abort(Error('document retired'));
+  expect(() => document.assertCurrent()).toThrow('document retired');
+  await document.close();
+  expect(next.close).toHaveBeenCalledOnce();
+  expect(next.lost).not.toHaveBeenCalled();
+});
+
+it('schedules a successful but slow renewal relative to the last check start', async () => {
+  const f = fixture();
+  f.verify.mockImplementation(
+    (signal) =>
+      new Promise<void>((resolve, reject) => {
+        setTimeout(
+          () => (signal.aborted ? reject(signal.reason) : resolve()),
+          175,
+        );
+      }),
+  );
+  const opening = f.open();
+  await vi.advanceTimersByTimeAsync(175);
+  const watch = await opening;
+  try {
+    await vi.advanceTimersByTimeAsync(650);
+    expect(f.verify).toHaveBeenCalledTimes(2);
+    watch.assertCurrent();
+    expect(f.lost).not.toHaveBeenCalled();
+  } finally {
+    await watch.close();
+  }
+});

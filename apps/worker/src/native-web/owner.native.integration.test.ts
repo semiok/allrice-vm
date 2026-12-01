@@ -7,7 +7,7 @@ import {
   deferred,
   listen,
 } from '../../../../packages/model-gateway/src/gateway.fixture.js';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, expect, it, vi, type MockInstance } from 'vitest';
@@ -26,6 +26,10 @@ import type WebSocket from 'ws';
 import { hostFixture } from '../../../../packages/d-entry-principal/test/host-fixture.js';
 import { bootstrapMicrosandbox } from '../../../../packages/person-vm/src/microsandbox-bootstrap.ts';
 import { runCommand } from '../../../../packages/person-vm/src/process.ts';
+import {
+  nativeWebAuthArtifact,
+  parseNativeWebAuth,
+} from '../../../../packages/person-vm/src/native-web-auth.ts';
 import * as PrincipalControl from '../d-entry/principal-control.js';
 import { holdReleasedProfile } from '../d-entry/released-profile.js';
 import {
@@ -34,6 +38,7 @@ import {
   type PersonVmManagedJob,
 } from '@allrice/person-vm';
 import * as NativeTransport from './transport.js';
+import { openNativeWebOwner } from './owner.js';
 import { renderEmployeeInstructions } from './employee-instructions.js';
 import { setupNativeWebFixture } from './owner.native.fixture.js';
 import {
@@ -207,6 +212,77 @@ function observeSinglePrompt(signal: AbortSignal) {
 }
 
 it.skipIf(!cli)(
+  'reattaches a lost account connection to the same native Host and original session',
+  { tags: [tag], timeout: 30000 },
+  async () => {
+    const disconnect: (() => void)[] = [];
+    const create = NativeTransport.nativeWebTransport;
+    vi.spyOn(NativeTransport, 'nativeWebTransport').mockImplementation(
+      (...args) => {
+        const transport = create(...args);
+        return {
+          ...transport,
+          createWebSocket(url) {
+            const socket = transport.createWebSocket(url);
+            disconnect.push(() => socket.close());
+            return socket;
+          },
+        };
+      },
+    );
+    const f = await setupNativeWebFixture(cli, roots, cleanup, undefined, {
+      accountHost: true,
+    });
+    const signal = AbortSignal.timeout(15000);
+    await f.owner.createRootFor(f.context, {}, signal);
+    const original = await f.owner.readSessions(signal);
+    const scope = {
+      ...f.scope,
+      async launch(...[, , own]: Parameters<PersonVmBootstrapScope['launch']>) {
+        own?.(f.job);
+        return f.job;
+      },
+      async readNativeWebAuth(request, active = signal) {
+        // Startup tracing is a one-time fixture barrier. Retained owners
+        // consume the real immutable receipt the original child published.
+        const receipt = await readFile(nativeWebAuthArtifact(request).path, {
+          encoding: 'utf8',
+          signal: active,
+        });
+        return parseNativeWebAuth(receipt, request);
+      },
+    } satisfies PersonVmBootstrapScope;
+    let owner = f.owner;
+    for (let generation = 0; generation < 2; generation++) {
+      expect(disconnect.length).toBeGreaterThan(0);
+      const revoked = once(owner.revoked, 'abort', { signal });
+      disconnect.splice(0).forEach((close) => close());
+      await revoked;
+      await owner.releaseLostAccountCarrier(owner.binding);
+      expect(f.child.exitCode).toBeNull();
+      expect(f.kills()).toBe(0);
+
+      const next = await openNativeWebOwner({
+        scope,
+        launch: f.launch,
+        account: true,
+        retainedAccountJob: true,
+        context: f.context,
+        vm: { assertCurrentBinding: f.current },
+        lifetime: f.lifetime.signal,
+        cleanupTimeoutMs: 5000,
+      });
+      cleanup.push(() => next.close());
+      expect(next.controlReady()).toBe(true);
+      expect(await next.readSessions(signal)).toEqual(original);
+      owner = next;
+    }
+    expect(f.child.exitCode).toBeNull();
+    expect(f.kills()).toBe(0);
+  },
+);
+
+it.skipIf(!cli)(
   'keeps the real rc.2 session controller at Ready under account profile restrictions',
   { tags: [tag], timeout: 30000 },
   async () => {
@@ -227,6 +303,197 @@ it.skipIf(!cli)(
     if (!sessions.ok) throw Error('Account profile did not expose sessions');
     expect(sessions.value.items).toEqual([
       expect.objectContaining({ sessionId: root.value.sessionId }),
+    ]);
+  },
+);
+
+it.skipIf(!cli)(
+  'runs the sealed account memory tool after the prompt ACK and fences it to the exact native occurrence',
+  { tags: [tag], timeout: 45000 },
+  async () => {
+    const signal = AbortSignal.timeout(35000);
+    const source = deferred<{
+      f: Awaited<ReturnType<typeof setup>>;
+      sessionId: string;
+    }>();
+    const ack = deferred();
+    const used = deferred();
+    const outcome = deferred();
+    const attempts = new Map<string, number>();
+    const capability = 'm'.repeat(43);
+    const route = { provider: 'openai-codex', model: 'account-memory-fixture' };
+    const candidate = { summary: '周报先写结论', details: '按用户原话保存' };
+    const result = '候选记忆已记录，等待用户确认';
+    let count = 0;
+    const server = createServer((request, response) => {
+      void (async () => {
+        expect(request.headers.authorization).toBe('Bearer ' + capability);
+        const input: Buffer[] = [];
+        for await (const chunk of request) input.push(Buffer.from(chunk));
+        const body = JSON.parse(Buffer.concat(input).toString());
+        if (request.url?.startsWith('/v1/reference')) {
+          const reference = randomBytes(32).toString('base64url');
+          if (request.url === '/v1/reference') {
+            await ack.promise;
+            const { f, sessionId } = await source.promise;
+            const native = await f.owner.readNativeAttemptFor(
+              f.context,
+              { kind: 'session', sessionId: SessionId(sessionId) },
+              signal,
+            );
+            expect(native?.observation).toMatchObject({
+              proofState: 'adopted',
+              memoryToolVersions: {
+                memory_read: 'allrice-native-employee-memory-v1',
+                memory_remember: 'allrice-native-employee-memory-v1',
+              },
+            });
+            expect(native?.recipient).toBe(body.recipient);
+            if (!native) throw Error('Missing native model attempt');
+            const occurrence = native.prompts[0]!;
+            if (++count === 1) {
+              await expect(
+                f.owner.accountMemoryPrompt(
+                  { ...occurrence, scopeId: randomUUID() },
+                  signal,
+                ),
+              ).resolves.toBeNull();
+              await expect(
+                f.owner.accountMemoryPrompt(
+                  { ...occurrence, messageId: 'another-message' },
+                  signal,
+                ),
+              ).rejects.toBeDefined();
+              const observer = await f.owner.accountMemoryPrompt(
+                occurrence,
+                signal,
+              );
+              if (!observer)
+                throw Error('The exact prompt observer was retired on ACK');
+              observer.register(
+                native.id,
+                async (fact, active, argumentsFromTool) => {
+                  active.throwIfAborted();
+                  expect(fact.name).toBe('mcp__allrice__memory_remember');
+                  expect(fact.human.occurrence).toEqual(occurrence);
+                  expect(argumentsFromTool?.value).toMatchObject(candidate);
+                  used.resolve();
+                  return { outcome: 'result', text: result };
+                },
+              );
+            }
+            attempts.set(reference, count);
+          }
+          response.writeHead(200, { 'content-type': 'application/json' });
+          response.end(JSON.stringify({ reference }));
+          return;
+        }
+        expect(request.url).toBe('/v1/stream');
+        const attempt = attempts.get(
+          String(request.headers['x-allrice-model-call-reference']),
+        );
+        if (attempt === 2) {
+          expect(JSON.stringify(body)).toContain(result);
+          outcome.resolve();
+        }
+        response.writeHead(200, { 'content-type': 'application/x-ndjson' });
+        response.end(
+          [
+            attempt === 1
+              ? {
+                  type: 'tool-call-delta',
+                  index: 0,
+                  id: randomUUID(),
+                  name: 'mcp__allrice__memory_remember',
+                  argumentsDelta: JSON.stringify(candidate),
+                }
+              : { type: 'text-delta', index: 0, text: '已收到。' },
+            {
+              type: 'finish',
+              reason: { kind: attempt === 1 ? 'tool-calls' : 'stop' },
+            },
+          ]
+            .map((value) => JSON.stringify(value) + '\n')
+            .join(''),
+        );
+      })().catch((error: unknown) => {
+        outcome.reject(error);
+        response.destroy();
+      });
+    });
+    const origin = await listen(server);
+    cleanup.push(() => closeServer(server));
+    const f = await setupNativeWebFixture(
+      cli,
+      roots,
+      cleanup,
+      undefined,
+      { accountHost: true, nativeMemoryEnabled: true },
+      {
+        ...route,
+        origin,
+        capability,
+        modelInfo: {
+          provider: route.provider,
+          id: route.model,
+          name: route.model,
+        },
+      },
+    );
+    const root = await f.owner.createRootFor(f.context, {}, signal);
+    const sessionId = root.value.sessionId;
+    source.resolve({ f, sessionId });
+    const { activity, issue, scope } = await openPromptScope(
+      f,
+      sessionId,
+      signal,
+    );
+    cleanup.push(() => activity.close());
+    const requestId = randomUUID();
+    const observer = f.owner.observeAccountPrompt(
+      {
+        adapterId: f.owner.modelAdapterId!,
+        sessionId,
+        requestId,
+        scopeId: issue.scopeId,
+      },
+      signal,
+      true,
+    );
+    await observer.ready;
+    const completed = Promise.all([
+      used.promise,
+      outcome.promise,
+      observer.settled,
+    ]);
+    void completed.catch(() => {});
+    expect(
+      await scope.invoke(
+        {
+          endpoint: 'session/prompt',
+          scopeId: issue.scopeId,
+          args: NATIVE_REMOTE.methods['session/prompt']
+            .input({ strict: true })
+            .create()
+            .parse({
+              request: {
+                sessionId,
+                requestId,
+                mode: 'queue',
+                content: [{ type: 'text', text: '记住，以后周报先写结论。' }],
+              },
+            }),
+        },
+        signal,
+      ),
+    ).toMatchObject({ endpoint: 'session/prompt', value: { accepted: true } });
+    expect(await observer.readInsertedMessageId(signal)).toBeTruthy();
+    await activity.close();
+    ack.resolve();
+    await expect(waitForPromptFact(completed, signal)).resolves.toEqual([
+      undefined,
+      undefined,
+      'ended',
     ]);
   },
 );

@@ -516,4 +516,23 @@ export async function installAccountEmployeeTools(
       ctx.inject(['schedule'], (scope) => mount(scope, pkg, names));
     } else await mount(ctx, pkg, names);
   }
+  return function admitMemoryTools(tools: readonly ToolDefinition[]) {
+    const names = [
+      'mcp__allrice__memory_read',
+      'mcp__allrice__memory_remember',
+    ];
+    if (
+      tools.length !== names.length ||
+      names.some((name, index) => {
+        const definition = tools[index];
+        return (
+          definition?.name !== name ||
+          ctx.tools.get(name) !== definition ||
+          admitted.has(name)
+        );
+      })
+    )
+      throw Error(unavailable);
+    for (const tool of tools) admitted.set(tool.name, tool);
+  };
 }
