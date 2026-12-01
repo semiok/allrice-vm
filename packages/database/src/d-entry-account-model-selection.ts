@@ -245,9 +245,10 @@ export async function withDEntryAccountModelPoolDispatch(
   return withDedicatedCallerTransaction(getDatabase(), locked, signal);
 }
 
-/** Pin browser, thread, and employee grants through the first provider write. */
-export async function withDEntryAccountBrowserModelDispatch(
-  context: RequestContext,
+/** Pin first-write grants. A scheduled call brings its own execution fence
+ * in place of browser authority, and still pins its selected Codex grant. */
+export async function withDEntryAccountFirstModelDispatch(
+  context: RequestContext | undefined,
   target: ModelThread & {
     codex?: Parameters<typeof lockNativeMemoryCodexDispatch>[1];
   },
@@ -255,7 +256,7 @@ export async function withDEntryAccountBrowserModelDispatch(
   send: () => Promise<void>,
   transaction?: Sql,
 ) {
-  async function locked(tx: Sql) {
+  async function lockBrowser(tx: Sql, context: RequestContext) {
     if (
       !context.sessionId ||
       context.actor.type !== 'user' ||
@@ -286,9 +287,16 @@ export async function withDEntryAccountBrowserModelDispatch(
         and t.visibility='private' and t.execution_generation='4.0'
       for share of t,a,i nowait`;
     if (!thread) throw deny();
+  }
+  async function locked(tx: Sql) {
+    if (context) await lockBrowser(tx, context);
     if (target.codex) await lockNativeMemoryCodexDispatch(tx, target.codex);
     signal.throwIfAborted();
     await send();
+  }
+  if (!context && !target.codex) {
+    signal.throwIfAborted();
+    return send();
   }
   if (transaction) return locked(transaction);
   return withDedicatedCallerTransaction(getDatabase(), locked, signal);

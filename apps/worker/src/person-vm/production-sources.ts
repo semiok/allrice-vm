@@ -8,7 +8,7 @@ import type { PersonVmRuntimePort } from '@allrice/person-vm';
 import type { ManagedHostService } from '@allrice/egress-gateway';
 import type { ModelCallBinding } from '@allrice/model-gateway';
 import {
-  withDEntryAccountBrowserModelDispatch,
+  withDEntryAccountFirstModelDispatch,
   withDEntryAccountModelPoolDispatch,
 } from '@allrice/database';
 import type { ReadProductionModelImage } from './production-model-images.js';
@@ -158,18 +158,16 @@ export function createProductionPersonVmSources(
                 };
                 const write = (
                   tx: Parameters<
-                    typeof withDEntryAccountBrowserModelDispatch
+                    typeof withDEntryAccountFirstModelDispatch
                   >[4] = transaction,
                 ) =>
-                  call.native.scheduledOnly
-                    ? send(transaction)
-                    : withDEntryAccountBrowserModelDispatch(
-                        call.context,
-                        target,
-                        signal,
-                        () => send(transaction),
-                        tx,
-                      );
+                  withDEntryAccountFirstModelDispatch(
+                    call.native.scheduledOnly ? undefined : call.context,
+                    target,
+                    signal,
+                    () => send(transaction),
+                    tx,
+                  );
                 if (call.provider !== 'openai-codex' || !accountModels)
                   return write();
                 if (codex?.connectionId !== accountModels.connectionId)

@@ -589,7 +589,7 @@ export function createModelGateway(options: {
                 assertCurrent,
                 activate,
                 onPredispatchFailure: reportFailure,
-                // Observe the first actual capacity wait or the first write.
+                // Observe at a real capacity wait or before connecting.
                 // Neither should charge the lease for native preparation.
                 observeModelDelivery: ownedDelivery
                   ? (active) => assertDelivery(active)

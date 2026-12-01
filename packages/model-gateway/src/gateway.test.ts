@@ -355,6 +355,7 @@ it.each(['memory', 'browser login'] as const)(
       expect(revoked).toBe(true);
       throw new ModelGatewayError('AUTHORIZATION_DENIED');
     });
+    const observed = vi.fn(async () => {});
     const f = await gatewayFixture({
       store,
       provider: {
@@ -375,7 +376,7 @@ it.each(['memory', 'browser login'] as const)(
                 signal: new AbortController().signal,
                 async close() {},
               }),
-              async assertDeliveryObserved() {},
+              assertDeliveryObserved: observed,
               async assertCall(_binding, signal) {
                 signal.throwIfAborted();
               },
@@ -399,6 +400,7 @@ it.each(['memory', 'browser login'] as const)(
         }),
       ]);
       expect(assertRevoked).not.toHaveBeenCalled();
+      if (gate === 'browser login') expect(observed).toHaveBeenCalledOnce();
       expect(wireBytes).toBe(0);
       revoked = true;
     } finally {

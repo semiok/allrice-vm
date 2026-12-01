@@ -3,7 +3,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { expect, it, vi } from 'vitest';
 import * as database from './core/client.ts';
 import { createDEntryCutoverGateStore } from './d-entry-account-cutover.ts';
-import { withDEntryAccountBrowserModelDispatch } from './d-entry-account-model-selection.ts';
+import { withDEntryAccountFirstModelDispatch } from './d-entry-account-model-selection.ts';
 import {
   createDEntryFirstEmployee,
   isDEntryFirstEmployee,
@@ -109,7 +109,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       const target = { ...identity, ...result };
       const firstWrite = vi.fn(async () => {});
       const address = result.employeeInstanceId;
-      await withDEntryAccountBrowserModelDispatch(
+      await withDEntryAccountFirstModelDispatch(
         one,
         target,
         signal,
@@ -128,18 +128,13 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       await db.begin(async (logout) => {
         await logout`select id from allrice_sessions where id=${one.sessionId} for update`;
         await expect(
-          withDEntryAccountBrowserModelDispatch(
-            one,
-            target,
-            signal,
-            firstWrite,
-          ),
+          withDEntryAccountFirstModelDispatch(one, target, signal, firstWrite),
         ).rejects.toMatchObject({ code: '55P03' });
       });
       let afterVisit: Promise<void> | undefined;
       await db.begin(async (visit) => {
         await visit`update allrice_sessions set last_seen_at=now() where id=${one.sessionId}`;
-        afterVisit = withDEntryAccountBrowserModelDispatch(
+        afterVisit = withDEntryAccountFirstModelDispatch(
           one,
           target,
           signal,
@@ -149,25 +144,27 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         await delay(35);
       });
       await afterVisit;
-      await expect(
-        withDEntryAccountBrowserModelDispatch(
-          one,
-          {
-            ...target,
-            codex: { connectionId: randomUUID(), slot: 1, revision: '0' },
-          },
-          signal,
-          firstWrite,
-        ),
-      ).rejects.toMatchObject({ code: 'authorization_denied' });
+      for (const login of [one, undefined]) {
+        await expect(
+          withDEntryAccountFirstModelDispatch(
+            login,
+            {
+              ...target,
+              codex: { connectionId: randomUUID(), slot: 1, revision: '0' },
+            },
+            signal,
+            firstWrite,
+          ),
+        ).rejects.toMatchObject({ code: 'authorization_denied' });
+      }
       await revokeSession(logins[0]!.token);
       await expect(
-        withDEntryAccountBrowserModelDispatch(one, target, signal, firstWrite),
+        withDEntryAccountFirstModelDispatch(one, target, signal, firstWrite),
       ).rejects.toMatchObject({ code: 'authorization_denied' });
       await db`update allrice_employee_assignments set active=false
         where id=(select assignment_id from allrice_employee_instances where id=${address})`;
       await expect(
-        withDEntryAccountBrowserModelDispatch(two, target, signal, firstWrite),
+        withDEntryAccountFirstModelDispatch(two, target, signal, firstWrite),
       ).rejects.toMatchObject({ code: 'authorization_denied' });
       expect(firstWrite).toHaveBeenCalledTimes(2);
       await db`update allrice_employee_assignments set active=true

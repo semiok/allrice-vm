@@ -426,6 +426,9 @@ export function createMeteredTransport(options: {
         };
         const authority =
           await options.provider.assertDispatchCurrent?.(requestSignal);
+        // Preparation and intent are complete. Observe revocation during a
+        // slow connect, while the first write still has a separate grant check.
+        if (!refreshing) await options.observeModelDelivery?.(requestSignal);
         const scheduled =
           classification.kind === 'model' &&
           options.binding.native.scheduledMessageIds !== undefined;
@@ -534,7 +537,6 @@ export function createMeteredTransport(options: {
           response = await sending;
         } else {
           if (scheduled) throw new ModelGatewayError('UNSUPPORTED_UPSTREAM');
-          if (!refreshing) await options.observeModelDelivery?.(requestSignal);
           requestSignal.throwIfAborted();
           authority?.assertCurrent();
           dispatched = true;
