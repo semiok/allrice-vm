@@ -32,7 +32,6 @@ import {
   snapshotTitleTarget,
 } from '../d-entry/native-title.js';
 import { authorizeDEntryNativeInvocation } from '../d-entry/native-invocation.js';
-import { DEntryNativeUnavailable } from '../d-entry/native-owner.js';
 import {
   encodeResult,
   encodeScopedResult,
@@ -557,7 +556,19 @@ export function createProductionAccountCarrier(
               let release: (() => void) | undefined;
               try {
                 const count = activePreviews.get(key) ?? 0;
-                if (count >= 2) throw new DEntryNativeUnavailable();
+                if (count >= 2)
+                  return Response.json({
+                    type: 'server-response',
+                    rpcId,
+                    result: {
+                      ok: false,
+                      error: {
+                        code: 'gateway/unavailable',
+                        message: 'Preview capacity is busy. Retry shortly.',
+                        details: {},
+                      },
+                    },
+                  });
                 activePreviews.set(key, count + 1);
                 release = () => {
                   const remaining = (activePreviews.get(key) ?? 1) - 1;

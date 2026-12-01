@@ -67,7 +67,7 @@ export function accountPreviewPath(
   };
   if (baseFile === undefined) return resolve(cwd, path);
   const base = resolve(cwd, baseFile);
-  if (path.startsWith('/') || path.split('/')[0]?.includes(':')) throw deny();
+  if (path.startsWith('/') || /^[a-z][a-z0-9+.-]*:/iu.test(path)) throw deny();
   validateSpelling(path, true);
   const target = resolve(cwd, posix.join(posix.dirname(base.absolute), path));
   if (target.relative.split('/')[0] !== base.relative.split('/')[0])
@@ -97,8 +97,13 @@ export function accountPreviewRequest(
       range === undefined
         ? accountPreviewMaxBytes
         : (range.length ?? 2 * 1024 * 1024);
+    if (range !== undefined && length > 2 * 1024 * 1024)
+      throw new RemoteError(
+        'workspace-file/too-large',
+        'The requested byte window is too large.',
+        { path: args.path, limit: 2 * 1024 * 1024 },
+      );
     checkWindow(
-      method,
       offset,
       length,
       0,
@@ -121,7 +126,7 @@ export function accountPreviewRequest(
       .parse(payload.args);
     const offset = args.range.offset ?? 1;
     const length = args.range.limit ?? 5000;
-    checkWindow(method, offset, length, 1, 5000);
+    checkWindow(offset, length, 1, 5000);
     return {
       method,
       mode: 'text',
@@ -149,7 +154,6 @@ export function accountPreviewRequest(
 export type AccountPreviewRequest = ReturnType<typeof accountPreviewRequest>;
 
 function checkWindow(
-  method: PreviewEndpoint,
   offset: number,
   length: number,
   minimum: number,
@@ -163,11 +167,7 @@ function checkWindow(
     length > maximum ||
     !Number.isSafeInteger(offset + length)
   )
-    throw new RemoteError(
-      'gateway/arguments-invalid',
-      'Invalid preview window.',
-      { endpoint: method, field: 'range' },
-    );
+    throw new RemoteError('gateway/bad-request', 'Invalid preview window.', {});
 }
 
 const refusedSnapshot = z.discriminatedUnion('error', [
@@ -184,6 +184,35 @@ const snapshotHeader = z.strictObject({
   eof: z.boolean(),
   lines: z.int().min(0).max(5000),
 });
+
+export function assertAccountPreviewBaseFile(
+  data: Buffer | null,
+  path: string,
+) {
+  if (data === null)
+    throw new RemoteError('workspace-file/not-found', 'Base file not found.', {
+      path,
+    });
+  const separator = data.indexOf(10);
+  if (separator < 0 || separator > 512 || separator !== data.length - 1)
+    throw deny();
+  const header: unknown = JSON.parse(data.toString('utf8', 0, separator));
+  const refused = refusedSnapshot.safeParse(header);
+  if (refused.success) {
+    if (refused.data.error === 'too-large')
+      throw new RemoteError(
+        'workspace-file/too-large',
+        'Base file exceeds the preview limit.',
+        { path, limit: refused.data.limit },
+      );
+    throw new RemoteError(
+      'workspace-file/not-regular-file',
+      'Base path is not a regular file.',
+      { path, kind: refused.data.kind },
+    );
+  }
+  snapshotHeader.parse(header);
+}
 
 export function accountPreviewResult(
   rpcId: string,

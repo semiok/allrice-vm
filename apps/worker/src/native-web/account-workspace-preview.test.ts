@@ -1,6 +1,7 @@
 import { expect, it } from 'vitest';
 import {
   accountPreviewPath,
+  assertAccountPreviewBaseFile,
   accountPreviewRequest,
   accountPreviewResult,
 } from './account-workspace-preview.js';
@@ -100,4 +101,16 @@ it('uses 1-based native text pages and a shared freshness token for the captured
     data: frame(1, Buffer.from([0]), true, 1),
   }).json();
   expect(binary.result.error.code).toBe('workspace-file/not-text');
+});
+
+it('requires the actual regular base file receipt before resolving relative resources', () => {
+  expect(() =>
+    assertAccountPreviewBaseFile(frame(10, Buffer.alloc(0)), 'index.html'),
+  ).not.toThrow();
+  const denied = Buffer.from(
+    JSON.stringify({ error: 'not-regular-file', kind: 'symlink' }) + '\n',
+  );
+  expect(() => assertAccountPreviewBaseFile(denied, 'index.html')).toThrow(
+    'Base path is not a regular file.',
+  );
 });

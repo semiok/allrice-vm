@@ -418,8 +418,8 @@ it('admits large prompt envelopes while keeping the ordinary RPC budget', async 
 
 it('drops buffered preview bytes when the source authority is lost before publication', async (t) => {
   const f = await fixture(t);
-  const started = Promise.withResolvers<void>();
-  const permit = Promise.withResolvers<void>();
+  const started = deferred<void>();
+  const permit = deferred<void>();
   let authorized = true;
   const release = vi.fn();
   const reply = new Response(

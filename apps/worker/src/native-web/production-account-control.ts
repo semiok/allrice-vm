@@ -69,6 +69,7 @@ import {
 } from './launch.js';
 import {
   accountPreviewPath,
+  assertAccountPreviewBaseFile,
   type AccountPreviewRequest,
 } from './account-workspace-preview.js';
 import { openNativeWebOwner, type NativeWebOwner } from './owner.js';
@@ -1624,11 +1625,11 @@ export function createProductionStageAAccountControl(input: {
               (active) => assertExact(entry, active),
               signal,
             );
-          if (
-            path.baseRelative &&
-            (await read(path.baseRelative, 'stat', 0, 1)) === null
-          )
-            return null;
+          if (path.baseRelative)
+            assertAccountPreviewBaseFile(
+              await read(path.baseRelative, 'stat', 0, 1),
+              request.baseFile ?? path.baseRelative,
+            );
           const data = await read(
             path.relative,
             request.mode,
