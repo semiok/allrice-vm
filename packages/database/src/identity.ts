@@ -603,15 +603,15 @@ export async function readAuthenticatedSession(
   };
 }
 
-/** Worker ingress can record activity. Observation and read requests use the
- * same authorization checks without the activity write or denial audit. */
+/** Authentication is a read by default, including when a read is forwarded
+ * over an internal POST. Actual mutation paths may opt into activity. */
 export async function authenticateSession(
   token: string,
   tenant?: SessionTenant,
   expectedAccountKind?: 'employee',
-  options?: { recordActivity: false },
+  options?: { recordActivity: boolean },
 ): Promise<RequestContext | null> {
-  const record = options?.recordActivity !== false;
+  const record = options?.recordActivity === true;
   const context = await readAuthenticatedSession(
     token,
     tenant,

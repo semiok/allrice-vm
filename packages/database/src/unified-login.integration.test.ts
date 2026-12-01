@@ -133,7 +133,9 @@ integration('MET-161 unified account login (isolated PostgreSQL)', () => {
       const deadline = new AbortController();
       try {
         const context = await Promise.race([
-          authenticateSession(session.token, scope),
+          authenticateSession(session.token, scope, undefined, {
+            recordActivity: true,
+          }),
           delay(1_000, null, { signal: deadline.signal, ref: false }),
         ]);
         expect(context?.sessionId).toBe(session.id);
@@ -149,6 +151,14 @@ integration('MET-161 unified account login (isolated PostgreSQL)', () => {
     ).resolves.toMatchObject({
       sessionId: session.id,
     });
+    const [read] = await fixture.db<{ last_seen_at: Date }[]>`
+      select last_seen_at from allrice_sessions where id=${session.id}`;
+    expect(read?.last_seen_at).toEqual(original);
+    await expect(
+      authenticateSession(session.token, scope, undefined, {
+        recordActivity: true,
+      }),
+    ).resolves.toMatchObject({ sessionId: session.id });
     const [after] = await fixture.db<{ last_seen_at: Date }[]>`
       select last_seen_at from allrice_sessions where id=${session.id}`;
     expect(after!.last_seen_at.getTime()).toBeGreaterThan(original.getTime());

@@ -278,7 +278,7 @@ export function createDEntryAccountWorkbenchHandlers(
     org: string,
     workspace: string | undefined,
     signal: AbortSignal,
-    options?: { observe: true },
+    options?: { observe: true } | { recordActivity: true },
   ) {
     signal.throwIfAborted();
     const authenticated = await dependencies.authenticate(
@@ -288,7 +288,7 @@ export function createDEntryAccountWorkbenchHandlers(
         ...(workspace && { workspaceId: workspace }),
       },
       undefined,
-      options && { recordActivity: false },
+      options && { recordActivity: 'recordActivity' in options },
     );
     signal.throwIfAborted();
     if (
@@ -324,7 +324,10 @@ export function createDEntryAccountWorkbenchHandlers(
     )
       throw denied();
     const active = AbortSignal.any([signal, document.revoked]);
-    async function current(caller: AbortSignal, options?: { observe: true }) {
+    async function current(
+      caller: AbortSignal,
+      options?: { observe: true } | { recordActivity: true },
+    ) {
       const check = AbortSignal.any([active, caller]);
       check.throwIfAborted();
       if (dependencies.owner() !== owner) throw unavailable();
@@ -403,8 +406,8 @@ export function createDEntryAccountWorkbenchHandlers(
           accountId,
           AbortSignal.any([signal, AbortSignal.timeout(120_000)]),
         );
-        const login = await current(active);
         if (!document.uploadAttachment) throw denied();
+        const login = await current(active, { recordActivity: true });
         active.addEventListener('abort', cancelBody, { once: true });
         try {
           const receipt = await document.uploadAttachment(
