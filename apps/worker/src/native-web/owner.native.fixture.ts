@@ -323,6 +323,18 @@ export async function setupNativeWebFixture(
           )
             throw Error('Expected the production account Guest control module');
           control.name = pathToFileURL(managedShell).href;
+          const attachments = patch.find(
+            ({ id }: { id?: string }) => id === 'attachment-local',
+          );
+          if (
+            attachments?.name !==
+            'file:///run/allrice-stage-a/account-attachment-store.js'
+          )
+            throw Error('Expected the account attachment store');
+          attachments.name = new URL(
+            '../../dist/native-web/account-attachment-store.js',
+            import.meta.url,
+          ).href;
         }
         if (isolated.terminalIdleTimeoutMs !== undefined) {
           // The native activity hook supports zsh and Bash 4.4+, not

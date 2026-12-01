@@ -19,6 +19,9 @@ export function startEmployeeAccountWebEntry(
   const scope = window as Window & {
     __DSH_BOOT_READY__?: unknown;
     __DSH_TRANSPORT__?: AccountDocumentTransport['transport'];
+    __DSH_FILE_UPLOAD__?: {
+      fetch: NonNullable<AccountDocumentTransport['uploadAttachment']>;
+    };
   };
   workbench.signal.throwIfAborted();
   if (
@@ -27,7 +30,8 @@ export function startEmployeeAccountWebEntry(
     !container.isConnected ||
     scope.__DSH_BOOT_READY__ !== undefined ||
     scope.__ALLRICE_ACCOUNT_WORKBENCH__ ||
-    scope.__DSH_TRANSPORT__
+    scope.__DSH_TRANSPORT__ ||
+    scope.__DSH_FILE_UPLOAD__
   )
     throw Error(
       'Account workbench requires its own admitted top-level document',
@@ -35,12 +39,18 @@ export function startEmployeeAccountWebEntry(
 
   scope.__ALLRICE_ACCOUNT_WORKBENCH__ = workbench;
   scope.__DSH_TRANSPORT__ = profile.transport;
+  const upload = profile.uploadAttachment && {
+    fetch: profile.uploadAttachment,
+  };
+  if (upload) scope.__DSH_FILE_UPLOAD__ = upload;
   function release() {
     workbench.signal.removeEventListener('abort', revoke);
     if (scope.__ALLRICE_ACCOUNT_WORKBENCH__ === workbench)
       delete scope.__ALLRICE_ACCOUNT_WORKBENCH__;
     if (scope.__DSH_TRANSPORT__ === profile.transport)
       delete scope.__DSH_TRANSPORT__;
+    if (upload && scope.__DSH_FILE_UPLOAD__ === upload)
+      delete scope.__DSH_FILE_UPLOAD__;
   }
   function hideDocument() {
     // Native modal portals render into body, outside the AppFrame mount.

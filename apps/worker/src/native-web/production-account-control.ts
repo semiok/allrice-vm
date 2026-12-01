@@ -15,6 +15,7 @@ import {
   finishDEntryA2Write,
   getDatabase,
   hasUnsettledDEntryRootEffects,
+  lockDEntryA2AttachmentOperation,
   pinDEntryEmployeeSession,
   readContentPrincipal,
   readCurrentPersonVmWakeEmployee,
@@ -25,6 +26,7 @@ import {
   requireDEntryNativeIdentity,
   type DEntryAccountHostStore,
   type DEntryTaskClaim,
+  withDEntryBusinessAuthority,
 } from '@allrice/database';
 import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
 import {
@@ -106,6 +108,15 @@ const reverseRequest = z.discriminatedUnion('command', [
     generation: z.uuid(),
     args: reverseWriteArgs,
   }),
+  z.strictObject({
+    command: z.enum([
+      'begin-attachment',
+      'publish-attachment',
+      'finish-attachment',
+    ]),
+    generation: z.uuid(),
+    args: reverseWriteArgs,
+  }),
 ]);
 type WebGuest = Awaited<
   ReturnType<MicrosandboxPersonVm['openAccountWebGuest']>
@@ -152,6 +163,17 @@ export function createProductionStageAAccountControl(input: {
   ): Promise<NativeWebModelAdapter>;
 }) {
   const entries = new Map<string, Entry>();
+  const uploads = new Map<
+    string,
+    {
+      entry: Entry;
+      sessionId: string;
+      context: RequestContext;
+      lifetime: AbortSignal;
+      settling: boolean;
+      begin?: Promise<void>;
+    }
+  >();
 
   async function assertPhysical(binding: PersonVmBinding, signal: AbortSignal) {
     signal.throwIfAborted();
@@ -217,6 +239,25 @@ export function createProductionStageAAccountControl(input: {
       readCurrentPersonVmWakeEmployee(tx, entry.host, row.employeeInstanceId),
     );
     return employee?.workspaceId === row.workspaceId ? origin : null;
+  }
+
+  function withAttachmentAuthority<T>(
+    entry: Entry,
+    context: RequestContext,
+    sessionId: string,
+    signal: AbortSignal,
+    apply: Parameters<typeof withDEntryBusinessAuthority<T>>[2],
+  ) {
+    return withDEntryBusinessAuthority(
+      {
+        address: address(entry, sessionId),
+        host: entry.host,
+        source: { kind: 'human', context },
+      },
+      signal,
+      apply,
+      (run) => input.store.withWriter(entry.host, ({ tx }) => run(tx)),
+    );
   }
 
   async function call(
@@ -491,6 +532,8 @@ export function createProductionStageAAccountControl(input: {
           throw new AggregateError(failures, 'D_ENTRY_ACCOUNT_GUEST_UNJOINED');
         if (entries.get(entry.host.personId) === entry)
           entries.delete(entry.host.personId);
+        for (const [id, grant] of uploads)
+          if (grant.entry === entry) uploads.delete(id);
       })();
     }
     await entry.retiring;
@@ -775,6 +818,54 @@ export function createProductionStageAAccountControl(input: {
         if (task.source !== 'prompt' || !task.attempt || !owner.modelAdapterId)
           throw unavailable();
         const binding = await taskOrigin(entry, task);
+        const prompt = TYPERT_REMOTE.methods['session/prompt']
+          .input({ strict: true })
+          .create()
+          .parse(task.input);
+        const files = prompt.request.content.filter(
+          (part) => part.type === 'file',
+        );
+        if (files.length) {
+          const receipts = [
+            ...new Set(files.map(({ receiptId }) => receiptId)),
+          ];
+          // Native staged receipts are one-use and live-Session scoped. Loss
+          // during queueing requires a fresh upload. No prompt was dispatched.
+          let staged = true;
+          let retryable = false;
+          try {
+            // Bound each control request without limiting the native prompt
+            // to one batch of attachments.
+            for (let offset = 0; offset < receipts.length; offset += 32) {
+              staged = z.boolean().parse(
+                await call(
+                  entry,
+                  'has-attachment-receipts',
+                  {
+                    id: binding.nativeSessionId,
+                    receipts: receipts.slice(offset, offset + 32),
+                  },
+                  signal,
+                ),
+              );
+              if (!staged) break;
+            }
+          } catch {
+            // The read cannot have offered anything to the native inbox.
+            // Preserve the ticket for the existing A4 delayed retry.
+            staged = false;
+            retryable = true;
+          }
+          if (!staged) {
+            return {
+              kind: 'not-accepted',
+              executionId: task.id,
+              attemptId: task.attempt.attemptId,
+              receiptId: randomUUID(),
+              retryable,
+            };
+          }
+        }
         const scopeId = randomUUID();
         const instance = owner.acquirePrincipal(
           {
@@ -817,10 +908,7 @@ export function createProductionStageAAccountControl(input: {
               {
                 endpoint: 'session/prompt',
                 scopeId,
-                args: TYPERT_REMOTE.methods['session/prompt']
-                  .input({ strict: true })
-                  .create()
-                  .parse(task.input),
+                args: prompt,
               },
               signal,
             );
@@ -1046,7 +1134,9 @@ export function createProductionStageAAccountControl(input: {
       );
       const job = entry.job;
       if (!job || body.generation !== entry.host.generation) throw denied();
-      const finishing = body.command === 'finish-a2-write';
+      const finishing =
+        body.command === 'finish-a2-write' ||
+        body.command === 'finish-attachment';
       const verify = async (active: AbortSignal) => {
         if (!finishing) return assertExact(entry, active, true);
         // Receipt-only access survives business freeze and Host retirement
@@ -1074,17 +1164,92 @@ export function createProductionStageAAccountControl(input: {
         assertCurrent: verify,
         async dispatch(response, active) {
           await verify(active);
-          if (body.command === 'finish-a2-write') {
-            await getDatabase().begin((tx) =>
-              finishDEntryA2Write(
-                tx,
-                entry.host,
-                job.jobId,
-                body.args.id,
-                body.args.operationId,
-              ),
-            );
+          if (
+            body.command === 'finish-a2-write' ||
+            body.command === 'finish-attachment'
+          ) {
+            const attachment = body.command === 'finish-attachment';
+            const grant = uploads.get(body.args.operationId);
+            if (attachment && grant) {
+              if (grant.entry !== entry || grant.sessionId !== id)
+                throw denied();
+              grant.settling = true;
+              if (grant.begin) {
+                await Promise.allSettled([grant.begin]);
+                await getDatabase().begin((tx) =>
+                  finishDEntryA2Write(
+                    tx,
+                    entry.host,
+                    job.jobId,
+                    id,
+                    body.args.operationId,
+                    'possibly-committed',
+                  ),
+                );
+              }
+              uploads.delete(body.args.operationId);
+            } else if (!attachment) {
+              if (grant) throw denied();
+              await getDatabase().begin((tx) =>
+                finishDEntryA2Write(
+                  tx,
+                  entry.host,
+                  job.jobId,
+                  id,
+                  body.args.operationId,
+                ),
+              );
+            }
             active.throwIfAborted();
+            response.writeHead(204).end();
+            return;
+          }
+          if (
+            body.command === 'begin-attachment' ||
+            body.command === 'publish-attachment'
+          ) {
+            const { operationId } = body.args;
+            const grant = uploads.get(operationId);
+            if (
+              !grant ||
+              grant.settling ||
+              grant.entry !== entry ||
+              grant.sessionId !== id
+            )
+              throw denied();
+            const upload = AbortSignal.any([active, grant.lifetime]);
+            const register = body.command === 'begin-attachment';
+            if (register && grant.begin) throw denied();
+            if (!register) {
+              if (!grant.begin) throw denied();
+              await grant.begin;
+            }
+            const authorized = withAttachmentAuthority(
+              entry,
+              grant.context,
+              id,
+              upload,
+              async ({ origin }, tx) => {
+                upload.throwIfAborted();
+                if (grant.settling) throw denied();
+                if (register) {
+                  await lockDEntryA2AttachmentOperation(tx, operationId);
+                  upload.throwIfAborted();
+                  await recordDEntryA2Write(
+                    tx,
+                    entry.host,
+                    job.jobId,
+                    origin.session,
+                    operationId,
+                  );
+                } else {
+                  await assertDEntryA2WriteOpen(tx, origin.session);
+                }
+              },
+            );
+            if (register) grant.begin = authorized;
+            await authorized;
+            await verify(upload);
             response.writeHead(204).end();
             return;
           }
@@ -1092,6 +1257,7 @@ export function createProductionStageAAccountControl(input: {
           if (!latest) throw denied();
           let value = latest.binding;
           if (body.command === 'begin-a2-write') {
+            if (uploads.has(body.args.operationId)) throw denied();
             await input.store.withWriter(entry.host, ({ tx }) =>
               recordDEntryA2Write(
                 tx,
@@ -1350,6 +1516,55 @@ export function createProductionStageAAccountControl(input: {
         revoked: guest.revoked,
         sessions: guest.sessions,
         employeeWorkspace: guest.employeeWorkspace,
+        async assertAttachmentAccess(
+          context: RequestContext,
+          rootSessionId: string,
+          signal: AbortSignal,
+        ) {
+          await assertCurrent(context, signal);
+          await withAttachmentAuthority(
+            entry,
+            context,
+            rootSessionId,
+            signal,
+            async ({ origin }, tx) => {
+              await assertDEntryA2WriteOpen(tx, origin.session);
+            },
+          );
+          await assertCurrent(context, signal);
+        },
+        async uploadAttachment(
+          context: RequestContext,
+          request: { sessionId: string; name?: string | undefined },
+          body: AsyncIterable<Uint8Array>,
+          signal: AbortSignal,
+        ) {
+          await assertCurrent(context, signal);
+          const operationId = randomUUID();
+          const grant: NonNullable<ReturnType<typeof uploads.get>> = {
+            entry,
+            context,
+            sessionId: request.sessionId,
+            lifetime: signal,
+            settling: false,
+          };
+          uploads.set(operationId, grant);
+          try {
+            return await owner.uploadAccountAttachment(
+              entry.secret,
+              { ...request, operationId },
+              body,
+              (active) => assertExact(entry, active),
+              signal,
+            );
+          } finally {
+            grant.settling = true;
+            // Keep the grant until registration commits or fails. A receipt
+            // can race the original caller losing its HTTP connection.
+            if (grant.begin) await Promise.allSettled([grant.begin]);
+            else uploads.delete(operationId);
+          }
+        },
         task: taskRuntime(entry, guest, owner),
         assertCurrent,
       };

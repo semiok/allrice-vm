@@ -1080,6 +1080,22 @@ export async function openNativeWebOwner(input: {
       controlReady: () => ready && !signal.aborted,
       /** The Worker first proves a newer revision under current authority.
        * Join old scoped invocations before sampling work for replacement. */
+      uploadAccountAttachment(
+        secret: string,
+        request: {
+          sessionId: string;
+          operationId: string;
+          name?: string | undefined;
+        },
+        bytes: AsyncIterable<Uint8Array>,
+        assertCurrent: (signal: AbortSignal) => Promise<void>,
+        caller: AbortSignal,
+      ) {
+        if (!input.account) throw new PersonVmError('AUTHORIZATION_DENIED');
+        return readCurrent(caller, assertCurrent, (current) =>
+          transport.uploadAccountAttachment(secret, request, bytes, current),
+        );
+      },
       readAccountControl(
         secret: string,
         body: string,

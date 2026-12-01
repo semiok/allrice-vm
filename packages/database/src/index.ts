@@ -18,6 +18,7 @@ export * from './d-entry-admission.ts';
 export {
   assertDEntryA2WriteOpen,
   finishDEntryA2Write,
+  lockDEntryA2AttachmentOperation,
   hasUnfinishedDEntryA2Writes,
   recordDEntryA2Write,
   requireDEntryA2RevocationDrain,
