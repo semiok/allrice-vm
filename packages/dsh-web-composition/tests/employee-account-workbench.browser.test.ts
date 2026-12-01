@@ -1254,7 +1254,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const guestSessions = async () =>
             z
               .object({ items: z.array(z.object({ sessionId: z.string() })) })
-              .parse(await guestRpc('session/list', { request: {} }))
+              .parse(await guestRpc('session/list', { _request: {} }))
               .items.map(({ sessionId }) => sessionId)
               .sort();
           const originalGuestSessions = await guestSessions();
