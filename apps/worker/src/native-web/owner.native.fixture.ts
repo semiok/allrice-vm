@@ -211,7 +211,7 @@ export async function setupNativeWebFixture(
     release,
     head,
     undefined,
-    !isolated?.accountHost,
+    true,
     isolated?.accountHost ? accountNativeProfileRestrictions : [],
   );
   const artifact = await readFile(join(release, 'artifact.json'));
@@ -323,6 +323,18 @@ export async function setupNativeWebFixture(
           )
             throw Error('Expected the production account Guest control module');
           control.name = pathToFileURL(managedShell).href;
+          const subprocess = patch.find(
+            ({ id }: { id?: string }) => id === 'subprocess',
+          );
+          if (
+            subprocess?.name !==
+            'file:///run/allrice-stage-a/account-terminal-provider.js'
+          )
+            throw Error(
+              'Expected the A2 subprocess provider in a production account launch',
+            );
+          subprocess.name = '@deepseek-ai/dsh-subprocess-local';
+          delete subprocess.config;
           const attachments = patch.find(
             ({ id }: { id?: string }) => id === 'attachment-local',
           );

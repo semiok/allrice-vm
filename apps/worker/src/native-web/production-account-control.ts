@@ -103,12 +103,12 @@ const reverseRequest = z.discriminatedUnion('command', [
     args: z.strictObject({ parent: nativeId, id: nativeId }),
   }),
   z.strictObject({
-    command: z.literal('begin-a2-write'),
+    command: z.enum(['begin-a2-write', 'begin-terminal-a2-write']),
     generation: z.uuid(),
     args: reverseWriteArgs,
   }),
   z.strictObject({
-    command: z.literal('finish-a2-write'),
+    command: z.enum(['finish-a2-write', 'discard-terminal-a2-write']),
     generation: z.uuid(),
     args: reverseWriteArgs,
   }),
@@ -147,6 +147,10 @@ type Entry = {
   model?: Awaited<ReturnType<ProductionAccountModelOwner['currentModel']>>;
   tasks?: ReturnType<typeof createAccountTaskRuntime>;
   retiring?: Promise<void>;
+  terminalAdmission?: {
+    pending: Map<string, Promise<void>>;
+    discarded: Set<string>;
+  };
 };
 
 export function createProductionStageAAccountControl(input: {
@@ -158,6 +162,7 @@ export function createProductionStageAAccountControl(input: {
     publicOrigin: string;
     cliPath: string;
     startupTimeoutMs: number;
+    terminalEnabled: boolean;
     cleanupTimeoutMs: number;
   };
   prepareGuestModelAdapter(
@@ -598,6 +603,7 @@ export function createProductionStageAAccountControl(input: {
             workdir: '/work/employees/' + current.employeeInstanceId,
             cliPath: configuration.cliPath,
             startupTimeoutMs: configuration.startupTimeoutMs,
+            terminalEnabled: configuration.terminalEnabled,
             principalProfile: current,
             account: {
               host,
@@ -1134,6 +1140,7 @@ export function createProductionStageAAccountControl(input: {
       if (!job || body.generation !== entry.host.generation) throw denied();
       const finishing =
         body.command === 'finish-a2-write' ||
+        body.command === 'discard-terminal-a2-write' ||
         body.command === 'finish-attachment';
       const verify = async (active: AbortSignal) => {
         if (!finishing) return assertExact(entry, active, true);
@@ -1162,6 +1169,29 @@ export function createProductionStageAAccountControl(input: {
         assertCurrent: verify,
         async dispatch(response, active) {
           await verify(active);
+          if (body.command === 'discard-terminal-a2-write') {
+            const { operationId } = body.args;
+            const terminals = (entry.terminalAdmission ??= {
+              pending: new Map(),
+              discarded: new Set(),
+            });
+            terminals.discarded.add(operationId);
+            const pending = terminals.pending.get(operationId);
+            if (pending) await Promise.allSettled([pending]);
+            await getDatabase().begin((tx) =>
+              finishDEntryA2Write(
+                tx,
+                entry.host,
+                job.jobId,
+                id,
+                operationId,
+                'possibly-committed',
+              ),
+            );
+            active.throwIfAborted();
+            response.writeHead(204).end();
+            return;
+          }
           if (
             body.command === 'finish-a2-write' ||
             body.command === 'finish-attachment'
@@ -1254,6 +1284,41 @@ export function createProductionStageAAccountControl(input: {
           const latest = await currentOrigin(entry, id);
           if (!latest) throw denied();
           let value = latest.binding;
+          if (body.command === 'begin-terminal-a2-write') {
+            const { operationId } = body.args;
+            const terminals = (entry.terminalAdmission ??= {
+              pending: new Map(),
+              discarded: new Set(),
+            });
+            if (
+              uploads.has(operationId) ||
+              terminals.pending.has(operationId) ||
+              terminals.discarded.has(operationId) ||
+              terminals.discarded.size >= 1024
+            )
+              throw denied();
+            const begin = input.store.withWriter(entry.host, async ({ tx }) => {
+              active.throwIfAborted();
+              if (terminals.discarded.has(operationId)) throw denied();
+              await recordDEntryA2Write(
+                tx,
+                entry.host,
+                job.jobId,
+                value,
+                operationId,
+              );
+            });
+            terminals.pending.set(operationId, begin);
+            try {
+              await begin;
+              await verify(active);
+              if (terminals.discarded.has(operationId)) throw denied();
+              response.writeHead(204).end();
+            } finally {
+              terminals.pending.delete(operationId);
+            }
+            return;
+          }
           if (body.command === 'begin-a2-write') {
             if (uploads.has(body.args.operationId)) throw denied();
             await input.store.withWriter(entry.host, ({ tx }) =>

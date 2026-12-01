@@ -250,7 +250,13 @@ export function createProductionAccountCarrier(
 ): OpenAccountNativeCarrier {
   const terminalScopes = new Map<
     string,
-    Promise<{ scope: DEntryPrincipalControlScope; scopeId: string }>
+    Promise<{
+      scope: DEntryPrincipalControlScope;
+      scopeId: string;
+      operations: number;
+      revision: number;
+      close(): Promise<void>;
+    }>
   >();
   return async (input) => {
     const native = await openNativeDocument(input);
@@ -397,17 +403,24 @@ export function createProductionAccountCarrier(
       return target;
     }
 
-    function terminalScope(
+    function terminalKey(
       context: RequestContext,
       target: Awaited<ReturnType<typeof authorizeTerminal>>,
     ) {
-      const { proof } = target;
-      const key = JSON.stringify([
+      return JSON.stringify([
         native.host.generation,
         context.sessionId,
         target.nativeSessionId,
         target.bindingRef,
       ]);
+    }
+
+    function terminalScope(
+      context: RequestContext,
+      target: Awaited<ReturnType<typeof authorizeTerminal>>,
+    ) {
+      const { proof } = target;
+      const key = terminalKey(context, target);
       const existing = terminalScopes.get(key);
       if (existing) return existing;
       let fresh = false;
@@ -473,7 +486,7 @@ export function createProductionAccountCarrier(
           scope.revoked.addEventListener('abort', lost, { once: true });
           authority.revoked.throwIfAborted();
           scope.revoked.throwIfAborted();
-          return { scope, scopeId };
+          return { scope, scopeId, operations: 0, revision: 0, close };
         } catch (error) {
           await close();
           throw error;
@@ -682,16 +695,52 @@ export function createProductionAccountCarrier(
                   await authorizeTerminal(context, sessionId, active);
                   return encodeResult(rpcId, result.value, result.attachments);
                 };
-                if (method === 'terminal/create') {
-                  const { scope, scopeId } = await terminalScope(
-                    context,
-                    target,
-                  );
-                  return await invoke(
-                    scope,
-                    scopeId,
-                    AbortSignal.any([signal, scope.revoked]),
-                  );
+                const owner =
+                  method === 'terminal/create'
+                    ? terminalScope(context, target)
+                    : method === 'terminal/close'
+                      ? terminalScopes.get(terminalKey(context, target))
+                      : undefined;
+                if (owner) {
+                  const record = await owner;
+                  const { scope, scopeId } = record;
+                  const active = AbortSignal.any([signal, scope.revoked]);
+                  record.operations++;
+                  record.revision++;
+                  try {
+                    return await invoke(scope, scopeId, active);
+                  } finally {
+                    record.operations--;
+                    if (!record.operations && !active.aborted) {
+                      const revision = record.revision;
+                      try {
+                        const listed = await scope.invokePage(
+                          {
+                            kind: 'page',
+                            scopeId,
+                            endpoint: 'terminal/list',
+                            args: { sessionId },
+                          },
+                          active,
+                        );
+                        if (
+                          Array.isArray(listed.value) &&
+                          !listed.value.length &&
+                          record.operations === 0 &&
+                          record.revision === revision
+                        ) {
+                          // Close marks the scope closed synchronously before
+                          // joining native resources. No new input is admitted.
+                          await record.close();
+                        }
+                      } catch {
+                        if (!active.aborted)
+                          console.warn(
+                            '[d-entry-terminal] account terminal inventory unavailable',
+                          );
+                      }
+                    }
+                  }
                 }
                 return await use(context, target.proof, signal, invoke);
               } catch (error) {

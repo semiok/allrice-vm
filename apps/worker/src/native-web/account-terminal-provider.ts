@@ -17,6 +17,7 @@ type TerminalBroker = {
   authorize(id: string, cwd: string, signal: AbortSignal): Promise<void>;
   register(id: string, operationId: string, signal: AbortSignal): Promise<void>;
   finish(id: string, operationId: string): Promise<void>;
+  discard(id: string, operationId: string): Promise<void>;
 };
 const brokers = new WeakMap<Context, TerminalBroker>();
 const denied = () => Error('D_ENTRY_ACCOUNT_TERMINAL_DENIED');
@@ -60,7 +61,14 @@ export async function spawnAccountTerminal(
     await broker.authorize(id, spec.cwd, signal);
     // Register before Guest dispatch. Ambiguous registrations stay in PG
     // until the verified owner retires or a confirmed join settles them.
-    await broker.register(id, operationId, signal);
+    try {
+      await broker.register(id, operationId, signal);
+    } catch (error) {
+      // This path never crossed the A2 spawn boundary. The Worker joins
+      // any in-flight registration before acknowledging discard.
+      await broker.discard(id, operationId);
+      throw error;
+    }
     const settle = () => broker.finish(id, operationId);
     const execution = await broker.guest.run(
       id,
@@ -71,13 +79,17 @@ export async function spawnAccountTerminal(
     const output = Readable.from(execution.stdout, { objectMode: false });
     const diagnostics = (async () => {
       for await (const chunk of execution.stderr) void chunk;
-    })();
+    })().then(
+      () => ({}),
+      (failure: unknown) => ({ failure }),
+    );
+    let joined = false;
     const done = (async () => {
       const result = await execution.done;
-      const [drained] = await Promise.allSettled([diagnostics]);
+      const drained = await diagnostics;
       await settle();
-      if (!result.revoked && drained.status === 'rejected')
-        throw drained.reason;
+      joined = true;
+      if (!result.revoked && 'failure' in drained) throw drained.failure;
       return { exitCode: result.code, signal: result.signal };
     })();
     void done.catch(() => {});
@@ -118,7 +130,10 @@ export async function spawnAccountTerminal(
       },
       async inspectActivity() {
         // The A2 broker observes a namespace join, not Bash prompt state.
-        return { state: 'unknown', revision };
+        return {
+          state: joined ? 'idle' : 'unknown',
+          revision: revision + Number(joined),
+        };
       },
       async signalForeground() {
         throw denied();

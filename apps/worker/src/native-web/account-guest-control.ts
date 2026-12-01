@@ -29,6 +29,8 @@ import type AccountAttachmentStore from './account-attachment-store.js';
 type WriteCommand =
   | 'begin-a2-write'
   | 'finish-a2-write'
+  | 'begin-terminal-a2-write'
+  | 'discard-terminal-a2-write'
   | 'begin-attachment'
   | 'publish-attachment'
   | 'finish-attachment';
@@ -200,7 +202,9 @@ export async function apply(ctx: Context, config: Configuration) {
   ) {
     // A2 joins still need to settle the original receipt during retirement.
     const active =
-      command === 'finish-a2-write' || command === 'finish-attachment'
+      command === 'finish-a2-write' ||
+      command === 'finish-attachment' ||
+      command === 'discard-terminal-a2-write'
         ? signal
         : AbortSignal.any([signal, closing.signal]);
     active.throwIfAborted();
@@ -295,7 +299,14 @@ export async function apply(ctx: Context, config: Configuration) {
       assertNativeEmployeeAgent(ctx, agent, origin.binding);
     },
     register(id, operationId, signal) {
-      return observeWrite('begin-a2-write', id, operationId, signal);
+      return observeWrite('begin-terminal-a2-write', id, operationId, signal);
+    },
+    discard(id, operationId) {
+      return submitAccountWriteReceipt(
+        (signal) =>
+          observeWrite('discard-terminal-a2-write', id, operationId, signal),
+        closing.signal,
+      );
     },
     finish(id, operationId) {
       return submitAccountWriteReceipt(

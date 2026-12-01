@@ -1894,7 +1894,20 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await editor(roots[0]!).focus();
           await page.evaluate(() => window.__a6Observed!.openTerminal());
           const terminal = page.locator('.xterm-helper-textarea');
-          await terminal.waitFor({ state: 'attached' });
+          await terminal
+            .waitFor({ state: 'attached' })
+            .catch(async (cause: unknown) => {
+              throw new Error(
+                JSON.stringify({
+                  ui: await page.locator('body').ariaSnapshot(),
+                  nativeTerminalRequests: sendNativeRpc.mock.calls
+                    .filter(([call]) => call.endpoint.startsWith('terminal/'))
+                    .map(([call]) => call.endpoint),
+                  nativeTerminalErrors: errors.slice(-10),
+                }),
+                { cause },
+              );
+            });
           await terminal.focus();
           await page.keyboard.type("ls; printf 'TERMINAL_%s\\n' APPLIED");
           await page.keyboard.press('Enter');
