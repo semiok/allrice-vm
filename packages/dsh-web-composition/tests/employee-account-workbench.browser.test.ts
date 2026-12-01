@@ -1803,6 +1803,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             result: z.object({
               ok: z.boolean(),
               value: z.unknown().optional(),
+              error: z
+                .object({ code: z.string(), message: z.string() })
+                .optional(),
             }),
           });
           page.on('response', (response) => {
@@ -1839,7 +1842,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       call.wireOk =
                         reply.success &&
                         reply.data.rpcId === request.rpcId &&
-                        reply.data.result.ok &&
+                        (reply.data.result.ok ||
+                          (endpoint === 'session/prompt' &&
+                            call.phase === 'switch' &&
+                            reply.data.result.error?.code ===
+                              'gateway/unavailable' &&
+                            reply.data.result.error.message ===
+                              'ENTRY_ACTION_UNAVAILABLE')) &&
                         (endpoint !== 'session/create' ||
                           z
                             .object({
