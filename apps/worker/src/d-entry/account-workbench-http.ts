@@ -656,7 +656,7 @@ export function createDEntryAccountWorkbenchHandlers(
     ) => track(upgrade(request, socket, head, stopping)),
     async close() {
       closing.abort();
-      for (const peer of peers.values()) peer.terminate();
+      for (const peer of wss.clients) peer.terminate();
       await Promise.allSettled([...pending]);
       await new Promise<void>((resolve) => wss.close(() => resolve()));
     },

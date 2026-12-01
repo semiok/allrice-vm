@@ -132,6 +132,7 @@ async function fixture(t: {
     revoke,
     rpc,
     authenticate,
+    shutdown: () => route.close(),
     setMux: (next: DEntryAccountDocument['mux']) => {
       mux = next;
     },
@@ -269,4 +270,33 @@ it('closes an idle carrier as signed out after its observed login is withdrawn',
     recordActivity: false,
   });
   expect((await closed)[0]).toBe(4401);
+});
+
+it('joins transport shutdown even if a signed-out peer has paused its close handshake', async (t) => {
+  const f = await fixture(t);
+  let socket!: Parameters<DEntryAccountDocument['mux']>[0];
+  f.setMux(async (bridge) => {
+    socket = bridge;
+    for await (const message of bridge.incoming) expect(message).toBeDefined();
+  });
+  const peer = f.connect();
+  await once(peer, 'message');
+  await vi.waitFor(() => expect(socket).toBeDefined());
+  peer.pause();
+  try {
+    f.authenticate.mockResolvedValue(null);
+    await expect(
+      socket.current(socket.signal, { observe: true }),
+    ).rejects.toMatchObject({
+      code: 'authentication_required',
+    });
+    await vi.waitFor(() =>
+      expect(f.setConnected.mock.calls).toEqual([[true], [false]]),
+    );
+    const startedAt = performance.now();
+    await f.shutdown();
+    expect(performance.now() - startedAt).toBeLessThan(1000);
+  } finally {
+    peer.terminate();
+  }
 });

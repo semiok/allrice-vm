@@ -717,8 +717,21 @@ export function createModelGateway(options: {
               }
             : undefined,
         );
-        await assertCurrent(signal);
-        await send(response, terminalReply, signal);
+        // Observation joined before admission released. Bound the fresh
+        // terminal check so an earlier SQL fact cannot authorize a late frame
+        // across a stalled Guest/route read.
+        const terminalBudgetMs = 950;
+        const terminalStartedAt = performance.now();
+        const terminalSignal = ownedDelivery
+          ? AbortSignal.any([signal, AbortSignal.timeout(terminalBudgetMs)])
+          : signal;
+        await assertCurrent(terminalSignal);
+        if (
+          ownedDelivery &&
+          performance.now() - terminalStartedAt >= terminalBudgetMs
+        )
+          throw new ModelGatewayError('AUTHORIZATION_DENIED');
+        await send(response, terminalReply, terminalSignal);
         response.end();
       } catch (error) {
         controller.abort(error);
