@@ -10,10 +10,12 @@ import {
   assertDEntryCutoverOpen,
   createDEntryTaskQueue,
   DataAccessError,
+  databaseErrorCode,
   DEntryAccountHostFenceError,
   type createDEntryAccountHostStore,
 } from '@allrice/database';
 import { DEntryTaskEnqueueSchema } from '@allrice/contracts';
+import { PersonVmError } from '@allrice/person-vm';
 import { clientRequestSchema } from '@deepseek-ai/dsh-client-connection';
 import { z } from 'zod';
 import { parseDEntryNativeInvocation } from '../d-entry/native-invocation.js';
@@ -29,9 +31,26 @@ const prompt = z.object({
   sessionId: z.string().min(1),
 });
 
+export function accountTaskDatabaseUnavailable(error: unknown) {
+  const code = databaseErrorCode(error);
+  return (
+    code?.startsWith('08') ||
+    code?.startsWith('CONNECTION_') ||
+    [
+      '57P01',
+      '57P02',
+      '57P03',
+      'CONNECT_TIMEOUT',
+      'ECONNREFUSED',
+      'ECONNRESET',
+      'EPIPE',
+    ].includes(code ?? '')
+  );
+}
+
 type NativeTaskPorts = Omit<
   Parameters<typeof createEmployeeTaskDispatcher>[0],
-  'host' | 'queue' | 'lifetime' | 'scheduleAuthority'
+  'host' | 'queue' | 'lifetime' | 'scheduleAuthority' | 'onUncertainDispatch'
 >;
 
 /** One dispatcher per authenticated A3 generation. The Guest supplies native
@@ -78,8 +97,20 @@ export function createAccountTaskRuntime(input: {
     host: input.host,
     lifetime,
     queue,
+    onUncertainDispatch(task, error) {
+      // The durable attempt still holds its slot. Keep the dispatcher alive
+      // to observe its receipt and process other eligible work.
+      console.warn('[person-vm] account task dispatch unconfirmed', {
+        executionId: task.id,
+        code:
+          error instanceof PersonVmError
+            ? error.code
+            : 'NATIVE_DISPATCH_FAILED',
+      });
+    },
   });
   const done = (async () => {
+    let databaseUnavailable = false;
     try {
       while (!lifetime.aborted) {
         try {
@@ -90,10 +121,22 @@ export function createAccountTaskRuntime(input: {
             await dispatcher.observeRunning(lifetime);
             await delay(200, undefined, { signal: lifetime, ref: false });
           }
+          databaseUnavailable = false;
         } catch (error) {
           // An idle inspection owns the physical lease before dispatch. It
           // can withdraw without retiring this native generation.
           if (error instanceof DEntryAccountHostFenceError) {
+            await delay(200, undefined, { signal: lifetime, ref: false });
+            continue;
+          }
+          if (accountTaskDatabaseUnavailable(error)) {
+            if (!databaseUnavailable)
+              console.warn('[person-vm] account task database unavailable', {
+                code: databaseErrorCode(error),
+              });
+            databaseUnavailable = true;
+            // Renew neither quota nor native effects while PG is unavailable.
+            // The next pass reads the durable attempt before dispatching.
             await delay(200, undefined, { signal: lifetime, ref: false });
             continue;
           }
@@ -110,7 +153,7 @@ export function createAccountTaskRuntime(input: {
       if (!lifetime.aborted) throw error;
     }
   })();
-  void done.catch((error: unknown) => closing.abort(error));
+  const joined = done.catch((error: unknown) => closing.abort(error));
 
   function address(sessionId: string) {
     const { organizationId, personId, vmId } = input.host;
@@ -124,7 +167,9 @@ export function createAccountTaskRuntime(input: {
     finish: dispatcher.finish,
     async close() {
       closing.abort();
-      await done;
+      // The failed dispatcher stays revoked. Its outcome is not a pending
+      // operation, and the exact owner still joins its native resources.
+      await joined;
     },
     enqueueSchedule(
       sessionId: string,
