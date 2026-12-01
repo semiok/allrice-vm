@@ -2331,6 +2331,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               enabled: true,
               revision: 1,
             });
+            await nativeTeam.click();
+            const panel = page.getByRole('dialog', {
+              name: /智能体团队|Agent Team/,
+            });
+            await panel.waitFor();
+            await page.keyboard.press('Escape');
+            await panel.waitFor({ state: 'hidden' });
             expect(sockets).toEqual(['/api/v1/d-entry/account-mux']);
             await antToggle.click();
             await nativeTeam.waitFor({ state: 'hidden' });

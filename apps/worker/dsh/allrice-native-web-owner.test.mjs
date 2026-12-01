@@ -403,31 +403,42 @@ it.each(['team', 'ordinary'])(
   },
 );
 
-it('attributes a native Team relay that wakes its Lead to the original prompt', () => {
-  const f = fixture();
-  const lead = f.agent('lead');
-  f.openRoot(lead, 1, 'origin');
-  const child = f.createChild(lead, 'teammate');
-  f.teams.set(lead, { role: 'lead', root: lead });
-  f.teams.set(child, { role: 'teammate', root: lead });
-  f.teamRelays.add(child.id + ':' + lead.id);
-  f.emit('subagent/start', { id: child.id, runId: 'team', local: true });
-  expect(f.antBusy(lead.id)).toMatchObject({ busy: true });
-  f.append(lead, 'turn/end', { turn: 1 });
-  f.append(lead, 'turn/start', { turn: 2 });
-  f.input(lead, relay('team-wake', child), 2);
-  expect(f.proof(lead, 2)).toEqual({
-    turn: 2,
-    delegated: true,
-    ids: ['origin'],
-    inherited: ['origin'],
-    teamRelay: true,
-  });
-  f.dispose(child);
-  expect(f.antBusy(lead.id)).toMatchObject({ busy: true });
-  f.emit('subagent/end', { id: child.id, runId: 'team', local: true });
-  expect(f.antBusy(lead.id)).toEqual({ busy: false, revision: 2 });
-});
+it.each(['completed', 'error'])(
+  'attributes a native Team relay that wakes its Lead to the original prompt and tracks %s teardown',
+  (stopReason) => {
+    const f = fixture();
+    const lead = f.agent('lead');
+    f.openRoot(lead, 1, 'origin');
+    const child = f.createChild(lead, 'teammate');
+    f.teams.set(lead, { role: 'lead', root: lead });
+    f.teams.set(child, { role: 'teammate', root: lead });
+    f.teamRelays.add(child.id + ':' + lead.id);
+    f.emit('subagent/start', { id: child.id, runId: 'team', local: true });
+    expect(f.antBusy(lead.id)).toMatchObject({ busy: true });
+    f.append(lead, 'turn/end', { turn: 1 });
+    f.append(lead, 'turn/start', { turn: 2 });
+    f.input(lead, relay('team-wake', child), 2);
+    expect(f.proof(lead, 2)).toEqual({
+      turn: 2,
+      delegated: true,
+      ids: ['origin'],
+      inherited: ['origin'],
+      teamRelay: true,
+    });
+    f.dispose(child);
+    expect(f.antBusy(lead.id)).toMatchObject({ busy: true });
+    f.emit('subagent/end', {
+      id: child.id,
+      runId: 'team',
+      local: true,
+      stopReason,
+    });
+    expect(f.antBusy(lead.id)).toEqual({
+      busy: stopReason === 'error',
+      revision: 2,
+    });
+  },
+);
 
 it('allows a settlement notice only after its paired native activation ends', () => {
   const f = fixture();

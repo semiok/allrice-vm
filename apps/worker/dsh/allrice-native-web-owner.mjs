@@ -1386,6 +1386,7 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
   const inboxes = new WeakMap();
   const activations = new Map();
   let antRevision = 0;
+  const unconfirmedAntOwners = new Set();
   const global = { global: true };
 
   function liveAgent(id) {
@@ -1515,7 +1516,7 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
   );
   scope.on(
     'subagent/end',
-    ({ id, runId, local }) => {
+    ({ id, runId, local, stopReason }) => {
       const activation = activations.get(id);
       if (!local || activation?.runId !== runId) return;
       const { notice, parent, child } = activation;
@@ -1525,7 +1526,12 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
         notice.teamRelay = activation.team;
       }
       activations.delete(id);
-      if (activation.team) antRevision++;
+      if (activation.team) {
+        antRevision++;
+        // rc.2 uses the same error outcome when native handle disposal
+        // fails. It is insufficient evidence to release an A2 receipt.
+        if (stopReason === 'error') unconfirmedAntOwners.add(parent.id);
+      }
     },
     global,
   );
@@ -1751,6 +1757,12 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
   }
 
   function antBusy(lead) {
+    if (
+      lead === undefined
+        ? unconfirmedAntOwners.size > 0
+        : unconfirmedAntOwners.has(lead)
+    )
+      return { busy: true, revision: antRevision };
     for (const activation of activations.values()) {
       if (
         activation.team &&

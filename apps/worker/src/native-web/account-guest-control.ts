@@ -414,8 +414,12 @@ export async function apply(ctx: Context, config: Configuration) {
   const pendingFamilyJoins = new Set<Promise<void>>();
 
   async function finishFamily(lead: Agent, finish: () => Promise<void>) {
-    if (!readAntChildren) throw Error('ANT_COLLAB_JOIN_UNCONFIRMED');
-    if (!readAntChildren(lead.id).length) return finish();
+    if (!readAntChildren || !readAntBusy)
+      throw Error('ANT_COLLAB_JOIN_UNCONFIRMED');
+    if (!readAntChildren(lead.id).length) {
+      if (readAntBusy(lead.id).busy) throw Error('ANT_COLLAB_JOIN_UNCONFIRMED');
+      return finish();
+    }
     const owned = families.get(lead.id);
     if (owned) {
       owned.add(finish);
@@ -424,26 +428,35 @@ export async function apply(ctx: Context, config: Configuration) {
     const receipts = new Set([finish]);
     families.set(lead.id, receipts);
     const join = (async () => {
-      let revokingAt: number | undefined;
+      let withdrawing = false;
+      let warned = false;
       try {
         for (;;) {
-          if (!readAntChildren) throw Error('ANT_COLLAB_JOIN_UNCONFIRMED');
+          if (!readAntChildren || !readAntBusy)
+            throw Error('ANT_COLLAB_JOIN_UNCONFIRMED');
           const children = readAntChildren(lead.id);
-          if (!children.length) break;
-          if (revokingAt === undefined) {
+          if (!children.length) {
+            if (readAntBusy(lead.id).busy)
+              throw Error('ANT_COLLAB_JOIN_UNCONFIRMED');
+            break;
+          }
+          if (!withdrawing) {
             const allowed =
               !closing.signal.aborted &&
               (await readSession(lead.id, AbortSignal.timeout(700)).catch(
                 () => null,
               ));
-            if (!allowed) revokingAt = performance.now();
+            withdrawing = !allowed;
           }
-          if (revokingAt !== undefined) {
-            if (performance.now() - revokingAt > 4_000)
-              throw Error('ANT_COLLAB_JOIN_UNCONFIRMED');
-            for (const id of children) {
-              if (ctx.agents.get(lead.id) === lead && ctx.agents.get(id))
-                ctx.subagents.interrupt(id, { kind: 'ancestor', agent: lead });
+          if (withdrawing) {
+            try {
+              // Stop the selected stock activations, including pending inbox
+              // work, and retain the receipt through native disposal.
+              await ctx.subagents.drainChildren(lead, children);
+            } catch {
+              if (!warned)
+                ctx.logger.warn('Native Team activation join unconfirmed');
+              warned = true;
             }
           }
           await delay(250, undefined, { ref: false });
