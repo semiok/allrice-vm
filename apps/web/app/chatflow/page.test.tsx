@@ -187,7 +187,6 @@ describe('ChatFlow server local command capability', () => {
     const selected = {
       workspaceId: '11111111-1111-4111-8111-111111111111',
       employeeInstanceId: '22222222-2222-4222-8222-222222222222',
-      threadId: '33333333-3333-4333-8333-333333333333',
     };
     entry.context.mockResolvedValue({
       actor: { type: 'user', id: 'owner' },
@@ -198,12 +197,14 @@ describe('ChatFlow server local command capability', () => {
     entry.prepareRoster.mockResolvedValue({ entries: [] });
     entry.createWorkspace.mockResolvedValue(selected.workspaceId);
     entry.first.mockResolvedValue(false);
+    const threadId = '33333333-3333-4333-8333-333333333333';
+    entry.findThread.mockResolvedValue(threadId);
     const page = await EmployeeNativeEntryPage({
       searchParams: Promise.resolve({}),
     });
     expect(page.type).toBe(EmployeeAccountOpening);
     expect(page.props.href).toBe(
-      '/chatflow/4.0/account?' + new URLSearchParams(selected),
+      '/chatflow/4.0/account?' + new URLSearchParams({ ...selected, threadId }),
     );
   });
   it('restores only the current person’s authorized last conversation', async () => {
