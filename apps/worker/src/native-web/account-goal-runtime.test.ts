@@ -6,6 +6,7 @@ import type {
 } from '@allrice/contracts';
 import type { DEntryGoalActivation } from '@allrice/database';
 import { expect, it, vi } from 'vitest';
+import { deferred } from '../d-entry/native-entry.fixture.js';
 import { createAccountGoalRuntime } from './account-goal-runtime.js';
 
 function fixture() {
@@ -192,8 +193,8 @@ it.each([undefined, '/goal pause'])(
     } as const;
     const ticket = { ...row, mutation };
     queue.listGoalActivations.mockResolvedValue([ticket]);
-    const reply = Promise.withResolvers<unknown>();
-    const observing = Promise.withResolvers<void>();
+    const reply = deferred<unknown>();
+    const observing = deferred<void>();
     invoke.mockImplementation(async () => {
       observing.resolve();
       return reply.promise;
@@ -201,7 +202,7 @@ it.each([undefined, '/goal pause'])(
 
     const observe = runtime.observe(life.signal, true);
     await observing.promise;
-    const checkedPause = Promise.withResolvers<void>();
+    const checkedPause = deferred<void>();
     queue.readGoalActivationCurrent.mockImplementationOnce(async () => {
       checkedPause.resolve();
       return true;
