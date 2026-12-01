@@ -950,7 +950,11 @@ export function createProductionStageAAccountControl(input: {
             entries.delete(host.personId);
           else entry.failure = error;
         });
-        await opening;
+        try {
+          await opening;
+        } finally {
+          entry.opening = undefined;
+        }
       })();
       previousOwners.set(host.personId, recover);
       try {

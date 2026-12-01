@@ -7,7 +7,7 @@ import {
   deferred,
   listen,
 } from '../../../../packages/model-gateway/src/gateway.fixture.js';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, expect, it, vi, type MockInstance } from 'vitest';
@@ -26,6 +26,10 @@ import type WebSocket from 'ws';
 import { hostFixture } from '../../../../packages/d-entry-principal/test/host-fixture.js';
 import { bootstrapMicrosandbox } from '../../../../packages/person-vm/src/microsandbox-bootstrap.ts';
 import { runCommand } from '../../../../packages/person-vm/src/process.ts';
+import {
+  nativeWebAuthArtifact,
+  parseNativeWebAuth,
+} from '../../../../packages/person-vm/src/native-web-auth.ts';
 import * as PrincipalControl from '../d-entry/principal-control.js';
 import { holdReleasedProfile } from '../d-entry/released-profile.js';
 import {
@@ -232,33 +236,47 @@ it.skipIf(!cli)(
     const signal = AbortSignal.timeout(15000);
     await f.owner.createRootFor(f.context, {}, signal);
     const original = await f.owner.readSessions(signal);
-    expect(disconnect.length).toBeGreaterThan(0);
-    const revoked = once(f.owner.revoked, 'abort');
-    disconnect.splice(0).forEach((close) => close());
-    await revoked;
-    await f.owner.releaseLostAccountCarrier(f.owner.binding);
-    expect(f.child.exitCode).toBeNull();
-    expect(f.kills()).toBe(0);
     const scope = {
       ...f.scope,
       async launch(...[, , own]: Parameters<PersonVmBootstrapScope['launch']>) {
         own?.(f.job);
         return f.job;
       },
+      async readNativeWebAuth(request, active = signal) {
+        // Startup tracing is a one-time fixture barrier. Retained owners
+        // consume the real immutable receipt the original child published.
+        const receipt = await readFile(nativeWebAuthArtifact(request).path, {
+          encoding: 'utf8',
+          signal: active,
+        });
+        return parseNativeWebAuth(receipt, request);
+      },
     } satisfies PersonVmBootstrapScope;
-    const next = await openNativeWebOwner({
-      scope,
-      launch: f.launch,
-      account: true,
-      retainedAccountJob: true,
-      context: f.context,
-      vm: { assertCurrentBinding: f.current },
-      lifetime: f.lifetime.signal,
-      cleanupTimeoutMs: 5000,
-    });
-    cleanup.push(() => next.close());
-    expect(next.controlReady()).toBe(true);
-    expect(await next.readSessions(signal)).toEqual(original);
+    let owner = f.owner;
+    for (let generation = 0; generation < 2; generation++) {
+      expect(disconnect.length).toBeGreaterThan(0);
+      const revoked = once(owner.revoked, 'abort', { signal });
+      disconnect.splice(0).forEach((close) => close());
+      await revoked;
+      await owner.releaseLostAccountCarrier(owner.binding);
+      expect(f.child.exitCode).toBeNull();
+      expect(f.kills()).toBe(0);
+
+      const next = await openNativeWebOwner({
+        scope,
+        launch: f.launch,
+        account: true,
+        retainedAccountJob: true,
+        context: f.context,
+        vm: { assertCurrentBinding: f.current },
+        lifetime: f.lifetime.signal,
+        cleanupTimeoutMs: 5000,
+      });
+      cleanup.push(() => next.close());
+      expect(next.controlReady()).toBe(true);
+      expect(await next.readSessions(signal)).toEqual(original);
+      owner = next;
+    }
     expect(f.child.exitCode).toBeNull();
     expect(f.kills()).toBe(0);
   },
