@@ -1125,7 +1125,9 @@ export function createProductionAccountCarrier(
                       ) => {
                         const option = native.adapter?.accountModelSelection;
                         if (!option) return;
-                        const context = await socket.current(active);
+                        const context = await socket.current(active, {
+                          observe: true,
+                        });
                         const current = await directory(context, active);
                         for (const root of current.roots) {
                           if (
