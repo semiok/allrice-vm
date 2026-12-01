@@ -1,3 +1,4 @@
+import { addAbortListener } from 'node:events';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { sameDEntryIdentity } from '@allrice/contracts';
 import type {
@@ -7,6 +8,7 @@ import type {
 } from '@allrice/database';
 import {
   PersonVmError,
+  type DiskPoolRefill,
   type PersonVmDiskPreparationPort,
   type PersonVmDiskPreparationTarget,
 } from '@allrice/person-vm';
@@ -64,6 +66,115 @@ function vmError<Code extends PersonVmError['code']>(
   code: Code,
 ): error is PersonVmError & { code: Code } {
   return error instanceof PersonVmError && error.code === code;
+}
+
+/** Stock for the first account open is anonymous. Refill needs no employee
+ * roster, personal lease, or authority LISTEN connection. */
+export function startProductionAccountDiskPoolRefill(input: {
+  lifetime: AbortSignal;
+  refill(signal: AbortSignal): Promise<DiskPoolRefill>;
+  observe(event: 'prepare-failed' | 'cleanup-incomplete'): void;
+}) {
+  const stop = new AbortController();
+  const signal = AbortSignal.any([input.lifetime, stop.signal]);
+  let paused = false;
+  let requested = true;
+  let wake: (() => void) | undefined;
+  let current: Promise<DiskPoolRefill> | undefined;
+  let failedClose: { error: unknown } | undefined;
+  async function refill() {
+    try {
+      return await input.refill(signal);
+    } catch (error) {
+      if (
+        signal.aborted &&
+        (error === signal.reason ||
+          (error instanceof Error &&
+            error.name === 'AbortError' &&
+            error.cause === signal.reason))
+      )
+        return 'settled' as const;
+      if (signal.aborted || vmError(error, 'CLEANUP_INCOMPLETE')) {
+        failedClose = { error };
+        throw error;
+      }
+      input.observe('prepare-failed');
+      return 'retry' as const;
+    }
+  }
+  async function park(timeout?: number) {
+    if (signal.aborted) return;
+    await new Promise<void>((resolve) => {
+      const finish = () => {
+        wake = undefined;
+        if (timer) clearTimeout(timer);
+        abort[Symbol.dispose]();
+        resolve();
+      };
+      const abort = addAbortListener(signal, finish);
+      const timer =
+        timeout === undefined ? undefined : setTimeout(finish, timeout).unref();
+      wake = finish;
+    });
+  }
+  function requestRefill() {
+    requested = true;
+    wake?.();
+  }
+  const work = (async () => {
+    while (!signal.aborted) {
+      if (paused || !requested) {
+        await park();
+        continue;
+      }
+      requested = false;
+      current = refill();
+      let result: DiskPoolRefill;
+      try {
+        result = await current;
+      } finally {
+        current = undefined;
+      }
+      if (result === 'settled') continue;
+      if (result === 'retry' && !requested && !paused) await park(scanMs);
+      requested = true;
+    }
+  })();
+  void work.catch(() => input.observe('cleanup-incomplete'));
+  return {
+    async pause(wait: AbortSignal) {
+      wait.throwIfAborted();
+      paused = true;
+      wake?.();
+      if (failedClose) throw failedClose.error;
+      if (!current) return;
+      const refill = current;
+      await new Promise<void>((resolve, reject) => {
+        const abort = addAbortListener(wait, () => reject(wait.reason));
+        const finish = () => abort[Symbol.dispose]();
+        void refill.then(
+          () => {
+            finish();
+            resolve();
+          },
+          (error: unknown) => {
+            finish();
+            reject(error);
+          },
+        );
+      });
+      wait.throwIfAborted();
+    },
+    requestRefill,
+    resume() {
+      paused = false;
+      requestRefill();
+    },
+    close() {
+      stop.abort();
+      return work;
+    },
+  };
 }
 
 /** The Host owns this scanner. Its only mutating dependency is the offline

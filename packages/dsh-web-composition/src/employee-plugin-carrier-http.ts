@@ -22,11 +22,10 @@ const directory = z.object({
 });
 
 /** Same authenticated module directory used by the capability panel. */
-export async function readEmployeePluginGrant(
+export async function readEmployeePluginDirectory(
   scope: EmployeePluginScope,
-  moduleId: string,
   signal: AbortSignal,
-): Promise<EmployeePluginGrant | null> {
+) {
   const query = new URLSearchParams({
     workspaceId: scope.workspaceId,
     threadId: scope.threadId,
@@ -49,7 +48,14 @@ export async function readEmployeePluginGrant(
   const result = directory.parse(await response.json());
   signal.throwIfAborted();
   if (result.instanceId !== scope.employeeInstanceId) return null;
-  return (
-    result.modules.find(({ release }) => release.moduleId === moduleId) ?? null
-  );
+  return result.modules;
+}
+
+export async function readEmployeePluginGrant(
+  scope: EmployeePluginScope,
+  moduleId: string,
+  signal: AbortSignal,
+): Promise<EmployeePluginGrant | null> {
+  const modules = await readEmployeePluginDirectory(scope, signal);
+  return modules?.find(({ release }) => release.moduleId === moduleId) ?? null;
 }

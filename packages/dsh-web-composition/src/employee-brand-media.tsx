@@ -1,5 +1,13 @@
 import type { Context } from '@deepseek-ai/cordis';
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import {
+  BrandMediaPluginPicker,
+  createBrandMediaModuleClient,
+  useBrandMediaModuleEntry,
+} from '../../../apps/web/app/chatflow/brand-media/frontend-module-entry';
+import { useEmployeeCapabilitiesPluginLayer } from '../../../apps/web/app/chatflow/employee-capabilities-panel';
+import { useCapabilityEscape } from '../../../apps/web/app/chatflow/use-capability-escape';
+import { EmployeePluginSection } from '../../../apps/web/app/chatflow/employee-capability-presentation';
 import {
   Button,
   IconChevronRightOutlineRegular,
@@ -14,7 +22,7 @@ import {
   type EmployeePluginWriteTarget,
 } from './employee-plugin-carrier-authority';
 import type { EmployeePluginCarrier } from './employee-plugin-carrier';
-import { readEmployeePluginGrant } from './employee-plugin-carrier-http';
+import { readEmployeePluginDirectory } from './employee-plugin-carrier-http';
 import { createEmployeeBrandMediaClient } from './employee-brand-media-client';
 import {
   EmployeeBrandMediaWorkspace,
@@ -134,13 +142,17 @@ export function EmployeeBrandMediaLauncher({
   selection,
   active,
   carrier,
+  employeeName,
 }: {
   selection: EmployeePluginSelection;
   active: AbortSignal;
   carrier: () => EmployeePluginCarrier | undefined;
+  employeeName?: string;
 }) {
   const [grant, setGrant] = useState<EmployeePluginGrant | null>();
   const [attempt, setAttempt] = useState(0);
+  const [directoryReady, setDirectoryReady] = useState(false);
+  const setPluginLayer = useEmployeeCapabilitiesPluginLayer();
   const [error, setError] = useState('');
   const [opening, setOpening] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -162,9 +174,13 @@ export function EmployeeBrandMediaLauncher({
       employeeInstanceId,
       threadId,
     };
-    void readEmployeePluginGrant(scope, moduleId, current)
-      .then(async (found) => {
+    void readEmployeePluginDirectory(scope, current)
+      .then(async (modules) => {
         if (current.aborted) return;
+        const found = modules?.find(
+          ({ release }) => release.moduleId === moduleId,
+        );
+        setDirectoryReady(modules !== null);
         if (
           !found?.employee ||
           !sameEmployeePluginGrant(found, {
@@ -180,13 +196,17 @@ export function EmployeeBrandMediaLauncher({
           valid = false;
           if (current.aborted) return;
           setGrant(null);
-          void readEmployeePluginGrant(scope, moduleId, current)
-            .then((available) => {
-              if (!current.aborted && available?.employee)
+          void readEmployeePluginDirectory(scope, current)
+            .then((modules) => {
+              if (current.aborted) return;
+              setDirectoryReady(modules !== null);
+              if (modules?.some(({ release }) => release.moduleId === moduleId))
                 setError('品牌自媒体连接已中断。');
             })
             .catch(() => {
-              if (!current.aborted) setError('品牌自媒体连接已中断。');
+              if (current.aborted) return;
+              setDirectoryReady(false);
+              setError('品牌自媒体连接已中断。');
             });
         };
         await observeBrandMediaGrant(
@@ -199,6 +219,7 @@ export function EmployeeBrandMediaLauncher({
       .catch((error: unknown) => {
         if (current.aborted) return;
         setGrant(null);
+        setDirectoryReady(false);
         if (!(error instanceof EmployeePluginUnavailableError))
           setError('暂时无法读取品牌自媒体的启用状态。');
       });
@@ -216,8 +237,6 @@ export function EmployeeBrandMediaLauncher({
   useLayoutEffect(() => {
     restoreLauncher(trigger.current, selection, grant);
   }, [selection, grant, opening]);
-  if (!grant && !error) return null;
-
   async function open() {
     const pluginCarrier = carrier();
     if (!pluginCarrier || !grant || active.aborted || signal.aborted) return;
@@ -242,19 +261,60 @@ export function EmployeeBrandMediaLauncher({
     }
   }
 
+  function showPicker() {
+    if (!setPluginLayer || !employeeName || active.aborted || signal.aborted)
+      return;
+    setPluginLayer(
+      <AccountBrandMediaPicker
+        selection={selection}
+        active={active}
+        employeeName={employeeName}
+        close={() => {
+          setPluginLayer(null);
+          setAttempt((previous) => previous + 1);
+        }}
+      />,
+    );
+  }
+
+  if (!employeeName && !grant && !error) return null;
+
   return (
     <div className={css.launcher}>
-      {grant && (
-        <Button
-          ref={trigger}
-          variant="outline"
-          aria-label={`打开 ${brandMediaModule.displayName}`}
-          disabled={opening}
-          icon={<IconChevronRightOutlineRegular size={16} />}
-          onClick={() => void open()}
-        >
-          {brandMediaModule.displayName}
-        </Button>
+      {employeeName ? (
+        <EmployeePluginSection
+          headingId="employee-account-plugin-heading"
+          compactOpen
+          plugins={
+            grant
+              ? [
+                  {
+                    id: moduleId,
+                    name: brandMediaModule.displayName,
+                    description: '想选题、写文章、安排发布计划',
+                    href: '#brand-media',
+                    onOpen: () => void open(),
+                    openButtonRef: trigger,
+                    opening,
+                  },
+                ]
+              : []
+          }
+          onAdd={directoryReady ? showPicker : undefined}
+        />
+      ) : (
+        grant && (
+          <Button
+            ref={trigger}
+            variant="outline"
+            aria-label={`打开 ${brandMediaModule.displayName}`}
+            disabled={opening}
+            icon={<IconChevronRightOutlineRegular size={16} />}
+            onClick={() => void open()}
+          >
+            {brandMediaModule.displayName}
+          </Button>
+        )
       )}
       {error && (
         <BrandMediaReadError
@@ -266,5 +326,62 @@ export function EmployeeBrandMediaLauncher({
         />
       )}
     </div>
+  );
+}
+
+function AccountBrandMediaPicker({
+  selection,
+  active,
+  employeeName,
+  close,
+}: {
+  selection: EmployeePluginSelection;
+  active: AbortSignal;
+  employeeName: string;
+  close: () => void;
+}) {
+  const {
+    organizationId,
+    personId,
+    workspaceId,
+    employeeInstanceId,
+    threadId,
+  } = selection.scope;
+  const scope = useMemo(
+    () => ({
+      organizationId,
+      ownerId: personId,
+      workspaceId,
+      instanceId: employeeInstanceId,
+      panelThreadId: threadId,
+      headers: {
+        'x-allrice-organization-id': organizationId,
+        'x-allrice-expected-viewer-id': personId,
+        'x-allrice-workspace-id': workspaceId,
+      },
+    }),
+    [organizationId, personId, workspaceId, employeeInstanceId, threadId],
+  );
+  const lifetime = useMemo(
+    () => AbortSignal.any([selection.signal, active]),
+    [selection.signal, active],
+  );
+  const client = useMemo(() => createBrandMediaModuleClient(scope), [scope]);
+  const controller = useBrandMediaModuleEntry(
+    threadId,
+    client,
+    lifetime,
+    close,
+  );
+  const picker = useRef<HTMLElement>(null);
+  useCapabilityEscape(picker, true, () => {
+    if (!controller.busy) close();
+  });
+  return (
+    <BrandMediaPluginPicker
+      controller={{ ...controller, setPicker: close }}
+      pickerRef={picker}
+      employeeName={employeeName}
+    />
   );
 }

@@ -1,5 +1,5 @@
 import { projectNativeScheduleSnapshot } from '../d-entry/schedule-snapshot.js';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
@@ -55,6 +55,7 @@ import {
   PersonVmError,
   sameVmBinding,
   type PersonVmBinding,
+  type PersonVmJobExit,
   type PersonVmBootstrapScope,
   type PersonVmPort,
   type NativeWebSetupFailure,
@@ -364,7 +365,7 @@ export async function openNativeWebOwner(input: {
   let job: Awaited<ReturnType<PersonVmBootstrapScope['launch']>> | undefined;
   let starting: Promise<NonNullable<typeof job>> | undefined;
   let unacknowledgedLaunch: PersonVmError | undefined;
-  let nativeWait: Promise<unknown> | undefined;
+  let nativeWait: Promise<PersonVmJobExit> | undefined;
   let nativeJobExited = false;
   let nativeStopConfirmed = false;
   const root = new Context();
@@ -410,8 +411,49 @@ export async function openNativeWebOwner(input: {
   }
   let disconnected: Promise<void> | undefined;
   let carrierReleased: Promise<void> | undefined;
-  const lost = (reason: unknown = new PersonVmError('PROVIDER_FAILED')) => {
+  const lost = (
+    source:
+      | 'websocket'
+      | 'control-stream'
+      | 'native-observation'
+      | 'native-exit'
+      | 'binding-check'
+      | 'startup-deadline',
+    reason: unknown = new PersonVmError('PROVIDER_FAILED'),
+    details?: {
+      diagnosticError?: unknown;
+      closeCode?: number;
+      httpStatus?: number;
+      exitCode?: number;
+      timedOut?: boolean;
+    },
+  ) => {
     if (disconnected) return;
+    if (input.account && ready && !closing) {
+      const jobId = job?.jobId;
+      try {
+        console.warn('[person-vm] account Host control lost', {
+          at: new Date().toISOString(),
+          vmId: binding.vmId,
+          leaseEpoch: binding.leaseEpoch,
+          jobIdSha256: jobId
+            ? createHash('sha256').update(jobId).digest('hex')
+            : undefined,
+          phase: 'after-native-control-baseline',
+          source,
+          ...nativeSetupError(
+            details?.diagnosticError ?? reason,
+            details?.httpStatus === 101 ? undefined : details?.httpStatus,
+          ),
+          handshakeStatus: details?.httpStatus,
+          closeCode: details?.closeCode,
+          exitCode: details?.exitCode,
+          timedOut: details?.timedOut,
+        });
+      } catch {
+        // Diagnostics never hold the authority fence or interrupt cleanup.
+      }
+    }
     recordFailure(reason);
     const abortCarrier = () => {
       carrier.abort(new PersonVmError('PROVIDER_FAILED'));
@@ -447,7 +489,12 @@ export async function openNativeWebOwner(input: {
   const transport = nativeWebTransport(
     input.launch.auth.origin,
     carrier.signal,
-    lost,
+    ({ error, closeCode, httpStatus }) =>
+      lost('websocket', undefined, {
+        diagnosticError: error,
+        closeCode,
+        httpStatus,
+      }),
     (error, status, failed, source) => {
       if (!recordingStartup()) return;
       if (startupFailureAudit) return failed ? startupFailureAudit : undefined;
@@ -579,7 +626,10 @@ export async function openNativeWebOwner(input: {
   if (input.lifetime.aborted || input.scope.signal.aborted) aborted();
   const startupTimer = setTimeout(
     () =>
-      lost(new DOMException('Native Web startup timed out', 'TimeoutError')),
+      lost(
+        'startup-deadline',
+        new DOMException('Native Web startup timed out', 'TimeoutError'),
+      ),
     input.launch.auth.timeoutMs,
   );
   function readCurrentSessions(
@@ -984,7 +1034,7 @@ export async function openNativeWebOwner(input: {
           if (waitAbort.signal.aborted) throw observationError;
           // An invalid observation revokes access, but the exact original job
           // can still exit later and release the employee slot.
-          lost(observationError);
+          lost('native-observation', observationError);
           // A short-lived provider failure must not give up ownership of the
           // exit proof. Keep retrying only this job until Host cleanup joins.
           for (let backoff = 1_000; ; backoff = Math.min(backoff * 2, 60_000)) {
@@ -1001,14 +1051,14 @@ export async function openNativeWebOwner(input: {
         }
       });
     void nativeWait.then(
-      () => {
+      ({ exitCode, timedOut }) => {
         if (waitAbort.signal.aborted) return;
         nativeJobExited = true;
-        lost('NATIVE_JOB_EXITED');
+        lost('native-exit', 'NATIVE_JOB_EXITED', { exitCode, timedOut });
         jobExited.abort();
       },
       (error: unknown) => {
-        if (!waitAbort.signal.aborted) lost(error);
+        if (!waitAbort.signal.aborted) lost('native-observation', error);
       },
     );
     stage('auth-artifact');
@@ -1080,9 +1130,13 @@ export async function openNativeWebOwner(input: {
             )
               activityRevision++;
           }
+        } catch (error) {
+          if (!closing)
+            lost('control-stream', undefined, { diagnosticError: error });
+          throw error;
         } finally {
           // Expected business cancellation must leave cleanup carrier alive.
-          if (!closing) lost();
+          if (!closing) lost('control-stream');
           await iterator.return?.();
         }
       })(),
@@ -1482,7 +1536,8 @@ export async function openNativeWebOwner(input: {
             await input.vm.assertCurrentBinding(context, binding, current);
           } catch (error) {
             // Normal closing/retirement owns this business abort; keep ACK carrier.
-            if (!closing && !requestSignal.aborted) lost();
+            if (!closing && !requestSignal.aborted)
+              lost('binding-check', undefined, { diagnosticError: error });
             throw error;
           }
         };

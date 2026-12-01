@@ -589,13 +589,17 @@ it.each(['http', 'invalid-upgrade', 'reset'] as const)(
     await once(server, 'listening');
     const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
     const lost = latch(),
+      close = vi.fn(),
       observations: ReturnType<typeof nativeSetupError>[] = [];
     const sources: string[] = [];
     const headers: number[] = [];
     const transport = nativeWebTransport(
       origin,
       new AbortController().signal,
-      () => lost.resolve(),
+      (diagnostic) => {
+        close(diagnostic);
+        lost.resolve();
+      },
       (error, status, failed, source) => {
         if (!failed && source === 'websocket' && status !== undefined)
           headers.push(status);
@@ -616,6 +620,11 @@ it.each(['http', 'invalid-upgrade', 'reset'] as const)(
       origin.replace('http:', 'ws:') + '/api/remote.mux',
     );
     await lost.promise;
+    expect(close).toHaveBeenCalledExactlyOnceWith({
+      error: expect.any(Error),
+      closeCode: 1006,
+      httpStatus: headers[0],
+    });
     expect(sources).toEqual(['websocket']);
     expect(headers).toEqual(
       kind === 'reset' ? [] : [kind === 'invalid-upgrade' ? 101 : 404],

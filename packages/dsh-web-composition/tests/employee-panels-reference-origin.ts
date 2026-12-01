@@ -83,16 +83,16 @@ export function cropPanelsOriginFrame(
   return encodeRgbaPng(rect.width, rect.height, raw);
 }
 
-/** Replace the entire reference alert with the independently rendered alert.
+/** Replace a changed region with its independently rendered reference.
  * Every other pixel stays from the original reference capture. */
-export function projectPanelReferenceAlert(
+export function projectPanelReferenceRegion(
   originalPng: Buffer,
   updatedPng: Buffer,
-  alert: PanelsCausalSnapshot['root'],
+  region: PanelsCausalSnapshot['root'],
 ) {
   const original = screenshotPixels(originalPng);
   const updated = screenshotPixels(updatedPng);
-  const { x, y, width, height } = alert;
+  const { x, y, width, height } = region;
   if (
     original.width !== updated.width ||
     original.height !== updated.height ||
@@ -104,7 +104,7 @@ export function projectPanelReferenceAlert(
     x + width > original.width ||
     y + height > original.height
   )
-    throw Error('Reference alert must fit both equal-sized panel captures');
+    throw Error('Reference region must fit both equal-sized panel captures');
   const stride = original.width * 4;
   const raw = Buffer.alloc((stride + 1) * original.height);
   for (let row = 0; row < original.height; row++) {

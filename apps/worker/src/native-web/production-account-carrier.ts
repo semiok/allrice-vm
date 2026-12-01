@@ -23,6 +23,7 @@ import {
   REMOTE_EVENT_STREAM_PAYLOAD,
 } from '@deepseek-ai/dsh-api-gateway/stream-protocol';
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
+import { TYPERT_REMOTE as TYPERT_SCHEDULE } from '@deepseek-ai/dsh-schedule/remote';
 import { clientRequestSchema } from '@deepseek-ai/dsh-client-connection';
 import { isRemoteJsonValue } from '@deepseek-ai/dsh-typert-protocol';
 import type { JsonValue } from '@deepseek-ai/dsh-util-values';
@@ -60,6 +61,20 @@ const jsonObject = z.record(z.string(), z.json());
 const jsonRows = z.array(jsonObject);
 const ids = z.array(z.string());
 const noArgs = z.strictObject({ args: z.strictObject({}) });
+const commandCatalogArgs = z.strictObject({
+  agentId: z.string().min(1).max(256),
+});
+const localeMutationArgs = z.strictObject({
+  ns: z.literal('locale'),
+  ops: z.tuple([
+    z.strictObject({
+      op: z.literal('set'),
+      path: z.tuple([z.literal('preference')]),
+      value: z.string().min(1).max(64),
+    }),
+  ]),
+  expectedRevision: z.int().nonnegative().optional(),
+});
 const streamEndpoints = new Set([
   '$events',
   'session/control',
@@ -235,6 +250,16 @@ export function projectAccountCatalog(
       !Array.isArray(frame.args)
     )
       throw denied();
+    if (frame.event === 'settings/document-updated') {
+      const [namespace, revision] = frame.args;
+      return frame.args.length === 2 &&
+        namespace === 'locale' &&
+        typeof revision === 'number' &&
+        Number.isSafeInteger(revision) &&
+        revision >= 0
+        ? { type: 'emit', event: frame.event, args: [namespace, revision] }
+        : undefined;
+    }
     if (frame.event === 'api-session/added')
       return hasSession(jsonObject.parse(frame.args[0]).sessionId)
         ? frame
@@ -390,6 +415,7 @@ export function createProductionAccountCarrier(
       const proof = await pin(context, root, signal);
       return {
         proof,
+        target: found,
         nativeSessionId: found.nativeSessionId,
         rootNativeSessionId: root.nativeSessionId,
         parentNativeSessionId: found.parentNativeSessionId,
@@ -735,6 +761,43 @@ export function createProductionAccountCarrier(
             );
             const { method, payload, rpcId } = message;
             if (method !== request.endpoint) throw denied();
+            if (method === 'session/create') {
+              // rc.2 restores an existing blank by calling createNamed. The
+              // account's explicit New button uses its separate select/create
+              // operation. This unary can only acknowledge an existing root.
+              const { args } =
+                DEntryPageRpcRequestSchema.shape.payload.parse(payload);
+              const { request: saved } = TYPERT_REMOTE.methods[method]
+                .input({ strict: true })
+                .create()
+                .parse(args);
+              if (!saved.sessionId || saved.cwd !== undefined) throw denied();
+              const { target: root } = await authorize(
+                context,
+                saved.sessionId,
+                signal,
+              );
+              if (
+                root.parentNativeSessionId !== null ||
+                (saved.workspaceId !== undefined &&
+                  saved.workspaceId !== root.nativeWorkspaceId) ||
+                (saved.agentPreset !== undefined &&
+                  saved.agentPreset !== root.preset.agentPreset &&
+                  saved.agentPreset !== 'standard')
+              )
+                throw denied();
+              signal.throwIfAborted();
+              return encodeResult(
+                rpcId,
+                z.json().parse(
+                  TYPERT_REMOTE.methods[method].result.create().parse({
+                    sessionId: root.nativeSessionId,
+                    agentPreset: root.preset.agentPreset,
+                  }),
+                ),
+                [],
+              );
+            }
             if (isAccountTerminalEndpoint(method)) {
               try {
                 const { args, sessionId, terminalId } = accountTerminalRequest(
@@ -864,7 +927,13 @@ export function createProductionAccountCarrier(
                 ...result,
               });
             }
-            if (!readSession.has(method) && !metadata.has(method))
+            if (
+              !readSession.has(method) &&
+              !metadata.has(method) &&
+              method !== 'commands/list' &&
+              method !== 'schedule/list' &&
+              method !== 'settings/mutate'
+            )
               throw denied();
             if (method === 'session/modelCatalog') noArgs.parse(payload);
             const checked = readSession.has(method)
@@ -873,10 +942,23 @@ export function createProductionAccountCarrier(
             const args = jsonObject.parse(
               DEntryPageRpcRequestSchema.shape.payload.parse(payload).args,
             );
-            const facts = checked
-              ? (await authorize(context, checked.nativeSessionId, signal))
-                  .proof
-              : await pin(context, selection, signal);
+            if (method === 'settings/mutate') localeMutationArgs.parse(args);
+            const catalogTarget =
+              method === 'commands/list'
+                ? commandCatalogArgs.parse(args).agentId
+                : method === 'schedule/list'
+                  ? TYPERT_SCHEDULE.methods[method]
+                      .input({ strict: true })
+                      .create()
+                      .parse(args).request.sessionId
+                  : undefined;
+            if (catalogTarget === '') throw denied();
+            const facts = catalogTarget
+              ? (await authorize(context, catalogTarget, signal)).proof
+              : checked
+                ? (await authorize(context, checked.nativeSessionId, signal))
+                    .proof
+                : await pin(context, selection, signal);
             return use(
               context,
               facts,
@@ -904,6 +986,8 @@ export function createProductionAccountCarrier(
                   );
                   if (checked)
                     await invocation(context, method, payload, 'http', active);
+                  if (catalogTarget)
+                    await authorize(context, catalogTarget, active);
                   const value =
                     method === 'session/list'
                       ? projectAccountCatalog(
@@ -1198,7 +1282,7 @@ export function createProductionAccountCarrier(
                                 kind: 'page',
                                 scopeId,
                                 endpoint: 'session/list',
-                                args: { request: {} },
+                                args: { _request: {} },
                               },
                               active,
                             );
