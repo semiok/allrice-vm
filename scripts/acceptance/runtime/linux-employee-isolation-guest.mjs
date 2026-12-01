@@ -248,10 +248,11 @@ try {
   left = owner(a, revokeA, 'AUTHORIZED-B', publicationA);
   right = owner(b, revokeB, 'AUTHORIZED-A');
 
-  for (const [tag, opener, sibling, expected] of [
+  const peers = [
     ['A', left, b, 'AUTHORIZED-B'],
     ['B', right, a, 'AUTHORIZED-A'],
-  ]) {
+  ];
+  for (const [tag, opener] of peers) {
     assert.equal(
       (
         await run(opener, tag + '-own-write', {
@@ -261,6 +262,9 @@ try {
       ).code,
       0,
     );
+  }
+
+  for (const [tag, opener, sibling, expected] of peers) {
     assert.equal(
       (
         await run(opener, tag + '-authorized-sibling', {
@@ -271,12 +275,6 @@ try {
       ).stdout,
       expected,
     );
-  }
-
-  for (const [tag, opener, sibling] of [
-    ['A', left, b],
-    ['B', right, a],
-  ]) {
     const target = home(sibling) + '/own.txt';
     const read = await run(opener, tag + '-peer-file-view', {
       entry: 'native-file',
