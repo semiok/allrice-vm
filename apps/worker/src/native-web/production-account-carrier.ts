@@ -562,6 +562,36 @@ export function createProductionAccountCarrier(
             )
             .then(({ data }) => data),
         ),
+      uploadAttachment: (context, request, body, caller) =>
+        own(
+          (async () => {
+            const signal = AbortSignal.any([
+              caller,
+              revoked,
+              AbortSignal.timeout(120_000),
+            ]);
+            const target = await authorize(context, request.sessionId, signal);
+            if (target.nativeSessionId !== target.rootNativeSessionId)
+              throw denied();
+            await native.assertAttachmentAccess(
+              context,
+              target.rootNativeSessionId,
+              signal,
+            );
+            const receipt = await native.uploadAttachment(
+              context,
+              request,
+              body,
+              signal,
+            );
+            await native.assertAttachmentAccess(
+              context,
+              target.rootNativeSessionId,
+              signal,
+            );
+            return receipt;
+          })(),
+        ),
       rpc: (context, request, caller) =>
         own(
           (async () => {

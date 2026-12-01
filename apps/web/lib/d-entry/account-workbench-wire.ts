@@ -3,7 +3,6 @@ import {
   DEntryProfileAddressSchema,
   DEntryProfileGraphSchema,
   DEntryProfileInjectionSchema,
-  DEntryPageUnarySchema,
   DEntrySelectionInputSchema,
   EmployeeAccentColorSchema,
   UuidSchema,
@@ -91,11 +90,7 @@ export const accountSocketQuerySchema = z.strictObject({
   workspaceId: UuidSchema,
 });
 
-export const accountRpcSchema = z.strictObject({
-  accountId: UuidSchema,
-  endpoint: DEntryPageUnarySchema,
-  envelope: z.string().max(1024 * 1024),
-});
+export { accountRpcSchema } from '@allrice/contracts';
 
 export const accountStatusSchema = accountSocketQuerySchema.omit({
   organizationId: true,

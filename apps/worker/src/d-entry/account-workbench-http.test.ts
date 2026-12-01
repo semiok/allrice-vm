@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { createServer } from 'node:http';
+import { createServer, request } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import type { RequestContext } from '@allrice/contracts';
+import { deferred } from '../../../../packages/d-entry-principal/test/host-fixture.js';
 import { DataAccessError } from '@allrice/database';
 import { WebSocket } from 'ws';
 import { expect, it, vi } from 'vitest';
@@ -47,6 +48,17 @@ async function fixture(t: {
   const rpc = vi.fn<DEntryAccountDocument['rpc']>(async () =>
     Response.json({ native: true }),
   );
+  const uploadAttachment = vi.fn<
+    NonNullable<DEntryAccountDocument['uploadAttachment']>
+  >(async (_context, request, body) => {
+    const chunks: Uint8Array[] = [];
+    for await (const bytes of body) chunks.push(bytes);
+    return {
+      ok: true,
+      sessionId: request.sessionId,
+      bytes: [...Buffer.concat(chunks)],
+    };
+  });
   const setConnected = vi.fn<(connected: boolean) => void>();
   const retire = vi.fn(async () => revoke.abort());
   const document: DEntryAccountDocument = {
@@ -63,6 +75,7 @@ async function fixture(t: {
       throw Error('unexpected select');
     },
     rpc,
+    uploadAttachment,
     bundle: async () => {
       throw Error('unexpected bundle');
     },
@@ -122,6 +135,23 @@ async function fixture(t: {
       }),
     });
   }
+  function attachmentUrl(sessionId: string) {
+    const query = new URLSearchParams({
+      organizationId: scope.organizationId,
+      accountId: scope.accountId,
+      sessionId,
+      name: 'fixture.bin',
+    });
+    return 'http://' + host + '/internal/d-entry/account/attachment?' + query;
+  }
+  function upload(sessionId: string, authorization = bearer) {
+    return fetch(attachmentUrl(sessionId), {
+      method: 'POST',
+      headers: { authorization, 'content-type': 'application/octet-stream' },
+      body: Uint8Array.from([0, 255, 1, 2]),
+    });
+  }
+
   function connect() {
     const peer = new WebSocket(
       'ws://' +
@@ -137,6 +167,10 @@ async function fixture(t: {
     directory,
     revoke,
     rpc,
+    uploadAttachment,
+    upload,
+    attachmentUrl,
+    bearer,
     post,
     responseClosed,
     connect,
@@ -261,4 +295,84 @@ it('retires only the admitted document under its original login', async (t) => {
   expect((await f.post('retire', body)).status).toBe(204);
   expect(f.retire).toHaveBeenCalledOnce();
   expect((await closed)[0]).toBe(4403);
+});
+
+it('relays exact native upload bytes only for the admitted login and cutover', async (t) => {
+  const f = await fixture(t);
+  const sessionId = randomUUID();
+  expect(await (await f.upload(sessionId)).json()).toEqual({
+    ok: true,
+    sessionId,
+    bytes: [0, 255, 1, 2],
+  });
+  expect(
+    (await f.upload(sessionId, 'Bearer fixture-another-web-session')).status,
+  ).toBe(404);
+  f.freeze();
+  expect((await f.upload(sessionId)).status).toBe(404);
+  expect(f.uploadAttachment).toHaveBeenCalledOnce();
+});
+
+it('joins a stalled upload when access to its document is withdrawn', async (t) => {
+  const f = await fixture(t);
+  const read = deferred<void>();
+  const joined = deferred<void>();
+  f.uploadAttachment.mockImplementationOnce(
+    async (_context, _request, body) => {
+      try {
+        for await (const chunk of body) {
+          expect(chunk).toEqual(Buffer.from('first'));
+          read.resolve();
+        }
+      } finally {
+        joined.resolve();
+      }
+    },
+  );
+  const interrupted = deferred<Error>();
+  const sending = request(f.attachmentUrl(randomUUID()), {
+    method: 'POST',
+    headers: {
+      authorization: f.bearer,
+      'content-type': 'application/octet-stream',
+    },
+  });
+  t.onTestFinished(async () => {
+    sending.destroy();
+  });
+  sending.on('error', interrupted.resolve);
+  sending.write('first');
+  await read.promise;
+  f.revoke.abort();
+  expect(await interrupted.promise).toMatchObject({ code: 'ECONNRESET' });
+  await joined.promise;
+});
+
+it('admits large prompt envelopes while keeping the ordinary RPC budget', async (t) => {
+  const f = await fixture(t);
+  function post(endpoint: 'session/prompt' | 'session/page') {
+    const request = {
+      sessionId: randomUUID(),
+      requestId: randomUUID(),
+      content: [
+        {
+          type: 'image',
+          mediaType: 'image/png',
+          data: 'A'.repeat(2 * 1024 * 1024),
+        },
+      ],
+    };
+    return f.post('rpc', {
+      endpoint,
+      envelope: JSON.stringify({
+        type: 'client-request',
+        rpcId: randomUUID(),
+        method: endpoint,
+        payload: { args: { request } },
+      }),
+    });
+  }
+  expect((await post('session/prompt')).status).toBe(200);
+  expect((await post('session/page')).status).toBe(400);
+  expect(f.rpc).toHaveBeenCalledOnce();
 });

@@ -27,7 +27,10 @@ import type {
 import { DEntryNativeUnavailable } from './native-owner.js';
 import { nativeSessionActiveFailure } from './session-change.js';
 
-type NativeCarrier = Pick<DEntryAccountDocument, 'bundle' | 'mux' | 'rpc'> &
+type NativeCarrier = Pick<
+  DEntryAccountDocument,
+  'bundle' | 'mux' | 'rpc' | 'uploadAttachment'
+> &
   Readonly<{
     host: DEntryAccountHostKey;
     jobId: string;
@@ -366,6 +369,9 @@ export function createStageAAccountWorkbenchOwner(input: {
             if (retiring) throw denied();
             return trackWrite(rpc(next, request, signal));
           },
+          ...(carrier.uploadAttachment && {
+            uploadAttachment: carrier.uploadAttachment,
+          }),
           bundle: (request, active) => carrier.bundle(request, active),
           async mux(request) {
             const unsubscribe = await subscribeDEntryEmployeeArchive(

@@ -4447,6 +4447,7 @@ suite(
                   readSessions: unexpectedOwnerOperation,
                   readSessionsFor: unexpectedOwnerOperation,
                   readAccountControl: unexpectedOwnerOperation,
+                  uploadAccountAttachment: unexpectedOwnerOperation,
                   observeAccountPrompt: unexpectedOwnerOperation,
                   readImmutableGraphFor: unexpectedOwnerOperation,
                   readImmutableBundleFor: unexpectedOwnerOperation,

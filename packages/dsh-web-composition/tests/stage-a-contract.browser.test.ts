@@ -1,3 +1,4 @@
+import { crc32, deflateSync } from 'node:zlib';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
@@ -126,6 +127,31 @@ const suite =
     ? describe
     : describe.skip;
 
+// Send an ordinary native PNG whose wire payload exceeds the old account
+// limit. Level zero keeps this deterministic without a binary fixture.
+function contractPng(size: number) {
+  function chunk(type: string, data: Buffer) {
+    const tagged = Buffer.concat([Buffer.from(type), data]);
+    const length = Buffer.alloc(4);
+    length.writeUInt32BE(data.length);
+    const checksum = Buffer.alloc(4);
+    checksum.writeUInt32BE(crc32(tagged));
+    return Buffer.concat([length, tagged, checksum]);
+  }
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(size, 0);
+  header.writeUInt32BE(size, 4);
+  header[8] = 8;
+  header[9] = 2;
+  const scanlines = Buffer.alloc(size * (1 + 3 * size));
+  return Buffer.concat([
+    Buffer.from('89504e470d0a1a0a', 'hex'),
+    chunk('IHDR', header),
+    chunk('IDAT', deflateSync(scanlines, { level: 0 })),
+    chunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+
 suite('MET-299 Stage A public native upgrade contract', () => {
   it(
     'proves the Host and single-workbench contracts on the locked real release',
@@ -240,7 +266,71 @@ suite('MET-299 Stage A public native upgrade contract', () => {
             .click();
           await transcript.waitFor({ state: 'visible' });
           expect(await nativeSidebar.getAttribute('aria-current')).toBeNull();
-          expect(carriers).toEqual(['/api/remote.mux']);
+          const editor = page.locator(
+            '[data-composer-input][contenteditable="true"]',
+          );
+          await editor.fill('Stage A conversation attachment');
+          const uploaded = page.waitForResponse(
+            (response) =>
+              new URL(response.url()).pathname ===
+                '/api/session/uploadFileBinary' &&
+              response.request().method() === 'POST',
+          );
+          await page.locator('input[type="file"]').setInputFiles([
+            {
+              name: 'stage-a-upload.txt',
+              mimeType: 'text/plain',
+              buffer: Buffer.from('Stage A upload bytes'),
+            },
+            {
+              name: 'stage-a-contract.png',
+              mimeType: 'image/png',
+              buffer: contractPng(700),
+            },
+          ]);
+          // rc.2 closes the upload Worker after it consumes the receipt itself.
+          // Assert the status here and exercise the actual receipt by sending.
+          expect((await uploaded).status()).toBe(200);
+          const accepted = page.waitForResponse(
+            (response) =>
+              new URL(response.url()).pathname === '/api/session/prompt',
+          );
+          await page
+            .getByRole('button', { name: /^(发送消息|Send message)$/ })
+            .click();
+          expect(await (await accepted).json()).toMatchObject({
+            result: { ok: true, value: { accepted: true } },
+          });
+          await page
+            .getByText('Stage A conversation attachment', { exact: true })
+            .waitFor();
+          await page
+            .getByText('stage-a-attachment-proof', { exact: true })
+            .waitFor();
+          await page.reload();
+          await page.waitForFunction(
+            (id) => window.__allriceStageAContract?.hasSession(id),
+            passed.original.sessionId,
+          );
+          await page.evaluate(
+            (id) => window.__allriceStageAContract!.openSession(id),
+            passed.original.sessionId,
+          );
+          await page
+            .getByText('stage-a-attachment-proof', { exact: true })
+            .waitFor();
+          await page
+            .getByText('stage-a-upload.txt', { exact: true })
+            .first()
+            .waitFor();
+          await page.waitForFunction(() =>
+            [...document.images].some(
+              (image) =>
+                image.alt === 'stage-a-contract.png' &&
+                image.naturalWidth === 700,
+            ),
+          );
+          expect(carriers).toEqual(['/api/remote.mux', '/api/remote.mux']);
           expect(page.frames()).toHaveLength(1);
         } finally {
           await browser.close();
