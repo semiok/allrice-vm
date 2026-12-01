@@ -414,7 +414,7 @@ suite('real AllRice sidebar in installed native profiles', () => {
     legacyUrl: string;
   let readingAttempt: Record<string, unknown> | undefined;
   let personalCreationPage: Page | undefined;
-  let createdEmployeeDetailsPath: string | undefined;
+  let createdEmployeeDetailsUrl: string | undefined;
 
   const open = async (view: Page, host: (typeof hosts)[number]) => {
     view.setDefaultTimeout(15_000);
@@ -425,7 +425,8 @@ suite('real AllRice sidebar in installed native profiles', () => {
         view === personalCreationPage &&
         ((path === '/api/v1/employee-instances' &&
           request.method() === 'POST') ||
-          (path === createdEmployeeDetailsPath && request.method() === 'GET'))
+          (request.url() === createdEmployeeDetailsUrl &&
+            request.method() === 'GET'))
       )
         return;
       if (path.startsWith('/api/v1/')) legacyRequests.push(path);
@@ -645,8 +646,13 @@ suite('real AllRice sidebar in installed native profiles', () => {
       },
     ];
     const instanceId = randomUUID();
-    createdEmployeeDetailsPath = `/api/v1/employee-instances/${instanceId}/content`;
-    const detailsEndpoint = `**${createdEmployeeDetailsPath}?*`;
+    const detailUrl = new URL(
+      `/api/v1/employee-instances/${instanceId}/content`,
+      page.url(),
+    );
+    detailUrl.searchParams.set('workspaceId', workspace.workspaceId);
+    const detailsEndpoint = (url: URL) => url.href === detailUrl.href;
+    createdEmployeeDetailsUrl = detailUrl.href;
     const detailRequests: Request[] = [];
     await page.route(detailsEndpoint, (route) => {
       detailRequests.push(route.request());
@@ -667,7 +673,7 @@ suite('real AllRice sidebar in installed native profiles', () => {
     const createEndpoint = '**/api/v1/employee-instances';
     onTestFinished(async () => {
       personalCreationPage = undefined;
-      createdEmployeeDetailsPath = undefined;
+      createdEmployeeDetailsUrl = undefined;
       await page.unroute(createEndpoint);
       await page.unroute(detailsEndpoint);
       await page.evaluate(() =>
