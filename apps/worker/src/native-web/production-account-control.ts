@@ -149,7 +149,7 @@ type Entry = {
   host: DEntryAccountHostKey;
   secret: string;
   launch: NativeWebLaunch;
-  adapter: NativeWebModelAdapter;
+  adapter?: NativeWebModelAdapter;
   web: WebGuest;
   stop: AbortController;
   profiles: Map<string, EmployeeProfile>;
@@ -917,8 +917,11 @@ export function createProductionStageAAccountControl(input: {
         const roster = await getDatabase().begin((tx) =>
           readCurrentPersonVmWakeRoster(tx, host, active),
         );
-        const { accountModelSelection, ...adapter } =
-          await input.prepareGuestModelAdapter(host, active);
+        // A previous Guest can still be adopted without a refreshed model
+        // catalog. Only a Guest launched with model sync needs this adapter.
+        const adapter = recovered.data.modelSelection
+          ? await input.prepareGuestModelAdapter(host, active)
+          : undefined;
         if (!roster || entries.has(host.personId)) throw unavailable();
         const entry: Entry = {
           unpublished: true,
@@ -1202,7 +1205,7 @@ export function createProductionStageAAccountControl(input: {
           let accepted = false;
           try {
             await waitForPromptFact(observer.ready, signal);
-            if (entry.adapter.accountModelSelection)
+            if (entry.adapter?.accountModelSelection)
               await call(
                 entry,
                 'sync-model',
@@ -1569,16 +1572,17 @@ export function createProductionStageAAccountControl(input: {
           if (!latest) throw denied();
           let value = latest.binding;
           if (body.command === 'read-model') {
-            const option = entry.adapter.accountModelSelection;
+            const adapter = entry.adapter;
+            const option = adapter?.accountModelSelection;
             const selected =
+              adapter &&
               option &&
               value.parentNativeSessionId === null &&
-              accountModelSelectionEnabled(entry.adapter, value.nativeSessionId)
+              accountModelSelectionEnabled(adapter, value.nativeSessionId)
                 ? await resolveAccountModelRoute(value, option.connectionId, {
-                    provider: entry.adapter.provider,
-                    model: entry.adapter.model,
-                    reasoningEffort:
-                      entry.adapter.modelInfo.reasoning?.defaultEffort,
+                    provider: adapter.provider,
+                    model: adapter.model,
+                    reasoningEffort: adapter.modelInfo.reasoning?.defaultEffort,
                   })
                 : null;
             await verify(active);
