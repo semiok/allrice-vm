@@ -2252,7 +2252,39 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               method.startsWith('dynamicCordisRunner/'),
             ),
           ).toBe(false);
-          expect(localeRevisions.length).toBeGreaterThan(0);
+          const previousLocaleRevision = localeRevisions.at(-1) ?? -1;
+          phase = 'locale-change';
+          const localeResult = await page.evaluate(async () => {
+            const transport = (
+              window as Window & {
+                __DSH_TRANSPORT__?: {
+                  fetch(input: string, options: RequestInit): Promise<Response>;
+                };
+              }
+            ).__DSH_TRANSPORT__;
+            if (!transport) throw Error('Missing account transport');
+            const reply = await transport.fetch('api/settings/mutate', {
+              method: 'POST',
+              body: JSON.stringify({
+                type: 'client-request',
+                method: 'settings/mutate',
+                rpcId: crypto.randomUUID(),
+                payload: {
+                  args: {
+                    ns: 'locale',
+                    ops: [{ op: 'set', path: ['preference'], value: 'en' }],
+                  },
+                },
+              }),
+            });
+            return (await reply.json()).result;
+          });
+          expect(localeResult).toMatchObject({ ok: true });
+          await vi.waitFor(() =>
+            expect(localeRevisions.at(-1) ?? -1).toBeGreaterThan(
+              previousLocaleRevision,
+            ),
+          );
           expect(calls).toEqual(
             expect.arrayContaining([
               expect.objectContaining({
