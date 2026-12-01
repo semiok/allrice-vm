@@ -27,6 +27,9 @@ export function createAccountEmployeeWorkspaces(input: {
     organization: AccountWorkspaceIdentity;
     layout: Layout;
     ready: Promise<Workspace>;
+    stop: AbortController;
+    waiters: number;
+    settled: boolean;
   };
   const employees = new Map<string, Owned>();
   let closed = false;
@@ -72,15 +75,22 @@ export function createAccountEmployeeWorkspaces(input: {
 
         const path = '/work/employees/' + employeeInstanceId;
         // Share one enrollment even while its physical audit is in flight.
+        const stop = new AbortController();
+        const active = AbortSignal.any([input.lifetime, stop.signal]);
         const ready = Promise.resolve().then(async () => {
-          await input.provision([employeeInstanceId], input.lifetime);
-          input.lifetime.throwIfAborted();
-          if (closed) throw Error('ACCOUNT_GUEST_WORKSPACE_INVALID');
-          return input.register(path);
+          active.throwIfAborted();
+          await input.provision([employeeInstanceId], active);
+          active.throwIfAborted();
+          const registered = await input.register(path);
+          active.throwIfAborted();
+          return registered;
         });
         owned = {
           organization: { employeeInstanceId, workspaceId },
           layout,
+          stop,
+          waiters: 0,
+          settled: false,
           ready: ready.then((workspace) => {
             if (
               workspace.path !== path ||
@@ -93,15 +103,36 @@ export function createAccountEmployeeWorkspaces(input: {
         };
         employees.set(employeeInstanceId, owned);
         const entry = owned;
-        void entry.ready.catch(() => {
-          if (employees.get(employeeInstanceId) === entry)
-            employees.delete(employeeInstanceId);
-        });
+        void entry.ready.then(
+          () => {
+            entry.settled = true;
+          },
+          () => {
+            entry.settled = true;
+            if (employees.get(employeeInstanceId) === entry)
+              employees.delete(employeeInstanceId);
+          },
+        );
       }
 
-      const workspace = await find(employeeInstanceId, signal);
-      if (!workspace) throw Error('ACCOUNT_GUEST_WORKSPACE_MISMATCH');
-      return workspace;
+      const entry = owned;
+      ++entry.waiters;
+      let waiting = true;
+      function detach() {
+        if (!waiting) return;
+        waiting = false;
+        signal.removeEventListener('abort', detach);
+        if (--entry.waiters === 0 && !entry.settled)
+          entry.stop.abort(signal.reason);
+      }
+      signal.addEventListener('abort', detach, { once: true });
+      try {
+        const workspace = await find(employeeInstanceId, signal);
+        if (!workspace) throw Error('ACCOUNT_GUEST_WORKSPACE_MISMATCH');
+        return workspace;
+      } finally {
+        detach();
+      }
     },
     employeeWorkspace: find,
     async permits(identity: AccountWorkspaceIdentity, signal: AbortSignal) {
@@ -113,6 +144,8 @@ export function createAccountEmployeeWorkspaces(input: {
     },
     async close() {
       closed = true;
+      for (const entry of employees.values())
+        entry.stop.abort(Error('ACCOUNT_GUEST_WORKSPACE_MISMATCH'));
       await Promise.allSettled(
         [...employees.values()].map(({ ready }) => ready),
       );

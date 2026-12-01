@@ -234,6 +234,7 @@ function inspectWorkspaceTree(
   uid: number,
   signal: AbortSignal,
   previous = uid,
+  requireExactExit = false,
 ) {
   signal.throwIfAborted();
   return new Promise<void>((resolve, reject) => {
@@ -265,6 +266,9 @@ function inspectWorkspaceTree(
     });
     const abort = () => {
       inspector.stdin?.destroy();
+      // An enrollment may be changing ownership. Only actual child exit
+      // may clear its reservation, including after caller cancellation.
+      if (requireExactExit) return;
       deadline = setTimeout(() => {
         reject(
           new LinuxEmployeeAuditJoinUnconfirmed(
@@ -328,8 +332,23 @@ export async function pinLinuxEmployeeWorkspace(
 // Populated only by audited enrollment in this exact Guest Host process.
 const enrolledAccountRoots = new Map<string, string>();
 
+function currentEnrolledRoot(root: string) {
+  const enrolled = enrolledAccountRoots.get(root);
+  if (!enrolled) return false;
+  const observed = lstatSync(root, { bigint: true, throwIfNoEntry: false });
+  return Boolean(
+    observed?.isDirectory() &&
+    observed.uid === BigInt(linuxAccountWorkspaceUid) &&
+    observed.gid === observed.uid &&
+    !(observed.mode & 0o7077n) &&
+    enrolled === observed.dev + ':' + observed.ino,
+  );
+}
+
 export function enrolledLinuxAccountEmployeeIds() {
-  return [...enrolledAccountRoots.keys()].map((root) => path.basename(root));
+  return [...enrolledAccountRoots.keys()]
+    .filter(currentEnrolledRoot)
+    .map((root) => path.basename(root));
 }
 
 /** Audit before making this workspace visible to any peer. If its retained UID
@@ -372,6 +391,7 @@ async function prepareAccountWorkspace(
       layout.uid,
       signal,
       prior ? previous : layout.uid,
+      true,
     );
     signal.throwIfAborted();
     if (prior) fchownSync(root, layout.uid, layout.uid);
@@ -534,17 +554,7 @@ export function checkLinuxEmployeeSources(
     for (const id of new Set(peerEmployeeIds)) {
       if (id === layout.employeeId) continue;
       const peer = employeeGuestDirectory(id);
-      const enrolled = enrolledAccountRoots.get(peer);
-      if (!enrolled) continue;
-      const observed = lstatSync(peer, { bigint: true });
-      if (
-        observed.isDirectory() &&
-        observed.uid === BigInt(linuxAccountWorkspaceUid) &&
-        observed.gid === observed.uid &&
-        !(observed.mode & 0o7077n) &&
-        enrolled === observed.dev + ':' + observed.ino
-      )
-        peers.push(peer);
+      if (currentEnrolledRoot(peer)) peers.push(peer);
     }
   }
 

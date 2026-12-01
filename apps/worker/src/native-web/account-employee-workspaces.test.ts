@@ -57,8 +57,8 @@ it('gives simultaneous enrollments one native Workspace without replacing the ex
     await f.directory.employeeWorkspace(a.employeeInstanceId, active),
   ).toBe(aId);
   expect(f.provision.mock.calls).toEqual([
-    [[a.employeeInstanceId], active],
-    [[b.employeeInstanceId], active],
+    [[a.employeeInstanceId], expect.any(AbortSignal)],
+    [[b.employeeInstanceId], expect.any(AbortSignal)],
   ]);
   expect(f.register).toHaveBeenCalledTimes(2);
   expect(await f.directory.permits(b, active)).toBe(true);
@@ -95,16 +95,43 @@ it('does not grant after disposal begins, including a late native registration',
   const acknowledged = new Promise<void>((resolve) => {
     acknowledge = resolve;
   });
+  const entered = Promise.withResolvers<void>();
   f.register.mockImplementationOnce(async (path) => {
+    entered.resolve();
     await acknowledged;
     const confirmed = { id: randomUUID(), path };
     f.native.set(path, confirmed);
     return confirmed;
   });
   const running = f.directory.enroll(a, active);
+  await entered.promise;
   const joined = f.directory.close();
   acknowledge();
   await expect(running).rejects.toThrow('ACCOUNT_GUEST_WORKSPACE_MISMATCH');
   await joined;
   expect(await f.directory.permits(a, active)).toBe(false);
+});
+
+it('cancels and joins an audit when its last authorized caller leaves', async () => {
+  const f = fixture();
+  const employee = f.add();
+  const entered = Promise.withResolvers<AbortSignal>();
+  const joined = Promise.withResolvers<void>();
+  f.provision.mockImplementationOnce(
+    async (_employees, signal: AbortSignal) => {
+      entered.resolve(signal);
+      await joined.promise;
+    },
+  );
+  const abort = new AbortController();
+  const opened = f.directory.enroll(employee, abort.signal);
+  const active = await entered.promise;
+  const expired = Error('enrollment authorization expired');
+  abort.abort(expired);
+  expect(active.reason).toBe(expired);
+  expect(f.register).not.toHaveBeenCalled();
+  joined.resolve();
+  await expect(opened).rejects.toBe(expired);
+  expect(await f.directory.permits(employee, f.lifetime.signal)).toBe(false);
+  await f.directory.close();
 });
