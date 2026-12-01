@@ -18,29 +18,24 @@ import {
   Modal,
   SegmentedTabs,
   Tag,
-  TextShimmer,
   MarkdownText,
   MarkdownDelegateProvider,
   writeClipboard,
   useModalLayer,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
-  ApiErrorSchema,
   BrandMediaReadResultSchema,
   BrandMediaCandidateSchema,
   BrandMediaMutationResultSchema,
   BrandMediaInvocationSchema,
   BrandMediaFileSchema,
-  EmployeeModuleBindingSchema,
   RunSnapshotSchema,
   ReferenceRevisionSchema,
   ReferenceInputSelectionResultSchema,
-  ReferenceSelectionErrorSchema,
   ReferenceSearchCursorSchema,
   WorkbenchDeliverablesCatalogSchema,
   type ReferenceRevision,
   brandMediaModule,
-  brandMediaRelease,
   type BrandMediaArticle,
   type BrandMediaGenerateInput,
   type BrandMediaUserCommand,
@@ -49,6 +44,16 @@ import {
 } from '@allrice/contracts';
 import { requestFailureMessage } from '../../../lib/chatflow/request-failure';
 import { EmployeePluginSection } from '../employee-capability-presentation';
+import {
+  BrandMediaRequestError,
+  mayBeScopeDenial,
+  readBrandMediaResponse as json,
+} from './frontend-request';
+import {
+  createBrandMediaModuleClient,
+  useBrandMediaModuleEntry,
+} from './frontend-module-entry';
+export { BrandMediaPluginPicker } from './frontend-module-entry';
 import { createSessionRunStream } from '../session-run-stream';
 import css from './frontend-wiring.module.css';
 export { Button, Checkbox, Input, InlineEditor, Modal, SegmentedTabs, Tag };
@@ -67,6 +72,7 @@ export type BrandMediaClientScope = {
   organizationId: string;
   ownerId: string;
   headers: Record<string, string>;
+  panelThreadId?: string;
 };
 const runsSchema = z.object({
   runs: z.array(
@@ -161,28 +167,6 @@ export const imageRequestId = (
   scope: BrandMediaClientScope,
   ...identity: string[]
 ) => moduleRequestId(scope, 'brand-media-image', ...identity);
-class BrandMediaRequestError extends Error {
-  constructor(
-    message: string,
-    readonly status: number,
-    readonly code?: z.infer<typeof ApiErrorSchema>['error']['code'],
-  ) {
-    super(message);
-  }
-}
-
-function mayBeScopeDenial(cause: unknown): cause is BrandMediaRequestError {
-  return (
-    cause instanceof BrandMediaRequestError &&
-    ((cause.status === 401 && cause.code === 'AUTHENTICATION_REQUIRED') ||
-      (cause.status === 403 && cause.code === 'AUTHORIZATION_DENIED') ||
-      (cause.status === 404 && cause.code === 'RESOURCE_NOT_FOUND') ||
-      (cause.status === 409 &&
-        (cause.code === 'EMPLOYEE_INSTANCE_ARCHIVED' ||
-          cause.code === 'VERSION_CONFLICT')))
-  );
-}
-
 type OnBrandReadDenied = (cause: Error) => void;
 
 function recordReadDenied(cause: unknown): cause is BrandMediaRequestError {
@@ -196,17 +180,6 @@ function recordReadDenied(cause: unknown): cause is BrandMediaRequestError {
   );
 }
 
-async function json(response: Response): Promise<unknown> {
-  const body = await response.json();
-  if (!response.ok)
-    throw new BrandMediaRequestError(
-      body?.message ?? body?.error?.message ?? '暂时无法完成，请刷新后重试。',
-      response.status,
-      ApiErrorSchema.safeParse(body).data?.error.code ??
-        ReferenceSelectionErrorSchema.safeParse(body).data?.error.code,
-    );
-  return body;
-}
 type Scoped<T> = T extends unknown
   ? Omit<T, 'workspaceId' | 'instanceId'>
   : never;
@@ -308,19 +281,7 @@ function brandMediaOperations(
     signal?.throwIfAborted();
     return { response, signal };
   }
-  const catalog = async (signal?: AbortSignal) =>
-    z
-      .object({
-        modules: z.array(
-          z.object({
-            descriptor: z.object({ id: z.string(), displayName: z.string() }),
-            binding: EmployeeModuleBindingSchema.nullable(),
-            available: z.boolean(),
-            enabled: z.boolean(),
-          }),
-        ),
-      })
-      .parse(await request(base + '/modules' + q, { signal }));
+  const { catalog, add } = createBrandMediaModuleClient(scope, request);
   async function readAccess(): Promise<BrandMediaScopeCheck> {
     try {
       const result = await catalog();
@@ -407,16 +368,7 @@ function brandMediaOperations(
   return {
     scope,
     catalog,
-    add: (requestId: string) =>
-      request(base + '/modules', {
-        method: 'POST',
-        body: JSON.stringify({
-          workspaceId: scope.workspaceId,
-          instanceId: scope.instanceId,
-          release: brandMediaRelease,
-          requestId,
-        }),
-      }),
+    add,
     read: async (
       input: Scoped<BrandMediaReadInput>,
       signal?: AbortSignal,
@@ -832,11 +784,6 @@ export function Image({
     <p role="status">正在读取图片…</p>
   );
 }
-type PluginDirectory = { key: string; enabled: boolean } & (
-  | { status: 'loading' }
-  | { status: 'ready'; available: boolean }
-  | { status: 'error'; message: string }
-);
 export function useBrandMediaEntry(scope: BrandMediaClientScope | null) {
   const key = scope
     ? `${scope.organizationId}/${scope.workspaceId}/${scope.ownerId}/${scope.instanceId}`
@@ -845,123 +792,7 @@ export function useBrandMediaEntry(scope: BrandMediaClientScope | null) {
     () => (scope ? createBrandMediaClient(scope) : null),
     [key, scope?.headers],
   );
-  const [directory, setDirectory] = useState<PluginDirectory | null>(null);
-  const [picker, setPicker] = useState(false),
-    [checked, setChecked] = useState(false),
-    [busy, setBusy] = useState(false),
-    [error, setError] = useState('');
-  const current = useRef(key);
-  current.current = key;
-  const pending = useRef<{ key: string; requestId: string } | null>(null);
-  const directoryRead = useRef(0);
-  const reload = useCallback(
-    async (signal?: AbortSignal) => {
-      if (!client) return false;
-      const version = ++directoryRead.current;
-      const latest = () =>
-        current.current === key &&
-        directoryRead.current === version &&
-        !signal?.aborted;
-      setDirectory((old) => ({
-        key,
-        enabled: old?.key === key && old.enabled,
-        status: 'loading',
-      }));
-      try {
-        const result = await client.catalog(signal);
-        if (!latest()) return false;
-        const entry = result.modules.find(
-          (module) => module.descriptor.id === brandMediaModule.id,
-        );
-        setDirectory({
-          key,
-          enabled: !!entry?.enabled,
-          status: 'ready',
-          available: !!entry?.available,
-        });
-        return true;
-      } catch (cause) {
-        if (latest())
-          setDirectory((old) => ({
-            key,
-            enabled: old?.key === key && old.enabled,
-            status: 'error',
-            message:
-              cause instanceof Error
-                ? cause.message
-                : '暂时无法读取插件，请重试。',
-          }));
-        return false;
-      }
-    },
-    [client, key],
-  );
-  useEffect(() => {
-    const controller = new AbortController();
-    setPicker(false);
-    setBusy(false);
-    pending.current = null;
-    setChecked(false);
-    setError('');
-    void reload(controller.signal);
-    return () => controller.abort();
-  }, [reload, key]);
-  const openPicker = () => {
-    setPicker(true);
-    setChecked(false);
-    setError('');
-    void reload();
-  };
-  const projection = directory?.key === key ? directory : null;
-  const available = projection?.status === 'ready' && projection.available;
-  const add = async () => {
-    if (!client || busy || !checked || !available) return;
-    const capturedKey = key;
-    const request =
-      pending.current?.key === key
-        ? pending.current
-        : { key, requestId: crypto.randomUUID() };
-    pending.current = request;
-    const ownsRequest = () =>
-      current.current === capturedKey && pending.current === request;
-    setBusy(true);
-    setError('');
-    try {
-      await client.add(request.requestId);
-      if (!ownsRequest()) return;
-      if (!(await reload()) || !ownsRequest()) return;
-      setBusy(false);
-      pending.current = null;
-      setPicker(false);
-    } catch (cause) {
-      if (!ownsRequest()) return;
-      setError(cause instanceof Error ? cause.message : '添加失败');
-      if (mayBeScopeDenial(cause)) {
-        setChecked(false);
-        await reload();
-        if (ownsRequest()) {
-          pending.current = null;
-          setBusy(false);
-        }
-      }
-    } finally {
-      if (ownsRequest()) setBusy(false);
-    }
-  };
-  return {
-    client,
-    picker,
-    setPicker,
-    openPicker,
-    checked,
-    setChecked,
-    busy,
-    error: projection?.status === 'error' ? projection.message : error,
-    add,
-    enabled: !!projection?.enabled,
-    directoryStatus: projection?.status ?? 'loading',
-    available,
-  };
+  return useBrandMediaModuleEntry(key, client);
 }
 export function BrandMediaPluginSection({
   controller,
@@ -994,61 +825,6 @@ export function BrandMediaPluginSection({
       />
       {controller.error && <p role="alert">{controller.error}</p>}
     </>
-  );
-}
-export function BrandMediaPluginPicker({
-  controller,
-  employeeName,
-}: {
-  controller: ReturnType<typeof useBrandMediaEntry>;
-  employeeName: string;
-}) {
-  return (
-    <section className={css.picker} aria-label="选择插件">
-      <header className={css.header}>
-        <Button
-          aria-label="返回插件列表"
-          onClick={() => controller.setPicker(false)}
-        >
-          ←
-        </Button>
-        <h3>添加插件</h3>
-      </header>
-      <p>选择插件，添加给 {employeeName}。</p>
-      {controller.directoryStatus === 'loading' ? (
-        <p role="status" aria-busy="true">
-          <TextShimmer active>正在读取…</TextShimmer>
-        </p>
-      ) : controller.available ? (
-        <div className={css.selectionCard}>
-          <Checkbox
-            checked={controller.checked}
-            onChange={controller.setChecked}
-            label="品牌自媒体"
-            disabled={controller.busy}
-          />
-          <p>想选题、写文章、安排发布计划</p>
-        </div>
-      ) : controller.directoryStatus === 'ready' ? (
-        <>
-          <h4>暂无可添加的插件</h4>
-          <p>有可用插件时，会显示在这里。</p>
-        </>
-      ) : null}
-      {controller.error && <p role="alert">{controller.error}</p>}
-      <footer className={css.pickerFooter}>
-        <Button onClick={() => controller.setPicker(false)}>取消</Button>
-        <Button
-          variant="primary"
-          disabled={
-            !controller.available || !controller.checked || controller.busy
-          }
-          onClick={() => void controller.add()}
-        >
-          添加
-        </Button>
-      </footer>
-    </section>
   );
 }
 /** Only the center panel transitions. The host owns conversation DOM/drafts;

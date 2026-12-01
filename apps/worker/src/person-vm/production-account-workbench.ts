@@ -41,6 +41,7 @@ export function createProductionAccountWorkbench(input: {
   openCarrier: OpenAccountNativeCarrier;
   lifetime: AbortSignal;
   recover?: RuntimeOptions['recover'];
+  restoreEgress?: RuntimeOptions['restoreEgress'];
   idle?: {
     idleMs: number;
     sampleIntervalMs: number;
@@ -57,8 +58,11 @@ export function createProductionAccountWorkbench(input: {
     reportFailure: () =>
       console.warn('[person-vm] account schedule retirement unconfirmed'),
   });
-  const report = () =>
-    console.warn('[person-vm] account Host reconciliation unconfirmed');
+  const report = (error: unknown) =>
+    console.warn('[person-vm] account Host reconciliation unconfirmed', {
+      code:
+        error instanceof PersonVmError ? error.code : 'ACCOUNT_CONTROL_FAILED',
+    });
 
   async function readPhysicalStop(
     host: Parameters<NonNullable<RuntimeOptions['readPhysicalStop']>>[0],
@@ -105,6 +109,7 @@ export function createProductionAccountWorkbench(input: {
       readPhysicalStop,
       withIdleFence: idle?.withIdleFence,
       recover: input.recover,
+      restoreEgress: input.restoreEgress,
       onSupervisorError: report,
       async onReady(guest, signal) {
         if (
@@ -151,6 +156,14 @@ export function createProductionAccountWorkbench(input: {
             // Start requires a disk reservation. New accounts enter this
             // operation before they have a VM row.
             const row = await input.vm.store.read(identity.personId);
+            const restoreEgress = input.restoreEgress;
+            if (row?.phase === 'running' && row.instanceId && restoreEgress) {
+              const binding = { ...row, instanceId: row.instanceId };
+              const restore = () => restoreEgress(binding, signal);
+              if (input.vm.diskPool)
+                await input.vm.diskPool.inForeground(restore);
+              else await restore();
+            }
             if (!row || isUnfinishedPersonVmCreate(row)) {
               signal.throwIfAborted();
               await runtime.service.create(context, signal, {

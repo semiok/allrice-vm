@@ -334,7 +334,11 @@ async function fixture() {
     h.diskTiers.set(vmId, 'warm');
   });
   const events = vi.fn();
-  const newPool = (enabled = true, source = 'public@digest/manifest') =>
+  const newPool = (
+    enabled = true,
+    source = 'public@digest/manifest',
+    targetReadyDisks?: number,
+  ) =>
     new PersonVmDiskPool(
       root,
       locks,
@@ -343,6 +347,7 @@ async function fixture() {
         ? {
             platform,
             source,
+            targetReadyDisks,
             minimumFreeBytes: 200n,
             reserveBytes: 300n,
             cleanupTimeoutMs: 5000,
@@ -1114,6 +1119,30 @@ it('preserves a reservation through a lost fill SQL connection and does not star
   );
 });
 
+it.each([false, true])(
+  'preserves exact attach cancellation after stock retirement, detach fails=%s',
+  async (detachFails) => {
+    const f = await fixture();
+    const stop = new AbortController();
+    const reason = Error('synthetic attach cancelled');
+    f.platform.unsafeMount = detachFails;
+    const mount = f.platform.mountDisk.bind(f.platform);
+    vi.spyOn(f.platform, 'mountDisk').mockImplementationOnce(async (ref) => {
+      await mount(ref);
+      stop.abort(reason);
+      throw new PersonVmError('PROVIDER_FAILED', { cause: reason });
+    });
+    const work = f.pool.refill(stop.signal);
+    if (detachFails) {
+      await expect(work).rejects.toMatchObject({ code: 'CLEANUP_INCOMPLETE' });
+      expect(f.platform.destroyed).toHaveLength(0);
+    } else {
+      await expect(work).rejects.toBe(reason);
+      expect(f.platform.destroyed).toHaveLength(1);
+    }
+  },
+);
+
 it('joins an aborted fill to real detach and reports an unconfirmed detach as a durable maintenance problem', async () => {
   const f = await fixture();
   const entered = gate(),
@@ -1214,6 +1243,27 @@ it('isolates a conflicting physical binding and prevents later fallback or reiss
   expect((await f.ledger.read(signal())).slots[0]?.entry).toEqual(retained);
 });
 
+it('converges an existing three-slot pool to one anonymous disk and fills after claim', async () => {
+  const f = await fixture();
+  for (let i = 0; i < 3; i++) await f.pool.refill(signal());
+  const small = f.newPool(true, 'public@digest/manifest', 1);
+  await expect(small.refill(signal())).resolves.toBe('continue');
+  await expect(small.refill(signal())).resolves.toBe('continue');
+  await expect(small.refill(signal())).resolves.toBe('settled');
+  expect(f.platform.disks.size).toBe(1);
+  expect(f.platform.destroyed).toHaveLength(2);
+  await expect(
+    f.serviceFor(small).create(context(), signal()),
+  ).resolves.toMatchObject({
+    phase: 'stopped',
+  });
+  await expect(small.refill(signal())).resolves.toBe('continue');
+  await expect(small.refill(signal())).resolves.toBe('settled');
+  const { slots, bound } = await f.ledger.read(signal());
+  expect(slots.filter(({ entry }) => entry?.state === 'ready')).toHaveLength(1);
+  expect(bound.size).toBe(1);
+});
+
 it('retires a full obsolete generation and refills all three slots with exact independent stock', async () => {
   const f = await fixture();
   for (let i = 0; i < 3; i++) await f.pool.refill(signal());
@@ -1252,6 +1302,18 @@ it('finishes an elected idle retirement when shutdown arrives after its durable 
     state: 'ready',
     source: 'new@digest/manifest',
   });
+});
+
+it('parks after an impossible per-disk budget only after exact retirement', async () => {
+  const f = await fixture();
+  f.platform.onSeed = async () => {
+    throw new DiskPoolBudgetExceeded(undefined, { fixed: true });
+  };
+  expect(await f.pool.refill(signal())).toBe('settled');
+  expect(f.platform.destroyed).toHaveLength(1);
+  expect((await f.ledger.read(signal())).slots[0]?.entry?.state).toBe(
+    'retired',
+  );
 });
 
 it.each(['ENOSPC', 'EDQUOT'] as const)(

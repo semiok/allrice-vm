@@ -80,7 +80,7 @@ window.__ModuleLoader__.load({
           loadPreview: (id) => record('preview', id),
           loadMore: (id) => record('more', id),
         };
-        let controlled, personalCreation;
+        let controlled, personalCreation, createdEmployee;
         current = {
           archive,
           settingsOpen: false,
@@ -345,10 +345,44 @@ window.__ModuleLoader__.load({
               ? {
                   workspace: personalCreation,
                   headers: {},
-                  onCreated: (instance) =>
-                    record('created-employee', instance.id),
+                  onCreated: (instance) => {
+                    record('created-employee', instance.id);
+                    createdEmployee = instance;
+                    publish({
+                      tree: {
+                        workspace: {
+                          ...workspace,
+                          ...personalCreation,
+                          employees: [
+                            ...employees,
+                            {
+                              id: instance.assignmentId,
+                              instanceId: instance.id,
+                              employeeId: instance.assignmentId,
+                              isDefault: false,
+                              currentVersion: {
+                                id: instance.source.employeeVersionId,
+                                manifest: instance.profile,
+                              },
+                              versions: [],
+                            },
+                          ],
+                        },
+                      },
+                    });
+                  },
                 }
               : () => record('create-employee');
+          },
+          get management() {
+            return createdEmployee
+              ? {
+                  scopeId: 'created-employee-details',
+                  headers: {},
+                  onEmployeeChanged() {},
+                  onSessionChanged() {},
+                }
+              : undefined;
           },
           openArchive: () => {
             record('open-archive');
@@ -463,9 +497,10 @@ window.__ModuleLoader__.load({
           controlledOwner: controlled,
           openSession: (id) => ctx.uiWorkspace.openSession(id),
           setTheme: (mode) => ctx.theme.setTheme(mode),
-          setPersonalCreation: (workspace) => {
-            personalCreation = workspace;
-            publish();
+          setPersonalCreation: (scope) => {
+            personalCreation = scope;
+            if (!scope) createdEmployee = undefined;
+            publish({ tree: { workspace } });
           },
           setState: (kind) => {
             const archive = {
