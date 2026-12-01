@@ -156,15 +156,14 @@ export function createProductionAccountWorkbench(input: {
             // Start requires a disk reservation. New accounts enter this
             // operation before they have a VM row.
             const row = await input.vm.store.read(identity.personId);
-            if (
-              row?.phase === 'running' &&
-              row.instanceId &&
-              input.restoreEgress
-            )
-              await input.restoreEgress(
-                { ...row, instanceId: row.instanceId },
-                signal,
-              );
+            const restoreEgress = input.restoreEgress;
+            if (row?.phase === 'running' && row.instanceId && restoreEgress) {
+              const binding = { ...row, instanceId: row.instanceId };
+              const restore = () => restoreEgress(binding, signal);
+              if (input.vm.diskPool)
+                await input.vm.diskPool.inForeground(restore);
+              else await restore();
+            }
             if (!row || isUnfinishedPersonVmCreate(row)) {
               signal.throwIfAborted();
               await runtime.service.create(context, signal, {

@@ -1,3 +1,8 @@
+import {
+  createAccountWorkDiskProvisioner,
+  type AccountWorkDiskSeed,
+  type AccountWorkDiskTemplate,
+} from './account-work-disk.ts';
 import { constants } from 'node:fs';
 import {
   link,
@@ -45,7 +50,11 @@ import {
 import type { CommandRunner } from './process.ts';
 
 type Inode = Readonly<{ device: string; inode: string }>;
-type StockProof = Readonly<{ image: Inode; key: Inode }>;
+type StockProof = Readonly<{
+  work?: AccountWorkDiskSeed;
+  image: Inode;
+  key: Inode;
+}>;
 type FileIdentity = Inode & Readonly<{ links: bigint; bytes: bigint }>;
 
 // hdiutil(1) documents 1 MiB allocation increments for default single-file UDSP.
@@ -69,7 +78,12 @@ function checkedInode(value: Inode) {
   );
 }
 function checkedStockProof(value: string) {
-  const proof = JSON.parse(value) as StockProof;
+  let proof: StockProof;
+  try {
+    proof = JSON.parse(value) as StockProof;
+  } catch {
+    return invalid();
+  }
   if (!proof || !checkedInode(proof.image) || !checkedInode(proof.key))
     invalid();
   return proof;
@@ -197,6 +211,10 @@ export class MacosPersonVmDiskPool implements DiskPoolPlatform {
   private readonly stockDisk: ApfsPersonVmDisk;
   private readonly imageCache: PublicImageCache;
   private readonly ledger: DiskPoolLedger;
+  private workSeedBytes?: bigint;
+  private readonly accountWork?: ReturnType<
+    typeof createAccountWorkDiskProvisioner
+  >;
 
   constructor(
     private readonly options: Readonly<{
@@ -207,6 +225,7 @@ export class MacosPersonVmDiskPool implements DiskPoolPlatform {
       keys: FilePersonVmKeyStore;
       image: string;
       imageCache: PublicImageCache;
+      workTemplate?: AccountWorkDiskTemplate;
       runner?: CommandRunner;
     }>,
   ) {
@@ -224,7 +243,16 @@ export class MacosPersonVmDiskPool implements DiskPoolPlatform {
       options.imageCache,
       options.image,
     );
-    this.source = `${options.image} ${this.imageCache.manifestSha256}`;
+    const template = options.workTemplate;
+    if (template)
+      this.accountWork = createAccountWorkDiskProvisioner(
+        this.stockDisk,
+        template,
+        options.capacityGiB * 1024 ** 3,
+      );
+    this.source =
+      `${options.image} ${this.imageCache.manifestSha256}` +
+      (template ? ` work:${template.sha256}` : '');
   }
 
   private async layout(signal: AbortSignal) {
@@ -314,11 +342,14 @@ export class MacosPersonVmDiskPool implements DiskPoolPlatform {
       this.options.image,
       signal,
     );
+    this.workSeedBytes ??= await this.accountWork?.verifyTemplate(signal);
     // Reject a budget too small for the public payload and initial image
     // growth headroom before reserving stock. Actual growth is checked
     // after formatting/mount and around every bounded copy write.
     const initialWindow =
-      roundBytes(seedBytes, sparseImageBandBytes) + 2n * sparseImageBandBytes;
+      roundBytes(seedBytes, sparseImageBandBytes) +
+      roundBytes(this.workSeedBytes ?? 0n, sparseImageBandBytes) +
+      2n * sparseImageBandBytes;
     signal.throwIfAborted();
     if (reserveBytes < initialWindow) throw new DiskPoolBudgetExceeded();
   }
@@ -377,15 +408,14 @@ export class MacosPersonVmDiskPool implements DiskPoolPlatform {
       // prior guest fsync in the backing allocation before the next write.
       const growth =
         roundBytes(chunk, sparseImageBandBytes) + sparseImageBandBytes;
-      if (
+      const fixed =
         allocatedBytes + growth > reserveBytes ||
-        availableBytes < minimumFreeBytes + growth ||
-        guest.bavail * bsize < chunk + bsize
-      )
-        throw new PublicImageCacheBudgetExceeded({
-          availableBytes,
-          allocatedBytes,
-        });
+        guest.bavail * bsize < chunk + bsize;
+      if (fixed || availableBytes < minimumFreeBytes + growth)
+        throw new DiskPoolBudgetExceeded(
+          { availableBytes, allocatedBytes },
+          { fixed },
+        );
       if (checkpoint) await checkpoint();
       return reserveBytes - allocatedBytes;
     };
@@ -405,9 +435,21 @@ export class MacosPersonVmDiskPool implements DiskPoolPlatform {
           },
         },
       );
+      return await this.accountWork?.seedAnonymous(ref, mount, signal, {
+        async checkpoint() {
+          signal.throwIfAborted();
+          if (checkpoint) await checkpoint();
+        },
+        async beforeWrite(chunk) {
+          await sample(chunk);
+        },
+      });
     } catch (error) {
       if (error instanceof PublicImageCacheBudgetExceeded)
-        throw new DiskPoolBudgetExceeded(error.capacity, { cause: error });
+        throw new DiskPoolBudgetExceeded(error.capacity, {
+          cause: error,
+          fixed: error.cause === undefined,
+        });
       if (isCapacityWriteError(error))
         throw new DiskPoolBudgetExceeded(undefined, { cause: error });
       throw error;
@@ -422,9 +464,14 @@ export class MacosPersonVmDiskPool implements DiskPoolPlatform {
     await this.stockDisk.verifyOffline(disk, signal);
   }
 
-  async inspectStock(stock: DiskPoolStock, signal: AbortSignal) {
+  async inspectStock(
+    stock: DiskPoolStock,
+    signal: AbortSignal,
+    seed?: AccountWorkDiskSeed,
+  ) {
     if (stock.source !== this.source) invalid();
-    return this.identifyStock(stock.ref, signal);
+    const proof = await this.identifyStock(stock.ref, signal);
+    return JSON.stringify(seed ? { ...proof, work: seed } : proof);
   }
 
   private async identifyStock(ref: string, signal: AbortSignal) {
@@ -444,15 +491,20 @@ export class MacosPersonVmDiskPool implements DiskPoolPlatform {
       keyIdentity.links !== 1n
     )
       invalid();
-    return JSON.stringify({
+    return {
       image: { device: diskIdentity.device, inode: diskIdentity.inode },
       key: { device: keyIdentity.device, inode: keyIdentity.inode },
-    } satisfies StockProof);
+    } satisfies StockProof;
   }
 
   async destroyStock(stock: PreparedDiskPoolStock, signal: AbortSignal) {
     await this.layout(signal);
-    if ((await this.identifyStock(stock.ref, signal)) !== stock.proof)
+    const actual = await this.identifyStock(stock.ref, signal);
+    const expected = checkedStockProof(stock.proof);
+    if (
+      !sameInode(actual.image, expected.image) ||
+      !sameInode(actual.key, expected.key)
+    )
       invalid();
     signal.throwIfAborted();
     await this.stockDisk.delete(warm(stock.ref), signal);
@@ -473,6 +525,46 @@ export class MacosPersonVmDiskPool implements DiskPoolPlatform {
       typeof receipt.poolClaimId === 'string' &&
       receipt.poolSource === this.source
     );
+  }
+
+  /** The caller holds the Work disk's current startup fence. Anonymous
+   * contents can skip the copy/hash only with the original bound proof. */
+  async readPreparedAccountWork(
+    binding: PersonVmBinding,
+    signal: AbortSignal,
+  ): Promise<AccountWorkDiskSeed | undefined> {
+    if (!this.accountWork) return;
+    const disk = warm(binding.vmId);
+    const { image, manifest: receiptPath } = this.options.disk.poolFiles(disk);
+    const receipt = await manifest(receiptPath);
+    if (!receipt?.poolClaimId) return;
+    const claim = (await this.ledger.read(signal)).bound.get(binding.vmId);
+    if (
+      !claim ||
+      !sameDiskPoolOwner(claim.intent.owner, binding) ||
+      claim.intent.id !== receipt.poolClaimId ||
+      claim.source !== receipt.poolSource ||
+      receipt.version !== 1 ||
+      receipt.vmId !== binding.vmId
+    )
+      invalid();
+    const proof = checkedStockProof(claim.proof);
+    const diskIdentity = await identity(image);
+    const keyIdentity = await identity(
+      this.options.keys.filePath(binding.vmId),
+    );
+    if (
+      !diskIdentity ||
+      !keyIdentity ||
+      diskIdentity.links !== 1n ||
+      keyIdentity.links !== 1n ||
+      !sameInode(receipt, proof.image) ||
+      !sameInode(diskIdentity, proof.image) ||
+      !sameInode(keyIdentity, proof.key)
+    )
+      invalid();
+    signal.throwIfAborted();
+    return proof.work;
   }
 
   /** The native create caller owns the boot lease and selected attached disk. */

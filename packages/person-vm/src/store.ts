@@ -555,6 +555,36 @@ export class PostgresPersonVmStore implements PersonVmStore {
         const active = AbortSignal.any([signal, session.signal]);
         const key = `person-vm:disk-pool:${kind}:${namespace}`;
         let locked = false;
+        let primary: { error: unknown } | undefined;
+        async function release() {
+          const errors: unknown[] = [];
+          try {
+            if (locked && !session.connectionFailure) {
+              const [released] = await session.query(
+                () =>
+                  sql`select pg_advisory_unlock(hashtextextended(${key},0)) as unlocked`,
+              );
+              if (released?.unlocked !== true)
+                throw Error(
+                  'Physical disk-pool lock release was not confirmed',
+                );
+            }
+          } catch (error) {
+            errors.push(error);
+          }
+          try {
+            await session.end();
+          } catch (error) {
+            errors.push(error);
+          }
+          if (errors.length)
+            throw new PersonVmError('CLEANUP_INCOMPLETE', {
+              cause: new AggregateError(
+                primary ? [primary.error, ...errors] : errors,
+                'Physical disk-pool lock cleanup failed',
+              ),
+            });
+        }
         try {
           do {
             active.throwIfAborted();
@@ -589,16 +619,11 @@ export class PostgresPersonVmStore implements PersonVmStore {
           });
           active.throwIfAborted();
           return result;
+        } catch (error) {
+          primary = { error };
+          throw error;
         } finally {
-          try {
-            if (locked && !session.connectionFailure)
-              await session.query(
-                () =>
-                  sql`select pg_advisory_unlock(hashtextextended(${key},0))`,
-              );
-          } finally {
-            await session.end();
-          }
+          await release();
         }
       },
     };

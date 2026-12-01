@@ -82,7 +82,7 @@ async function fixture(sha?: string) {
 
 it('copies the sealed template into the exact account mount and reuses an unchanged interrupted create', async () => {
   const f = await fixture();
-  await f.provisioner.verifyTemplate(signal);
+  expect(await f.provisioner.verifyTemplate(signal)).toBe(1024n ** 2n + 1n);
   await f.provision();
   const initial = await lstat(f.target);
   expect(initial.mode & 0o777).toBe(0o600);
@@ -93,6 +93,46 @@ it('copies the sealed template into the exact account mount and reuses an unchan
   expect((await lstat(f.target)).ino).toBe(initial.ino);
   expect((await lstat(f.path)).ino).not.toBe(initial.ino);
   expect(f.contents.equals(await readFile(f.path))).toBe(true);
+});
+
+it('reuses only a current anonymous Work volume stamp after it is assigned', async () => {
+  const f = await fixture();
+  const beforeWrite = vi.fn<(bytes: bigint) => Promise<void>>(async () => {});
+  const seed = await f.provisioner.seedAnonymous(
+    f.binding.vmId,
+    f.mount,
+    signal,
+    {
+      checkpoint: f.assertCurrent,
+      beforeWrite,
+    },
+  );
+  expect(beforeWrite.mock.calls.some(([bytes]) => bytes > 0n)).toBe(true);
+  const initial = await lstat(f.target);
+  expect((await readFile(f.target)).equals(f.contents)).toBe(true);
+  await rm(f.path);
+  const nextTemplate = Buffer.from(f.contents);
+  nextTemplate[nextTemplate.length - 1] = 41;
+  await writeFile(f.path, nextTemplate, { mode: 0o444 });
+  const next = createAccountWorkDiskProvisioner(
+    f.disk,
+    {
+      path: f.path,
+      sha256: createHash('sha256').update(nextTemplate).digest('hex'),
+    },
+    2 * 1024 ** 2,
+  );
+  const provision = () =>
+    next.provision(f.binding, f.mount, signal, f.assertCurrent, seed);
+  await provision();
+  expect((await readFile(f.target)).equals(f.contents)).toBe(true);
+  expect((await lstat(f.target)).ino).toBe(initial.ino);
+
+  const changed = Buffer.from(f.contents);
+  changed[changed.length - 1] = 43;
+  await writeFile(f.target, changed);
+  await expect(provision()).rejects.toMatchObject({ code: 'PROVIDER_FAILED' });
+  expect((await readFile(f.target)).equals(changed)).toBe(true);
 });
 
 it('settles the exact staging hardlink after a crash between link and unlink', async () => {
