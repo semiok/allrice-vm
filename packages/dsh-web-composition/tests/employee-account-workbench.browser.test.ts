@@ -940,6 +940,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           });
           const page = await browser.newPage({
             viewport: { width: 1440, height: 900 },
+            colorScheme: 'light',
             reducedMotion: 'reduce',
             acceptDownloads: true,
             timezoneId: 'UTC',
@@ -1444,6 +1445,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             string,
             { enabled: boolean; revision: number }
           >();
+          let failTeamRead = true;
           try {
             modelCarrier = await createProductionAccountCarrier(
               async () =>
@@ -1478,7 +1480,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       enabled: false,
                       revision: 0,
                     };
-                    if (!state) return current;
+                    if (!state) {
+                      if (failTeamRead) {
+                        failTeamRead = false;
+                        throw Error('Team preference read failed');
+                      }
+                      return current;
+                    }
                     if (current.revision !== state.revision)
                       throw Error('Stale collaboration option');
                     const next = {
@@ -2310,23 +2318,61 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 { cause },
               );
             });
-          const antToggle = page.getByRole('button', {
-            name: '蚂蚁协作',
+          const antToggle = page.getByRole('switch', {
+            name: '团队任务',
             exact: true,
           });
           const nativeTeam = page.getByRole('button', {
             name: /智能体团队|Agent Team/,
           });
+          const cornerTeam = page
+            .locator('[data-conversation-header-corner]')
+            .getByRole('button', { name: /智能体团队|Agent Team/ });
           try {
+            const retry = page.getByRole('button', {
+              name: '重新读取团队任务',
+            });
+            await retry.waitFor();
+            expect(await antToggle.count()).toBe(0);
+            await retry.click();
             await page
-              .getByRole('button', { name: '蚂蚁协作', pressed: false })
+              .getByRole('switch', { name: '团队任务', checked: false })
+              .and(page.locator(':enabled'))
               .waitFor();
-            expect(await antToggle.getAttribute('aria-pressed')).toBe('false');
+            const toggleLabel = page
+              .locator('label')
+              .filter({ has: antToggle });
+            await antToggle.hover();
+            expect(
+              await toggleLabel.evaluate((label) => {
+                const style = getComputedStyle(label);
+                return [
+                  style.fontSize,
+                  style.fontWeight,
+                  style.backgroundColor,
+                ];
+              }),
+            ).toEqual(['13px', '500', 'rgba(38, 49, 72, 0.06)']);
+            expect(await antToggle.getAttribute('aria-checked')).toBe('false');
             expect(await nativeTeam.count()).toBe(0);
             await vi.waitFor(() => expect(antPreferences.size).toBe(0));
             await antToggle.click();
-            await nativeTeam.waitFor({ state: 'visible' });
-            expect(await antToggle.getAttribute('aria-pressed')).toBe('true');
+            await cornerTeam.waitFor();
+            expect(await antToggle.getAttribute('aria-checked')).toBe('true');
+            await editor(roots[0]!).fill('待发送草稿');
+            const send = page.getByRole('button', {
+              name: /^(发送|发送消息|Send)$/,
+            });
+            expect(
+              await antToggle.evaluate(
+                (toggle) => getComputedStyle(toggle).backgroundColor,
+              ),
+            ).toBe(
+              await send.evaluate(
+                (button) => getComputedStyle(button).backgroundColor,
+              ),
+            );
+            await editor(roots[0]!).fill('');
             expect(antPreferences.get(roots[0]!.nativeSessionId)).toEqual({
               enabled: true,
               revision: 1,
@@ -2336,12 +2382,16 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               name: /智能体团队|Agent Team/,
             });
             await panel.waitFor();
+            await panel.getByRole('button', { name: /产品策划/ }).waitFor();
+            expect(
+              await panel.getByText(/^(当前会话|Current chat)$/).count(),
+            ).toBe(1);
             await page.keyboard.press('Escape');
             await panel.waitFor({ state: 'hidden' });
             expect(sockets).toEqual(['/api/v1/d-entry/account-mux']);
             await antToggle.click();
             await nativeTeam.waitFor({ state: 'hidden' });
-            expect(await antToggle.getAttribute('aria-pressed')).toBe('false');
+            expect(await antToggle.getAttribute('aria-checked')).toBe('false');
             expect(antPreferences.get(roots[0]!.nativeSessionId)).toEqual({
               enabled: false,
               revision: 2,
@@ -2959,6 +3009,17 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await editor(roots[1]!).waitFor();
           await expectAccountSurfaceLight(page);
           await expectRenamedAccountSession(page, renamedTitle);
+          await antToggle.click();
+          await nativeTeam.waitFor();
+          expect(await cornerTeam.count()).toBe(0);
+          await nativeTeam.click();
+          await page
+            .getByRole('dialog', { name: /智能体团队|Agent Team/ })
+            .getByRole('button', { name: /数据分析/ })
+            .waitFor();
+          await page.keyboard.press('Escape');
+          await antToggle.click();
+          await nativeTeam.waitFor({ state: 'hidden' });
           expect(
             await db`select count(*)::int as roots from allrice_d_entry_employee_sessions where person_id=${viewerId}`,
           ).toEqual([{ roots: 2 }]);
@@ -3008,7 +3069,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               ({ status, wireOk }) => status !== 200 || wireOk !== true,
             ),
             JSON.stringify({ calls, consoleErrors }),
-          ).toEqual([]);
+          ).toEqual([
+            { phase: 'first', method: 'allrice-ant-collab/read', status: 503 },
+          ]);
           expect(
             calls.some(({ method }) =>
               method.startsWith('dynamicCordisRunner/'),

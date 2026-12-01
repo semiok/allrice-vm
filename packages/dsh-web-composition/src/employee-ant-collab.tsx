@@ -1,12 +1,19 @@
-import { useSyncExternalStore, type ReactNode } from 'react';
+import {
+  useLayoutEffect,
+  useMemo,
+  useSyncExternalStore,
+  type ReactNode,
+} from 'react';
 import type { Context } from '@deepseek-ai/cordis';
 import type { ConversationHeaderActionOwnerProps } from '@deepseek-ai/dsh-client-ui-conversation/client';
 import type { StoredEntry } from '@deepseek-ai/dsh-client-ui-slots';
+import type { TeamProjection } from '@deepseek-ai/dsh-experimental-agent-team/client';
 import type {
   TeamActionProps,
   TeamActionInjected,
 } from '@deepseek-ai/dsh-experimental-client-ui-agent-team/client';
-import { Button } from '@deepseek-ai/dsh-client-ui-primitives';
+import { Button, Switch } from '@deepseek-ai/dsh-client-ui-primitives';
+import styles from './employee-ant-collab.module.css';
 import type {
   EmployeeAccountSelection,
   EmployeeAccountWorkbenchPort,
@@ -14,6 +21,9 @@ import type {
 
 const composer = 'conversation.input.left';
 const header = 'conversation.session.header.actions';
+const teamTaskLabel = '团队任务';
+
+type NativeSessionId = TeamActionProps['sessionId'];
 
 export const antHeaderSlot = 'allrice.ant-collab.header';
 
@@ -31,6 +41,7 @@ export function bindEmployeeAntCollab(
   ctx: Context,
   readOrWrite: NonNullable<EmployeeAccountWorkbenchPort['antCollab']>,
   selection: EmployeeAccountSelection,
+  employeeName: (employeeId: string) => string | undefined,
 ) {
   let current: ReturnType<typeof selection.getSnapshot> = null;
   let state: Awaited<ReturnType<typeof readOrWrite>> | undefined;
@@ -102,9 +113,8 @@ export function bindEmployeeAntCollab(
 
   const stop = selection.subscribe(refresh);
   const stopHeader = ctx.slots.inject(header, () => {
-    // Move only the stock Team contribution to the corner slot. rc.2 renders
-    // the corner even when the rest of the actions row is absent in a blank
-    // session. The other native actions and their counters are untouched.
+    // Own the placement of the native Team contribution. The actions row
+    // mounts beside the native subagent action, and blank sessions use the corner.
     const unmask = ctx.slots.register(
       { name: header, id: 'agent-team', priority: -100 },
       () => null,
@@ -129,14 +139,110 @@ export function bindEmployeeAntCollab(
         remove = undefined;
         if (!entry?.inject) return;
         const Native = entry.component as (props: TeamActionProps) => ReactNode;
-        remove = ctx.slots.register(
+        const mounted = new Map<NativeSessionId, number>();
+        const placementListeners = new Set<() => void>();
+        const subscribePlacement = (listener: () => void) => {
+          placementListeners.add(listener);
+          return () => placementListeners.delete(listener);
+        };
+        const notifyPlacement = () =>
+          placementListeners.forEach((listener) => listener());
+        const common = {
+          locale: 'agent-team' as const,
+          inject: entry.inject as unknown as () => TeamActionInjected,
+        };
+        function EmployeeTeam(props: TeamActionProps) {
+          const lead = useSyncExternalStore(
+            selection.subscribe,
+            selection.getSnapshot,
+          );
+          const name = useSyncExternalStore(selection.subscribe, () =>
+            lead
+              ? employeeName(lead.root.target.employeeInstanceId)
+              : undefined,
+          );
+          const projections = useMemo(
+            () => new WeakMap<TeamProjection, TeamProjection>(),
+            [lead, name],
+          );
+          const leadId = lead?.root.target.nativeSessionId as
+            NativeSessionId | undefined;
+          const useSessions: TeamActionProps['useSessions'] = (
+            select,
+            equals,
+          ) =>
+            props.useSessions((directory) => {
+              if (!leadId || !name) return select(directory);
+              const projection = directory.projectionsBySession[leadId];
+              const team = projection?.values.agentTeam;
+              const leadMember = team?.members.find(
+                (member) => member.id === leadId && member.role === 'lead',
+              );
+              if (!team || !leadMember || leadMember.name === name)
+                return select(directory);
+              let named = projections.get(team);
+              if (!named) {
+                named = {
+                  ...team,
+                  members: team.members.map((member) =>
+                    member === leadMember ? { ...member, name } : member,
+                  ),
+                  tasks: team.tasks.map((task) =>
+                    task.ownerName === leadMember.name
+                      ? { ...task, ownerName: name }
+                      : task,
+                  ),
+                };
+                projections.set(team, named);
+              }
+              return select({
+                ...directory,
+                projectionsBySession: {
+                  ...directory.projectionsBySession,
+                  [leadId]: {
+                    ...projection,
+                    values: { ...projection.values, agentTeam: named },
+                  },
+                },
+              });
+            }, equals);
+          return <Native {...props} useSessions={useSessions} />;
+        }
+        const removeAction = ctx.slots.register(
           {
-            name: antHeaderSlot,
-            locale: 'agent-team',
-            inject: entry.inject as unknown as () => TeamActionInjected,
+            ...common,
+            name: header,
+            id: 'allrice-team-tasks',
+            order: entry.options.order,
           },
-          Native,
+          function TeamAction(props: TeamActionProps) {
+            const id = props.sessionId;
+            useLayoutEffect(() => {
+              mounted.set(id, (mounted.get(id) ?? 0) + 1);
+              notifyPlacement();
+              return () => {
+                const count = mounted.get(id) ?? 0;
+                if (count > 1) mounted.set(id, count - 1);
+                else mounted.delete(id);
+                notifyPlacement();
+              };
+            }, [id]);
+            return <EmployeeTeam {...props} />;
+          },
         );
+        const removeCorner = ctx.slots.register(
+          { ...common, name: antHeaderSlot },
+          function TeamCorner(props: TeamActionProps) {
+            const hasAction = useSyncExternalStore(subscribePlacement, () =>
+              mounted.has(props.sessionId),
+            );
+            return hasAction ? null : <EmployeeTeam {...props} />;
+          },
+        );
+        remove = () => {
+          removeCorner();
+          removeAction();
+        };
       }
       updateTeam = synchronize;
       const off = ctx.on('slots/changed', (key) => {
@@ -164,14 +270,27 @@ export function bindEmployeeAntCollab(
           active.root?.root.target.nativeSessionId !== sessionId
         )
           return null;
+        if (!active.state && !active.busy)
+          return (
+            <Button
+              variant="ghost"
+              size="sm"
+              aria-label="重新读取团队任务"
+              onClick={() => void load(false)}
+            >
+              团队任务 · 重试
+            </Button>
+          );
         return (
-          <Button
-            aria-pressed={active.state?.enabled}
-            disabled={active.busy}
-            onClick={() => void load(Boolean(active.state))}
-          >
-            蚂蚁协作
-          </Button>
+          <label className={styles.toggle} aria-busy={active.busy}>
+            <span>{teamTaskLabel}</span>
+            <Switch
+              label={teamTaskLabel}
+              checked={active.state?.enabled ?? false}
+              disabled={active.busy}
+              onChange={() => void load(Boolean(active.state))}
+            />
+          </label>
         );
       },
     ),
