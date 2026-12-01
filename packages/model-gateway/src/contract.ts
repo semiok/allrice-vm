@@ -83,6 +83,7 @@ export interface ModelGatewayAuthority {
     binding: ModelCallBinding,
     signal: AbortSignal,
     authority: ModelDispatchAuthority | void,
+    reasoningEffort: GatewayModelInput['reasoningEffort'],
     dispatch: (transaction?: Sql) => Promise<void>,
     transaction?: Sql,
   ): Promise<void>;

@@ -194,7 +194,10 @@ export async function createProductionModelRouting(
     : createProductionCodexRuntime(lifetime, ownerId, readModelImage));
   const accountModelSelection =
     accountHost && 'connectionId' in fallback
-      ? { connectionId: fallback.connectionId }
+      ? {
+          connectionId: fallback.connectionId,
+          reasoningEffort: fallback.reasoningEffort,
+        }
       : undefined;
   const runtimes: Runtime[] = [fallback];
   const definitions = new Map<string, ModelRouteKey>([

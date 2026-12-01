@@ -130,6 +130,7 @@ export function createProductionPersonVmSources(
                 call,
                 signal,
                 transport,
+                requestedEffort,
                 send,
                 transaction,
               ) {
@@ -151,7 +152,9 @@ export function createProductionPersonVmSources(
                     connectionId: accountModels.connectionId,
                     model: call.model,
                     reasoningEffort:
-                      call.accountModelSelection?.reasoningEffort,
+                      call.accountModelSelection?.reasoningEffort ??
+                      requestedEffort ??
+                      accountModels.reasoningEffort,
                   },
                   signal,
                   () => send(transaction),

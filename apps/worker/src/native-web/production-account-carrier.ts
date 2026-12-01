@@ -249,6 +249,7 @@ export function createProductionAccountCarrier(
     typeof createProductionStageAAccountControl
   >['openNativeDocument'],
 ): OpenAccountNativeCarrier {
+  const modelObservers = new Map<string, Set<(id: string) => void>>();
   return async (input) => {
     const native = await openNativeDocument(input);
     const closing = new AbortController();
@@ -256,7 +257,15 @@ export function createProductionAccountCarrier(
     const operations = new Set<Promise<unknown>>();
     let selection = input.initial;
     const selectionObservers = new Set<(catalogChanged: boolean) => void>();
-    const modelObservers = new Set<(id: string) => void>();
+    const modelOwner = native.host.generation;
+    const localModelObservers = new Set<(id: string) => void>();
+
+    function publishModelChange(id: string, shared: boolean) {
+      const observers = shared
+        ? modelObservers.get(modelOwner)
+        : localModelObservers;
+      observers?.forEach((notify) => notify(id));
+    }
     const stop = () => closing.abort(input.signal.reason);
     input.signal.addEventListener('abort', stop, { once: true });
     const verify = AbortSignal.any([input.signal, revoked]);
@@ -571,7 +580,7 @@ export function createProductionAccountCarrier(
         );
         selection = next;
         for (const notify of selectionObservers) notify(catalogChanged);
-        for (const notify of modelObservers) notify(next.nativeSessionId);
+        publishModelChange(next.nativeSessionId, false);
       },
       async close() {
         closing.abort();
@@ -661,8 +670,7 @@ export function createProductionAccountCarrier(
                   requested,
                   signal,
                 );
-                for (const notify of modelObservers)
-                  notify(target.nativeSessionId);
+                publishModelChange(target.nativeSessionId, true);
                 signal.throwIfAborted();
                 return encodeResult(
                   rpcId,
@@ -1103,7 +1111,11 @@ export function createProductionAccountCarrier(
                               native.adapter?.accountModelSelection &&
                               jsonObject.parse(value).type === 'baseline'
                             ) {
-                              modelObservers.add(notifyModel);
+                              localModelObservers.add(notifyModel);
+                              const observers =
+                                modelObservers.get(modelOwner) ?? new Set();
+                              observers.add(notifyModel);
+                              modelObservers.set(modelOwner, observers);
                               await publishModels();
                             }
                             if (
@@ -1146,7 +1158,11 @@ export function createProductionAccountCarrier(
                         }
                       } finally {
                         selectionObservers.delete(notify);
-                        modelObservers.delete(notifyModel);
+                        localModelObservers.delete(notifyModel);
+                        const observers = modelObservers.get(modelOwner);
+                        observers?.delete(notifyModel);
+                        if (observers?.size === 0)
+                          modelObservers.delete(modelOwner);
                         await refresh;
                       }
                       await socket.current(active);

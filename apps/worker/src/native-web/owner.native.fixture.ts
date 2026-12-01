@@ -277,6 +277,22 @@ export async function setupNativeWebFixture(
         capability: 'q'.repeat(43),
         provider: 'openai-codex',
         model: 'fixture-codex',
+        accountModelSelection: { connectionId: randomUUID() },
+        scoped: {
+          rules: [],
+          models: [
+            {
+              provider: 'openai-codex',
+              model: 'fixture-alternative',
+              modelInfo: {
+                provider: 'openai-codex',
+                id: 'fixture-alternative',
+                name: 'fixture-alternative',
+                inputModalities: ['text'],
+              },
+            },
+          ],
+        },
         modelInfo: {
           provider: 'openai-codex',
           id: 'fixture-codex',

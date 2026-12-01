@@ -2090,7 +2090,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           readModelMetadata: vi.fn(),
           ...(connectionId && {
             scoped: {
-              accountModelSelection: { connectionId },
+              accountModelSelection: { connectionId, reasoningEffort: 'high' },
               allowsAccountSelection: () => true,
               select: () => fallback,
               assertCurrent: async () => lifetime.signal,

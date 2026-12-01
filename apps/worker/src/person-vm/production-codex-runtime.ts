@@ -461,6 +461,7 @@ export async function createProductionCodexRuntime(
     llm,
     route,
     connectionId,
+    reasoningEffort,
     readCatalogModelMetadata,
     async readModelMetadata(signal: AbortSignal) {
       return (await current(signal)).modelMetadata;

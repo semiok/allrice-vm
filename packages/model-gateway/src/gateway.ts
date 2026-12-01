@@ -520,6 +520,7 @@ export function createModelGateway(options: {
                                 binding,
                                 active,
                                 authority,
+                                input.reasoningEffort,
                                 dispatch,
                                 transaction,
                               )
