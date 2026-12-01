@@ -303,6 +303,7 @@ export function EmployeePluginSection({
     description: string;
     href: string;
     onOpen?: () => void;
+    openAction?: ReactNode;
   }>;
   onDetails?: (id: string) => void;
   onAdd?: () => void;
@@ -337,14 +338,16 @@ export function EmployeePluginSection({
                 <p className={css.caption}>{plugin.description}</p>
               </div>
               <div className={css.pluginActions}>
-                <EmployeePluginOpenLink
-                  compact={compactOpen}
-                  href={plugin.href}
-                  onOpen={plugin.onOpen}
-                  pluginName={plugin.name}
-                >
-                  打开
-                </EmployeePluginOpenLink>
+                {plugin.openAction ?? (
+                  <EmployeePluginOpenLink
+                    compact={compactOpen}
+                    href={plugin.href}
+                    onOpen={plugin.onOpen}
+                    pluginName={plugin.name}
+                  >
+                    打开
+                  </EmployeePluginOpenLink>
+                )}
                 {onDetails && (
                   <button type="button" onClick={() => onDetails(plugin.id)}>
                     详情

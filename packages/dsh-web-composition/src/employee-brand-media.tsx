@@ -1,5 +1,10 @@
 import type { Context } from '@deepseek-ai/cordis';
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import {
+  BrandMediaPluginPicker,
+  useBrandMediaEntry,
+} from '../../../apps/web/app/chatflow/brand-media/frontend-wiring';
+import { EmployeePluginSection } from '../../../apps/web/app/chatflow/employee-capability-presentation';
 import {
   Button,
   IconChevronRightOutlineRegular,
@@ -14,7 +19,10 @@ import {
   type EmployeePluginWriteTarget,
 } from './employee-plugin-carrier-authority';
 import type { EmployeePluginCarrier } from './employee-plugin-carrier';
-import { readEmployeePluginGrant } from './employee-plugin-carrier-http';
+import {
+  readEmployeePluginDirectory,
+  readEmployeePluginGrant,
+} from './employee-plugin-carrier-http';
 import { createEmployeeBrandMediaClient } from './employee-brand-media-client';
 import {
   EmployeeBrandMediaWorkspace,
@@ -134,13 +142,17 @@ export function EmployeeBrandMediaLauncher({
   selection,
   active,
   carrier,
+  employeeName,
 }: {
   selection: EmployeePluginSelection;
   active: AbortSignal;
   carrier: () => EmployeePluginCarrier | undefined;
+  employeeName?: string;
 }) {
   const [grant, setGrant] = useState<EmployeePluginGrant | null>();
   const [attempt, setAttempt] = useState(0);
+  const [directoryReady, setDirectoryReady] = useState(false);
+  const [adding, setAdding] = useState(false);
   const [error, setError] = useState('');
   const [opening, setOpening] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -162,9 +174,14 @@ export function EmployeeBrandMediaLauncher({
       employeeInstanceId,
       threadId,
     };
-    void readEmployeePluginGrant(scope, moduleId, current)
-      .then(async (found) => {
+    setDirectoryReady(false);
+    void readEmployeePluginDirectory(scope, current)
+      .then(async (modules) => {
         if (current.aborted) return;
+        const found = modules?.find(
+          ({ release }) => release.moduleId === moduleId,
+        );
+        setDirectoryReady(modules !== null && !found);
         if (
           !found?.employee ||
           !sameEmployeePluginGrant(found, {
@@ -180,6 +197,7 @@ export function EmployeeBrandMediaLauncher({
           valid = false;
           if (current.aborted) return;
           setGrant(null);
+          setDirectoryReady(false);
           void readEmployeePluginGrant(scope, moduleId, current)
             .then((available) => {
               if (!current.aborted && available?.employee)
@@ -216,8 +234,6 @@ export function EmployeeBrandMediaLauncher({
   useLayoutEffect(() => {
     restoreLauncher(trigger.current, selection, grant);
   }, [selection, grant, opening]);
-  if (!grant && !error) return null;
-
   async function open() {
     const pluginCarrier = carrier();
     if (!pluginCarrier || !grant || active.aborted || signal.aborted) return;
@@ -242,19 +258,60 @@ export function EmployeeBrandMediaLauncher({
     }
   }
 
+  const openAction = grant && (
+    <Button
+      ref={trigger}
+      variant={employeeName ? 'primary' : 'outline'}
+      size={employeeName ? 'sm' : 'md'}
+      aria-label={`打开 ${brandMediaModule.displayName}`}
+      disabled={opening}
+      icon={
+        employeeName ? undefined : <IconChevronRightOutlineRegular size={16} />
+      }
+      onClick={() => void open()}
+    >
+      {employeeName ? '打开' : brandMediaModule.displayName}
+    </Button>
+  );
+  if (employeeName && adding && directoryReady) {
+    return (
+      <AccountBrandMediaPicker
+        selection={selection}
+        active={active}
+        employeeName={employeeName}
+        close={() => setAdding(false)}
+        added={() => {
+          setAdding(false);
+          setAttempt((previous) => previous + 1);
+        }}
+      />
+    );
+  }
+  if (!employeeName && !grant && !error) return null;
+
   return (
     <div className={css.launcher}>
-      {grant && (
-        <Button
-          ref={trigger}
-          variant="outline"
-          aria-label={`打开 ${brandMediaModule.displayName}`}
-          disabled={opening}
-          icon={<IconChevronRightOutlineRegular size={16} />}
-          onClick={() => void open()}
-        >
-          {brandMediaModule.displayName}
-        </Button>
+      {employeeName ? (
+        <EmployeePluginSection
+          headingId="employee-account-plugin-heading"
+          compactOpen
+          plugins={
+            grant
+              ? [
+                  {
+                    id: moduleId,
+                    name: brandMediaModule.displayName,
+                    description: '想选题、写文章、安排发布计划',
+                    href: '#brand-media',
+                    openAction,
+                  },
+                ]
+              : []
+          }
+          onAdd={directoryReady ? () => setAdding(true) : undefined}
+        />
+      ) : (
+        openAction
       )}
       {error && (
         <BrandMediaReadError
@@ -266,5 +323,47 @@ export function EmployeeBrandMediaLauncher({
         />
       )}
     </div>
+  );
+}
+
+function AccountBrandMediaPicker({
+  selection,
+  active,
+  employeeName,
+  close,
+  added,
+}: {
+  selection: EmployeePluginSelection;
+  active: AbortSignal;
+  employeeName: string;
+  close: () => void;
+  added: () => void;
+}) {
+  const { organizationId, personId, workspaceId, employeeInstanceId } =
+    selection.scope;
+  const scope = useMemo(
+    () => ({
+      organizationId,
+      ownerId: personId,
+      workspaceId,
+      instanceId: employeeInstanceId,
+      headers: {
+        'x-allrice-organization-id': organizationId,
+        'x-allrice-expected-viewer-id': personId,
+        'x-allrice-workspace-id': workspaceId,
+      },
+    }),
+    [organizationId, personId, workspaceId, employeeInstanceId],
+  );
+  const lifetime = useMemo(
+    () => AbortSignal.any([selection.signal, active]),
+    [selection.signal, active],
+  );
+  const controller = useBrandMediaEntry(scope, lifetime, added);
+  return (
+    <BrandMediaPluginPicker
+      controller={{ ...controller, setPicker: close }}
+      employeeName={employeeName}
+    />
   );
 }

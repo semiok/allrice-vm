@@ -26,6 +26,7 @@ import {
   authenticateSession,
   claimDEntryEmployeeSessionRoot,
   createChatSession,
+  closeDEntryAuthorityFeeds,
   createDEntryAccountHostStore,
   createDEntryCutoverGateStore,
   createDEntryTaskQueue,
@@ -37,7 +38,11 @@ import {
 } from '../../database/src/index';
 import * as database from '../../database/src/core/client';
 import { createRunAuthorityFixture } from '../../database/src/run-authority.fixture';
-import { createRuntimeFixtureDatabase } from '../../database/src/runtime.fixture';
+import {
+  createRuntimeFixtureDatabase,
+  runtimeFixtureStorage,
+} from '../../database/src/runtime.fixture';
+import * as storage from '../../../apps/web/lib/storage/runtime';
 import {
   accountBootstrapSchema,
   type AccountDirectory,
@@ -53,6 +58,12 @@ import { employeeWebKernelOptions } from '../build-web-entry.mjs';
 import type { startEmployeeAccountWebEntry } from '../src/employee-account-entry';
 import type { EmployeeAccountWorkbenchPort } from '../src/employee-account-workbench';
 import { startInstalledProfile } from './installed-profile';
+import {
+  exerciseAccountBrandMedia,
+  serveAccountBrandMedia,
+} from './fixtures/account-brand-media-browser';
+
+import { brandMediaRelease } from '@allrice/contracts';
 
 declare global {
   interface Window {
@@ -857,6 +868,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         let isolated:
           Awaited<ReturnType<typeof createRuntimeFixtureDatabase>> | undefined;
         let databaseMock: { mockRestore(): void } | undefined;
+        let storageMock: { mockRestore(): void } | undefined;
         let taskRuntime:
           ReturnType<typeof createAccountTaskRuntime> | undefined;
         let modelCarrier:
@@ -972,6 +984,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             ownSchemaOnly: true,
           });
           const db = isolated.db;
+          storageMock = vi
+            .spyOn(storage, 'getStorageAdapter')
+            .mockReturnValue(runtimeFixtureStorage(db));
+          vi.stubEnv('DATABASE_URL', process.env.ALLRICE_TEST_DATABASE_URL);
           databaseMock = vi.spyOn(database, 'getDatabase').mockReturnValue(db);
           const tenant = await createRunAuthorityFixture(db, {
             configure: false,
@@ -1648,6 +1664,15 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   upload.status,
                 );
               }
+              if (
+                await serveAccountBrandMedia(
+                  url,
+                  request,
+                  response,
+                  session === token ? login.token : '',
+                )
+              )
+                return;
               if (url.pathname.startsWith('/api/v1/d-entry/account/')) {
                 const operation = url.pathname.slice(
                   '/api/v1/d-entry/account/'.length,
@@ -1867,6 +1892,37 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               }
             }
           }
+          const title = '账号工作台品牌选题';
+          await db`insert into allrice_brand_media_topics
+            (id,organization_id,workspace_id,owner_id,instance_id,candidate,direction,source_run_id)
+            values (${randomUUID()},${organizationId},${workspaceId},${viewerId},
+              ${pendingB.employeeInstanceId},${db.json({ title, summary: '合成选题' })},
+              '品牌账号工作台验收',${tenant.rootRunId})`;
+          await page.setViewportSize({ width: 1440, height: 900 });
+          await exerciseAccountBrandMedia({
+            page,
+            editor: editor(roots[1]!),
+            instanceId: pendingB.employeeInstanceId,
+            title,
+            async onOpened(dock) {
+              if (artifacts)
+                await dock.screenshot({
+                  path: join(artifacts, 'account-capabilities-plugins.png'),
+                });
+            },
+            async revoke() {
+              expect(
+                await db`update allrice_employee_module_bindings
+                set revoked_at=clock_timestamp(),revision=revision+1
+                where organization_id=${organizationId} and workspace_id=${workspaceId}
+                  and owner_id=${viewerId} and instance_id=${pendingB.employeeInstanceId}
+                  and module_id=${brandMediaRelease.moduleId}
+                returning revision`,
+              ).toEqual([{ revision: 2 }]);
+            },
+          });
+          expect(sockets).toEqual(['/api/v1/d-entry/account-mux']);
+          expect(await page.locator('iframe').count()).toBe(0);
           expect(wire).toBeDefined();
           await page.evaluate(() => {
             const stylesheet = document.querySelector<HTMLLinkElement>(
@@ -1940,6 +1996,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             try {
               await taskRuntime?.close();
             } finally {
+              await closeDEntryAuthorityFeeds();
+              vi.unstubAllEnvs();
+              storageMock?.mockRestore();
               databaseMock?.mockRestore();
               await isolated?.close();
             }

@@ -407,8 +407,9 @@ function brandMediaOperations(
   return {
     scope,
     catalog,
-    add: (requestId: string) =>
+    add: (requestId: string, signal?: AbortSignal) =>
       request(base + '/modules', {
+        signal,
         method: 'POST',
         body: JSON.stringify({
           workspaceId: scope.workspaceId,
@@ -837,7 +838,11 @@ type PluginDirectory = { key: string; enabled: boolean } & (
   | { status: 'ready'; available: boolean }
   | { status: 'error'; message: string }
 );
-export function useBrandMediaEntry(scope: BrandMediaClientScope | null) {
+export function useBrandMediaEntry(
+  scope: BrandMediaClientScope | null,
+  lifetime?: AbortSignal,
+  onAdded?: () => void,
+) {
   const key = scope
     ? `${scope.organizationId}/${scope.workspaceId}/${scope.ownerId}/${scope.instanceId}`
     : '';
@@ -854,9 +859,10 @@ export function useBrandMediaEntry(scope: BrandMediaClientScope | null) {
   current.current = key;
   const pending = useRef<{ key: string; requestId: string } | null>(null);
   const directoryRead = useRef(0);
+  const visit = useRef<AbortSignal>(undefined);
   const reload = useCallback(
     async (signal?: AbortSignal) => {
-      if (!client) return false;
+      if (!client || signal?.aborted) return false;
       const version = ++directoryRead.current;
       const latest = () =>
         current.current === key &&
@@ -898,24 +904,28 @@ export function useBrandMediaEntry(scope: BrandMediaClientScope | null) {
   );
   useEffect(() => {
     const controller = new AbortController();
+    visit.current = lifetime
+      ? AbortSignal.any([lifetime, controller.signal])
+      : controller.signal;
     setPicker(false);
     setBusy(false);
     pending.current = null;
     setChecked(false);
     setError('');
-    void reload(controller.signal);
+    void reload(visit.current);
     return () => controller.abort();
-  }, [reload, key]);
+  }, [reload, key, lifetime]);
   const openPicker = () => {
     setPicker(true);
     setChecked(false);
     setError('');
-    void reload();
+    void reload(visit.current);
   };
   const projection = directory?.key === key ? directory : null;
   const available = projection?.status === 'ready' && projection.available;
   const add = async () => {
-    if (!client || busy || !checked || !available) return;
+    const signal = visit.current;
+    if (!client || busy || !checked || !available || signal?.aborted) return;
     const capturedKey = key;
     const request =
       pending.current?.key === key
@@ -923,22 +933,25 @@ export function useBrandMediaEntry(scope: BrandMediaClientScope | null) {
         : { key, requestId: crypto.randomUUID() };
     pending.current = request;
     const ownsRequest = () =>
-      current.current === capturedKey && pending.current === request;
+      !signal?.aborted &&
+      current.current === capturedKey &&
+      pending.current === request;
     setBusy(true);
     setError('');
     try {
-      await client.add(request.requestId);
+      await client.add(request.requestId, signal);
       if (!ownsRequest()) return;
-      if (!(await reload()) || !ownsRequest()) return;
+      if (!(await reload(signal)) || !ownsRequest()) return;
       setBusy(false);
       pending.current = null;
       setPicker(false);
+      onAdded?.();
     } catch (cause) {
       if (!ownsRequest()) return;
       setError(cause instanceof Error ? cause.message : '添加失败');
       if (mayBeScopeDenial(cause)) {
         setChecked(false);
-        await reload();
+        await reload(signal);
         if (ownsRequest()) {
           pending.current = null;
           setBusy(false);
@@ -1000,7 +1013,17 @@ export function BrandMediaPluginPicker({
   controller,
   employeeName,
 }: {
-  controller: ReturnType<typeof useBrandMediaEntry>;
+  controller: Pick<
+    ReturnType<typeof useBrandMediaEntry>,
+    | 'setPicker'
+    | 'directoryStatus'
+    | 'available'
+    | 'checked'
+    | 'setChecked'
+    | 'busy'
+    | 'error'
+    | 'add'
+  >;
   employeeName: string;
 }) {
   return (
