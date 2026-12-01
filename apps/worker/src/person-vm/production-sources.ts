@@ -7,7 +7,10 @@ import {
 import type { PersonVmRuntimePort } from '@allrice/person-vm';
 import type { ManagedHostService } from '@allrice/egress-gateway';
 import type { ModelCallBinding } from '@allrice/model-gateway';
-import { withDEntryAccountModelPoolDispatch } from '@allrice/database';
+import {
+  withDEntryAccountFirstModelDispatch,
+  withDEntryAccountModelPoolDispatch,
+} from '@allrice/database';
 import type { ReadProductionModelImage } from './production-model-images.js';
 import {
   installProductionDEntrySource,
@@ -124,7 +127,7 @@ export function createProductionPersonVmSources(
       const modelLifetime = routing.scoped ? lifetime : modelRuntime.revoked;
       const accountModels = routing.accountModelSelection;
       const authority: ProductionNativeModelExecution['authority'] =
-        accountModels
+        host.account
           ? {
               ...execution.authority,
               async withAccountModelDispatch(
@@ -135,20 +138,42 @@ export function createProductionPersonVmSources(
                 send,
                 transaction,
               ) {
+                const workspaceId = call.context.workspaceId;
+                const codex =
+                  call.provider === 'openai-codex'
+                    ? transport?.codex
+                    : undefined;
                 if (
-                  transport?.codex?.connectionId !==
-                    accountModels.connectionId ||
-                  !call.context.workspaceId
+                  !workspaceId ||
+                  (call.provider === 'openai-codex' && !codex)
                 )
                   throw new ModelGatewayError('AUTHORIZATION_DENIED');
+                const target = {
+                  threadId: call.allriceThreadRef,
+                  organizationId: call.vm.organizationId,
+                  personId: call.vm.personId,
+                  workspaceId,
+                  employeeInstanceId: call.employeeInstanceId,
+                  codex,
+                };
+                const write = (
+                  tx: Parameters<
+                    typeof withDEntryAccountFirstModelDispatch
+                  >[4] = transaction,
+                ) =>
+                  withDEntryAccountFirstModelDispatch(
+                    call.native.scheduledOnly ? undefined : call.context,
+                    target,
+                    signal,
+                    () => send(transaction),
+                    tx,
+                  );
+                if (call.provider !== 'openai-codex' || !accountModels)
+                  return write();
+                if (codex?.connectionId !== accountModels.connectionId)
+                  throw new ModelGatewayError('AUTHORIZATION_DENIED');
                 await withDEntryAccountModelPoolDispatch(
-                  {
-                    threadId: call.allriceThreadRef,
-                    organizationId: call.vm.organizationId,
-                    personId: call.vm.personId,
-                    workspaceId: call.context.workspaceId,
-                    employeeInstanceId: call.employeeInstanceId,
-                  },
+                  target,
                   {
                     connectionId: accountModels.connectionId,
                     model: call.model,
@@ -158,7 +183,7 @@ export function createProductionPersonVmSources(
                       accountModels.reasoningEffort,
                   },
                   signal,
-                  () => send(transaction),
+                  write,
                   transaction,
                 );
               },

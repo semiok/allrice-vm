@@ -3233,6 +3233,7 @@ export function createProductionNativeModelExecution(
                   await readAuthorizedCall(call, current);
                 },
                 (reason) => stop.abort(reason),
+                { boundStartup: true },
               );
               if (active.aborted) {
                 await authority.close();
