@@ -476,7 +476,11 @@ export function createProductionEgressInstallation(
       ? url.hostname.slice(1, -1)
       : url.hostname;
     const contentsByName: Record<string, string> = access.publicProxyUrl
-      ? { 'public-proxy.conf': `${access.publicProxyUrl}\n${url.hostname}\n` }
+      ? {
+          'public-proxy.conf': `${access.publicProxyUrl}\n${url.hostname}\n`,
+          // The managed routes use a separate bearer from the proxy.
+          'managed-access.sha256': hash(access.capability) + '\n',
+        }
       : {
           npmrc: `registry=${access.origin}/npm/\n//${url.host}/:_authToken=${access.capability}\n`,
           netrc: `machine ${hostname} login egress password ${access.capability}\n`,

@@ -151,6 +151,13 @@ it('stages a private epoch proxy file with a credential separate from the manage
     mode: 0o600,
   });
   expect(JSON.stringify(plan.env).includes(proxy.password)).toBe(false);
+  expect(plan.files).toContainEqual({
+    path: expect.stringMatching(/\/managed-access\.sha256$/),
+    contents:
+      createHash('sha256').update(stored.access.capability).digest('hex') +
+      '\n',
+    mode: 0o600,
+  });
   expect(plan.env).not.toHaveProperty('PIP_CONFIG_FILE');
   expect(plan.env).not.toHaveProperty('npm_config_userconfig');
   await readHttp();
