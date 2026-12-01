@@ -359,29 +359,38 @@ export async function createProductionModelRouting(
         throw new ModelGatewayError('AUTHORIZATION_DENIED');
       return runtime;
     }
-    function allowsAccountSelection(
+    function accountModelPin(
       binding: VmOwner,
       native: ModelCallBinding['native'],
     ) {
       const rules = rulesFor(binding);
       const kind = native.attemptKind;
+      const configured =
+        kind === 'compaction' || kind === 'session-title'
+          ? rules.find(({ attempt }) => attempt === kind)
+          : undefined;
+      if (configured)
+        return { provider: configured.provider, model: configured.model };
+      const pinned = selectScopedModel(
+        rules,
+        { ...native, attemptKind: 'assistant' },
+        { provider: '', model: '' },
+      );
+      return pinned.provider ? pinned : undefined;
+    }
+
+    function allowsAccountSelection(
+      binding: VmOwner,
+      native: ModelCallBinding['native'],
+    ) {
+      if (!accountModelSelection || native.parentSessionId !== null)
+        return false;
+      const kind = native.attemptKind;
+      const pin = accountModelPin(binding, native);
+      if (kind === 'assistant') return !pin;
       return (
-        accountModelSelection !== undefined &&
-        native.parentSessionId === null &&
-        (kind === 'assistant' ||
-          kind === 'compaction' ||
-          kind === 'session-title') &&
-        !rules.some(
-          ({ attempt }) => attempt === kind && kind !== 'assistant',
-        ) &&
-        !selectScopedModel(
-          rules,
-          { ...native, attemptKind: 'assistant' },
-          {
-            provider: '',
-            model: '',
-          },
-        ).provider
+        (kind === 'compaction' || kind === 'session-title') &&
+        (!pin || pin.provider === 'openai-codex')
       );
     }
     function matches(call: ModelCallBinding) {
@@ -412,6 +421,7 @@ export async function createProductionModelRouting(
       scoped: config !== undefined || accountModelSelection !== undefined,
       accountModelSelection,
       allowsAccountSelection,
+      accountModelPin,
       matches,
       select,
       rootRoute,

@@ -66,6 +66,7 @@ export interface ProductionNativeModelExecution {
         | 'applies'
         | 'accountModelSelection'
         | 'allowsAccountSelection'
+        | 'accountModelPin'
       >;
       bindReference(call: ModelCallBinding, signal: AbortSignal): void;
       issueCall: CallReferences['issue'];

@@ -2465,7 +2465,8 @@ export function createProductionNativeModelExecution(
                     session,
                     option.connectionId,
                     maintenance
-                      ? wanted
+                      ? (input.scoped?.accountModelPin(binding, native) ??
+                          wanted)
                       : {
                           ...fallback,
                           reasoningEffort: option.reasoningEffort,
