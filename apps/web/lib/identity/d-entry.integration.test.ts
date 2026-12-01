@@ -55,6 +55,7 @@ import {
 import { initializeNativeOncePartition } from '../../../../packages/database/src/native-schedule-once-product.ts';
 import { initializeNativeRecurringPartition } from '../../../../packages/database/src/native-schedule-recurring-product.ts';
 import { prepareAutomationConversation } from '../../../../packages/database/src/automation-conversation.ts';
+import { createDEntryCutoverGateStore } from '../../../../packages/database/src/d-entry-account-cutover.ts';
 import { readScheduleTarget } from '../../../../packages/database/src/native-schedule-authority.ts';
 import {
   claimNextJob,
@@ -5040,6 +5041,60 @@ suite(
       ).rejects.toMatchObject({ code: 'authorization_denied' });
       expect(await job()).toEqual(running);
       expect(await evidence()).toEqual(before);
+    });
+    it('admits only the explicit account session writer after cutover', async () => {
+      const f = await enabledFour();
+      const selection = {
+        workspaceId: f.workspace,
+        employeeInstanceId: f.assignment,
+      };
+      const operationId = randomUUID();
+      const post = (entry: '4.0' | '4.1', operationId?: string) =>
+        createBusinessThread(
+          new Request(`https://allrice.test/api/v1/sessions?entry=${entry}`, {
+            method: 'POST',
+            headers: {
+              host: 'allrice.test',
+              origin: 'https://allrice.test',
+              'x-allrice-organization-id': f.org,
+              'x-allrice-workspace-id': f.workspace,
+              'x-allrice-expected-session-id': f.context.sessionId,
+            },
+            body: JSON.stringify({ selection, operationId }),
+          }),
+        );
+      const gate = createDEntryCutoverGateStore(fixture.db);
+      const plan = {
+        cutoverId: randomUUID(),
+        generation: '41',
+        fence: randomUUID(),
+        plan: 'a'.repeat(64),
+      };
+      expect((await post('4.0')).status).toBe(200);
+      expect((await post('4.1', operationId)).status).toBe(403);
+      await gate.freeze(plan);
+      try {
+        expect((await post('4.0')).status).toBe(403);
+        expect((await post('4.1', operationId)).status).toBe(403);
+        const receipt = 'b'.repeat(64);
+        await gate.openOnce(plan, receipt, async () => receipt);
+        expect((await post('4.0')).status).toBe(403);
+        expect((await post('4.1')).status).toBe(400);
+        const created = await post('4.1', operationId);
+        expect(created.status).toBe(200);
+        expect(await created.json()).toEqual({
+          ...selection,
+          threadId: operationId,
+        });
+        const confirmation = await post('4.1', operationId);
+        expect(confirmation.status).toBe(200);
+        expect(await confirmation.json()).toMatchObject({
+          threadId: operationId,
+        });
+      } finally {
+        await fixture.db`delete from allrice_settings where scope_type='system'
+          and key='d_entry_account_cutover' and value->>'cutoverId'=${plan.cutoverId}`;
+      }
     });
   },
 );
