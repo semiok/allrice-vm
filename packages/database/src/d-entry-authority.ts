@@ -207,12 +207,12 @@ export async function subscribeDEntryScopedChanges(
   identity: Pick<
     DEntryIdentity,
     'organizationId' | 'workspaceId' | 'personId' | 'employeeInstanceId'
-  > &
-    Pick<Partial<DEntryIdentity>, 'threadId'>,
+  >,
   loginId: string | undefined,
   signal: AbortSignal,
   changed: () => void,
   lost: (error: unknown) => void,
+  threadId?: DEntryIdentity['threadId'],
 ) {
   const [row] = await getDatabase()<
     { schema: string }[]
@@ -250,9 +250,9 @@ export async function subscribeDEntryScopedChanges(
           return;
         if (change.personId && change.personId !== identity.personId) return;
         if (
-          identity.threadId &&
+          threadId &&
           change.table === 'allrice_chat_sessions' &&
-          change.id !== identity.threadId
+          change.id !== threadId
         )
           return;
         if (

@@ -9,13 +9,13 @@ export async function openAccountStreamAuthority(
   loginId: string | undefined,
   caller: AbortSignal,
   verify: (signal: AbortSignal) => Promise<void>,
-  lost: (error: unknown) => void,
+  lost?: (error: unknown) => void,
 ) {
   const stop = new AbortController();
   const signal = AbortSignal.any([caller, stop.signal]);
   const invalidate = (error: unknown) => {
     stop.abort(error);
-    if (!caller.aborted) lost(error);
+    if (!caller.aborted) lost?.(error);
   };
   let changed: (() => void) | undefined;
   const subscription = await subscribeDEntryScopedChanges(
@@ -24,6 +24,7 @@ export async function openAccountStreamAuthority(
     signal,
     () => changed?.(),
     invalidate,
+    identity.threadId,
   );
   signal.addEventListener('abort', subscription.close, { once: true });
   try {

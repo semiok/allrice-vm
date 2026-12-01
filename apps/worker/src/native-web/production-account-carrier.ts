@@ -678,7 +678,6 @@ export function createProductionAccountCarrier(
                         )
                           throw denied();
                       },
-                      () => {},
                     ));
                   await use(
                     context,

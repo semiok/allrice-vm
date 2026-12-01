@@ -27,9 +27,10 @@ function fixture() {
   const verify = vi.fn(async (signal: AbortSignal) => signal.throwIfAborted());
   const lost = vi.fn();
   vi.mocked(subscribeDEntryScopedChanges).mockImplementationOnce(
-    async (requested, session, signal, notified, failed) => {
+    async (requested, session, signal, notified, failed, threadId) => {
       expect(requested).toBe(identity);
       expect(session).toBe(login);
+      expect(threadId).toBe(identity.threadId);
       expect(signal.aborted).toBe(false);
       change = notified;
       disconnect = failed;
