@@ -1,7 +1,6 @@
 import {
   PLATFORM_WORK_MODELS,
   PlatformModelConfigurationSchema,
-  EmployeeModelPolicySchema,
   sameDEntryEmployeeSessionTarget,
   type DEntryAccountHostKey,
   type DEntryEmployeeSessionBinding,
@@ -69,26 +68,13 @@ export async function readDEntryAccountModelPool(
       connection_id: string;
       model_catalog_entry_id: string;
       reasoning_effort: string;
-      fallback_policy: string;
-      fallback_targets: unknown;
     }[]
-  >`select p.connection_id,p.model_catalog_entry_id,p.reasoning_effort,p.fallback_policy,p.fallback_targets
+  >`select p.connection_id,p.model_catalog_entry_id,p.reasoning_effort
     from allrice_employee_model_policies p
     where p.employee_id=${employee.id} and p.organization_id=${target.organizationId}
       and p.workspace_id=${target.workspaceId}
       and not p.implicit_default`;
-  const grants = grant && [
-    {
-      connectionId: grant.connection_id,
-      modelCatalogEntryId: grant.model_catalog_entry_id,
-      reasoningEffort: grant.reasoning_effort,
-    },
-    ...(grant.fallback_policy === 'disabled'
-      ? []
-      : EmployeeModelPolicySchema.shape.fallbackTargets.parse(
-          grant.fallback_targets,
-        )),
-  ];
+  // A fallback target is authorized only after a qualifying failure.
   const rows = await sql<
     {
       connection_id: string;
@@ -118,13 +104,10 @@ export async function readDEntryAccountModelPool(
     const available = effort.options.filter(
       (value) =>
         efforts.includes(value) &&
-        (!grants ||
-          grants.some(
-            (grant) =>
-              grant.connectionId === row.connection_id &&
-              grant.modelCatalogEntryId === row.entry_id &&
-              grant.reasoningEffort === value,
-          )),
+        (!grant ||
+          (grant.connection_id === row.connection_id &&
+            grant.model_catalog_entry_id === row.entry_id &&
+            grant.reasoning_effort === value)),
     );
     const preferred = effort.safeParse(row.default_effort);
     return {

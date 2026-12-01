@@ -38,6 +38,7 @@ import {
   readDEntryEmployeeSessionOrigin,
   readDEntryAccountModelSelection,
   readPlatformModelSettings,
+  withDEntryAccountModelPoolDispatch,
 } from '../../database/src/index';
 import * as database from '../../database/src/core/client';
 import { createRunAuthorityFixture } from '../../database/src/run-authority.fixture';
@@ -109,6 +110,7 @@ declare global {
       selections: { threadId: string; at: number }[];
       setTheme(mode: 'light' | 'dark'): void;
       openMain(): void;
+      openFiles(): void;
       cancelNavigation(): void;
       inspect(): unknown;
       generation(): number | null;
@@ -962,6 +964,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const exchanges: string[] = [];
           const nativeEventFrames: unknown[] = [];
           const browserEventFrames: unknown[] = [];
+          const directoryWatchErrors: string[] = [];
           await new Promise<void>((resolve) =>
             listener.listen(0, '127.0.0.1', resolve),
           );
@@ -1101,12 +1104,19 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 const policy =
                   await tx`insert into allrice_employee_model_policies
                   (employee_id, organization_id, workspace_id, connection_id,
-                    model_catalog_entry_id, reasoning_effort, updated_by)
+                    model_catalog_entry_id, reasoning_effort, updated_by,
+                    fallback_policy, fallback_targets, fallback_on)
                   select ${assignment!.employee_id}, ${organizationId}, ${workspaceId},
-                    c.id, m.id, 'high', ${viewerId}
-                  from allrice_model_connections c join allrice_model_catalog_entries m
-                    on c.provider_id=m.provider_id
-                  where c.id=${connectionId} and m.model='gpt-6.2-sol'
+                    c.id, m.id, 'high', ${viewerId}, 'explicit',
+                    jsonb_build_array(jsonb_build_object('connectionId', c.id,
+                      'modelCatalogEntryId', fallback.id, 'reasoningEffort', 'high')),
+                    '["timeout"]'::jsonb
+                  from allrice_model_connections c
+                  join allrice_model_catalog_entries m
+                    on c.provider_id=m.provider_id and m.model='gpt-6.2-sol'
+                  join allrice_model_catalog_entries fallback
+                    on c.provider_id=fallback.provider_id and fallback.model='gpt-6.1-sol'
+                  where c.id=${connectionId}
                   returning employee_id`;
                 expect(policy).toHaveLength(1);
               });
@@ -1425,6 +1435,28 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     signal: AbortSignal,
                   ) => signal.throwIfAborted(),
                   task: runtime,
+                  async listWorkspaceDirectory(
+                    _login: typeof context,
+                    id: string,
+                    path: string,
+                    signal: AbortSignal,
+                  ) {
+                    signal.throwIfAborted();
+                    const row = roots.find(
+                      ({ nativeSessionId }) => nativeSessionId === id,
+                    );
+                    if (!row) throw Error('Unexpected file listing root');
+                    const result = await sendNativeRpc(
+                      {
+                        kind: 'page',
+                        scopeId: randomUUID(),
+                        endpoint: 'workspaceFiles/list',
+                        args: { workspaceFileScopeId: id, path },
+                      },
+                      signal,
+                    );
+                    return result.value;
+                  },
                   async assertAttachmentAccess(
                     _login: typeof context,
                     id: string,
@@ -1598,12 +1630,18 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               const ownedFrames = new PassThrough({ objectMode: true });
               const streams = new Set<string>();
               const eventStreams = new Set<string>();
+              const directoryWatchStreams = new Set<string>();
               const controlled = modelCarrier!.mux({
                 ...socket,
                 incoming: ownedFrames,
                 async send(text) {
                   const frame = JSON.parse(text);
                   const value = frame.value;
+                  if (
+                    frame.type === 'error' &&
+                    directoryWatchStreams.has(frame.streamId)
+                  )
+                    directoryWatchErrors.push(frame.error.code);
                   if (
                     frame.type === 'item' &&
                     eventStreams.has(frame.streamId)
@@ -1637,10 +1675,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     if (frame.type === 'open') {
                       if (frame.endpoint === '$events')
                         eventStreams.add(frame.streamId);
+                      if (frame.endpoint === 'workspaceFiles/changes')
+                        directoryWatchStreams.add(frame.streamId);
                       if (
                         frame.endpoint === '$events' ||
                         frame.endpoint === 'workspace/follow' ||
-                        frame.endpoint === 'session/control'
+                        frame.endpoint === 'session/control' ||
+                        frame.endpoint === 'workspaceFiles/changes'
                       )
                         streams.add(frame.streamId);
                     }
@@ -1999,6 +2040,31 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 { cause },
               );
             });
+          await editor(roots[0]!).focus();
+          await page.evaluate(() => window.__a6Observed!.openFiles());
+          await visibleText(page, 'a-workspace-note.txt');
+          await vi.waitFor(() =>
+            expect(directoryWatchErrors).toContain(
+              'workspace-file/watch-unsupported',
+            ),
+          );
+          expect(
+            await page
+              .getByText('b-workspace-note.txt', { exact: true })
+              .count(),
+          ).toBe(0);
+          const files = join(host.root, 'fixture-plugin', 'employee-a');
+          await writeFile(
+            join(files, 'second-note.txt'),
+            'File added after the first list',
+          );
+          await page.getByRole('button', { name: /重新读取|Reload/ }).click();
+          await visibleText(page, 'second-note.txt');
+          const filesTab = page.getByRole('tab', { name: /^文件/ });
+          await filesTab
+            .getByRole('button', { name: '关闭', exact: true })
+            .click();
+          await filesTab.waitFor({ state: 'hidden' });
           const attachment = page.waitForResponse(
             (reply) =>
               new URL(reply.url()).pathname ===
@@ -2124,6 +2190,30 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           expect(await foreignModel.json()).toMatchObject({
             result: { ok: false },
           });
+          const fallbackChoice = {
+            model: 'gpt-6.1-sol',
+            reasoningEffort: 'high',
+          };
+          const fallbackSelection = await requestModel('session/selectModel', {
+            request: {
+              sessionId: roots[1]!.nativeSessionId,
+              provider: 'openai-codex',
+              ...fallbackChoice,
+            },
+          });
+          expect(await fallbackSelection.json()).toMatchObject({
+            result: { ok: false },
+          });
+          const sendFallback = vi.fn();
+          await expect(
+            withDEntryAccountModelPoolDispatch(
+              directory.roots[1]!,
+              { connectionId, ...fallbackChoice },
+              active,
+              sendFallback,
+            ),
+          ).rejects.toMatchObject({ code: 'authorization_denied' });
+          expect(sendFallback).not.toHaveBeenCalled();
           expect(sendNativeRpc).toHaveBeenCalledTimes(catalogCalls);
           await expect(
             requestModel('session/create', {

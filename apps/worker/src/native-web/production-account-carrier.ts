@@ -54,6 +54,8 @@ import {
 import { readProductionAccountSchedule } from './production-account-schedules.js';
 import type { createProductionStageAAccountControl } from './production-account-control.js';
 
+import { accountDirectoryRequest } from './account-workspace-sidebar.js';
+
 const denied = () => new DataAccessError('authorization_denied');
 const jsonObject = z.record(z.string(), z.json());
 const jsonRows = z.array(jsonObject);
@@ -756,6 +758,41 @@ export function createProductionAccountCarrier(
                 [],
               );
             }
+            if (method === 'workspaceFiles/list') {
+              const {
+                args: { workspaceFileScopeId, path },
+              } = accountDirectoryRequest.parse(payload);
+              const target = await authorize(
+                context,
+                workspaceFileScopeId,
+                signal,
+              );
+              if (target.nativeSessionId !== target.rootNativeSessionId)
+                throw denied();
+              const value = await native.listWorkspaceDirectory(
+                context,
+                target.rootNativeSessionId,
+                path,
+                signal,
+              );
+              if ('error' in value)
+                return Response.json({
+                  type: 'server-response',
+                  rpcId,
+                  result: {
+                    ok: false,
+                    error: {
+                      code: 'workspace-file/' + value.error,
+                      message: 'The directory cannot be listed.',
+                      details: {
+                        path,
+                        ...('kind' in value && { kind: value.kind }),
+                      },
+                    },
+                  },
+                });
+              return encodeResult(rpcId, value, []);
+            }
             const schedule = scheduleEndpoints.find(
               (endpoint) => endpoint === method,
             );
@@ -901,6 +938,31 @@ export function createProductionAccountCarrier(
                 const streamStop = new AbortController();
                 const child = AbortSignal.any([signal, streamStop.signal]);
                 const joined = (async () => {
+                  if (endpoint === 'workspaceFiles/changes') {
+                    // rc.2 falls back to its initial listing and manual
+                    // refresh when the execution provider has no watch seam.
+                    const context = await socket.current(child);
+                    const {
+                      args: { workspaceFileScopeId, path },
+                    } = accountDirectoryRequest.parse(payload);
+                    const target = await authorize(
+                      context,
+                      workspaceFileScopeId,
+                      child,
+                    );
+                    if (target.nativeSessionId !== target.rootNativeSessionId)
+                      throw denied();
+                    await send({
+                      type: 'error',
+                      streamId,
+                      error: {
+                        code: 'workspace-file/watch-unsupported',
+                        message: 'Directory watching is unavailable.',
+                        details: { path },
+                      },
+                    });
+                    return;
+                  }
                   if (!streamEndpoints.has(endpoint)) throw denied();
                   const context = await socket.current(child);
                   const follow = endpoint === 'session/follow';
