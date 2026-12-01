@@ -11,6 +11,7 @@ import {
   type DEntryEmployeeSessionBinding,
   type DEntryTaskEnqueue,
   type DEntryTaskQueueState,
+  type DEntryTaskSource,
   type RequestContext,
 } from '@allrice/contracts';
 import type { PersonVmBinding } from '@allrice/person-vm';
@@ -23,7 +24,7 @@ import { readDEntryEmployeeSessionOrigin } from './d-entry-employee-session.ts';
 import { DataAccessError } from './data.ts';
 import { getEmployeeInstance } from './employees/employee-instances.ts';
 
-type Source = 'prompt' | 'schedule';
+type Source = DEntryTaskSource;
 type Row = {
   id: string;
   position: string;
@@ -495,6 +496,7 @@ export function createDEntryTaskQueue(
       matchAttemptOnly?: true;
       confirmExternalEffects?: true;
       postpone?: true;
+      goalOnly?: true;
     } = {},
   ) {
     return hostTransaction(host, async (writer) => {
@@ -506,6 +508,7 @@ export function createDEntryTaskQueue(
         where id=${ticket.id} and person_id=${host.personId} and organization_id=${host.organizationId}
           and vm_id=${host.vmId} and claim_instance_id=${host.instanceId} and claim_epoch=${host.leaseEpoch}
           and claim_generation=${host.generation} and state in ${tx(from)}
+          ${options.goalOnly ? tx`and source='goal'` : tx``}
           ${options.matchAttemptOnly ? tx`` : tx`and claim_id=${ticket.claimId}`}
           and native_attempt_id is not distinct from ${ticket.attempt?.attemptId ?? null}::uuid
         for update`;
@@ -580,6 +583,131 @@ export function createDEntryTaskQueue(
   }
 
   return {
+    /** Persist the root slot and its A3 dispatch fence before allowing a
+     * native Goal mutation. A full account never enqueues a Goal. */
+    async reserveGoal(
+      host: DEntryTaskHost,
+      context: RequestContext,
+      address: DEntryEmployeeSessionAddress,
+      submitted: DEntryTaskEnqueue,
+      signal: AbortSignal,
+    ) {
+      const input = DEntryTaskEnqueueSchema.parse(submitted);
+      if (
+        !authority ||
+        !context.sessionId ||
+        context.actor.type !== 'user' ||
+        context.actor.id !== host.personId ||
+        context.organizationId !== host.organizationId ||
+        address.personId !== host.personId ||
+        address.organizationId !== host.organizationId ||
+        address.vmId !== host.vmId
+      )
+        return deny();
+      signal.throwIfAborted();
+      return authority.withWriter(host, async (writer) => {
+        const { tx } = writer;
+        if (options.requireCutover)
+          await assertDEntryCutoverAdmission(tx, 'account');
+        const origin = await readDEntryEmployeeSessionOrigin(address, tx);
+        if (!origin || origin.binding.parentNativeSessionId !== null)
+          return deny();
+        const binding = origin.binding;
+        const scoped = { ...context, workspaceId: binding.workspaceId };
+        if (
+          (context.workspaceId &&
+            context.workspaceId !== binding.workspaceId) ||
+          !(await readContentPrincipal(scoped, tx, true))?.writable
+        )
+          return deny();
+        await getEmployeeInstance(scoped, binding.employeeInstanceId, tx);
+        const [thread] = await tx`select s.id from allrice_chat_sessions s
+          join allrice_employee_instances e on e.id=s.employee_instance_id
+          where s.id=${binding.threadId} and s.organization_id=${binding.organizationId}
+            and s.workspace_id=${binding.workspaceId} and s.owner_id=${binding.personId}
+            and e.id=${binding.employeeInstanceId} and e.owner_id=${binding.personId}
+            and e.archived_at is null and s.archived_at is null
+            and s.visibility='private' and s.execution_generation='4.0'
+          for share of s,e`;
+        if (!thread) return deny();
+        await tx`insert into allrice_d_entry_task_quotas(person_id)
+          values (${host.personId}) on conflict (person_id) do nothing`;
+        const limit = await lockQuota(tx, host.personId);
+        const [capacity] = await tx<{ used: number; busy: boolean }[]>`
+          select count(*) filter (where state in ${tx(active)})::int as used,
+            coalesce(bool_or(vm_id=${host.vmId}
+              and native_session_id=${binding.nativeSessionId}), false) as busy
+          from allrice_d_entry_task_queue where person_id=${host.personId}
+            and state in ${tx(['queued', ...active])}`;
+        if (
+          limit === null ||
+          !capacity ||
+          capacity.used >= limit ||
+          capacity.busy
+        )
+          return null;
+        const [quota] = await tx<{ next_position: string }[]>`
+          update allrice_d_entry_task_quotas set next_position=next_position+1
+          where person_id=${host.personId} returning next_position`;
+        if (!quota) return deny();
+        const claimId = randomUUID();
+        signal.throwIfAborted();
+        const [row] = await tx<Row[]>`insert into allrice_d_entry_task_queue
+          (person_id,position,dispatch_position,organization_id,workspace_id,employee_instance_id,thread_id,
+            vm_id,native_session_id,source,request_id,login_session_id,input,state,
+            claim_id,claim_instance_id,claim_epoch,claim_generation,native_attempt_id,
+            native_operation,native_instance_id,native_epoch,native_generation)
+          values (${host.personId},${quota.next_position},${quota.next_position},
+            ${host.organizationId},${binding.workspaceId},${binding.employeeInstanceId},
+            ${binding.threadId},${host.vmId},${binding.nativeSessionId},'goal',
+            ${input.requestId},${context.sessionId},${tx.json(input.input)},'dispatching',
+            ${claimId},${host.instanceId},${host.leaseEpoch},${host.generation},
+            ${claimId},'dispatch',${host.instanceId},${host.leaseEpoch},${host.generation})
+          on conflict (person_id,organization_id,source,request_id) do nothing
+          returning *`;
+        if (!row) return null;
+        await advance(writer, { ...row, state: 'reserved' }, row);
+        signal.throwIfAborted();
+        writer.touch();
+        return claim(row);
+      });
+    },
+
+    /** Invalidate Goal model admission while retaining the root slot until
+     * the original scoped native activity positively joins. */
+    async fenceGoalClose(host: DEntryTaskHost, ticket: DEntryTaskClaim) {
+      return Boolean(
+        await change(
+          host,
+          ticket,
+          ['dispatching', 'running', 'recovering'],
+          'uncertain',
+          {
+            goalOnly: true,
+          },
+        ),
+      );
+    },
+
+    /** The protected native call has already joined. The supplied proof is
+     * for this exact Goal attempt and says no input was adopted. It never
+     * makes the original mutation eligible for replay. */
+    async finishGoalWithoutMessage(
+      host: DEntryTaskHost,
+      ticket: DEntryTaskClaim,
+      receiptId: string,
+    ) {
+      if (!receiptId || receiptId.length > 256)
+        throw Error('D_ENTRY_TASK_INVALID_RECEIPT');
+      return Boolean(
+        await change(host, ticket, ['uncertain'], 'failed', {
+          goalOnly: true,
+          notAcceptedReceiptId: receiptId,
+          confirmExternalEffects: true,
+        }),
+      );
+    },
+
     /** Resolve a billable attempt only from the current A4 acceptance and its
      * matching A3 fence. A reservation, unacknowledged dispatch or recovered
      * old generation is not an admission. */
@@ -853,7 +981,8 @@ export function createDEntryTaskQueue(
             where id=(
               select q.id from allrice_d_entry_task_queue q
               where q.person_id=${host.personId} and q.organization_id=${host.organizationId}
-                and q.vm_id=${host.vmId} and q.state='queued' and q.eligible_at<=clock_timestamp()
+                and q.vm_id=${host.vmId} and q.source<>'goal'
+                and q.state='queued' and q.eligible_at<=clock_timestamp()
                 and not exists (select 1 from allrice_d_entry_task_queue incoming
                   where incoming.vm_id=q.vm_id and incoming.native_session_id=q.native_session_id
                     and (incoming.state in ${tx(active)}
@@ -868,7 +997,8 @@ export function createDEntryTaskQueue(
           set claim_id=${newClaim},updated_at=clock_timestamp()
           where id=(select id from allrice_d_entry_task_queue
             where person_id=${host.personId} and organization_id=${host.organizationId}
-              and vm_id=${host.vmId} and claim_generation=${host.generation} and state='reserved'
+              and vm_id=${host.vmId} and source<>'goal'
+              and claim_generation=${host.generation} and state='reserved'
             order by position limit 1) returning *`;
         return reserved ? claim(reserved) : null;
       });
@@ -1035,6 +1165,7 @@ export function createDEntryTaskQueue(
         const [row] = await tx<Row[]>`select * from allrice_d_entry_task_queue
           where person_id=${host.personId} and organization_id=${host.organizationId}
             and vm_id=${host.vmId} and state in ${tx(active)} and claim_generation<>${host.generation}
+            and source<>'goal'
           order by position limit 1`;
         if (!row) return null;
         if (row.state === 'reserved') {

@@ -47,6 +47,7 @@ import {
 import { createProductionPersonVmAuthority } from '../person-vm/production-authority.js';
 import { createProductionNativeModelExecution } from '../person-vm/production-native-model-execution.js';
 import { createAccountTaskRuntime } from './account-task-runtime.js';
+import { createAccountGoalActivation } from './account-goal.js';
 import { createEmployeeSessionAuthority } from './employee-session-authority.js';
 import {
   createEmployeeTaskDispatcher,
@@ -483,6 +484,148 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     await expect(worker.dispatchOne(signal)).resolves.toBe(true);
     expect(f.send.mock.lastCall![0].id).toBe(a2.id);
   }, 30_000);
+
+  it.each(['pause', 'revoke'] as const)(
+    'keeps the real A3/A4 slot through %s after Goal mutation and before input acceptance',
+    async (stop) => {
+      const f = await setup();
+      const queue = createDEntryTaskQueue(isolated.db, f.hostStore);
+      await queue.configureAccount(f.initial.personId, 1);
+      const wrote = deferred();
+      const releaseMutation = deferred();
+      const enteredClose = deferred();
+      const releaseClose = deferred();
+      const revoked = new AbortController();
+      let ticket: DEntryTaskClaim | undefined;
+      const native = {
+        current: vi.fn(async () => null),
+        mutate: vi.fn(async (_command: unknown, attempt: DEntryTaskClaim) => {
+          ticket = attempt;
+          wrote.resolve();
+          await releaseMutation.promise;
+          return { id: 'goal-native', revision: 1 };
+        }),
+        close: vi.fn(async (attempt: DEntryTaskClaim) => {
+          enteredClose.resolve();
+          await releaseClose.promise;
+          return {
+            executionId: attempt.id,
+            attemptId: attempt.attempt!.attemptId,
+            generation: f.initial.generation,
+            sessionId: f.a.nativeSessionId,
+            receiptId: 'native-close-without-input',
+            acceptance: null,
+          };
+        }),
+      };
+      const activation = createAccountGoalActivation({
+        host: f.initial,
+        context: f.context,
+        binding: f.a,
+        queue,
+        native,
+        revoked: revoked.signal,
+        withCurrent: (active, use) =>
+          f.sessionAuthority.dispatch(
+            f.context,
+            f.initial,
+            f.a,
+            f.a.nativeSessionId,
+            active,
+            (_id, current) => use(current),
+          ),
+      });
+      expect(() =>
+        activation.start(
+          {
+            method: 'goals/create',
+            objective: 'fixture',
+            maxGoalRounds: 17,
+          },
+          randomUUID(),
+        ),
+      ).toThrow();
+      expect(native.mutate).not.toHaveBeenCalled();
+      const started = activation.start(
+        {
+          method: 'goals/create',
+          objective: 'fixture',
+        },
+        randomUUID(),
+      );
+      const result = started.catch(() => null);
+      try {
+        await Promise.race([
+          wrote.promise,
+          started.then(() => {
+            throw Error('The native mutation returned before the fixture gate');
+          }),
+        ]);
+        expect(ticket).toMatchObject({
+          state: 'dispatching',
+          source: 'goal',
+          loginSessionId: f.context.sessionId,
+        });
+        expect(native.mutate.mock.calls[0]?.[0]).toMatchObject({
+          maxGoalRounds: 16,
+        });
+        const facts = () => isolated.db`select stage, message_id
+          from allrice_d_entry_account_execution_fences where execution_id=${ticket!.id}`;
+        expect(await facts()).toEqual([
+          { stage: 'dispatching', message_id: null },
+        ]);
+        const [schedule] = await Promise.all([
+          f.submitScheduled(f.b),
+          queue
+            .reserveGoal(
+              f.initial,
+              f.context,
+              f.b,
+              { requestId: randomUUID(), input: {} },
+              signal,
+            )
+            .then((row) => expect(row).toBeNull()),
+        ]);
+        expect(await queue.reserve(f.initial)).toBeNull();
+        expect(await f.state(schedule.id)).toBe('queued');
+        if (stop === 'revoke') revoked.abort();
+        const closed = activation.close();
+        void closed.catch(() => {});
+        await vi.waitFor(async () =>
+          expect(await facts()).toEqual([
+            { stage: 'effect-unknown', message_id: null },
+          ]),
+        );
+        expect(native.close).not.toHaveBeenCalled();
+        expect(
+          await queue.accepted(f.initial, ticket!, acceptance(ticket!)),
+        ).toBe(false);
+        releaseMutation.resolve();
+        await Promise.race([
+          enteredClose.promise,
+          closed.then(() => {
+            throw Error('The close returned before the fixture gate');
+          }),
+        ]);
+        expect(await queue.reserve(f.initial)).toBeNull();
+        releaseClose.resolve();
+        await closed;
+        expect(await facts()).toEqual([
+          { stage: 'finished', message_id: null },
+        ]);
+        expect(await f.state(ticket!.id)).toBe('failed');
+        expect(await queue.reserve(f.initial)).toMatchObject({
+          id: schedule.id,
+        });
+      } finally {
+        releaseMutation.resolve();
+        releaseClose.resolve();
+        await result;
+        await activation.close();
+      }
+    },
+    30_000,
+  );
 
   it('returns excess unarmed reservations to the queue when the limit is lowered', async () => {
     const f = await setup();

@@ -15,7 +15,7 @@ type Method = Readonly<{
 
 /** The employee command menu combines these native rows with the native
  * file/model clients. No name from an unapproved provider is advertised. */
-const employeeCommands = new Set(['file', 'plan', 'goal', 'compact', 'model']);
+const employeeCommands = new Set(['file', 'plan', 'compact', 'model']);
 
 const commandRows = z.array(z.record(z.string(), z.unknown()));
 
@@ -152,6 +152,11 @@ export function sensitivePageCapability(
   }
 
   if (namespace === 'agentPresets' && method === 'select')
+    return 'platform-settings';
+
+  // Goal writes need an A4 slot and the A3 owner before any native mutation.
+  // The generic page path never issues either.
+  if ((namespace === 'goals' || service === 'goals') && method !== 'get')
     return 'platform-settings';
 
   if (namespace === 'settings' && method === 'openSettingsDocument') {
