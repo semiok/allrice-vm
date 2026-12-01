@@ -382,6 +382,13 @@ export async function setupNativeWebFixture(
          await ctx.plugin(createAccountShellExecutor(shell, new AsyncLocalStorage(), {
            async run() { throw Error('No Linux execution in the account startup fixture'); },
          }));
+         // Match the single enrolled fixture employee without Linux provisioning.
+         const employee = ${JSON.stringify(principalProfile)};
+         ctx.provide('allriceAccountWorkspaceScope', {
+           async permits(identity) {
+             return Object.entries(employee).every(([key, value]) => identity[key] === value);
+           },
+         });
          ctx.provide('allriceAccountGuestReady', true);
        }`,
       { mode: 0o600 },
