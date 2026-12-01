@@ -103,9 +103,10 @@ export function WorkbenchFilesPanel(props: {
   const cursor = page?.key === key ? page.cursor : null;
   const catalog =
     snapshot?.key === key && snapshot.client === data ? snapshot.value : null;
-  const loading = status.key === key && status.loading;
   const error = status.key === key ? status.error : '';
-  const waitingForCatalog = props.active && !catalog && !error;
+  const loading =
+    (props.active && !catalog && !error) ||
+    (status.key === key && status.loading);
   const referenceActions = useWorkbenchFileReference(props);
   const favorite = useWorkbenchFileFavorite(props);
   const reload = useCallback(() => setRevision((n) => n + 1), []);
@@ -333,11 +334,9 @@ export function WorkbenchFilesPanel(props: {
           {referenceActions.notice}
         </p>
       )}
-      {waitingForCatalog && <WorkbenchListLoading label="正在读取交付成果" />}
       <div
         className={nativeFiles.body}
         ref={list}
-        hidden={waitingForCatalog}
         aria-busy={loading}
         onScroll={() => {
           const node = list.current;
@@ -457,9 +456,7 @@ export function WorkbenchFilesPanel(props: {
             </p>
           </div>
         )}
-        {loading && !waitingForCatalog && (
-          <WorkbenchListLoading label="正在读取交付成果" />
-        )}
+        {loading && <WorkbenchListLoading label="正在读取交付成果" />}
       </div>
     </section>
   );

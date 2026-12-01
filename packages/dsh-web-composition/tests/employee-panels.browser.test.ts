@@ -1526,7 +1526,7 @@ suite('installed native employee panels with synthetic business owner', () => {
                       const top = Math.floor(
                         list.getBoundingClientRect().top - pane.top,
                       );
-                      list.replaceWith(skeleton);
+                      status.replaceWith(skeleton);
                       return {
                         x: 0,
                         y: top,
