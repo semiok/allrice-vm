@@ -2372,6 +2372,7 @@ export function createProductionNativeModelExecution(
           return run(signal, async (active) => {
             const wanted = await readSelection(request, active);
             if (
+              !(authorizeAccount && input.scoped?.accountModelSelection) &&
               !input.scoped?.applies(binding) &&
               !sameModelRoute(wanted, input.route)
             )

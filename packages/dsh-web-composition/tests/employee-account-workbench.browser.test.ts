@@ -1811,10 +1811,23 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await page
             .getByRole('button', { name: /请选择模型|选择模型，当前/ })
             .click();
-          await page.getByRole('menuitem', { name: /^模型/ }).click();
-          await page
-            .getByRole('menuitemradio', { name: 'GPT-6.2 Sol' })
-            .waitFor();
+          try {
+            const stages = page.getByRole('menuitem', { name: /^模型/ });
+            const models = page.getByRole('menuitemradio', {
+              name: 'GPT-6.2 Sol',
+            });
+            await stages.or(models).first().waitFor();
+            if (await stages.isVisible()) await stages.click();
+            await models.waitFor();
+          } catch (error) {
+            throw Error(
+              JSON.stringify({
+                ui: await page.locator('body').ariaSnapshot(),
+                consoleErrors,
+              }),
+              { cause: error },
+            );
+          }
           expect(
             await page
               .getByRole('menuitemradio', { name: 'GPT-6 Luna' })
