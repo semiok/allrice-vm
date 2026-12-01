@@ -62,6 +62,9 @@ export function createAccountWorkbenchBrowser(
   let scheduleRead = 0;
   let restoreVisibility: (() => void) | undefined;
   let reconnectCheck: AbortController | undefined;
+  let serverThread = bootstrap.initial.threadId;
+  let catalogFocus:
+    { stop: AbortController; acknowledged: Promise<void> } | undefined;
 
   function cancel(reason?: 'sign-in' | 'denied' | 'renew') {
     if (signal.aborted) return;
@@ -163,7 +166,7 @@ export function createAccountWorkbenchBrowser(
     }
   }
 
-  const openThread: EmployeeAccountWorkbenchPort['openThread'] = async (
+  const selectThread: EmployeeAccountWorkbenchPort['openThread'] = async (
     selection,
     options,
   ) => {
@@ -179,9 +182,18 @@ export function createAccountWorkbenchBrowser(
     if (!reply.ok) throw Error('Session unavailable');
     const receipt = accountSelectReceiptSchema.parse(await reply.json());
     signal.throwIfAborted();
-    directory.publish(receipt.directory);
     options.signal.throwIfAborted();
+    serverThread = receipt.threadId;
+    directory.publish(receipt.directory);
     return receipt.threadId;
+  };
+  const openThread: EmployeeAccountWorkbenchPort['openThread'] = (
+    selection,
+    options,
+  ) => {
+    catalogFocus?.stop.abort();
+    catalogFocus = undefined;
+    return selectThread(selection, options);
   };
   const workbench: EmployeeAccountWorkbenchPort = {
     ...directory,
@@ -214,6 +226,20 @@ export function createAccountWorkbenchBrowser(
     },
     openThread,
     onSelectionCommitted(selection, replace) {
+      // Hot navigation can commit an already-open root without selectThread.
+      // Keep the native Host-wide model catalog aligned to this document.
+      if (selection.threadId !== serverThread || catalogFocus) {
+        catalogFocus?.stop.abort();
+        const stop = new AbortController();
+        const acknowledged = selectThread(selection, {
+          create: false,
+          signal: stop.signal,
+        }).then(() => {
+          if (catalogFocus?.stop === stop) catalogFocus = undefined;
+        });
+        catalogFocus = { stop, acknowledged };
+        void acknowledged.catch(() => {});
+      }
       const url = new URL(location.href);
       url.search = new URLSearchParams(
         Object.entries(selection).filter(
@@ -303,11 +329,13 @@ export function createAccountWorkbenchBrowser(
           return Promise.resolve(new Response(null, { status: 403 }));
         if (endpoint.data === 'schedule/catalog')
           return readScheduleCatalog(init.body, init.signal);
-        return request(
-          'rpc',
-          { endpoint: endpoint.data, envelope: init.body },
-          init.signal,
-        );
+        const fields = { endpoint: endpoint.data, envelope: init.body };
+        if (endpoint.data === 'session/modelCatalog' && catalogFocus)
+          return catalogFocus.acknowledged.then(
+            () => request('rpc', fields, init.signal),
+            () => new Response(null, { status: 503 }),
+          );
+        return request('rpc', fields, init.signal);
       },
       createWebSocket(input) {
         signal.throwIfAborted();

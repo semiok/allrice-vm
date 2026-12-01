@@ -574,9 +574,10 @@ export function createProductionAccountCarrier(
         );
         const catalogChanged = Boolean(
           native.adapter?.accountModelSelection &&
-          (before && after
-            ? !sameModelRoute(before, after)
-            : Boolean(before || after)),
+          (selection.employeeInstanceId !== next.employeeInstanceId ||
+            (before && after
+              ? !sameModelRoute(before, after)
+              : Boolean(before || after))),
         );
         selection = next;
         for (const notify of selectionObservers) notify(catalogChanged);

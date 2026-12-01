@@ -1048,6 +1048,31 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               },
               { executionGeneration: '4.0' },
             );
+            if (native.employee === 'b')
+              await db.begin(async (tx) => {
+                const [assignment] = await tx<{ employee_id: string }[]>`
+                  select a.employee_id from allrice_chat_sessions t
+                  join allrice_employee_assignments a on t.employee_assignment_id=a.id
+                  where t.id=${threadId}`;
+                const policy =
+                  await tx`insert into allrice_employee_model_policies
+                  (employee_id, organization_id, workspace_id, connection_id,
+                    model_catalog_entry_id, reasoning_effort, updated_by)
+                  select ${assignment!.employee_id}, ${organizationId}, ${workspaceId},
+                    c.id, m.id, 'high', ${viewerId}
+                  from allrice_model_connections c join allrice_model_catalog_entries m
+                    on c.provider_id=m.provider_id
+                  where c.id=${connectionId} and m.model='gpt-6.2-sol'
+                  returning employee_id`;
+                expect(policy).toHaveLength(1);
+                await tx`insert into allrice_audit_events
+                  (organization_id, workspace_id, actor_id, action, resource_type,
+                    resource_id, decision, reason, request_id, metadata)
+                  values (${organizationId}, ${workspaceId}, ${viewerId},
+                    'employee_model_policy.update', 'employee',
+                    ${assignment!.employee_id},'recorded','platform_admin',
+                    ${randomUUID()},'{}')`;
+              });
             const target = {
               organizationId,
               workspaceId,
@@ -1299,8 +1324,21 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 if (frame.type === 'error')
                   throw Error('Fixture control denied');
                 if (frame.type === 'end') return;
-                if (frame.type === 'item')
+                if (frame.type === 'item') {
+                  if (
+                    call.endpoint === '$events' &&
+                    frame.value.type === 'ready'
+                  )
+                    eventReadyFrames.push({
+                      native: frame.value,
+                      projected: projectAccountCatalog(
+                        '$events',
+                        frame.value,
+                        directory,
+                      ),
+                    });
                   yield { scopeId: call.scopeId, value: frame.value };
+                }
               }
             } finally {
               native.terminate();
@@ -1389,6 +1427,21 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                           revoked: revoked.signal,
                           invokePage: sendNativeRpc,
                           streamPage: streamControl,
+                          stream: (
+                            call: {
+                              scopeId: string;
+                              payload: { args: unknown };
+                            },
+                            signal: AbortSignal,
+                          ) =>
+                            streamControl(
+                              {
+                                scopeId: call.scopeId,
+                                endpoint: '$events',
+                                args: call.payload.args,
+                              },
+                              signal,
+                            ),
                         }),
                         close: async () => {},
                       };
@@ -1494,7 +1547,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   for await (const frame of incoming) {
                     if (
                       frame.type === 'open' &&
-                      frame.endpoint === 'session/control'
+                      (frame.endpoint === 'session/control' ||
+                        frame.endpoint === '$events')
                     )
                       controlStreams.add(frame.streamId);
                     if (controlStreams.has(frame.streamId)) {
@@ -1897,6 +1951,29 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             .getByRole('treeitem', { name: /数据分析.*个工作/ })
             .click();
           await editor(roots[1]!).waitFor();
+          await vi.waitFor(() =>
+            expect(
+              sendNativeRpc.mock.calls.filter(
+                ([call]) => call.endpoint === 'session/modelCatalog',
+              ).length,
+            ).toBeGreaterThan(1),
+          );
+          await page
+            .getByRole('button', {
+              name: /请选择模型|选择模型，当前/,
+            })
+            .click();
+          const modelStage = page.getByRole('menuitem', { name: /^模型/ });
+          if (await modelStage.isVisible()) await modelStage.click();
+          await page
+            .getByRole('menuitemradio', { name: 'GPT-6.2 Sol' })
+            .waitFor();
+          expect(
+            await page
+              .getByRole('menuitemradio', { name: 'GPT-6.1 Sol' })
+              .count(),
+          ).toBe(0);
+          await page.keyboard.press('Escape');
           const queue = page.getByLabel('任务队列', { exact: true });
           await queue.getByText('排队中', { exact: true }).waitFor();
           await queue
