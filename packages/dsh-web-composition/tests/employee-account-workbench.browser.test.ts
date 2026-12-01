@@ -1999,14 +1999,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 );
                 const result = await workerPost(operation, fields, session);
                 const bytes = Buffer.from(await result.arrayBuffer());
-                if (operation === 'rpc')
-                  recordRpc(fields, result.status, bytes);
-                return send(
-                  bytes,
+                const contentType =
                   result.headers.get('content-type') ??
-                    'application/octet-stream',
-                  result.status,
-                );
+                  'application/octet-stream';
+                if (operation === 'rpc')
+                  await recordRpc(fields, result.status, bytes, contentType);
+                return send(bytes, contentType, result.status);
               }
               return send('{}', 'application/json', 403);
             };
@@ -2042,10 +2040,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 .optional(),
             }),
           });
-          function recordRpc(
+          async function recordRpc(
             { endpoint, envelope }: { endpoint: string; envelope: string },
             status: number,
             bytes: Buffer,
+            contentType: string,
           ) {
             const request = JSON.parse(envelope);
             let details: unknown;
@@ -2068,9 +2067,25 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             if (status !== 200) return;
             // Read the exact bytes sent to Chromium. CDP may discard a body
             // after a navigation even though this HTTP reply completed.
-            const reply = recordReply.safeParse(
-              JSON.parse(bytes.toString('utf8')),
-            );
+            let metadata: string;
+            if (contentType.startsWith('multipart/form-data; boundary=')) {
+              const form = await new Response(new Uint8Array(bytes), {
+                headers: { 'content-type': contentType },
+              }).formData();
+              const header = form.get('metadata');
+              const attachment = form.get('bytes-0');
+              if (
+                endpoint !== 'workspaceFiles/readBytes' ||
+                typeof header !== 'string' ||
+                !(attachment instanceof Blob) ||
+                attachment.size === 0
+              ) {
+                call.wireFailure = 'bad-attachment';
+                return;
+              }
+              metadata = header;
+            } else metadata = bytes.toString('utf8');
+            const reply = recordReply.safeParse(JSON.parse(metadata));
             if (!reply.success) call.wireFailure = 'bad-envelope';
             else if (!reply.data.result.ok)
               call.wireFailure = reply.data.result.error?.code;
