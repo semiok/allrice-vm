@@ -62,26 +62,34 @@ function managedStartupImports(outputs) {
   return [...seen].map((path) => path.slice(path.lastIndexOf('/managed/') + 1));
 }
 
-/** Only sealed code is copied. The profile graph and all authenticated responses
- * remain on their existing private paths. Next serves the staged bytes itself. */
-export async function stageDshProfileAssets(root, sourceSha) {
-  const source = join(root, 'apps/worker/dist/d-entry-web');
+async function readArtifact(source, sourceSha, account) {
   const artifact = await readRegular(join(source, 'artifact.json'));
   const manifest = JSON.parse(artifact);
   if (
     manifest.status !== 'code-artifacts-only' ||
     manifest.source?.head !== sourceSha ||
     manifest.source.dirty !== false ||
-    manifest.nativeRelease?.name !== '@deepseek-ai/dsh-web-frontend'
+    manifest.nativeRelease?.name !== '@deepseek-ai/dsh-web-frontend' ||
+    Boolean(manifest.profileRestrictions?.length) !== account
   )
     throw new Error(
       'Employee Web public assets require the sealed code release',
     );
   const stamp = digest(artifact);
-  const proofs = new Map(manifest.files.map((row) => [row.path, row]));
-  if (proofs.size !== manifest.files.length)
-    throw new Error('Duplicate Employee Web release file');
+  return { source, manifest, stamp, account };
+}
 
+/** Only sealed code is copied. The profile graph and all authenticated responses
+ * remain on their existing private paths. Next serves the staged bytes itself. */
+export async function stageDshProfileAssets(root, sourceSha, account = false) {
+  const worker = join(root, 'apps/worker/dist');
+  const artifacts = [
+    await readArtifact(join(worker, 'd-entry-web'), sourceSha, false),
+  ];
+  if (account)
+    artifacts.push(
+      await readArtifact(join(worker, 'd-entry-account-web'), sourceSha, true),
+    );
   const next = join(root, 'apps/web/.next');
   for (const path of [join(next, 'static'), join(next, 'server')])
     if ((await realpath(path)) !== path)
@@ -90,8 +98,21 @@ export async function stageDshProfileAssets(root, sourceSha) {
   await mkdir(publicRoot, { recursive: true });
   if ((await realpath(publicRoot)) !== publicRoot)
     throw new Error('Aliased Employee Web public output');
-  if ((await readdir(publicRoot)).some((name) => name !== stamp))
+  const stamps = new Set(artifacts.map(({ stamp }) => stamp));
+  if ((await readdir(publicRoot)).some((name) => !stamps.has(name)))
     throw new Error('Employee Web public output belongs to another release');
+  for (const artifact of artifacts)
+    await stageProfile(next, publicRoot, artifact);
+}
+
+async function stageProfile(
+  next,
+  publicRoot,
+  { source, manifest, stamp, account },
+) {
+  const proofs = new Map(manifest.files.map((row) => [row.path, row]));
+  if (proofs.size !== manifest.files.length)
+    throw new Error('Duplicate Employee Web release file');
   const target = join(publicRoot, stamp);
   const staging = await mkdtemp(join(next, '.dsh-profile-'));
 
@@ -231,7 +252,10 @@ export async function stageDshProfileAssets(root, sourceSha) {
           );
       }
     });
-    const indexPath = join(next, 'server/dsh-profile.json');
+    const indexPath = join(
+      next,
+      account ? 'server/dsh-account-profile.json' : 'server/dsh-profile.json',
+    );
     await writeFile(indexPath, index, { flag: 'wx' }).catch(async (error) => {
       if (
         error.code !== 'EEXIST' ||

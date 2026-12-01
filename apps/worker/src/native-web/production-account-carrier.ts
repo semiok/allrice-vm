@@ -222,7 +222,7 @@ export function createProductionAccountCarrier(
     const verify = AbortSignal.any([input.signal, revoked]);
     let held: Awaited<ReturnType<typeof holdReleasedProfile>>;
     try {
-      const seal = await readWorkerEmployeeWebSeal(verify);
+      const seal = await readWorkerEmployeeWebSeal(verify, 'account');
       held = await holdReleasedProfile(
         seal.directory,
         {

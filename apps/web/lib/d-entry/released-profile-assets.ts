@@ -12,13 +12,21 @@ const index = z.strictObject({
   bundles: publicProfileBundles,
 });
 
-export async function readLocalProfileAssets(entrypoint = process.argv[1]) {
+export async function readLocalProfileAssets(
+  entrypoint = process.argv[1],
+  profile: 'employee' | 'account' = 'employee',
+) {
   if (!entrypoint?.endsWith('/apps/web/server.mjs')) return undefined;
   try {
     const { stamp, paths, bundles, startup } = index.parse(
       JSON.parse(
         await readFile(
-          join(dirname(entrypoint), '.next/server/dsh-profile.json'),
+          join(
+            dirname(entrypoint),
+            profile === 'account'
+              ? '.next/server/dsh-account-profile.json'
+              : '.next/server/dsh-profile.json',
+          ),
           'utf8',
         ),
       ),
@@ -34,9 +42,10 @@ export async function readLocalProfileAssets(entrypoint = process.argv[1]) {
 export async function readReleasedProfileAssets(
   manifestSha256: string,
   entrypoint?: string,
+  profile: 'employee' | 'account' = 'employee',
 ) {
   if (!sha.safeParse(manifestSha256).success) return undefined;
-  const release = await readLocalProfileAssets(entrypoint);
+  const release = await readLocalProfileAssets(entrypoint, profile);
   if (release?.stamp !== manifestSha256) return undefined;
   return { root: release.root, paths: release.paths, bundles: release.bundles };
 }
