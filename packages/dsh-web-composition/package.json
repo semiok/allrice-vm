@@ -13,6 +13,7 @@
       "types": "./src/employee-client.d.mts",
       "default": "./src/employee-client.mjs"
     },
+    "./host/readonly-goal": "./host/readonly-goal.mjs",
     "./host/plugin-manager": "./host/plugin-manager.mjs",
     "./host/settings-account": "./host/settings-account.mjs",
     "./host/settings-models": "./host/settings-models.mjs",
@@ -67,6 +68,7 @@
     "@deepseek-ai/dsh-client-ui-plugin-manager": "0.2.1-rc.2",
     "@deepseek-ai/dsh-client-ui-settings-account": "0.2.1-rc.2",
     "@deepseek-ai/dsh-client-ui-settings-models": "0.2.1-rc.2",
+    "@deepseek-ai/dsh-goal": "0.2.1-rc.2",
     "@deepseek-ai/dsh-host-directory-picker-browse": "0.2.1-rc.2"
   },
   "devDependencies": {

@@ -11,7 +11,6 @@ import {
   accountPreviewMaxBytes,
   accountNativeProfileRestrictions,
   DEntrySelectionInputSchema,
-  D_ENTRY_GOAL_MAX_ROUNDS,
   type DEntryEmployeePresetSnapshot,
   type DEntryIdentity,
   type DEntryAccountHostKey,
@@ -562,10 +561,7 @@ export async function apply(ctx, { cliPath, ...selection }) {
           // rc.2 applies this Host-owned overlay after profile and home patches.
           { id: 'session-log-deepseek', disabled: true },
           { id: 'ui-settings-session-log', disabled: true },
-          {
-            id: 'goal',
-            config: { defaultMaxGoalRounds: D_ENTRY_GOAL_MAX_ROUNDS },
-          },
+          { id: 'goal', disabled: true },
           { id: 'command-goal', disabled: true },
           { id: 'tool-goal', disabled: true },
           { id: 'goal-round-driver', disabled: true },

@@ -841,7 +841,7 @@ export function createDEntryTaskQueue(
           claim_id=null,claim_instance_id=null,claim_epoch=null,claim_generation=null,
           updated_at=clock_timestamp()
           where person_id=${host.personId} and organization_id=${host.organizationId}
-            and vm_id<>${host.vmId} and state in ('queued','reserved')`;
+            and vm_id<>${host.vmId} and source<>'goal' and state in ('queued','reserved')`;
         const [count] = await tx<
           { used: number }[]
         >`select count(*)::integer as used
@@ -860,7 +860,7 @@ export function createDEntryTaskQueue(
                 and not exists (select 1 from allrice_d_entry_task_queue incoming
                   where incoming.vm_id=q.vm_id and incoming.native_session_id=q.native_session_id
                     and (incoming.state in ${tx(active)}
-                      or (incoming.state='queued' and incoming.position<q.position)))
+                      or (incoming.source<>'goal' and incoming.state='queued' and incoming.position<q.position)))
               order by q.dispatch_position limit 1
             ) returning *`;
           if (next) return claim(next);
@@ -906,7 +906,7 @@ export function createDEntryTaskQueue(
           where id=${ticket.id} and person_id=${host.personId}
             and organization_id=${host.organizationId} and vm_id=${host.vmId}
             and claim_generation=${host.generation} and claim_id=${ticket.claimId}
-            and state in ('dispatching','recovering','uncertain') and native_attempt_id=${attempt}
+            and source<>'goal' and state in ('dispatching','recovering','uncertain') and native_attempt_id=${attempt}
             and native_message_id is null and no_acceptance_retryable is null
           returning id`;
           return Boolean(result);
@@ -926,7 +926,7 @@ export function createDEntryTaskQueue(
         const [row] = await tx<Row[]>`select * from allrice_d_entry_task_queue
           where person_id=${host.personId} and organization_id=${host.organizationId}
             and vm_id=${host.vmId} and claim_generation=${host.generation}
-            and state in ('dispatching','recovering','uncertain') and native_operation='dispatch'
+            and source<>'goal' and state in ('dispatching','recovering','uncertain') and native_operation='dispatch'
             and no_acceptance_retryable is not null order by dispatch_position limit 1`;
         return row ? claim(row) : null;
       });
@@ -1064,7 +1064,7 @@ export function createDEntryTaskQueue(
         const rows = await tx<Row[]>`select * from allrice_d_entry_task_queue
           where person_id=${host.personId} and organization_id=${host.organizationId}
             and vm_id=${host.vmId} and claim_generation=${host.generation}
-            and state in ${tx(active)} and native_attempt_id is not null
+            and source<>'goal' and state in ${tx(active)} and native_attempt_id is not null
           order by position`;
         return rows.map(claim);
       });

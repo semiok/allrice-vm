@@ -525,6 +525,14 @@ it(
                     command: Boolean(ctx.commands.find(agent, 'goal')),
                     tools: ['get_goal', 'create_goal', 'update_goal'].filter(name => agent.ctx.tools.get(name, agent)),
                     readable: ctx.goals.get(agent) === undefined,
+                    mutations: ['create', 'edit', 'pause', 'resume', 'complete', 'block', 'clear'].map(method => {
+                      try {
+                        ctx.goals[method](agent, { objective: 'fixture', maxGoalRounds: 17 });
+                        return 'accepted';
+                      } catch (error) {
+                        return error.message;
+                      }
+                    }),
                   },
                 };
               } finally {
@@ -569,7 +577,12 @@ it(
         sandbox: expect.objectContaining({ mode: 'workspace-write' }),
       },
       escalated: true,
-      goal: { command: false, tools: [], readable: true },
+      goal: {
+        command: false,
+        tools: [],
+        readable: true,
+        mutations: Array(7).fill('D_ENTRY_GOAL_DISABLED'),
+      },
     });
     expect(receipt.outsideWrite.exitCode).not.toBe(0);
     expect(await read('workspace/inside')).toBe('ok');

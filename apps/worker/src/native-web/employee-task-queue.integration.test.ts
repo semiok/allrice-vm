@@ -517,7 +517,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     });
     await expect(update('goal', sessionId)).resolves.toEqual([{ id: task.id }]);
     expect(await f.queue.reserve(f.initial)).toBeNull();
-    const scheduled = await f.submitScheduled(f.b);
+    const scheduled = await f.submitScheduled(f.a);
     expect(await f.queue.reserve(f.initial)).toMatchObject({
       id: scheduled.id,
     });

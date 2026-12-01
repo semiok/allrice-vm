@@ -34,6 +34,7 @@ const guestInputs = [
   'host/settings-models.mjs',
   'host/settings-account.mjs',
   'host/plugin-manager.mjs',
+  'host/readonly-goal.mjs',
 ];
 const diagnostics = [
   'kernel-inputs.json',

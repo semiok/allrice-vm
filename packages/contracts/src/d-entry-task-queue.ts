@@ -29,8 +29,6 @@ export type DEntryTaskQueueState = z.infer<typeof DEntryTaskQueueStateSchema>;
 export const DEntryTaskSourceSchema = z.enum(['prompt', 'schedule', 'goal']);
 export type DEntryTaskSource = z.infer<typeof DEntryTaskSourceSchema>;
 
-export const D_ENTRY_GOAL_MAX_ROUNDS = 16;
-
 export const DEntryTaskQueueViewSchema = z.strictObject({
   activeLimit: DEntryTaskActiveLimitSchema,
   tasks: z.array(
