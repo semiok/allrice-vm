@@ -92,6 +92,7 @@ import {
 // the profile, employee instructions, or any unrelated provider settings.
 const READ_RETAINED_ACCOUNT_CONTROL = `
   const fs = require('node:fs');
+  const { createHash } = require('node:crypto');
   const path = '/var/lib/allrice/host-private/dsh/native-web/owner.patch.json';
   const file = fs.openSync(path, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
   try {
@@ -99,7 +100,11 @@ const READ_RETAINED_ACCOUNT_CONTROL = `
     if (!stat.isFile() || stat.uid !== process.getuid() || stat.nlink !== 1 ||
         (stat.mode & 0o7777) !== 0o600 || stat.size > 16 * 1024 * 1024)
       process.exit(1);
-    const root = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const bytes = Buffer.alloc(stat.size + 1);
+    const length = fs.readSync(file, bytes, 0, bytes.length, 0);
+    if (length !== stat.size || fs.fstatSync(file).ctimeMs !== stat.ctimeMs)
+      process.exit(1);
+    const root = JSON.parse(bytes.subarray(0, length).toString('utf8'));
     const inserts = root.flatMap(patch => patch.insert ?? []);
     const one = id => {
       const matches = inserts.filter(entry => entry.id === id);
@@ -108,8 +113,13 @@ const READ_RETAINED_ACCOUNT_CONTROL = `
     };
     const control = one('allrice-account-guest-control');
     const owner = one('allrice-native-web-owner');
+    if (control.reverseOrigin !== owner.modelAdapter?.origin ||
+        control.egressCapability !== owner.modelAdapter?.capability)
+      process.exit(1);
     process.stdout.write(JSON.stringify({
       host: control.host,
+      egressOrigin: control.reverseOrigin,
+      egressDigest: createHash('sha256').update(control.egressCapability).digest('hex'),
       secret: control.secret,
       nonce: owner.nonce,
       modelAdapterId: owner.modelAdapter?.id,
@@ -1951,9 +1961,11 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
   async openAccountWebGuest(
     scope: PersonVmStartingScope,
     attachedMount: string,
+    openingSignal = scope.signal,
   ) {
-    const paths = await this.accountPaths(scope, attachedMount);
-    const { binding, signal } = scope;
+    const signal = AbortSignal.any([scope.signal, openingSignal]);
+    const paths = await this.accountPaths({ ...scope, signal }, attachedMount);
+    const { binding } = scope;
     const receipt = await readPreparedWebEndpoints(paths.home, binding);
     const name = this.name(binding, paths);
     const options = {
@@ -1972,30 +1984,17 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       true,
     );
     await scope.assertCurrent();
+    const readRetainedAccountControl =
+      this.readRetainedAccountControl.bind(this);
     return {
       receipt,
       ...microsandboxWebProbes(options),
       async readRetainedControl(active: AbortSignal): Promise<unknown> {
         await scope.assertCurrent();
-        const value = await options
-          .command(
-            [
-              'exec',
-              name,
-              '--no-stdin',
-              '--no-tty',
-              '--timeout',
-              '5s',
-              '--',
-              'node',
-              '-e',
-              READ_RETAINED_ACCOUNT_CONTROL,
-            ],
-            active,
-          )
-          .catch(() => {
-            throw new PersonVmError('RUNTIME_NOT_READY');
-          });
+        const value = await readRetainedAccountControl(
+          { ...scope, signal: AbortSignal.any([scope.signal, active]) },
+          attachedMount,
+        );
         await scope.assertCurrent();
         if (value.length > 2048) throw new PersonVmError('PROVIDER_FAILED');
         try {
@@ -2011,6 +2010,53 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
           stagingRoot: paths.userHome,
         }),
     };
+  }
+
+  async assertRetainedGuestAccess(
+    scope: PersonVmStartingScope,
+    mount: string,
+    files: readonly Readonly<{ path: string; digest: string }>[],
+  ) {
+    if (!files.length || files.length > 3)
+      throw new PersonVmError('EGRESS_BINDING_INVALID');
+    const result = await this.readAttachedProbe(scope, mount, {
+      executable: '/usr/local/bin/node',
+      args: [
+        '-e',
+        `
+        const fs = require('node:fs');
+        const { createHash } = require('node:crypto');
+        const digests = process.argv.slice(1).map(path => {
+          const fd = fs.openSync(path, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+          try {
+            const before = fs.fstatSync(fd);
+            if (!before.isFile() || (before.mode & 0o7777) !== 0o600 ||
+                before.nlink !== 1 || before.size > 4096) process.exit(1);
+            const bytes = Buffer.alloc(before.size + 1);
+            const length = fs.readSync(fd, bytes, 0, bytes.length, 0);
+            if (length !== before.size || before.ctimeMs !== fs.fstatSync(fd).ctimeMs)
+              process.exit(1);
+            return createHash('sha256').update(bytes.subarray(0, length)).digest('hex');
+          } finally { fs.closeSync(fd); }
+        });
+        process.stdout.write(JSON.stringify(digests));
+      `,
+        ...files.map(({ path }) => path),
+      ],
+    });
+    if (result !== JSON.stringify(files.map(({ digest }) => digest)))
+      throw new PersonVmError('EGRESS_BINDING_INVALID');
+    await scope.assertCurrent();
+  }
+
+  private readRetainedAccountControl(
+    scope: PersonVmStartingScope,
+    mount: string,
+  ) {
+    return this.readAttachedProbe(scope, mount, {
+      executable: '/usr/local/bin/node',
+      args: ['-e', READ_RETAINED_ACCOUNT_CONTROL],
+    });
   }
 
   /** A restart uses the same attested VM, installed launcher and sandbox. */

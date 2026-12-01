@@ -1180,6 +1180,8 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
     };
     const current = new Set<string>();
     let authenticated = false;
+    const restoreEgress = vi.fn(async () => {});
+    const retireAfterJobJoin = vi.fn(async () => {});
     const home = '/var/lib/allrice/host-private/dsh';
     const resolveLaunchProfile = vi.fn(() => ({
       imageRef: 'fixture@sha256:' + runtimeDigest,
@@ -1248,6 +1250,7 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
         }),
       },
       resolveLaunchProfile,
+      restoreEgress,
       memoryGuestPlan: async () => ({
         files: [],
         initialize: { executable: 'node', args: [] },
@@ -1257,6 +1260,18 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
       native: {
         attestAccountGuest: attest,
         launchPreparedAccountGuest: launch,
+        async attachAccountGuestJob(scope, jobId, mount) {
+          expect(mount).toBe('/isolated-mount');
+          await scope.assertCurrent();
+          expect(current.has(jobId)).toBe(true);
+          const exit = { exitCode: 137, timedOut: false };
+          return {
+            binding: scope.binding,
+            jobId,
+            wait: async () => exit,
+            cancelAndWait: async () => exit,
+          };
+        },
         async inspectAccountGuestJob(_scope, id) {
           return current.has(id)
             ? {
@@ -1330,6 +1345,20 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
               }
             : null,
         retireAfterPhysicalStop: async () => {},
+        retireAfterJobJoin,
+        async recoverRetained(host, jobId, _signal, read) {
+          if (authenticated) return;
+          expect(restoreEgress).toHaveBeenLastCalledWith(
+            host,
+            expect.any(AbortSignal),
+          );
+          expect(await store.read(host.personId)).toMatchObject({
+            phase: 'starting',
+            jobId,
+          });
+          expect((await read(_signal)).job.jobId).toBe(jobId);
+          authenticated = true;
+        },
       },
     });
     const active = signal();
@@ -1394,6 +1423,15 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
         },
       },
     );
+    restoreEgress.mockRejectedValueOnce(Error('temporary gateway conflict'));
+    await expect(assembly.supervisor.acquire(vm, signal())).rejects.toThrow(
+      'temporary gateway conflict',
+    );
+    expect(await store.read(vm.personId)).toMatchObject({
+      phase: 'stopped',
+      jobId: null,
+    });
+    expect(current.size).toBe(0);
     expect(await assembly.supervisor.acquire(vm, signal())).toMatchObject({
       kind: 'waiting',
     });
@@ -1407,7 +1445,6 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
         assertDEntryAccountHostWriter(tx, predecessor.key),
       ),
     ).rejects.toThrow('D_ENTRY_ACCOUNT_HOST_FENCE');
-    authenticated = true;
     await expect(
       assembly.supervisor.reconcile(vm, signal()),
     ).resolves.toMatchObject({ kind: 'ready' });
@@ -1416,15 +1453,26 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
         assertDEntryAccountHostWriter(tx, predecessor.key),
       ),
     ).resolves.toBeUndefined();
+    expect(await store.read(vm.personId)).toMatchObject({
+      key: predecessor.key,
+      jobId: predecessor.jobId,
+      phase: 'running',
+    });
     current.delete(predecessor.jobId!);
     const next = await assembly.supervisor.reconcile(vm, signal());
     expect(next).toMatchObject({ kind: 'ready' });
+    expect(retireAfterJobJoin).toHaveBeenCalledWith(
+      predecessor.key,
+      predecessor.jobId,
+      expect.any(AbortSignal),
+    );
     expect((await store.read(vm.personId))?.key.generation).not.toBe(
       predecessor.key.generation,
     );
     expect(current.size).toBe(1);
     expect(attest.mock.calls.map(([, , options]) => options)).toEqual([
       { attachedMount: '/isolated-mount', stage: 'before-layout' },
+      { attachedMount: '/isolated-mount', stage: 'host-start' },
       { attachedMount: '/isolated-mount', stage: 'host-start' },
       { attachedMount: '/isolated-mount', stage: 'host-start' },
     ]);
@@ -1434,6 +1482,33 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
         assertDEntryAccountHostWriter(tx, predecessor.key),
       ),
     ).rejects.toThrow('D_ENTRY_ACCOUNT_HOST_FENCE');
+  });
+
+  it('serializes exact gateway recovery without persisting a physical lease on failure', async () => {
+    const vm = await makeVm();
+    const store = new PostgresPersonVmStore(() =>
+      database.createDedicatedDatabase(fixture.db),
+    );
+    const failed = new Error('verification interrupted');
+    await expect(
+      store.withRunningGatewayFence(vm, signal(), async (row, scope) => {
+        expect(row.leaseOwner).toBeNull();
+        await scope.assertCurrent();
+        await expect(
+          store.withRunningGatewayFence(vm, signal(), async () => true),
+        ).rejects.toHaveProperty('code', 'LEASE_CONFLICT');
+        throw failed;
+      }),
+    ).rejects.toBe(failed);
+    await expect(store.read(vm.personId)).resolves.toMatchObject({
+      leaseOwner: null,
+      leaseEpoch: vm.leaseEpoch,
+    });
+    await expect(
+      store.withRunningGatewayFence(vm, signal(), async (_, scope) =>
+        scope.assertCurrent(),
+      ),
+    ).resolves.toBeUndefined();
   });
 
   it('uses the real database wall clock at the final second of idle time', async () => {

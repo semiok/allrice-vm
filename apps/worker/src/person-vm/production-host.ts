@@ -11,7 +11,6 @@ import {
   type ProductionNativeMemorySource,
 } from './production-native-memory.js';
 import {
-  assertDEntryCutoverOpen,
   confirmDEntryEmployeeArchive,
   createDedicatedDatabase,
   createDEntryAccountHostStore,
@@ -29,6 +28,7 @@ import {
   readCompletePersonVmWakeRoster,
   readCurrentPersonVmWakeRoster,
   requireCurrentPlatformAdmin,
+  runDEntryCutoverWrite,
   subscribeDEntryEmployeeArchive,
   watchPersonVmEntryAdmission,
   withBoundedPersonVmWakeAuthorityRead,
@@ -1036,28 +1036,35 @@ export function createProductionPersonVmHost(input: {
         binding: PersonVmBinding,
         signal: AbortSignal,
       ) {
-        if (ownsRunningBinding(binding)) return;
-        await assertDEntryCutoverOpen('account');
-        await store.withLease(
-          binding.personId,
-          {
-            now: () => new Date(),
-            ttlMs: providers!.configuration.lifecycle.leaseTtlMs,
-          },
-          async (lease) => {
-            const active = AbortSignal.any([signal, lifetime, lease.signal]);
-            await lease.guard();
-            const row = lease.row;
+        const hasGateway = () =>
+          [...receipts].some((receipt) =>
+            sameVmBinding(receipt.binding, binding),
+          );
+        if (hasGateway()) return;
+        const caller = AbortSignal.any([signal, lifetime]);
+        await runDEntryCutoverWrite('account', caller, (assertRelease) =>
+          store.withRunningGatewayFence(binding, caller, async (row, scope) => {
+            const active = scope.signal;
+            if (!row.egressReceipt)
+              throw new PersonVmError('EGRESS_BINDING_INVALID');
+            if (hasGateway()) return;
+            const receipt = row.egressReceipt;
+            const [port] = row.gatewayPorts;
             if (
-              !row?.instanceId ||
-              !sameVmBinding({ ...row, instanceId: row.instanceId }, binding) ||
-              row.phase !== 'running' ||
-              !row.nativeCreated ||
-              !row.diskRetained ||
-              !row.egressReceipt
+              !receipt.binding ||
+              !sameVmBinding(binding, receipt.binding) ||
+              typeof receipt.bindingId !== 'string' ||
+              !receipt.bindingId ||
+              row.gatewayPorts.length !== 1 ||
+              !Number.isInteger(port) ||
+              port === undefined ||
+              port < 1 ||
+              port > 65535 ||
+              !Array.isArray(receipt.gatewayPorts) ||
+              receipt.gatewayPorts.length !== 1 ||
+              receipt.gatewayPorts[0] !== port
             )
-              throw new PersonVmError('LEASE_LOST');
-            if (ownsRunningBinding(binding)) return;
+              throw new PersonVmError('EGRESS_BINDING_INVALID');
             await assertNoPreviousWorker(diskRoot, active);
             const native = providers!.native;
             const mount = await providers!.disk.verifyAttachedMount(
@@ -1071,19 +1078,28 @@ export function createProductionPersonVmHost(input: {
               })) !== 'running'
             )
               throw new PersonVmError('ACTIVITY_UNKNOWN');
-            await assertDEntryCutoverOpen('account');
-            await lease.guard();
+            await assertRelease(active);
             const restored = await requireGateway().restore(
-              row.egressReceipt,
+              receipt,
               mount,
               active,
+              async (access) => {
+                const proof =
+                  providers!.egressInstallation.retainedGuestAccessProof(
+                    scope.binding,
+                    access,
+                  );
+                await native.assertRetainedGuestAccess(scope, mount, proof);
+                await assertRelease(active);
+                await scope.assertCurrent();
+              },
             );
             receipts.add(restored);
             ownedVms.set(binding.personId, {
-              binding: Object.freeze({ ...binding }),
+              binding: scope.binding,
               stopNative: true,
             });
-          },
+          }),
         );
       }
       if (input.account) {
@@ -1102,6 +1118,7 @@ export function createProductionPersonVmHost(input: {
               providers.configuration.lifecycle.cleanupTimeoutMs,
           },
           lifetime,
+          readEgress: providers.egressInstallation.readAccess,
           prepareGuestModelAdapter: input.account.prepareGuestModelAdapter,
         });
         accountWorkbench = createProductionAccountWorkbench({

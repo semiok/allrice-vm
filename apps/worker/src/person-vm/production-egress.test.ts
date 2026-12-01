@@ -167,12 +167,22 @@ it('reclaims the exact running VM gateway after Worker loss without rotating Gue
   const nextOwner = createProductionEgressInstallation(f.loaded, signal());
   cleanup.push(() => nextOwner.close());
   const next = gateway(nextOwner, true);
+  const original = JSON.parse(retained.toString()).access;
+  const verify = vi.fn(async (access: unknown) => {
+    expect(access).toEqual(original);
+  });
   await expect(
-    next.restore(previous.receipt, mount, signal()),
+    next.restore(previous.receipt, mount, signal(), async () => {
+      throw Error('Guest proof mismatch');
+    }),
+  ).rejects.toThrow('Guest proof mismatch');
+  await expect(fs.readFile(retainedPath)).resolves.toEqual(retained);
+  await expect(
+    next.restore(previous.receipt, mount, signal(), verify),
   ).resolves.toEqual(previous.receipt);
+  expect(verify).toHaveBeenCalledOnce();
   cleanup.push(() => next.revoke(previous.receipt, 'stop', signal()));
   expect(await fs.readFile(retainedPath)).toEqual(retained);
-  const original = JSON.parse(retained.toString()).access;
   await expect(nextOwner.readAccess(binding, signal())).resolves.toEqual({
     origin: original.origin,
     capability: original.capability,
@@ -183,6 +193,17 @@ it('reclaims the exact running VM gateway after Worker loss without rotating Gue
       ?.contents,
   ).toContain(original.publicProxyUrl);
   await readHttp();
+  await expect(
+    next.restore(
+      {
+        ...previous.receipt,
+        binding: { ...binding, leaseEpoch: binding.leaseEpoch + 1 },
+      },
+      mount,
+      signal(),
+    ),
+  ).rejects.toHaveProperty('code', 'STALE_BINDING');
+  await expect(fs.readFile(retainedPath)).resolves.toEqual(retained);
   const other = { ...binding, personId: randomUUID(), vmId: randomUUID() };
   await expect(
     next.restore({ ...previous.receipt, binding: other }, mount, signal()),

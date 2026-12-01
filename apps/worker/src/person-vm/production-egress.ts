@@ -10,8 +10,16 @@ import {
 } from 'node:fs/promises';
 import { dirname, join, posix } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { EgressError, type EgressProvisioner } from '@allrice/egress-gateway';
-import type { PersonVmBinding, PersonVmRuntimePort } from '@allrice/person-vm';
+import {
+  EgressError,
+  type EgressProvisioner,
+  type GuestEgressAccess,
+} from '@allrice/egress-gateway';
+import {
+  PersonVmError,
+  type PersonVmBinding,
+  type PersonVmRuntimePort,
+} from '@allrice/person-vm';
 import { createVmMemoryGuestPlan } from '@allrice/vm-memory/guest-plan';
 import { z } from 'zod';
 import { assertExclusiveGatewayListener } from './production-upgrade-fence.js';
@@ -249,7 +257,8 @@ export function createProductionEgressInstallation(
     async readRetained(binding, mount, origin, signal) {
       const key = keyOf(binding);
       check(signal);
-      const directory = join(mount, '.allrice-egress');
+      if (!(await lstat(mount)).isDirectory()) throw unavailable();
+      const directory = join(await realpath(mount), '.allrice-egress');
       const path = join(directory, hash(key) + '.json');
       const directoryIdentity = await lstat(directory);
       if (
@@ -278,9 +287,23 @@ export function createProductionEgressInstallation(
             !same(identity, await lstat(path))
           )
             throw unavailable();
-          const contents = await file.readFile();
-          if (contents.byteLength !== identity.size) throw unavailable();
-          return { identity, contents };
+          const contents = Buffer.alloc(4097);
+          const { bytesRead } = await file.read(
+            contents,
+            0,
+            contents.length,
+            0,
+          );
+          const after = await file.stat();
+          if (
+            bytesRead !== identity.size ||
+            after.size !== identity.size ||
+            after.ctimeMs !== identity.ctimeMs ||
+            !same(directoryIdentity, await lstat(directory)) ||
+            !same(identity, await lstat(path))
+          )
+            throw unavailable();
+          return { identity, contents: contents.subarray(0, bytesRead) };
         });
       };
       const first = await read(signal);
@@ -291,13 +314,16 @@ export function createProductionEgressInstallation(
         throw unavailable();
       }
       const parsed = accessSchema
-        .extend({ binding: z.unknown(), release: z.unknown() })
+        .extend({
+          binding: z.unknown(),
+          release: z.strictObject({
+            sourceSha: z.string().regex(/^[0-9a-f]{40}$/),
+            sourceTree: z.string().regex(/^[0-9a-f]{40}$/),
+            manifestDigest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+          }),
+        })
         .safeParse(stored);
-      if (
-        !parsed.success ||
-        !isDeepStrictEqual(parsed.data.binding, binding) ||
-        !isDeepStrictEqual(parsed.data.release, loaded.applicationBuild)
-      )
+      if (!parsed.success || !isDeepStrictEqual(parsed.data.binding, binding))
         throw unavailable();
       const { access } = parsed.data;
       if (
@@ -318,6 +344,8 @@ export function createProductionEgressInstallation(
         )
           throw unavailable();
       }
+      if (!isDeepStrictEqual(parsed.data.release, loaded.applicationBuild))
+        throw new PersonVmError('UPGRADE_OPEN_REQUIRED');
       const entry: Entry = {
         key,
         binding,
@@ -434,6 +462,44 @@ export function createProductionEgressInstallation(
     const { origin, capability } = await readInstalledAccess(binding, signal);
     return { origin, capability };
   }
+  function guestAccessFiles(
+    binding: PersonVmBinding,
+    access: GuestEgressAccess,
+  ) {
+    const url = new URL(access.origin);
+    const directory = posix.join(
+      loaded.configuration.memory.persistentDirectory,
+      '.allrice-egress',
+      hash(keyOf(binding)),
+    );
+    const hostname = url.hostname.startsWith('[')
+      ? url.hostname.slice(1, -1)
+      : url.hostname;
+    const contentsByName: Record<string, string> = access.publicProxyUrl
+      ? { 'public-proxy.conf': `${access.publicProxyUrl}\n${url.hostname}\n` }
+      : {
+          npmrc: `registry=${access.origin}/npm/\n//${url.host}/:_authToken=${access.capability}\n`,
+          netrc: `machine ${hostname} login egress password ${access.capability}\n`,
+          'pip.conf': `[global]\nindex-url=${access.origin}/python/simple/\ntrusted-host=${hostname}\n`,
+        };
+    const files = Object.entries(contentsByName).map(([name, contents]) => ({
+      path: posix.join(directory, name),
+      contents,
+      mode: 0o600,
+    }));
+    return { directory, files };
+  }
+  function retainedGuestAccessProof(
+    binding: PersonVmBinding,
+    access: GuestEgressAccess,
+  ) {
+    return guestAccessFiles(binding, access).files.map(
+      ({ path, contents }) => ({
+        path,
+        digest: hash(contents),
+      }),
+    );
+  }
   const memoryGuestPlan: PersonVmRuntimePort['memoryGuestPlan'] = async (
     binding,
     signal,
@@ -444,37 +510,13 @@ export function createProductionEgressInstallation(
     return own(
       signal,
       async (signal) => {
-        const url = new URL(access.origin);
         const plan = await createVmMemoryGuestPlan({
           ...loaded.configuration.memory,
           platformPhysicalBytes: loaded.platform.memoryMiB * 1024 ** 2,
           dshCommandMemory:
             loaded.configuration.native.readonlyCommandMemoryDirectory,
         });
-        const directory = posix.join(
-          loaded.configuration.memory.persistentDirectory,
-          '.allrice-egress',
-          hash(entry.key),
-        );
-        const hostname = url.hostname.startsWith('[')
-          ? url.hostname.slice(1, -1)
-          : url.hostname;
-        const contentsByName: Record<string, string> = access.publicProxyUrl
-          ? {
-              'public-proxy.conf': `${access.publicProxyUrl}\n${url.hostname}\n`,
-            }
-          : {
-              npmrc: `registry=${access.origin}/npm/\n//${url.host}/:_authToken=${access.capability}\n`,
-              netrc: `machine ${hostname} login egress password ${access.capability}\n`,
-              'pip.conf': `[global]\nindex-url=${access.origin}/python/simple/\ntrusted-host=${hostname}\n`,
-            };
-        const files = Object.entries(contentsByName).map(
-          ([name, contents]) => ({
-            path: posix.join(directory, name),
-            contents,
-            mode: 0o600,
-          }),
-        );
+        const { directory, files } = guestAccessFiles(binding, access);
         const env: Record<string, string> = access.publicProxyUrl
           ? {
               ALLRICE_PUBLIC_PROXY_CONFIG: posix.join(
@@ -528,5 +570,11 @@ export function createProductionEgressInstallation(
     });
     return closeTask;
   }
-  return Object.freeze({ provisioner, memoryGuestPlan, readAccess, close });
+  return Object.freeze({
+    provisioner,
+    memoryGuestPlan,
+    readAccess,
+    retainedGuestAccessProof,
+    close,
+  });
 }

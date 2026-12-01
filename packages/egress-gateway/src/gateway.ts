@@ -14,6 +14,7 @@ import {
   type EgressProvisioner,
   type EgressRequest,
   type EgressResponse,
+  type GuestEgressAccess,
   type ManagedHostService,
 } from './contract.js';
 import { createVmPublicProxy } from './public-proxy.js';
@@ -413,12 +414,16 @@ export function createEgressGateway(
       binding: PersonVmBinding,
       preparation: { gatewayPorts: readonly number[]; mount: string },
       signal: AbortSignal,
-      retained?: PersonVmEgressReceipt,
+      retained?: {
+        receipt: PersonVmEgressReceipt;
+        verify?: (access: GuestEgressAccess) => Promise<void>;
+      },
     ): Promise<PersonVmEgressReceipt>;
     restore(
       receipt: PersonVmEgressReceipt,
       mount: string,
       signal: AbortSignal,
+      verify?: (access: GuestEgressAccess) => Promise<void>,
     ): Promise<PersonVmEgressReceipt>;
     retireFailedPrepare(
       binding: PersonVmBinding,
@@ -429,7 +434,10 @@ export function createEgressGateway(
       bindingInput,
       preparation,
       signal,
-      retained?: PersonVmEgressReceipt,
+      retained?: {
+        receipt: PersonVmEgressReceipt;
+        verify?: (access: GuestEgressAccess) => Promise<void>;
+      },
     ) {
       const binding = Object.freeze({ ...bindingInput });
       const gatewayPorts = Object.freeze([...preparation.gatewayPorts]);
@@ -444,7 +452,8 @@ export function createEgressGateway(
             // It reuses the actual allocated receipt, never allocates again.
             if (
               previous.installedMount !== mount ||
-              (retained && retained.bindingId !== previous.receipt.bindingId) ||
+              (retained &&
+                retained.receipt.bindingId !== previous.receipt.bindingId) ||
               (gatewayPorts.length > 0 &&
                 (gatewayPorts.length !== previous.receipt.gatewayPorts.length ||
                   gatewayPorts.some(
@@ -454,7 +463,10 @@ export function createEgressGateway(
               throw new EgressError('POLICY_INVALID');
             return previous.receipt;
           }
-          if (binding.leaseEpoch <= previous.receipt.binding.leaseEpoch)
+          if (
+            retained ||
+            binding.leaseEpoch <= previous.receipt.binding.leaseEpoch
+          )
             throw new EgressError('STALE_BINDING');
           await retire(previous, signal);
         }
@@ -496,7 +508,7 @@ export function createEgressGateway(
           throw new EgressError('UNAVAILABLE');
         let receipt = Object.freeze({
           binding,
-          bindingId: retained?.bindingId ?? randomUUID(),
+          bindingId: retained?.receipt.bindingId ?? randomUUID(),
           gatewayPorts: Object.freeze([endpoint.port]),
         });
         const state: BindingState = {
@@ -693,6 +705,7 @@ export function createEgressGateway(
           state.receipt = receipt;
           state.origin = origin.origin;
           if (recovery) {
+            await retained?.verify?.(recovery.access);
             await recovery.claim(signal);
           } else
             await options.provisioner.install(
@@ -733,12 +746,22 @@ export function createEgressGateway(
         }
       });
     },
-    restore(receipt, mount, signal) {
+    async restore(receipt, mount, signal, verify) {
+      const [portNumber] = receipt.gatewayPorts;
+      if (
+        !receipt.bindingId ||
+        receipt.gatewayPorts.length !== 1 ||
+        !portNumber ||
+        !Number.isInteger(portNumber) ||
+        portNumber < 1 ||
+        portNumber > 65535
+      )
+        throw new EgressError('POLICY_INVALID');
       return port.prepare(
         receipt.binding,
         { gatewayPorts: receipt.gatewayPorts, mount },
         signal,
-        receipt,
+        { receipt, verify },
       );
     },
     retireFailedPrepare(binding, signal) {
