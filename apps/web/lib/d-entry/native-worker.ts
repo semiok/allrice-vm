@@ -110,6 +110,7 @@ export function requestAccountWorkbench(
   operation:
     | 'bootstrap'
     | 'first-entry'
+    | 'prepare'
     | 'select'
     | 'rpc'
     | 'bundle'
@@ -133,7 +134,15 @@ export function requestAccountWorkbench(
         organizationId: input.context.organizationId,
       }),
     },
-    { short: operation === 'first-entry', allowExpired: operation === 'rpc' },
+    {
+      timeoutMs:
+        operation === 'bootstrap' ||
+        operation === 'prepare' ||
+        operation === 'first-entry'
+          ? 4_000
+          : undefined,
+      allowExpired: operation === 'rpc',
+    },
   );
 }
 
@@ -192,14 +201,20 @@ async function requestWorker(
   signal: AbortSignal,
   url: URL,
   init: RequestInit,
-  options: { short?: boolean; allowExpired?: boolean } = {},
+  options: {
+    short?: boolean;
+    timeoutMs?: number | undefined;
+    allowExpired?: boolean;
+  } = {},
 ) {
+  const timeoutMs =
+    options.timeoutMs ?? (options.short ? prewarmHttpTimeoutMs : undefined);
   const response = await fetch(url, {
     ...init,
     redirect: 'error',
     cache: 'no-store',
-    signal: options.short
-      ? AbortSignal.any([signal, AbortSignal.timeout(prewarmHttpTimeoutMs)])
+    signal: timeoutMs
+      ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
       : signal,
   }).catch((error) => {
     signal.throwIfAborted();

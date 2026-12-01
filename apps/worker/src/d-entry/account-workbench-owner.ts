@@ -20,6 +20,7 @@ import {
   subscribeDEntryEmployeeArchive,
   writeDEntryAccountSessionMetadata,
 } from '@allrice/database';
+import { PersonVmError } from '@allrice/person-vm';
 import { joinsAccountPresentationWrite } from '../native-web/account-presentation-rpc.js';
 import type { createStageAAccountPersonVm } from '../native-web/account-runtime.js';
 import type { createAccountTaskRuntime } from '../native-web/account-task-runtime.js';
@@ -101,6 +102,29 @@ export function createStageAAccountWorkbenchOwner(input: {
       ready?: { host: DEntryAccountHostKey; jobId: string };
     }
   >();
+
+  const preparations = new Map<
+    string,
+    { state: 'preparing' | 'failed'; login: string }
+  >();
+
+  async function readyHost(context: RequestContext, signal: AbortSignal) {
+    const binding = await runtime.service.resolve(context, signal);
+    const control = await runtime.runningControl(binding, signal);
+    return { binding, control };
+  }
+
+  function mayNeedStart(error: unknown) {
+    return (
+      error instanceof DEntryNativeUnavailable ||
+      (error instanceof PersonVmError &&
+        (error.code === 'LEASE_CONFLICT' ||
+          error.code === 'LEASE_LOST' ||
+          error.code === 'NOT_FOUND' ||
+          error.code === 'EGRESS_UNAVAILABLE' ||
+          error.code === 'RUNTIME_NOT_READY'))
+    );
+  }
 
   async function firstHost(context: RequestContext, signal: AbortSignal) {
     const binding = await runtime.service.resolve(context, signal);
@@ -203,6 +227,63 @@ export function createStageAAccountWorkbenchOwner(input: {
       void task.then(() => joined.delete(task));
       return { state: 'preparing' };
     },
+    async prepare(context, { selection, retry }, signal) {
+      const caller = AbortSignal.any([signal, lifetime]);
+      if (!context.sessionId || context.workspaceId !== selection.workspaceId)
+        throw denied();
+      const identity = await requireDEntryNativeIdentity(context, selection);
+      caller.throwIfAborted();
+      const key = identity.organizationId + ':' + identity.personId;
+      if (preparations.get(key)?.state === 'preparing')
+        return { state: 'preparing' };
+      try {
+        await readyHost(context, caller);
+        caller.throwIfAborted();
+        return { state: 'ready' };
+      } catch (error) {
+        caller.throwIfAborted();
+        if (!mayNeedStart(error)) throw error;
+      }
+      const prior = preparations.get(key);
+      if (prior?.state === 'preparing') return { state: 'preparing' };
+      if (prior?.login === context.sessionId && !retry)
+        return { state: 'failed' };
+
+      const attempt: NonNullable<typeof prior> = {
+        state: 'preparing',
+        login: context.sessionId,
+      };
+      preparations.set(key, attempt);
+      const start = input.startVm;
+      // The admitted tenant and login travel to the Worker owner. The HTTP
+      // connection owns only its observation, including on a cold document GET.
+      const boot = AbortSignal.any([lifetime, AbortSignal.timeout(300_000)]);
+      const task = (async () => {
+        try {
+          if (start) await start(context, identity, boot);
+          else await runtime.service.start(context, boot);
+          preparations.delete(key);
+        } catch (error) {
+          if (
+            error instanceof PersonVmError &&
+            error.code === 'LEASE_CONFLICT'
+          ) {
+            preparations.delete(key);
+            return;
+          }
+          attempt.state = 'failed';
+          console.warn('[d-entry] account preparation failed', {
+            code: error instanceof PersonVmError ? error.code : 'UNAVAILABLE',
+          });
+          setTimeout(() => {
+            if (preparations.get(key) === attempt) preparations.delete(key);
+          }, 60_000).unref();
+        }
+      })();
+      joined.add(task);
+      void task.then(() => joined.delete(task));
+      return { state: 'preparing' };
+    },
     async bootstrap(context, selection, signal) {
       const caller = AbortSignal.any([signal, lifetime]);
       caller.throwIfAborted();
@@ -213,12 +294,7 @@ export function createStageAAccountWorkbenchOwner(input: {
         caller,
       );
       const identity = await requireDEntryNativeIdentity(context, initial);
-      // No employee-selected DSH launch. The existing VM authority starts
-      // physical compute and the A3 runtime establishes one account job.
-      if (input.startVm) await input.startVm(context, identity, caller);
-      else await runtime.service.start(context, caller);
-      const binding = await runtime.service.resolve(context, caller);
-      const control = await runtime.runningControl(binding, caller);
+      const { binding, control } = await readyHost(context, caller);
       const root = await runtime.openWorkbenchRoot(
         context,
         binding,
@@ -547,6 +623,7 @@ export function createStageAAccountWorkbenchOwner(input: {
       closing.abort();
       await Promise.all([...joined]);
       setups.clear();
+      preparations.clear();
     },
   });
 }

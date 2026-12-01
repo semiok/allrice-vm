@@ -216,6 +216,7 @@ describe('ChatFlow server local command capability', () => {
     const owner = {
       actor: { type: 'user', id: 'owner' },
       organizationId: 'organization',
+      sessionId: 'login',
     };
     entry.context.mockResolvedValue(owner);
     entry.savedSelection.mockReturnValue({
@@ -245,6 +246,7 @@ describe('ChatFlow server local command capability', () => {
     const owner = {
       actor: { type: 'user', id: 'owner' },
       organizationId: 'organization',
+      sessionId: 'login',
       workspaceId: selected.workspaceId,
     };
     entry.context.mockResolvedValue(owner);
@@ -264,6 +266,9 @@ describe('ChatFlow server local command capability', () => {
         '/chatflow/4.0/account?' +
         new URLSearchParams({ ...selected, threadId }),
       startupAssets: ['/sealed-account-entry'],
+      organizationId: 'organization',
+      sessionId: 'login',
+      selection: { ...selected, threadId },
     });
     expect(entry.startup).toHaveBeenCalledExactlyOnceWith(undefined, 'account');
   });

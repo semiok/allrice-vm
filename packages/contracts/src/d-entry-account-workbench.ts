@@ -199,6 +199,13 @@ export const accountFrameSchema = z.discriminatedUnion('type', [
 ]);
 
 export type DEntryAccountBootstrap = z.infer<typeof accountBootstrapSchema>;
+export const accountPreparationRequest = z.strictObject({
+  selection: DEntrySelectionInputSchema.extend({ threadId: UuidSchema }),
+  retry: z.literal(true).optional(),
+});
+export const accountPreparationResult = z.strictObject({
+  state: z.enum(['preparing', 'ready', 'failed']),
+});
 export const accountFirstEntryRequest = z.strictObject({
   workspaceId: UuidSchema,
   phase: z.enum(['prepare', 'create']),

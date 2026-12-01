@@ -161,6 +161,20 @@ it('redirects an expired login before contacting the account Host', async () => 
   expect(requestAccount).not.toHaveBeenCalled();
 });
 
+it('redirects a cold document to the preparation page without asking for assets or a carrier', async () => {
+  requestAccount.mockResolvedValueOnce(
+    Response.json({ state: 'preparing' }, { status: 202 }),
+  );
+  const response = await account(request());
+  expect(response.status).toBe(307);
+  expect(response.headers.get('location')).toBe(
+    '/chatflow/4.0?' + new URLSearchParams(selection),
+  );
+  expect(await response.text()).toBe('');
+  expect(response.headers.get('cache-control')).toBe('private, no-store');
+  expect(releasedAssets).not.toHaveBeenCalled();
+});
+
 it('requires the current login scope and sealed assets before publishing the top-level document', async () => {
   const original = request();
   const response = await account(original);

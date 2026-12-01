@@ -6,6 +6,7 @@ import type {
   RequestContext,
 } from '@allrice/contracts';
 import * as database from '@allrice/database';
+import { PersonVmError } from '@allrice/person-vm';
 import { expect, it, vi } from 'vitest';
 import { createStageAAccountWorkbenchOwner } from './account-workbench-owner.js';
 import { deferred } from './native-entry.fixture.js';
@@ -75,12 +76,14 @@ async function fixture() {
   type Runtime = Parameters<
     typeof createStageAAccountWorkbenchOwner
   >[0]['runtime'];
+  const start = vi.fn(
+    async (_context: RequestContext, _signal: AbortSignal) => {},
+  );
+  const resolve = vi.fn(async () => host);
   const runtime = {
     service: {
-      async start() {},
-      async resolve() {
-        return host;
-      },
+      start,
+      resolve,
       async assertCurrentBinding() {},
     },
     async runningControl() {
@@ -135,8 +138,61 @@ async function fixture() {
     rpc,
     close,
     directory,
+    identity,
+    start,
+    resolve,
+    host,
   };
 }
+
+it('joins one admitted cold start across requests after the initiating browser disconnects', async () => {
+  const f = await fixture();
+  if (!f.owner.prepare) throw Error('Missing account preparation');
+  const selection = {
+    workspaceId: f.root.workspaceId,
+    employeeInstanceId: f.root.employeeInstanceId,
+    threadId: f.root.threadId,
+  };
+  const request = new AbortController();
+  const boot = deferred<void>();
+  f.start.mockReturnValueOnce(boot.promise);
+  f.resolve.mockRejectedValue(new PersonVmError('LEASE_CONFLICT'));
+  vi.mocked(database.requireDEntryNativeIdentity).mockResolvedValue(f.identity);
+  try {
+    await expect(
+      f.owner.prepare(f.context, { selection }, request.signal),
+    ).resolves.toEqual({ state: 'preparing' });
+    expect(f.start).toHaveBeenCalledTimes(1);
+    request.abort();
+    const [, startupSignal] = f.start.mock.calls[0]!;
+    expect(startupSignal.aborted).toBe(false);
+    const refreshedLogin = { ...f.context, sessionId: randomUUID() };
+    await expect(
+      f.owner.prepare(refreshedLogin, { selection }, f.lifetime),
+    ).resolves.toEqual({ state: 'preparing' });
+    expect(f.start).toHaveBeenCalledTimes(1);
+    expect(database.requireDEntryNativeIdentity).toHaveBeenCalledWith(
+      refreshedLogin,
+      selection,
+    );
+    vi.mocked(database.requireDEntryNativeIdentity).mockRejectedValueOnce(
+      new database.DataAccessError('authorization_denied'),
+    );
+    await expect(
+      f.owner.prepare(refreshedLogin, { selection }, f.lifetime),
+    ).rejects.toMatchObject({ code: 'authorization_denied' });
+    f.resolve.mockResolvedValue(f.host);
+    boot.resolve();
+    await expect(
+      f.owner.prepare(refreshedLogin, { selection }, f.lifetime),
+    ).resolves.toEqual({ state: 'ready' });
+    expect(f.start).toHaveBeenCalledTimes(1);
+  } finally {
+    boot.resolve();
+    vi.mocked(database.requireDEntryNativeIdentity).mockReset();
+    await f.owner.close();
+  }
+});
 
 it.each([
   {

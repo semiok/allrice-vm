@@ -5,6 +5,8 @@ import {
   accountAttachmentQuerySchema,
   accountFirstEntryRequest,
   accountFirstEntryResult,
+  accountPreparationRequest,
+  accountPreparationResult,
 } from '@allrice/contracts';
 import { DataAccessError } from '@allrice/database';
 import { cookies } from 'next/headers';
@@ -124,6 +126,24 @@ export async function controlAccountWorkbench(
           result.selection.workspaceId !== fields.workspaceId
         )
           throw new DataAccessError('authorization_denied');
+        return reply(Response.json(result));
+      }
+      case 'prepare': {
+        const fields = accountPreparationRequest.parse(await request.json());
+        if (
+          request.headers.get('x-allrice-expected-session-id') !==
+          input.context.sessionId
+        )
+          throw new DataAccessError('authentication_required');
+        if (
+          input.context.workspaceId &&
+          input.context.workspaceId !== fields.selection.workspaceId
+        )
+          throw new DataAccessError('authorization_denied');
+        const result = await readDEntryWorkerJson(
+          await requestAccountWorkbench(input, operation, fields),
+          accountPreparationResult.parse,
+        );
         return reply(Response.json(result));
       }
       case 'attachment': {
@@ -270,8 +290,22 @@ export async function renderAccountWorkbenchDocument(request: Request) {
           },
         }),
       );
+    const upstream = await requestAccountWorkbench(input, 'bootstrap', {
+      selection,
+    });
+    if (upstream.status === 202) {
+      await readDEntryWorkerJson(upstream, accountPreparationResult.parse);
+      return reply(
+        new Response(null, {
+          status: 307,
+          headers: {
+            location: '/chatflow/4.0?' + new URLSearchParams(selection),
+          },
+        }),
+      );
+    }
     const bootstrap = await readDEntryWorkerJson(
-      await requestAccountWorkbench(input, 'bootstrap', { selection }),
+      upstream,
       accountBootstrapSchema.parse,
     );
     assertInitialScope(input, selection, bootstrap);

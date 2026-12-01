@@ -11,6 +11,8 @@ import {
   accountBundleSchema,
   accountDirectorySchema,
   accountFirstEntryRequest,
+  accountPreparationRequest,
+  accountPreparationResult,
   accountFirstEntryResult,
   accountFramePrefix,
   accountPromptMaxEnvelopeBytes,
@@ -52,6 +54,7 @@ const inputs = {
     selection: DEntrySelectionInputSchema,
   }),
   status: accountStatusSchema.extend({ organizationId }),
+  prepare: accountPreparationRequest.extend({ organizationId }),
   'first-entry': accountFirstEntryRequest.extend({ organizationId }),
   retire: accountStatusSchema.extend({ organizationId }),
   select: accountSelectSchema.extend({ organizationId }),
@@ -123,6 +126,11 @@ export interface DEntryAccountDocument {
 }
 
 export interface DEntryAccountWorkbenchOwner {
+  prepare?(
+    context: RequestContext,
+    fields: z.infer<typeof accountPreparationRequest>,
+    signal: AbortSignal,
+  ): Promise<z.infer<typeof accountPreparationResult>>;
   firstEntry?(
     context: RequestContext,
     fields: z.infer<typeof accountFirstEntryRequest>,
@@ -173,8 +181,8 @@ function assertDirectory(
     throw denied();
 }
 
-function json(response: ServerResponse, value: unknown) {
-  response.writeHead(200, {
+function json(response: ServerResponse, value: unknown, status = 200) {
+  response.writeHead(status, {
     'content-type': 'application/json',
     'cache-control': 'private, no-store',
   });
@@ -411,6 +419,28 @@ export function createDEntryAccountWorkbenchHandlers(
         json(response, value);
         return true;
       }
+      if (operation === 'prepare') {
+        const { organizationId, ...fields } = inputs.prepare.parse(body);
+        const login = await context(
+          token,
+          organizationId,
+          fields.selection.workspaceId,
+          signal,
+        );
+        await dependencies.assertOpen();
+        if (!owner.prepare) throw unavailable();
+        const value = accountPreparationResult.parse(
+          await owner.prepare(login, fields, signal),
+        );
+        await context(
+          token,
+          organizationId,
+          fields.selection.workspaceId,
+          signal,
+        );
+        json(response, value);
+        return true;
+      }
       if (operation === 'bootstrap') {
         const { organizationId, selection } = inputs.bootstrap.parse(body);
         const login = await context(
@@ -420,6 +450,16 @@ export function createDEntryAccountWorkbenchHandlers(
           signal,
         );
         await dependencies.assertOpen();
+        if (owner.prepare) {
+          const fields = accountPreparationRequest.parse({ selection });
+          const value = accountPreparationResult.parse(
+            await owner.prepare(login, fields, signal),
+          );
+          if (value.state !== 'ready') {
+            json(response, value, 202);
+            return true;
+          }
+        }
         const value = accountBootstrapSchema.parse(
           await owner.bootstrap(login, selection, signal),
         );

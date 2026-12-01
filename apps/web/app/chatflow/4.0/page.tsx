@@ -209,9 +209,16 @@ export default async function EmployeeNativeEntryPage({
       );
     }
   }
+  const threadId = query.get('threadId');
+  const { organizationId, sessionId } = auth.context;
+  if (!threadId || !sessionId)
+    return <EmployeeAccountUnavailable status="denied" />;
   return (
     <EmployeeAccountOpening
       href={'/chatflow/4.0/account?' + query}
+      selection={{ ...selection.data, threadId }}
+      organizationId={organizationId}
+      sessionId={sessionId}
       startupAssets={await readStartupProfileAssetUrls(undefined, 'account')}
     />
   );
