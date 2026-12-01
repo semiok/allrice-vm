@@ -858,6 +858,22 @@ suite('installed native employee panels with synthetic business owner', () => {
       await open('files');
       const files = body(page, 'files');
       const data = createSyntheticPanelsData();
+      const pendingCatalog = async (
+        category: string,
+        cursor: string | null = null,
+      ) => {
+        const index = () =>
+          pending.findIndex(({ route }) => {
+            const { pathname, searchParams } = new URL(route.request().url());
+            return (
+              pathname === '/api/v1/workbench/files' &&
+              searchParams.get('category') === category &&
+              searchParams.get('cursor') === cursor
+            );
+          });
+        await expect.poll(index).toBeGreaterThanOrEqual(0);
+        return pending.splice(index(), 1)[0]!;
+      };
       for (const [label, category] of [
         ['员工交付', 'artifact'],
         ['我的上传', 'upload'],
@@ -870,22 +886,16 @@ suite('installed native employee panels with synthetic business owner', () => {
         expect(
           await files.getByText('正在读取文件…', { exact: true }).count(),
         ).toBe(0);
-        const matchesCategory = ({ route }: (typeof pending)[number]) =>
-          new URL(route.request().url()).searchParams.get('category') ===
-          category;
-        await expect
-          .poll(() => pending.findIndex(matchesCategory))
-          .toBeGreaterThanOrEqual(0);
-        const [{ route, fixture }] = pending.splice(
-          pending.findIndex(matchesCategory),
-          1,
-        ) as [(typeof pending)[number]];
+        const { route, fixture } = await pendingCatalog(category);
         if (category === 'favorite') {
-          await route.fulfill({
-            status: 403,
-            headers: network.deny(fixture),
-            json: { error: { code: 'FORBIDDEN', message: '无权访问' } },
-          });
+          await Promise.all([
+            catalogResponse(page, 'files', 'denied'),
+            route.fulfill({
+              status: 403,
+              headers: network.deny(fixture),
+              json: { error: { code: 'FORBIDDEN', message: '无权访问' } },
+            }),
+          ]);
           fixture.completed = true;
           await contentReady(page, 'files', 'denied');
           state = 'list';
@@ -903,6 +913,30 @@ suite('installed native employee panels with synthetic business owner', () => {
         await files
           .getByRole('status', { name: '正在读取交付成果', exact: true })
           .waitFor({ state: 'detached' });
+      }
+
+      // A same-filter refresh keeps its existing rows while the catalog is pending.
+      if (theme === 'light') {
+        const first = data.files.files[0]!;
+        const body = files.getByText(first.fileName, { exact: true }).first();
+        await body.waitFor();
+        state = 'loading';
+        await page.evaluate(() =>
+          window.dispatchEvent(new Event('allrice:workbench-files-changed')),
+        );
+        const refresh = await pendingCatalog('all');
+        await shape(files, '正在读取交付成果');
+        expect(await body.isVisible()).toBe(true);
+        await refresh.route.fulfill({
+          json: {
+            ...data.files,
+            files: [{ ...first, fileName: '刷新的交付文件.txt' }],
+            quotableFileIds: [first.objectId],
+          },
+        });
+        refresh.fixture.completed = true;
+        await files.getByText('刷新的交付文件.txt', { exact: true }).waitFor();
+        expect(await body.isVisible()).toBe(false);
       }
     },
     60_000,
