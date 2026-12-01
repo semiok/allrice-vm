@@ -6,9 +6,12 @@ import { Agent, buildConnector } from 'undici';
 import {
   createAssistantMessage,
   createToolResultMessage,
+  LlmError,
+  resolveRetryPolicy,
 } from '@deepseek-ai/dsh-llm';
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm';
 import { ModelGatewayError } from './contract.ts';
+import { createDshGatewayProvider } from './dsh-provider.ts';
 import type { GatewayProvider } from './contract.ts';
 import { withGatewayAuthTransaction } from './transport.ts';
 import { createOwnedModelTransport } from './owned-transport.ts';
@@ -1330,3 +1333,171 @@ it.each(['logout', 'stalled authority'] as const)(
     ]);
   },
 );
+
+it.each([
+  ['delivery-authorization', 'D_ENTRY_FOLLOW_AUTHORITY_EXPIRED'],
+  ['prepare-call', 'UNSUPPORTED_REASONING_EFFORT'],
+  ['register-attempt', '40001'],
+] as const)(
+  'logs a redacted %s failure for an already claimed call',
+  async (stage, code) => {
+    const secret = 'must-not-log-fixture-token';
+    const logged = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const store = new FixtureStore();
+    const provider = 'openai-codex',
+      model = 'gpt-6.2-sol';
+    const upstream = await upstreamFixture();
+    cleanup.push(upstream.close);
+    const classify = () => ({
+      kind: 'model' as const,
+      protocol: 'openai-responses' as const,
+    });
+    if (stage === 'register-attempt') {
+      vi.spyOn(store, 'tryStartAttempt').mockRejectedValueOnce(
+        Object.assign(Error(secret), { name: 'PostgresError', code }),
+      );
+    }
+    const native = createDshGatewayProvider(
+      {
+        async prepareCall(config) {
+          if (stage === 'prepare-call')
+            throw new LlmError(secret, code, { requestId: secret });
+          return {
+            config,
+            adapterDefaults: {},
+            retryPolicy: resolveRetryPolicy(undefined, 'gateway fixture'),
+            stream: async function* ({ signal }) {
+              await fetch(upstream.url + '/v1/stream', {
+                method: 'POST',
+                signal,
+              });
+            },
+          };
+        },
+      },
+      { provider, model, classify, transport: 'sse' },
+    );
+    try {
+      const f = await gatewayFixture({
+        provider: native,
+        store,
+        binding: { ...modelBinding(), provider, model },
+        authority: {
+          openDelivery: () => ({
+            signal: new AbortController().signal,
+            close: async () => {},
+          }),
+          async assertCall(_binding, signal) {
+            signal.throwIfAborted();
+            if (stage === 'delivery-authorization' && store.calls.size)
+              throw Error(code, { cause: Error(secret) });
+          },
+          async assertDeliveryObserved(_binding, signal) {
+            signal.throwIfAborted();
+          },
+          async authorizeUsage() {
+            throw Error('unexpected usage request');
+          },
+          async confirmOwnerStopped() {
+            throw Error('unexpected reconciliation request');
+          },
+        },
+      });
+      cleanup.push(f.close);
+      const chunks = await f.collect();
+      expect(chunks.at(-1)).toMatchObject({
+        type: 'finish',
+        reason: {
+          kind: 'error',
+          failure: {
+            code: 'PROVIDER_FAILED',
+            message: 'Host model gateway request failed',
+          },
+        },
+      });
+      expect(store.calls.size).toBe(1);
+      expect(store.rows.size).toBe(0);
+      expect(upstream.requests).toHaveLength(0);
+      expect(logged).toHaveBeenCalledExactlyOnceWith(
+        '[model-gateway] request checkpoint failed',
+        { stage, code, callId: store.calls.keys().next().value },
+      );
+      expect(JSON.stringify(chunks)).not.toContain(secret);
+    } finally {
+      logged.mockRestore();
+    }
+  },
+);
+
+it('does not start a delivery proof while the Host is still preparing the first Codex request', async () => {
+  const upstream = await upstreamFixture();
+  cleanup.push(upstream.close);
+  const native = await nativeProviderFixture(upstream.url);
+  cleanup.push(native.close);
+  const entered = deferred();
+  const release = deferred();
+  const observationStarted = vi.fn();
+  const assertedBeforeDispatch = vi.fn();
+  const close = vi.fn(async () => {});
+  const store = new FixtureStore();
+  const f = await gatewayFixture({
+    store,
+    binding: {
+      ...modelBinding(),
+      provider: 'openai-codex',
+      model: 'gpt-6.2-sol',
+    },
+    provider: {
+      ...native.provider,
+      async *stream(binding, input, signal) {
+        entered.resolve();
+        await release.promise;
+        yield* native.provider.stream(
+          {
+            ...binding,
+            provider: native.route.provider,
+            model: native.route.model,
+          },
+          input,
+          signal,
+        );
+      },
+    },
+    authority: {
+      async assertCall(_binding, active) {
+        active.throwIfAborted();
+        if (store.calls.size && store.rows.size === 0) assertedBeforeDispatch();
+      },
+      openDelivery: () => ({ signal: new AbortController().signal, close }),
+      async assertDeliveryObserved(_binding, active) {
+        active.throwIfAborted();
+        observationStarted();
+      },
+      async authorizeUsage() {
+        throw Error('unexpected usage request');
+      },
+      async confirmOwnerStopped() {
+        throw Error('unexpected reconciliation request');
+      },
+    },
+  });
+  cleanup.push(f.close);
+  const collect = f.collect();
+  try {
+    await entered.promise;
+    expect(store.calls.size).toBe(1);
+    expect(store.rows.size).toBe(0);
+    expect(observationStarted).not.toHaveBeenCalled();
+    release.resolve();
+    expect((await collect).at(-1)).toMatchObject({
+      type: 'finish',
+      reason: { kind: 'stop' },
+    });
+    expect(assertedBeforeDispatch).toHaveBeenCalled();
+    expect(observationStarted).toHaveBeenCalled();
+    expect(close).toHaveBeenCalledOnce();
+  } finally {
+    release.resolve();
+    await collect;
+  }
+});

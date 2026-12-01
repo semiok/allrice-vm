@@ -17,6 +17,7 @@ import type {
   ModelDispatchAuthority,
   ModelPredispatchFailure,
 } from './contract.ts';
+import { PersonVmError } from '@allrice/person-vm';
 import type {
   PersonVmAdmissionPermit,
   PersonVmBinding,
@@ -236,6 +237,7 @@ const nativeDiagnosticCodes = new Set([
   'INVALID_MODEL_INFO',
   'INVALID_MODEL_MAX_TOKENS',
   'INVALID_MODEL_REASONING',
+  'INVALID_PREPARED_CALL',
   'MISSING_CREDENTIAL',
   'NO_ADAPTER',
   'NO_CREDENTIAL_STORE',
@@ -256,7 +258,8 @@ const localDiagnosticCodes = new Set([
   'model_gateway_binding_revoked',
 ]);
 function diagnosticCode(error: unknown): string {
-  if (error instanceof ModelGatewayError) return error.code;
+  if (error instanceof ModelGatewayError || error instanceof PersonVmError)
+    return error.code;
   if (
     error instanceof LlmError &&
     nativeDiagnosticCodes.has(error.failure.code)
@@ -453,11 +456,14 @@ export function createModelGateway(options: {
         controller.signal,
         ...(delivery ? [delivery] : []),
       ]);
-      const assertDelivery = async (active: AbortSignal) => {
+      const assertDelivery = async (
+        active: AbortSignal,
+        observingFrames = true,
+      ) => {
         try {
           active.throwIfAborted();
           const observed = options.authority.assertDeliveryObserved;
-          if (delivery && observed) {
+          if (delivery && observed && (!ownedDelivery || observingFrames)) {
             delivery.throwIfAborted();
             await observed(binding, active);
             delivery.throwIfAborted();
@@ -524,13 +530,13 @@ export function createModelGateway(options: {
                 throw new ModelGatewayError('BINDING_INVALID');
               let trustedContext: string | undefined;
               if (options.readTrustedContext && !received.purpose) {
-                await assertDelivery(signal);
+                await assertDelivery(signal, false);
                 trustedContext = await options.readTrustedContext(
                   binding,
                   signal,
                   'seal',
                 );
-                await assertDelivery(signal);
+                await assertDelivery(signal, false);
               }
               const references = received.purpose
                 ? undefined
@@ -539,7 +545,7 @@ export function createModelGateway(options: {
                     received.messages,
                     signal,
                   );
-              if (references) await assertDelivery(signal);
+              if (references) await assertDelivery(signal, false);
               signal.throwIfAborted();
               const withSystem = trustedContext
                 ? {
@@ -653,8 +659,13 @@ export function createModelGateway(options: {
               });
               let terminal:
                 Extract<StreamChunk, { type: 'finish' }> | undefined;
+              // The short lease fences delivery of frames. Starting it before
+              // the first provider read makes slow prepare/registration consume
+              // the browser delivery budget even though there is no frame to send.
+              // Preparation and dispatch still use exact current-call checks.
+              let observingFrames = false;
               for (;;) {
-                await assertDelivery(signal);
+                await assertDelivery(signal, observingFrames);
                 const result = await transport
                   .run(() => iterator!.next())
                   .catch((error: unknown) => {
@@ -667,6 +678,7 @@ export function createModelGateway(options: {
                   break;
                 }
                 await assertDelivery(signal);
+                observingFrames = true;
                 if (result.value.type === 'finish') terminal = result.value;
                 // Never forward provider-synthesized zeros, nor announce success
                 // before the actual upstream body and durable receipt have settled.
