@@ -19,7 +19,9 @@ function fixture() {
     layout(employeeId) {
       return {
         employeeId,
-        uid: assignments.get(employeeId) ?? assignments.size + 200_000,
+        uid: 199_999,
+        previousAccountUid:
+          assignments.get(employeeId) ?? assignments.size + 200_000,
       };
     },
     provision,
@@ -62,7 +64,7 @@ it('gives simultaneous enrollments one native Workspace without replacing the ex
   expect(await f.directory.permits(b, active)).toBe(true);
 });
 
-it('rejects a cross-workspace, UID alias, malformed identity or lost native receipt', async () => {
+it('rejects a cross-workspace, retained UID alias, malformed identity or lost native receipt', async () => {
   const f = fixture();
   const a = f.add(undefined, 200_000);
   const b = f.add(undefined, 200_000);

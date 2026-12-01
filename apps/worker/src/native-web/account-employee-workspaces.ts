@@ -3,7 +3,11 @@ export type AccountWorkspaceIdentity = Readonly<{
   workspaceId: string;
 }>;
 type Workspace = Readonly<{ id: string; path: string }>;
-type Layout = Readonly<{ employeeId: string; uid: number }>;
+type Layout = Readonly<{
+  employeeId: string;
+  uid: number;
+  previousAccountUid?: number;
+}>;
 
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 
@@ -54,14 +58,16 @@ export function createAccountEmployeeWorkspaces(input: {
 
       if (!owned) {
         const layout = input.layout(employeeInstanceId);
+        const previous = layout.previousAccountUid ?? layout.uid;
         if (
           [...employees.values()].some(
-            (other) => other.layout.uid === layout.uid,
+            ({ layout: other }) =>
+              (other.previousAccountUid ?? other.uid) === previous,
           )
         )
           throw Error('ACCOUNT_GUEST_EMPLOYEE_UID_CONFLICT');
 
-        // Physical provisioning is synchronous and verifies the persistent UID.
+        // Physical provisioning verifies or adopts the retained workspace UID.
         // Lock the owner before awaiting native Workspace registration.
         input.provision([employeeInstanceId]);
         const path = '/work/employees/' + employeeInstanceId;

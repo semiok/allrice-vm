@@ -56,6 +56,8 @@ export type LinuxEmployeeViewFile = Readonly<{
 export type LinuxEmployeeAuthority = Readonly<{
   binding: PersonVmBinding;
   layout: LinuxEmployeeLayout;
+  /** Current account roster, supplied by the trusted authority for this operation. */
+  peerEmployeeIds?: readonly string[];
   /** The issuing owner revokes this on lease, employee or publication ACL changes. */
   revoked: AbortSignal;
   assertCurrent(
@@ -782,7 +784,7 @@ export function createLinuxEmployeeIsolation(
     const pinned = await waitForOperation(() => audit, signal);
     signal.throwIfAborted();
     const { cwd, peers, identity, artifact, runtime } =
-      checkLinuxEmployeeSources(layout, sealed);
+      checkLinuxEmployeeSources(layout, sealed, authority.peerEmployeeIds);
     if (pinned.identity !== identity)
       denyLinuxEmployee('workspace root changed during the lease');
     const { ready, execution } = withViewFiles(views, (mounts, fds, paths) => {

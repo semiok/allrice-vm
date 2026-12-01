@@ -175,14 +175,14 @@ function checkEmployeeUid(layout: LinuxEmployeeLayout) {
 // opened workspace root, never a user path or an executable from the tree.
 const auditWorkspace = String.raw`
 const { fstatSync, constants } = require('node:fs');
-const { lstat, open, opendir } = require('node:fs/promises');
+const { lchown, lstat, open, opendir } = require('node:fs/promises');
 if (process.getuid() !== 0) process.exit(14);
 const uid = BigInt(process.argv[1]);
 const previous = process.argv[2] === undefined ? uid : BigInt(process.argv[2]);
 const device = fstatSync(3, { bigint: true }).dev;
 const flags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
 
-async function visit(fd) {
+async function visit(fd, adopt = false) {
   const anchor = '/proc/self/fd/' + fd;
   const prefix = Buffer.from(anchor + '/');
   const children = await opendir(anchor, { encoding: 'buffer', bufferSize: 32 });
@@ -195,13 +195,17 @@ async function visit(fd) {
     if (item.isDirectory()) {
       const directory = await open(entry, flags);
       try {
-        const rejected = await visit(directory.fd);
+        const rejected = await visit(directory.fd, adopt);
         if (rejected) return rejected;
+        if (adopt && item.uid === previous)
+          await directory.chown(Number(uid), Number(uid));
       } finally {
         await directory.close();
       }
     } else if (!item.isFile() && !item.isSymbolicLink()) return 11;
     else if (item.nlink !== 1n) return 12;
+    else if (adopt && item.uid === previous)
+      await lchown(entry, Number(uid), Number(uid));
   }
   return 0;
 }
@@ -209,7 +213,8 @@ async function visit(fd) {
 // The private input pipe is held only by the supervisor. EOF or an input
 // failure retires this scanner even if the supervisor process dies.
 const parentLost = () => process.exit(14);
-if (process.argv[3] !== 'once') {
+const adopting = process.argv[3] === 'adopt';
+if (process.argv[3] === undefined) {
   process.stdin.on('end', parentLost);
   process.stdin.on('error', parentLost);
   process.stdin.resume();
@@ -218,7 +223,10 @@ function finish(code) {
   process.exitCode = code;
   process.stdin.destroy();
 }
-void visit(3).then(finish, () => finish(13));
+void visit(3).then(async (code) => {
+  if (code || !adopting) return code;
+  return visit(3, true);
+}).then(finish, () => finish(13));
 `;
 
 export class LinuxEmployeeAuditJoinUnconfirmed extends Error {}
@@ -306,27 +314,40 @@ export async function pinLinuxEmployeeWorkspace(
   }
 }
 
-/** Runs during trusted workspace enrollment, before the A2 broker admits it.
- * A partial conversion resumes with either exact owner. A rejected audit does
- * not mutate the tree. The root is converted last as the completion marker. */
-function adoptAccountWorkspace(cwd: string, layout: LinuxEmployeeLayout) {
+// Populated only by audited enrollment in this exact Guest Host process.
+const enrolledAccountRoots = new Map<string, string>();
+
+/** Audit before making this workspace visible to any peer. If its retained UID
+ * changes, the root is converted last and a partial conversion is resumable. */
+function prepareAccountWorkspace(cwd: string, layout: LinuxEmployeeLayout) {
   const previous = layout.previousAccountUid;
-  if (previous === undefined) return;
-  try {
-    const stat = lstatSync(cwd);
-    if (stat.uid !== previous) return;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
-    throw error;
+  if (previous === undefined) {
+    createDirectory(cwd, layout.uid, 0o700);
+    return;
   }
-  requireDirectory(cwd, previous, 0o7077);
+  enrolledAccountRoots.delete(cwd);
+  let prior = false;
+  try {
+    prior = lstatSync(cwd).uid === previous;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+  if (prior) requireDirectory(cwd, previous, 0o7077);
+  else createDirectory(cwd, layout.uid, 0o700);
   const root = openSync(
     cwd,
     constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
   );
   try {
-    // Reuse the isolated inode audit before any ownership change. The trusted
-    // account boot owns the entire volume while enrolling retained workspaces.
+    const stat = fstatSync(root, { bigint: true });
+    if (
+      stat.uid !== BigInt(prior ? previous : layout.uid) ||
+      stat.gid !== stat.uid ||
+      stat.mode & 0o7077n
+    )
+      denyLinuxEmployee('account workspace receipt changed');
+    // This one-shot process has no subprocesses. A deadline kills and joins
+    // its only writer. Directory FDs and lchown keep links from redirecting it.
     execFileSync(
       LINUX_EMPLOYEE_GUEST.node,
       [
@@ -335,44 +356,19 @@ function adoptAccountWorkspace(cwd: string, layout: LinuxEmployeeLayout) {
         auditWorkspace,
         '--',
         String(layout.uid),
-        String(previous),
-        'once',
+        String(prior ? previous : layout.uid),
+        prior ? 'adopt' : 'verify',
       ],
       {
         cwd: '/',
         env: { NODE_ENV: 'production' },
         stdio: ['ignore', 'ignore', 'pipe', root],
         timeout: 15_000,
+        killSignal: 'SIGKILL',
       },
     );
-    // Traversal and ownership changes stay below the same pinned root.
-    // find walks non-UTF-8 names natively and never follows nested symlinks.
-    execFileSync(
-      '/usr/bin/find',
-      [
-        '-H',
-        '/proc/self/fd/3',
-        '-xdev',
-        '-depth',
-        '-mindepth',
-        '1',
-        '-exec',
-        '/usr/bin/chown',
-        '-h',
-        '--from=' + previous + ':' + previous,
-        layout.uid + ':' + layout.uid,
-        '--',
-        '{}',
-        '+',
-      ],
-      {
-        cwd: '/',
-        env: { NODE_ENV: 'production' },
-        stdio: ['ignore', 'ignore', 'pipe', root],
-        timeout: 15_000,
-      },
-    );
-    fchownSync(root, layout.uid, layout.uid);
+    if (prior) fchownSync(root, layout.uid, layout.uid);
+    enrolledAccountRoots.set(cwd, stat.dev + ':' + stat.ino);
   } finally {
     closeSync(root);
   }
@@ -445,8 +441,7 @@ export function provisionLinuxEmployeeLayout(layout: LinuxEmployeeLayout) {
   )
     denyLinuxEmployee('private mount provenance');
   checkEmployeeUid(layout);
-  adoptAccountWorkspace(cwd, layout);
-  createDirectory(cwd, layout.uid, 0o700);
+  prepareAccountWorkspace(cwd, layout);
 }
 
 /** Allow only audited system runtime paths from the Guest image. Refuse
@@ -512,6 +507,7 @@ export function linuxEmployeeRuntimeMounts(mounts: readonly Mount[]) {
 export function checkLinuxEmployeeSources(
   layout: LinuxEmployeeLayout,
   seal: Readonly<{ runtimeDigest: string; bwrapSha256: string }>,
+  peerEmployeeIds: readonly string[] = [],
 ) {
   const { mounts } = requireGuest();
   const cwd = employeeGuestDirectory(layout.employeeId);
@@ -524,15 +520,20 @@ export function checkLinuxEmployeeSources(
   noLinuxEmployeeMountsBelow(mounts, LINUX_EMPLOYEE_GUEST.employees);
   const peers: string[] = [];
   if (layout.previousAccountUid !== undefined) {
-    for (const entry of readdirSync(LINUX_EMPLOYEE_GUEST.employees, {
-      withFileTypes: true,
-    })) {
-      if (!entry.isDirectory() || entry.name === layout.employeeId) continue;
-      const peer = employeeGuestDirectory(entry.name);
-      // Legacy (not yet enrolled) directories cannot be mounted by a peer.
-      if (lstatSync(peer).uid !== linuxAccountWorkspaceUid) continue;
-      requireDirectory(peer, linuxAccountWorkspaceUid, 0o7077);
-      peers.push(peer);
+    for (const id of new Set(peerEmployeeIds)) {
+      if (id === layout.employeeId) continue;
+      const peer = employeeGuestDirectory(id);
+      const enrolled = enrolledAccountRoots.get(peer);
+      if (!enrolled) continue;
+      const observed = lstatSync(peer, { bigint: true });
+      if (
+        observed.isDirectory() &&
+        observed.uid === BigInt(linuxAccountWorkspaceUid) &&
+        observed.gid === observed.uid &&
+        !(observed.mode & 0o7077n) &&
+        enrolled === observed.dev + ':' + observed.ino
+      )
+        peers.push(peer);
     }
   }
 

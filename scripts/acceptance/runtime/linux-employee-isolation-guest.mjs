@@ -98,6 +98,7 @@ function owner(layout, revocation, publication, grant = new AbortController()) {
     {
       binding,
       layout,
+      peerEmployeeIds: [a.employeeId, b.employeeId],
       revoked: revocation.signal,
       assertCurrent(_request, active) {
         active.throwIfAborted();
@@ -322,6 +323,19 @@ try {
     assert.equal(pty.code, 0);
     assert.match(pty.stdout, /workspace-ok/);
     assert.equal(readFileSync(target, 'utf8'), 'workspace-ok');
+    assert.equal(
+      (
+        await run(opener, tag + '-private-roots-absent', {
+          entry: 'shell',
+          command:
+            'test ! -e ' +
+            paths.private +
+            ' && test ! -e ' +
+            paths.privateBacking,
+        })
+      ).code,
+      0,
+    );
 
     assert.notEqual(
       (
