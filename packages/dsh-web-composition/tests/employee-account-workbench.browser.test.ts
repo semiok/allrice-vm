@@ -979,6 +979,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             configuration: { connectionId },
           } = await readPlatformModelSettings(db);
           await db`update allrice_model_connections set status='ready' where id=${connectionId}`;
+          await db`insert into allrice_model_catalog_entries
+            (id,provider_id,model,display_name,reasoning_efforts,default_reasoning_effort,input_modalities,output_modalities,enabled,stability)
+            select ${randomUUID()},provider_id,'gpt-6.2-sol','GPT-6.2 Sol','["high"]'::jsonb,'high',
+              '["text"]'::jsonb,'["text"]'::jsonb,true,'production'
+            from allrice_model_connections where id=${connectionId}
+            on conflict (provider_id,model) do update set enabled=true`;
           await db`update allrice_model_catalog_entries set enabled=false where model='gpt-6-luna'`;
           const tenant = await createRunAuthorityFixture(db, {
             configure: false,
@@ -1538,7 +1544,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 await Promise.race([write(), read()]);
               } finally {
                 control.end();
-                await controlled;
                 signal.removeEventListener('abort', stop);
                 await new Promise<void>((resolve) => {
                   if (native.readyState === nativeConnect.CLOSED)
@@ -1546,6 +1551,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   native.once('close', resolve);
                   native.terminate();
                 });
+                await controlled;
               }
             },
           };
@@ -1878,6 +1884,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           expect(await rejected.json()).toMatchObject({
             result: { ok: false },
           });
+          const foreign = await requestModel('session/selectModel', {
+            request: {
+              sessionId: randomUUID(),
+              provider: 'openai-codex',
+              model: 'gpt-6.1-sol',
+            },
+          });
+          expect(await foreign.json()).toMatchObject({ result: { ok: false } });
           expect(sendNativeRpc).toHaveBeenCalledTimes(catalogCalls);
           await page
             .getByRole('treeitem', { name: /数据分析.*个工作/ })
@@ -2024,11 +2038,16 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await page
             .getByRole('button', { name: /选择模型，当前.*GPT-6\.1 Sol/ })
             .waitFor();
+          await page.reload();
+          await editor(roots[0]!).waitFor();
+          await page
+            .getByRole('button', { name: /选择模型，当前.*GPT-6\.1 Sol/ })
+            .waitFor();
           revoked.abort();
           await page.waitForURL(
             (url) => url.searchParams.get('openError') === 'denied',
           );
-          await editor(roots[1]!).waitFor({ state: 'hidden' });
+          await editor(roots[0]!).waitFor({ state: 'hidden' });
           expect(errors).toEqual([]);
         } finally {
           allowReconnect.resolve();
