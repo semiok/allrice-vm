@@ -550,6 +550,7 @@ export async function upsertEmployeeModelPolicy(input: {
       max_total_tokens = excluded.max_total_tokens,
       max_cost_cents = excluded.max_cost_cents,
       revision = allrice_employee_model_policies.revision + 1,
+      implicit_default = false,
       updated_by = excluded.updated_by,
       updated_at = now()
     where allrice_employee_model_policies.organization_id = excluded.organization_id
@@ -601,7 +602,7 @@ async function ensureDefaultPolicy(
       model_catalog_entry_id, reasoning_effort, fallback_policy,
       fallback_targets, fallback_on, timeout_ms, max_input_tokens,
       max_output_tokens, max_total_tokens, max_cost_cents,
-      revision, updated_by
+      revision, updated_by, implicit_default
     ) values (
       ${input.employeeId}, ${input.organizationId}, ${input.workspaceId},
       ${defaultConnectionId}, ${defaultModelId}, 'xhigh', 'disabled',
@@ -612,7 +613,7 @@ async function ensureDefaultPolicy(
         'timeout',
         'transient_error',
       ])}, 300000, 120000, 16000, 136000, null,
-      1, ${input.actorId}
+      1, ${input.actorId}, true
     ) on conflict (employee_id) do update
       set employee_id = excluded.employee_id
     returning employee_id, organization_id, workspace_id, connection_id,

@@ -7,7 +7,7 @@ import {
 } from 'node:crypto';
 import {
   accountModelSelectionEnabled,
-  readAccountModelSelection,
+  resolveAccountModelRoute,
 } from './account-model-selection.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
@@ -1561,8 +1561,12 @@ export function createProductionStageAAccountControl(input: {
               option &&
               value.parentNativeSessionId === null &&
               accountModelSelectionEnabled(entry.adapter, value.nativeSessionId)
-                ? ((await readAccountModelSelection(value, option.connectionId))
-                    ?.selected ?? null)
+                ? await resolveAccountModelRoute(value, option.connectionId, {
+                    provider: entry.adapter.provider,
+                    model: entry.adapter.model,
+                    reasoningEffort:
+                      entry.adapter.modelInfo.reasoning?.defaultEffort,
+                  })
                 : null;
             await verify(active);
             response.writeHead(200, { 'content-type': 'application/json' });

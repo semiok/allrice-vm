@@ -413,9 +413,10 @@ export function createProductionAccountCarrier(
       const canChoose = !pin;
       const choices = canChoose
         ? (await readDEntryAccountModelPool(target)).filter(
-            ({ connectionId }) =>
+            ({ connectionId, efforts }) =>
+              efforts.length > 0 &&
               connectionId ===
-              native.adapter.accountModelSelection!.connectionId,
+                native.adapter.accountModelSelection!.connectionId,
           )
         : [];
       const groups = catalog.groups.flatMap((group) => {
@@ -443,11 +444,25 @@ export function createProductionAccountCarrier(
         });
         return models.length ? [{ ...group, models }] : [];
       });
+      const allowedDefault =
+        choices.find((choice) => sameModelRoute(choice, defaultRoute)) ??
+        choices[0];
       return codec.parse({
         ...catalog,
-        default: sameModelRoute(catalog.default, defaultRoute)
-          ? catalog.default
-          : defaultRoute,
+        default: allowedDefault
+          ? {
+              provider: allowedDefault.provider,
+              model: allowedDefault.model,
+              reasoningEffort:
+                allowedDefault.efforts.find(
+                  (effort) =>
+                    sameModelRoute(catalog.default, allowedDefault) &&
+                    catalog.default.reasoningEffort === effort,
+                ) ?? allowedDefault.defaultEffort,
+            }
+          : sameModelRoute(catalog.default, defaultRoute)
+            ? catalog.default
+            : defaultRoute,
         groups,
         routableProviders: groups.map(({ id }) => id),
       });

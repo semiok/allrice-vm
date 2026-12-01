@@ -44,3 +44,37 @@ export async function readAccountModelSelection(
     ? value
     : null;
 }
+
+/** Resolve an employee-authorized route for an owned native root. Native
+ * maintenance inherits a recorded request route when no override is pinned. */
+export async function resolveAccountModelRoute(
+  target: Parameters<typeof readDEntryAccountModelSelection>[0],
+  connectionId: string,
+  preferred: { provider: string; model: string; reasoningEffort?: string },
+  maintenance = false,
+) {
+  const [pool, saved] = await Promise.all([
+    readDEntryAccountModelPool(target),
+    maintenance ? null : readDEntryAccountModelSelection(target),
+  ]);
+  const available = pool.filter(
+    (row) => row.connectionId === connectionId && row.efforts.length,
+  );
+  if (
+    saved?.connectionId === connectionId &&
+    available.some(
+      (row) =>
+        sameModelRoute(row, saved.selected) &&
+        row.efforts.includes(saved.selected.reasoningEffort),
+    )
+  )
+    return saved.selected;
+  const chosen =
+    available.find((row) => sameModelRoute(row, preferred)) ??
+    (maintenance ? undefined : available[0]);
+  if (!chosen?.defaultEffort) return null;
+  const reasoningEffort =
+    chosen.efforts.find((effort) => effort === preferred.reasoningEffort) ??
+    chosen.defaultEffort;
+  return { provider: chosen.provider, model: chosen.model, reasoningEffort };
+}

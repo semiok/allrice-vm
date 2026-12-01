@@ -35,6 +35,7 @@ import {
   dEntryReleasePolicyKey,
   pinDEntryEmployeeSession,
   readDEntryEmployeeSessionOrigin,
+  readDEntryAccountModelSelection,
   readPlatformModelSettings,
 } from '../../database/src/index';
 import * as database from '../../database/src/core/client';
@@ -1065,13 +1066,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   where c.id=${connectionId} and m.model='gpt-6.2-sol'
                   returning employee_id`;
                 expect(policy).toHaveLength(1);
-                await tx`insert into allrice_audit_events
-                  (organization_id, workspace_id, actor_id, action, resource_type,
-                    resource_id, decision, reason, request_id, metadata)
-                  values (${organizationId}, ${workspaceId}, ${viewerId},
-                    'employee_model_policy.update', 'employee',
-                    ${assignment!.employee_id},'recorded','platform_admin',
-                    ${randomUUID()},'{}')`;
               });
             const target = {
               organizationId,
@@ -1900,8 +1894,24 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             .getByRole('button', { name: /选择模型，当前.*GPT-6\.1 Sol/ })
             .waitFor();
           expect(
-            await db`select thread_id,model from allrice_d_entry_account_model_selections`,
-          ).toEqual([{ thread_id: threadId, model: 'gpt-6.1-sol' }]);
+            await db`select employee_instance_id,model from allrice_d_entry_account_model_selections`,
+          ).toEqual([
+            { employee_instance_id: employeeInstanceId, model: 'gpt-6.1-sol' },
+          ]);
+          const freshThread = await createChatSession(
+            context,
+            { workspaceId, employeeInstanceId, title: '同员工第二个对话' },
+            { executionGeneration: '4.0' },
+          );
+          await expect(
+            readDEntryAccountModelSelection({
+              ...directory.roots[0]!,
+              threadId: freshThread.id,
+            }),
+          ).resolves.toMatchObject({ selected: { model: 'gpt-6.1-sol' } });
+          await expect(
+            readDEntryAccountModelSelection(directory.roots[1]!),
+          ).resolves.toBeNull();
           expect(
             sendNativeRpc.mock.calls.some(
               ([call]) =>

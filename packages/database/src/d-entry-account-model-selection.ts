@@ -62,9 +62,8 @@ export async function readDEntryAccountModelPool(
       select pg_try_advisory_xact_lock_shared(hashtextextended(${'employee-model-policy:' + employee.id},0)) as locked`;
     if (!gate?.locked) throw deny();
   }
-  // A legacy run creates a bookkeeping policy row automatically. An explicit
-  // administrator update, recorded with its audit in the same transaction,
-  // is the employee grant and may narrow the shared platform pool.
+  // Default bookkeeping rows created after 0267 have explicit provenance.
+  // Existing rows with uncertain provenance retain their restrictions.
   const [grant] = await sql<
     {
       connection_id: string;
@@ -77,9 +76,7 @@ export async function readDEntryAccountModelPool(
     from allrice_employee_model_policies p
     where p.employee_id=${employee.id} and p.organization_id=${target.organizationId}
       and p.workspace_id=${target.workspaceId}
-      and exists(select 1 from allrice_audit_events a where a.resource_id=p.employee_id
-        and a.organization_id=p.organization_id and a.workspace_id=p.workspace_id
-        and a.action='employee_model_policy.update' and a.decision='recorded')`;
+      and not p.implicit_default`;
   const grants = grant && [
     {
       connectionId: grant.connection_id,
@@ -114,6 +111,7 @@ export async function readDEntryAccountModelPool(
       and m.model=any(${[...PLATFORM_WORK_MODELS]}::text[])
       and exists (select 1 from allrice_codex_subscriptions where enabled
         ${lock ? sql`for share nowait` : sql``})
+    order by m.model
     ${lock ? sql`for share of p,c,v,m nowait` : sql``}`;
   return rows.map((row) => {
     const efforts = z.array(z.string()).parse(row.efforts);
@@ -151,7 +149,8 @@ export async function readDEntryAccountModelSelection(
   >`
     select m.connection_id,m.model,m.effort,m.revision
     from allrice_d_entry_account_model_selections m
-    join allrice_chat_sessions t on t.id=m.thread_id
+    join allrice_chat_sessions t on t.employee_instance_id=m.employee_instance_id
+      and t.organization_id=m.organization_id and t.workspace_id=m.workspace_id and t.owner_id=m.person_id
     where t.id=${target.threadId} and t.organization_id=${target.organizationId}
       and t.owner_id=${target.personId} and t.workspace_id=${target.workspaceId}
       and t.employee_instance_id=${target.employeeInstanceId} and t.archived_at is null
@@ -216,9 +215,11 @@ export async function saveDEntryAccountModelSelection(
       };
       active.throwIfAborted();
       const [row] = await tx<{ revision: number }[]>`
-      insert into allrice_d_entry_account_model_selections (thread_id,connection_id,model,effort,revision)
-        values (${target.threadId},${route.connectionId},${selected.model},${selected.reasoningEffort},1)
-      on conflict (thread_id) do update set connection_id=excluded.connection_id,model=excluded.model,
+      insert into allrice_d_entry_account_model_selections
+        (organization_id, workspace_id, person_id, employee_instance_id, connection_id,model,effort,revision)
+        values (${target.organizationId},${target.workspaceId},${target.personId},${target.employeeInstanceId},
+          ${route.connectionId},${selected.model},${selected.reasoningEffort},1)
+      on conflict (employee_instance_id) do update set connection_id=excluded.connection_id,model=excluded.model,
         effort=excluded.effort,revision=allrice_d_entry_account_model_selections.revision+1
       returning revision`;
       active.throwIfAborted();

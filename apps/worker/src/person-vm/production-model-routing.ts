@@ -327,8 +327,6 @@ export async function createProductionModelRouting(
         const explicit = rules.find(({ attempt }) => attempt === kind);
         if (explicit)
           return { provider: explicit.provider, model: explicit.model };
-        if (accountModelSelection && kind === 'compaction')
-          return fallback.route;
         // Inherited maintenance is only allowed on the same policy route as
         // its native session. The Guest cannot request a different fallback.
         return selectScopedModel(
@@ -365,14 +363,25 @@ export async function createProductionModelRouting(
       binding: VmOwner,
       native: ModelCallBinding['native'],
     ) {
+      const rules = rulesFor(binding);
+      const kind = native.attemptKind;
       return (
         accountModelSelection !== undefined &&
         native.parentSessionId === null &&
-        native.attemptKind === 'assistant' &&
-        !selectScopedModel(rulesFor(binding), native, {
-          provider: '',
-          model: '',
-        }).provider
+        (kind === 'assistant' ||
+          kind === 'compaction' ||
+          kind === 'session-title') &&
+        !rules.some(
+          ({ attempt }) => attempt === kind && kind !== 'assistant',
+        ) &&
+        !selectScopedModel(
+          rules,
+          { ...native, attemptKind: 'assistant' },
+          {
+            provider: '',
+            model: '',
+          },
+        ).provider
       );
     }
     function matches(call: ModelCallBinding) {
@@ -472,12 +481,7 @@ export async function createProductionModelRouting(
           historicalModels,
           rules,
           models,
-          compaction:
-            maintenance('compaction') ??
-            (accountModelSelection && {
-              provider: fallback.route.provider,
-              model: fallback.route.model,
-            }),
+          compaction: maintenance('compaction'),
           title: maintenance('session-title'),
         };
       },

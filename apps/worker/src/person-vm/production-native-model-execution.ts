@@ -4,7 +4,7 @@ import type {
   NativeModelBusinessAdmission,
 } from './production-dentry-business.js';
 import { createProductionAccountModel } from './production-account-model.js';
-import { readAccountModelSelection } from '../native-web/account-model-selection.js';
+import { resolveAccountModelRoute } from '../native-web/account-model-selection.js';
 import type { NativeWebModelAdapter } from '../native-web/launch.js';
 import { createProductionFileMentionContext } from './production-file-mentions.js';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
@@ -2455,17 +2455,26 @@ export function createProductionNativeModelExecution(
                 }),
               };
               const option = input.scoped?.accountModelSelection;
-              const preference =
-                option && input.scoped?.allowsAccountSelection(binding, native)
-                  ? await readAccountModelSelection(
-                      session,
-                      option.connectionId,
-                    )
-                  : null;
-              const route =
-                preference?.selected ??
-                input.scoped?.select(binding, native) ??
-                input.route;
+              const fallback =
+                input.scoped?.select(binding, native) ?? input.route;
+              const maintenance = native.attemptKind !== 'assistant';
+              const canChoose =
+                option && input.scoped?.allowsAccountSelection(binding, native);
+              const preference = canChoose
+                ? await resolveAccountModelRoute(
+                    session,
+                    option.connectionId,
+                    maintenance
+                      ? wanted
+                      : {
+                          ...fallback,
+                          reasoningEffort: option.reasoningEffort,
+                        },
+                    maintenance,
+                  )
+                : null;
+              if (canChoose && !preference) return reject();
+              const route = preference ?? fallback;
               if (!sameModelRoute(wanted, route)) return reject();
               matched = {
                 scope: {
@@ -2502,12 +2511,13 @@ export function createProductionNativeModelExecution(
                     host.providers.applicationBuild.manifestDigest,
                   provider: route.provider,
                   model: route.model,
-                  ...(preference && {
-                    accountModelSelection: {
-                      connectionId: preference.connectionId,
-                      reasoningEffort: preference.selected.reasoningEffort,
-                    },
-                  }),
+                  ...(option &&
+                    preference && {
+                      accountModelSelection: {
+                        connectionId: option.connectionId,
+                        reasoningEffort: preference.reasoningEffort,
+                      },
+                    }),
                 },
                 address,
                 sourceTurn: attempt.sourceTurn!,
