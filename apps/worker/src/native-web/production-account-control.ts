@@ -561,13 +561,12 @@ export function createProductionStageAAccountControl(input: {
     entry: Entry,
     job: PersonVmManagedJob,
     active: AbortSignal,
-    retained = false,
   ) {
     const host = entry.host;
     const exact = () => assertExact(entry, active, true);
     const owner = await openNativeWebOwner({
       account: true,
-      ...(retained && { retainedAccountJob: true }),
+      retainedAccountJob: true,
       scope: {
         binding: host,
         signal: active,
@@ -596,7 +595,6 @@ export function createProductionStageAAccountControl(input: {
       cleanupTimeoutMs: input.configuration.cleanupTimeoutMs,
       lifetime: AbortSignal.any([input.lifetime, entry.stop.signal]),
     });
-    if (!retained) entry.owner = owner;
     try {
       const evidence = await call(entry, 'prove', {}, active, owner);
       if (
@@ -608,7 +606,7 @@ export function createProductionStageAAccountControl(input: {
         throw unavailable();
       await exact();
     } catch (error) {
-      if (retained) await owner.releaseUnpublishedAccountCarrier(host);
+      await owner.releaseUnpublishedAccountCarrier(host);
       throw error;
     }
     if (entry.owner && entry.owner !== owner)
@@ -634,13 +632,12 @@ export function createProductionStageAAccountControl(input: {
     };
   }
 
-  function requestReattachment(entry: Entry, job: PersonVmManagedJob) {
+  function requestAttachment(entry: Entry, job: PersonVmManagedJob) {
     if (entry.reattaching || Date.now() < (entry.nextAttachAt ?? 0)) return;
     const oldOwner = entry.owner;
     if (
-      !oldOwner ||
-      !entry.guest?.revoked?.aborted ||
-      oldOwner.jobExited.aborted
+      oldOwner &&
+      (!entry.guest?.revoked?.aborted || oldOwner.jobExited.aborted)
     )
       return;
     const active = AbortSignal.any([
@@ -649,12 +646,14 @@ export function createProductionStageAAccountControl(input: {
       AbortSignal.timeout(input.configuration.startupTimeoutMs),
     ]);
     const attempt = Promise.resolve().then(async () => {
-      await assertExact(entry, active);
-      await entry.tasks?.close();
-      await oldOwner.releaseLostAccountCarrier(entry.host);
-      await assertExact(entry, active);
-      entry.tasks = undefined;
-      await openControl(entry, job, active, true);
+      await assertExact(entry, active, true);
+      if (oldOwner) {
+        await entry.tasks?.close();
+        await oldOwner.releaseLostAccountCarrier(entry.host);
+        await assertExact(entry, active, true);
+        entry.tasks = undefined;
+      }
+      await openControl(entry, job, active);
     });
     entry.reattaching = attempt;
     void attempt
@@ -688,7 +687,11 @@ export function createProductionStageAAccountControl(input: {
         const settled = await Promise.allSettled([
           entry.tasks?.close(),
           (async () => {
-            if (!owner) return;
+            if (!owner) {
+              if (reason === 'shutdown' && entry.job)
+                await entry.job.cancelAndWait(signal);
+              return;
+            }
             if (reason === 'vm-stopped')
               return owner.retireAfterNativeStop(entry.host, signal);
             if (reason === 'job-joined' && entry.job)
@@ -830,7 +833,7 @@ export function createProductionStageAAccountControl(input: {
       });
       return { ...launch.command, workdir: home };
     },
-    adopt(host, job, signal) {
+    adopt(host, job) {
       const entry = entries.get(host.personId);
       if (
         !entry ||
@@ -840,16 +843,7 @@ export function createProductionStageAAccountControl(input: {
       )
         throw unavailable();
       entry.job = job;
-      const active = AbortSignal.any([
-        signal,
-        input.lifetime,
-        entry.stop.signal,
-      ]);
-      entry.opening = openControl(entry, job, active).catch(
-        (error: unknown) => {
-          entry.failure = error;
-        },
-      );
+      requestAttachment(entry, job);
     },
     async recoverRetained(host, jobId, signal, read) {
       if (entries.has(host.personId)) return;
@@ -943,7 +937,7 @@ export function createProductionStageAAccountControl(input: {
         };
         active.throwIfAborted();
         entries.set(host.personId, entry);
-        const opening = openControl(entry, job, active, true);
+        const opening = openControl(entry, job, active);
         entry.opening = opening.catch((error: unknown) => {
           if (
             entries.get(host.personId) === entry &&
@@ -975,11 +969,11 @@ export function createProductionStageAAccountControl(input: {
       )
         return null;
       if (entry.failure) throw entry.failure;
-      if (entry.guest?.revoked?.aborted) {
-        if (!entry.stop.signal.aborted) requestReattachment(entry, entry.job);
+      if (!entry.guest || entry.guest.revoked?.aborted) {
+        if (!entry.stop.signal.aborted && !entry.opening)
+          requestAttachment(entry, entry.job);
         return null;
       }
-      if (!entry.guest) return null;
       await assertExact(entry, signal, true);
       return entry.guest;
     },
